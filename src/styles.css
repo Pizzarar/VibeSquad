@@ -3807,6 +3807,8 @@ html, body, #root { overflow-x: hidden; }
   box-shadow: var(--bevel), 0px 2px 0 var(--shadow-hard);
 }
 .ctx-menu button { text-align: left; background: transparent; border: 0; color: inherit; padding: 6px 10px; font: inherit; cursor: pointer; border-radius: 4px; }
+.ctx-menu button.ctx-has-sub { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ctx-sub-arrow { color: var(--muted); flex: none; }
 .ctx-menu button:hover { background: var(--cyan-dim, color-mix(in srgb, var(--cyan) 15%, transparent)); }
 .shortcut-modal {
   background: var(--panel, var(--well)); border: 1px solid var(--cyan, #00f0ff); border-radius: 8px;

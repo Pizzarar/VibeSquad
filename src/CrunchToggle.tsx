@@ -1,16 +1,19 @@
-// Crunch mode toggle (PLAN_CRUNCH_MODE C3). One source of truth: the Squad's `vibeMode` field in the teams registry.
+// Crunch mode toggle (PLAN_CRUNCH_MODE C3, PLAN_LANE_CRUNCH L2). Squad source of truth: `vibeMode` in the teams registry;
+// individual lanes may override it via `lane.crunch: true | false` (absent = inherit).
 // Normal topbar pill, Psycho toolbar chip, phone drawer row, palette command and Team Settings checkbox all read/write it
 // through these helpers, so one click flips it and the others update via useTeams().
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createCrunchSetter } from "./crunchMode";
+import { createCrunchSetter, createLaneCrunchSetter, createTeamWriteQueue, crunchOverrideCount, crunchOverrideSuffix, patchLaneCrunch } from "./crunchMode";
 import { getTeams, resetTeamsToDisk, saveTeams, useTeams } from "./teams";
 
-export const CRUNCH_LABEL = "Crunch mode";
+export const CRUNCH_LABEL = "Crunch all lanes";
 export const CRUNCH_COPY =
   "Lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions.";
 export const CRUNCH_TOOLTIP = `${CRUNCH_LABEL}: ${CRUNCH_COPY}`;
 
-/** Subscribes to the registry and returns whether Crunch mode is on for this Squad. */
+const crunchQueue = createTeamWriteQueue();
+
+/** Subscribes to the registry and returns whether Squad-level Crunch is on for this Squad. */
 export function useCrunchMode(teamId: string | null | undefined): boolean {
   useTeams();
   return !!teamId && getTeams().find((t) => t.id === teamId)?.vibeMode === true;
@@ -20,7 +23,13 @@ export function useCrunchMode(teamId: string | null | undefined): boolean {
 export const setCrunchMode = createCrunchSetter({
   save: (teamId, on) => saveTeams((cur) => cur.map((t) => (t.id === teamId ? { ...t, vibeMode: on } : t))),
   rollback: resetTeamsToDisk,
-});
+}, crunchQueue);
+
+/** Per-lane Crunch override writer (`true` = On, `false` = Off, `undefined` = Inherit); shares the Squad's write queue. */
+export const setLaneCrunchMode = createLaneCrunchSetter({
+  save: (teamId, laneId, value, fallbackName) => saveTeams((cur) => patchLaneCrunch(cur, teamId, laneId, value, fallbackName)),
+  rollback: resetTeamsToDisk,
+}, crunchQueue);
 
 /** State + flip handler shared by every Crunch control: busy while saving, `failed` for a few seconds after a rolled-back save. */
 export function useCrunchFlip(teamId: string) {
@@ -52,22 +61,27 @@ export function CrunchToggle({ teamId, variant }: { teamId: string; variant: "bo
   const team = getTeams().find((t) => t.id === teamId);
   if (!team) return null; // Unassigned/hub pseudo-teams have no registry row to save to
   const state = on ? "on" : "off";
-  const title = failed ? "Couldn't save Crunch mode, try again." : `${CRUNCH_TOOLTIP} Click to turn ${on ? "off" : "on"}.`;
-  const common = { "data-testid": "crunch-toggle", "aria-pressed": on, "aria-busy": busy, "data-failed": failed || undefined, disabled: busy, title, onClick: () => void flip() } as const;
+  const over = crunchOverrideSuffix(crunchOverrideCount(team));
+  const overPart = over ? ` ${over}` : "";
+  const label = `${CRUNCH_LABEL} ${state}${overPart}`;
+  const title = failed
+    ? `Couldn't save ${CRUNCH_LABEL}, try again.`
+    : `${CRUNCH_LABEL}${overPart} · ${team.name}: ${CRUNCH_COPY} Click to turn ${on ? "off" : "on"} for ${team.name}.`;
+  const common = { "data-testid": "crunch-toggle", "aria-pressed": on, "aria-busy": busy, "data-failed": failed || undefined, disabled: busy, title, "aria-label": failed ? title : `${label} · ${team.name}`, onClick: () => void flip() } as const;
   if (variant === "psycho") {
-    return <button {...common} className={`tchip${on ? " on" : ""}`}>{failed ? "Crunch: save failed" : `Crunch ${state}`}</button>;
+    return <button {...common} className={`tchip${on ? " on" : ""}`}>{failed ? "Crunch: save failed" : label}</button>;
   }
   if (variant === "phone") {
     return (
       <button {...common} type="button" className={`btn ghost phone-crunch-btn${on ? " on" : ""}`} data-testid="phone-crunch-btn">
-        <span className="phone-crunch-label">{failed ? "Couldn't save · try again" : `Crunch mode ${state} · `}</span>
+        <span className="phone-crunch-label">{failed ? "Couldn't save · try again" : `${label} · `}</span>
         {!failed && <span className="phone-crunch-name">{team.name}</span>}
       </button>
     );
   }
   return (
     <button {...common} type="button" className={`boring-switch-pill boring-crunch-pill${on ? " on" : ""}`}>
-      {failed ? "Save failed" : `Crunch ${state}`}
+      {failed ? "Save failed" : label}
     </button>
   );
 }

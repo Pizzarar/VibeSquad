@@ -129,6 +129,7 @@ stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); exp
 stub("PinRemove.mjs", `export function RemoveTeamDialog() { return null; }`);
 writeFileSync(join(dir, "ctxMenuLogic.mjs"), transformSync("ctxMenuLogic.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "ctxMenuLogic.ts"), "utf8"), { lang: "ts" }).code);
 writeFileSync(join(dir, "projectOrder.mjs"), transformSync("projectOrder.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "projectOrder.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "crunchMode.mjs"), transformSync("crunchMode.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "crunchMode.ts"), "utf8"), { lang: "ts" }).code);
 stub("panes.mjs", `export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = (...a) => { globalThis.__calls.push(["toggleSplit", ...a]); if (globalThis.__panes) globalThis.__panes = { ...globalThis.__panes, split: !globalThis.__panes.split }; }; export const collapseSplit = (...a) => { globalThis.__calls.push(["collapseSplit", ...a]); const p = globalThis.__panes; if (p) { const r = a[0] === "active" && p.activePane === "right"; const keep = (r ? p.rightActiveId : p.leftActiveId) ?? (r ? p.leftActiveId : p.rightActiveId); globalThis.__panes = { ...p, split: false, activePane: "left", leftActiveId: keep, rightActiveId: null }; } }; export const getPanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false }; export const setActivePane = ${rec("setActivePane")}; export const clearRightPane = ${rec("clearRightPane")}; export const closeTab = ${rec("closeTab")}; export const usePanes = () => globalThis.__panes ?? { activePane: "left", leftActiveId: null, rightActiveId: null, split: false };`);
 stub("paseo.mjs", `export const sendMessage = ${rec("sendMessage")}; export const usePaseo = () => ({ agents: globalThis.__agents, rosterLoaded: globalThis.__rosterLoaded });`);
 stub("pinActions.mjs", `export const createQuickBugsPin = (id) => { globalThis.__calls.push(["createQuickBugsPin", id]); return Promise.resolve({ lane: { id: "bug" } }); };`);
@@ -2444,4 +2445,60 @@ test("idea-1075 r3 (UX M1): the split picker only grabs focus on mount when the 
   // one entry for every slot-lane / empty-role screen: pickRole, pickCore, pickBugs, popstate landing, cold-load ?slot=/?lane=
   assert.equal((ade.match(/enterSlotLane\(/g) ?? []).length, 5); // pickRole + pickCore + pickBugs + landing + cold load
   assert.match(ade, /const enterSlotLane = \(laneId: string\) => \{\n    setRightCard\(null\);/);
+});
+
+test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY when effective Crunch differs from Squad", () => {
+  const mkView = (vibeMode, adeCrunch, bugCrunch) => {
+    const base = squad({
+      pins: [
+        lanePin("ade", { lane: { id: "ade", name: "ADE", ...(adeCrunch === undefined ? {} : { crunch: adeCrunch }) } }),
+        lanePin("ui", { lane: { id: "ui", name: "UI" } }),
+        lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } }),
+      ],
+      bugs: { pin: lanePin("bug-chaser", { lane: { id: "bug-chaser", name: "Bug Chaser", bug: true, ...(bugCrunch === undefined ? {} : { crunch: bugCrunch }) } }), leadRunning: false, needsYou: 0 },
+    });
+    base.team = {
+      ...base.team,
+      vibeMode,
+      lanes: [
+        { id: "ade", name: "ADE", ...(adeCrunch === undefined ? {} : { crunch: adeCrunch }) },
+        { id: "ui", name: "UI" },
+        { id: "bug-chaser", name: "Bug Chaser", bug: true, ...(bugCrunch === undefined ? {} : { crunch: bugCrunch }) },
+      ],
+    };
+    return base;
+  };
+  // Squad off + all inherit -> no marks
+  reset();
+  let t = withDesk(mkView(false, undefined, undefined));
+  assert.equal(byId(t, "boring-lane-crunch-ade"), null);
+  assert.equal(byId(t, "boring-lane-crunch-ui"), null);
+  assert.equal(byId(t, "boring-lane-crunch-_bugs"), null);
+  // Squad off + explicit false -> matches Squad, no marks
+  reset();
+  t = withDesk(mkView(false, false, false));
+  assert.equal(byId(t, "boring-lane-crunch-ade"), null);
+  assert.equal(byId(t, "boring-lane-crunch-_bugs"), null);
+  // Squad off + @bug On alone -> only @bug shows compact "On" mark with full aria-label + title
+  reset();
+  t = withDesk(mkView(false, undefined, true));
+  assert.equal(byId(t, "boring-lane-crunch-ade"), null);
+  assert.equal(byId(t, "boring-lane-crunch-ui"), null);
+  const bugMark = byId(t, "boring-lane-crunch-_bugs");
+  assert.ok(bugMark, "@bug shows crunch mark when crunching alone");
+  assert.equal(bugMark.props.children, "On");
+  assert.equal(bugMark.props["aria-label"], "Crunch on");
+  assert.match(bugMark.props.title, /^Crunch on for this lane/);
+  assert.equal(bugMark.props.className, "boring-lane-crunch on");
+  // Squad on + ade Off + @bug On -> only ade differs (compact "Off" mark); @bug matches Squad (no mark)
+  reset();
+  t = withDesk(mkView(true, false, true));
+  const adeMark = byId(t, "boring-lane-crunch-ade");
+  assert.ok(adeMark, "ade shows Crunch off when Squad is on");
+  assert.equal(adeMark.props.children, "Off");
+  assert.equal(adeMark.props["aria-label"], "Crunch off");
+  assert.match(adeMark.props.title, /^Crunch off for this lane/);
+  assert.equal(adeMark.props.className, "boring-lane-crunch off");
+  assert.equal(byId(t, "boring-lane-crunch-ui"), null);
+  assert.equal(byId(t, "boring-lane-crunch-_bugs"), null);
 });

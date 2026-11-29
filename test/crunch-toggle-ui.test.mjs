@@ -15,22 +15,23 @@ test("CrunchToggle writes only vibeMode on the matching Squad and reads it live 
   assert.match(c, /disabled: busy/);
   assert.match(c, /useTeams\(\);[\s\S]*vibeMode === true/, "subscribes to the registry so the other surfaces re-render");
   assert.match(c, /setCrunchMode\(teamId, !on\)/, "click flips the current state");
-  assert.match(c, /Crunch \$\{state\}/, "Normal pill shows its state");
+  assert.match(c, /CRUNCH_LABEL = "Crunch all lanes"/, "Squad-level label is Crunch all lanes");
+  assert.match(c, /crunchOverrideSuffix\(crunchOverrideCount\(team\)\)/, "topbar shows lane override count");
+  assert.match(c, /`\$\{CRUNCH_LABEL\} \$\{state\}\$\{overPart\}`/, "chips show state + optional override count");
   assert.match(c, /"aria-pressed": on/);
-  assert.match(c, /`Crunch \$\{state\}`/, "chips show both states");
   assert.ok(!/opacity/.test(c), "dim by colour, never opacity");
 });
 
-test("all three surfaces use the Crunch label and the shared state", () => {
+test("all three surfaces use the Crunch all lanes label and the shared state", () => {
   const ade = src("BoringAde.tsx"), app = src("App.tsx"), modal = src("TeamSettingsModal.tsx");
   assert.ok(ade.includes('<CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" />'), "Normal topbar pill");
   assert.ok(ade.indexOf("<CrunchToggle") > ade.indexOf('data-testid="boring-details-toggle"'), "last in the actions cluster, after Split/Details (does not shift)");
   assert.ok(ade.includes("<ProjectTabs projectId={view.team.id}"), "Code|Storybook tabs intact");
   assert.ok(app.includes('<CrunchToggle key={props.squadId} teamId={props.squadId} variant="psycho" />'), "Psycho chip, always rendered");
   assert.ok(!app.includes("vibe-mode-chip") && !/Vibe mode/.test(app), "old one-way chip is gone");
-  assert.match(modal, /aria-label="Crunch mode"/);
+  assert.match(modal, /aria-label="Crunch all lanes"/);
   assert.match(modal, /checked=\{t\.vibeMode === true\}/, "same field");
-  assert.match(modal, /Crunch mode: lanes act on their leans/);
+  assert.match(modal, /Crunch all lanes: lanes act on their leans/);
   assert.ok(!/Vibe mode/.test(modal), "no stale 'Vibe mode' label");
 });
 
