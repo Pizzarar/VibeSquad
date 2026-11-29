@@ -22,6 +22,7 @@ import { BOOT_CONTEXT_BUDGET, MORE_WORKERS_HINT, bootRoster, fitRows } from "./b
 import { refreshWhosHere } from "./whos-here.mjs";
 import { readAgentLogTail } from "./compact-step.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
+import { effectiveCrunch } from "./crunch-pure.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -987,7 +988,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       summaryContent: summary.content,
       latestPlan,
       pendingPrompt: pendingPrompt.trim() ? pendingPrompt : carry.text,
-      vibeMode: bootTeam?.vibeMode === true,
+      vibeMode: effectiveCrunch(bootTeam, bootLane?.id || resolved.laneId || laneId),
       autoRetire: reason.startsWith("auto"),
     });
 

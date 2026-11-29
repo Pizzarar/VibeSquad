@@ -40,6 +40,7 @@ import {
   readTeamsConfig,
 } from "../identity.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
+import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
 import { writeBriefFile } from "../brief-write.mjs";
 import { defangPromptFences } from "../write-guards.mjs";
@@ -500,9 +501,16 @@ export const HUB_LEAD_RULES = [
   "- Secondary role, fast-lane hub executor: when the owner orders a quick cross-cutting fix or repo chore directly, dispatch hub workers titled `Hub<ord> · <job>` in a worktree from `vs worktree create`. Never take over feature design from Team Buddies.",
 ].join("\n");
 
-/** Appended to the Buddy and Lead packs only while the Squad's `vibeMode` is on (teams.json). Off = pack text unchanged. */
+/** Appended to the Buddy and Lead packs while effective Crunch mode is on (`teams.json`). Off = pack text unchanged. */
 export const CRUNCH_MODE_RULES =
   "Crunch mode is ON for this Squad: act on your lean end-to-end (plan, hand off, dispatch, merge through the normal gates) until the lane has a tryable build. Log each call as `vs log decision \"(auto) ...\"`. Stop only for deletes, releases, money and outward/public actions: put those in ONE needs-you digest and keep working on everything else. Review, suite, UX Review and merge gates still apply; Crunch skips asking, not checking.";
+
+/** Per-lane variant when effective Crunch comes from an explicit lane flag (`lane.crunch === true`). */
+export const LANE_CRUNCH_MODE_RULES = CRUNCH_MODE_RULES.replace("for this Squad:", "for this lane:");
+
+export function crunchModeRules(fromLane = false): string {
+  return fromLane ? LANE_CRUNCH_MODE_RULES : CRUNCH_MODE_RULES;
+}
 
 /** Alias kept for tests that import the old name (PLAN_CRUNCH_MODE C1). */
 export const VIBE_MODE_BUDDY_RULES = CRUNCH_MODE_RULES;
@@ -538,7 +546,7 @@ interface TeamDef {
   id: string;
   name?: string;
   vibeMode?: boolean;
-  lanes?: { id: string; hub?: boolean; aliases?: string[] }[];
+  lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
   paths?: string[];
 }
 
@@ -1068,7 +1076,8 @@ function findProjectRoot(cwd: string): string {
   return path.resolve(cwd);
 }
 
-export function rolePack(role: string, cwd: string, vibeMode = false, isHub = false): string {
+export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
+  const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
     let base = LEAD_FALLBACK_PACK;
     try {
@@ -1077,9 +1086,9 @@ export function rolePack(role: string, cwd: string, vibeMode = false, isHub = fa
     } catch {
       // fall through
     }
-    return [base, vibeMode && CRUNCH_MODE_RULES, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
+    return [base, crunch, isHub && HUB_LEAD_RULES].filter(Boolean).join("\n");
   }
-  if (role === "brainstorm") return [BRAINSTORM_PACK, vibeMode && CRUNCH_MODE_RULES, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n");
+  if (role === "brainstorm") return [BRAINSTORM_PACK, crunch, isHub && HUB_BUDDY_RULES].filter(Boolean).join("\n");
   if (role === "worker") return WORKER_PACK;
   return "";
 }
@@ -1311,8 +1320,8 @@ export function firstDispatchMetricText(
   return "first-dispatch context: " + size + " (lead=" + parentId + ", ord=" + (ord ?? "?") + ", provider=" + (parent.provider || "?") + ", model=" + (parent.model || "?") + ")";
 }
 
-export function injectedPrefix(role: string, cwd: string, vibeMode = false, isHub = false): string {
-  return [EVERYONE_LAYER, rolePack(role, cwd, vibeMode, isHub)].filter(Boolean).join("\n\n");
+export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
+  return [EVERYONE_LAYER, rolePack(role, cwd, vibeMode, isHub, fromLane)].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -2938,16 +2947,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         const spawnLoc = teamOf(envOrReqLabels, cwd);
         const spawnTeamId = spawnLoc?.team;
+        const spawnLaneHit = explicitLane ? findLaneInRegistry(explicitLane, currentTeams(), spawnTeamId) : null;
         const spawnTeam =
-          (explicitLane ? findLaneInRegistry(explicitLane, currentTeams())?.team : undefined) ??
+          spawnLaneHit?.team ??
           (spawnTeamId ? currentTeams().find((t) => t.id === spawnTeamId) : undefined);
-        const vibeMode = spawnTeam?.vibeMode === true;
+        const crunchLane = spawnLaneHit?.lane?.id ?? explicitLane;
+        const vibeMode = effectiveCrunch(spawnTeam, crunchLane);
+        const fromLaneCrunch = laneCrunchFlag(spawnTeam, crunchLane) === true;
         const isHubBuddy =
           role === "brainstorm" && !topicOf(reqLabels) && Boolean(explicitLane) && isHubCwd(spawnTeam, explicitLane);
         const isHubLead = role === "lead" && Boolean(explicitLane) && isHubCwd(spawnTeam, explicitLane);
         st.team = spawnTeamId;
         st.lane = explicitLane;
-        const prefix = injectedPrefix(role, cwd, vibeMode, isHubBuddy || isHubLead);
+        const prefix = injectedPrefix(role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch);
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;
         let bootBriefChars = 0;
