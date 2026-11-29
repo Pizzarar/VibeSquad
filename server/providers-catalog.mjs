@@ -3142,6 +3142,14 @@ const latestUsageReview = (home) => {
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 const clip = (s, n = 200) => { const t = String(s ?? ""); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 
+export const AUTONOMY_UNITS_PER_TOUCH_NOTE =
+  'Note: units/touch = in-coverage merges ÷ owner touches (merges before a squad\'s first log entry are excluded; "-" = no in-coverage merges).';
+
+export const formatMergedCount = (r) =>
+  r?.mergedInCoverage !== undefined && r?.mergedInCoverage !== null && r?.mergedInCoverage !== r?.mergedUnits
+    ? `${r.mergedUnits} (in-cov ${r.mergedInCoverage})`
+    : `${r?.mergedUnits ?? 0}`;
+
 export const USAGE_REVIEW_PROMPT_REL_PATH = join("docs", "lanes", "perfection", "USAGE_REVIEW_PROMPT.md");
 export const DEFAULT_USAGE_REVIEW_PROMPT =
   "First, grade in one line whether the previous review's recommendations improved the KPIs (or note there is no prior review). Then give 3-5 concise, actionable bullets covering (1) Profile/Provider routing, (2) Loops/Tool friction, and (3) Handoffs/Review rounds. One line per bullet, no preamble.";
@@ -3279,7 +3287,8 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   const au = u.autonomy;
   if (au?.bySquad?.length) {
     out.push("Autonomy by squad (squad | merged | ownerTouches | units/touch | longestUnassistedStreak | stalls | medianUnblockMs | costPerUnit):");
-    for (const r of au.bySquad.slice(0, 12)) out.push(`- ${r.squad} | ${r.mergedUnits} | ${r.ownerTouches} | ${r.unitsPerOwnerTouch ?? "-"} | ${r.longestUnassistedStreak} | ${r.stalls} | ${r.medianUnblockMs ?? "-"} | ${r.costPerUnit === null ? "-" : round2(r.costPerUnit)}`);
+    out.push(AUTONOMY_UNITS_PER_TOUCH_NOTE);
+    for (const r of au.bySquad.slice(0, 12)) out.push(`- ${r.squad} | ${formatMergedCount(r)} | ${r.ownerTouches} | ${r.unitsPerOwnerTouch ?? "-"} | ${r.longestUnassistedStreak} | ${r.stalls} | ${r.medianUnblockMs ?? "-"} | ${r.costPerUnit === null ? "-" : round2(r.costPerUnit)}`);
     out.push(`Autonomy scope${u.squad ? ` (${u.squad})` : " (all)"}: touches ${au.ownerTouches.total} (needs-you ${au.ownerTouches.needsYou}, you ${au.ownerTouches.you}, xsquad ${au.ownerTouches.xsquadInput}), streak ${au.unassistedStreak.current}/${au.unassistedStreak.longest}, units/handoff ${au.planAutonomy.unitsPerHandoff ?? "-"}.`);
   }
   out.push(loadUsageReviewPrompt({ promptPath, runtimeRoot, envRoot, warn }));
@@ -4331,7 +4340,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
 }
 
 /** One-click benchmark export as Markdown (GET /__vibesquad/providers/usage-export?format=md). */
-function usageToMarkdown(u) {
+export function usageToMarkdown(u) {
   const lines = [];
   const t = u.totals ?? {};
   lines.push("# VibeSquad usage benchmark");
@@ -4397,9 +4406,10 @@ function usageToMarkdown(u) {
     lines.push(`- plan autonomy: ${pa.handoffs} handoffs -> ${pa.mergedUnits} units (${pa.unitsPerHandoff ?? "-"}/handoff) | avg plan cycle ${pa.avgPlanCycleMs ?? "-"}ms`);
     if (au.bySquad.length) {
       lines.push("");
+      lines.push(AUTONOMY_UNITS_PER_TOUCH_NOTE);
       lines.push("| squad | merged | turns | cost | 1st-pass | rev/unit | $/unit | touches | units/touch | longest streak | stalls | median unblock ms |");
       lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
-      for (const r of au.bySquad) lines.push(`| ${r.squad} | ${r.mergedUnits} | ${r.turns} | $${round2(r.costUsd)} | ${r.firstTryPassRate ?? "-"} | ${r.avgReviewRounds ?? "-"} | ${r.costPerUnit === null ? "-" : `$${round2(r.costPerUnit)}`} | ${r.ownerTouches} | ${r.unitsPerOwnerTouch ?? "-"} | ${r.longestUnassistedStreak} | ${r.stalls} | ${r.medianUnblockMs ?? "-"} |`);
+      for (const r of au.bySquad) lines.push(`| ${r.squad} | ${formatMergedCount(r)} | ${r.turns} | $${round2(r.costUsd)} | ${r.firstTryPassRate ?? "-"} | ${r.avgReviewRounds ?? "-"} | ${r.costPerUnit === null ? "-" : `$${round2(r.costPerUnit)}`} | ${r.ownerTouches} | ${r.unitsPerOwnerTouch ?? "-"} | ${r.longestUnassistedStreak} | ${r.stalls} | ${r.medianUnblockMs ?? "-"} |`);
     }
   }
   const rt = u.readyTime;
