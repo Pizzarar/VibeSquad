@@ -429,3 +429,159 @@ test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus
   assert.deepEqual(errs, []);
   await context.close();
 });
+
+test("idea-1359: stale right-click focus is not restored by a later keyboard-opened menu, and hidden prevFocus is skipped", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  const errs = [];
+  page.on("pageerror", (e) => errs.push(String(e)));
+  await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+  const menuBtn = page.locator('[data-testid="boring-lane-menu-plugins"]');
+  await menuBtn.waitFor({ timeout: 20000 });
+  await menuBtn.scrollIntoViewIfNeeded();
+  const menu = page.locator('[data-testid="custom-context-menu"]');
+
+  // 1. Focus an unrelated element, then right-click a plain area that opens NO app menu (native menu path).
+  await page.evaluate(() => {
+    const btn = document.createElement("button");
+    btn.id = "stale-rc-btn";
+    btn.textContent = "Stale";
+    btn.style.cssText = "position:fixed;right:10px;bottom:80px;z-index:20";
+    document.body.appendChild(btn);
+    const blank = document.createElement("div");
+    blank.id = "no-menu-target";
+    blank.textContent = "Blank";
+    blank.style.cssText = "position:fixed;right:10px;bottom:130px;width:80px;height:30px;z-index:20";
+    document.body.appendChild(blank);
+    btn.focus();
+  });
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "stale-rc-btn", "precondition: stale button is focused");
+  await page.locator("#no-menu-target").click({ button: "right" });
+  await page.waitForTimeout(100);
+  assert.equal(await menu.count(), 0, "right-clicking blank area opens no app context menu");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "right-click on non-focusable area blurred focus to <body>");
+
+  // Open an app context menu with keyboard-style click (0,0) while <body> is active: stale preRightClickFocus must NOT be restored.
+  await page.evaluate(() => document.querySelector('[data-testid="boring-lane-menu-plugins"]').click());
+  await menu.waitFor({ timeout: 5000 });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "Escape closes keyboard-opened menu");
+  const afterStale = await page.evaluate(() => ({
+    id: document.activeElement?.id ?? null,
+    testId: document.activeElement?.getAttribute("data-testid") ?? null,
+  }));
+  assert.notEqual(afterStale.id, "stale-rc-btn", `stale right-click focus was not restored (${JSON.stringify(afterStale)})`);
+  assert.equal(afterStale.testId, "boring-lane-menu-plugins", `Escape falls back to the menu anchor (${JSON.stringify(afterStale)})`);
+
+  // 2. Right-click opens an app menu capturing a focused textarea, which is then hidden before Escape: hidden prevFocus is skipped.
+  await page.evaluate(() => {
+    const ta = document.createElement("textarea");
+    ta.id = "hide-me-ta";
+    ta.style.cssText = "position:fixed;right:10px;bottom:10px;width:160px;height:40px;z-index:20";
+    document.body.appendChild(ta);
+    ta.focus();
+  });
+  await page.evaluate(() => document.querySelector('[data-testid="boring-conv-plugins"] .boring-conv-title').addEventListener("mousedown", (e) => e.preventDefault()));
+  await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').click({ button: "right" });
+  await menu.waitFor({ timeout: 5000 });
+  await page.evaluate(() => { document.getElementById("hide-me-ta").style.display = "none"; });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "Escape closes menu after prevFocus became hidden");
+  const afterHidden = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName ?? null,
+    id: document.activeElement?.id ?? null,
+    testId: document.activeElement?.getAttribute("data-testid") ?? null,
+  }));
+  assert.notEqual(afterHidden.id, "hide-me-ta", `hidden prevFocus is skipped (${JSON.stringify(afterHidden)})`);
+  assert.equal(afterHidden.testId, "boring-lane-menu-plugins", `falls back to visible row ⋯ button (${JSON.stringify(afterHidden)})`);
+
+  assert.deepEqual(errs, []);
+  await context.close();
+});
+
+test("idea-1359: item action that moves focus asynchronously ends on the new target (not pulled back to anchor)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  const errs = [];
+  page.on("pageerror", (e) => errs.push(String(e)));
+  await page.goto(`${baseUrl}/?demo=&agent=demo-impl-1`, { waitUntil: "domcontentloaded" });
+  const composer = page.locator("textarea").first();
+  await composer.waitFor({ timeout: 20000 });
+  const msg = page.locator(".tl.tl-assistant, .tl.tl-user").last();
+  await msg.waitFor({ timeout: 20000 });
+
+  // Focus composer so ContextMenuHost captures it as prevFocus on right-click.
+  await composer.click();
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TEXTAREA");
+
+  // 1. Item action opens the real Command Palette via setState (vs:open-overlay -> setMode("palette") -> <input autoFocus> after render).
+  await page.evaluate(() => {
+    const clip = navigator.clipboard ?? {};
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        ...clip,
+        writeText: () => {
+          window.dispatchEvent(new CustomEvent("vs:open-overlay", { detail: "palette" }));
+          return Promise.resolve();
+        },
+      },
+    });
+  });
+  await msg.scrollIntoViewIfNeeded();
+  await msg.click({ button: "right" });
+  const menu = page.locator('[data-testid="custom-context-menu"]');
+  await menu.waitFor({ timeout: 5000 });
+  await menu.getByRole("menuitem", { name: "Copy Agent ID", exact: true }).click();
+  const paletteInput = page.locator('[data-testid="command-palette-input"]');
+  await paletteInput.waitFor({ timeout: 5000 });
+  await page.waitForTimeout(150);
+
+  assert.equal(await menu.count(), 0, "menu closed after picking item");
+  const activePalette = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName ?? null,
+    testId: document.activeElement?.getAttribute("data-testid") ?? null,
+    inPalette: Boolean(document.activeElement?.closest('[data-testid="command-palette"]')),
+  }));
+  assert.equal(activePalette.testId, "command-palette-input", `async Command Palette input keeps focus (${JSON.stringify(activePalette)})`);
+  assert.equal(activePalette.inPalette, true, `focus ends inside Command Palette, not pulled back to composer/anchor (${JSON.stringify(activePalette)})`);
+  await page.keyboard.type("demo");
+  assert.equal(await paletteInput.inputValue(), "demo", "typing lands in the asynchronously focused palette input");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+
+  // 2. Item action moves focus to a newly mounted input in a post-commit effect/macrotask.
+  await composer.click();
+  await page.evaluate(() => {
+    const target = document.createElement("input");
+    target.id = "async-effect-input";
+    target.style.cssText = "position:fixed;right:10px;bottom:10px;width:160px;z-index:20";
+    document.body.appendChild(target);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: () => {
+          setTimeout(() => document.getElementById("async-effect-input")?.focus(), 0);
+          return Promise.resolve();
+        },
+      },
+    });
+  });
+  await msg.click({ button: "right" });
+  await menu.waitFor({ timeout: 5000 });
+  await menu.getByRole("menuitem", { name: "Copy Agent ID", exact: true }).click();
+  await page.waitForTimeout(150);
+
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "async-effect-input", "focus stays on the async-effect target (not pulled back to composer/anchor)");
+  await page.keyboard.type("ok");
+  assert.equal(await page.locator("#async-effect-input").inputValue(), "ok", "typing lands in the async-effect input");
+
+  assert.deepEqual(errs, []);
+  await context.close();
+});
