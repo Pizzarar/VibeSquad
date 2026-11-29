@@ -59,9 +59,11 @@ let lastCtxAnchor: unknown = null;
 export function rememberCtxAnchor(anchor: unknown): void {
   lastCtxAnchor = anchor ?? null;
 }
-/** Forget the remembered trigger (menu dismissed, or an item ran that opened no confirm). */
-export function clearCtxAnchor(): void {
+/** Forget the remembered trigger (menu dismissed, or an item ran that opened no confirm). Returns whether one was still pending (not consumed by a confirm). */
+export function clearCtxAnchor(): boolean {
+  const had = lastCtxAnchor !== null;
   lastCtxAnchor = null;
+  return had;
 }
 const usableTarget = (x: unknown): x is Focusable => {
   const t = x as { tagName?: string; isConnected?: boolean; focus?: unknown } | null | undefined;

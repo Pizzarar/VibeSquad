@@ -185,21 +185,77 @@ function ContextMenuHost() {
     (l) => (ctxListeners.add(l), () => void ctxListeners.delete(l)),
     () => ctxState,
   );
-  // Polish idea-1353: the element focused before the menu opened, so Escape/close can hand focus back (not <body>).
+  // Polish idea-1353 / idea-1356 (m10, m11): remember the element focused before the menu opened (including before a right-click
+  // mousedown blurred a textarea/input to <body> on a non-focusable target like a timeline message), so Escape and item picks hand focus back.
   const prevFocus = useRef<Element | null>(null);
+  const wasOpenRef = useRef(false);
+  const preRightClickFocus = useRef<Element | null>(null);
+  const inMenu = (el: Element | null) => Boolean(el?.closest?.('[data-testid="custom-context-menu"]'));
+  const meaningful = (el: Element | null): el is HTMLElement =>
+    el instanceof HTMLElement && el.isConnected && el !== document.body && el !== document.documentElement && !inMenu(el);
+  const restoreFocus = (anchor: Element | null | undefined = s?.anchor) => {
+    const a = document.activeElement;
+    if (a && a !== document.body && a !== document.documentElement && !inMenu(a)) return; // focus already lives elsewhere (e.g. a click target or moved by item action): leave it
+    if (meaningful(prevFocus.current)) {
+      prevFocus.current.focus({ preventScroll: true });
+      if (document.activeElement === prevFocus.current) return;
+    }
+    if (meaningful(anchor ?? null)) {
+      (anchor as HTMLElement).focus({ preventScroll: true });
+      if (document.activeElement === anchor) return;
+      // A right-clicked row (.boring-conv-line) is a plain div (focus() is a no-op): fall back to its own ⋯ button.
+      const rowBtn = (anchor as HTMLElement).querySelector?.<HTMLElement>(".boring-row-menu-btn");
+      if (rowBtn && rowBtn.isConnected) rowBtn.focus({ preventScroll: true });
+    }
+  };
+  useEffect(() => {
+    const isCtxDown = (e: MouseEvent) => e.button === 2 || (e.button === 0 && e.ctrlKey);
+    const onPointerDown = (e: PointerEvent) => {
+      if (isCtxDown(e)) {
+        const a = document.activeElement;
+        preRightClickFocus.current = meaningful(a) ? a : null;
+      } else {
+        preRightClickFocus.current = null;
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (isCtxDown(e)) {
+        if (!preRightClickFocus.current) {
+          const a = document.activeElement;
+          preRightClickFocus.current = meaningful(a) ? a : null;
+        }
+      } else {
+        preRightClickFocus.current = null;
+      }
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      const t = e.target as Element | null;
+      if (meaningful(t)) preRightClickFocus.current = null;
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("focusin", onFocusIn, true);
+    };
+  }, []);
   useEffect(() => {
     if (!s) {
+      wasOpenRef.current = false;
       prevFocus.current = null;
       return;
     }
-    const inMenu = (el: Element | null) => Boolean(el?.closest?.('[data-testid="custom-context-menu"]'));
-    if (!inMenu(document.activeElement)) prevFocus.current = document.activeElement; // first run only: later runs (submenu swap) start inside the menu
-    const restoreFocus = () => {
-      const a = document.activeElement;
-      if (a && a !== document.body && !inMenu(a)) return; // focus already lives elsewhere (e.g. a click target): leave it
-      const t = prevFocus.current instanceof HTMLElement && prevFocus.current.isConnected && prevFocus.current !== document.body ? prevFocus.current : s.anchor;
-      if (t instanceof HTMLElement) t.focus({ preventScroll: true });
-    };
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      prevFocus.current = meaningful(document.activeElement)
+        ? document.activeElement
+        : meaningful(preRightClickFocus.current)
+          ? preRightClickFocus.current
+          : null;
+      preRightClickFocus.current = null;
+    }
     const close = () => {
       setCtx(null);
       clearCtxAnchor(); // dismissed without an item: a later confirm must not return focus here
@@ -285,9 +341,12 @@ function ContextMenuHost() {
               setCtx({ ...s, items: it.submenu, kbd: true, pointer });
               return;
             }
+            const anchor = s.anchor;
             setCtx(null);
             it.run();
-            clearCtxAnchor(); // a confirm requested by the item captured the trigger synchronously inside run(); anything else must not keep it
+            // A confirm requested by the item captured the trigger synchronously inside run(); anything else must not keep it.
+            const confirmCaptured = Boolean(anchor) && !clearCtxAnchor();
+            if (!confirmCaptured) restoreFocus(anchor);
           }}
         >
           {it.submenu ? <><span>{it.label}</span><span className="ctx-sub-arrow" aria-hidden="true">▸</span></> : it.label}
