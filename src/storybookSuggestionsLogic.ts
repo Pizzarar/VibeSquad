@@ -7,7 +7,8 @@ import { csvUnsafe, entityTarget, formMark, targetKey, type Mark, type MarkState
 import { ROW_CLASSES, type ReviewRow, type RowClass } from "./storybookReview.ts";
 
 export type SuggestionSeverity = "high" | "med" | "low";
-export type SuggestionTag = "voice" | "lore" | "clarity" | "tone" | "typo" | "length" | "consistency";
+export type SuggestionTag = "voice" | "lore" | "clarity" | "tone" | "typo" | "length" | "consistency" | "balance";
+export type FlaggedGroupKey = SuggestionSeverity | "balance";
 
 export type SbSuggestion = {
   target: MarkTarget;
@@ -156,19 +157,167 @@ export function sortFlaggedRows(rows: ReviewRow[], byRowId: ReadonlyMap<string, 
   return indexed.map((x) => x.row);
 }
 
-export type FlaggedSeverityBlock = { severity: SuggestionSeverity; label: string; rows: ReviewRow[] };
+export type FlaggedCardItem = { row: ReviewRow; matched: MatchedSuggestion };
 
-/** Group sorted flagged rows into High / Medium / Low sections, preserving story-first order inside each severity. */
-export function groupFlaggedRows(rows: ReviewRow[], byRowId: ReadonlyMap<string, MatchedSuggestion>): FlaggedSeverityBlock[] {
-  const sorted = sortFlaggedRows(rows, byRowId);
-  const buckets: Record<SuggestionSeverity, ReviewRow[]> = { high: [], med: [], low: [] };
-  for (const r of sorted) {
-    const m = byRowId.get(r.id);
-    if (m) buckets[m.suggestion.severity].push(r);
+export type FlaggedCard =
+  | { kind: "row"; id: string; severity: SuggestionSeverity; clsRank: number; order: number; row: ReviewRow; matched: MatchedSuggestion }
+  | {
+      kind: "contract-group";
+      id: string;
+      severity: SuggestionSeverity;
+      clsRank: number;
+      order: number;
+      tags: SuggestionTag[];
+      templateText: string;
+      templateFile: string;
+      templateLine: string;
+      patternKey: string;
+      patternLabel: string;
+      summaryNote: string;
+      items: FlaggedCardItem[];
+    };
+
+export type FlaggedSeverityBlock = { severity: FlaggedGroupKey; label: string; rows: ReviewRow[]; cards: FlaggedCard[] };
+
+/** Classify a contract suggestion's note into a stable pattern key so repeated template-level advice collapses into one card. */
+export function contractNotePattern(s: Pick<SbSuggestion, "note" | "tags">): { key: string; label: string } {
+  const n = String(s.note ?? "").toLowerCase();
+  if (s.tags?.includes("balance")) return { key: "balance", label: "Balance" };
+  if (/\b(contradicts|conflicts with|does not fit|belongs to|reassign|not salvage|medic identity|medic role)\b/.test(n)) {
+    return { key: "trader-assignment", label: "Trader assignment" };
   }
-  return SEVERITY_ORDER
+  if (/\b(r4|scale|kill count|plausible|crew-sized)\b/.test(n)) return { key: "scale", label: "Kill-count scale" };
+  if (/\b(plural|awkward|double-collective|singularize)\b/.test(n)) return { key: "wording", label: "Template wording" };
+  if (/\b(duplicate|duplicates)\b/.test(n)) return { key: "duplicate", label: "Duplicate contract" };
+  if (/\b(requires|gate|gating)\b/.test(n)) return { key: "skill-gate", label: "Skill gate" };
+  const norm = n.replace(/\d+[-–]\d+|\d+/g, "#").replace(/\s+/g, " ").trim().slice(0, 80);
+  return { key: `note:${norm}`, label: "Repeated contract note" };
+}
+
+function buildCardsForPool(entries: { row: ReviewRow; matched: MatchedSuggestion; index: number }[]): FlaggedCard[] {
+  const cards: FlaggedCard[] = [];
+  const contractGroups = new Map<string, {
+    patternKey: string;
+    patternLabel: string;
+    firstIndex: number;
+    items: { row: ReviewRow; matched: MatchedSuggestion; index: number }[];
+  }>();
+
+  for (const e of entries) {
+    const s = e.matched.suggestion;
+    const isContractTemplate = e.row.kind === "contract" && Boolean(s.contract) && /ContractSystem\.gd$/i.test(s.target.file);
+    if (!isContractTemplate) {
+      cards.push({
+        kind: "row",
+        id: e.row.id,
+        severity: s.severity,
+        clsRank: CLASS_RANK[e.row.cls],
+        order: e.index,
+        row: e.row,
+        matched: e.matched,
+      });
+      continue;
+    }
+    const pat = contractNotePattern(s);
+    const gk = `${targetKey(s.target)}\u0000${pat.key}`;
+    let g = contractGroups.get(gk);
+    if (!g) {
+      g = { patternKey: pat.key, patternLabel: pat.label, firstIndex: e.index, items: [] };
+      contractGroups.set(gk, g);
+    }
+    g.items.push(e);
+  }
+
+  for (const [gk, g] of contractGroups) {
+    g.items.sort((a, b) =>
+      SEVERITY_RANK[a.matched.suggestion.severity] - SEVERITY_RANK[b.matched.suggestion.severity]
+      || a.index - b.index,
+    );
+    if (g.items.length === 1) {
+      const only = g.items[0];
+      cards.push({
+        kind: "row",
+        id: only.row.id,
+        severity: only.matched.suggestion.severity,
+        clsRank: CLASS_RANK[only.row.cls],
+        order: only.index,
+        row: only.row,
+        matched: only.matched,
+      });
+    } else {
+      const top = g.items[0].matched.suggestion;
+      const tags: SuggestionTag[] = [];
+      for (const it of g.items) {
+        for (const t of it.matched.suggestion.tags) if (!tags.includes(t)) tags.push(t);
+      }
+      cards.push({
+        kind: "contract-group",
+        id: `cg:${gk}`,
+        severity: top.severity,
+        clsRank: CLASS_RANK.contracts,
+        order: g.firstIndex,
+        tags,
+        templateText: top.target.seen,
+        templateFile: top.target.file,
+        templateLine: top.target.line,
+        patternKey: g.patternKey,
+        patternLabel: g.patternLabel,
+        summaryNote: top.note,
+        items: g.items.map(({ row, matched }) => ({ row, matched })),
+      });
+    }
+  }
+
+  cards.sort((a, b) =>
+    SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]
+    || a.clsRank - b.clsRank
+    || a.order - b.order,
+  );
+  return cards;
+}
+
+const cardRows = (cards: FlaggedCard[]): ReviewRow[] =>
+  cards.flatMap((c) => (c.kind === "row" ? [c.row] : c.items.map((it) => it.row)));
+
+/**
+ * Group flagged rows into High / Medium / Low sections, plus a trailing "Other → Balance" section for balance-tagged
+ * flags (never hidden). Contract flags sharing a ContractSystem.gd template line and note pattern collapse into one card.
+ */
+export function groupFlaggedRows(rows: ReviewRow[], byRowId: ReadonlyMap<string, MatchedSuggestion>): FlaggedSeverityBlock[] {
+  const normalEntries: { row: ReviewRow; matched: MatchedSuggestion; index: number }[] = [];
+  const balanceEntries: { row: ReviewRow; matched: MatchedSuggestion; index: number }[] = [];
+
+  rows.forEach((row, index) => {
+    const matched = byRowId.get(row.id);
+    if (!matched) return;
+    if (matched.suggestion.tags.includes("balance")) balanceEntries.push({ row, matched, index });
+    else normalEntries.push({ row, matched, index });
+  });
+
+  const normalCards = buildCardsForPool(normalEntries);
+  const buckets: Record<SuggestionSeverity, FlaggedCard[]> = { high: [], med: [], low: [] };
+  for (const c of normalCards) buckets[c.severity].push(c);
+
+  const blocks: FlaggedSeverityBlock[] = SEVERITY_ORDER
     .filter((sev) => buckets[sev].length > 0)
-    .map((sev) => ({ severity: sev, label: SEVERITY_LABEL[sev], rows: buckets[sev] }));
+    .map((sev) => ({
+      severity: sev,
+      label: SEVERITY_LABEL[sev],
+      rows: cardRows(buckets[sev]),
+      cards: buckets[sev],
+    }));
+
+  if (balanceEntries.length > 0) {
+    const balanceCards = buildCardsForPool(balanceEntries);
+    blocks.push({
+      severity: "balance",
+      label: "Other → Balance",
+      rows: cardRows(balanceCards),
+      cards: balanceCards,
+    });
+  }
+
+  return blocks;
 }
 
 /**
@@ -192,4 +341,20 @@ export function buildAdoptMark(
     action: mk.action,
     note: mk.note,
   };
+}
+
+/**
+ * HARD RULE: Adopt on a collapsed contract card writes ONE Note mark per contract through buildAdoptMark/formMark,
+ * once per contract target. Never writes a bare mark on the shared template line, never OK, never owner_rewrite.
+ */
+export function buildAdoptMarksForGroup(
+  items: { entity: SbEntity | null | undefined; suggestion: Pick<SbSuggestion, "note" | "contract"> }[],
+  lines: SbEntity[],
+): Mark[] {
+  const out: Mark[] = [];
+  for (const item of items) {
+    const mk = buildAdoptMark(item.entity, lines, item.suggestion);
+    if (mk && mk.contract) out.push(mk);
+  }
+  return out;
 }

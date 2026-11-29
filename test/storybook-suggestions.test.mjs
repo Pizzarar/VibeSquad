@@ -6,12 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import {
+  DISMISSED_MAX,
   dismissedPath,
   readDismissed,
   readSuggestions,
   suggestionsPath,
   updateDismissed,
   validateSuggestionsFile,
+  writeDismissed,
   writeSuggestions,
 } from "../server/storybook/suggestions.mjs";
 import { handleStorybookRoute } from "../server/storybook/api.mjs";
@@ -134,6 +136,25 @@ test("V13a server storage writes suggestions and dismissals atomically under <ho
     // Corrupt file on disk is ignored cleanly
     fs.writeFileSync(suggestionsPath("efi", { home }), "{bad json", "utf8");
     assert.equal(readSuggestions("efi", { home }), null);
+
+    // Dismissed list cap drops oldest entries (both custom max and default DISMISSED_MAX=5000)
+    assert.equal(DISMISSED_MAX, 5000);
+    writeDismissed("efi", ["a", "b", "c"], { home, max: 3 });
+    assert.deepEqual(updateDismissed("efi", "d", { home, max: 3 }), ["b", "c", "d"]);
+    // Re-dismissing an existing key refreshes its recency
+    assert.deepEqual(updateDismissed("efi", "b", { home, max: 3 }), ["c", "d", "b"]);
+    const many = Array.from({ length: DISMISSED_MAX + 5 }, (_, i) => `k-${i}`);
+    const capped = writeDismissed("efi", many, { home });
+    assert.equal(capped.length, DISMISSED_MAX);
+    assert.equal(capped[0], "k-5");
+    assert.equal(capped[capped.length - 1], `k-${DISMISSED_MAX + 4}`);
+
+    // Atomic write cleans up its .tmp file if rename fails
+    const dirCollision = path.join(home, "storybook", "badproj");
+    fs.mkdirSync(path.join(dirCollision, "suggestions.json"), { recursive: true });
+    assert.throws(() => writeSuggestions("badproj", validFile({ project: "badproj" }), { home }));
+    const leftovers = fs.readdirSync(dirCollision).filter((f) => f.endsWith(".tmp"));
+    assert.deepEqual(leftovers, [], "failed atomic write must not leave .tmp files behind");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -162,21 +183,58 @@ test("V13a HTTP routes: GET/POST suggestions, POST dismiss, role & allowlist gat
     r = mockRes();
     handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
       ...deps,
-      caller: { kind: "agent", id: "rn-w1", role: "worker", overlord: false },
+      caller: { kind: "agent", id: "rn-w1", role: "worker", team: "efi", overlord: false },
     });
     out = await r.finished;
     assert.equal(out.status, 403);
 
-    // Lead agent accepted 200 on POST /suggestions
+    // Lead agent of another team refused 403 on POST /suggestions (team binding)
     r = mockRes();
     handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
       ...deps,
-      caller: { kind: "agent", id: "rn-lead", role: "lead", overlord: false },
+      caller: { kind: "agent", id: "rn-other-lead", role: "lead", team: "vibesquad", overlord: false },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 403);
+    assert.match(out.body.error, /Squad "vibesquad", not "efi"/);
+
+    // Overlord of another team refused 403 on POST /suggestions (no cross-Squad write grant)
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-overlord", role: "lead", team: "vibesquad", overlord: true },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 403);
+
+    // Agent with no team refused 403 on POST /suggestions
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-orphan", role: "lead", overlord: false },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 403);
+
+    // Lead agent of matching team accepted 200 on POST /suggestions
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-lead", role: "lead", team: "efi", overlord: false },
     });
     out = await r.finished;
     assert.equal(out.status, 200);
     assert.equal(out.body.ok, true);
     assert.equal(out.body.count, 1);
+
+    // Buddy of matching team (case-insensitive) accepted 200 on POST /suggestions
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-buddy", role: "brainstorm", team: "EFI", overlord: false },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 200);
 
     // Bad payload rejected 400
     r = mockRes();
@@ -348,4 +406,96 @@ test("V13a regression: buildAdoptMark always sends action redo + note, never ok/
   assert.equal("owner_rewrite" in contractMark, false);
   assert.notEqual(contractMark.action, "ok");
   assert.notEqual(contractMark.action, "edit");
+});
+
+test("V13a Sto4 (A): contract flags on same ContractSystem.gd line + note pattern collapse into one card; Adopt writes N per-contract Note marks", () => {
+  const tplLine = {
+    kind: "line", id: "l-kill-tpl", display: "Eliminate template", links: [],
+    data: { origin: "csv", id: "contract_title", file: "systems/ContractSystem.gd", data_path: "", where_seen: "contract_title", line: "782", current_text: "Eliminate %d × %s for %s", text: "Eliminate %d × %s for %s", status: "DRAFT" },
+  };
+  const c1 = { kind: "contract", id: "k_doc_exo_trooper", display: "Eliminate Heavy Trooper", links: [], data: { type: "kill", trader: "doc", rendered: { title: "Eliminate 37-73 × Heavy Trooper for Doc", detail: "Kill." } } };
+  const c2 = { kind: "contract", id: "k_doc_boilerman", display: "Eliminate Boilerman", links: [], data: { type: "kill", trader: "doc", rendered: { title: "Eliminate 20-40 × Boilerman for Doc", detail: "Kill." } } };
+  const c3 = { kind: "contract", id: "k_doc_tank_diver", display: "Eliminate Tank Diver", links: [], data: { type: "kill", trader: "doc", rendered: { title: "Eliminate 20-40 × Tank Diver for Doc", detail: "Kill." } } };
+  const cScale = { kind: "contract", id: "k_popper_scav", display: "Eliminate Scav", links: [], data: { type: "kill", trader: "popper", rendered: { title: "Eliminate 150-302 × Scav for Popper", detail: "Kill." } } };
+  const entities = [tplLine, c1, c2, c3, cScale];
+  const idx = L.indexEntities(entities);
+  const lines = M.allLines(idx);
+  const rows = R.buildReviewRows(entities, idx, []);
+  const tplTarget = M.lineTarget(tplLine);
+
+  const payload = {
+    exists: true, version: 1, project: "efi", efiSha: "abcdef12", judge: "gemini-4-neon", createdAt: "2026-11-29T21:00:00Z", rubric: [], dismissed: [],
+    suggestions: [
+      { target: tplTarget, contract: "k_doc_exo_trooper", severity: "high", tags: ["lore", "voice"], note: "Doc issuing a Heavy Trooper kill contract contradicts her back-alley medic identity. Reassign to Broker." },
+      { target: tplTarget, contract: "k_doc_boilerman", severity: "med", tags: ["lore", "voice"], note: "Doc issuing a Boilerman kill contract contradicts her back-alley medic identity. Reassign to Mechanic." },
+      { target: tplTarget, contract: "k_doc_tank_diver", severity: "med", tags: ["lore", "voice"], note: "Doc issuing a Tank Diver kill contract contradicts her back-alley medic identity. Reassign to Builder." },
+      { target: tplTarget, contract: "k_popper_scav", severity: "high", tags: ["lore", "clarity"], note: "150-302 Scavs breaks QUEST_AUDIT R4 scale sense. Lower the count." },
+    ],
+  };
+
+  const sum = S.matchSuggestions(payload, rows, idx, lines, (e) => M.markState(e, lines, new Map(), true));
+  assert.equal(sum.openCount, 4);
+
+  const blocks = S.groupFlaggedRows(rows, sum.byRowId);
+  assert.equal(blocks.length, 1, "all 4 flags land in High (collapsed card takes highest severity)");
+  assert.equal(blocks[0].severity, "high");
+  assert.equal(blocks[0].cards.length, 2, "3 matching contracts collapse into 1 card + 1 singleton scale card");
+
+  const collapsed = blocks[0].cards.find((c) => c.kind === "contract-group");
+  assert.ok(collapsed, "expected a collapsed contract-group card");
+  assert.equal(collapsed.items.length, 3);
+  assert.deepEqual(collapsed.items.map((it) => it.row.entityId), ["k_doc_exo_trooper", "k_doc_boilerman", "k_doc_tank_diver"]);
+
+  // HARD RULE: Adopt on collapsed card writes N Note marks with per-contract targets (never bare template, never OK, never rewrite)
+  const marks = S.buildAdoptMarksForGroup(
+    collapsed.items.map(({ row, matched }) => ({ entity: idx.get(row.kind, row.entityId), suggestion: matched.suggestion })),
+    lines,
+  );
+  assert.equal(marks.length, 3, "N contracts must produce N Note marks");
+  assert.deepEqual(marks.map((m) => m.contract), ["k_doc_exo_trooper", "k_doc_boilerman", "k_doc_tank_diver"]);
+  for (let i = 0; i < marks.length; i++) {
+    assert.equal(marks[i].action, "redo");
+    assert.equal(marks[i].note, collapsed.items[i].matched.suggestion.note);
+    assert.equal(Boolean(marks[i].contract), true, "must always target a specific contract, never bare template");
+    assert.equal("rewrite" in marks[i], false);
+    assert.equal("owner_rewrite" in marks[i], false);
+    assert.equal("text" in marks[i], false);
+  }
+  // Passing the shared template line itself never emits a bare template mark
+  assert.deepEqual(S.buildAdoptMarksForGroup([{ entity: tplLine, suggestion: { note: "Bare template note" } }], lines), []);
+});
+
+test("V13a Sto4 (C): balance tag accepted by validator and grouped under 'Other → Balance' (not hidden)", () => {
+  const f = validFile();
+  f.suggestions[0].tags = ["balance"];
+  const v = validateSuggestionsFile(f, { expectedProject: "efi" });
+  assert.equal(v.ok, true);
+  assert.deepEqual(v.data.suggestions[0].tags, ["balance"]);
+
+  const storyLine = {
+    kind: "line", id: "l-story", display: "Story line", links: [],
+    data: { origin: "csv", rowClass: "story", file: "data/questlines.json", data_path: '["q",1,"story"]', where_seen: "quests", line: "10", current_text: "Bring thirty casings.", text: "Bring thirty casings.", status: "DRAFT" },
+  };
+  const balLine = {
+    kind: "line", id: "l-bal", display: "Balance line", links: [],
+    data: { origin: "csv", rowClass: "story", file: "data/questlines.json", data_path: '["q",2,"story"]', where_seen: "quests", line: "20", current_text: "Kill 300 scavs.", text: "Kill 300 scavs.", status: "DRAFT" },
+  };
+  const entities = [storyLine, balLine];
+  const idx = L.indexEntities(entities);
+  const lines = M.allLines(idx);
+  const rows = R.buildReviewRows(entities, idx, []);
+  const payload = {
+    exists: true, version: 1, project: "efi", efiSha: "abcdef12", judge: "gemini-4-neon", createdAt: "2026-11-29T21:00:00Z", rubric: [], dismissed: [],
+    suggestions: [
+      { target: M.lineTarget(storyLine), severity: "high", tags: ["voice"], note: "Voice issue." },
+      { target: M.lineTarget(balLine), severity: "high", tags: ["balance"], note: "Kill count is balance-tuned." },
+    ],
+  };
+  const sum = S.matchSuggestions(payload, rows, idx, lines, (e) => M.markState(e, lines, new Map(), true));
+  assert.equal(sum.openCount, 2, "balance-tagged flag is not hidden");
+  const blocks = S.groupFlaggedRows(rows, sum.byRowId);
+  assert.deepEqual(blocks.map((b) => ({ severity: b.severity, label: b.label, ids: b.rows.map((r) => r.entityId) })), [
+    { severity: "high", label: "High", ids: ["l-story"] },
+    { severity: "balance", label: "Other → Balance", ids: ["l-bal"] },
+  ]);
 });

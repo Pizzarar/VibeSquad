@@ -137,11 +137,20 @@ export function MarkButtons({ e, m }: { e: SbEntity | null | undefined; m: Marks
           {siblingOkHint(st)}
         </span>
       ) : null}
-      {st.kind !== "none" && (
-        <span className={`sb-mark-state sb-mark-${st.kind}`} data-testid="sb-mark-state" title={st.contractNote || st.note || st.rewrite || markLabel(st)}>
-          {markLabel(st)}{(st.contractNote || st.note) ? `: ${st.contractNote || st.note}` : ""}
-        </span>
-      )}
+      {st.kind !== "none" && (() => {
+        const noteText = st.contractNote || st.note;
+        const fullText = `${markLabel(st)}${noteText ? `: ${noteText}` : ""}`;
+        const isLongNote = Boolean(noteText) && fullText.length > 36;
+        return (
+          <span
+            className={`sb-mark-state sb-mark-${st.kind}${isLongNote ? " sb-mark-note-long" : ""}`}
+            data-testid="sb-mark-state"
+            title={noteText || st.rewrite || markLabel(st)}
+          >
+            {fullText}
+          </span>
+        );
+      })()}
       <span className="sb-mark-btns">
         <button type="button" className={`sb-mbtn sb-mbtn-ok${busyAction === "ok" ? " sb-mbtn-busy" : ""}`} data-mark-key="1" aria-pressed={st.kind === "ok"} aria-busy={busyAction === "ok" || undefined} disabled={disabled} title={errBlocked ? errTip : hit.contract ? "OK the shared contract title template (key 1)" : drafted && st.kind === "none" ? "OK: approves the drafted rewrite (key 1)" : "OK (key 1)"} onClick={() => void send({ action: "ok" })}>{busyAction === "ok" ? "OK…" : "OK"}</button>
         <button type="button" className={`sb-mbtn sb-mbtn-redo${busyAction === "redo" ? " sb-mbtn-busy" : ""}`} data-mark-key="2" aria-pressed={st.kind === "redo"} aria-expanded={open === "redo"} aria-busy={busyAction === "redo" || undefined} disabled={disabled} title={errBlocked ? errTip : "Redo with a note (key 2)"} onClick={() => start("redo")}>Redo</button>

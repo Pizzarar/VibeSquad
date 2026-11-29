@@ -9,12 +9,13 @@ import { dataHome } from "./git-read.mjs";
 
 export const SUGGESTIONS_VERSION = 1;
 export const SUGGESTION_SEVERITIES = Object.freeze(["high", "med", "low"]);
-export const SUGGESTION_TAGS = Object.freeze(["voice", "lore", "clarity", "tone", "typo", "length", "consistency"]);
+export const SUGGESTION_TAGS = Object.freeze(["voice", "lore", "clarity", "tone", "typo", "length", "consistency", "balance"]);
 const SEVERITY_SET = new Set(SUGGESTION_SEVERITIES);
 const TAG_SET = new Set(SUGGESTION_TAGS);
 const FORBIDDEN_FIELDS = Object.freeze(["rewrite", "owner_rewrite", "action", "ok", "verdict"]);
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const NOTE_MAX_LEN = 240;
+export const DISMISSED_MAX = 5000;
 
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const safeProject = (project) => String(project ?? "").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_");
@@ -122,8 +123,16 @@ export function validateSuggestionsFile(raw, { expectedProject } = {}) {
 function writeAtomicJson(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, filePath);
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, filePath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    }
+  }
   return filePath;
 }
 
@@ -166,12 +175,14 @@ export function readDismissed(project, opts = {}) {
 }
 
 export function writeDismissed(project, keys, opts = {}) {
-  const clean = [...new Set((Array.isArray(keys) ? keys : []).filter((k) => typeof k === "string" && k.length > 0))];
+  let clean = [...new Set((Array.isArray(keys) ? keys : []).filter((k) => typeof k === "string" && k.length > 0))];
+  const cap = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : DISMISSED_MAX;
+  if (clean.length > cap) clean = clean.slice(clean.length - cap);
   writeAtomicJson(dismissedPath(project, opts), { version: 1, dismissed: clean });
   return clean;
 }
 
-export function updateDismissed(project, key, { undo = false, home } = {}) {
+export function updateDismissed(project, key, { undo = false, home, max } = {}) {
   if (typeof key !== "string" || !key.length || key.length > 4096) {
     const err = new Error("key must be a non-empty string");
     err.status = 400;
@@ -179,6 +190,9 @@ export function updateDismissed(project, key, { undo = false, home } = {}) {
   }
   const cur = new Set(readDismissed(project, { home }));
   if (undo) cur.delete(key);
-  else cur.add(key);
-  return writeDismissed(project, [...cur], { home });
+  else {
+    cur.delete(key);
+    cur.add(key);
+  }
+  return writeDismissed(project, [...cur], { home, max });
 }

@@ -256,8 +256,17 @@ function handleSuggestionsRoute(req, res, project, isDismiss, deps) {
       const dismissed = updateDismissed(key, body?.key, { undo: Boolean(body?.undo), ...storeOpts });
       return sendJson(res, 200, { ok: true, dismissed });
     }
-    if (caller?.kind === "agent" && caller.role !== "lead" && caller.role !== "brainstorm" && !caller.overlord) {
-      throw new StorybookError(403, `agent ${caller.id} (${caller.role}) may not import storybook suggestions (lead or Buddy only)`);
+    if (caller?.kind === "agent") {
+      if (caller.role !== "lead" && caller.role !== "brainstorm" && !caller.overlord) {
+        throw new StorybookError(403, `agent ${caller.id} (${caller.role}) may not import storybook suggestions (lead or Buddy only)`);
+      }
+      const ownTeam = String(caller.team ?? "").trim().toLowerCase();
+      if (!ownTeam) {
+        throw new StorybookError(403, `storybook suggestions: ${caller.id} has no Squad; an agent writes only its own Squad's suggestions`);
+      }
+      if (ownTeam !== key) {
+        throw new StorybookError(403, `storybook suggestions: ${caller.id} is in Squad "${ownTeam}", not "${key}"; an agent writes only its own Squad's suggestions`);
+      }
     }
     const body = await readJsonBody(req, MARKS_BODY_MAX);
     const { data } = writeSuggestions(key, body, storeOpts);

@@ -27,7 +27,7 @@ import { applyLiveMarks, liveLineBucket, type ProgressAreaId, type ProgressTextB
 import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { hasSessionError } from "./storybookMarksLogic";
-import { buildAdoptMark, matchSuggestions, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
+import { buildAdoptMark, buildAdoptMarksForGroup, matchSuggestions, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -757,12 +757,20 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
     if (!mk) return false;
     return marks.mark([mk]);
   }, [rowEntity, marks]);
-  const dismissSuggestion = useCallback(async (matched: MatchedSuggestion) => {
+  const adoptSuggestionGroup = useCallback(async (groupItems: FlaggedCardItem[]) => {
+    const batch = buildAdoptMarksForGroup(
+      groupItems.map(({ row, matched }) => ({ entity: rowEntity(row), suggestion: matched.suggestion })),
+      marks.lines,
+    );
+    if (!batch.length) return false;
+    return marks.mark(batch);
+  }, [rowEntity, marks]);
+  const dismissSuggestion = useCallback(async (matched: MatchedSuggestion, undo = false) => {
     try {
       const r = await call(`${api(projectId)}/suggestions/dismiss`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ key: matched.key }),
+        body: JSON.stringify({ key: matched.key, ...(undo ? { undo: true } : {}) }),
       });
       if (r.status === 200 && Array.isArray(r.body?.dismissed)) {
         setSuggestionsPayload((prev) => (prev ? { ...prev, dismissed: r.body.dismissed } : prev));
@@ -771,10 +779,11 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
       if (r.body?.error) setNotice(String(r.body.error));
       return false;
     } catch (e) {
-      setNotice(`Dismiss failed: ${e instanceof Error ? e.message : String(e)}`);
+      setNotice(`${undo ? "Undo dismiss" : "Dismiss"} failed: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
   }, [projectId]);
+  const undoDismissSuggestion = useCallback((matched: MatchedSuggestion) => dismissSuggestion(matched, true), [dismissSuggestion]);
   const mineTest = useCallback((r: { kind: string; entityId: string }) => r.kind === "line" && marks.stateOf(rowEntity(r)).kind !== "none", [marks, rowEntity]);
   const rowStatusBucket = useCallback((r: { kind: string; entityId: string; status: string | null }): ProgressTextBucket | null => {
     if (r.kind !== "line") return null;
@@ -977,7 +986,7 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
             {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
             {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
               progress={liveProgress} rowStatusBucket={rowStatusBucket}
-              suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onDismissSuggestion={dismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
+              suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onAdoptSuggestionGroup={adoptSuggestionGroup} onDismissSuggestion={dismissSuggestion} onUndoDismissSuggestion={undoDismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
               header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
               renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
             {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}

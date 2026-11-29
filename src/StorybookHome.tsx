@@ -83,6 +83,13 @@ export function StorybookHome({ snap, items, onTab, onFindings, onSignal, change
         </div>
         {changes && <ChangesCard ch={changes} onOpen={onChanges} onMarkSeen={onMarkSeen} busy={seenBusy} error={seenError} hasReviewSession={hasReviewSession} />}
         <div className="sb-buckets">
+          {BUCKETS.slice(0, 1).map((b) => (
+            <button key={b} type="button" className={`sb-bucket sb-bucket-${b}${scopes[b] === 0 ? " sb-bucket-zero" : ""}`} data-testid={`sb-bucket-${b}`} onClick={() => onFindings(b)}>
+              <span className="sb-bucket-n">{scopes[b]}</span>
+              <span className="sb-bucket-name">{FINDING_SCOPE_LABEL[b]}</span>
+              <span className="sb-bucket-help">{FINDING_SCOPE_HELP[b]}</span>
+            </button>
+          ))}
           {suggestions?.exists && onFlagged && (
             <button
               type="button"
@@ -100,7 +107,7 @@ export function StorybookHome({ snap, items, onTab, onFindings, onSignal, change
               </span>
             </button>
           )}
-          {BUCKETS.map((b) => (
+          {BUCKETS.slice(1).map((b) => (
             <button key={b} type="button" className={`sb-bucket sb-bucket-${b}${scopes[b] === 0 ? " sb-bucket-zero" : ""}`} data-testid={`sb-bucket-${b}`} onClick={() => onFindings(b)}>
               <span className="sb-bucket-n">{scopes[b]}</span>
               <span className="sb-bucket-name">{FINDING_SCOPE_LABEL[b]}</span>
