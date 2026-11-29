@@ -237,8 +237,12 @@ export function crunchPaletteItems(squads: { id: string; name: string; on: boole
  */
 export function crunchLanePaletteItems(
   team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; aliases?: string[]; hub?: boolean; hidden?: boolean; dynamic?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
+  query?: string,
 ): CrunchPaletteItem[] {
   if (!team) return [];
+  // Polish m3: a bare "crunch" must not list every lane; rows appear once the query names a lane (name/alias/@code) or says "lane".
+  // query === undefined keeps the unfiltered list (empty-palette browse, callers that filter themselves).
+  const qn = query === undefined ? null : query.toLowerCase().replace(/@/g, "").trim();
   const squadOn = team.vibeMode === true;
   const allLanes = team.lanes ?? [];
   const hasExplicitHub = allLanes.some((l) => l.hub === true);
@@ -263,6 +267,14 @@ export function crunchLanePaletteItems(
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
+    })
+    .filter((l) => {
+      if (qn === null || qn === "") return true;
+      if (/\blane/.test(qn)) return true;
+      const toks = qn.split(/\s+/).filter((t) => t && !["crunch", "mode", "on", "off", "inherit", "auto", "pilot"].includes(t));
+      if (!toks.length) return false;
+      const names = [l.id, l.name, l.code, ...(l.aliases ?? [])].map((x) => String(x ?? "").toLowerCase().replace(/@/g, ""));
+      return toks.some((t) => names.some((n) => n.includes(t)));
     })
     .map<CrunchPaletteItem>((l) => {
       const cur = typeof l.crunch === "boolean" ? l.crunch : undefined;

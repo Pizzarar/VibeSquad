@@ -2486,19 +2486,19 @@ test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY wh
   assert.equal(byId(t, "boring-lane-crunch-ui"), null);
   const bugMark = byId(t, "boring-lane-crunch-_bugs");
   assert.ok(bugMark, "@bug shows crunch mark when crunching alone");
-  assert.equal(bugMark.props.children, "On");
+  assert.match(JSON.stringify(bugMark.props.children), /boring-lane-crunch-glyph[\s\S]*"On"/);
   assert.equal(bugMark.props["aria-label"], "Crunch on");
   assert.match(bugMark.props.title, /^Crunch on for this lane/);
-  assert.equal(bugMark.props.className, "boring-lane-crunch on");
+  assert.equal(bugMark.props.className, "boring-lane-crunch on mini");
   // Squad on + ade Off + @bug On -> only ade differs (compact "Off" mark); @bug matches Squad (no mark)
   reset();
   t = withDesk(mkView(true, false, true));
   const adeMark = byId(t, "boring-lane-crunch-ade");
   assert.ok(adeMark, "ade shows Crunch off when Squad is on");
-  assert.equal(adeMark.props.children, "Off");
+  assert.match(JSON.stringify(adeMark.props.children), /boring-lane-crunch-glyph[\s\S]*"Off"/);
   assert.equal(adeMark.props["aria-label"], "Crunch off");
   assert.match(adeMark.props.title, /^Crunch off for this lane/);
-  assert.equal(adeMark.props.className, "boring-lane-crunch off");
+  assert.equal(adeMark.props.className, "boring-lane-crunch off mini");
   assert.equal(byId(t, "boring-lane-crunch-ui"), null);
   assert.equal(byId(t, "boring-lane-crunch-_bugs"), null);
 });
