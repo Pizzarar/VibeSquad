@@ -1585,6 +1585,18 @@ html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn { paddi
   html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn { padding: 0 12px; }
   html[data-vibe="boring"] .boring-composer-staged { order: 5; }
 }
+/* PLAN_LANE_CRUNCH L2: small sidebar mark only when a lane's effective Crunch differs from the Squad value (colour, never opacity). */
+html[data-vibe="boring"] .boring-lane-crunch { flex: 0 0 auto; padding: 1px 5px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 1.3; white-space: nowrap; opacity: 1; }
+html[data-vibe="boring"] .boring-lane-crunch.on { color: var(--text); background: color-mix(in srgb, var(--accent) 22%, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--accent); }
+html[data-vibe="boring"] .boring-lane-crunch.off { color: var(--muted); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
+html[data-vibe="boring"] .boring-lane-crunch.mini { display: inline-flex; align-items: center; gap: 3px; }
+html[data-vibe="boring"] .boring-lane-crunch-glyph { flex: 0 0 auto; display: block; }
+/* Polish idea-1352 (m5/n4): narrow sidebars show only the ~10px bolt glyph (name keeps its width); wide ones keep glyph + word. */
+html[data-vibe="boring"] .boring-sidebar { container-type: inline-size; container-name: boring-sidebar; }
+@container boring-sidebar (max-width: 340px) {
+  html[data-vibe="boring"] .boring-lane-crunch.mini { padding: 2px; gap: 0; }
+  html[data-vibe="boring"] .boring-lane-crunch.mini .boring-lane-crunch-word { display: none; }
+}
 /* B18a/c visual (@bor) */
 html[data-vibe="boring"] .boring-project-tree { padding-bottom: 24px; -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); }
 html[data-vibe="boring"] .boring-sidebar-footer { border-top: 1px solid var(--border); background: var(--surface-0); }
@@ -1645,18 +1657,6 @@ html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunc
 html[data-vibe="boring"] .btn.phone-crunch-btn.on { color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--surface-2)); box-shadow: inset 3px 0 0 var(--accent); }
 html[data-vibe="boring"] .btn.phone-crunch-btn[data-failed] { color: var(--st-err, var(--text)); border-color: var(--st-err, var(--border)); }
 html[data-vibe="boring"] .btn.phone-crunch-btn:disabled { color: var(--muted); }
-/* PLAN_LANE_CRUNCH L2: small sidebar mark only when a lane's effective Crunch differs from the Squad value (colour, never opacity). */
-html[data-vibe="boring"] .boring-lane-crunch { flex: 0 0 auto; padding: 1px 5px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 1.3; white-space: nowrap; opacity: 1; }
-html[data-vibe="boring"] .boring-lane-crunch.on { color: var(--text); background: color-mix(in srgb, var(--accent) 22%, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--accent); }
-html[data-vibe="boring"] .boring-lane-crunch.off { color: var(--muted); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
-html[data-vibe="boring"] .boring-lane-crunch.mini { display: inline-flex; align-items: center; gap: 3px; }
-html[data-vibe="boring"] .boring-lane-crunch-glyph { flex: 0 0 auto; display: block; }
-/* Polish idea-1352 (m5/n4): narrow sidebars show only the ~10px bolt glyph (name keeps its width); wide ones keep glyph + word. */
-html[data-vibe="boring"] .boring-sidebar { container-type: inline-size; container-name: boring-sidebar; }
-@container boring-sidebar (max-width: 340px) {
-  html[data-vibe="boring"] .boring-lane-crunch.mini { padding: 2px; gap: 0; }
-  html[data-vibe="boring"] .boring-lane-crunch.mini .boring-lane-crunch-word { display: none; }
-}
 
 /* --- @bug idea-945/985 overlap fixes (own section): flex children keep their content height; breadcrumb ellipsizes ancestors first --- */
 html[data-vibe="boring"] .boring-ctx-list > * { flex-shrink: 0; }
