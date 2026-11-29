@@ -1,0 +1,273 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { transformSync } from "rolldown/utils";
+import {
+  createCrunchSetter,
+  createLaneCrunchSetter,
+  createTeamWriteQueue,
+  crunchLanePaletteItems,
+  crunchOverrideCount,
+  crunchOverrideSuffix,
+  effectiveCrunch,
+  laneCrunchDiffers,
+  laneCrunchState,
+  nextLaneCrunch,
+  patchLaneCrunch,
+} from "../src/crunchMode.ts";
+import { mergeTeams } from "../src/teamsMerge.ts";
+
+const ROOT = resolve(import.meta.dirname, "..");
+
+test("effectiveCrunch truth table: lane unset/on/off × Squad off/on, plus aliases and removed lanes", () => {
+  const mk = (vibeMode, crunch, extra = {}) => ({
+    id: "vs",
+    vibeMode,
+    lanes: [{ id: "bug-chaser", name: "Bug Chaser", aliases: ["bug"], ...(crunch === undefined ? {} : { crunch }), ...extra }],
+  });
+  // 6-cell table: effective = lane.crunch ?? team.vibeMode === true
+  assert.equal(effectiveCrunch(mk(false, undefined), "bug-chaser"), false, "unset + Squad off -> off");
+  assert.equal(effectiveCrunch(mk(true, undefined), "bug-chaser"), true, "unset + Squad on -> on");
+  assert.equal(effectiveCrunch(mk(false, true), "bug-chaser"), true, "On + Squad off -> on (@bug alone)");
+  assert.equal(effectiveCrunch(mk(true, true), "bug-chaser"), true, "On + Squad on -> on");
+  assert.equal(effectiveCrunch(mk(false, false), "bug-chaser"), false, "Off + Squad off -> off");
+  assert.equal(effectiveCrunch(mk(true, false), "bug-chaser"), false, "Off + Squad on -> off (lane override wins)");
+
+  // Missing vibeMode on team = off
+  assert.equal(effectiveCrunch(mk(undefined, undefined), "bug-chaser"), false);
+  assert.equal(effectiveCrunch(mk(undefined, true), "bug-chaser"), true);
+
+  // Alias + case-insensitive lookup
+  assert.equal(effectiveCrunch(mk(false, true), "bug"), true);
+  assert.equal(effectiveCrunch(mk(false, true), "BUG-CHASER"), true);
+
+  // Unknown lane or omitted laneId inherits Squad
+  assert.equal(effectiveCrunch(mk(true, false), "other-lane"), true);
+  assert.equal(effectiveCrunch(mk(true, false), undefined), true);
+  assert.equal(effectiveCrunch(null, "bug-chaser"), false);
+
+  // Removed lane is ignored (inherits Squad)
+  assert.equal(effectiveCrunch(mk(false, true, { state: "removed" }), "bug-chaser"), false);
+  assert.equal(laneCrunchState(mk(false, undefined), "bug-chaser"), "inherit");
+  assert.equal(laneCrunchState(mk(false, true), "bug-chaser"), "on");
+  assert.equal(laneCrunchState(mk(true, false), "bug-chaser"), "off");
+});
+
+test("laneCrunchDiffers: sidebar row mark appears ONLY when effective differs from Squad", () => {
+  const mk = (vibeMode, crunch) => ({
+    id: "vs",
+    vibeMode,
+    lanes: [{ id: "ui-bois", name: "UI Bois", ...(crunch === undefined ? {} : { crunch }) }],
+  });
+  assert.equal(laneCrunchDiffers(mk(false, undefined), "ui-bois"), false, "Squad off + Inherit");
+  assert.equal(laneCrunchDiffers(mk(false, false), "ui-bois"), false, "Squad off + explicit Off (same effective)");
+  assert.equal(laneCrunchDiffers(mk(false, true), "ui-bois"), true, "Squad off + On -> differs");
+  assert.equal(laneCrunchDiffers(mk(true, undefined), "ui-bois"), false, "Squad on + Inherit");
+  assert.equal(laneCrunchDiffers(mk(true, true), "ui-bois"), false, "Squad on + explicit On (same effective)");
+  assert.equal(laneCrunchDiffers(mk(true, false), "ui-bois"), true, "Squad on + Off -> differs");
+});
+
+test("crunchOverrideCount + CrunchToggle topbar label and tooltip include override count only when explicit flags exist", async () => {
+  const mk = (lanes) => ({ id: "vs", name: "VibeSquad", vibeMode: false, lanes });
+  assert.equal(crunchOverrideCount(mk([{ id: "a" }, { id: "b" }])), 0);
+  assert.equal(crunchOverrideSuffix(0), "");
+  assert.equal(crunchOverrideCount(mk([{ id: "bug", crunch: true }, { id: "ui" }])), 1);
+  assert.equal(crunchOverrideSuffix(1), "(1 lane overrides)");
+  assert.equal(crunchOverrideCount(mk([{ id: "bug", crunch: true }, { id: "ui", crunch: false }, { id: "old", crunch: true, state: "removed" }])), 2);
+  assert.equal(crunchOverrideSuffix(2), "(2 lanes override)");
+
+  // Render real <CrunchToggle> across 0, 1, and 2 overrides
+  const reactUrl = import.meta.resolve("react");
+  let mockTeam = { id: "vs", name: "VibeSquad", vibeMode: false, lanes: [{ id: "bug" }, { id: "ui" }] };
+  globalThis.__ctMock = { getTeams: () => [mockTeam] };
+  const hooksData = `data:text/javascript;base64,${Buffer.from(
+    `export * from ${JSON.stringify(reactUrl)};
+export const useState = (i) => [typeof i === "function" ? i() : i, () => {}];
+export const useRef = (i) => ({ current: i });
+export const useEffect = () => {};
+export const useCallback = (fn) => fn;`,
+  ).toString("base64")}`;
+  const teamsData = `data:text/javascript;base64,${Buffer.from(
+    `export const getTeams = () => globalThis.__ctMock.getTeams();
+export const useTeams = () => globalThis.__ctMock.getTeams();
+export const saveTeams = async () => ({ disk: true });
+export const resetTeamsToDisk = () => {};`,
+  ).toString("base64")}`;
+  const cmUrl = new URL("../src/crunchMode.ts", import.meta.url).href;
+  const ctCode = transformSync("CrunchToggle.tsx", readFileSync(resolve(ROOT, "src/CrunchToggle.tsx"), "utf8"), {
+    lang: "tsx",
+    jsx: { runtime: "classic" },
+  })
+    .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
+    .replace(/from "react"/, `from ${JSON.stringify(hooksData)}`)
+    .replace(/from "\.\/crunchMode"/, `from ${JSON.stringify(cmUrl)}`)
+    .replace(/from "\.\/teams"/, `from ${JSON.stringify(teamsData)}`);
+  const { CrunchToggle } = await import(`data:text/javascript;base64,${Buffer.from(ctCode).toString("base64")}`);
+
+  let el = CrunchToggle({ teamId: "vs", variant: "boring" });
+  assert.equal(el.props.children, "Crunch all lanes off");
+  assert.match(el.props.title, /^Crunch all lanes: Lanes act on their leans/);
+
+  mockTeam = { id: "vs", name: "VibeSquad", vibeMode: false, lanes: [{ id: "bug", crunch: true }, { id: "ui" }] };
+  el = CrunchToggle({ teamId: "vs", variant: "boring" });
+  assert.equal(el.props.children, "Crunch all lanes off (1 lane overrides)");
+  assert.match(el.props.title, /^Crunch all lanes \(1 lane overrides\): /);
+
+  mockTeam = { id: "vs", name: "VibeSquad", vibeMode: true, lanes: [{ id: "bug", crunch: true }, { id: "ui", crunch: false }] };
+  el = CrunchToggle({ teamId: "vs", variant: "boring" });
+  assert.equal(el.props.children, "Crunch all lanes on (2 lanes override)");
+  assert.match(el.props.title, /^Crunch all lanes \(2 lanes override\): /);
+
+  const psycho = CrunchToggle({ teamId: "vs", variant: "psycho" });
+  assert.equal(psycho.props.children, "Crunch all lanes on (2 lanes override)");
+  delete globalThis.__ctMock;
+});
+
+test("laneCtxItems: single compact Crunch item with 3-choice submenu sets On/Off and clears back to Inherit (persisting via patchLaneCrunch + mergeTeams)", async () => {
+  // Compile the real laneCtxItems out of src/CommandPalette.tsx
+  const cpSrc = readFileSync(resolve(ROOT, "src/CommandPalette.tsx"), "utf8");
+  const start = cpSrc.indexOf("export function laneCtxItems");
+  const end = cpSrc.indexOf("// ---- shortcut cheat sheet");
+  const cmUrl = new URL("../src/crunchMode.ts", import.meta.url).href;
+  const opsUrl = new URL("../src/paseoAgentOpsLogic.ts", import.meta.url).href;
+  const snippet = `import { laneCrunchValue, nextLaneCrunch } from ${JSON.stringify(cmUrl)};
+import { bulkStopTargets } from ${JSON.stringify(opsUrl)};
+const UNASSIGNED = { id: "__unassigned__" };
+const requestAgentOp = () => {};
+const setLaneCrunchMode = () => {};
+type CtxItem = { label: string; run: () => void; submenu?: CtxItem[]; disabled?: boolean; danger?: boolean; separatorBefore?: boolean };
+type TeamView = any;
+type Pin = any;
+${cpSrc.slice(start, end)}`;
+  const js = transformSync("laneCtxItems.ts", snippet, { lang: "ts" }).code;
+  const { laneCtxItems } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
+
+  let teams = [
+    {
+      id: "vs",
+      name: "VibeSquad",
+      vibeMode: false,
+      lanes: [
+        { id: "vibesquad", name: "VibeSquad", hub: true },
+        { id: "bug-chaser", name: "Bug Chaser", code: "@bug", bug: true },
+        { id: "ui-bois", name: "UI Bois", code: "@ui-bois" },
+      ],
+    },
+  ];
+  const write = (teamId, laneId, val, fallbackName) => {
+    teams = patchLaneCrunch(teams, teamId, laneId, val, fallbackName);
+  };
+  const viewFor = (laneId) => {
+    const team = teams[0];
+    const lane = team.lanes.find((l) => l.id === laneId) ?? { id: laneId, name: laneId, dynamic: true };
+    return {
+      view: { team, members: [] },
+      pin: { squad: team, lane },
+    };
+  };
+
+  // 1. Default state: one compact Crunch row showing Inherit (Squad off), 3 submenu choices
+  let { view, pin } = viewFor("bug-chaser");
+  let items = laneCtxItems(view, pin, { displayName: "Bugs", setLaneCrunch: write });
+  assert.equal(items.filter((i) => i.label.startsWith("Crunch:")).length, 1, "compact: exactly one Crunch row in lane menu");
+  let crunchItem = items.find((i) => i.label.startsWith("Crunch:"));
+  assert.equal(crunchItem.label, "Crunch: Inherit (Squad off)");
+  assert.deepEqual(
+    crunchItem.submenu.map((s) => [s.label, Boolean(s.disabled)]),
+    [
+      ["✓ Inherit (Squad off)", true],
+      ["On", false],
+      ["Off", false],
+    ],
+  );
+
+  // 2. Submenu -> On sets crunch: true on the lane
+  crunchItem.submenu[1].run();
+  assert.equal(teams[0].lanes.find((l) => l.id === "bug-chaser").crunch, true);
+  ({ view, pin } = viewFor("bug-chaser"));
+  crunchItem = laneCtxItems(view, pin, { displayName: "Bugs", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
+  assert.equal(crunchItem.label, "Crunch: On");
+  assert.equal(crunchItem.submenu[1].disabled, true);
+
+  // 3. Submenu -> Off sets crunch: false on the lane
+  crunchItem.submenu[2].run();
+  assert.equal(teams[0].lanes.find((l) => l.id === "bug-chaser").crunch, false);
+  ({ view, pin } = viewFor("bug-chaser"));
+  crunchItem = laneCtxItems(view, pin, { displayName: "Bugs", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
+  assert.equal(crunchItem.label, "Crunch: Off");
+
+  // 4. Submenu -> Inherit clears the crunch key (absent in teams.json, survives 409 mergeTeams)
+  const beforeClear = structuredClone(teams);
+  crunchItem.submenu[0].run();
+  const clearedLane = teams[0].lanes.find((l) => l.id === "bug-chaser");
+  assert.equal("crunch" in clearedLane, false, "clearing to Inherit removes the crunch key");
+  const merged = mergeTeams(beforeClear, teams, beforeClear);
+  assert.equal("crunch" in merged[0].lanes.find((l) => l.id === "bug-chaser"), false, "cleared key stays absent across 409 merge");
+
+  // 5. With Squad on, Inherit reflects Squad on, and cycle run() steps Inherit -> Off -> On -> Inherit
+  teams[0] = { ...teams[0], vibeMode: true };
+  ({ view, pin } = viewFor("ui-bois"));
+  crunchItem = laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
+  assert.equal(crunchItem.label, "Crunch: Inherit (Squad on)");
+  crunchItem.run();
+  assert.equal(teams[0].lanes.find((l) => l.id === "ui-bois").crunch, false);
+  ({ view, pin } = viewFor("ui-bois"));
+  laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:")).run();
+  assert.equal(teams[0].lanes.find((l) => l.id === "ui-bois").crunch, true);
+  ({ view, pin } = viewFor("ui-bois"));
+  laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:")).run();
+  assert.equal("crunch" in teams[0].lanes.find((l) => l.id === "ui-bois"), false);
+});
+
+test("crunchLanePaletteItems: offers 'Crunch lane: <lane>' for @bug and feature lanes, excludes hub and removed", () => {
+  const team = {
+    id: "vs",
+    name: "VibeSquad",
+    vibeMode: false,
+    lanes: [
+      { id: "vibesquad", name: "VibeSquad", hub: true },
+      { id: "bug-chaser", name: "Bug Chaser", code: "@bug", bug: true },
+      { id: "ui-bois", name: "UI Bois", code: "@ui-bois", crunch: true },
+      { id: "old-lane", name: "Old", state: "removed" },
+    ],
+  };
+  const items = crunchLanePaletteItems(team);
+  assert.deepEqual(
+    items.map((i) => [i.id, i.label]),
+    [
+      ["action:crunch-lane:vs:bug-chaser", "Crunch lane: Bug Chaser · Inherit (Squad off) → On"],
+      ["action:crunch-lane:vs:ui-bois", "Crunch lane: UI Bois · On → Off"],
+    ],
+  );
+  // Search by @bug handle finds Bug Chaser
+  const matchBug = items.filter((it) => ["crunch", "@bug"].every((t) => `${it.label} ${it.hint}`.toLowerCase().includes(t)));
+  assert.deepEqual(matchBug.map((i) => i.id), ["action:crunch-lane:vs:bug-chaser"]);
+  assert.equal(nextLaneCrunch(team, "bug-chaser"), true);
+  assert.equal(nextLaneCrunch(team, "ui-bois"), false);
+});
+
+test("shared TeamWriteQueue serializes Squad and lane Crunch writes on the same Squad", async () => {
+  const q = createTeamWriteQueue();
+  const order = [];
+  const gates = [];
+  const setSquad = createCrunchSetter({
+    save: (tid, on) => new Promise((r) => { order.push(["start:squad", tid, on]); gates.push(() => { order.push(["end:squad", tid, on]); r({ disk: true }); }); }),
+    rollback: () => {},
+  }, q);
+  const setLane = createLaneCrunchSetter({
+    save: (tid, lid, val) => new Promise((r) => { order.push(["start:lane", tid, lid, val]); gates.push(() => { order.push(["end:lane", tid, lid, val]); r({ disk: true }); }); }),
+    rollback: () => {},
+  }, q);
+  const p1 = setSquad("vs", true);
+  const p2 = setLane("vs", "bug-chaser", false);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(order, [["start:squad", "vs", true]], "lane write waits for in-flight Squad write on same team");
+  gates.shift()();
+  await p1;
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(order.map((x) => x[0]), ["start:squad", "end:squad", "start:lane"]);
+  gates.shift()();
+  await p2;
+  assert.deepEqual(order.map((x) => x[0]), ["start:squad", "end:squad", "start:lane", "end:lane"]);
+});

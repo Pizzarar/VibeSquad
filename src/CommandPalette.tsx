@@ -6,10 +6,11 @@ import { runnerFetchTimeline } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
 import { clearCtxAnchor, ctxTabAction, markCtxAnchor, rememberCtxAnchor, restoreFocusReturn, scrollClosesCtxMenu } from "./ctxMenuLogic";
 import { getPanes, openAgent, subscribePanes } from "./panes";
-import { AGENT_TYPE_LABEL, getTeams, type FolderDef, type Member, type TeamView } from "./teams";
-import { setCrunchMode } from "./CrunchToggle";
+import { AGENT_TYPE_LABEL, UNASSIGNED, getTeams, type FolderDef, type Member, type TeamView } from "./teams";
+import { setCrunchMode, setLaneCrunchMode } from "./CrunchToggle";
 import { getCurrentSquadId } from "./currentSquad";
-import { crunchPaletteItems } from "./crunchMode";
+import { crunchLanePaletteItems, crunchPaletteItems, laneCrunchValue, nextLaneCrunch } from "./crunchMode";
+import { laneCode, laneDisplayName } from "./boringLocation";
 import { projectOrder, knownFolderNames } from "./projectOrderActions";
 import { canMove } from "./projectOrder";
 import { getLastFolder, patchTeamsFolder, setLastFolder } from "./boringFolders";
@@ -115,7 +116,7 @@ export function snippetAround(text: string, q: string, radius = 50): string | nu
   return `${s > 0 ? "…" : ""}${text.slice(s, e).replace(/\s+/g, " ")}${e < text.length ? "…" : ""}`;
 }
 
-export type CtxItem = { label: string; run: () => void; /** Rendered inert (e.g. "(none running)"). */ disabled?: boolean; /** Danger styling (destructive entry). */ danger?: boolean; /** Draw a separator above this entry. */ separatorBefore?: boolean };
+export type CtxItem = { label: string; run: () => void; /** Compact nested choices opened in-place inside the same menu. */ submenu?: CtxItem[]; /** Rendered inert (e.g. "(none running)"). */ disabled?: boolean; /** Danger styling (destructive entry). */ danger?: boolean; /** Draw a separator above this entry. */ separatorBefore?: boolean };
 export type CtxMenuState = { x: number; y: number; items: CtxItem[]; anchor?: Element | null; kbd?: boolean } | null;
 
 export function agentCtxItems(m: { id: string; cwd?: string | null; title?: string | null; status?: string | null; archivedAt?: string | null; labels?: Record<string, string> | null }, a: { open: () => void; split: () => void; archive: () => void }): CtxItem[] {
@@ -202,6 +203,14 @@ function ContextMenuHost() {
         const i = its.indexOf(document.activeElement as HTMLButtonElement);
         const next = e.key === "ArrowDown" ? (i + 1) % its.length : i <= 0 ? its.length - 1 : i - 1;
         its[next].focus();
+      } else if (e.key === "ArrowRight") {
+        const allBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="custom-context-menu"] [role="menuitem"]')];
+        const idx = allBtns.indexOf(document.activeElement as HTMLButtonElement);
+        const sub = idx >= 0 ? s.items[idx]?.submenu : undefined;
+        if (sub) {
+          e.preventDefault();
+          setCtx({ ...s, items: sub, kbd: true });
+        }
       }
     };
     if (s.kbd) menuItems()[0]?.focus();
@@ -221,22 +230,27 @@ function ContextMenuHost() {
     };
   }, [s]);
   if (!s) return null;
-  const pos = clampCtxMenu(s.x, s.y, { w: 230, h: 40 * s.items.length + 12 }, { w: window.innerWidth, h: window.innerHeight }, rootZoom());
+  const pos = clampCtxMenu(s.x, s.y, { w: 250, h: 40 * s.items.length + 12 }, { w: window.innerWidth, h: window.innerHeight }, rootZoom());
   return (
     <div className="ctx-menu" data-testid="custom-context-menu" role="menu" style={pos} onContextMenu={(e) => e.preventDefault()}>
       {s.items.map((it) => (
         <button
           key={it.label}
           role="menuitem"
+          aria-haspopup={it.submenu ? "menu" : undefined}
           disabled={it.disabled}
-          className={[it.danger ? "ctx-danger" : "", it.separatorBefore ? "ctx-sep" : ""].filter(Boolean).join(" ") || undefined}
+          className={[it.danger ? "ctx-danger" : "", it.separatorBefore ? "ctx-sep" : "", it.submenu ? "ctx-has-sub" : ""].filter(Boolean).join(" ") || undefined}
           onClick={() => {
+            if (it.submenu) {
+              setCtx({ ...s, items: it.submenu });
+              return;
+            }
             setCtx(null);
             it.run();
             clearCtxAnchor(); // a confirm requested by the item captured the trigger synchronously inside run(); anything else must not keep it
           }}
         >
-          {it.label}
+          {it.submenu ? <><span>{it.label}</span><span className="ctx-sub-arrow" aria-hidden="true">▸</span></> : it.label}
         </button>
       ))}
     </div>
@@ -402,8 +416,16 @@ export function teamCtxItems(view: TeamView, opts?: { folders?: FolderDef[] }): 
   return items;
 }
 
-/** Lane ⋯ menu: Stop All Running scoped to one lane (labels.lane), plus Kill / remove lane when the caller allows it (non-hub feature lanes). `displayName` is the name the sidebar row shows (laneDisplayName), never the pin/topic name. */
-export function laneCtxItems(view: TeamView, pin: Pin, opts?: { onRemove?: () => void; displayName?: string }): CtxItem[] {
+/** Lane ⋯ menu: Stop All Running scoped to one lane (labels.lane), per-lane Crunch override, plus Kill / remove lane when the caller allows it (non-hub feature lanes). `displayName` is the name the sidebar row shows (laneDisplayName), never the pin/topic name. */
+export function laneCtxItems(
+  view: TeamView,
+  pin: Pin,
+  opts?: {
+    onRemove?: () => void;
+    displayName?: string;
+    setLaneCrunch?: (teamId: string, laneId: string, val: boolean | undefined, fallbackName?: string) => unknown;
+  },
+): CtxItem[] {
   const name = opts?.displayName || pin.lane.name;
   const targets = bulkStopTargets(
     view.members.map((m) => ({ agent: m.agent, teamId: view.team.id })),
@@ -418,6 +440,24 @@ export function laneCtxItems(view: TeamView, pin: Pin, opts?: { onRemove?: () =>
       },
     },
   ];
+  if (view.team.id !== UNASSIGNED.id) {
+    const squadOn = view.team.vibeMode === true;
+    const cur = laneCrunchValue(view.team, pin.lane.id, pin.lane);
+    const inheritLabel = `Inherit (Squad ${squadOn ? "on" : "off"})`;
+    const stateLabel = cur === true ? "On" : cur === false ? "Off" : inheritLabel;
+    const write = opts?.setLaneCrunch ?? setLaneCrunchMode;
+    const apply = (val: boolean | undefined) => { void write(view.team.id, pin.lane.id, val, name); };
+    items.push({
+      label: `Crunch: ${stateLabel}`,
+      separatorBefore: true,
+      run: () => apply(nextLaneCrunch(view.team, pin.lane.id, pin.lane)),
+      submenu: [
+        { label: cur === undefined ? `✓ ${inheritLabel}` : inheritLabel, disabled: cur === undefined, run: () => apply(undefined) },
+        { label: cur === true ? "✓ On" : "On", disabled: cur === true, run: () => apply(true) },
+        { label: cur === false ? "✓ Off" : "Off", disabled: cur === false, run: () => apply(false) },
+      ],
+    });
+  }
   if (opts?.onRemove) items.push({ label: "Kill / remove lane…", run: opts.onRemove, danger: true, separatorBefore: true });
   return items;
 }
@@ -693,13 +733,32 @@ export function CommandPaletteHost(props: {
     // T2: Storybook is reached via the Code | Storybook tabs (Normal) and this command (keyboard / Psycho); hidden once a project is known-missing.
     // Pure cache read (no fetch during render); useStorybookProbes triggers throttled probes in an effect and bumps storybookProbeRev on resolution.
     const storybooks = props.views.filter((v) => !isStorybookMissing(v.team.id)).map<PaletteItem>((v) => ({ id: `action:storybook:${v.team.id}`, kind: "action", label: `Open Storybook: ${v.team.name}`, hint: "storybook" }));
-    const crunches = crunchPaletteItems(props.views.filter((v) => getTeams().some((t) => t.id === v.team.id)).map((v) => ({ id: v.team.id, name: v.team.name, on: getTeams().find((t) => t.id === v.team.id)?.vibeMode === true })), getCurrentSquadId(), q);
+    const curSquadId = getCurrentSquadId();
+    const crunches = crunchPaletteItems(props.views.filter((v) => getTeams().some((t) => t.id === v.team.id)).map((v) => ({ id: v.team.id, name: v.team.name, on: getTeams().find((t) => t.id === v.team.id)?.vibeMode === true })), curSquadId, q);
+    const curTeam = curSquadId ? getTeams().find((t) => t.id === curSquadId) : undefined;
+    const curView = curSquadId ? props.views.find((v) => v.team.id === curSquadId) : undefined;
+    const laneCrunches = curTeam
+      ? crunchLanePaletteItems({
+          id: curTeam.id,
+          name: curTeam.name,
+          vibeMode: curTeam.vibeMode,
+          lanes: [
+            ...(curTeam.lanes ?? []),
+            ...(curView?.lanes ?? []).map((x) => x.lane).filter((l) => l.dynamic),
+          ].map((l) => ({
+            ...l,
+            name: laneDisplayName(curTeam, l.id, [l]),
+            code: laneCode(curTeam, l.id),
+          })),
+        })
+      : [];
     const stops = runningCwds(props.members.map((m) => m.agent)).map<PaletteItem>((c) => ({
       id: `action:stopcwd:${c.cwd}`,
       kind: "action",
       label: `Stop Running Agents in ${c.cwd} (${c.count})`,
       hint: "bulk stop workspace",
     }));
+    const hasQuery = Boolean(q.trim());
     return [
       act("new", "New Agent"),
       act("quickOpen", "Quick Open File…"),
@@ -712,9 +771,11 @@ export function CommandPaletteHost(props: {
       ...stops,
       ...storybooks,
       ...crunches,
+      ...(hasQuery ? laneCrunches : []),
       ...teams,
       ...agents,
       ...ops,
+      ...(hasQuery ? [] : laneCrunches),
       // Last so an empty query still lists agents first; typing "settings" or a setting name finds them.
       ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings" })),
     ];
@@ -755,6 +816,15 @@ export function CommandPaletteHost(props: {
       if (!target) return;
       if (id.startsWith("delete:")) requestAgentOp({ kind: "delete", agent: target.agent });
       else void reloadAgent(target.agent.id).catch((e) => alert(`Could not reload: ${e}`));
+    } else if (id.startsWith("crunch-lane:")) {
+      const rest = id.slice("crunch-lane:".length);
+      const sep = rest.indexOf(":");
+      if (sep > 0) {
+        const tid = rest.slice(0, sep);
+        const lid = rest.slice(sep + 1);
+        const t = getTeams().find((x) => x.id === tid);
+        if (t) void setLaneCrunchMode(tid, lid, nextLaneCrunch(t, lid), laneDisplayName(t, lid));
+      }
     } else if (id.startsWith("crunch:")) {
       const tid = id.slice("crunch:".length);
       void setCrunchMode(tid, !(getTeams().find((t) => t.id === tid)?.vibeMode === true));

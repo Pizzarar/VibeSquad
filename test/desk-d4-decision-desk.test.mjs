@@ -101,6 +101,7 @@ stub("CrunchToggle.mjs", `export function CrunchToggle() { return null; }`);
 stub("projectOrderActions.mjs", `export const projectOrder = { drop: async () => true, move: async () => true, setMain: async () => true }; export const knownFolderNames = () => new Set();`);
 stub("ctxMenuLogic.mjs", `export const captureFocusReturn = () => null;`);
 stub("projectOrder.mjs", `export const mainView = () => null;`);
+stub("crunchMode.mjs", `export const effectiveCrunch = () => false; export const laneCrunchDiffers = () => false;`);
 stub("panes.mjs", `export const openAgent = ${rec("openAgent")}; export const openAgentInTab = ${rec("openAgentInTab")}; export const toggleSplit = () => {}; export const collapseSplit = () => {}; export const getPanes = () => ({ activePane: "left", leftActiveId: null, rightActiveId: null, split: false }); export const setActivePane = () => {}; export const clearRightPane = () => {}; export const closeTab = () => {}; export const usePanes = () => ({ activePane: "left", leftActiveId: null, rightActiveId: null, split: false });`);
 stub("paseo.mjs", `export const sendMessage = () => {}; export const usePaseo = () => ({ agents: globalThis.__agents, rosterLoaded: globalThis.__rosterLoaded });`);
 stub("pinActions.mjs", `export const createQuickBugsPin = async () => ({ lane: { id: "bug" } });`);

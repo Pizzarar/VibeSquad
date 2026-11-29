@@ -1,5 +1,5 @@
-// Crunch mode writer (PLAN_CRUNCH_MODE C3, fix round r1). Pure logic, deps injected so it is unit-testable without React.
-// Writes are chained per Squad: one PUT at a time, so a second click can never race a first one into a 409 whose stale
+// Crunch mode writer + per-lane Crunch model (PLAN_CRUNCH_MODE C3, PLAN_LANE_CRUNCH L2). Pure logic, deps injected so it is unit-testable without React.
+// Writes are chained per Squad: one PUT at a time, so a second click (Squad or lane) can never race a first one into a 409 whose stale
 // updater would re-apply the older value (and fire an extra C2 wake wave). A failed save rolls the local copy back.
 export type CrunchDeps = {
   /** Writes vibeMode=on for the team; resolves {disk:false} when the registry write did not land. */
@@ -8,10 +8,29 @@ export type CrunchDeps = {
   rollback: () => void;
 };
 
-export function createCrunchSetter(deps: CrunchDeps) {
+export type LaneCrunchDeps = {
+  /** Writes (or clears when undefined) lane.crunch on teamId/laneId; resolves {disk:false} when the registry write did not land. */
+  save: (teamId: string, laneId: string, value: boolean | undefined, fallbackName?: string) => Promise<{ disk: boolean }>;
+  /** Drops the optimistic local copy and returns to the registry file. */
+  rollback: () => void;
+};
+
+export type TeamWriteQueue = <T>(teamId: string, fn: () => Promise<T>) => Promise<T>;
+
+export function createTeamWriteQueue(): TeamWriteQueue {
   const tails = new Map<string, Promise<unknown>>();
+  return function enqueue<T>(teamId: string, fn: () => Promise<T>): Promise<T> {
+    const run = (tails.get(teamId) ?? Promise.resolve()).then(fn);
+    const tail = run.catch(() => undefined);
+    tails.set(teamId, tail);
+    void tail.then(() => { if (tails.get(teamId) === tail) tails.delete(teamId); });
+    return run;
+  };
+}
+
+export function createCrunchSetter(deps: CrunchDeps, queue: TeamWriteQueue = createTeamWriteQueue()) {
   return function setCrunch(teamId: string, on: boolean): Promise<boolean> {
-    const run = (tails.get(teamId) ?? Promise.resolve()).then(async () => {
+    return queue(teamId, async () => {
       let ok = false;
       try {
         ok = (await deps.save(teamId, on)).disk;
@@ -21,11 +40,153 @@ export function createCrunchSetter(deps: CrunchDeps) {
       if (!ok) deps.rollback();
       return ok;
     });
-    const tail = run.catch(() => undefined);
-    tails.set(teamId, tail);
-    void tail.then(() => { if (tails.get(teamId) === tail) tails.delete(teamId); });
-    return run;
   };
+}
+
+export function createLaneCrunchSetter(deps: LaneCrunchDeps, queue: TeamWriteQueue = createTeamWriteQueue()) {
+  return function setLaneCrunch(teamId: string, laneId: string, value: boolean | undefined, fallbackName?: string): Promise<boolean> {
+    return queue(teamId, async () => {
+      let ok = false;
+      try {
+        ok = (await deps.save(teamId, laneId, value, fallbackName)).disk;
+      } catch {
+        ok = false;
+      }
+      if (!ok) deps.rollback();
+      return ok;
+    });
+  };
+}
+
+export type CrunchLaneLike = {
+  id: string;
+  name?: string;
+  code?: string;
+  aliases?: string[];
+  hub?: boolean;
+  state?: string;
+  crunch?: boolean;
+};
+
+export type CrunchTeamLike = {
+  id?: string;
+  name?: string;
+  vibeMode?: boolean;
+  lanes?: CrunchLaneLike[];
+};
+
+export type LaneCrunchState = "inherit" | "on" | "off";
+
+/** Resolves a non-removed lane entry in `team.lanes` by exact id, else case-insensitive id / alias. */
+export function findCrunchLane<L extends CrunchLaneLike>(team: { lanes?: L[] } | null | undefined, laneId: string | null | undefined): L | undefined {
+  const raw = typeof laneId === "string" ? laneId.trim() : "";
+  if (!raw || !Array.isArray(team?.lanes)) return undefined;
+  const lc = raw.toLowerCase();
+  return (
+    team.lanes.find((l) => l?.state !== "removed" && l?.id === raw) ??
+    team.lanes.find(
+      (l) =>
+        l?.state !== "removed" &&
+        (String(l?.id ?? "").toLowerCase() === lc || Boolean(l?.aliases?.some((a) => String(a ?? "").toLowerCase() === lc))),
+    )
+  );
+}
+
+/** Explicit lane Crunch flag (`true` | `false`), or `undefined` when absent / inheriting. */
+export function laneCrunchValue(
+  team: CrunchTeamLike | null | undefined,
+  laneId: string | null | undefined,
+  fallbackLane?: { crunch?: boolean } | null,
+): boolean | undefined {
+  const found = findCrunchLane(team, laneId);
+  const c = found !== undefined ? found.crunch : fallbackLane?.crunch;
+  return typeof c === "boolean" ? c : undefined;
+}
+
+/** Explicit 3-way state for menus ("inherit" | "on" | "off"). */
+export function laneCrunchState(
+  team: CrunchTeamLike | null | undefined,
+  laneId: string | null | undefined,
+  fallbackLane?: { crunch?: boolean } | null,
+): LaneCrunchState {
+  const v = laneCrunchValue(team, laneId, fallbackLane);
+  return v === true ? "on" : v === false ? "off" : "inherit";
+}
+
+/**
+ * PLAN_LANE_CRUNCH: effective Crunch for `(team, laneId)` = `lane.crunch ?? team.vibeMode === true`.
+ * Absent `lane.crunch` inherits the Squad toggle; an explicit `false` stays off even while the Squad is on.
+ */
+export function effectiveCrunch(
+  team: CrunchTeamLike | null | undefined,
+  laneId?: string | null,
+  fallbackLane?: { crunch?: boolean } | null,
+): boolean {
+  if (!team) return false;
+  return laneCrunchValue(team, laneId, fallbackLane) ?? (team.vibeMode === true);
+}
+
+/** True only when the lane's effective Crunch differs from the Squad value (when the sidebar row renders its mark). */
+export function laneCrunchDiffers(
+  team: CrunchTeamLike | null | undefined,
+  laneId: string | null | undefined,
+  fallbackLane?: { crunch?: boolean } | null,
+): boolean {
+  if (!team || !laneId) return false;
+  return effectiveCrunch(team, laneId, fallbackLane) !== (team.vibeMode === true);
+}
+
+/** Count of non-removed lanes in `team.lanes` carrying an explicit `crunch: true | false` flag. */
+export function crunchOverrideCount(team: CrunchTeamLike | null | undefined): number {
+  if (!Array.isArray(team?.lanes)) return 0;
+  return team.lanes.filter((l) => l?.state !== "removed" && typeof l?.crunch === "boolean").length;
+}
+
+export function crunchOverrideSuffix(count: number): string {
+  if (count <= 0) return "";
+  return count === 1 ? "(1 lane overrides)" : `(${count} lanes override)`;
+}
+
+/** Next state in the 3-step cycle (`inherit -> !squadOn -> squadOn -> inherit`), so the first step from Inherit always flips effective Crunch. */
+export function nextLaneCrunch(
+  team: CrunchTeamLike | null | undefined,
+  laneId: string | null | undefined,
+  fallbackLane?: { crunch?: boolean } | null,
+): boolean | undefined {
+  const squadOn = team?.vibeMode === true;
+  const cur = laneCrunchValue(team, laneId, fallbackLane);
+  if (cur === undefined) return !squadOn;
+  if (cur === !squadOn) return squadOn;
+  return undefined;
+}
+
+/** Pure `saveTeams` updater: sets `lane.crunch` to `true`/`false`, or deletes the key when `undefined` (Inherit). */
+export function patchLaneCrunch<L extends { id: string; name: string; state?: string; crunch?: boolean }, T extends { id: string; lanes: L[] }>(
+  teams: T[],
+  teamId: string,
+  laneId: string,
+  value: boolean | undefined,
+  fallbackName?: string,
+): T[] {
+  const raw = laneId.trim();
+  const lc = raw.toLowerCase();
+  return teams.map((t) => {
+    if (t.id !== teamId) return t;
+    let hit = false;
+    const lanes = t.lanes.map((l) => {
+      if (l.state === "removed" || (l.id !== raw && l.id.toLowerCase() !== lc)) return l;
+      hit = true;
+      if (value === undefined) {
+        const { crunch: _crunch, ...rest } = l;
+        return rest as L;
+      }
+      return { ...l, crunch: value };
+    });
+    if (!hit && value !== undefined && raw) {
+      lanes.push({ id: raw, name: fallbackName || raw, crunch: value } as L);
+    }
+    return { ...t, lanes };
+  });
 }
 
 export type CrunchPaletteItem = { id: string; kind: "action"; label: string; hint: string };
@@ -51,4 +212,31 @@ export function crunchPaletteItems(squads: { id: string; name: string; on: boole
     label: `Turn Crunch ${s.on ? "off" : "on"} · ${s.name}`,
     hint: `crunch mode on off auto-pilot ${s.id} ${initials(s.name)}`,
   }));
+}
+
+/**
+ * PLAN_LANE_CRUNCH L2: "Crunch lane: <lane>" palette actions for the current Squad's non-hub, non-removed lanes.
+ */
+export function crunchLanePaletteItems(
+  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; hub?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
+): CrunchPaletteItem[] {
+  if (!team) return [];
+  const squadOn = team.vibeMode === true;
+  const allLanes = team.lanes ?? [];
+  const hasExplicitHub = allLanes.some((l) => l.hub === true);
+  const isHub = (l: { id: string; hub?: boolean }) => l.hub === true || (!hasExplicitHub && l.id === team.id);
+  const fmt = (v: boolean | undefined) => (v === true ? "On" : v === false ? "Off" : `Inherit (Squad ${squadOn ? "on" : "off"})`);
+  return allLanes
+    .filter((l) => l.state !== "removed" && l.id !== "_other" && !isHub(l))
+    .map<CrunchPaletteItem>((l) => {
+      const cur = typeof l.crunch === "boolean" ? l.crunch : undefined;
+      const next = nextLaneCrunch(team, l.id, l);
+      const code = (l.code || l.id).replace(/^@/, "");
+      return {
+        id: `action:crunch-lane:${team.id}:${l.id}`,
+        kind: "action",
+        label: `Crunch lane: ${l.name} · ${fmt(cur)} → ${fmt(next)}`,
+        hint: `crunch lane mode on off inherit auto-pilot ${l.id} ${code ? `@${code} ${code}` : ""}`.trim(),
+      };
+    });
 }

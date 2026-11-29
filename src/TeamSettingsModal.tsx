@@ -886,11 +886,11 @@ export function TeamSettingsModal({
             <input
               type="checkbox"
               data-crunch-check={t.id === crunchTargetId ? "" : undefined}
-              aria-label="Crunch mode"
+              aria-label="Crunch all lanes"
               checked={t.vibeMode === true}
               onChange={(e) => patch(i, { vibeMode: e.target.checked })}
             />{" "}
-            Crunch mode: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions
+            Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions
           </label>
           <div className="row2" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
             <Field label="Brainstorm warn tokens (amber)">
