@@ -2486,7 +2486,7 @@ test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY wh
   assert.equal(byId(t, "boring-lane-crunch-ui"), null);
   const bugMark = byId(t, "boring-lane-crunch-_bugs");
   assert.ok(bugMark, "@bug shows crunch mark when crunching alone");
-  assert.equal(bugMark.props.children, "Crunch");
+  assert.equal(bugMark.props.children, "Crunch on");
   assert.equal(bugMark.props.className, "boring-lane-crunch on");
   // Squad on + ade Off + @bug On -> only ade differs ("Crunch off"); @bug matches Squad (no mark)
   reset();

@@ -136,10 +136,10 @@ export function laneCrunchDiffers(
   return effectiveCrunch(team, laneId, fallbackLane) !== (team.vibeMode === true);
 }
 
-/** Count of non-removed lanes in `team.lanes` carrying an explicit `crunch: true | false` flag. */
+/** Count of non-removed lanes whose EFFECTIVE Crunch differs from the Squad (same predicate as `laneCrunchDiffers`, so it equals the row marks). */
 export function crunchOverrideCount(team: CrunchTeamLike | null | undefined): number {
   if (!Array.isArray(team?.lanes)) return 0;
-  return team.lanes.filter((l) => l?.state !== "removed" && typeof l?.crunch === "boolean").length;
+  return team.lanes.filter((l) => l?.state !== "removed" && typeof l?.crunch === "boolean" && l.crunch !== (team.vibeMode === true)).length;
 }
 
 export function crunchOverrideSuffix(count: number): string {
@@ -147,17 +147,14 @@ export function crunchOverrideSuffix(count: number): string {
   return count === 1 ? "(1 lane overrides)" : `(${count} lanes override)`;
 }
 
-/** Next state in the 3-step cycle (`inherit -> !squadOn -> squadOn -> inherit`), so the first step from Inherit always flips effective Crunch. */
+/** Next state in the 2-way cycle (`inherit <-> !squadOn`): never creates a hidden same-as-Squad pin. Any explicit value returns to Inherit. */
 export function nextLaneCrunch(
   team: CrunchTeamLike | null | undefined,
   laneId: string | null | undefined,
   fallbackLane?: { crunch?: boolean } | null,
 ): boolean | undefined {
-  const squadOn = team?.vibeMode === true;
   const cur = laneCrunchValue(team, laneId, fallbackLane);
-  if (cur === undefined) return !squadOn;
-  if (cur === !squadOn) return squadOn;
-  return undefined;
+  return cur === undefined ? team?.vibeMode !== true : undefined;
 }
 
 /** Pure `saveTeams` updater: sets `lane.crunch` to `true`/`false`, or deletes the key when `undefined` (Inherit). */
@@ -218,7 +215,7 @@ export function crunchPaletteItems(squads: { id: string; name: string; on: boole
  * PLAN_LANE_CRUNCH L2: "Crunch lane: <lane>" palette actions for the current Squad's non-hub, non-removed lanes.
  */
 export function crunchLanePaletteItems(
-  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; hub?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
+  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; hub?: boolean; hidden?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
 ): CrunchPaletteItem[] {
   if (!team) return [];
   const squadOn = team.vibeMode === true;
@@ -227,7 +224,7 @@ export function crunchLanePaletteItems(
   const isHub = (l: { id: string; hub?: boolean }) => l.hub === true || (!hasExplicitHub && l.id === team.id);
   const fmt = (v: boolean | undefined) => (v === true ? "On" : v === false ? "Off" : `Inherit (Squad ${squadOn ? "on" : "off"})`);
   return allLanes
-    .filter((l) => l.state !== "removed" && l.id !== "_other" && !isHub(l))
+    .filter((l) => l.state !== "removed" && l.hidden !== true && l.id !== "_other" && !isHub(l))
     .map<CrunchPaletteItem>((l) => {
       const cur = typeof l.crunch === "boolean" ? l.crunch : undefined;
       const next = nextLaneCrunch(team, l.id, l);

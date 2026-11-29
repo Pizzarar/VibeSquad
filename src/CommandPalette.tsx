@@ -240,8 +240,9 @@ function ContextMenuHost() {
           aria-haspopup={it.submenu ? "menu" : undefined}
           disabled={it.disabled}
           className={[it.danger ? "ctx-danger" : "", it.separatorBefore ? "ctx-sep" : "", it.submenu ? "ctx-has-sub" : ""].filter(Boolean).join(" ") || undefined}
-          onClick={() => {
+          onClick={(e) => {
             if (it.submenu) {
+              e.stopPropagation(); // the clicked row unmounts on the swap; without this onWinClick sees a detached target and closes the menu
               setCtx({ ...s, items: it.submenu });
               return;
             }
@@ -452,6 +453,7 @@ export function laneCtxItems(
       separatorBefore: true,
       run: () => apply(nextLaneCrunch(view.team, pin.lane.id, pin.lane)),
       submenu: [
+        { label: `Crunch for ${name}`, disabled: true, run: () => {} },
         { label: cur === undefined ? `✓ ${inheritLabel}` : inheritLabel, disabled: cur === undefined, run: () => apply(undefined) },
         { label: cur === true ? "✓ On" : "On", disabled: cur === true, run: () => apply(true) },
         { label: cur === false ? "✓ Off" : "Off", disabled: cur === false, run: () => apply(false) },

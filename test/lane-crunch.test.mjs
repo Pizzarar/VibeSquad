@@ -74,7 +74,8 @@ test("crunchOverrideCount + CrunchToggle topbar label and tooltip include overri
   assert.equal(crunchOverrideSuffix(0), "");
   assert.equal(crunchOverrideCount(mk([{ id: "bug", crunch: true }, { id: "ui" }])), 1);
   assert.equal(crunchOverrideSuffix(1), "(1 lane overrides)");
-  assert.equal(crunchOverrideCount(mk([{ id: "bug", crunch: true }, { id: "ui", crunch: false }, { id: "old", crunch: true, state: "removed" }])), 2);
+  assert.equal(crunchOverrideCount(mk([{ id: "bug", crunch: true }, { id: "ui", crunch: true }, { id: "old", crunch: true, state: "removed" }])), 2);
+  assert.equal(crunchOverrideCount(mk([{ id: "bug", crunch: true }, { id: "same", crunch: false }])), 1, "M1: a pin equal to the Squad is not an override (no mark)");
   assert.equal(crunchOverrideSuffix(2), "(2 lanes override)");
 
   // Render real <CrunchToggle> across 0, 1, and 2 overrides
@@ -107,18 +108,19 @@ export const resetTeamsToDisk = () => {};`,
 
   let el = CrunchToggle({ teamId: "vs", variant: "boring" });
   assert.equal(el.props.children, "Crunch all lanes off");
-  assert.match(el.props.title, /^Crunch all lanes: Lanes act on their leans/);
+  assert.match(el.props.title, /^Crunch all lanes · VibeSquad: Lanes act on their leans/);
 
   mockTeam = { id: "vs", name: "VibeSquad", vibeMode: false, lanes: [{ id: "bug", crunch: true }, { id: "ui" }] };
   el = CrunchToggle({ teamId: "vs", variant: "boring" });
   assert.equal(el.props.children, "Crunch all lanes off (1 lane overrides)");
-  assert.match(el.props.title, /^Crunch all lanes \(1 lane overrides\): /);
+  assert.match(el.props.title, /^Crunch all lanes \(1 lane overrides\) · VibeSquad: /);
 
-  mockTeam = { id: "vs", name: "VibeSquad", vibeMode: true, lanes: [{ id: "bug", crunch: true }, { id: "ui", crunch: false }] };
+  mockTeam = { id: "vs", name: "VibeSquad", vibeMode: true, lanes: [{ id: "bug", crunch: false }, { id: "ui", crunch: false }] };
   el = CrunchToggle({ teamId: "vs", variant: "boring" });
   assert.equal(el.props.children, "Crunch all lanes on (2 lanes override)");
-  assert.match(el.props.title, /^Crunch all lanes \(2 lanes override\): /);
+  assert.match(el.props.title, /^Crunch all lanes \(2 lanes override\) · VibeSquad: /);
 
+  assert.equal(el.props["aria-label"], "Crunch all lanes on (2 lanes override) · VibeSquad", "M2: aria-label names the Squad");
   const psycho = CrunchToggle({ teamId: "vs", variant: "psycho" });
   assert.equal(psycho.props.children, "Crunch all lanes on (2 lanes override)");
   delete globalThis.__ctMock;
@@ -176,6 +178,7 @@ ${cpSrc.slice(start, end)}`;
   assert.deepEqual(
     crunchItem.submenu.map((s) => [s.label, Boolean(s.disabled)]),
     [
+      ["Crunch for Bugs", true],
       ["✓ Inherit (Squad off)", true],
       ["On", false],
       ["Off", false],
@@ -183,15 +186,15 @@ ${cpSrc.slice(start, end)}`;
   );
 
   // 2. Submenu -> On sets crunch: true on the lane
-  crunchItem.submenu[1].run();
+  crunchItem.submenu[2].run();
   assert.equal(teams[0].lanes.find((l) => l.id === "bug-chaser").crunch, true);
   ({ view, pin } = viewFor("bug-chaser"));
   crunchItem = laneCtxItems(view, pin, { displayName: "Bugs", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
   assert.equal(crunchItem.label, "Crunch: On");
-  assert.equal(crunchItem.submenu[1].disabled, true);
+  assert.equal(crunchItem.submenu[2].disabled, true);
 
   // 3. Submenu -> Off sets crunch: false on the lane
-  crunchItem.submenu[2].run();
+  crunchItem.submenu[3].run();
   assert.equal(teams[0].lanes.find((l) => l.id === "bug-chaser").crunch, false);
   ({ view, pin } = viewFor("bug-chaser"));
   crunchItem = laneCtxItems(view, pin, { displayName: "Bugs", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
@@ -199,22 +202,19 @@ ${cpSrc.slice(start, end)}`;
 
   // 4. Submenu -> Inherit clears the crunch key (absent in teams.json, survives 409 mergeTeams)
   const beforeClear = structuredClone(teams);
-  crunchItem.submenu[0].run();
+  crunchItem.submenu[1].run();
   const clearedLane = teams[0].lanes.find((l) => l.id === "bug-chaser");
   assert.equal("crunch" in clearedLane, false, "clearing to Inherit removes the crunch key");
   const merged = mergeTeams(beforeClear, teams, beforeClear);
   assert.equal("crunch" in merged[0].lanes.find((l) => l.id === "bug-chaser"), false, "cleared key stays absent across 409 merge");
 
-  // 5. With Squad on, Inherit reflects Squad on, and cycle run() steps Inherit -> Off -> On -> Inherit
+  // 5. With Squad on, Inherit reflects Squad on, and cycle run() is two-way: Inherit -> Off (opposite of Squad) -> Inherit
   teams[0] = { ...teams[0], vibeMode: true };
   ({ view, pin } = viewFor("ui-bois"));
   crunchItem = laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
   assert.equal(crunchItem.label, "Crunch: Inherit (Squad on)");
   crunchItem.run();
   assert.equal(teams[0].lanes.find((l) => l.id === "ui-bois").crunch, false);
-  ({ view, pin } = viewFor("ui-bois"));
-  laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:")).run();
-  assert.equal(teams[0].lanes.find((l) => l.id === "ui-bois").crunch, true);
   ({ view, pin } = viewFor("ui-bois"));
   laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:")).run();
   assert.equal("crunch" in teams[0].lanes.find((l) => l.id === "ui-bois"), false);
@@ -230,6 +230,7 @@ test("crunchLanePaletteItems: offers 'Crunch lane: <lane>' for @bug and feature 
       { id: "bug-chaser", name: "Bug Chaser", code: "@bug", bug: true },
       { id: "ui-bois", name: "UI Bois", code: "@ui-bois", crunch: true },
       { id: "old-lane", name: "Old", state: "removed" },
+      { id: "perf", name: "Perfection", hidden: true },
     ],
   };
   const items = crunchLanePaletteItems(team);
@@ -237,14 +238,14 @@ test("crunchLanePaletteItems: offers 'Crunch lane: <lane>' for @bug and feature 
     items.map((i) => [i.id, i.label]),
     [
       ["action:crunch-lane:vs:bug-chaser", "Crunch lane: Bug Chaser · Inherit (Squad off) → On"],
-      ["action:crunch-lane:vs:ui-bois", "Crunch lane: UI Bois · On → Off"],
+      ["action:crunch-lane:vs:ui-bois", "Crunch lane: UI Bois · On → Inherit (Squad off)"],
     ],
   );
   // Search by @bug handle finds Bug Chaser
   const matchBug = items.filter((it) => ["crunch", "@bug"].every((t) => `${it.label} ${it.hint}`.toLowerCase().includes(t)));
   assert.deepEqual(matchBug.map((i) => i.id), ["action:crunch-lane:vs:bug-chaser"]);
   assert.equal(nextLaneCrunch(team, "bug-chaser"), true);
-  assert.equal(nextLaneCrunch(team, "ui-bois"), false);
+  assert.equal(nextLaneCrunch(team, "ui-bois"), undefined, "two-way: any explicit value returns to Inherit");
 });
 
 test("shared TeamWriteQueue serializes Squad and lane Crunch writes on the same Squad", async () => {

@@ -1055,7 +1055,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
         data-testid={suffix(v, `boring-lane-crunch-${testKey}`)}
         title={effOn ? "Crunch on for this lane (Squad off)" : "Crunch off for this lane (Squad on)"}
       >
-        {effOn ? "Crunch" : "Crunch off"}
+        {effOn ? "Crunch on" : "Crunch off"}
       </span>
     );
   };
@@ -1458,6 +1458,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
                         <td><button type="button" className="boring-lane-cell" onClick={() => go("brainstorm")}>
                           <span className={`boring-dot ${r.running > 0 ? "running" : r.brainstorm} ${glyphCls(r.running > 0 ? "running" : r.brainstorm, r.needsYou > 0 ? "needs-you" : null)}`} />
                           <span className="boring-row-label boring-lane-name" title={r.topicLabel || undefined}>{r.label}</span>{r.code && <code className="boring-lane-code">{r.code}</code>}
+                          {r.kind === "lane" && view && crunchMark(view, r.laneId, `ov-${r.laneId}`, c?.pin?.lane)}
                           {r.needsYou > 0 && <span className="badge boring-badge">Needs you · {r.needsYou}</span>}
                         </button></td>
                         <td><button type="button" className="boring-lane-cell" onClick={() => go("brainstorm")}>{bustCell(bust.bs, r.brainstorm, r.laneId === "_bugs")}</button></td>

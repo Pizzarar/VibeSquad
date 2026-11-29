@@ -890,7 +890,7 @@ export function TeamSettingsModal({
               checked={t.vibeMode === true}
               onChange={(e) => patch(i, { vibeMode: e.target.checked })}
             />{" "}
-            Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions
+            Crunch all lanes: lanes act on their leans until there's a tryable build; stops only for deletes, releases, money, outward actions. Lanes with their own Crunch setting keep it (see the lane ⋯ menu).
           </label>
           <div className="row2" data-setting-id={i === 0 ? "token-thresholds" : undefined}>
             <Field label="Brainstorm warn tokens (amber)">

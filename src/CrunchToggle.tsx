@@ -66,8 +66,8 @@ export function CrunchToggle({ teamId, variant }: { teamId: string; variant: "bo
   const label = `${CRUNCH_LABEL} ${state}${overPart}`;
   const title = failed
     ? `Couldn't save ${CRUNCH_LABEL}, try again.`
-    : `${CRUNCH_LABEL}${overPart}: ${CRUNCH_COPY} Click to turn ${on ? "off" : "on"}.`;
-  const common = { "data-testid": "crunch-toggle", "aria-pressed": on, "aria-busy": busy, "data-failed": failed || undefined, disabled: busy, title, onClick: () => void flip() } as const;
+    : `${CRUNCH_LABEL}${overPart} · ${team.name}: ${CRUNCH_COPY} Click to turn ${on ? "off" : "on"} for ${team.name}.`;
+  const common = { "data-testid": "crunch-toggle", "aria-pressed": on, "aria-busy": busy, "data-failed": failed || undefined, disabled: busy, title, "aria-label": failed ? title : `${label} · ${team.name}`, onClick: () => void flip() } as const;
   if (variant === "psycho") {
     return <button {...common} className={`tchip${on ? " on" : ""}`}>{failed ? "Crunch: save failed" : label}</button>;
   }
