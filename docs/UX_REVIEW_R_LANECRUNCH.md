@@ -1,0 +1,296 @@
+# VibeSquad UX review: per-lane Crunch (PLAN_LANE_CRUNCH L2)
+
+Date: 2026-11-29 · Build: `unit-ui-lane-crunch-l2` @ `1baecf7f` · Baseline: `docs/UX_REVIEW_R26.md` (Crunch toggle C3, PASS 0/0/3 @ `45a4a533`).
+
+**Setup.** `vite --port 5461` from the unit worktree, `?demo`, Chromium via `scripts/ui-overlap/env.mjs` (`resolvePlaywright` + `findBrowser`). No SKIP: every run launched. Playwright served `/api/teams` and `/__vibesquad/teams` from an in-memory fixture. The fixture is the registry shape with only three squads, renamed VibeSquad / Project A / Project B. Writes (PUT/POST) were captured and applied to that fixture, so nothing reached a real registry. `/__vibesquad/{decisions,log,inbox,…}` and `/api/storybook/**` returned 404. Fixture overrides:
+- VibeSquad (Squad off): Desk lane = On, UI Bois = On, Art Direction = Off. Art Direction's Off is the same as the Squad value.
+- Project A (Squad on): Sim Core = Off.
+
+Viewports were 3200×1800 @ dpr 1.2 (4K@120%), 1920×1080 and 1280×720, each in dark and light, plus phone 390×844 @ dpr 3 (touch). There were 0 page errors in every run. I made no source edits and no git writes. Shots are in `docs/ux-review-lanecrunch/`. I read the plan only after the first pass.
+
+**Verdict at `1baecf7f`: FAIL 1/2/4** (plus 2 nits).
+- **Critical:** the lane ⋯ menu's Crunch choices can't be reached with a mouse.
+- **Major:** the topbar override count disagrees with the sidebar marks.
+- **Major:** on the Decision Desk (the default landing), the topbar pill says "Crunch all lanes" but doesn't say which squad it controls.
+
+## Status vs R26
+
+| R26 item | Now | Evidence |
+|---|---|---|
+| m1: Normal pill label doesn't show state | **Fixed** | Reads "Crunch all lanes on" / "Crunch all lanes off", with the "(N lanes override)" suffix when there are overrides. On state keeps the accent fill (`1080d-desk-pill.png`, `1080d-projA.png`). |
+| m2: phone path slow, Settings search can't find Crunch | **Fixed** | Phone ⋯ drawer has a 44 px row "Crunch all lanes on · Project A" (`phd-drawer.png`). Settings search "crunch" → "Crunch all lanes (per-Squad auto-pilot) · Team · Open →" (`1080d-settings-search.png`). |
+| m3: sb-head pill weight 600 vs 400 | Not re-driven | Out of scope. |
+| n1: pill moves when an agent opens | **Fixed** | The pill is now last in the action row: x=1043 at 1280 on both Overview and the agent page; x=2963 at 4K. |
+
+## L2 checks
+
+| Check | Result | Evidence |
+|---|---|---|
+| Topbar label fits | **Pass** | Width 216–221 px, 28 px tall, no wrap, `scrollWidth == clientWidth`, document overflow 0 at every size and theme. Worst case, 1280×720 agent page: Search@737 · Shortcuts · ◫ Split · ⋯ Details · "Crunch all lanes off (3 lanes override)"@1043–1264. The breadcrumb ends at 543, so 194 px stay free (`720d-agent-topbar.png`, `720l-agent-topbar.png`). |
+| Row mark legibility | **Pass** | 10 px text, 45×15 ("Crunch") / 61×15 ("Crunch off"). Contrast: on-mark 10.97:1 dark / 10.89:1 light; off-mark 9.36:1 dark / 7.94:1 light. Opacity 1 everywhere, dimmed by colour only (`1080d-sidebar-marks.png`, `1080l-sidebar-marks.png`, `4kl-sidebar-marks.png`). |
+| Row mark squeeze/overlap | **Pass** | No overlap with the label or age, no label truncation, the mark stays inside the row at every size. See n1 for a column-alignment nit. |
+| Mark only when effective ≠ Squad | **Pass (as specced)**, but see M1 | UI Bois and Desk lane (On in an Off squad) are marked "Crunch". Sim Core (Off in an On squad) is marked "Crunch off". Art Direction (explicit Off in an Off squad) gets no mark. |
+| Lane ⋯ menu wording | **Pass** | "Crunch: On ▸" / "Crunch: Off ▸" / "Crunch: Inherit (Squad off) ▸". Submenu: "Inherit (Squad off) · ✓ On · Off", and the current choice is ticked and disabled (`1080d-menu.png`, `1080d-submenu.png`). "Inherit (Squad on/off)" is the clearest part of the design. See m2. |
+| Lane ⋯ menu, keyboard | **Pass** | Enter on ⋯ → ↓ to "Crunch: …" → → opens the submenu → Enter on "Inherit". That made exactly 1 PUT `/api/teams`, removed the `crunch` key, dropped the mark, and updated the topbar suffix. |
+| Lane ⋯ menu, mouse | **FAIL** | See C1. |
+| Palette | **Pass**, with m3 | "Crunch lane: Sim Core · Off → On" and "Crunch lane: Economy & Balance · Inherit (Squad on) → Off" read well. Enter made 1 write (`1080d-palette-sim.png`). |
+| Team Settings | **Pass**, with m4 | The checkbox reads "Crunch all lanes: lanes act on their leans until …" (`1080d-settings-cb.png`). |
+| Phone | **Pass** | The drawer row names the squad. Phone lane rows have no marks, which is out of L2 scope. |
+| Compact contract | **Mostly pass** | The submenu opens in place with 3 rows. The palette "crunch" query is the exception: see m3. |
+
+## Findings
+
+### Critical
+
+- **C1 · Clicking "Crunch: … ▸" closes the menu, so Inherit/On/Off can't be reached with a mouse.**
+  - **Job hurt:** job 5 (intervene). Setting one lane's autonomy is the whole point of L2, and the ⋯ menu is the main desktop path. The menu just vanishes and nothing is written.
+  - **Evidence:**
+    - 0 of 5 clicks opened the submenu. Real mouse clicks at the item centre, and Enter on the focused item, both closed the menu with 0 writes (`1080d-menu-before-click.png` → `1080d-menu-after-click.png`).
+    - An instrumented window `click` listener saw the target as `{connected:false, inMenu:false}`.
+    - Only the keyboard → path works.
+  - **Cause:** `src/CommandPalette.tsx:243-246`, the submenu branch, calls `setCtx({...s, items: it.submenu})`. The rows are keyed by label (`key={it.label}`, `:237`), so React swaps them synchronously and unmounts the clicked button. The click then bubbles to `onWinClick` (`:184-186`). That handler runs `closest('[data-testid="custom-context-menu"]')` on a detached node, gets null, and calls `close()`. The parent item's own `run` (the 3-step cycle) is also unreachable.
+  - **Fix:** call `e.stopPropagation()` in the submenu branch (or check `e.composedPath()` in `onWinClick`). Add a DOM/Playwright test that clicks the parent and expects the 3 sub-items. `test/lane-crunch.test.mjs` only checks the pure item list.
+  - **Files:** `src/CommandPalette.tsx`, `test/lane-crunch.test.mjs` · **Effort:** XS
+
+### Major
+
+- **M1 · "(N lanes override)" counts lanes the sidebar never marks.**
+  - **Job hurt:** job 2 (monitor). The owner reads "Crunch all lanes off (3 lanes override)" and finds only 2 marks. The third override can only be found by opening every lane's menu or scrolling the palette.
+  - **Evidence:**
+    - The fixture gives VibeSquad 3 explicit flags: the topbar says "(3 lanes override)", but only 2 rows are marked (`1080d-projA.png`, `1080d-sidebar-marks.png`).
+    - The palette's own cycle creates this state. "Crunch lane: Sim Core · Off → On" + Enter wrote `crunch:true` in an On squad. The mark disappeared, but the topbar still reads "Crunch all lanes on (1 lane overrides)" with no marked row anywhere.
+    - Turning the Squad toggle on after pinning a lane On has the same result.
+  - **Cause:** `crunchOverrideCount` (`src/crunchMode.ts:140-143`) counts any explicit `crunch`. The mark uses `laneCrunchDiffers` (`:130-137`), which only fires when the effective value differs from the Squad. On top of that, `nextLaneCrunch` (`:151-162`) cycles Off → On → Inherit, so its second step always creates a pin that matches the Squad.
+  - **Fix (lean):**
+    - Count in the suffix only what differs, so it matches the marks.
+    - Make the palette/parent cycle 2-way: Inherit ↔ opposite-of-Squad. Explicit same-as-Squad pins stay available in the submenu only.
+    - If pins that match the Squad must stay visible, give them a faint "pinned" mark, so every lane in the count has a mark.
+
+    See Owner decisions.
+  - **Files:** `src/crunchMode.ts`, `src/CrunchToggle.tsx` · **Effort:** S
+
+- **M2 · On the Decision Desk the pill says "Crunch all lanes" but controls one unnamed squad.**
+  - **Job hurt:** job 5. The Decision Desk is the default landing and spans every project. Its pill read "Crunch all lanes on (1 lane overrides)", but it was Project A's toggle: the current squad is the expanded project. One click writes a squad-wide autonomy policy to the wrong place, as far as the owner can tell. The L2 rename to "all lanes" makes "all projects" the natural reading.
+  - **Evidence:** `1080d-desk-pill.png`. The tooltip doesn't name the squad either. Phone ("Crunch all lanes on · Project A", `phd-drawer.png`) and the palette ("Turn Crunch off · Project A") do name it, so only the desktop pill is anonymous.
+  - **Cause:** `src/CrunchToggle.tsx`. The `label` is `${CRUNCH_LABEL} ${state}${overPart}`, with no squad name for the boring variant.
+  - **Fix:** append " · <Squad>" on squad-agnostic pages (Decision Desk, Usage), or always. At the 1280 worst case that adds about 70–90 px into a 194 px gap. Or hide the pill where no squad page is open. Put the squad in the tooltip either way.
+  - **Files:** `src/CrunchToggle.tsx`, `src/BoringAde.tsx` · **Effort:** XS–S
+
+### Minor
+
+- **m1 · The project Overview never shows which lanes override.** The VibeSquad Overview lane table lists UI Bois and Desk lane with no Crunch cue, while the topbar says "(3 lanes override)". With the Desk expanded, the marked sidebar rows sit below the fold (`1080d-projA.png`, `720d-projA.png`).
+  - **Fix:** reuse the row mark next to the lane name in the Overview table. Or make the topbar suffix a button that opens the palette filtered to `crunch lane`.
+  - **Files:** `src/BoringAde.tsx` (Overview table) · **Effort:** S
+- **m2 · The submenu loses its context.** It replaces the menu in place with "Inherit (Squad off) · ✓ On · Off" and no title or back row. "On" of what? Esc closes the whole menu.
+  - **Fix:** add a disabled header "Crunch · <lane>", or label the items "Crunch on" / "Crunch off".
+  - **Files:** `src/CommandPalette.tsx:440-460` · **Effort:** XS
+- **m3 · A bare "crunch" in the palette floods it.** You get 18 rows: the squad toggle, 16 lanes and Settings (`1080d-palette-crunch.png`). The list includes the hidden lanes Bug Runner and Perfection (`hidden: true`), which the sidebar never shows. This strains the compact contract.
+  - **Fix:**
+    - List lane rows only once the query has `lane`, a lane name or an `@code`.
+    - Exclude `hidden` lanes in `crunchLanePaletteItems`.
+  - **Files:** `src/crunchMode.ts:220-245`, `src/CommandPalette.tsx` · **Effort:** XS
+- **m4 · Team Settings doesn't mention overrides.** The "Crunch all lanes" checkbox for VibeSquad is unchecked while 2 lanes are pinned On, and checking it leaves pinned-Off lanes off. The topbar shows "(N lanes override)"; Settings shows nothing.
+  - **Fix:** reuse `crunchOverrideSuffix` after the label.
+  - **Files:** `src/TeamSettingsModal.tsx` · **Effort:** XS
+
+### Nits
+
+- **n1 · The mark column jumps.** The mark sits left of the age when a row has one (UI Bois), and at the row's right edge when it doesn't (Desk lane), about 55 px apart (`4kl-sidebar-marks.png`). A fixed slot before the age would line marks up.
+- **n2 · The on-mark reads just "Crunch"; the off-mark reads "Crunch off".** "Crunch on" would mirror it and match the topbar's state-in-label fix from R26 m1.
+
+## Owner decisions
+
+- **What counts as a "lane override"?**
+  - (a) Any explicit per-lane value, as shipped. The count can then exceed the visible marks (M1).
+  - (b) Only lanes whose effective Crunch differs from the Squad. The count always equals the marks.
+  - (c) Any explicit value, with every one of them marked, using a faint "pinned" mark for values that match the Squad.
+
+  **Recommendation: (b)**, plus the 2-way palette cycle. A pin that matches the Squad has no effect today, and the owner reads the count as "how many lanes behave differently". If pins must survive Squad flips visibly, choose (c).
+
+## Not driven / not charged
+
+- Ctrl+J and 10+ alerts sequences were not driven: they're outside this unit's area. Breadcrumb = open agent held on `?agent=demo-impl-1` ("VibeSquad › Desk › Worker").
+- The Psycho Toolbar chip shares the new label (`CrunchToggle` tchip). Not driven: Psycho is retired.
+- R26 m3 (sb-head font weight) was not re-driven.
+
+---
+
+# Round 2 (re-review of the fix commit)
+
+Date: 2026-11-29 · Build: `unit-ui-lane-crunch-l2` @ `99260771` (fix on top of `1baecf7f`) · Previous: Round 1 above (FAIL 1/2/4).
+
+**Setup.** Same as Round 1: `vite --port 5462` from the unit worktree, `?demo`, Chromium through `resolvePlaywright` + `findBrowser`. No SKIP: every run launched. `/api/teams` and `/__vibesquad/teams` were served from the Round 1 in-memory fixture (VibeSquad / Project A / Project B), and writes were captured. Sizes: 3200×1800 @ dpr 1.2, 1920×1080 and 1280×720, each in dark and light, plus phone 390×844 @ dpr 3. Page errors were 0 in every run. I made no source edits and no git writes. Shots are in `docs/ux-review-lanecrunch/r2/`.
+
+**Verdict at `99260771`: FAIL 0/1/3** (plus 2 nits).
+- C1, M1, m1, m2 and m4 are fixed.
+- M2 is fixed as the lead scoped it (tooltip and aria). The visible label is still not named; that is now minor m7.
+- The one major is new and in this unit's area: a palette Crunch pick on a removed lane writes a duplicate lane record into the registry (M3).
+
+## Status vs Round 1
+
+| R1 item | Now | Evidence |
+|---|---|---|
+| **C1** mouse/Enter can't open the "Crunch: … ▸" submenu | **Fixed** | Real mouse clicks at the item centre opened the submenu 5/5 times at 1080d, 4kl and 720d: "Crunch for Sim Core · Inherit (Squad on) · On · ✓ Off". There were 0 writes on open. A mouse pick of "Inherit" made 1 write, removed the `crunch` key, dropped the mark, and changed the topbar to "Crunch all lanes on". Enter on the focused parent opened the submenu with focus on "On". ↓ to "Off" and Enter made 1 write (`crunch:false`), brought the mark back and set "(1 lane overrides)". On Economy & Balance, a mouse pick of On and then Off made exactly 1 write each. Shots: `r2/1080d-c1-mouse-sub.png`, `r2/4kl-c1-mouse-sub.png`, `r2/720d-c1-mouse-sub.png`, `r2/1080d-c1-enter-sub.png`. |
+| **M1** "(N lanes override)" ≠ row marks | **Fixed** | VibeSquad (Squad off) has Desk lane = On, UI Bois = On and Art Direction = Off. The topbar said "(2 lanes override)", with 2 sidebar marks and 2 Overview marks. The palette cycle then went: UI Bois On→Inherit (1 = 1 mark), Inherit→On (2 = 2), Art Direction explicit Off→Inherit (2 = 2, no effective change), Inherit→On (3 = 3). Flipping the Squad on gave 0 = 0, because all three pins now match the Squad. Flipping it off again gave 3 = 3. The suffix equals the marks at every step. The palette cycle is now 2-way (Inherit ↔ opposite-of-Squad). An explicit same-as-Squad pin first goes to Inherit (`r2/1080d-m1-overview.png`, `r2/1080d-m1-after-flip.png`). |
+| **M2** Desk pill doesn't name the Squad | **Fixed as scoped** (tooltip/aria) | On the Decision Desk, the aria-label reads "Crunch all lanes on (1 lane overrides) · Project A". The tooltip reads "Crunch all lanes (1 lane overrides) · Project A: … Click to turn off for Project A." The Usage page does the same. The visible text is unchanged: "Crunch all lanes on (1 lane overrides)" (`r2/1080d-m2-desk-pill.png`). See m7 and Owner decisions. |
+| m1 Overview never shows which lanes override | **Fixed** | The VibeSquad Overview table shows a "Crunch on" pill after UI Bois and Desk lane (`r2/1080d-m1-overview.png`). |
+| m2 submenu loses context | **Fixed** | The submenu now has the disabled heading "Crunch for Sim Core". Esc closes the whole menu, which is acceptable. |
+| m3 bare "crunch" floods the palette | **Partly fixed** | Hidden lanes are gone: "crunch bug runner" and "crunch perfection" return 0 rows. A bare "crunch" still lists 16 rows: the Squad toggle, 14 lanes and Settings (`r2/1080d-m3-crunch.png`). Two of those rows are registry-removed lanes (Main Game, UI Lab), which feeds M3. Still minor. |
+| m4 Settings silent on overrides | **Fixed** | The label now ends "… Lanes with their own Crunch setting keep it (see the lane ⋯ menu)." (`r2/1080d-settings-cb.png`). It gives no count, which is fine. |
+| n1 mark column jumps | **Open** | The mark is 58 px from the row's right edge when the row has an age, and 12 px when it doesn't (`r2/4kd-sidebar-marks.png`). |
+| n2 "Crunch" vs "Crunch off" | **Fixed, but caused m5** | The mark now reads "Crunch on" (59 px, up from 45 px). |
+| Topbar pill fit | **Pass** | 216–220 px wide, 28 px tall, no wrap, `scrollWidth == clientWidth`, document overflow 0 at 4K, 1080 and 720 in both themes. At 720 the pill starts at x=1044 and the title ends at 502. |
+| Phone | **Pass** | The drawer row reads "Crunch all lanes on · Project A", 44 px tall, with no overflow (`r2/phd-drawer-crop.png`). |
+| Deep link `?agent=demo-impl-1` | **Pass** | The breadcrumb reads "VibeSquad › Desk › Worker" and exactly one sidebar row is selected. The pill aria reads "… · VibeSquad" and 2 marks are shown. |
+
+## Findings (Round 2)
+
+### Major
+
+- **M3 · A palette Crunch pick on a registry-removed lane writes a duplicate lane record (it un-removes the lane).**
+  - **Job hurt:** job 5 (intervene) and registry integrity. Main Game and UI Lab are `state:"removed"` in Project A but still show in the sidebar because agents run there. A bare "crunch" lists both. Picking "Crunch lane: Main Game · Inherit (Squad on) → Off" does not touch the removed record. It appends a second `{"id":"main-game","name":"Main Game","crunch":false}` with no `state`. Picking Inherit afterwards strips `crunch` but leaves `{"id":"main-game","name":"Main Game"}` behind for good. The registry now holds two `main-game` records: one removed, one live. The owner sees nothing different (Overview still lists 15 lanes), so the resurrected lane only surfaces after its agents leave, and no UI can remove just the duplicate.
+  - **Evidence:** driver `removed.mjs` / `removed2.mjs`. After both picks, the captured registry had `main-game` records `[{…,"state":"removed","removedAt":"2026-11-05T23:03:46.658Z"},{"id":"main-game","name":"Main Game"}]`. After the Off pick, the topbar read "(1 lane overrides)" and the sidebar marked `boring-lane-crunch-main-game`.
+  - **Cause:**
+    - `src/CommandPalette.tsx:743-753` feeds `crunchLanePaletteItems` with `curView.lanes` that are `dynamic`. That includes lanes whose registry record is removed, so the `state !== "removed"` filter at `src/crunchMode.ts:227` never sees the removed record.
+    - `patchLaneCrunch` (`src/crunchMode.ts:172-184`) skips removed records, finds no hit, and `lanes.push({id, name, crunch})`.
+  - **Fix:**
+    - In `patchLaneCrunch`, never push when a record with that id exists, removed or not. Either no-op and return `{disk:false}` with a toast, or patch the removed record only if lanes are meant to be revivable.
+    - Drop dynamic lanes whose id or alias matches a removed record from the palette list, and from the ⋯ menu if it offers Crunch there.
+    - Add a unit test: a removed lane plus a dynamic duplicate means the palette has no row, and `patchLaneCrunch` returns teams with no added record.
+  - **Files:** `src/crunchMode.ts`, `src/CommandPalette.tsx`, `test/lane-crunch.test.mjs` · **Effort:** XS
+
+### Minor
+
+- **m5 · Lane names on marked rows truncate at 1080 and 720.** The wider "Crunch on" mark plus the age leave the label too little room.
+  - **Job hurt:** job 2 (monitor). The mark says "this lane differs", but the name of the lane it marks is cut.
+  - **Evidence** (`r2/1080d-trunc.png`, `r2/720l-trunc.png`; shown/needed px):
+
+    | Lane | 1080 | 1280×720 |
+    |---|---|---|
+    | Art Direction | "Art D…" 39/77 | 22/77 |
+    | UI Bois | "UI B…" 40/42 | "UI…" 22/42 |
+    | Wiki | fits | 17/26 |
+    | Platform, QA & Security | 84/143 | 67/143 |
+
+    4K has no truncation (`r2/4kd-trunc.png`). The row `title` has the full name, and the Overview table (m1 fix) names them in full.
+  - **Cause:** the mark text change at `src/BoringAde.tsx:1058` adds about 14 px. `.boring-lane-crunch` is `flex: 0 0 auto` (`src/boring.css:1649`), so the label absorbs the whole squeeze.
+  - **Fix:** when the sidebar is narrow (a container query on the lane row), shorten the mark to "On"/"Off" (or a glyph, with the full text in `title`). Or let the mark replace the age on marked rows, which also fixes n1.
+  - **Files:** `src/BoringAde.tsx`, `src/boring.css` · **Effort:** XS–S
+- **m3 (carried) · A bare "crunch" still lists 16 rows.** The rows also include removed lanes (see M3).
+  - **Fix:** list lane rows only when the query has `lane`, a lane name or an `@code`.
+  - **Files:** `src/crunchMode.ts`, `src/CommandPalette.tsx` · **Effort:** XS
+- **m7 · The Desk pill's visible label still doesn't name the Squad (residual of M2).** The tooltip and aria now say "· Project A", but a click without hovering still writes a Squad-wide policy from a page that spans every project, under a label that reads as global.
+  - **Fix:** append " · <Squad>" to the visible label on Squad-agnostic pages (Decision Desk, Usage). The 1280 worst case still has about 190 px free.
+  - **Files:** `src/CrunchToggle.tsx` · **Effort:** XS
+  - This is an Owner decision, because the lead scoped M2 to the tooltip.
+
+### Nits
+
+- **n1 (carried)** The mark column jumps between rows with and without an age (see m5's fix).
+- **n3** After a mouse click on "Crunch: … ▸", focus drops to `<body>`, so ↓/Enter can't continue from the keyboard. (Enter on the parent does focus "On".) Fix: focus the first enabled sub-item after the swap.
+
+## Owner decisions (Round 2)
+
+- **Should the Desk pill name the Squad in its visible label, or only in its tooltip?**
+  - (a) Tooltip/aria only, as shipped.
+  - (b) Visible " · <Squad>" on Squad-agnostic pages only (Decision Desk, Usage).
+  - (c) Always visible.
+
+  **Recommendation: (b).** The Desk is the default landing and spans every project. The label alone should say which Squad one click changes. On Squad pages the breadcrumb already says it.
+
+## Not driven / not charged (Round 2)
+
+- The 10+ alerts and worker-open sequences are outside this unit's area. Ctrl+J from the deep link held the breadcrumb "VibeSquad › Desk › Worker".
+- The C1 driver's second lane (Economy & Balance) timed out at 720. Playwright was clicking an off-screen ⋯ while the sidebar scrolled. Once the row was scrolled into view first, the menu opened ("Stop All Running · Crunch: Off ▸ · Kill / remove lane…"). Not charged.
+- I couldn't open the ⋯ menu on the removed Main Game row from the driver, so it's unverified whether that menu offers Crunch too. M3 is charged on the palette path only.
+
+# Round 3 (re-review of fix 2)
+
+Date: 2026-11-29 · Build: `unit-ui-lane-crunch-l2` @ `e04f4be9` (fix 2 on top of `99260771`) · Previous: Round 2 above (FAIL 0/1/3).
+
+**Setup.** Same as Rounds 1 and 2: `vite --port 5463` from the unit worktree, `?demo`, Chromium through `resolvePlaywright` + `findBrowser`. No SKIP: every run launched. `/api/teams` and `/__vibesquad/teams` were served from the same in-memory fixture (VibeSquad / Project A / Project B), and writes were captured. Sizes: 3200×1800 @ dpr 1.2, 1920×1080 and 1280×720, each in dark and light, plus phone 390×844 @ dpr 3. Page errors were 0 in every run. I made no source edits and no git writes. Drivers are in `~/.cache/ux-lanecrunch/r3/`. Shots are in `docs/ux-review-lanecrunch/r3/`.
+
+**Verdict at `e04f4be9`: PASS 0/0/4** (m7 is with the owner and not counted).
+- M3, n1 and n3 are fixed. M3 now holds on both the palette and the ⋯ menu.
+- m5 is mostly fixed. One marked name per size still truncates.
+- There are two new minors:
+  - m8: the removed-lane filter also drops a live lane from the palette.
+  - m9: after a mouse open, the hover highlight and the Enter target can be different rows.
+
+## Status vs Round 2
+
+| R2 item | Now | Evidence |
+|---|---|---|
+| **M3** palette pick on a removed lane writes a duplicate record | **Fixed** | See the three rows below. |
+| ↳ Palette | No row | In Project A, a bare "crunch" lists 12 lanes, and Main Game and UI Lab are gone. "crunch lane main" and "crunch lane ui lab" return 0 rows, and Enter on the empty list made 0 writes (`r3/1080d-pal-efi.png`). |
+| ↳ ⋯ menu | No Crunch item | This time the menu opened on both removed rows, by ⋯ click and by right-click. Main Game (agents running, "3m ago") shows "Stop All Running (1)… · Kill / remove lane…". UI Lab shows "Stop All Running (none running) · Kill / remove lane…". Neither has a Crunch item. The Sim Core control row in the same Squad still shows "Crunch: Inherit (Squad on) ▸" (`r3/1080d-main-game-menu.png`, `r3/1080d-ui-lab-menu.png`, `r3/1080d-sim-core-menu.png`). |
+| ↳ Registry | No duplicate | Every removed-lane path made 0 writes, so `main-game` is still one removed record. `patchLaneCrunch` (pure, from the source at `e04f4be9`) leaves the registry unchanged for a removed id. |
+| m5 lane names truncate on marked rows | **Mostly fixed** (see m5 below) | On marked rows the compact mark ("On" 25 px / "Off" 27 px) now replaces the age. Rows that had an age gain 21–27 px: at 1080, Art Direction is 129/129 (was 39/77 in R2) and UI Bois is 129/129 (was 40/42). At 720, Art Direction is 111/111 and UI Bois is 111/111. Rows with no age lose 24–27 px instead. At 4K nothing truncates in either theme. |
+| ↳ Legibility | Pass | 10 px, weight 600, opacity 1. Contrast is about 12:1 for On and 9–10:1 for Off, in both themes. `aria-label` is "Crunch on"/"Crunch off", and the `title` is "Crunch on for this lane (Squad off)" / "Crunch off for this lane (Squad on)". The row `title` still holds the full lane name (`r3/1080d-m5-marks.png`, `r3/1080d-m5-efi.png`, `r3/720l-m5-efi.png`, `r3/4kl-m5-efi.png`). |
+| ↳ Bugs desk tile | Pass | The compact "Off" (27 px) sits under "no agent" with no clip at 4K, 1080 or 720 (`r3/1080d-bugs-tile.png`). |
+| **n3** mouse click on "Crunch: … ▸" leaves focus on `<body>` | **Fixed** (see m9) | After a real mouse click on the parent at 1080d, 4kl and 720d, on Sim Core and on Economy & Balance, `document.activeElement` is "Inherit (Squad on)", the first enabled choice and inside the menu. ↓ moves to "On", and Enter makes 1 write (`crunch:true`) and closes the menu. |
+| n1 mark column jumps | **Fixed** | At 4K every mark and every age ends 26 px from the row's right edge (the one exception is Main Game, whose badge sits after the age). |
+| m3 bare "crunch" floods the palette | **Open (carried)** | 14 rows in Project A and 19 in VibeSquad (`r3/1080d-pal-vibesquad.png`). Removed lanes are gone. |
+| m7 Desk pill's visible label doesn't name the Squad | With the owner, not counted | Unchanged. |
+
+**Spot checks (still hold):**
+- **C1:** a mouse click on the parent opened the submenu 5/5 times at 1080d, 4kl and 720d, with 0 writes on open. Mouse Inherit makes 1 write and removes the key. Keyboard Enter → ↓ Off → Enter makes 1 write. Economy & Balance mouse On / Off make 1 write each (`r3/*-c1-mouse-sub.png`).
+- **M1:** within the current Squad, the topbar suffix equals the marks at every step: 2 → 1 → 2 → 2 → 3, Squad on 0, Squad off 3. The Overview marks agree. Project A's own mark shows too when it is expanded, which is expected (`r3/1080d-m1-overview.png`, `r3/1080d-m1-after-flip.png`).
+- **M2:** tooltip and aria name the Squad on the Desk and Usage pages (`r3/1080d-m2-desk.png`).
+- **Phone:** the drawer row reads "Crunch all lanes on · Project A", 44 px tall, with no overflow (`r3/phd-drawer.png`).
+- **Deep link `?agent=demo-impl-1`:** the breadcrumb reads "VibeSquad › Desk › Worker", 2 marks show, and Ctrl+J holds (`r3/1080d-agent-deeplink.png`).
+
+## Findings (Round 3)
+
+### Critical / Major
+
+None open.
+
+### Minor
+
+- **m8 (new, regression in `e04f4be9`) · The removed-lane filter also hides a live lane from the palette.**
+  - **The case:** VibeSquad's live, standing lane "Workflows" (`id: perfection`, `state: pinned`, `aliases: ["perfection-2","perf"]`) was renamed over an old record that is now `perfection-2`, `state: removed`. This is a real registry case, not a made-up one.
+  - **Job hurt:** job 5 (intervene). At `99260771` the palette listed "Crunch lane: Workflows · Inherit (Squad off) → On". At `e04f4be9` it doesn't: VibeSquad drops from 18 lane rows to 17, and "crunch workflows" returns 0. When the lane is idle it has no sidebar row, so the palette was its only Crunch path. Once it runs, its ⋯ menu still offers Crunch, because `isLaneRemoved(team,"perfection")` is false.
+  - **Evidence:** I ran `crunchLanePaletteItems` from both commits on the same fixture (`r3/wfcheck.mjs`). In the browser, "crunch workflows" returned n=0 (`r3/1080d-pal-vibesquad.png`).
+  - **Cause:** `src/crunchMode.ts:242-248`. `matchesRemoved` also tests a **live** registry lane's own aliases against removed ids, so a lane that took over a removed id by rename is filtered out. The dynamic-lane guard at `src/CommandPalette.tsx:749` already covers the M3 case.
+  - **Fix:**
+    - Apply the removed-key test only to lanes that have no live registry record: dynamic lanes, or ids where `findCrunchLane(team, id)` is undefined.
+    - Do the same in `isLaneRemoved` (`:444`, `:749`), so that an agent still using an old aliased id resolves to the live lane instead of losing Crunch.
+    - Add a test for this alias-takeover shape.
+  - **Files:** `src/crunchMode.ts`, `test/lane-crunch.test.mjs` · **Effort:** XS
+- **m9 (new, side effect of the n3 fix) · After a mouse open, the highlighted submenu row and the Enter target can be different rows.**
+  - **Job hurt:** job 5 (intervene). It only bites a user who mixes mouse and keyboard.
+  - **What happens:** at 1080d the pointer stays where the parent was, and after the swap that spot is over "On", so "On" gets the hover background (`rgb(38,38,50)`). Focus sits on "Inherit (Squad on)" with no visible style, because `:focus-visible` is false after programmatic focus following a mouse click. Pressing Enter without moving the mouse writes **Inherit**, not the highlighted On.
+  - **Impact here:** in this case (Squad on) the outcome happens to be the same, so the mark stays off. With the other geometry, or Squad off, the wrong pick shows only as a mark change. At 4kl the pointer happened to land on Inherit, so the two agreed.
+  - **Evidence:** `r3/1080d-n3-hover-vs-focus.png`, driver `n3b.mjs`. The computed styles were: Inherit `focus=true` with a transparent background, and On `hover=true` with `bg rgb(38,38,50)`.
+  - **Cause:** `src/CommandPalette.tsx:246` sets `kbd:true` on a mouse open, so `:216` focuses item 0 programmatically. `src/boring.css:1292-1293` styles only `:hover` and `:focus-visible`.
+  - **Fix:** move focus to an item on `pointerenter` (the standard roving menu), so hover and focus are the same row. Or style `[role=menuitem]:focus` inside `.ctx-menu` the same as hover.
+  - **Files:** `src/CommandPalette.tsx`, `src/boring.css` · **Effort:** XS
+- **m5 (residual) · A marked row with no age still loses 24–27 px of name, so one long name per size truncates.**
+  - **Evidence** (shown/needed px, against the same row unmarked):
+
+    | Size | Lane | Marked | Unmarked |
+    |---|---|---|---|
+    | 1080, both themes | Platform, QA & Security | 126/143 | 153/153 |
+    | 720, both themes | Economy & Balance | 109/123 ("Economy & Bala…") | 136/136 |
+
+    Platform, QA & Security is already 136/143 unmarked at 720, so it was truncating before this unit too. 4K is clean. The full names are in the row `title` and the Overview table.
+  - **Fix (optional):** on narrow sidebars, use a ~10 px glyph or tint the status dot ring instead of a text pill. Or accept this: it is now 1 row per size, down from 4.
+  - **Files:** `src/BoringAde.tsx:1060,1088`, `src/boring.css` · **Effort:** XS
+- **m3 (carried) · A bare "crunch" lists every lane** (14 in Project A, 19 in VibeSquad).
+  - **Fix:** as in R2, list lane rows only once the query names a lane, `lane` or an `@code`.
+
+### Nits
+
+- **n4** The compact "Off" mark has the word "Crunch" only in its tooltip. Next to an idle lane's hollow dot it can read as "lane is off". "On" next to a pinned lane reads fine. If m5's glyph route is taken, this goes away. Otherwise consider "⚡Off" and "⚡On" (about 8 px more).
+- **n5** A marked row hides its age: Art Direction's "8m ago" and Wiki's "15m ago" are not shown while the mark is up. This was the R2 suggestion and the Overview still shows activity, so I accept it. I'm only noting the trade.
+
+## Owner decisions (Round 3)
+
+- **m7 (from R2)** is still open with the owner. My recommendation is unchanged: (b), a visible " · <Squad>" on Squad-agnostic pages.
+
+## Not driven / not charged (Round 3)
+
+- The 10+ alerts and worker-open sequences are outside this unit's area.
+- The R2 C1 driver timed out again at 720 on an off-screen ⋯ for Economy & Balance. I added `scrollIntoViewIfNeeded` and the full 720d run then passed. Not charged.
+- The sidebar shows marks for every expanded Squad, while the topbar suffix counts only the current Squad. This is consistent per Squad and was not charged in R2.
