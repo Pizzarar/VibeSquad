@@ -117,7 +117,7 @@ export function snippetAround(text: string, q: string, radius = 50): string | nu
 }
 
 export type CtxItem = { label: string; run: () => void; /** Compact nested choices opened in-place inside the same menu. */ submenu?: CtxItem[]; /** Rendered inert (e.g. "(none running)"). */ disabled?: boolean; /** Danger styling (destructive entry). */ danger?: boolean; /** Draw a separator above this entry. */ separatorBefore?: boolean };
-export type CtxMenuState = { x: number; y: number; items: CtxItem[]; anchor?: Element | null; kbd?: boolean; pointer?: { x: number; y: number } | null } | null;
+export type CtxMenuState = { x: number; y: number; items: CtxItem[]; anchor?: Element | null; kbd?: boolean; fromContextMenu?: boolean; pointer?: { x: number; y: number } | null } | null;
 
 export function agentCtxItems(m: { id: string; cwd?: string | null; title?: string | null; status?: string | null; archivedAt?: string | null; labels?: Record<string, string> | null }, a: { open: () => void; split: () => void; archive: () => void }): CtxItem[] {
   return [
@@ -153,21 +153,23 @@ export function messageCtxItems(text: string, agentId: string, park?: (t: string
 // ---- context menu store -------------------------------------------------------------------
 
 let ctxState: CtxMenuState = null;
+let ctxOpenSeq = 0;
 const ctxListeners = new Set<() => void>();
 const setCtx = (s: CtxMenuState) => {
   ctxState = s;
   ctxListeners.forEach((l) => l());
 };
 
-export function openContextMenu(e: { clientX: number; clientY: number; currentTarget?: unknown; preventDefault: () => void; stopPropagation: () => void }, items: CtxItem[]) {
+export function openContextMenu(e: { clientX: number; clientY: number; currentTarget?: unknown; type?: string; preventDefault: () => void; stopPropagation: () => void }, items: CtxItem[]) {
   e.preventDefault();
   e.stopPropagation();
+  ctxOpenSeq += 1;
   const anchor = (e.currentTarget as Element | null) ?? null;
   rememberCtxAnchor(anchor);
   // A keyboard-fired click reports (0,0): anchor under the trigger instead and let the host move focus into the menu.
   const kbd = e.clientX === 0 && e.clientY === 0 && typeof anchor?.getBoundingClientRect === "function";
   const r = kbd ? anchor!.getBoundingClientRect() : null;
-  setCtx({ x: r ? r.left : e.clientX, y: r ? r.bottom : e.clientY, items, anchor: (e.currentTarget as Element | null) ?? null, kbd });
+  setCtx({ x: r ? r.left : e.clientX, y: r ? r.bottom : e.clientY, items, anchor: (e.currentTarget as Element | null) ?? null, kbd, fromContextMenu: e.type === "contextmenu" });
 }
 
 /** Hover-to-focus keeps hover and Enter on the same row, but never pulls focus out of an input/textarea elsewhere on the page (idea-1353). */
@@ -193,27 +195,36 @@ function ContextMenuHost() {
   const inMenu = (el: Element | null) => Boolean(el?.closest?.('[data-testid="custom-context-menu"]'));
   const meaningful = (el: Element | null): el is HTMLElement =>
     el instanceof HTMLElement && el.isConnected && el !== document.body && el !== document.documentElement && !inMenu(el);
+  const isVisibleFocusable = (el: Element | null): el is HTMLElement => {
+    if (!meaningful(el)) return false;
+    if (el.matches(":disabled") || el.closest("[inert], [hidden]")) return false;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({ visibilityProperty: true })) return false;
+    if (el.getClientRects().length === 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.visibility !== "collapse";
+  };
   const restoreFocus = (anchor: Element | null | undefined = s?.anchor) => {
     const a = document.activeElement;
-    if (a && a !== document.body && a !== document.documentElement && !inMenu(a)) return; // focus already lives elsewhere (e.g. a click target or moved by item action): leave it
-    if (meaningful(prevFocus.current)) {
+    if (isVisibleFocusable(a)) return; // focus already lives on a visible element outside the menu (e.g. a click target or moved by item action): leave it
+    if (isVisibleFocusable(prevFocus.current)) {
       prevFocus.current.focus({ preventScroll: true });
       if (document.activeElement === prevFocus.current) return;
     }
-    if (meaningful(anchor ?? null)) {
+    if (isVisibleFocusable(anchor ?? null)) {
       (anchor as HTMLElement).focus({ preventScroll: true });
       if (document.activeElement === anchor) return;
       // A right-clicked row (.boring-conv-line) is a plain div (focus() is a no-op): fall back to its own ⋯ button.
       const rowBtn = (anchor as HTMLElement).querySelector?.<HTMLElement>(".boring-row-menu-btn");
-      if (rowBtn && rowBtn.isConnected) rowBtn.focus({ preventScroll: true });
+      if (isVisibleFocusable(rowBtn ?? null)) rowBtn!.focus({ preventScroll: true });
     }
   };
   useEffect(() => {
     const isCtxDown = (e: MouseEvent) => e.button === 2 || (e.button === 0 && e.ctrlKey);
+    const clearPre = () => { preRightClickFocus.current = null; };
     const onPointerDown = (e: PointerEvent) => {
       if (isCtxDown(e)) {
         const a = document.activeElement;
-        preRightClickFocus.current = meaningful(a) ? a : null;
+        preRightClickFocus.current = isVisibleFocusable(a) ? a : null;
       } else {
         preRightClickFocus.current = null;
       }
@@ -222,11 +233,22 @@ function ContextMenuHost() {
       if (isCtxDown(e)) {
         if (!preRightClickFocus.current) {
           const a = document.activeElement;
-          preRightClickFocus.current = meaningful(a) ? a : null;
+          preRightClickFocus.current = isVisibleFocusable(a) ? a : null;
         }
       } else {
         preRightClickFocus.current = null;
       }
+    };
+    let clearTimer: ReturnType<typeof setTimeout> | null = null;
+    const onContextMenu = () => {
+      // Drop the captured focus on the next tick if this right-click opened no app menu (e.g. native browser menu).
+      // Use a macrotask (not queueMicrotask): browsers flush microtasks after each capture listener, before React's #root handler runs.
+      const seq = ctxOpenSeq;
+      if (clearTimer !== null) clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => {
+        clearTimer = null;
+        if (ctxOpenSeq === seq) preRightClickFocus.current = null;
+      }, 0);
     };
     const onFocusIn = (e: FocusEvent) => {
       const t = e.target as Element | null;
@@ -234,11 +256,20 @@ function ContextMenuHost() {
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("contextmenu", onContextMenu, true);
     window.addEventListener("focusin", onFocusIn, true);
+    window.addEventListener("keydown", clearPre, true);
+    window.addEventListener("pointercancel", clearPre, true);
+    window.addEventListener("blur", clearPre);
     return () => {
+      if (clearTimer !== null) clearTimeout(clearTimer);
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("contextmenu", onContextMenu, true);
       window.removeEventListener("focusin", onFocusIn, true);
+      window.removeEventListener("keydown", clearPre, true);
+      window.removeEventListener("pointercancel", clearPre, true);
+      window.removeEventListener("blur", clearPre);
     };
   }, []);
   useEffect(() => {
@@ -247,14 +278,15 @@ function ContextMenuHost() {
       prevFocus.current = null;
       return;
     }
+    const capturedRightClick = preRightClickFocus.current;
+    preRightClickFocus.current = null;
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
-      prevFocus.current = meaningful(document.activeElement)
+      prevFocus.current = isVisibleFocusable(document.activeElement)
         ? document.activeElement
-        : meaningful(preRightClickFocus.current)
-          ? preRightClickFocus.current
+        : s.fromContextMenu && !s.kbd && isVisibleFocusable(capturedRightClick)
+          ? capturedRightClick
           : null;
-      preRightClickFocus.current = null;
     }
     const close = () => {
       setCtx(null);
