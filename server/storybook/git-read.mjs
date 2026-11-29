@@ -91,7 +91,7 @@ export async function openReader(repo, ref) {
   return makeReader(repo, await resolveRef(repo, ref));
 }
 
-function dataHome(env = process.env) {
+export function dataHome(env = process.env) {
   return env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
 }
 /** Stamp file for a repo: <VIBESQUAD_HOME or ~/.vibesquad>/storybook/fetch-stamps/<hash of abs repo path>.json */

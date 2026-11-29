@@ -212,6 +212,8 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-row-actions:empty { display: none; } /* V6 slot: OK / Redo / Edit buttons mount here */
 .sb-row-actions:has(.sb-mark-draft, .sb-mark-form) { flex: 1 1 100%; }
 .sb-row-actions:has(.sb-mark-draft, .sb-mark-form) .sb-mark { width: 100%; }
+.sb-row-actions:has(.sb-mark-note-long) { flex: 1 1 100%; }
+.sb-row-actions:has(.sb-mark-note-long) .sb-mark { width: 100%; }
 .sb-cat-toolong { border-color: var(--sb-warn); }
 .sb-ent-filter[aria-pressed="true"] { background: var(--sb-accent); color: var(--sb-on-accent); border-color: var(--sb-accent); }
 
@@ -288,6 +290,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
 .sb-root .sb-mbtn-edit[aria-pressed="true"] { background: #2a3f7a; border-color: var(--sb-accent); }
 .sb-root .sb-mbtn-save, .sb-root .sb-mbtn-commit { background: var(--sb-accent); color: var(--sb-on-accent); border-color: var(--sb-accent); }
 .sb-root .sb-mark-state { font-size: 12px; padding: 1px 6px; border-radius: 4px; max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-root .sb-mark-state.sb-mark-note-long { max-width: none; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; flex: 1 1 240px; text-align: left; padding: 2px 0; }
 .sb-root .sb-mark-ok { color: #6be3a8; } .sb-root .sb-mark-redo { color: var(--sb-warn); } .sb-root .sb-mark-edit { color: var(--sb-accent-text); }
 .sb-root .sb-mark-sibling-ok { color: var(--sb-text2); background: var(--sb-panel2); border: 1px dashed var(--sb-line); }
 /* a marked row reads as its mark only: the sheet status it started from (STORY-TODO / DRAFT ...) steps aside */
@@ -322,6 +325,7 @@ button.sb-kind-btn:hover { border-color: var(--sb-accent); }
   .sb-root .sb-row-actions { flex: 1 1 100%; margin-left: 0; }
   .sb-root .sb-mark { justify-content: stretch; width: 100%; }
   .sb-root .sb-mark-draft { flex-basis: 100%; }
+  .sb-root .sb-mark-state.sb-mark-note-long { flex-basis: 100%; }
   .sb-root .sb-mark-btns { width: 100%; } .sb-root .sb-mark-btns .sb-mbtn { flex: 1 1 0; }
   .sb-root .sb-tgroup-extra { padding-left: 8px; }
 }
@@ -427,4 +431,41 @@ button.sb-prog-segbtn:hover { border-color: var(--sb-accent); }
   .sb-prog-label-btn { width: 100%; min-height: 44px; display: flex; align-items: center; }
   .sb-prog-counts { width: 100%; gap: 6px; }
   button.sb-prog-segbtn { min-height: 44px; padding: 4px 12px; font-size: 13px; }
+}
+
+/* V13a: AI pre-review Flagged chip, row banner, Adopt as Note + Dismiss. */
+.sb-bucket-flagged { border-left: 4px solid var(--sb-warn); }
+.sb-fbtn-flagged { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; text-align: left; border-color: color-mix(in srgb, var(--sb-warn) 55%, var(--sb-line)); }
+.sb-fbtn-flagged[aria-pressed="true"] { border-color: var(--sb-warn); background: color-mix(in srgb, var(--sb-warn) 18%, var(--sb-panel2)); color: var(--sb-text); }
+.sb-fbtn-flagged[aria-pressed="true"] .sb-flag-judge { color: var(--sb-text2); }
+.sb-flag-judge { font-weight: 400; font-size: 12px; color: var(--sb-text2); overflow-wrap: anywhere; }
+.sb-flag-stale { margin: 0 0 10px; font-size: 12px; color: var(--sb-text2); }
+.sb-flag-undo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; margin: 0 0 8px; background: var(--sb-panel); border: 1px solid var(--sb-line); border-left: 3px solid var(--sb-warn); border-radius: 6px; font-size: 13px; color: var(--sb-text); }
+.sb-root .sb-flag-undo-btn { border-color: var(--sb-warn); color: var(--sb-warn); }
+.sb-flag-box { margin: 6px 0 8px; padding: 8px 10px; background: var(--sb-panel2); border: 1px solid var(--sb-line); border-left: 3px solid var(--sb-warn); border-radius: 6px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sb-flag-box[data-severity="high"] { border-left-color: var(--sb-bad); }
+.sb-flag-box[data-severity="low"] { border-left-color: var(--sb-accent); }
+.sb-flag-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.sb-flag-sev { font-weight: 700; text-transform: uppercase; font-size: 11px; }
+.sb-flag-sev-high { border-color: var(--sb-bad); color: var(--sb-bad); }
+.sb-flag-sev-med { border-color: var(--sb-warn); color: var(--sb-warn); }
+.sb-flag-sev-low { border-color: var(--sb-accent); color: var(--sb-accent-text); }
+.sb-flag-tag { font-size: 11px; color: var(--sb-text2); }
+.sb-flag-note { margin: 0; font-size: 13px; color: var(--sb-text); overflow-wrap: anywhere; }
+.sb-flag-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sb-root .sb-flag-adopt { border-color: var(--sb-warn); color: var(--sb-warn); }
+.sb-root .sb-flag-adopt:hover:not(:disabled) { background: color-mix(in srgb, var(--sb-warn) 16%, transparent); }
+.sb-root .sb-flag-dismiss { color: var(--sb-text2); }
+.sb-flag-group { display: flex; flex-direction: column; gap: 4px; }
+.sb-flag-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.sb-flag-group-count { border-color: var(--sb-accent); color: var(--sb-accent-text); }
+.sb-flag-group-tpl { font-weight: 600; }
+.sb-root .sb-flag-group-expand { color: var(--sb-accent-text); }
+.sb-flag-group-list { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--sb-line); }
+@media (max-width: 600px), (pointer: coarse) {
+  .sb-fbtn-flagged { min-height: 44px; padding: 6px 10px; }
+  .sb-flag-actions { width: 100%; }
+  .sb-flag-actions .sb-mbtn { flex: 1 1 0; min-height: 44px; }
+  .sb-flag-group-expand { flex-basis: 100%; }
+  .sb-flag-group-list { padding-left: 6px; }
 }

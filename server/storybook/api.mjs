@@ -16,6 +16,7 @@ import { QUOTED_HOST_PATH } from "../team-worktrees.mjs";
 import { diffChanges, readSeen, seenRecord, writeSeen } from "./changes.mjs";
 import { buildGlossary } from "./glossary.mjs";
 import { buildProgress } from "./progress.mjs";
+import { readDismissed, readSuggestions, updateDismissed, writeSuggestions } from "./suggestions.mjs";
 
 /** team id -> adapter. Add a project here; never a repo path (those come from teams.json). */
 export const ADAPTERS = Object.freeze({ efi: efiAdapter });
@@ -192,6 +193,7 @@ export function auditLine(snap) {
 }
 
 const CHANGES_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/changes(\/seen)?\/?$/;
+const SUGGESTIONS_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})\/suggestions(\/dismiss)?\/?$/;
 
 const sendJson = (res, status, body) => {
   res.statusCode = status;
@@ -233,6 +235,50 @@ function handleChangesRoute(req, res, project, isSeen, deps) {
   return true;
 }
 
+/** V13a: GET/POST .../suggestions (AI pre-review notes, VS-side only) and POST .../suggestions/dismiss (owner-only). */
+function handleSuggestionsRoute(req, res, project, isDismiss, deps) {
+  const storeOpts = { home: deps.suggestionsHome ?? deps.seenHome };
+  const allowed = isDismiss ? ["POST"] : ["GET", "POST"];
+  if (!allowed.includes(req.method)) { res.setHeader("allow", allowed.join(", ")); sendJson(res, 405, { error: "method not allowed" }); return true; }
+  const key = project.toLowerCase();
+  (async () => {
+    const proj = await (deps.resolveProject ?? resolveProject)(key, deps);
+    if (!proj) throw new StorybookError(404, `unknown storybook project: ${project}`);
+    if (req.method === "GET") {
+      const data = readSuggestions(key, storeOpts);
+      const dismissed = readDismissed(key, storeOpts);
+      return sendJson(res, 200, data ? { exists: true, ...data, dismissed } : { exists: false, suggestions: [], dismissed });
+    }
+    const caller = deps.caller;
+    if (isDismiss) {
+      if (caller?.kind === "agent") throw new StorybookError(403, `agent ${caller.id} may not dismiss storybook suggestions (owner-only)`);
+      const body = await readJsonBody(req, 16384);
+      const dismissed = updateDismissed(key, body?.key, { undo: Boolean(body?.undo), ...storeOpts });
+      return sendJson(res, 200, { ok: true, dismissed });
+    }
+    if (caller?.kind === "agent") {
+      if (caller.role !== "lead" && caller.role !== "brainstorm" && !caller.overlord) {
+        throw new StorybookError(403, `agent ${caller.id} (${caller.role}) may not import storybook suggestions (lead or Buddy only)`);
+      }
+      const ownTeam = String(caller.team ?? "").trim().toLowerCase();
+      if (!ownTeam) {
+        throw new StorybookError(403, `storybook suggestions: ${caller.id} has no Squad; an agent writes only its own Squad's suggestions`);
+      }
+      if (ownTeam !== key) {
+        throw new StorybookError(403, `storybook suggestions: ${caller.id} is in Squad "${ownTeam}", not "${key}"; an agent writes only its own Squad's suggestions`);
+      }
+    }
+    const body = await readJsonBody(req, MARKS_BODY_MAX);
+    const { data } = writeSuggestions(key, body, storeOpts);
+    return sendJson(res, 200, { ok: true, project: data.project, count: data.suggestions.length, judge: data.judge, efiSha: data.efiSha, createdAt: data.createdAt });
+  })().catch((e) => {
+    const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
+    if (status >= 500) console.warn(`[storybook] ${project} suggestions: ${e?.message ?? e}`);
+    sendJson(res, status, { error: status >= 500 ? "storybook suggestions failed; see the server log" : String(e?.message ?? e) });
+  });
+  return true;
+}
+
 const PROJECT_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})(\/refresh)?\/?$/;
 
 /**
@@ -243,6 +289,8 @@ export function handleStorybookRoute(req, res, deps = {}) {
   const p = (req.url ?? "").split("?")[0];
   const cm = CHANGES_RE.exec(p);
   if (cm) return handleChangesRoute(req, res, cm[1], Boolean(cm[2]), deps);
+  const sm = SUGGESTIONS_RE.exec(p);
+  if (sm) return handleSuggestionsRoute(req, res, sm[1], Boolean(sm[2]), deps);
   const m = PROJECT_RE.exec(p);
   if (!m) return false;
   const send = (status, body) => {

@@ -377,6 +377,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   "/__vibesquad/brainstorm-summary",
   "/__vibesquad/runner/spawn",
   /^\/__vibesquad\/runner\/agents\/[^/]+\/(input|cancel|meta|archive|unarchive|resume)$/,
+  /^\/api\/storybook\/[A-Za-z0-9._-]{1,64}\/suggestions\/?$/,
 ]);
 // ---- E6a: what a bug-tester device may reach (deny-by-default; docs/PLAN_E6_TESTER_ROLES.md) ----
 // A tester is never the owner and never gets the read-only all-GET view: only these method + path pairs, on a canonical
@@ -2758,7 +2759,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
-    if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)
+    if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)
     if (path === "/__vibesquad/local-image") return handleLocalImage(req, res);
     if (path === "/VibeSquad-setup.exe" || path === "/__vibesquad/desktop/VibeSquad-setup.exe") {
       return handleDesktopInstaller(req, res, rootDir);

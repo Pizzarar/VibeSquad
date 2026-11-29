@@ -7,6 +7,7 @@ import {
 } from "./storybookLogic";
 import { ProgressBarRow } from "./StorybookProgress";
 import type { ProgressAreaId, ProgressTextBucket, SbProgress } from "./storybookProgressLogic";
+import type { SuggestionsSummary } from "./storybookSuggestionsLogic";
 
 const BUCKETS: FindingScope[] = ["problems", "story", "coverage", "text"];
 const GONE_PREVIEW_CAP = 60;
@@ -17,6 +18,7 @@ type HomeProps = {
   onContracts?: () => void; renderChip?: (e: SbEntity, label?: string) => React.ReactNode;
   progress?: SbProgress | null; onProgressArea?: (area: ProgressAreaId, status?: ProgressTextBucket | null) => void;
   onOpenGuide?: () => void;
+  suggestions?: SuggestionsSummary | null; onFlagged?: () => void;
 };
 
 /** V8: first Needs-attention card. New / changed / gone since the owner's last marked-seen session. */
@@ -61,7 +63,7 @@ function ChangesCard({ ch, onOpen, onMarkSeen, busy, error, hasReviewSession }: 
   );
 }
 
-export function StorybookHome({ snap, items, onTab, onFindings, onSignal, changes, onChanges, onMarkSeen, seenBusy, seenError, hasReviewSession, onContracts, renderChip, progress, onProgressArea, onOpenGuide }: HomeProps) {
+export function StorybookHome({ snap, items, onTab, onFindings, onSignal, changes, onChanges, onMarkSeen, seenBusy, seenError, hasReviewSession, onContracts, renderChip, progress, onProgressArea, onOpenGuide, suggestions, onFlagged }: HomeProps) {
   const kinds = useMemo(() => kindCounts(snap.entities), [snap]);
   const scopes = useMemo(() => scopeCounts(items), [items]);
   const baseAudit = useMemo(() => auditCounts(snap.audit), [snap]);
@@ -81,7 +83,31 @@ export function StorybookHome({ snap, items, onTab, onFindings, onSignal, change
         </div>
         {changes && <ChangesCard ch={changes} onOpen={onChanges} onMarkSeen={onMarkSeen} busy={seenBusy} error={seenError} hasReviewSession={hasReviewSession} />}
         <div className="sb-buckets">
-          {BUCKETS.map((b) => (
+          {BUCKETS.slice(0, 1).map((b) => (
+            <button key={b} type="button" className={`sb-bucket sb-bucket-${b}${scopes[b] === 0 ? " sb-bucket-zero" : ""}`} data-testid={`sb-bucket-${b}`} onClick={() => onFindings(b)}>
+              <span className="sb-bucket-n">{scopes[b]}</span>
+              <span className="sb-bucket-name">{FINDING_SCOPE_LABEL[b]}</span>
+              <span className="sb-bucket-help">{FINDING_SCOPE_HELP[b]}</span>
+            </button>
+          ))}
+          {suggestions?.exists && onFlagged && (
+            <button
+              type="button"
+              className={`sb-bucket sb-bucket-flagged${suggestions.openCount === 0 ? " sb-bucket-zero" : ""}`}
+              data-testid="sb-bucket-flagged"
+              onClick={onFlagged}
+            >
+              <span className="sb-bucket-n">{suggestions.openCount}</span>
+              <span className="sb-bucket-name">
+                Flagged {suggestions.openCount}
+                {suggestions.judge && <span className="sb-flag-judge"> · judge {suggestions.judge}</span>}
+              </span>
+              <span className="sb-bucket-help">
+                AI pre-review notes only — adopt or dismiss.{suggestions.staleCount > 0 ? ` ${suggestions.staleCount} stale hidden.` : ""}
+              </span>
+            </button>
+          )}
+          {BUCKETS.slice(1).map((b) => (
             <button key={b} type="button" className={`sb-bucket sb-bucket-${b}${scopes[b] === 0 ? " sb-bucket-zero" : ""}`} data-testid={`sb-bucket-${b}`} onClick={() => onFindings(b)}>
               <span className="sb-bucket-n">{scopes[b]}</span>
               <span className="sb-bucket-name">{FINDING_SCOPE_LABEL[b]}</span>

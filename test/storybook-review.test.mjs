@@ -148,12 +148,14 @@ export const useEffect = (...a) => globalThis.__sbTextReact.useEffect(...a);`,
   const reviewUrl = pathToFileURL(join(process.cwd(), "src/storybookReview.ts")).href;
   const logicUrl = pathToFileURL(join(process.cwd(), "src/storybookLogic.ts")).href;
   const progressUrl = pathToFileURL(join(process.cwd(), "src/storybookProgressLogic.ts")).href;
+  const suggestionsUrl = pathToFileURL(join(process.cwd(), "src/storybookSuggestionsLogic.ts")).href;
   const code = transformSync("StorybookText.tsx", readFileSync(new URL("../src/StorybookText.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/from "react"/g, `from "./react.mjs"`)
     .replace(/from "\.\/storybookReview"/g, `from "${reviewUrl}"`)
     .replace(/from "\.\/storybookLogic"/g, `from "${logicUrl}"`)
-    .replace(/from "\.\/storybookProgressLogic"/g, `from "${progressUrl}"`);
+    .replace(/from "\.\/storybookProgressLogic"/g, `from "${progressUrl}"`)
+    .replace(/from "\.\/storybookSuggestionsLogic"/g, `from "${suggestionsUrl}"`);
   writeFileSync(join(dir, "StorybookText.mjs"), code);
 
   let mod;
@@ -394,6 +396,102 @@ export const useEffect = (...a) => globalThis.__sbTextReact.useEffect(...a);`,
     tree = m.render(props);
     assert.equal(byId(tree, "sb-text-class-story").props["aria-pressed"], true);
     assert.equal(byId(tree, "sb-text-contracts"), undefined, "with only Story lines shown, no contract matches: the chip hides (count 0), like the other counts");
+  });
+
+  test("V13a review fixes: Flagged ANDs with Contracts/Story, Adopt label distinguishes line vs contract, Dismiss shows inline Undo strip", async () => {
+    const { StorybookText } = await loadMod();
+    const ents = [
+      { id: "c_doc_1", kind: "contract", display: "c_doc_1", aliases: [], source: { path: "data/contracts.json", line: 1 }, links: [], production: null, data: { trader: "doc", type: "kill", rendered: { title: "Eliminate 5 Scavs for Doc", detail: "Kill 5." } } },
+      { id: "c_doc_2", kind: "contract", display: "c_doc_2", aliases: [], source: { path: "data/contracts.json", line: 2 }, links: [], production: null, data: { trader: "doc", type: "deliver", rendered: { title: "Deliver 10 Scrap for Doc", detail: "Bring 10." } } },
+      { id: "story_1", kind: "line", display: "s1", aliases: [], source: { path: "data/questlines.json", line: 9 }, links: [], production: null, data: { text: "Bring thirty casings.", rowClass: "story", speakerKind: "narrator", speakerId: "narrator", status: "DRAFT" } },
+      { id: "story_2", kind: "line", display: "s2", aliases: [], source: { path: "data/questlines.json", line: 10 }, links: [], production: null, data: { text: "Quiet dock.", rowClass: "story", speakerKind: "narrator", speakerId: "narrator", status: "DRAFT" } },
+    ];
+    const localIdx = L.indexEntities(ents);
+    const rows = R.buildReviewRows(ents, localIdx, []);
+    const c1Row = rows.find((r) => r.entityId === "c_doc_1");
+    const s1Row = rows.find((r) => r.entityId === "story_1");
+    const c1Match = {
+      key: "k-c1",
+      rowId: c1Row.id,
+      suggestion: { target: { file: "scripts/ContractSystem.gd", data_path: "", where_seen: "contract_title", line: "99", seen: "Eliminate %d" }, contract: "c_doc_1", severity: "high", tags: ["lore"], note: "Doc should not post Scav bounties." },
+    };
+    const s1Match = {
+      key: "k-s1",
+      rowId: s1Row.id,
+      suggestion: { target: { file: "data/questlines.json", data_path: "", where_seen: "quests", line: "9", seen: "Bring thirty casings." }, severity: "med", tags: ["voice"], note: "Too flat for narrator." },
+    };
+    const suggestions = {
+      exists: true,
+      judge: "gemini-4-neon",
+      efiSha: "abcdef12",
+      createdAt: "2026-11-29T21:00:00Z",
+      byRowId: new Map([[c1Row.id, c1Match], [s1Row.id, s1Match]]),
+      openCount: 2,
+      staleCount: 0,
+      resolvedCount: 0,
+      dismissedCount: 0,
+    };
+    const dismissed = [];
+    const undone = [];
+    const props = {
+      rows,
+      idx: localIdx,
+      focus: null,
+      suggestions,
+      onAdoptSuggestion: async () => true,
+      onDismissSuggestion: async (matched) => { dismissed.push(matched.key); return true; },
+      onUndoDismissSuggestion: async (matched) => { undone.push(matched.key); return true; },
+      renderChip: (e, label) => label ?? e.display,
+    };
+
+    const m = mount(StorybookText);
+    const byId = (t, id) => findAll(t, (n) => n.props?.["data-testid"] === id)[0];
+    const chipCount = (t, id) => { const btn = byId(t, id); return btn ? findAll(btn, (n) => n.props?.className === "sb-count")[0]?.children[0] : null; };
+    const textOf = (node) => (typeof node === "string" || typeof node === "number" ? String(node) : (node?.children ?? []).map(textOf).join(""));
+
+    // Before Flagged: Contracts shows 2 (all contracts).
+    let tree = m.render(props);
+    assert.equal(chipCount(tree, "sb-text-contracts"), 2);
+
+    // Turn Flagged on: Contracts counts only flagged contracts (1, not 2), Story counts 1.
+    byId(tree, "sb-text-flagged").props.onClick();
+    tree = m.render(props);
+    assert.equal(byId(tree, "sb-text-flagged").props["aria-pressed"], true);
+    assert.equal(chipCount(tree, "sb-text-contracts"), 1, "Contracts chip counts only flagged contracts when Flagged is on");
+    assert.equal(chipCount(tree, "sb-text-class-story"), 1);
+
+    // Tapping Contracts keeps Flagged on and filters to only flagged contracts.
+    byId(tree, "sb-text-contracts").props.onClick();
+    tree = m.render(props);
+    assert.equal(byId(tree, "sb-text-flagged").props["aria-pressed"], true, "Flagged stays on when Contracts is tapped");
+    assert.equal(byId(tree, "sb-text-contracts").props["aria-pressed"], true);
+    const contractRowNodes = findAll(tree, (n) => typeof n.type === "function" && n.props?.r?.id);
+    assert.deepEqual(contractRowNodes.map((n) => n.props.r.id), [c1Row.id]);
+    const renderedContractRow = contractRowNodes[0].type(contractRowNodes[0].props);
+    assert.equal(textOf(byId(renderedContractRow, "sb-flag-adopt")), "Adopt as Note", "contract row keeps 'Adopt as Note'");
+
+    // Toggle Contracts off and Story on: Flagged stays on and shows only the flagged story row with 'Adopt as Redo note'.
+    byId(tree, "sb-text-contracts").props.onClick();
+    tree = m.render(props);
+    byId(tree, "sb-text-class-story").props.onClick();
+    tree = m.render(props);
+    assert.equal(byId(tree, "sb-text-flagged").props["aria-pressed"], true);
+    const storyRowNodes = findAll(tree, (n) => typeof n.type === "function" && n.props?.r?.id);
+    assert.deepEqual(storyRowNodes.map((n) => n.props.r.id), [s1Row.id]);
+    const renderedStoryRow = storyRowNodes[0].type(storyRowNodes[0].props);
+    assert.equal(textOf(byId(renderedStoryRow, "sb-flag-adopt")), "Adopt as Redo note", "line row reads 'Adopt as Redo note'");
+
+    // Dismissing shows the inline 'Dismissed · Undo' strip; clicking Undo calls onUndoDismissSuggestion and clears it.
+    await byId(renderedStoryRow, "sb-flag-dismiss").props.onClick();
+    tree = m.render(props);
+    assert.deepEqual(dismissed, ["k-s1"]);
+    const undoStrip = byId(tree, "sb-flag-undo");
+    assert.ok(undoStrip, "inline Dismissed · Undo strip appears after dismiss");
+    assert.match(textOf(undoStrip), /Dismissed.*Undo/);
+    await byId(tree, "sb-flag-undo-btn").props.onClick();
+    tree = m.render(props);
+    assert.deepEqual(undone, ["k-s1"]);
+    assert.equal(byId(tree, "sb-flag-undo"), undefined, "Undo strip clears after undo succeeds");
   });
 });
 
