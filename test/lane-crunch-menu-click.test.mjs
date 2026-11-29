@@ -204,3 +204,80 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
   assert.deepEqual(errs, []);
   await context.close();
 });
+
+test("idea-1353: right-click menu leaves a focused textarea alone on hover, and Escape returns focus to it (not <body>)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  const errs = [];
+  page.on("pageerror", (e) => errs.push(String(e)));
+  await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForTimeout(900);
+  // A focused field outside the menu.
+  await page.evaluate(() => {
+    const ta = document.createElement("textarea");
+    ta.id = "polish-ta";
+    ta.style.cssText = "position:fixed;right:10px;bottom:10px;width:200px;height:60px;z-index:1";
+    document.body.appendChild(ta);
+    ta.focus();
+  });
+  const row = page.locator('[data-testid="boring-lane-menu-plugins"]');
+  await row.scrollIntoViewIfNeeded();
+  // A real right-click on a button moves focus on mousedown; suppress that so the menu opens while the textarea keeps focus (the host must not move it either).
+  await page.evaluate(() => document.querySelector('[data-testid="boring-conv-plugins"] .boring-conv-title').addEventListener("mousedown", (e) => e.preventDefault()));
+  await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').click({ button: "right" });
+  const menu = page.locator('[data-testid="custom-context-menu"]');
+  await menu.waitFor({ timeout: 5000 });
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "polish-ta", "mouse open leaves focus in the textarea");
+  await menu.getByRole("menuitem").first().hover();
+  await menu.getByRole("menuitem").nth(1).hover();
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "polish-ta", "hovering rows does not steal focus from the textarea");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "Escape closes the menu");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "polish-ta", "focus still on the textarea after Escape");
+
+  // Mouse open from a non-field, hover into the menu (focus enters the menu), Escape: focus must not land on <body>.
+  await page.evaluate(() => { const b = document.querySelector('[data-testid="boring-lane-menu-plugins"]'); b.focus(); window.__prev = document.activeElement; });
+  await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').click({ button: "right" });
+  await menu.waitFor({ timeout: 5000 });
+  await menu.getByRole("menuitem").nth(1).hover(); // row 0 ("Stop All Running") is disabled
+  assert.equal(await page.evaluate(() => !!document.activeElement?.closest('[data-testid="custom-context-menu"]')), true, "hover focuses a row when focus was not in a field");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), false, "focus is not on <body> after Escape");
+  assert.equal(await page.evaluate(() => document.activeElement === window.__prev), true, "focus returned to the pre-menu element");
+  assert.deepEqual(errs, []);
+  await context.close();
+});
+
+test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow sidebar and keeps aria-label", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
+  exampleReg.teams.find((tm) => tm.id === "vibesquad").vibeMode = true;
+  exampleReg.teams.find((tm) => tm.id === "vibesquad").lanes.find((l) => l.id === "plugins").crunch = false;
+  const out = {};
+  for (const [name, vw] of [["narrow", 1920], ["wide", 3200]]) {
+    const context = await browser.newContext({ viewport: { width: vw, height: 1080 } });
+    await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+    const r = async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...exampleReg, revision: "p1" }) });
+    await context.route("**/api/teams", r);
+    await context.route("**/__vibesquad/teams", r);
+    const page = await context.newPage();
+    await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
+    out[name] = await page.evaluate(() => {
+      const m = document.querySelector('[data-testid="boring-lane-crunch-plugins"]');
+      const w = m.querySelector(".boring-lane-crunch-word");
+      const g = m.querySelector(".boring-lane-crunch-glyph");
+      return { aria: m.getAttribute("aria-label"), wordShown: getComputedStyle(w).display !== "none", glyphW: g.getBoundingClientRect().width, markW: m.getBoundingClientRect().width, side: document.querySelector(".boring-sidebar").getBoundingClientRect().width };
+    });
+    await context.close();
+  }
+  assert.equal(out.narrow.aria, "Crunch off");
+  assert.equal(out.narrow.wordShown, false, JSON.stringify(out));
+  assert.ok(out.narrow.markW <= 18, `narrow mark is glyph-sized: ${JSON.stringify(out)}`);
+  assert.equal(out.wide.wordShown, true, `wide sidebar keeps glyph + word: ${JSON.stringify(out)}`);
+});

@@ -65,3 +65,11 @@ test("n2: Settings jump focuses the Crunch checkbox inside the flashed row", () 
   const plain = { ...row, querySelector: () => null };
   assert.equal(flashSettingTarget({ querySelector: () => plain }, "lan", 1), true);
 });
+
+test("m3: lane rows are not offered for a bare 'crunch' query but the Squad entry is", async () => {
+  const { crunchLanePaletteItems } = await import("../src/crunchMode.ts");
+  const team = { id: "vs", name: "VibeSquad", lanes: [{ id: "vs", name: "VibeSquad", hub: true }, { id: "a", name: "Alpha" }, { id: "b", name: "Beta" }] };
+  assert.deepEqual(crunchLanePaletteItems(team, "crunch"), []);
+  assert.equal(crunchPaletteItems(squads(false), "vs", "crunch").length, 1);
+  assert.deepEqual(crunchLanePaletteItems(team, "crunch alpha").map((i) => i.id.split(":").pop()), ["a"]);
+});

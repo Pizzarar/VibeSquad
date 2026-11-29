@@ -401,3 +401,46 @@ test("shared TeamWriteQueue serializes Squad and lane Crunch writes on the same 
   await p2;
   assert.deepEqual(order.map((x) => x[0]), ["start:squad", "end:squad", "start:lane", "end:lane"]);
 });
+
+// ---- idea-1352 / idea-1353 polish ----
+test("m3: bare 'crunch' lists no lane rows; lane rows need a lane name/alias/@code or the word 'lane'", () => {
+  const team = {
+    id: "vs", name: "VibeSquad", vibeMode: false,
+    lanes: [
+      { id: "vibesquad", name: "VibeSquad", hub: true },
+      { id: "bug-chaser", name: "Bug Chaser", code: "@bug", aliases: ["bugs"] },
+      { id: "ui-bois", name: "UI Bois", code: "@ui-bois" },
+      { id: "old-lane", name: "Old", state: "removed" },
+    ],
+  };
+  const ids = (q) => crunchLanePaletteItems(team, q).map((i) => i.id.split(":").pop());
+  assert.deepEqual(ids(undefined), ["bug-chaser", "ui-bois"], "no query arg: unfiltered");
+  assert.deepEqual(ids(""), ["bug-chaser", "ui-bois"], "empty palette still browses lanes");
+  for (const q of ["crunch", "crunch on", "crunch mode"]) assert.deepEqual(ids(q), [], q);
+  assert.deepEqual(ids("crunch lane"), ["bug-chaser", "ui-bois"]);
+  assert.deepEqual(ids("crunch @bug"), ["bug-chaser"]);
+  assert.deepEqual(ids("crunch bugs"), ["bug-chaser"], "alias");
+  assert.deepEqual(ids("crunch ui"), ["ui-bois"]);
+  assert.deepEqual(ids("crunch old"), [], "removed lane stays out");
+});
+
+test("m5/n4: marked lane row renders a bolt glyph + word, narrow sidebar container query hides the word, aria/title kept", () => {
+  const tsx = readFileSync(resolve("src/BoringAde.tsx"), "utf8");
+  const css = readFileSync(resolve("src/boring.css"), "utf8");
+  assert.match(tsx, /boring-lane-crunch-glyph/);
+  assert.match(tsx, /aria-label=\{full\}/);
+  assert.match(tsx, /title=\{effOn \? "Crunch on for this lane/);
+  assert.match(tsx, /\{!effOn && <path/, "off variant is struck");
+  assert.match(css, /\.boring-sidebar \{ container-type: inline-size; container-name: boring-sidebar; \}/);
+  assert.match(css, /@container boring-sidebar \(max-width: 340px\) \{[\s\S]*?\.boring-lane-crunch\.mini \.boring-lane-crunch-word \{ display: none; \}/);
+  for (const line of css.split("\n").filter((l) => /^html\[data-vibe="boring"\] \.boring-lane-crunch/.test(l))) assert.doesNotMatch(line, /opacity: 0?\.\d/, "dim by colour, never opacity");
+});
+
+test("idea-1353: ctx menu restores focus on Escape regardless of kbd and hover never steals from an outside input", () => {
+  const src = readFileSync(resolve("src/CommandPalette.tsx"), "utf8");
+  assert.match(src, /prevFocus = useRef/);
+  assert.match(src, /restoreFocus\(\);/);
+  assert.doesNotMatch(src, /if \(s\.kbd && s\.anchor instanceof HTMLElement\) s\.anchor\.focus\(\)/);
+  assert.match(src, /function hoverFocus/);
+  assert.match(src, /if \(editable\) return;/);
+});

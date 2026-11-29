@@ -1052,12 +1052,21 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
     const full = effOn ? "Crunch on" : "Crunch off";
     return (
       <span
-        className={effOn ? "boring-lane-crunch on" : "boring-lane-crunch off"}
+        className={(effOn ? "boring-lane-crunch on" : "boring-lane-crunch off") + (compact ? " mini" : "")}
         data-testid={suffix(v, `boring-lane-crunch-${testKey}`)}
         aria-label={full}
         title={effOn ? "Crunch on for this lane (Squad off)" : "Crunch off for this lane (Squad on)"}
       >
-        {compact ? (effOn ? "On" : "Off") : full}
+        {compact ? (
+          <>
+            {/* Polish idea-1352: bolt glyph (hollow + strike when off); the word hides in narrow sidebars (container query) so marked names fit. */}
+            <svg className="boring-lane-crunch-glyph" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true" focusable="false">
+              <path d="M6 .5 2 5.6h2.4L3.8 9.5 8 4.2H5.6z" fill={effOn ? "currentColor" : "none"} stroke="currentColor" strokeWidth="0.9" strokeLinejoin="round" />
+              {!effOn && <path d="M1 9 9 1" stroke="currentColor" strokeWidth="1" strokeLinecap="round" />}
+            </svg>
+            <span className="boring-lane-crunch-word" aria-hidden="true">{effOn ? "On" : "Off"}</span>
+          </>
+        ) : full}
       </span>
     );
   };

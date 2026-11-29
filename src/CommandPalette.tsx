@@ -170,13 +170,36 @@ export function openContextMenu(e: { clientX: number; clientY: number; currentTa
   setCtx({ x: r ? r.left : e.clientX, y: r ? r.bottom : e.clientY, items, anchor: (e.currentTarget as Element | null) ?? null, kbd });
 }
 
+/** Hover-to-focus keeps hover and Enter on the same row, but never pulls focus out of an input/textarea elsewhere on the page (idea-1353). */
+function hoverFocus(btn: HTMLButtonElement, disabled?: boolean) {
+  if (disabled) return;
+  const a = document.activeElement;
+  if (a === btn) return;
+  const editable = a instanceof HTMLElement && !a.closest('[data-testid="custom-context-menu"]') && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+  if (editable) return;
+  btn.focus({ preventScroll: true });
+}
+
 function ContextMenuHost() {
   const s = useSyncExternalStore(
     (l) => (ctxListeners.add(l), () => void ctxListeners.delete(l)),
     () => ctxState,
   );
+  // Polish idea-1353: the element focused before the menu opened, so Escape/close can hand focus back (not <body>).
+  const prevFocus = useRef<Element | null>(null);
   useEffect(() => {
-    if (!s) return;
+    if (!s) {
+      prevFocus.current = null;
+      return;
+    }
+    const inMenu = (el: Element | null) => Boolean(el?.closest?.('[data-testid="custom-context-menu"]'));
+    if (!inMenu(document.activeElement)) prevFocus.current = document.activeElement; // first run only: later runs (submenu swap) start inside the menu
+    const restoreFocus = () => {
+      const a = document.activeElement;
+      if (a && a !== document.body && !inMenu(a)) return; // focus already lives elsewhere (e.g. a click target): leave it
+      const t = prevFocus.current instanceof HTMLElement && prevFocus.current.isConnected && prevFocus.current !== document.body ? prevFocus.current : s.anchor;
+      if (t instanceof HTMLElement) t.focus({ preventScroll: true });
+    };
     const close = () => {
       setCtx(null);
       clearCtxAnchor(); // dismissed without an item: a later confirm must not return focus here
@@ -188,7 +211,7 @@ function ContextMenuHost() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         close();
-        if (s.kbd && s.anchor instanceof HTMLElement) s.anchor.focus();
+        restoreFocus(); // menu unmounts after commit, so a focused item is still active here; restore regardless of kbd
       } else if (e.key === "Tab") {
         // idea-528 m7: Tab never drops focus to the document: close the menu and hand focus back to its trigger.
         close();
@@ -218,6 +241,8 @@ function ContextMenuHost() {
       const pt = s.pointer;
       const hovered = pt
         ? (its.find((b) => b.matches(":hover")) ??
+          // Fallback when :hover has not been recomputed yet after a submenu swap. pt (clientX/Y) and getBoundingClientRect are both viewport px,
+          // so no rootZoom() scaling is needed here (rootZoom only converts to the zoomed CSS px of the fixed top/left below).
           its.find((b) => {
             const r = b.getBoundingClientRect();
             return pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
@@ -251,12 +276,8 @@ function ContextMenuHost() {
           aria-haspopup={it.submenu ? "menu" : undefined}
           disabled={it.disabled}
           className={[it.danger ? "ctx-danger" : "", it.separatorBefore ? "ctx-sep" : "", it.submenu ? "ctx-has-sub" : ""].filter(Boolean).join(" ") || undefined}
-          onMouseEnter={(e) => {
-            if (!it.disabled && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
-          }}
-          onPointerMove={(e) => {
-            if (!it.disabled && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
-          }}
+          onMouseEnter={(e) => hoverFocus(e.currentTarget, it.disabled)}
+          onPointerMove={(e) => hoverFocus(e.currentTarget, it.disabled)}
           onClick={(e) => {
             if (it.submenu) {
               e.stopPropagation(); // the clicked row unmounts on the swap; without this onWinClick sees a detached target and closes the menu
@@ -770,7 +791,7 @@ export function CommandPaletteHost(props: {
             name: laneDisplayName(curTeam, l.id, [l]),
             code: laneCode(curTeam, l.id),
           })),
-        })
+        }, q)
       : [];
     const stops = runningCwds(props.members.map((m) => m.agent)).map<PaletteItem>((c) => ({
       id: `action:stopcwd:${c.cwd}`,
