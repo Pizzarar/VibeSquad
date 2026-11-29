@@ -376,7 +376,7 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
                       <p className="sb-row-text sb-flag-group-tpl">{card.templateText}</p>
                       <div className="sb-flag-box" data-severity={card.severity}>
                         <div className="sb-flag-meta">
-                          <span className="sb-row-sub sb-mono">{card.templateFile}{card.templateLine ? `:${card.templateLine}` : ""} · {card.patternLabel}</span>
+                          <span className="sb-row-sub sb-mono">{card.templateFile}{card.templateLine ? `:${card.templateLine}` : ""}</span>
                         </div>
                         <p className="sb-flag-note" data-testid="sb-flag-note">{card.summaryNote}</p>
                         <div className="sb-flag-actions">

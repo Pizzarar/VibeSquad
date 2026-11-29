@@ -27,7 +27,7 @@ import { applyLiveMarks, liveLineBucket, type ProgressAreaId, type ProgressTextB
 import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { hasSessionError } from "./storybookMarksLogic";
-import { buildAdoptMark, buildAdoptMarksForGroup, matchSuggestions, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
+import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -758,11 +758,14 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
     return marks.mark([mk]);
   }, [rowEntity, marks]);
   const adoptSuggestionGroup = useCallback(async (groupItems: FlaggedCardItem[]) => {
-    const batch = buildAdoptMarksForGroup(
+    const { batch, notice: adoptNotice } = prepareAdoptGroup(
       groupItems.map(({ row, matched }) => ({ entity: rowEntity(row), suggestion: matched.suggestion })),
       marks.lines,
     );
-    if (!batch.length) return false;
+    if (!batch.length) {
+      setNotice(adoptNotice);
+      return false;
+    }
     return marks.mark(batch);
   }, [rowEntity, marks]);
   const dismissSuggestion = useCallback(async (matched: MatchedSuggestion, undo = false) => {

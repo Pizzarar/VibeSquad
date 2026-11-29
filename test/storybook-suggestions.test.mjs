@@ -408,7 +408,7 @@ test("V13a regression: buildAdoptMark always sends action redo + note, never ok/
   assert.notEqual(contractMark.action, "edit");
 });
 
-test("V13a Sto4 (A): contract flags on same ContractSystem.gd line + note pattern collapse into one card; Adopt writes N per-contract Note marks", () => {
+test("V13a Sto4 (A): contract flags on same ContractSystem.gd line + identical note collapse into one card; Adopt writes N per-contract Note marks", () => {
   const tplLine = {
     kind: "line", id: "l-kill-tpl", display: "Eliminate template", links: [],
     data: { origin: "csv", id: "contract_title", file: "systems/ContractSystem.gd", data_path: "", where_seen: "contract_title", line: "782", current_text: "Eliminate %d × %s for %s", text: "Eliminate %d × %s for %s", status: "DRAFT" },
@@ -422,13 +422,14 @@ test("V13a Sto4 (A): contract flags on same ContractSystem.gd line + note patter
   const lines = M.allLines(idx);
   const rows = R.buildReviewRows(entities, idx, []);
   const tplTarget = M.lineTarget(tplLine);
+  const sharedDocNote = "Back-alley field medic Doc issuing endgame hit/wipe contracts contradicts her medic identity.";
 
   const payload = {
     exists: true, version: 1, project: "efi", efiSha: "abcdef12", judge: "gemini-4-neon", createdAt: "2026-11-29T21:00:00Z", rubric: [], dismissed: [],
     suggestions: [
-      { target: tplTarget, contract: "k_doc_exo_trooper", severity: "high", tags: ["lore", "voice"], note: "Doc issuing a Heavy Trooper kill contract contradicts her back-alley medic identity. Reassign to Broker." },
-      { target: tplTarget, contract: "k_doc_boilerman", severity: "med", tags: ["lore", "voice"], note: "Doc issuing a Boilerman kill contract contradicts her back-alley medic identity. Reassign to Mechanic." },
-      { target: tplTarget, contract: "k_doc_tank_diver", severity: "med", tags: ["lore", "voice"], note: "Doc issuing a Tank Diver kill contract contradicts her back-alley medic identity. Reassign to Builder." },
+      { target: tplTarget, contract: "k_doc_exo_trooper", severity: "high", tags: ["lore", "voice"], note: sharedDocNote },
+      { target: tplTarget, contract: "k_doc_boilerman", severity: "med", tags: ["lore", "voice"], note: `  ${sharedDocNote.replace(" ", "   ")}  ` },
+      { target: tplTarget, contract: "k_doc_tank_diver", severity: "med", tags: ["lore", "voice"], note: sharedDocNote },
       { target: tplTarget, contract: "k_popper_scav", severity: "high", tags: ["lore", "clarity"], note: "150-302 Scavs breaks QUEST_AUDIT R4 scale sense. Lower the count." },
     ],
   };
@@ -445,24 +446,76 @@ test("V13a Sto4 (A): contract flags on same ContractSystem.gd line + note patter
   assert.ok(collapsed, "expected a collapsed contract-group card");
   assert.equal(collapsed.items.length, 3);
   assert.deepEqual(collapsed.items.map((it) => it.row.entityId), ["k_doc_exo_trooper", "k_doc_boilerman", "k_doc_tank_diver"]);
+  for (const it of collapsed.items) {
+    assert.equal(S.normalizeContractNote(it.matched.suggestion.note), S.normalizeContractNote(collapsed.summaryNote));
+  }
 
   // HARD RULE: Adopt on collapsed card writes N Note marks with per-contract targets (never bare template, never OK, never rewrite)
-  const marks = S.buildAdoptMarksForGroup(
+  const prepared = S.prepareAdoptGroup(
     collapsed.items.map(({ row, matched }) => ({ entity: idx.get(row.kind, row.entityId), suggestion: matched.suggestion })),
     lines,
   );
+  assert.equal(prepared.notice, null);
+  const marks = prepared.batch;
   assert.equal(marks.length, 3, "N contracts must produce N Note marks");
   assert.deepEqual(marks.map((m) => m.contract), ["k_doc_exo_trooper", "k_doc_boilerman", "k_doc_tank_diver"]);
   for (let i = 0; i < marks.length; i++) {
     assert.equal(marks[i].action, "redo");
-    assert.equal(marks[i].note, collapsed.items[i].matched.suggestion.note);
+    assert.equal(marks[i].note, collapsed.items[i].matched.suggestion.note.trim());
     assert.equal(Boolean(marks[i].contract), true, "must always target a specific contract, never bare template");
     assert.equal("rewrite" in marks[i], false);
     assert.equal("owner_rewrite" in marks[i], false);
     assert.equal("text" in marks[i], false);
   }
-  // Passing the shared template line itself never emits a bare template mark
-  assert.deepEqual(S.buildAdoptMarksForGroup([{ entity: tplLine, suggestion: { note: "Bare template note" } }], lines), []);
+  // Passing the shared template line itself never emits a bare template mark, and prepareAdoptGroup returns a visible notice
+  const emptyPrepared = S.prepareAdoptGroup([{ entity: tplLine, suggestion: { note: "Bare template note" } }], lines);
+  assert.deepEqual(emptyPrepared.batch, []);
+  assert.equal(emptyPrepared.notice, S.EMPTY_GROUP_ADOPT_NOTICE);
+});
+
+test("V13a UX R2 fix: same template with different notes gives 2 separate cards; same note gives 1 card with count 2", () => {
+  const tplLine = {
+    kind: "line", id: "l-kill-tpl", display: "Eliminate template", links: [],
+    data: { origin: "csv", id: "contract_title", file: "systems/ContractSystem.gd", data_path: "", where_seen: "contract_title", line: "782", current_text: "Eliminate %d × %s for %s", text: "Eliminate %d × %s for %s", status: "DRAFT" },
+  };
+  const cDoc = { kind: "contract", id: "k_doc_a", display: "Eliminate A", links: [], data: { type: "kill", trader: "doc", rendered: { title: "Eliminate 10 × A for Doc", detail: "Kill." } } };
+  const cBroker = { kind: "contract", id: "k_builder_vault", display: "Eliminate Vault Clerk", links: [], data: { type: "kill", trader: "builder", rendered: { title: "Eliminate 10 × Vault Clerk for Builder", detail: "Kill." } } };
+  const entities = [tplLine, cDoc, cBroker];
+  const idx = L.indexEntities(entities);
+  const lines = M.allLines(idx);
+  const rows = R.buildReviewRows(entities, idx, []);
+  const tplTarget = M.lineTarget(tplLine);
+  const stateOf = (e) => M.markState(e, lines, new Map(), true);
+
+  // Different notes (even though both mention trader reassignment keywords) -> 2 separate cards
+  const diffPayload = {
+    exists: true, version: 1, project: "efi", efiSha: "abcdef12", judge: "gemini-4-neon", createdAt: "2026-11-29T21:00:00Z", rubric: [], dismissed: [],
+    suggestions: [
+      { target: tplTarget, contract: "k_doc_a", severity: "med", tags: ["lore"], note: "Doc issuing kill contracts contradicts her medic identity. Reassign." },
+      { target: tplTarget, contract: "k_builder_vault", severity: "med", tags: ["lore"], note: "Sealed Vault enemies belong to The Broker. Reassign." },
+    ],
+  };
+  const diffSum = S.matchSuggestions(diffPayload, rows, idx, lines, stateOf);
+  const diffBlocks = S.groupFlaggedRows(rows, diffSum.byRowId);
+  assert.equal(diffBlocks.length, 1);
+  assert.equal(diffBlocks[0].cards.length, 2, "different notes on the same template must stay 2 separate cards");
+  assert.deepEqual(diffBlocks[0].cards.map((c) => c.kind), ["row", "row"]);
+
+  // Identical note (ignoring leading/trailing/repeated whitespace) -> 1 card with count 2
+  const sameNote = "Sealed Vault enemies belong to The Broker. Reassign.";
+  const samePayload = {
+    ...diffPayload,
+    suggestions: [
+      { target: tplTarget, contract: "k_doc_a", severity: "med", tags: ["lore"], note: sameNote },
+      { target: tplTarget, contract: "k_builder_vault", severity: "med", tags: ["lore"], note: `  ${sameNote.replace(" ", "  ")} ` },
+    ],
+  };
+  const sameSum = S.matchSuggestions(samePayload, rows, idx, lines, stateOf);
+  const sameBlocks = S.groupFlaggedRows(rows, sameSum.byRowId);
+  assert.equal(sameBlocks.length, 1);
+  assert.equal(sameBlocks[0].cards.length, 1, "identical notes on the same template collapse into 1 card");
+  assert.equal(sameBlocks[0].cards[0].kind, "contract-group");
+  assert.equal(sameBlocks[0].cards[0].items.length, 2);
 });
 
 test("V13a Sto4 (C): balance tag accepted by validator and grouped under 'Other → Balance' (not hidden)", () => {

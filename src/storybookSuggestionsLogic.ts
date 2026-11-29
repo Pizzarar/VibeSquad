@@ -171,34 +171,20 @@ export type FlaggedCard =
       templateText: string;
       templateFile: string;
       templateLine: string;
-      patternKey: string;
-      patternLabel: string;
       summaryNote: string;
       items: FlaggedCardItem[];
     };
 
 export type FlaggedSeverityBlock = { severity: FlaggedGroupKey; label: string; rows: ReviewRow[]; cards: FlaggedCard[] };
 
-/** Classify a contract suggestion's note into a stable pattern key so repeated template-level advice collapses into one card. */
-export function contractNotePattern(s: Pick<SbSuggestion, "note" | "tags">): { key: string; label: string } {
-  const n = String(s.note ?? "").toLowerCase();
-  if (s.tags?.includes("balance")) return { key: "balance", label: "Balance" };
-  if (/\b(contradicts|conflicts with|does not fit|belongs to|reassign|not salvage|medic identity|medic role)\b/.test(n)) {
-    return { key: "trader-assignment", label: "Trader assignment" };
-  }
-  if (/\b(r4|scale|kill count|plausible|crew-sized)\b/.test(n)) return { key: "scale", label: "Kill-count scale" };
-  if (/\b(plural|awkward|double-collective|singularize)\b/.test(n)) return { key: "wording", label: "Template wording" };
-  if (/\b(duplicate|duplicates)\b/.test(n)) return { key: "duplicate", label: "Duplicate contract" };
-  if (/\b(requires|gate|gating)\b/.test(n)) return { key: "skill-gate", label: "Skill gate" };
-  const norm = n.replace(/\d+[-–]\d+|\d+/g, "#").replace(/\s+/g, " ").trim().slice(0, 80);
-  return { key: `note:${norm}`, label: "Repeated contract note" };
+/** Normalize a contract suggestion's note for exact-match grouping (trim and collapse whitespace only). */
+export function normalizeContractNote(note: string | null | undefined): string {
+  return String(note ?? "").trim().replace(/\s+/g, " ");
 }
 
 function buildCardsForPool(entries: { row: ReviewRow; matched: MatchedSuggestion; index: number }[]): FlaggedCard[] {
   const cards: FlaggedCard[] = [];
   const contractGroups = new Map<string, {
-    patternKey: string;
-    patternLabel: string;
     firstIndex: number;
     items: { row: ReviewRow; matched: MatchedSuggestion; index: number }[];
   }>();
@@ -218,11 +204,10 @@ function buildCardsForPool(entries: { row: ReviewRow; matched: MatchedSuggestion
       });
       continue;
     }
-    const pat = contractNotePattern(s);
-    const gk = `${targetKey(s.target)}\u0000${pat.key}`;
+    const gk = `${targetKey(s.target)}\u0000${normalizeContractNote(s.note)}`;
     let g = contractGroups.get(gk);
     if (!g) {
-      g = { patternKey: pat.key, patternLabel: pat.label, firstIndex: e.index, items: [] };
+      g = { firstIndex: e.index, items: [] };
       contractGroups.set(gk, g);
     }
     g.items.push(e);
@@ -260,8 +245,6 @@ function buildCardsForPool(entries: { row: ReviewRow; matched: MatchedSuggestion
         templateText: top.target.seen,
         templateFile: top.target.file,
         templateLine: top.target.line,
-        patternKey: g.patternKey,
-        patternLabel: g.patternLabel,
         summaryNote: top.note,
         items: g.items.map(({ row, matched }) => ({ row, matched })),
       });
@@ -281,7 +264,7 @@ const cardRows = (cards: FlaggedCard[]): ReviewRow[] =>
 
 /**
  * Group flagged rows into High / Medium / Low sections, plus a trailing "Other → Balance" section for balance-tagged
- * flags (never hidden). Contract flags sharing a ContractSystem.gd template line and note pattern collapse into one card.
+ * flags (never hidden). Contract flags sharing a ContractSystem.gd template line and identical note text collapse into one card.
  */
 export function groupFlaggedRows(rows: ReviewRow[], byRowId: ReadonlyMap<string, MatchedSuggestion>): FlaggedSeverityBlock[] {
   const normalEntries: { row: ReviewRow; matched: MatchedSuggestion; index: number }[] = [];
@@ -343,6 +326,8 @@ export function buildAdoptMark(
   };
 }
 
+export const EMPTY_GROUP_ADOPT_NOTICE = "Could not adopt contract notes: no matching contract targets found.";
+
 /**
  * HARD RULE: Adopt on a collapsed contract card writes ONE Note mark per contract through buildAdoptMark/formMark,
  * once per contract target. Never writes a bare mark on the shared template line, never OK, never owner_rewrite.
@@ -357,4 +342,13 @@ export function buildAdoptMarksForGroup(
     if (mk && mk.contract) out.push(mk);
   }
   return out;
+}
+
+/** Prepare a group adopt batch plus a visible notice when nothing can be adopted (so the UI never silently no-ops). */
+export function prepareAdoptGroup(
+  items: { entity: SbEntity | null | undefined; suggestion: Pick<SbSuggestion, "note" | "contract"> }[],
+  lines: SbEntity[],
+): { batch: Mark[]; notice: string | null } {
+  const batch = buildAdoptMarksForGroup(items, lines);
+  return { batch, notice: batch.length ? null : EMPTY_GROUP_ADOPT_NOTICE };
 }
