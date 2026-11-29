@@ -77,6 +77,12 @@ export type CrunchTeamLike = {
 
 export type LaneCrunchState = "inherit" | "on" | "off";
 
+function laneMatchesId(l: CrunchLaneLike | null | undefined, raw: string, lc: string): boolean {
+  if (!l) return false;
+  if (l.id === raw || String(l.id ?? "").toLowerCase() === lc) return true;
+  return Boolean(l.aliases?.some((a) => String(a ?? "").toLowerCase() === lc));
+}
+
 /** Resolves a non-removed lane entry in `team.lanes` by exact id, else case-insensitive id / alias. */
 export function findCrunchLane<L extends CrunchLaneLike>(team: { lanes?: L[] } | null | undefined, laneId: string | null | undefined): L | undefined {
   const raw = typeof laneId === "string" ? laneId.trim() : "";
@@ -84,12 +90,16 @@ export function findCrunchLane<L extends CrunchLaneLike>(team: { lanes?: L[] } |
   const lc = raw.toLowerCase();
   return (
     team.lanes.find((l) => l?.state !== "removed" && l?.id === raw) ??
-    team.lanes.find(
-      (l) =>
-        l?.state !== "removed" &&
-        (String(l?.id ?? "").toLowerCase() === lc || Boolean(l?.aliases?.some((a) => String(a ?? "").toLowerCase() === lc))),
-    )
+    team.lanes.find((l) => l?.state !== "removed" && laneMatchesId(l, raw, lc))
   );
+}
+
+/** True when `laneId` matches a `state: "removed"` registry record (by exact id, case-insensitive id, or alias). */
+export function isLaneRemoved(team: { lanes?: CrunchLaneLike[] } | null | undefined, laneId: string | null | undefined): boolean {
+  const raw = typeof laneId === "string" ? laneId.trim() : "";
+  if (!raw || !Array.isArray(team?.lanes)) return false;
+  const lc = raw.toLowerCase();
+  return team.lanes.some((l) => l?.state === "removed" && laneMatchesId(l, raw, lc));
 }
 
 /** Explicit lane Crunch flag (`true` | `false`), or `undefined` when absent / inheriting. */
@@ -157,8 +167,8 @@ export function nextLaneCrunch(
   return cur === undefined ? team?.vibeMode !== true : undefined;
 }
 
-/** Pure `saveTeams` updater: sets `lane.crunch` to `true`/`false`, or deletes the key when `undefined` (Inherit). */
-export function patchLaneCrunch<L extends { id: string; name: string; state?: string; crunch?: boolean }, T extends { id: string; lanes: L[] }>(
+/** Pure `saveTeams` updater: sets `lane.crunch` to `true`/`false`, or deletes the key when `undefined` (Inherit). Never pushes a duplicate when any record (including removed) matches by id or alias. */
+export function patchLaneCrunch<L extends { id: string; name: string; aliases?: string[]; state?: string; crunch?: boolean }, T extends { id: string; lanes: L[] }>(
   teams: T[],
   teamId: string,
   laneId: string,
@@ -168,21 +178,22 @@ export function patchLaneCrunch<L extends { id: string; name: string; state?: st
   const raw = laneId.trim();
   const lc = raw.toLowerCase();
   return teams.map((t) => {
-    if (t.id !== teamId) return t;
-    let hit = false;
-    const lanes = t.lanes.map((l) => {
-      if (l.state === "removed" || (l.id !== raw && l.id.toLowerCase() !== lc)) return l;
-      hit = true;
-      if (value === undefined) {
-        const { crunch: _crunch, ...rest } = l;
-        return rest as L;
-      }
-      return { ...l, crunch: value };
-    });
-    if (!hit && value !== undefined && raw) {
-      lanes.push({ id: raw, name: fallbackName || raw, crunch: value } as L);
+    if (t.id !== teamId || !raw) return t;
+    const liveMatch = findCrunchLane(t, raw);
+    if (liveMatch) {
+      const lanes = t.lanes.map((l) => {
+        if (l !== liveMatch) return l;
+        if (value === undefined) {
+          const { crunch: _crunch, ...rest } = l;
+          return rest as L;
+        }
+        return { ...l, crunch: value };
+      });
+      return { ...t, lanes };
     }
-    return { ...t, lanes };
+    if (t.lanes.some((l) => laneMatchesId(l, raw, lc))) return t;
+    if (value === undefined) return t;
+    return { ...t, lanes: [...t.lanes, { id: raw, name: fallbackName || raw, crunch: value } as L] };
   });
 }
 
@@ -215,16 +226,31 @@ export function crunchPaletteItems(squads: { id: string; name: string; on: boole
  * PLAN_LANE_CRUNCH L2: "Crunch lane: <lane>" palette actions for the current Squad's non-hub, non-removed lanes.
  */
 export function crunchLanePaletteItems(
-  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; hub?: boolean; hidden?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
+  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; aliases?: string[]; hub?: boolean; hidden?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
 ): CrunchPaletteItem[] {
   if (!team) return [];
   const squadOn = team.vibeMode === true;
   const allLanes = team.lanes ?? [];
   const hasExplicitHub = allLanes.some((l) => l.hub === true);
   const isHub = (l: { id: string; hub?: boolean }) => l.hub === true || (!hasExplicitHub && l.id === team.id);
+  const removedKeys = new Set<string>();
+  for (const l of allLanes) {
+    if (l.state !== "removed") continue;
+    removedKeys.add(String(l.id ?? "").toLowerCase());
+    for (const a of l.aliases ?? []) removedKeys.add(String(a ?? "").toLowerCase());
+  }
+  const matchesRemoved = (l: { id: string; aliases?: string[] }) =>
+    removedKeys.has(String(l.id ?? "").toLowerCase()) || Boolean(l.aliases?.some((a) => removedKeys.has(String(a ?? "").toLowerCase())));
+  const seen = new Set<string>();
   const fmt = (v: boolean | undefined) => (v === true ? "On" : v === false ? "Off" : `Inherit (Squad ${squadOn ? "on" : "off"})`);
   return allLanes
-    .filter((l) => l.state !== "removed" && l.hidden !== true && l.id !== "_other" && !isHub(l))
+    .filter((l) => {
+      if (l.state === "removed" || l.hidden === true || l.id === "_other" || isHub(l) || matchesRemoved(l)) return false;
+      const key = String(l.id ?? "").toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
     .map<CrunchPaletteItem>((l) => {
       const cur = typeof l.crunch === "boolean" ? l.crunch : undefined;
       const next = nextLaneCrunch(team, l.id, l);

@@ -9,7 +9,7 @@ import { getPanes, openAgent, subscribePanes } from "./panes";
 import { AGENT_TYPE_LABEL, UNASSIGNED, getTeams, type FolderDef, type Member, type TeamView } from "./teams";
 import { setCrunchMode, setLaneCrunchMode } from "./CrunchToggle";
 import { getCurrentSquadId } from "./currentSquad";
-import { crunchLanePaletteItems, crunchPaletteItems, laneCrunchValue, nextLaneCrunch } from "./crunchMode";
+import { crunchLanePaletteItems, crunchPaletteItems, isLaneRemoved, laneCrunchValue, nextLaneCrunch } from "./crunchMode";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { projectOrder, knownFolderNames } from "./projectOrderActions";
 import { canMove } from "./projectOrder";
@@ -243,7 +243,7 @@ function ContextMenuHost() {
           onClick={(e) => {
             if (it.submenu) {
               e.stopPropagation(); // the clicked row unmounts on the swap; without this onWinClick sees a detached target and closes the menu
-              setCtx({ ...s, items: it.submenu });
+              setCtx({ ...s, items: it.submenu, kbd: true });
               return;
             }
             setCtx(null);
@@ -441,7 +441,7 @@ export function laneCtxItems(
       },
     },
   ];
-  if (view.team.id !== UNASSIGNED.id) {
+  if (view.team.id !== UNASSIGNED.id && pin.lane.state !== "removed" && !isLaneRemoved(view.team, pin.lane.id)) {
     const squadOn = view.team.vibeMode === true;
     const cur = laneCrunchValue(view.team, pin.lane.id, pin.lane);
     const inheritLabel = `Inherit (Squad ${squadOn ? "on" : "off"})`;
@@ -746,7 +746,7 @@ export function CommandPaletteHost(props: {
           vibeMode: curTeam.vibeMode,
           lanes: [
             ...(curTeam.lanes ?? []),
-            ...(curView?.lanes ?? []).map((x) => x.lane).filter((l) => l.dynamic),
+            ...(curView?.lanes ?? []).map((x) => x.lane).filter((l) => l.dynamic && !isLaneRemoved(curTeam, l.id)),
           ].map((l) => ({
             ...l,
             name: laneDisplayName(curTeam, l.id, [l]),

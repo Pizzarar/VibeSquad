@@ -65,6 +65,18 @@ for (const how of ["click", "enter"]) {
     const labels = (await menu.getByRole("menuitem").allTextContents()).map((s) => s.trim());
     assert.match(labels[0], /^Crunch for /, `heading names the lane: ${labels}`);
     assert.ok(labels.some((l) => /^✓? ?Inherit/.test(l)) && labels.includes("On") && labels.includes("Off"), `Inherit/On/Off present: ${labels}`);
+    // n3: both mouse click and keyboard Enter move focus to the first enabled submenu choice
+    const focused = await page.evaluate(() => {
+      const m = document.querySelector('[data-testid="custom-context-menu"]');
+      const firstEnabled = m?.querySelector('[role="menuitem"]:not(:disabled)');
+      return {
+        inMenu: Boolean(m && document.activeElement && m.contains(document.activeElement)),
+        isFirstEnabled: Boolean(firstEnabled && document.activeElement === firstEnabled),
+        text: document.activeElement?.textContent?.trim() ?? null,
+      };
+    });
+    assert.equal(focused.inMenu, true, `${how}: focus moves into submenu (got ${JSON.stringify(focused)})`);
+    assert.equal(focused.isFirstEnabled, true, `${how}: focus lands on first enabled submenu choice (got ${JSON.stringify(focused)})`);
     await menu.getByRole("menuitem", { name: "On", exact: true }).click();
     assert.equal(await menu.count(), 0, "picking a choice closes the menu");
     assert.deepEqual(errs, []);

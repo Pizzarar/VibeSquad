@@ -11,6 +11,7 @@ import {
   crunchOverrideCount,
   crunchOverrideSuffix,
   effectiveCrunch,
+  isLaneRemoved,
   laneCrunchDiffers,
   laneCrunchState,
   nextLaneCrunch,
@@ -133,7 +134,7 @@ test("laneCtxItems: single compact Crunch item with 3-choice submenu sets On/Off
   const end = cpSrc.indexOf("// ---- shortcut cheat sheet");
   const cmUrl = new URL("../src/crunchMode.ts", import.meta.url).href;
   const opsUrl = new URL("../src/paseoAgentOpsLogic.ts", import.meta.url).href;
-  const snippet = `import { laneCrunchValue, nextLaneCrunch } from ${JSON.stringify(cmUrl)};
+  const snippet = `import { isLaneRemoved, laneCrunchValue, nextLaneCrunch } from ${JSON.stringify(cmUrl)};
 import { bulkStopTargets } from ${JSON.stringify(opsUrl)};
 const UNASSIGNED = { id: "__unassigned__" };
 const requestAgentOp = () => {};
@@ -218,6 +219,18 @@ ${cpSrc.slice(start, end)}`;
   ({ view, pin } = viewFor("ui-bois"));
   laneCtxItems(view, pin, { displayName: "UI Bois", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:")).run();
   assert.equal("crunch" in teams[0].lanes.find((l) => l.id === "ui-bois"), false);
+
+  // 6. M3: removed lane (either state:"removed" on pin or dynamic pin whose id/alias is removed in team.lanes) gets NO Crunch menu item
+  teams[0] = {
+    ...teams[0],
+    lanes: [...teams[0].lanes, { id: "main-game", name: "Main Game", aliases: ["mg"], state: "removed" }],
+  };
+  const removedPin = { squad: teams[0], lane: { id: "main-game", name: "Main Game", state: "removed" } };
+  const dynamicRemovedPin = { squad: teams[0], lane: { id: "main-game", name: "Main Game", dynamic: true } };
+  const aliasRemovedPin = { squad: teams[0], lane: { id: "MG", name: "Main Game", dynamic: true } };
+  assert.equal(laneCtxItems({ team: teams[0], members: [] }, removedPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "removed lane gets no Crunch item");
+  assert.equal(laneCtxItems({ team: teams[0], members: [] }, dynamicRemovedPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "dynamic pin for removed lane gets no Crunch item");
+  assert.equal(laneCtxItems({ team: teams[0], members: [] }, aliasRemovedPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "dynamic pin matching removed lane alias gets no Crunch item");
 });
 
 test("crunchLanePaletteItems: offers 'Crunch lane: <lane>' for @bug and feature lanes, excludes hub and removed", () => {
@@ -246,6 +259,47 @@ test("crunchLanePaletteItems: offers 'Crunch lane: <lane>' for @bug and feature 
   assert.deepEqual(matchBug.map((i) => i.id), ["action:crunch-lane:vs:bug-chaser"]);
   assert.equal(nextLaneCrunch(team, "bug-chaser"), true);
   assert.equal(nextLaneCrunch(team, "ui-bois"), undefined, "two-way: any explicit value returns to Inherit");
+});
+
+test("M3: removed lane + dynamic duplicate yields no palette row and patchLaneCrunch never pushes a duplicate", () => {
+  const team = {
+    id: "proj-a",
+    name: "Project A",
+    vibeMode: true,
+    lanes: [
+      { id: "proj-a", name: "Project A", hub: true },
+      { id: "sim-core", name: "Sim Core" },
+      { id: "main-game", name: "Main Game", aliases: ["mg"], state: "removed" },
+      { id: "main-game", name: "Main Game", dynamic: true },
+      { id: "MG", name: "Main Game Alias", dynamic: true },
+    ],
+  };
+  assert.equal(isLaneRemoved(team, "main-game"), true);
+  assert.equal(isLaneRemoved(team, "MAIN-GAME"), true);
+  assert.equal(isLaneRemoved(team, "mg"), true);
+  assert.equal(isLaneRemoved(team, "sim-core"), false);
+
+  const items = crunchLanePaletteItems(team);
+  assert.deepEqual(items.map((i) => i.id), ["action:crunch-lane:proj-a:sim-core"], "removed lane and its dynamic/alias duplicates are excluded from palette");
+
+  const baseTeams = [
+    {
+      id: "proj-a",
+      name: "Project A",
+      vibeMode: true,
+      lanes: [
+        { id: "sim-core", name: "Sim Core" },
+        { id: "main-game", name: "Main Game", aliases: ["mg"], state: "removed" },
+      ],
+    },
+  ];
+  for (const laneId of ["main-game", "MAIN-GAME", "mg"]) {
+    for (const val of [false, true, undefined]) {
+      const next = patchLaneCrunch(baseTeams, "proj-a", laneId, val, "Main Game");
+      assert.equal(next[0].lanes.length, 2, `no duplicate record pushed for ${laneId} (${String(val)})`);
+      assert.deepEqual(next[0].lanes[1], baseTeams[0].lanes[1], `removed record untouched for ${laneId} (${String(val)})`);
+    }
+  }
 });
 
 test("shared TeamWriteQueue serializes Squad and lane Crunch writes on the same Squad", async () => {

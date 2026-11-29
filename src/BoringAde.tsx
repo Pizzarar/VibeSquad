@@ -1046,16 +1046,18 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
     return <span className={`boring-lane-mini ${state}${status === "running" ? " lit" : ""}`} aria-hidden="true"><img className="boring-bust-img" src={bustUrl(role, theme)} alt="" width={22} height={22} /></span>;
   };
   /** PLAN_LANE_CRUNCH L2: small mark only when the lane's effective Crunch differs from the Squad value. */
-  const crunchMark = (v: TeamView, laneId: string, testKey: string, fallbackLane?: { crunch?: boolean } | null) => {
+  const crunchMark = (v: TeamView, laneId: string, testKey: string, fallbackLane?: { crunch?: boolean } | null, compact = false) => {
     if (!laneCrunchDiffers(v.team, laneId, fallbackLane)) return null;
     const effOn = effectiveCrunch(v.team, laneId, fallbackLane);
+    const full = effOn ? "Crunch on" : "Crunch off";
     return (
       <span
         className={effOn ? "boring-lane-crunch on" : "boring-lane-crunch off"}
         data-testid={suffix(v, `boring-lane-crunch-${testKey}`)}
+        aria-label={full}
         title={effOn ? "Crunch on for this lane (Squad off)" : "Crunch off for this lane (Squad on)"}
       >
-        {effOn ? "Crunch on" : "Crunch off"}
+        {compact ? (effOn ? "On" : "Off") : full}
       </span>
     );
   };
@@ -1083,8 +1085,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
             <span className={`boring-dot ${c.status} ${glyphCls(c.status, c.err ? "error" : c.needsYou > 0 ? "needs-you" : null)}`} />
             <span className="boring-row-label" title={c.name}>{c.name}</span>
             {c.code && <code className="boring-conv-code">{c.code}</code>}
-            {crunchMark(v, c.laneId, c.laneId, c.pin?.lane)}
-            <span className="boring-conv-age">{c.age}</span>
+            {crunchMark(v, c.laneId, c.laneId, c.pin?.lane, true) ?? <span className="boring-conv-age">{c.age}</span>}
             {!open && badge(c.needsYou, c.err)}
           </button>
           {laneMenu && (
@@ -1142,7 +1143,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
           {deskTile(v, "boring-core-overlord", "desk:lead", "overlord", m.core.overlord.label, m.core.overlord.short, m.core.overlord.status, m.core.overlord.needsYou, m.core.overlord.err, m.core.overlord.age, () => pickCore("_overlord", m.core.overlord.agentId, v.team.id))}
           {deskTile(v, "boring-core-riffbot", "desk:brainstorm", "riffbot", m.core.riffbot.label, m.core.riffbot.short, m.core.riffbot.status, m.core.riffbot.needsYou, m.core.riffbot.err, m.core.riffbot.age, () => pickCore("_riffbot", m.core.riffbot.agentId, v.team.id))}
           <div className="boring-desk-cell" data-testid="boring-conv-_bugs" onContextMenu={bugsMenu ? (e) => openContextMenu(e, bugsMenu()) : undefined}>
-            {deskTile(v, "boring-core-bugs", "lane:_bugs", "bugs", b.label, b.short, bugsStatus, b.needsYou, b.err, b.age, openBugs, !bugsOpen && bugsSel && sel.rowKey !== null, b.pin ? crunchMark(v, b.pin.lane.id, "_bugs", b.pin.lane) : null)}
+            {deskTile(v, "boring-core-bugs", "lane:_bugs", "bugs", b.label, b.short, bugsStatus, b.needsYou, b.err, b.age, openBugs, !bugsOpen && bugsSel && sel.rowKey !== null, b.pin ? crunchMark(v, b.pin.lane.id, "_bugs", b.pin.lane, true) : null)}
             {bugsMenu && <button type="button" className="boring-row-menu-btn boring-desk-menu" data-testid="boring-lane-menu-_bugs" aria-haspopup="menu" aria-label={`${b.label} lane actions`} title="Lane actions" onClick={(e) => openContextMenu(e, bugsMenu())}>⋯</button>}
           </div>
         </div>
