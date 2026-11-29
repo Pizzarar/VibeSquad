@@ -428,3 +428,30 @@ button.sb-prog-segbtn:hover { border-color: var(--sb-accent); }
   .sb-prog-counts { width: 100%; gap: 6px; }
   button.sb-prog-segbtn { min-height: 44px; padding: 4px 12px; font-size: 13px; }
 }
+
+/* V13a: AI pre-review Flagged chip, row banner, Adopt as Note + Dismiss. */
+.sb-bucket-flagged { border-left: 4px solid var(--sb-warn); }
+.sb-fbtn-flagged { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; text-align: left; border-color: color-mix(in srgb, var(--sb-warn) 55%, var(--sb-line)); }
+.sb-fbtn-flagged[aria-pressed="true"] { border-color: var(--sb-warn); background: color-mix(in srgb, var(--sb-warn) 18%, var(--sb-panel2)); color: var(--sb-text); }
+.sb-fbtn-flagged[aria-pressed="true"] .sb-flag-judge { color: var(--sb-text2); }
+.sb-flag-judge { font-weight: 400; font-size: 12px; color: var(--sb-text2); overflow-wrap: anywhere; }
+.sb-flag-stale { margin: 0 0 10px; font-size: 12px; color: var(--sb-text2); }
+.sb-flag-box { margin: 6px 0 8px; padding: 8px 10px; background: var(--sb-panel2); border: 1px solid var(--sb-line); border-left: 3px solid var(--sb-warn); border-radius: 6px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sb-flag-box[data-severity="high"] { border-left-color: var(--sb-bad); }
+.sb-flag-box[data-severity="low"] { border-left-color: var(--sb-accent); }
+.sb-flag-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.sb-flag-sev { font-weight: 700; text-transform: uppercase; font-size: 11px; }
+.sb-flag-sev-high { border-color: var(--sb-bad); color: var(--sb-bad); }
+.sb-flag-sev-med { border-color: var(--sb-warn); color: var(--sb-warn); }
+.sb-flag-sev-low { border-color: var(--sb-accent); color: var(--sb-accent-text); }
+.sb-flag-tag { font-size: 11px; color: var(--sb-text2); }
+.sb-flag-note { margin: 0; font-size: 13px; color: var(--sb-text); overflow-wrap: anywhere; }
+.sb-flag-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sb-root .sb-flag-adopt { border-color: var(--sb-warn); color: var(--sb-warn); }
+.sb-root .sb-flag-adopt:hover:not(:disabled) { background: color-mix(in srgb, var(--sb-warn) 16%, transparent); }
+.sb-root .sb-flag-dismiss { color: var(--sb-text2); }
+@media (max-width: 600px), (pointer: coarse) {
+  .sb-fbtn-flagged { min-height: 44px; padding: 6px 10px; }
+  .sb-flag-actions { width: 100%; }
+  .sb-flag-actions .sb-mbtn { flex: 1 1 0; min-height: 44px; }
+}

@@ -1,0 +1,351 @@
+// PLAN_STORYBOOK_V2 V13a: server suggestions schema/storage/routes + client matching/stale/resolved/sorting + Adopt-as-Note regression tests.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import {
+  dismissedPath,
+  readDismissed,
+  readSuggestions,
+  suggestionsPath,
+  updateDismissed,
+  validateSuggestionsFile,
+  writeSuggestions,
+} from "../server/storybook/suggestions.mjs";
+import { handleStorybookRoute } from "../server/storybook/api.mjs";
+import { agentWriteAllowed } from "../server/vibesquad-api.mjs";
+
+const L = await import("../src/storybookLogic.ts");
+const M = await import("../src/storybookMarksLogic.ts");
+const R = await import("../src/storybookReview.ts");
+const S = await import("../src/storybookSuggestionsLogic.ts");
+
+function validFile(over = {}) {
+  return {
+    version: 1,
+    project: "efi",
+    efiSha: "1234567890abcdef1234567890abcdef12345678",
+    judge: "gemini-4-neon",
+    createdAt: "2026-11-29T21:00:00Z",
+    rubric: ["docs/VOICE_BIBLE.md@a1b2c3d4", "docs/QUEST_AUDIT.md@e5f6a7b8"],
+    suggestions: [
+      {
+        target: {
+          file: "data/questlines.json",
+          data_path: '["questlines","popper","steps",1,"story"]',
+          where_seen: "quests",
+          line: "12",
+          seen: "Bring thirty casings.",
+        },
+        severity: "high",
+        tags: ["voice", "tone"],
+        note: "Too flat for Popper; tighten rhythm and add a dry trade detail.",
+      },
+    ],
+    ...over,
+  };
+}
+
+function mockReq(method, url, body) {
+  const s = body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body);
+  const req = Readable.from(s ? [Buffer.from(s, "utf8")] : []);
+  req.method = method;
+  req.url = url;
+  req.headers = { "content-type": "application/json" };
+  return req;
+}
+
+function mockRes() {
+  let status = 200;
+  const headers = {};
+  const chunks = [];
+  let done;
+  const finished = new Promise((resolve) => { done = resolve; });
+  const res = {
+    get statusCode() { return status; },
+    set statusCode(v) { status = v; },
+    setHeader(k, v) { headers[k.toLowerCase()] = v; },
+    end(chunk) {
+      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      done({ status, headers, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "null") });
+    },
+  };
+  return { res, finished };
+}
+
+test("V13a schema validation accepts valid file and rejects malformed or forbidden fields", () => {
+  const ok = validateSuggestionsFile(validFile(), { expectedProject: "efi" });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.data.suggestions.length, 1);
+
+  assert.equal(validateSuggestionsFile(null).ok, false);
+  assert.equal(validateSuggestionsFile(validFile({ version: 2 })).ok, false);
+  assert.equal(validateSuggestionsFile(validFile({ project: "other" }), { expectedProject: "efi" }).ok, false);
+  assert.equal(validateSuggestionsFile(validFile({ efiSha: "not-a-sha" })).ok, false);
+  assert.equal(validateSuggestionsFile(validFile({ judge: "" })).ok, false);
+  assert.equal(validateSuggestionsFile(validFile({ createdAt: "not-a-date" })).ok, false);
+  assert.equal(validateSuggestionsFile(validFile({ rubric: [""] })).ok, false);
+
+  // Bad suggestion fields
+  const badTag = validFile();
+  badTag.suggestions[0].tags = ["madeup"];
+  assert.equal(validateSuggestionsFile(badTag).ok, false);
+
+  const badSev = validFile();
+  badSev.suggestions[0].severity = "critical";
+  assert.equal(validateSuggestionsFile(badSev).ok, false);
+
+  const longNote = validFile();
+  longNote.suggestions[0].note = "x".repeat(241);
+  assert.equal(validateSuggestionsFile(longNote).ok, false);
+
+  // Forbidden fields: never OK, never rewrite
+  for (const field of ["rewrite", "owner_rewrite", "action", "ok", "verdict"]) {
+    const f = validFile();
+    f.suggestions[0][field] = "nope";
+    const res = validateSuggestionsFile(f);
+    assert.equal(res.ok, false, `expected ${field} to be rejected`);
+    assert.match(res.error, /forbidden field/);
+  }
+});
+
+test("V13a server storage writes suggestions and dismissals atomically under <home>/storybook/<project>/", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "vs-sb-sug-"));
+  try {
+    assert.equal(suggestionsPath("efi", { home }), path.join(home, "storybook", "efi", "suggestions.json"));
+    assert.equal(dismissedPath("efi", { home }), path.join(home, "storybook", "efi", "suggestions-dismissed.json"));
+    assert.equal(readSuggestions("efi", { home }), null);
+    assert.deepEqual(readDismissed("efi", { home }), []);
+
+    const { data } = writeSuggestions("efi", validFile(), { home });
+    assert.equal(data.judge, "gemini-4-neon");
+    assert.equal(readSuggestions("efi", { home })?.suggestions.length, 1);
+
+    const d1 = updateDismissed("efi", "key-1", { home });
+    assert.deepEqual(d1, ["key-1"]);
+    const d2 = updateDismissed("efi", "key-2", { home });
+    assert.deepEqual(d2, ["key-1", "key-2"]);
+    const d3 = updateDismissed("efi", "key-1", { undo: true, home });
+    assert.deepEqual(d3, ["key-2"]);
+    assert.deepEqual(readDismissed("efi", { home }), ["key-2"]);
+
+    // Corrupt file on disk is ignored cleanly
+    fs.writeFileSync(suggestionsPath("efi", { home }), "{bad json", "utf8");
+    assert.equal(readSuggestions("efi", { home }), null);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("V13a HTTP routes: GET/POST suggestions, POST dismiss, role & allowlist gates", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "vs-sb-api-"));
+  const deps = {
+    suggestionsHome: home,
+    resolveProject: async (p) => (p === "efi" ? { key: "efi", repoPath: "/fake", adapter: {} } : null),
+  };
+  try {
+    // Allowlist check: agents may POST /suggestions (handler checks role), never /suggestions/dismiss
+    assert.equal(agentWriteAllowed("/api/storybook/efi/suggestions"), true);
+    assert.equal(agentWriteAllowed("/api/storybook/efi/suggestions/dismiss"), false);
+
+    // GET before import
+    let r = mockRes();
+    assert.equal(handleStorybookRoute(mockReq("GET", "/api/storybook/efi/suggestions"), r.res, deps), true);
+    let out = await r.finished;
+    assert.equal(out.status, 200);
+    assert.equal(out.body.exists, false);
+    assert.deepEqual(out.body.suggestions, []);
+
+    // Worker agent refused 403 on POST /suggestions
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-w1", role: "worker", overlord: false },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 403);
+
+    // Lead agent accepted 200 on POST /suggestions
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", validFile()), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-lead", role: "lead", overlord: false },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 200);
+    assert.equal(out.body.ok, true);
+    assert.equal(out.body.count, 1);
+
+    // Bad payload rejected 400
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions", { version: 1, project: "efi" }), r.res, deps);
+    out = await r.finished;
+    assert.equal(out.status, 400);
+
+    // GET after import
+    r = mockRes();
+    handleStorybookRoute(mockReq("GET", "/api/storybook/efi/suggestions"), r.res, deps);
+    out = await r.finished;
+    assert.equal(out.status, 200);
+    assert.equal(out.body.exists, true);
+    assert.equal(out.body.judge, "gemini-4-neon");
+    assert.equal(out.body.suggestions.length, 1);
+
+    // Agent refused 403 on POST /suggestions/dismiss
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions/dismiss", { key: "k1" }), r.res, {
+      ...deps,
+      caller: { kind: "agent", id: "rn-lead", role: "lead", overlord: false },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 403);
+
+    // Owner accepted 200 on POST /suggestions/dismiss
+    r = mockRes();
+    handleStorybookRoute(mockReq("POST", "/api/storybook/efi/suggestions/dismiss", { key: "k1" }), r.res, {
+      ...deps,
+      caller: { kind: "owner" },
+    });
+    out = await r.finished;
+    assert.equal(out.status, 200);
+    assert.deepEqual(out.body.dismissed, ["k1"]);
+
+    // Unknown project returns 404
+    r = mockRes();
+    handleStorybookRoute(mockReq("GET", "/api/storybook/nope/suggestions"), r.res, deps);
+    out = await r.finished;
+    assert.equal(out.status, 404);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("V13a client matching: stale hidden+counted, dismissed hidden, resolved leaves Flagged, severity + story-first sort", () => {
+  const storyLine = {
+    kind: "line", id: "l-story", display: "Story line", links: [],
+    data: { origin: "csv", rowClass: "story", file: "data/questlines.json", data_path: '["q",1,"story"]', where_seen: "quests", line: "10", current_text: "Bring thirty casings.", text: "Bring thirty casings.", status: "DRAFT" },
+  };
+  const uiLine = {
+    kind: "line", id: "l-ui", display: "UI line", links: [],
+    data: { origin: "csv", rowClass: "ui", file: "scripts/ui.gd", data_path: "", where_seen: "ui_toast", line: "42", current_text: "Stash full.", text: "Stash full.", status: "DRAFT" },
+  };
+  const flavorLine = {
+    kind: "line", id: "l-flavor", display: "Flavor line", links: [],
+    data: { origin: "csv", rowClass: "flavor", file: "data/items.json", data_path: '["items","bolt","desc"]', where_seen: "items", line: "8", current_text: "A rusty bolt.", text: "A rusty bolt.", status: "DRAFT" },
+  };
+  const tplLine = {
+    kind: "line", id: "l-tpl", display: "Deliver template", links: [],
+    data: { origin: "csv", rowClass: "ui", id: "contract_title", file: "scripts/ContractSystem.gd", data_path: "", where_seen: "contract_title", line: "99", current_text: "Deliver {count} {item}", text: "Deliver {count} {item}", status: "DRAFT" },
+  };
+  const contractEnt = {
+    kind: "contract", id: "c_deliver_1", display: "Deliver 3 Bolts", links: [],
+    data: { type: "deliver", trader: "popper", rendered: { title: "Deliver 3 Bolts", detail: "Drop off 3 bolts." } },
+  };
+
+  const entities = [storyLine, uiLine, flavorLine, tplLine, contractEnt];
+  const idx = L.indexEntities(entities);
+  const lines = M.allLines(idx);
+  const rows = R.buildReviewRows(entities, idx, []);
+
+  const sUiHigh = { target: M.lineTarget(uiLine), severity: "high", tags: ["clarity"], note: "Say where to clear space." };
+  const sStoryHigh = { target: M.lineTarget(storyLine), severity: "high", tags: ["voice"], note: "Too flat for Popper." };
+  const sFlavorMed = { target: M.lineTarget(flavorLine), severity: "med", tags: ["tone"], note: "Add texture." };
+  const sContractLow = { target: M.lineTarget(tplLine), contract: "c_deliver_1", severity: "low", tags: ["consistency"], note: "Check item pluralization." };
+  const sStaleText = { target: { ...M.lineTarget(storyLine), seen: "Old text that changed." }, severity: "high", tags: ["typo"], note: "Stale note." };
+  const sStaleMissing = { target: { file: "data/gone.json", data_path: '["x"]', where_seen: "", line: "1", seen: "Gone." }, severity: "med", tags: ["lore"], note: "Missing row." };
+
+  const payload = {
+    exists: true,
+    version: 1,
+    project: "efi",
+    efiSha: "abcdef12",
+    judge: "gemini-4-neon",
+    createdAt: "2026-11-29T21:00:00Z",
+    rubric: [],
+    suggestions: [sUiHigh, sStoryHigh, sFlavorMed, sContractLow, sStaleText, sStaleMissing],
+    dismissed: [],
+  };
+
+  const noMarks = new Map();
+  const stateOf = (e) => M.markState(e, lines, noMarks, true);
+  const sum = S.matchSuggestions(payload, rows, idx, lines, stateOf);
+
+  assert.equal(sum.exists, true);
+  assert.equal(sum.judge, "gemini-4-neon");
+  assert.equal(sum.staleCount, 2);
+  assert.equal(sum.openCount, 4);
+  assert.equal(sum.resolvedCount, 0);
+  assert.equal(sum.dismissedCount, 0);
+
+  // Sorting: high (story before ui), then med (flavor), then low (contract)
+  const sorted = S.sortFlaggedRows(rows, sum.byRowId);
+  assert.deepEqual(sorted.map((r) => r.entityId), ["l-story", "l-ui", "l-flavor", "c_deliver_1"]);
+
+  const grouped = S.groupFlaggedRows(rows, sum.byRowId);
+  assert.deepEqual(grouped.map((g) => g.severity), ["high", "med", "low"]);
+  assert.deepEqual(grouped[0].rows.map((r) => r.entityId), ["l-story", "l-ui"]);
+
+  // Dismissing one hides it and increments dismissedCount
+  const sumDismissed = S.matchSuggestions({ ...payload, dismissed: [S.suggestionKey(sFlavorMed)] }, rows, idx, lines, stateOf);
+  assert.equal(sumDismissed.openCount, 3);
+  assert.equal(sumDismissed.dismissedCount, 1);
+
+  // Marking a line (OK/redo/edit) or adding a contract note resolves it out of Flagged
+  const serverMarks = M.marksByKey([
+    {
+      key: M.targetKey(M.lineTarget(storyLine)),
+      file: storyLine.data.file, line: storyLine.data.line, data_path: storyLine.data.data_path, where_seen: storyLine.data.where_seen,
+      status: "NEEDS-REWRITE", note: "Too flat for Popper.", contracts: {}, rewrite: "", text: storyLine.data.current_text, hashOk: true,
+    },
+    {
+      key: M.targetKey(M.lineTarget(tplLine)),
+      file: tplLine.data.file, line: tplLine.data.line, data_path: tplLine.data.data_path, where_seen: tplLine.data.where_seen,
+      status: "NEEDS-REWRITE", note: "", contracts: { c_deliver_1: "Check item pluralization." }, rewrite: "", text: tplLine.data.current_text, hashOk: true,
+    },
+  ]);
+  const sumResolved = S.matchSuggestions(payload, rows, idx, lines, (e) => M.markState(e, lines, serverMarks, true));
+  assert.equal(sumResolved.resolvedCount, 2);
+  assert.equal(sumResolved.openCount, 2);
+  assert.equal(sumResolved.byRowId.has(L.entityKey("line", "l-story")), false);
+  assert.equal(sumResolved.byRowId.has(L.entityKey("contract", "c_deliver_1")), false);
+});
+
+test("V13a regression: buildAdoptMark always sends action redo + note, never ok/edit/rewrite (line and contract)", () => {
+  const lineEnt = {
+    kind: "line", id: "l1", display: "Line 1", links: [],
+    data: { origin: "csv", file: "data/questlines.json", data_path: '["q",1,"story"]', where_seen: "quests", line: "12", current_text: "Bring thirty casings." },
+  };
+  const tplEnt = {
+    kind: "line", id: "tpl1", display: "Deliver tpl", links: [],
+    data: { origin: "csv", id: "contract_title", file: "scripts/ContractSystem.gd", data_path: "", where_seen: "contract_title", line: "99", current_text: "Deliver {count} {item}" },
+  };
+  const contractEnt = {
+    kind: "contract", id: "c_deliver_9", display: "Deliver 3 Bolts", links: [],
+    data: { type: "deliver", trader: "popper" },
+  };
+  const lines = [lineEnt, tplEnt];
+
+  const lineMark = S.buildAdoptMark(lineEnt, lines, { note: "Tighten Popper voice." });
+  assert.ok(lineMark);
+  assert.equal(lineMark.action, "redo");
+  assert.equal(lineMark.note, "Tighten Popper voice.");
+  assert.equal("text" in lineMark, false);
+  assert.equal("rewrite" in lineMark, false);
+  assert.equal("owner_rewrite" in lineMark, false);
+  assert.equal("contract" in lineMark, false);
+  assert.notEqual(lineMark.action, "ok");
+  assert.notEqual(lineMark.action, "edit");
+
+  const contractMark = S.buildAdoptMark(contractEnt, lines, { contract: "c_deliver_9", note: "Pluralize item name." });
+  assert.ok(contractMark);
+  assert.equal(contractMark.action, "redo");
+  assert.equal(contractMark.note, "Pluralize item name.");
+  assert.equal(contractMark.contract, "c_deliver_9");
+  assert.equal("text" in contractMark, false);
+  assert.equal("rewrite" in contractMark, false);
+  assert.equal("owner_rewrite" in contractMark, false);
+  assert.notEqual(contractMark.action, "ok");
+  assert.notEqual(contractMark.action, "edit");
+});

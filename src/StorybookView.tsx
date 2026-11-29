@@ -26,6 +26,8 @@ import { CharacterSheet, EnemySheet, MapSheet, type ChipRenderer } from "./Story
 import { applyLiveMarks, liveLineBucket, type ProgressAreaId, type ProgressTextBucket, type SbProgress } from "./storybookProgressLogic";
 import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
+import { hasSessionError } from "./storybookMarksLogic";
+import { buildAdoptMark, matchSuggestions, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -583,6 +585,7 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
   const [changes, setChanges] = useState<SbChanges | null>(null); // V8
   const [seenBusy, setSeenBusy] = useState(false);
   const [seenError, setSeenError] = useState<string | null>(null);
+  const [suggestionsPayload, setSuggestionsPayload] = useState<SbSuggestionsPayload | null>(null); // V13a
   const [preset, setPreset] = useState<TextPreset>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const guideCheckedFor = useRef<string | null>(null);
@@ -706,6 +709,22 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
   }, [projectId, initial]);
   const snapSha = snap?.sha;
   useEffect(() => { if (snapSha) void loadChanges(); }, [snapSha, loadChanges]);
+  const suggestionsSeq = useRef(0);
+  useEffect(() => {
+    suggestionsSeq.current++;
+    setSuggestionsPayload(null);
+    return () => { suggestionsSeq.current++; };
+  }, [projectId, initial]);
+  const loadSuggestions = useCallback(async () => {
+    if (initial) return;
+    const my = ++suggestionsSeq.current;
+    try {
+      const r = await call(`${api(projectId)}/suggestions`);
+      if (suggestionsSeq.current !== my) return;
+      setSuggestionsPayload(r.status === 200 && r.body && typeof r.body === "object" && Array.isArray(r.body.suggestions) ? (r.body as SbSuggestionsPayload) : null);
+    } catch { if (suggestionsSeq.current === my) setSuggestionsPayload(null); }
+  }, [projectId, initial]);
+  useEffect(() => { if (snapSha) void loadSuggestions(); }, [snapSha, loadSuggestions]);
   // Explicit only: "I've seen up to sha X". Loading Home never marks anything seen.
   const markSeen = useCallback(async () => {
     if (!snapSha) return;
@@ -727,8 +746,35 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
   const goToRef = useRef<(e: SbEntity) => void>(() => {});
   const card = useCard(idx, (e) => goToRef.current(e));
   const reviewRows = useMemo(() => (snap ? buildReviewRows(snap.entities, idx, items) : []), [snap, idx, items]);
+  const suggestionsSummary = useMemo(
+    () => matchSuggestions(suggestionsPayload, reviewRows, idx, marks.lines, marks.stateOf),
+    [suggestionsPayload, reviewRows, idx, marks.lines, marks.stateOf],
+  );
   const liveProgress = useMemo(() => applyLiveMarks(snap?.progress, marks.state.marks), [snap, marks.state.marks]); // V12 progress with live V6 marks
   const rowEntity = useCallback((r: { kind: string; entityId: string }) => idx.get(r.kind, r.entityId), [idx]);
+  const adoptSuggestion = useCallback(async (row: { kind: string; entityId: string }, matched: MatchedSuggestion) => {
+    const mk = buildAdoptMark(rowEntity(row), marks.lines, matched.suggestion);
+    if (!mk) return false;
+    return marks.mark([mk]);
+  }, [rowEntity, marks]);
+  const dismissSuggestion = useCallback(async (matched: MatchedSuggestion) => {
+    try {
+      const r = await call(`${api(projectId)}/suggestions/dismiss`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: matched.key }),
+      });
+      if (r.status === 200 && Array.isArray(r.body?.dismissed)) {
+        setSuggestionsPayload((prev) => (prev ? { ...prev, dismissed: r.body.dismissed } : prev));
+        return true;
+      }
+      if (r.body?.error) setNotice(String(r.body.error));
+      return false;
+    } catch (e) {
+      setNotice(`Dismiss failed: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }, [projectId]);
   const mineTest = useCallback((r: { kind: string; entityId: string }) => r.kind === "line" && marks.stateOf(rowEntity(r)).kind !== "none", [marks, rowEntity]);
   const rowStatusBucket = useCallback((r: { kind: string; entityId: string; status: string | null }): ProgressTextBucket | null => {
     if (r.kind !== "line") return null;
@@ -762,6 +808,7 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
         }
         setNotice(out.notice);
         setChecked(out.status);
+        void loadSuggestions();
       }
     } catch (e) {
       if (seq.current === my) setNotice(`Refresh failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -927,9 +974,10 @@ export function StorybookView({ projectId, name, onClose, initial, needsYou = 0,
                 <button type="button" className="sb-crumb-btn" data-testid="sb-sheet-back" onClick={goBackFromSheet}>{backLabel}</button>
               </div>
             )}
-            {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} />}
+            {tab === "home" && <StorybookHome snap={snap} items={items} onTab={(t) => pushNav({ tab: t as Tab }, { restoreTabScroll: true })} onFindings={(sc) => { if (sc === "text") { setPreset({ only: "unreviewed", n: Date.now() }); pushNav({ tab: "review" }); } else { setActiveProblems(new Set()); pushNav({ tab: "problems", scope: sc, checks: null }); } }} onSignal={onSignal} changes={changes} onChanges={() => { setPreset({ only: "changed", n: Date.now() }); pushNav({ tab: "review" }); }} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} seenError={seenError} hasReviewSession={marks.state.exists || Boolean(marks.lastCommit)} onContracts={() => { setPreset({ only: "contracts", n: Date.now() }); pushNav({ tab: "review" }); }} renderChip={renderChip} progress={liveProgress} onProgressArea={openProgressArea} onOpenGuide={() => setGuideOpen(true)} suggestions={suggestionsSummary} onFlagged={() => { setPreset({ only: "flagged", n: Date.now() }); pushNav({ tab: "review" }); }} />}
             {tab === "review" && <StorybookText rows={reviewRows} idx={idx} changes={textChanges} preset={preset} onPresetConsumed={clearTextPreset} focus={textFocus} onFocusConsumed={clearTextFocus} renderChip={renderChip}
               progress={liveProgress} rowStatusBucket={rowStatusBucket}
+              suggestions={suggestionsSummary} onAdoptSuggestion={adoptSuggestion} onDismissSuggestion={dismissSuggestion} adoptDisabled={marks.busy || hasSessionError(marks.error, marks.state)}
               header={<MarksBar m={marks} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />} mineTest={mineTest} renderActions={(r) => <MarkButtons e={rowEntity(r)} m={marks} />}
               renderGroupExtra={(g) => <MarkBatch entities={g.rows.map(rowEntity).filter((x): x is SbEntity => Boolean(x))} label={g.label} m={marks} />} />}
             {tab === "quests" && <QuestsTab snap={snap} idx={idx} card={card} sel={sel.quests} setSel={pick("quests")} onGo={goTo} openLine={openReviewRow} renderChip={renderChip} marks={marks} mode={questMode} setMode={changeQuestMode} onMarkSeen={() => void markSeen()} seenBusy={seenBusy} canMarkSeen={canMarkChangesSeen(changes)} />}

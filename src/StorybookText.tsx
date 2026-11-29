@@ -5,13 +5,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { applyLiveUnreviewed, wordDiff, groupRows, filterRows, type ReviewGroup, searchEntities, speakerEntityKey, rowSubtitle, classCounts, ROW_CLASSES, ROW_CLASS_LABEL, ROW_CLASS_HELP, type ReviewRow, type RowClass } from "./storybookReview";
 import { lineSpeakerKey, type EntityIndex, type SbEntity, type TextChanges } from "./storybookLogic";
 import { PROGRESS_AREA_LABEL, PROGRESS_BUCKET_LABEL, statusBucket, type ProgressAreaId, type ProgressTextBucket, type SbProgress } from "./storybookProgressLogic";
+import { groupFlaggedRows, SEVERITY_LABEL, type MatchedSuggestion, type SuggestionsSummary } from "./storybookSuggestionsLogic";
 
 const GROUP_PAGE = 60; // rows shown per group before "show more" (a screen has hundreds)
 
 export type TextFocus = { id: string; n: number } | null;
 export type { TextChanges };
 export type TextPreset = {
-  only?: "changed" | "contracts" | "unreviewed" | null;
+  only?: "flagged" | "changed" | "contracts" | "unreviewed" | null;
   area?: ProgressAreaId | null;
   entityKey?: string | null;
   entityLabel?: string | null;
@@ -34,7 +35,7 @@ function matchesEntityKey(r: ReviewRow, idx: EntityIndex, ek: string, progress?:
   return lineSpeakerKey(e) === ek;
 }
 
-export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, renderActions, renderGroupExtra, mineTest, header, changes = null, preset = null, onPresetConsumed, progress = null, rowStatusBucket }: {
+export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, renderActions, renderGroupExtra, mineTest, header, changes = null, preset = null, onPresetConsumed, progress = null, rowStatusBucket, suggestions = null, onAdoptSuggestion, onDismissSuggestion, adoptDisabled = false }: {
   changes?: TextChanges; preset?: TextPreset; onPresetConsumed?: () => void;
   rows: ReviewRow[]; idx: EntityIndex; renderChip: (e: SbEntity, label?: string) => React.ReactNode; focus: TextFocus; onFocusConsumed?: () => void; renderActions?: (row: ReviewRow) => React.ReactNode;
   /** V6: progress + batch marks on a group header. */ renderGroupExtra?: (g: ReviewGroup) => React.ReactNode;
@@ -42,6 +43,10 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   /** V6 session bar above the search. */ header?: React.ReactNode;
   /** V12 progress rollup (for area filtering). */ progress?: SbProgress | null;
   /** V12 live status bucket per row (reflects V6 marks immediately). */ rowStatusBucket?: (row: ReviewRow) => ProgressTextBucket | null;
+  /** V13a AI pre-review suggestions (open flags matched to live rows). */ suggestions?: SuggestionsSummary | null;
+  onAdoptSuggestion?: (row: ReviewRow, matched: MatchedSuggestion) => Promise<boolean>;
+  onDismissSuggestion?: (matched: MatchedSuggestion) => Promise<boolean>;
+  adoptDisabled?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [speakerFilter, setSpeakerFilter] = useState<{ key: string; label: string; entity: SbEntity } | null>(null);
@@ -54,21 +59,39 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   const [mine, setMine] = useState(false);
   const [toggled, setToggled] = useState<Record<string, boolean>>({}); // explicit user open/collapse overrides (always win over defaults/search)
   const [more, setMore] = useState<Record<string, number>>({});
-  const [only, setOnly] = useState<"changed" | "contracts" | null>(null);
+  const [only, setOnly] = useState<"flagged" | "changed" | "contracts" | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [flash, setFlash] = useState<{ id: string; n: number } | null>(null);
+  const [flagBusy, setFlagBusy] = useState<{ key: string; kind: "adopt" | "dismiss" } | null>(null);
   const root = useRef<HTMLDivElement>(null);
+
+  const runAdopt = async (row: ReviewRow, matched: MatchedSuggestion) => {
+    if (!onAdoptSuggestion) return;
+    setFlagBusy({ key: matched.key, kind: "adopt" });
+    try { await onAdoptSuggestion(row, matched); } finally { setFlagBusy((cur) => (cur?.key === matched.key ? null : cur)); }
+  };
+  const runDismiss = async (matched: MatchedSuggestion) => {
+    if (!onDismissSuggestion) return;
+    setFlagBusy({ key: matched.key, kind: "dismiss" });
+    try { await onDismissSuggestion(matched); } finally { setFlagBusy((cur) => (cur?.key === matched.key ? null : cur)); }
+  };
 
   const liveRows = useMemo(() => applyLiveUnreviewed(rows, rowStatusBucket), [rows, rowStatusBucket]);
   const isChanged = (r: ReviewRow) => changes != null && (changes.changedIds.has(r.id) || Object.hasOwn(changes.changed, r.id) || changes.added.has(r.id));
   const nChanged = useMemo(() => (changes ? liveRows.filter(isChanged).length : 0), [liveRows, changes]); // eslint-disable-line react-hooks/exhaustive-deps
   const base = useMemo(() => {
-    let list = only === "changed" ? liveRows.filter(isChanged) : only === "contracts" ? liveRows.filter((r) => r.kind === "contract") : liveRows;
+    let list = only === "flagged"
+      ? liveRows.filter((r) => Boolean(suggestions?.byRowId.has(r.id)))
+      : only === "changed"
+        ? liveRows.filter(isChanged)
+        : only === "contracts"
+          ? liveRows.filter((r) => r.kind === "contract")
+          : liveRows;
     if (areaFilter && progress) list = list.filter((r) => r.kind === "line" && progress.lineAreas[r.entityId] === areaFilter);
     if (entityFilter) list = list.filter((r) => matchesEntityKey(r, idx, entityFilter.key, progress));
     if (statusFilter) list = list.filter((r) => r.kind === "line" && (rowStatusBucket ? rowStatusBucket(r) : statusBucket(r.status)) === statusFilter);
     return list;
-  }, [liveRows, only, changes, areaFilter, progress, entityFilter, idx, statusFilter, rowStatusBucket]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [liveRows, only, suggestions, changes, areaFilter, progress, entityFilter, idx, statusFilter, rowStatusBucket]); // eslint-disable-line react-hooks/exhaustive-deps
   // A bar/area/status filter counts text lines only (contracts have no bar), so its denominator is the line total, not all rows.
   const lineFiltered = areaFilter != null || entityFilter != null || statusFilter != null;
   const nLines = useMemo(() => liveRows.filter((r) => r.kind === "line").length, [liveRows]);
@@ -101,7 +124,8 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
     setUnreviewed(preset.only === "unreviewed");
     setMine(false);
   }, [preset, onPresetConsumed]);
-  const blocks = useMemo(() => groupRows(filtered, query), [filtered, query]);
+  const blocks = useMemo(() => (only === "flagged" ? [] : groupRows(filtered, query)), [filtered, query, only]);
+  const flaggedBlocks = useMemo(() => (only === "flagged" && suggestions ? groupFlaggedRows(filtered, suggestions.byRowId) : null), [filtered, only, suggestions]);
   const counts = useMemo(() => classCounts(filterRows(searched, { query: "", classes: new Set(), tooLong, unreviewed })), [searched, tooLong, unreviewed]);
   const nTooLong = useMemo(() => filterRows(searched, { query: "", classes, tooLong: false, unreviewed }).filter((r) => r.tooLong).length, [searched, classes, unreviewed]);
   const nUnrev = useMemo(() => filterRows(searched, { query: "", classes, tooLong, unreviewed: false }).filter((r) => r.unreviewed).length, [searched, classes, tooLong]);
@@ -136,7 +160,7 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
   }, [flash]);
 
   const toggleClass = (c: RowClass) => setClasses((s) => { const n = new Set(s); if (n.has(c)) n.delete(c); else n.add(c); return n; });
-  const nSecFilters = (only ? 1 : 0) + classes.size + (unreviewed ? 1 : 0) + (tooLong ? 1 : 0);
+  const nSecFilters = (only && only !== "flagged" ? 1 : 0) + classes.size + (unreviewed ? 1 : 0) + (tooLong ? 1 : 0);
   const active = query !== "" || speakerFilter != null || areaFilter != null || entityFilter != null || statusFilter != null || classes.size > 0 || tooLong || unreviewed || mine || only != null;
   // V6 keys: j/k or arrows move between rows, 1/2/3 press the focused row's OK / Redo / Edit.
   const onKey = (ev: React.KeyboardEvent) => {
@@ -170,6 +194,19 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
         <span className="sb-search-n" data-testid="sb-text-n" role="status">{filtered.length === denom ? `${denom} ${denomLabel}` : `${filtered.length} of ${denom} ${denomLabel}`}</span>
       </div>
       <div className="sb-filter" role="group" aria-label="Filter text" data-testid="sb-text-filter">
+        {suggestions?.exists && (suggestions.openCount > 0 || only === "flagged") && (
+          <button
+            type="button"
+            className="sb-fbtn sb-fbtn-flagged"
+            aria-pressed={only === "flagged"}
+            data-testid="sb-text-flagged"
+            title={suggestions.staleCount > 0 ? `AI-flagged rows (${suggestions.staleCount} stale hidden)` : "AI-flagged rows sorted by severity, then story-first"}
+            onClick={() => setOnly((v) => (v === "flagged" ? null : "flagged"))}
+          >
+            Flagged <span className="sb-count">{suggestions.openCount}</span>
+            {suggestions.judge && <span className="sb-flag-judge"> · judge {suggestions.judge}</span>}
+          </button>
+        )}
         <button type="button" className="sb-fbtn sb-filter-toggle" aria-expanded={filtersOpen} data-testid="sb-text-filters-toggle" onClick={() => setFiltersOpen((v) => !v)}>
           Filters{nSecFilters > 0 && <span className="sb-count">{nSecFilters}</span>} <span aria-hidden="true">{filtersOpen ? "▾" : "▸"}</span>
         </button>
@@ -223,40 +260,87 @@ export function StorybookText({ rows, idx, renderChip, focus, onFocusConsumed, r
           })}
         </div>
       )}
-      {blocks.length === 0 && <p className="sb-empty" data-testid="sb-text-empty">{rows.length === 0 ? "No text in this snapshot." : "Nothing matches this search."}</p>}
-      {blocks.map((b) => (
-        <section key={b.cls} className="sb-section sb-class" data-testid={`sb-text-block-${b.cls}`}>
-          <h3 className="sb-h">{b.label} <span className="sb-count">{b.n}</span></h3>
-          {b.groups.map((g) => {
-            const o = isOpen(b.cls, g.id);
-            const limit = Math.max(GROUP_PAGE, more[g.id] ?? 0);
-            const shown = o ? g.rows.slice(0, limit) : [];
-            return (
-              <div key={g.id} className="sb-tgroup" data-testid="sb-text-group">
-                <button type="button" className="sb-tgroup-head" aria-expanded={o} onClick={() => toggle(b.cls, g.id)}>
-                  <span className="sb-tgroup-caret" aria-hidden="true">{o ? "▾" : "▸"}</span> {g.label} <span className="sb-count">{g.rows.length}</span>
-                </button>
-                {renderGroupExtra && <div className="sb-tgroup-extra">{renderGroupExtra(g)}</div>}
-                {o && (
-                  <ul className="sb-rows">
-                    {shown.map((r) => <Row key={r.id} r={r} groupLabel={g.label} idx={idx} renderChip={renderChip} renderActions={renderActions} oldText={changes && Object.hasOwn(changes.changed, r.id) ? changes.changed[r.id] : null} isChangedRow={changes?.changedIds.has(r.id) ?? false} isNew={changes?.added.has(r.id) ?? false} />)}
-                    {g.rows.length > shown.length && <li><button type="button" className="sb-btn sb-more" onClick={() => setMore((m) => ({ ...m, [g.id]: limit + GROUP_PAGE * 3 }))}>Show {Math.min(GROUP_PAGE * 3, g.rows.length - shown.length)} more ({g.rows.length - shown.length} left)</button></li>}
-                  </ul>
-                )}
-              </div>
-            );
-          })}
-        </section>
-      ))}
+      {only === "flagged" && suggestions && suggestions.staleCount > 0 && (
+        <p className="sb-flag-stale" data-testid="sb-flag-stale">
+          {suggestions.staleCount} stale suggestion{suggestions.staleCount === 1 ? "" : "s"} hidden (text changed since judge run).
+        </p>
+      )}
+      {only === "flagged" ? (
+        flaggedBlocks && flaggedBlocks.length > 0 ? (
+          flaggedBlocks.map((fb) => (
+            <section key={fb.severity} className="sb-section sb-class" data-testid={`sb-flagged-block-${fb.severity}`}>
+              <h3 className="sb-h">{fb.label} severity <span className="sb-count">{fb.rows.length}</span></h3>
+              <ul className="sb-rows">
+                {fb.rows.map((r) => (
+                  <Row
+                    key={r.id}
+                    r={r}
+                    groupLabel=""
+                    idx={idx}
+                    renderChip={renderChip}
+                    renderActions={renderActions}
+                    oldText={changes && Object.hasOwn(changes.changed, r.id) ? changes.changed[r.id] : null}
+                    isChangedRow={changes?.changedIds.has(r.id) ?? false}
+                    isNew={changes?.added.has(r.id) ?? false}
+                    matchedSuggestion={suggestions?.byRowId.get(r.id) ?? null}
+                    onAdoptSuggestion={onAdoptSuggestion ? runAdopt : undefined}
+                    onDismissSuggestion={onDismissSuggestion ? runDismiss : undefined}
+                    flagBusyKind={flagBusy && suggestions?.byRowId.get(r.id)?.key === flagBusy.key ? flagBusy.kind : null}
+                    adoptDisabled={adoptDisabled}
+                  />
+                ))}
+              </ul>
+            </section>
+          ))
+        ) : (
+          <p className="sb-empty" data-testid="sb-text-empty">{suggestions && suggestions.openCount === 0 ? "All flagged rows resolved." : "Nothing matches this search."}</p>
+        )
+      ) : (
+        <>
+          {blocks.length === 0 && <p className="sb-empty" data-testid="sb-text-empty">{rows.length === 0 ? "No text in this snapshot." : "Nothing matches this search."}</p>}
+          {blocks.map((b) => (
+            <section key={b.cls} className="sb-section sb-class" data-testid={`sb-text-block-${b.cls}`}>
+              <h3 className="sb-h">{b.label} <span className="sb-count">{b.n}</span></h3>
+              {b.groups.map((g) => {
+                const o = isOpen(b.cls, g.id);
+                const limit = Math.max(GROUP_PAGE, more[g.id] ?? 0);
+                const shown = o ? g.rows.slice(0, limit) : [];
+                return (
+                  <div key={g.id} className="sb-tgroup" data-testid="sb-text-group">
+                    <button type="button" className="sb-tgroup-head" aria-expanded={o} onClick={() => toggle(b.cls, g.id)}>
+                      <span className="sb-tgroup-caret" aria-hidden="true">{o ? "▾" : "▸"}</span> {g.label} <span className="sb-count">{g.rows.length}</span>
+                    </button>
+                    {renderGroupExtra && <div className="sb-tgroup-extra">{renderGroupExtra(g)}</div>}
+                    {o && (
+                      <ul className="sb-rows">
+                        {shown.map((r) => <Row key={r.id} r={r} groupLabel={g.label} idx={idx} renderChip={renderChip} renderActions={renderActions} oldText={changes && Object.hasOwn(changes.changed, r.id) ? changes.changed[r.id] : null} isChangedRow={changes?.changedIds.has(r.id) ?? false} isNew={changes?.added.has(r.id) ?? false} matchedSuggestion={suggestions?.byRowId.get(r.id) ?? null} onAdoptSuggestion={onAdoptSuggestion ? runAdopt : undefined} onDismissSuggestion={onDismissSuggestion ? runDismiss : undefined} flagBusyKind={flagBusy && suggestions?.byRowId.get(r.id)?.key === flagBusy.key ? flagBusy.kind : null} adoptDisabled={adoptDisabled} />)}
+                        {g.rows.length > shown.length && <li><button type="button" className="sb-btn sb-more" onClick={() => setMore((m) => ({ ...m, [g.id]: limit + GROUP_PAGE * 3 }))}>Show {Math.min(GROUP_PAGE * 3, g.rows.length - shown.length)} more ({g.rows.length - shown.length} left)</button></li>}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
+          ))}
+        </>
+      )}
     </div>
   );
 }
 
-function Row({ r, groupLabel, idx, renderChip, renderActions, oldText = null, isChangedRow = false, isNew = false }: { oldText?: string | null; isChangedRow?: boolean; isNew?: boolean; r: ReviewRow; groupLabel: string; idx: EntityIndex; renderChip: (e: SbEntity, label?: string) => React.ReactNode; renderActions?: (row: ReviewRow) => React.ReactNode }) {
+function Row({ r, groupLabel, idx, renderChip, renderActions, oldText = null, isChangedRow = false, isNew = false, matchedSuggestion = null, onAdoptSuggestion, onDismissSuggestion, flagBusyKind = null, adoptDisabled = false }: {
+  oldText?: string | null; isChangedRow?: boolean; isNew?: boolean; r: ReviewRow; groupLabel: string; idx: EntityIndex; renderChip: (e: SbEntity, label?: string) => React.ReactNode; renderActions?: (row: ReviewRow) => React.ReactNode;
+  matchedSuggestion?: MatchedSuggestion | null;
+  onAdoptSuggestion?: (row: ReviewRow, matched: MatchedSuggestion) => Promise<void>;
+  onDismissSuggestion?: (matched: MatchedSuggestion) => Promise<void>;
+  flagBusyKind?: "adopt" | "dismiss" | null;
+  adoptDisabled?: boolean;
+}) {
   const inOwnGroup = Boolean(r.speaker && (groupLabel === r.speaker || groupLabel === `Contracts · ${r.speaker}`));
   const sp = !inOwnGroup && r.speakerRef ? idx.get(r.speakerRef.kind, r.speakerRef.id) : null;
   const showSpeaker = !inOwnGroup && Boolean(sp || (r.speaker && r.kind === "line"));
   const st = r.status ? r.status.toLowerCase().replace(/[^a-z]+/g, "-") : "";
+  const sug = matchedSuggestion?.suggestion ?? null;
   return (
     <li className="sb-row" data-sb-row={r.id} data-testid="sb-row" tabIndex={-1}>
       {(showSpeaker || r.title) && (
@@ -271,6 +355,43 @@ function Row({ r, groupLabel, idx, renderChip, renderActions, oldText = null, is
           {wordDiff(oldText, r.text).map((g, i) => g.k === "same" ? <span key={i}>{g.t}</span> : g.k === "del" ? <del key={i} className="sb-del">{g.t}</del> : <ins key={i} className="sb-ins">{g.t}</ins>)}
         </p>
       ) : r.text && <p className="sb-row-text">{isChangedRow ? <><span className="sb-tag sb-tag-changed">changed</span>{" "}</> : isNew && <span className="sb-tag sb-tag-new" data-testid="sb-row-new">new </span>}{r.text}</p>}
+      {sug && matchedSuggestion && (
+        <div className="sb-flag-box" data-testid="sb-flag-box" data-severity={sug.severity}>
+          <div className="sb-flag-meta">
+            <span className={`sb-tag sb-flag-sev sb-flag-sev-${sug.severity}`} data-testid="sb-flag-severity">{SEVERITY_LABEL[sug.severity]}</span>
+            {sug.tags.map((tag) => <span key={tag} className="sb-tag sb-flag-tag" data-testid="sb-flag-tag">{tag}</span>)}
+          </div>
+          <p className="sb-flag-note" data-testid="sb-flag-note">{sug.note}</p>
+          <div className="sb-flag-actions">
+            {onAdoptSuggestion && (
+              <button
+                type="button"
+                className={`sb-mbtn sb-flag-adopt${flagBusyKind === "adopt" ? " sb-mbtn-busy" : ""}`}
+                data-testid="sb-flag-adopt"
+                aria-busy={flagBusyKind === "adopt" || undefined}
+                disabled={adoptDisabled || flagBusyKind !== null}
+                title={sug.contract ? "Save this suggestion as a per-contract Redo note (never sets OK or rewrite)" : "Save this suggestion as a Redo note (never sets OK or rewrite)"}
+                onClick={() => void onAdoptSuggestion(r, matchedSuggestion)}
+              >
+                {flagBusyKind === "adopt" ? "Adopting…" : "Adopt as Note"}
+              </button>
+            )}
+            {onDismissSuggestion && (
+              <button
+                type="button"
+                className={`sb-mbtn sb-flag-dismiss${flagBusyKind === "dismiss" ? " sb-mbtn-busy" : ""}`}
+                data-testid="sb-flag-dismiss"
+                aria-busy={flagBusyKind === "dismiss" || undefined}
+                disabled={flagBusyKind !== null}
+                title="Hide this suggestion (saved server-side, never writes to EFI)"
+                onClick={() => void onDismissSuggestion(matchedSuggestion)}
+              >
+                {flagBusyKind === "dismiss" ? "Dismissing…" : "Dismiss"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="sb-row-foot">
         <span className="sb-row-meta">
           <span className="sb-row-sub sb-mono">{rowSubtitle(r)}</span>
