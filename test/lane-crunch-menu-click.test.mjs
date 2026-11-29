@@ -281,3 +281,151 @@ test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow sidebar 
   assert.ok(out.narrow.markW <= 18, `narrow mark is glyph-sized: ${JSON.stringify(out)}`);
   assert.equal(out.wide.wordShown, true, `wide sidebar keeps glyph + word: ${JSON.stringify(out)}`);
 });
+
+test("idea-1356 m10: composer typing -> right-click timeline message -> Escape keeps typing in composer, and message text selection still works", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  const errs = [];
+  page.on("pageerror", (e) => errs.push(String(e)));
+  await page.goto(`${baseUrl}/?demo=&agent=demo-impl-1`, { waitUntil: "domcontentloaded" });
+  const composer = page.locator("textarea").first();
+  await composer.waitFor({ timeout: 20000 });
+  const msg = page.locator(".tl.tl-assistant, .tl.tl-user").last();
+  await msg.waitFor({ timeout: 20000 });
+
+  // Focus composer and type a draft.
+  await composer.click();
+  await page.keyboard.type("hello ");
+  assert.equal(await composer.inputValue(), "hello ");
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TEXTAREA");
+
+  // Right-click a timeline message (without suppressing mousedown), then press Escape.
+  await msg.scrollIntoViewIfNeeded();
+  await msg.click({ button: "right" });
+  const menu = page.locator('[data-testid="custom-context-menu"]');
+  await menu.waitFor({ timeout: 5000 });
+  assert.ok((await menu.getByRole("menuitem", { name: "Copy Agent ID" }).count()) === 1, "message context menu opened");
+
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "Escape closes the message context menu");
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TEXTAREA", "Escape restores focus to composer textarea (not <body>)");
+
+  // Continued typing must land in the composer with the draft intact.
+  await page.keyboard.type("world");
+  assert.equal(await composer.inputValue(), "hello world", "typing after Escape appends to composer draft");
+
+  // Picking a non-focus-moving item ("Copy Agent ID") from the message context menu also restores composer focus (m10 + m11).
+  await msg.click({ button: "right" });
+  await menu.waitFor({ timeout: 5000 });
+  await menu.getByRole("menuitem", { name: "Copy Agent ID" }).click();
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "picking Copy Agent ID closes menu");
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TEXTAREA", "picking Copy Agent ID restores focus to composer");
+  await page.keyboard.type("!");
+  assert.equal(await composer.inputValue(), "hello world!", "typing after Copy Agent ID lands in composer");
+
+  // Message text selection still works (mouse drag selects text, and right-clicking keeps selection so "Copy" appears).
+  const box = await msg.boundingBox();
+  assert.ok(box && box.width > 40 && box.height > 10, "message has measurable box");
+  await page.mouse.move(box.x + 12, box.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(box.x + Math.min(120, box.width - 12), box.y + 12, { steps: 6 });
+  await page.mouse.up();
+  const selLen = await page.evaluate(() => (window.getSelection()?.toString() ?? "").trim().length);
+  assert.ok(selLen > 0, `dragging on a timeline message selects text (len=${selLen})`);
+  await msg.click({ button: "right" });
+  await menu.waitFor({ timeout: 5000 });
+  assert.equal(await menu.getByRole("menuitem", { name: "Copy", exact: true }).count(), 1, "right-clicking selected message text shows Copy item");
+  await page.keyboard.press("Escape");
+
+  assert.deepEqual(errs, []);
+  await context.close();
+});
+
+test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus to anchor, without clobbering focus-moving actions", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
+  const vs = exampleReg.teams.find((tm) => tm.id === "vibesquad");
+  vs.vibeMode = true;
+  vs.lanes.find((l) => l.id === "plugins").crunch = false;
+  let reg = { ...exampleReg, revision: "m11-1" };
+  let rev = 1;
+
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const routeTeams = async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(reg) });
+    const body = JSON.parse(req.postData() || "{}");
+    if (Array.isArray(body.teams)) reg = { ...reg, teams: body.teams };
+    reg.revision = `m11-${++rev}`;
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, revision: reg.revision, teams: reg.teams }) });
+  };
+  await context.route("**/api/teams", routeTeams);
+  await context.route("**/__vibesquad/teams", routeTeams);
+
+  const page = await context.newPage();
+  const errs = [];
+  page.on("pageerror", (e) => errs.push(String(e)));
+  await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
+
+  const menuBtn = page.locator('[data-testid="boring-lane-menu-plugins"]');
+  const menu = page.locator('[data-testid="custom-context-menu"]');
+  await menuBtn.scrollIntoViewIfNeeded();
+
+  // 1. Mouse pick through submenu -> focus returns to the ⋯ button (not <body>).
+  await menuBtn.click();
+  await menu.getByRole("menuitem", { name: /^Crunch:/ }).click();
+  await menu.getByRole("menuitem", { name: "On", exact: true }).click();
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "mouse pick closes menu");
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+    "boring-lane-menu-plugins",
+    "mouse pick returns focus to the ⋯ button",
+  );
+
+  // 2. Keyboard pick through submenu (Enter -> ArrowDown -> ArrowRight -> ArrowDown -> Enter) -> focus returns to the ⋯ button.
+  await menuBtn.focus();
+  await page.keyboard.press("Enter");
+  await menu.waitFor({ timeout: 5000 });
+  // Row 0 ("Stop All Running") is disabled; first enabled is Crunch. Ensure focus is on Crunch then open submenu.
+  const crunchFocused = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+  assert.match(crunchFocused, /^Crunch:/, `keyboard open focuses Crunch item (got ${crunchFocused})`);
+  await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(100);
+  // First enabled in submenu is Inherit; ArrowDown moves to Off (since On is currently active/disabled).
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(150);
+  assert.equal(await menu.count(), 0, "keyboard pick closes menu");
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+    "boring-lane-menu-plugins",
+    "keyboard pick returns focus to the ⋯ button",
+  );
+
+  // 3. Action that opens a modal ("Kill / remove lane…"): focus is NOT clobbered back to the ⋯ button.
+  await menuBtn.click();
+  await menu.getByRole("menuitem", { name: /Kill \/ remove lane/ }).click();
+  await page.waitForSelector('[data-testid="pin-remove-plugins"]', { timeout: 5000 });
+  const activeDuringModal = await page.evaluate(() => ({
+    testId: document.activeElement?.getAttribute("data-testid") ?? null,
+    inModal: Boolean(document.activeElement?.closest(".modal, [role='dialog'], [role='alertdialog']")),
+  }));
+  assert.notEqual(activeDuringModal.testId, "boring-lane-menu-plugins", `modal action does not clobber focus back to ⋯ button (${JSON.stringify(activeDuringModal)})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+    "boring-lane-menu-plugins",
+    "Escaping the confirm modal returns focus to the ⋯ button",
+  );
+
+  assert.deepEqual(errs, []);
+  await context.close();
+});
