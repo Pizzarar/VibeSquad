@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, getModels, getProviders, getUsage, handleProvidersApi, intervalMs,
+  AUTONOMY_UNITS_PER_TOUCH_NOTE,
+  buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, handleProvidersApi, intervalMs,
   loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
   readBootSizes, foldBootSizes, readMergedUnits, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
-  runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, withPoolAgents,
+  runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, withPoolAgents,
 } from '../server/providers-catalog.mjs';
 import { saveUserSettings, loadUserSettings, saveRemoteAccess } from '../server/user-settings.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards } from '../server/inbox.mjs';
@@ -2650,8 +2651,10 @@ test('usa-24: review prompt carries the Autonomy by squad block', () => {
   const { home, git, laneCodes } = setupAutonomyHome();
   const prompt = buildUsageReviewPrompt(getUsage({ home, git, laneCodes }), { home });
   assert.match(prompt, /Autonomy by squad/);
+  assert.match(prompt, /Note: units\/touch = in-coverage merges ÷ owner touches/);
   assert.match(prompt, /- efi \| 2 \| 3 \| 0\.67 \| 1 \| 1 \| 50000 \|/);
   assert.match(prompt, /- vibesquad \| 1 \| 0 \|/);
+  assert.doesNotMatch(prompt, /\(in-cov\b/);
 });
 
 test('usa-24: /usage and /usage-export honour ?squad=, markdown has the Autonomy scorecard', async () => {
@@ -2674,9 +2677,11 @@ test('usa-24: /usage and /usage-export honour ?squad=, markdown has the Autonomy
   assert.equal(live.data.totals.turns, 2);
   const md = await call('/__vibesquad/providers/usage-export?format=md&squad=efi');
   assert.match(md.data.markdown, /## Autonomy scorecard \(efi\)/);
+  assert.match(md.data.markdown, /Note: units\/touch = in-coverage merges ÷ owner touches/);
   assert.match(md.data.markdown, /owner touches: 3 \(needs-you 1, you 1, xsquad input 1\)/);
   assert.match(md.data.markdown, /unassisted merge streak: current 0, longest 1/);
   assert.match(md.data.markdown, /\| efi \| 2 \| 1 \|/);
+  assert.doesNotMatch(md.data.markdown, /\(in-cov\b/);
   assert.match((await call('/__vibesquad/providers/usage-export?format=md')).data.markdown, /## Autonomy scorecard\n/);
 });
 
@@ -3064,6 +3069,57 @@ test('usa-28: merges older than the squad log coverage are not unassisted-streak
   assert.equal(s.ownerTouches.perMergedUnit, null);
   assert.equal(s.ownerTouches.unitsPerOwnerTouch, null);
   assert.deepEqual(s.unassistedStreak, { current: 0, longest: 0 });
+
+  // usa-73: in-cov appears when mergedInCoverage differs from mergedUnits, absent when equal
+  const prompt = buildUsageReviewPrompt(u, { home });
+  assert.match(prompt, /Note: units\/touch = in-coverage merges ÷ owner touches/);
+  assert.match(prompt, /- efi \| 6 \(in-cov 1\) \| 2 \| 0\.5 \|/);
+  assert.match(prompt, /- site \| 0 \| 2 \| - \|/);
+  assert.doesNotMatch(prompt, /site \| 0 \(in-cov/);
+
+  const md = usageToMarkdown(u);
+  assert.match(md, /Note: units\/touch = in-coverage merges ÷ owner touches/);
+  assert.match(md, /\| efi \| 6 \(in-cov 1\) \|/);
+  assert.match(md, /\| site \| 0 \|/);
+  assert.doesNotMatch(md, /site \| 0 \(in-cov/);
+});
+
+test('usa-73: buildUsageReviewPrompt and markdown export show in-cov when counts differ and omit when equal', () => {
+  assert.equal(formatMergedCount({ mergedUnits: 810, mergedInCoverage: 261 }), '810 (in-cov 261)');
+  assert.equal(formatMergedCount({ mergedUnits: 1, mergedInCoverage: 0 }), '1 (in-cov 0)');
+  assert.equal(formatMergedCount({ mergedUnits: 5, mergedInCoverage: 5 }), '5');
+  assert.equal(formatMergedCount({ mergedUnits: 0, mergedInCoverage: 0 }), '0');
+  assert.equal(formatMergedCount({ mergedUnits: 3 }), '3');
+
+  const usageMock = {
+    autonomy: {
+      ownerTouches: { total: 10, needsYou: 4, you: 3, xsquadInput: 3 },
+      unassistedStreak: { current: 2, longest: 5 },
+      stalls: { total: 1, blockers: 1, failRuns: 0, medianUnblockMs: 1000, p90UnblockMs: 2000 },
+      planAutonomy: { handoffs: 2, mergedUnits: 4, unitsPerHandoff: 2, avgPlanCycleMs: 10000 },
+      bySquad: [
+        { squad: 'efi', mergedUnits: 810, mergedInCoverage: 261, turns: 100, costUsd: 50, firstTryPassRate: 0.8, avgReviewRounds: 1.2, costPerUnit: 0.06, ownerTouches: 297, unitsPerOwnerTouch: 0.88, longestUnassistedStreak: 12, stalls: 3, medianUnblockMs: 500 },
+        { squad: 'site', mergedUnits: 1, mergedInCoverage: 0, turns: 20, costUsd: 10, firstTryPassRate: null, avgReviewRounds: null, costPerUnit: 10, ownerTouches: 16, unitsPerOwnerTouch: null, longestUnassistedStreak: 0, stalls: 0, medianUnblockMs: null },
+        { squad: 'equal-sq', mergedUnits: 4, mergedInCoverage: 4, turns: 15, costUsd: 5, firstTryPassRate: 1, avgReviewRounds: 1, costPerUnit: 1.25, ownerTouches: 2, unitsPerOwnerTouch: 2, longestUnassistedStreak: 4, stalls: 0, medianUnblockMs: null },
+      ],
+    },
+  };
+
+  const prompt = buildUsageReviewPrompt(usageMock);
+  assert.match(prompt, /Autonomy by squad/);
+  assert.match(prompt, /Note: units\/touch = in-coverage merges ÷ owner touches \(merges before a squad's first log entry are excluded; "-" = no in-coverage merges\)\./);
+  assert.match(prompt, /- efi \| 810 \(in-cov 261\) \| 297 \| 0\.88 \| 12 \| 3 \| 500 \| 0\.06/);
+  assert.match(prompt, /- site \| 1 \(in-cov 0\) \| 16 \| - \| 0 \| 0 \| - \| 10/);
+  assert.match(prompt, /- equal-sq \| 4 \| 2 \| 2 \| 4 \| 0 \| - \| 1\.25/);
+  assert.doesNotMatch(prompt, /equal-sq \| 4 \(in-cov/);
+
+  const md = usageToMarkdown(usageMock);
+  assert.match(md, /## Autonomy scorecard/);
+  assert.match(md, /Note: units\/touch = in-coverage merges ÷ owner touches \(merges before a squad's first log entry are excluded; "-" = no in-coverage merges\)\./);
+  assert.match(md, /\| efi \| 810 \(in-cov 261\) \| 100 \| \$50 \| 0\.8 \| 1\.2 \| \$0\.06 \| 297 \| 0\.88 \| 12 \| 3 \| 500 \|/);
+  assert.match(md, /\| site \| 1 \(in-cov 0\) \| 20 \| \$10 \| - \| - \| \$10 \| 16 \| - \| 0 \| 0 \| - \|/);
+  assert.match(md, /\| equal-sq \| 4 \| 15 \| \$5 \| 1 \| 1 \| \$1\.25 \| 2 \| 2 \| 4 \| 0 \| - \|/);
+  assert.doesNotMatch(md, /equal-sq \| 4 \(in-cov/);
 });
 
 // ---------------------------------------------------------------- usa-29: v0.4 telemetry (Model x Stakes x JobKind)
