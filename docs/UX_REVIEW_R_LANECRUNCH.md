@@ -294,3 +294,77 @@ None open.
 - The 10+ alerts and worker-open sequences are outside this unit's area.
 - The R2 C1 driver timed out again at 720 on an off-screen ⋯ for Economy & Balance. I added `scrollIntoViewIfNeeded` and the full 720d run then passed. Not charged.
 - The sidebar shows marks for every expanded Squad, while the topbar suffix counts only the current Squad. This is consistent per Squad and was not charged in R2.
+
+# Round 4 (polish unit: idea-1352 + idea-1353)
+
+Date: 2026-11-29 · Build: `unit-ui-lane-crunch-polish` @ `2c79897f` (on top of shipped `782d2438`) · Previous: Round 3 above (PASS 0/0/4 at `e04f4be9`; fix 3 `6768d343` shipped after it).
+
+**Setup.** Same as Rounds 1–3, except vite ran on port 5464 from the polish worktree. I used `?demo` and Chromium through `resolvePlaywright` + `findBrowser`, with no SKIP: every run launched. The in-memory teams fixture served `/api/teams` and `/__vibesquad/teams`, and writes were captured. Sizes were 3200×1800 @ dpr 1.2, 1920×1080 and 1280×720, each in dark and light, plus phone 390×844 @ dpr 3 in dark and light. Page errors were 0 in every run. I made no source edits and no git writes. Drivers are in `~/.cache/ux-lanecrunch/r4/`. Shots are in `docs/ux-review-lanecrunch/r4/`.
+
+**Verdict at `2c79897f`: PASS 0/0/3.**
+- m3, m8, m9 and n4 are fixed. No Crunch submenu flow regressed.
+- m5 is down to 1–4 px on one row per size.
+- idea-1353 is fixed for the lane menus. One case is left: right-click on a timeline message while typing (m10, new).
+- m11 is pre-existing and newly recorded: after you pick a menu item, focus drops to `<body>`.
+- m7 is still with the owner and is not counted.
+
+## Status vs Round 3
+
+| R3 item | Now | Evidence |
+|---|---|---|
+| **m5** a marked row with no age truncates its name | **Mostly fixed, residual 1–4 px** (see m5 below) | Narrow sidebars (1080: 307 px, 720: 290 px) now show only the glyph pill, 14×14 px. Before, the "On"/"Off" pill was 25–27 px. Rows with an age gain 32–37 px. Rows with no age lose 14 px (they lost 24–27 px in R3). Truncated now: **1080, both themes:** Platform, QA & Security 139/143 (126/143 in R3; 153/153 unmarked). **720, both themes:** Economy & Balance 122/123 (109/123 in R3; 136/136 unmarked). Platform, QA & Security already truncates unmarked at 720. At **4K, both themes**, the sidebar is 380 px, so glyph and word both show ("⚡ On" 38 px, "⚡̸ Off" 40 px) and nothing truncates (`r4/*-m5-marks.png`, `r4/4kl-glyph-off.png`). |
+| ↳ Glyph On vs Off | Pass | On is a filled bolt on an accent ring with an accent tint. Off is a grey hollow bolt with a strike, on a neutral pill. The two are easy to tell apart in both themes by colour and ring (`r4/1080-glyph-zoom6x.png`, 6× zoom of 1080d/1080l). At 1× the Off bolt's shape is hard to read (n6). |
+| ↳ Tooltip / aria | Kept | `title` is "Crunch on/off for this lane (Squad off/on)" and `aria-label` is "Crunch on/off". The SVG and the word are `aria-hidden`. |
+| ↳ Phone 390×844 | Pass | The phone shell has no lane-row marks, as in R3. The drawer pill reads "Crunch all lanes on (2 lanes override) · Project A", which matches the 2 overridden lanes. There is no horizontal overflow (`r4/phd-drawer-marks.png`, `r4/phl-drawer-marks.png`). |
+| **n4** a compact "Off" can read as "lane is off" | **Fixed** | On narrow sidebars the word is gone and the struck bolt does not look like a lane state. At 4K the pill reads "⚡̸ Off", with the bolt saying what is off (`r4/4kl-glyph-off.png`). |
+| **m3** a bare "crunch" lists every lane | **Fixed** | In Project A, "crunch" shows 2 rows: "Turn Crunch off · Project A" and "Settings: Crunch all lanes" (it was 14). In VibeSquad it also shows 2 (was 19). These return 1 row each: "crunch sim", "crunch lane sim", "crunch @eco", "sim core". "@ui crunch" returns the 3 UI lanes. "crunch lane" and "lane" list every lane (13 and 19). Picking a row from a filtered list made 1 write, and the menus made 0 writes on open (`r4/1080d-m3-crunch.png`, `r4/1080d-m3vs-crunch.png`, `r4/4kl-m3-*.png`). |
+| **m8** a live alias-takeover lane is missing from the palette | **Fixed** (fix 3, confirmed) | In VibeSquad, "crunch workflows" returns "Crunch lane: Workflows · Inherit (Squad off) → On", and so does the alias query "crunch perf". |
+| **m9** the hover highlight and the Enter target can be different rows | **Fixed** | After a mouse open of the submenu, the focused row is the hovered row at every size: 1080d Inherit, 4kl Inherit, 720d On. Enter wrote that row: 1080d/4kl Inherit (key removed), 720d `crunch:true` (`r4/*-m9-sub.png`). |
+| **idea-1353** hover pulls focus out of a text box; Escape leaves focus on `<body>` | **Fixed for lane menus; one case open** (m10) | Escape from the ⋯ menu returns to the ⋯ button at 1080d, 4kl and 720d. Escape from a right-clicked lane row returns to that row's button. Right-clicking a timeline message while typing in the composer still ends on `<body>` (m10). The hover guard is in place (`CommandPalette.tsx:174`). In a real browser, though, the right mousedown has already blurred the text box before the menu opens, so I could not get a menu open with a text box still focused. |
+| m7 the Desk pill's label doesn't name the Squad | With the owner, not counted | Unchanged. |
+
+**Regression checks (all hold):**
+- **C1 / n3:** a mouse click on the parent opened the submenu 5/5 times with 0 writes. Mouse Inherit, keyboard Enter→Off, and Economy & Balance On/Off each made exactly 1 write. Escape in the submenu closes the menu (driver `c1.mjs`, 6 writes total, as in R3).
+- **Keyboard only:** focus the ⋯ button, press Enter, then ↓ to the Crunch parent. → opens the submenu with focus on "Inherit (Squad on)". ↓ moves to On, and Enter writes `crunch:true` and clears the mark. This holds at 1080d and 4kl (`r4/1080d-kbd-sub.png`, `r4/4kl-kbd-sub.png`).
+- **Compact by default:** the lane menu is 218×120 with 3 items and the submenu is 210×138 with 4 items. Neither scrolls. A bare "crunch" palette shows 2 rows.
+- **Container query:** `.boring-sidebar` has an explicit width (`clamp(290px, 16vw, 380px)`, `boring.css:150`), so `container-type: inline-size` does not change its size. Sidebar widths are 307 px at 1080, 290 px at 720 and 380 px at 4K, the same as R3.
+
+## Findings (Round 4)
+
+### Critical / Major
+
+None open.
+
+### Minor
+
+- **m5 (residual, smaller) · A marked row with no age still loses 14 px, so one long name per size truncates by 1–4 px.**
+  - **Evidence:** 1080 Platform, QA & Security 139/143 (fits unmarked). 720 Economy & Balance 122/123, i.e. "Economy & Balanc…" (fits unmarked). 4K is clean. The full name is in the row `title` and in the Overview.
+  - **Fix:** inside the `@container (max-width: 340px)` block, drop the pill padding and ring (`padding: 0`, about 10 px), or overlay the glyph on the status dot. A 4 px gain clears both rows.
+  - **Files:** `src/boring.css:1657` · **Effort:** XS. Accepting the residual is also reasonable: it went from 4 rows (R2) to 1 row per size, and now by 1–4 px.
+- **m10 (new, rest of idea-1353) · Right-clicking a timeline message while typing loses the composer's focus, and Escape leaves it on `<body>`.**
+  - **Job hurt:** job 5 (intervene). The owner is drafting a reply, right-clicks a message for "Copy Agent ID" or "Park in Inbox", presses Escape and keeps typing. The keystrokes go nowhere. The draft text is kept ("hello world" unchanged).
+  - **Evidence:** at 1080d, 4kl and 720l the sequence of `activeElement` is TEXTAREA → right-click `.tl` → BODY → Escape → BODY (`r4/1080d-1353-msg-hover.png`, driver `focus2.mjs`).
+  - **Cause:** the right mousedown on the non-focusable `.tl` div (`src/Timeline.tsx:803,840`) blurs the textarea before `contextmenu` fires. So `prevFocus` captures `<body>` (`src/CommandPalette.tsx:196`), and `restoreFocus` falls back to `s.anchor`, which is the same div and can't take focus (`:197-202`).
+  - **Fix:** remember the last focused element from a document `focusout` that happens just before the menu opens, and use it when `activeElement` is `<body>`. Or call `preventDefault()` on right-button `mousedown` on `.tl` rows so the composer keeps focus. In that case the new `hoverFocus` guard becomes what protects the composer.
+  - **Files:** `src/CommandPalette.tsx`, maybe `src/Timeline.tsx` · **Effort:** XS
+- **m11 (pre-existing, not from this unit) · Picking a menu item drops focus to `<body>`.**
+  - **Job hurt:** job 5, for keyboard use. After setting a lane's Crunch from the keyboard (⋯ → Crunch → On → Enter), focus goes to `<body>` instead of back to the ⋯ button. The next Tab starts from the top of the page.
+  - **Evidence:** `activeElement` was BODY after Enter at 1080d, 4kl and 720d, for both mouse and keyboard picks (drivers `focus.mjs` K, `kbd.mjs`).
+  - **Cause:** the item `onClick` runs `setCtx(null); it.run()` with no focus hand-back (`src/CommandPalette.tsx:288-290`). Escape and Tab do hand focus back. Items that open a confirm already return focus through `rememberCtxAnchor`.
+  - **Fix:** after `it.run()`, if no confirm captured the anchor and focus is on `<body>` or inside the unmounting menu, focus `s.anchor`, using the same `restoreFocus` path as Escape.
+  - **Effort:** XS
+
+### Nits
+
+- **n6** At 1× (1080/720) the Off glyph is a 10 px hollow bolt with a 0.9 px stroke plus a strike, and it reads as a hatched smudge (`r4/1080-glyph-zoom6x.png`). It is still clearly not On, and the tooltip explains it. Consider a 1.2 px stroke, or drop the strike and rely on hollow + grey (`src/BoringAde.tsx:1064`).
+- **n7** A bare "crunch" offers "Turn Crunch off · Project A", while the topbar pill and Settings call the same switch "Crunch all lanes". Consider "Crunch all lanes: turn off · Project A". This dates from L1 and is not from this unit.
+
+## Owner decisions (Round 4)
+
+- **m7 (from R2)** is still open with the owner. My recommendation is unchanged: (b), a visible " · <Squad>" on Squad-agnostic pages.
+
+## Not driven / not charged (Round 4)
+
+- The 10+ alerts and worker-open sequences are outside this unit's area. The `?agent=demo-impl-1` deep link was used as the base for the focus runs.
+- My first 1080 timeline right-click missed: the first two messages were scrolled off-screen (negative y). I re-ran on the last message. That was a driver issue, not charged.
+- The idea-1353 note also mentioned the bbox fallback ignoring `rootZoom`. The new comment at `CommandPalette.tsx:244-245` explains why no scaling is needed. At 4K (dpr 1.2) the m9 hover/focus agreement held, so I did not charge it.
