@@ -64,6 +64,7 @@ export type CrunchLaneLike = {
   code?: string;
   aliases?: string[];
   hub?: boolean;
+  dynamic?: boolean;
   state?: string;
   crunch?: boolean;
 };
@@ -83,21 +84,30 @@ function laneMatchesId(l: CrunchLaneLike | null | undefined, raw: string, lc: st
   return Boolean(l.aliases?.some((a) => String(a ?? "").toLowerCase() === lc));
 }
 
-/** Resolves a non-removed lane entry in `team.lanes` by exact id, else case-insensitive id / alias. */
+function isLiveRegistryLane(l: CrunchLaneLike | null | undefined): boolean {
+  return Boolean(l && l.state !== "removed" && !l.dynamic);
+}
+
+/** Resolves a live (non-removed, non-dynamic) lane entry in `team.lanes` by exact id, else case-insensitive id / alias. */
 export function findCrunchLane<L extends CrunchLaneLike>(team: { lanes?: L[] } | null | undefined, laneId: string | null | undefined): L | undefined {
   const raw = typeof laneId === "string" ? laneId.trim() : "";
   if (!raw || !Array.isArray(team?.lanes)) return undefined;
   const lc = raw.toLowerCase();
   return (
-    team.lanes.find((l) => l?.state !== "removed" && l?.id === raw) ??
-    team.lanes.find((l) => l?.state !== "removed" && laneMatchesId(l, raw, lc))
+    team.lanes.find((l) => isLiveRegistryLane(l) && l.id === raw) ??
+    team.lanes.find((l) => isLiveRegistryLane(l) && laneMatchesId(l, raw, lc))
   );
 }
 
-/** True when `laneId` matches a `state: "removed"` registry record (by exact id, case-insensitive id, or alias). */
+/**
+ * True when `laneId` has NO live registry record in `team.lanes` and matches a `state: "removed"` record
+ * (by exact id, case-insensitive id, or alias). A live registry record always wins (e.g. a lane whose `aliases`
+ * took over a removed record's id).
+ */
 export function isLaneRemoved(team: { lanes?: CrunchLaneLike[] } | null | undefined, laneId: string | null | undefined): boolean {
   const raw = typeof laneId === "string" ? laneId.trim() : "";
   if (!raw || !Array.isArray(team?.lanes)) return false;
+  if (findCrunchLane(team, raw) !== undefined) return false;
   const lc = raw.toLowerCase();
   return team.lanes.some((l) => l?.state === "removed" && laneMatchesId(l, raw, lc));
 }
@@ -226,7 +236,7 @@ export function crunchPaletteItems(squads: { id: string; name: string; on: boole
  * PLAN_LANE_CRUNCH L2: "Crunch lane: <lane>" palette actions for the current Squad's non-hub, non-removed lanes.
  */
 export function crunchLanePaletteItems(
-  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; aliases?: string[]; hub?: boolean; hidden?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
+  team: { id: string; name: string; vibeMode?: boolean; lanes?: { id: string; name: string; code?: string; aliases?: string[]; hub?: boolean; hidden?: boolean; dynamic?: boolean; state?: string; crunch?: boolean }[] } | null | undefined,
 ): CrunchPaletteItem[] {
   if (!team) return [];
   const squadOn = team.vibeMode === true;
@@ -245,7 +255,10 @@ export function crunchLanePaletteItems(
   const fmt = (v: boolean | undefined) => (v === true ? "On" : v === false ? "Off" : `Inherit (Squad ${squadOn ? "on" : "off"})`);
   return allLanes
     .filter((l) => {
-      if (l.state === "removed" || l.hidden === true || l.id === "_other" || isHub(l) || matchesRemoved(l)) return false;
+      if (l.state === "removed" || l.hidden === true || l.id === "_other" || isHub(l)) return false;
+      const live = isLiveRegistryLane(l) ? l : findCrunchLane(team, l.id);
+      if (l.dynamic && live) return false;
+      if (!live && matchesRemoved(l)) return false;
       const key = String(l.id ?? "").toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);

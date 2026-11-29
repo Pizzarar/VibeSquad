@@ -231,6 +231,28 @@ ${cpSrc.slice(start, end)}`;
   assert.equal(laneCtxItems({ team: teams[0], members: [] }, removedPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "removed lane gets no Crunch item");
   assert.equal(laneCtxItems({ team: teams[0], members: [] }, dynamicRemovedPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "dynamic pin for removed lane gets no Crunch item");
   assert.equal(laneCtxItems({ team: teams[0], members: [] }, aliasRemovedPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "dynamic pin matching removed lane alias gets no Crunch item");
+
+  // 7. m8: live lane whose alias took over a removed record's id keeps its Crunch offer (and an agent on the old alias resolves to the live lane)
+  teams[0] = {
+    ...teams[0],
+    lanes: [
+      ...teams[0].lanes,
+      { id: "perfection", name: "Workflows", state: "pinned", aliases: ["perfection-2", "perf"] },
+      { id: "perfection-2", name: "Perfection 2", state: "removed" },
+    ],
+  };
+  const liveAliasPin = { squad: teams[0], lane: teams[0].lanes.find((l) => l.id === "perfection") };
+  const oldAliasDynPin = { squad: teams[0], lane: { id: "perfection-2", name: "Workflows", dynamic: true } };
+  const removedAliasRecordPin = { squad: teams[0], lane: { id: "perfection-2", name: "Perfection 2", state: "removed" } };
+  assert.equal(laneCtxItems({ team: teams[0], members: [] }, liveAliasPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), true, "live lane with alias == removed id keeps Crunch item");
+  const dynAliasCrunch = laneCtxItems({ team: teams[0], members: [] }, oldAliasDynPin, { displayName: "Workflows", setLaneCrunch: write }).find((i) => i.label.startsWith("Crunch:"));
+  assert.ok(dynAliasCrunch, "dynamic pin using taken-over alias still resolves to live lane's Crunch item");
+  assert.equal(laneCtxItems({ team: teams[0], members: [] }, removedAliasRecordPin, { setLaneCrunch: write }).some((i) => i.label.startsWith("Crunch:")), false, "removed record itself still gets no Crunch item");
+  const countBefore = teams[0].lanes.length;
+  dynAliasCrunch.submenu[2].run(); // On
+  assert.equal(teams[0].lanes.length, countBefore, "no duplicate lane pushed");
+  assert.equal(teams[0].lanes.find((l) => l.id === "perfection").crunch, true, "writes onto live lane");
+  assert.equal("crunch" in teams[0].lanes.find((l) => l.id === "perfection-2"), false, "removed record stays untouched");
 });
 
 test("crunchLanePaletteItems: offers 'Crunch lane: <lane>' for @bug and feature lanes, excludes hub and removed", () => {
@@ -300,6 +322,59 @@ test("M3: removed lane + dynamic duplicate yields no palette row and patchLaneCr
       assert.deepEqual(next[0].lanes[1], baseTeams[0].lanes[1], `removed record untouched for ${laneId} (${String(val)})`);
     }
   }
+});
+
+test("m8: live lane whose alias matches a removed record's id is offered, while a removed-only lane is not", () => {
+  const team = {
+    id: "vibesquad",
+    name: "VibeSquad",
+    vibeMode: false,
+    lanes: [
+      { id: "vibesquad", name: "VibeSquad", hub: true },
+      { id: "perfection", name: "Workflows", state: "pinned", aliases: ["perfection-2", "perf"] },
+      { id: "perfection-2", name: "Perfection 2", state: "removed" },
+      { id: "main-game", name: "Main Game", aliases: ["mg"], state: "removed" },
+      { id: "main-game", name: "Main Game", dynamic: true },
+      { id: "perfection-2", name: "Workflows", dynamic: true },
+    ],
+  };
+  assert.equal(isLaneRemoved(team, "perfection"), false, "live lane id is not removed");
+  assert.equal(isLaneRemoved(team, "perfection-2"), false, "alias owned by live lane resolves to live record, not removed");
+  assert.equal(isLaneRemoved(team, "perf"), false);
+  assert.equal(isLaneRemoved(team, "main-game"), true, "removed-only lane with dynamic agents is still removed");
+  assert.equal(isLaneRemoved(team, "mg"), true, "removed-only alias is still removed");
+
+  const items = crunchLanePaletteItems(team);
+  assert.deepEqual(
+    items.map((i) => [i.id, i.label]),
+    [["action:crunch-lane:vibesquad:perfection", "Crunch lane: Workflows · Inherit (Squad off) → On"]],
+    "live lane with alias == removed id is offered once; removed-only lane is excluded",
+  );
+
+  const regTeams = [
+    {
+      id: "vibesquad",
+      name: "VibeSquad",
+      vibeMode: false,
+      lanes: [
+        { id: "perfection", name: "Workflows", state: "pinned", aliases: ["perfection-2", "perf"] },
+        { id: "perfection-2", name: "Perfection 2", state: "removed" },
+        { id: "main-game", name: "Main Game", aliases: ["mg"], state: "removed" },
+      ],
+    },
+  ];
+  const patchedLive = patchLaneCrunch(regTeams, "vibesquad", "perfection", true, "Workflows");
+  assert.equal(patchedLive[0].lanes.length, 3);
+  assert.equal(patchedLive[0].lanes[0].crunch, true);
+  assert.deepEqual(patchedLive[0].lanes[1], regTeams[0].lanes[1]);
+
+  const patchedViaAlias = patchLaneCrunch(regTeams, "vibesquad", "perfection-2", true, "Workflows");
+  assert.equal(patchedViaAlias[0].lanes.length, 3);
+  assert.equal(patchedViaAlias[0].lanes[0].crunch, true, "alias write lands on live record");
+  assert.deepEqual(patchedViaAlias[0].lanes[1], regTeams[0].lanes[1], "removed record untouched");
+
+  const patchedRemovedOnly = patchLaneCrunch(regTeams, "vibesquad", "main-game", true, "Main Game");
+  assert.deepEqual(patchedRemovedOnly, regTeams, "removed-only lane never gets a duplicate record");
 });
 
 test("shared TeamWriteQueue serializes Squad and lane Crunch writes on the same Squad", async () => {

@@ -117,7 +117,7 @@ export function snippetAround(text: string, q: string, radius = 50): string | nu
 }
 
 export type CtxItem = { label: string; run: () => void; /** Compact nested choices opened in-place inside the same menu. */ submenu?: CtxItem[]; /** Rendered inert (e.g. "(none running)"). */ disabled?: boolean; /** Danger styling (destructive entry). */ danger?: boolean; /** Draw a separator above this entry. */ separatorBefore?: boolean };
-export type CtxMenuState = { x: number; y: number; items: CtxItem[]; anchor?: Element | null; kbd?: boolean } | null;
+export type CtxMenuState = { x: number; y: number; items: CtxItem[]; anchor?: Element | null; kbd?: boolean; pointer?: { x: number; y: number } | null } | null;
 
 export function agentCtxItems(m: { id: string; cwd?: string | null; title?: string | null; status?: string | null; archivedAt?: string | null; labels?: Record<string, string> | null }, a: { open: () => void; split: () => void; archive: () => void }): CtxItem[] {
   return [
@@ -209,11 +209,22 @@ function ContextMenuHost() {
         const sub = idx >= 0 ? s.items[idx]?.submenu : undefined;
         if (sub) {
           e.preventDefault();
-          setCtx({ ...s, items: sub, kbd: true });
+          setCtx({ ...s, items: sub, kbd: true, pointer: null });
         }
       }
     };
-    if (s.kbd) menuItems()[0]?.focus();
+    if (s.kbd) {
+      const its = menuItems();
+      const pt = s.pointer;
+      const hovered = pt
+        ? (its.find((b) => b.matches(":hover")) ??
+          its.find((b) => {
+            const r = b.getBoundingClientRect();
+            return pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
+          }))
+        : undefined;
+      (hovered ?? its[0])?.focus({ preventScroll: true });
+    }
     // idea-528 m6: the trigger (or right-clicked row) stays marked while its menu is open.
     const unmarkAnchor = markCtxAnchor(s.anchor);
     window.addEventListener("click", onWinClick);
@@ -240,10 +251,17 @@ function ContextMenuHost() {
           aria-haspopup={it.submenu ? "menu" : undefined}
           disabled={it.disabled}
           className={[it.danger ? "ctx-danger" : "", it.separatorBefore ? "ctx-sep" : "", it.submenu ? "ctx-has-sub" : ""].filter(Boolean).join(" ") || undefined}
+          onMouseEnter={(e) => {
+            if (!it.disabled && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
+          }}
+          onPointerMove={(e) => {
+            if (!it.disabled && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
+          }}
           onClick={(e) => {
             if (it.submenu) {
               e.stopPropagation(); // the clicked row unmounts on the swap; without this onWinClick sees a detached target and closes the menu
-              setCtx({ ...s, items: it.submenu, kbd: true });
+              const pointer = e.detail > 0 ? { x: e.clientX, y: e.clientY } : null;
+              setCtx({ ...s, items: it.submenu, kbd: true, pointer });
               return;
             }
             setCtx(null);
