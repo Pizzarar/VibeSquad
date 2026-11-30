@@ -9,9 +9,12 @@ import {
   EXIT_GUI_HELD,
   EXIT_TIMEOUT,
   MAX_WIN_CMD_LEN,
+  SCRATCH_PRUNE_INTERVAL_MS,
   SCRATCH_PRUNE_MAX_ENTRIES,
   buildKillPidPsCommand,
   buildPsWrapper,
+  buildScratchPrunePsCommand,
+  buildScratchPrunePsScript,
   buildShCommand,
   capTail,
   cleanSshEnv,
@@ -19,6 +22,7 @@ import {
   formatMetricLine,
   hasStartMarker,
   isRetryableSshConnectError,
+  isScratchPruneDue,
   loadHostMap,
   makeStartMarker,
   maskOutputSecrets,
@@ -28,6 +32,7 @@ import {
   resolveHost,
   runRemote,
   sanitizeScratchAgent,
+  scratchPruneStampPath,
   stripStartMarker,
   stripStderrNoise,
 } from "../cli/remote.mjs";
@@ -986,38 +991,197 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     }
   });
 
-  test("sanitizeScratchAgent and PS --scratch prune avoids following junctions/reparse points", () => {
+  test("sanitizeScratchAgent and standalone PS --scratch prune avoids following junctions/reparse points", () => {
     assert.equal(sanitizeScratchAgent("rn-abc123"), "rn-abc123");
     assert.equal(sanitizeScratchAgent("../evil/path"), "evil-path");
     assert.equal(sanitizeScratchAgent(""), "owner");
     assert.equal(sanitizeScratchAgent(".."), "owner");
 
-    const ps = buildPsWrapper("Get-Location", { pidFileName: "p.pid", scratch: true, agentId: "rn-abc123" });
+    // Per-call --scratch wrapper stays compact (only scratch dir setup + cd; prune moved out)
+    const ps = buildPsWrapper("Get-Location", { pidFileName: "p.pid", scratch: true, agentId: "rn-abc123", startMarker: "__VS_REMOTE_START_0123456789abcdef__" });
     assert.match(ps, /vs-scratch/);
     assert.match(ps, /rn-abc123/);
-    assert.match(ps, /\.last-prune/);
-    assert.match(ps, /AddDays\(-7\)/);
     assert.match(ps, /Set-Location -LiteralPath \$__vsScratchDir/);
-    // Junction safety & newest-mtime walk:
-    // - must walk files and dirs with GetLastWriteTimeUtc against $__vsCutoff, bounded by SCRATCH_PRUNE_MAX_ENTRIES
-    // - must check ReparsePoint and NEVER enqueue reparse points into $__vsQ
-    // - must guard deletion with `if ($__vsRecent) { continue }` BEFORE unlinking nested links or calling rd /s /q
-    // - must assert StartsWith($__vsPrefix), delete links via [System.IO.Directory]::Delete($..., $false),
-    //   delete remaining dirs via cmd.exe /c rd /s /q, and NEVER use Remove-Item -Recurse.
-    assert.match(ps, /FileAttributes\]::ReparsePoint/);
-    assert.match(ps, /\[System\.IO\.Directory\]::GetFiles\(\$__vsCur\)/);
-    assert.match(ps, /\[System\.IO\.File\]::GetLastWriteTimeUtc\(\$__vsF\)\s*-ge\s*\$__vsCutoff/);
-    assert.match(ps, /\[System\.IO\.Directory\]::GetLastWriteTimeUtc\(\$__vsSub\)\s*-ge\s*\$__vsCutoff/);
-    assert.match(ps, new RegExp(`\\$__vsSeen\\s*-gt\\s*${SCRATCH_PRUNE_MAX_ENTRIES}`));
-    assert.match(ps, /\[System\.IO\.Directory\]::Delete\([^,]+,\s*\$false\)/);
-    assert.match(ps, /StartsWith\(\$__vsPrefix/);
-    assert.match(ps, /cmd\.exe \/c rd \/s \/q/);
-    assert.doesNotMatch(ps, /Remove-Item[^\n]*-Recurse/i);
+    assert.doesNotMatch(ps, /\.last-prune/);
+
+    // Standalone prune script keeps the exact reparse-safe, newest-mtime, bounded walk logic
+    const pruneScript = buildScratchPrunePsScript({ pidFileName: "prune.pid", agentId: "rn-abc123" });
+    assert.match(pruneScript, /vs-scratch/);
+    assert.match(pruneScript, /rn-abc123/);
+    assert.match(pruneScript, /\.last-prune/);
+    assert.match(pruneScript, /AddDays\(-7\)/);
+    assert.match(pruneScript, /FileAttributes\]::ReparsePoint/);
+    assert.match(pruneScript, /\[System\.IO\.Directory\]::GetFiles\(\$__vsCur\)/);
+    assert.match(pruneScript, /\[System\.IO\.File\]::GetLastWriteTimeUtc\(\$__vsF\)\s*-ge\s*\$__vsCutoff/);
+    assert.match(pruneScript, /\[System\.IO\.Directory\]::GetLastWriteTimeUtc\(\$__vsSub\)\s*-ge\s*\$__vsCutoff/);
+    assert.match(pruneScript, new RegExp(`\\$__vsSeen\\s*-gt\\s*${SCRATCH_PRUNE_MAX_ENTRIES}`));
+    assert.match(pruneScript, /\[System\.IO\.Directory\]::Delete\([^,]+,\s*\$false\)/);
+    assert.match(pruneScript, /StartsWith\(\$__vsPrefix/);
+    assert.match(pruneScript, /cmd\.exe \/c rd \/s \/q/);
+    assert.doesNotMatch(pruneScript, /Remove-Item[^\n]*-Recurse/i);
 
     // Ordering invariant: recent-entry skip must execute BEFORE any nested reparse-point unlink or rd /s /q
-    const recentSkipIdx = ps.indexOf("if ($__vsRecent) { continue }");
-    const unlinkNestedIdx = ps.indexOf("foreach ($__vsL in $__vsLinks)");
-    const rdIdx = ps.indexOf("cmd.exe /c rd /s /q");
+    const recentSkipIdx = pruneScript.indexOf("if ($__vsRecent) { continue }");
+    const unlinkNestedIdx = pruneScript.indexOf("foreach ($__vsL in $__vsLinks)");
+    const rdIdx = pruneScript.indexOf("cmd.exe /c rd /s /q");
     assert.ok(recentSkipIdx > 0 && unlinkNestedIdx > recentSkipIdx && rdIdx > unlinkNestedIdx);
+
+    // Encoded standalone prune command fits comfortably under MAX_WIN_CMD_LEN
+    const pruneCmd = buildScratchPrunePsCommand({ pidFileName: "vs-remote-prune-0123456789abcdef.pid", agentId: "rn-abc123" });
+    assert.ok(pruneCmd.length <= MAX_WIN_CMD_LEN, `expected prune cmd <= ${MAX_WIN_CMD_LEN}, got ${pruneCmd.length}`);
+  });
+
+  test("--scratch PS wrapper has >= 700 user chars of headroom and passes a ~300-char command", async () => {
+    const marker = "__VS_REMOTE_START_0123456789abcdef__";
+    const cmd700 = "Write-Output '" + "x".repeat(685) + "'";
+    assert.ok(cmd700.length >= 700);
+    const encoded700 = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(
+      buildPsWrapper(cmd700, { pidFileName: "vs-remote-0123456789abcdef.pid", scratch: true, agentId: "rn-abc123", startMarker: marker }),
+    )}`;
+    assert.ok(
+      encoded700.length <= MAX_WIN_CMD_LEN,
+      `expected --scratch wrapper with 700-char cmd to fit under ${MAX_WIN_CMD_LEN}, got ${encoded700.length}`,
+    );
+
+    // End-to-end runRemote with a ~300-char --scratch PS command
+    const lockDir = path.join(tmpRoot, "locks-scratch-300");
+    const pruneStateDir = path.join(tmpRoot, "prune-state-300");
+    const cmd300 = "Write-Output '" + "a".repeat(285) + "'";
+    assert.ok(cmd300.length >= 300);
+    const stdout = makeWriter();
+    const stderr = makeWriter();
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", cmd300]), {
+      spawnFn: (_bin, args) => {
+        const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+        const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+        return makeFakeChild({ stdout: m ? "ran-300\r\n" : "", stderr: m ? `${m[1]}\r\n` : "", code: 0, delayMs: 2 });
+      },
+      env: { VS_AGENT_ID: "rn-headroom" },
+      stdout,
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+    });
+    assert.equal(code, 0);
+    assert.equal(stdout.text, "ran-300\r\n");
+    assert.equal(stderr.text, "");
+  });
+
+  test("scratch prune runs separately only when due and is skipped on subsequent calls within the week", async () => {
+    const lockDir = path.join(tmpRoot, "locks-prune-due");
+    const pruneStateDir = path.join(tmpRoot, "prune-state-due");
+    let fakeNow = Date.UTC(2026, 10, 30, 5, 0, 0);
+    const invocations = [];
+    const spawnFn = (_bin, args) => {
+      const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+      const isPrune = decoded.includes(".last-prune");
+      invocations.push(isPrune ? "prune" : "user");
+      const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+      return makeFakeChild({ stdout: isPrune ? "" : "ok\r\n", stderr: m ? `${m[1]}\r\n` : "", code: 0, delayMs: 2 });
+    };
+
+    const stamp = scratchPruneStampPath("mediapp", { pruneStateDir });
+    assert.equal(isScratchPruneDue(stamp, fakeNow), true);
+
+    // 1st call: prune is due -> prune runs first, then user command
+    const c1 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+      spawnFn,
+      env: { VS_AGENT_ID: "rn-prune1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+      now: () => fakeNow,
+    });
+    assert.equal(c1, 0);
+    assert.deepEqual(invocations, ["prune", "user"]);
+    assert.equal(isScratchPruneDue(stamp, fakeNow), false);
+
+    // 2nd call within the week (1 day later): prune is NOT due -> only user command runs
+    fakeNow += 24 * 60 * 60 * 1000;
+    const c2 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+      spawnFn,
+      env: { VS_AGENT_ID: "rn-prune1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+      now: () => fakeNow,
+    });
+    assert.equal(c2, 0);
+    assert.deepEqual(invocations, ["prune", "user", "user"]);
+
+    // 3rd call after 7 days: prune is due again
+    fakeNow += SCRATCH_PRUNE_INTERVAL_MS;
+    const c3 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+      spawnFn,
+      env: { VS_AGENT_ID: "rn-prune1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+      now: () => fakeNow,
+    });
+    assert.equal(c3, 0);
+    assert.deepEqual(invocations, ["prune", "user", "user", "prune", "user"]);
+  });
+
+  test("scratch prune failure or timeout does not affect user command exit code or timeout budget", async () => {
+    const lockDir = path.join(tmpRoot, "locks-prune-fail");
+    const pruneStateDir = path.join(tmpRoot, "prune-state-fail");
+    let callIdx = 0;
+    const stdout = makeWriter();
+    const stderr = makeWriter();
+    const spawnFn = (_bin, args) => {
+      callIdx++;
+      const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+      if (decoded.includes(".last-prune")) {
+        // Prune fails with non-zero and noisy stderr
+        return makeFakeChild({ code: 1, stdout: "prune-noise\n", stderr: "prune-err\n", delayMs: 2 });
+      }
+      const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+      return makeFakeChild({ code: 7, stdout: "user-out\r\n", stderr: `${m[1]}\r\n`, delayMs: 2 });
+    };
+
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "exit 7"]), {
+      spawnFn,
+      env: {},
+      stdout,
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+    });
+    assert.equal(code, 7);
+    assert.equal(callIdx, 2);
+    assert.equal(stdout.text, "user-out\r\n");
+    assert.equal(stderr.text, "");
+
+    // Prune timeout (exceeding pruneTimeoutMs) must not eat the user's --timeout budget
+    const lockDir2 = path.join(tmpRoot, "locks-prune-timeout");
+    const pruneStateDir2 = path.join(tmpRoot, "prune-state-timeout");
+    const stdout2 = makeWriter();
+    const code2 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--timeout", "0.08", "--", "Write-Output survived"]), {
+      spawnFn: (_bin, args) => {
+        const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+        if (decoded.includes(".last-prune")) return makeFakeChild({ hang: true });
+        if (decoded.includes("taskkill.exe")) return makeFakeChild({ code: 0, delayMs: 2 });
+        const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+        return makeFakeChild({ code: 0, stdout: "survived\r\n", stderr: `${m[1]}\r\n`, delayMs: 25 });
+      },
+      env: {},
+      stdout: stdout2,
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDir2,
+      pruneStateDir: pruneStateDir2,
+      pruneTimeoutMs: 30,
+    });
+    assert.equal(code2, 0);
+    assert.equal(stdout2.text, "survived\r\n");
   });
 });
