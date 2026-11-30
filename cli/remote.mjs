@@ -22,7 +22,9 @@ export const DEFAULT_HOSTS = Object.freeze({
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const DEFAULT_MAX_BYTES = 65_536;
 export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
-export const MAX_WIN_CMD_LEN = 8191;
+// Windows cmd.exe limit is 8191 chars; leave ~91 chars of margin for sshd's `cmd.exe /c ` prefix.
+export const MAX_WIN_CMD_LEN = 8100;
+export const SCRATCH_PRUNE_MAX_ENTRIES = 10_000;
 export const EXIT_GUI_HELD = 64;
 export const EXIT_BUSY = 75;
 export const EXIT_TIMEOUT = 124;
@@ -327,16 +329,47 @@ export function sanitizeScratchAgent(agentId) {
   return cleaned;
 }
 
+/** Generates a unique per-invocation start marker emitted by the remote wrapper before running user code. */
+export function makeStartMarker() {
+  return `__VS_REMOTE_START_${randomBytes(8).toString("hex")}__`;
+}
+
+function sanitizeMarker(marker) {
+  return String(marker ?? "").replace(/[^A-Za-z0-9._-]/g, "");
+}
+
+/** Returns true if `stderr` contains the standalone start marker line (proving the remote wrapper started). */
+export function hasStartMarker(stderr, marker) {
+  const safe = sanitizeMarker(marker);
+  if (!safe) return false;
+  const escaped = safe.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^[ \\t]*${escaped}[ \\t]*\\r?$`, "m").test(String(stderr ?? ""));
+}
+
+/** Strips the standalone start marker line from `stderr` before displaying it to the caller. */
+export function stripStartMarker(stderr, marker) {
+  const s = String(stderr ?? "");
+  const safe = sanitizeMarker(marker);
+  if (!safe || !s) return s;
+  const escaped = safe.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return s.replace(new RegExp(`^[ \\t]*${escaped}[ \\t]*(?:\\r?\\n|$)`, "gm"), "");
+}
+
 /**
  * Wraps a PowerShell command so it records $PID in %TEMP%\<pidFileName> and cleans it up on exit.
+ * When `startMarker` is set, writes it to stderr before running user code so retry classification can
+ * distinguish an outer SSH connect failure from a started command exiting 255.
  * When `scratch` is true, creates and cds into %USERPROFILE%\vs-scratch\<agentId>\ and
- * opportunistically prunes scratch dirs older than 7 days at most once per week (via .last-prune).
+ * opportunistically prunes scratch dirs whose newest mtime in the tree is older than 7 days at most
+ * once per week (via .last-prune), using a bounded walk that never follows reparse points.
  * `exit N` inside `try` still executes `finally` and propagates exit code N.
  */
-export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null } = {}) {
+export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null, startMarker = null } = {}) {
   const safePidFile = String(pidFileName || `vs-remote-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
+  const safeMarker = sanitizeMarker(startMarker);
   const lines = [
     "$ProgressPreference = 'SilentlyContinue'",
+    ...(safeMarker ? [`[Console]::Error.WriteLine('${safeMarker}')`] : []),
     `$__vsPidFile = Join-Path $env:TEMP '${safePidFile}'`,
     "Set-Content -LiteralPath $__vsPidFile -Value $PID -Encoding Ascii -NoNewline",
   ];
@@ -362,17 +395,28 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
       "        [System.IO.Directory]::Delete($__vsFull, $false)",
       "        continue",
       "      }",
-      "      $__vsQ = New-Object System.Collections.Generic.Queue[string]",
-      "      $__vsQ.Enqueue($__vsFull)",
-      "      while ($__vsQ.Count -gt 0) {",
-      "        $__vsCur = $__vsQ.Dequeue()",
-      "        foreach ($__vsSub in ([System.IO.Directory]::GetDirectories($__vsCur))) {",
-      "          if (([System.IO.File]::GetAttributes($__vsSub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
-      "            [System.IO.Directory]::Delete($__vsSub, $false)",
-      "          } else { $__vsQ.Enqueue($__vsSub) }",
+      "      try {",
+      "        $__vsRecent = $false",
+      "        $__vsSeen = 0",
+      "        $__vsLinks = New-Object System.Collections.Generic.List[string]",
+      "        $__vsQ = New-Object System.Collections.Generic.Queue[string]",
+      "        $__vsQ.Enqueue($__vsFull)",
+      "        while ($__vsQ.Count -gt 0 -and -not $__vsRecent) {",
+      "          $__vsCur = $__vsQ.Dequeue()",
+      "          foreach ($__vsF in ([System.IO.Directory]::GetFiles($__vsCur))) {",
+      `            $__vsSeen++; if ($__vsSeen -gt ${SCRATCH_PRUNE_MAX_ENTRIES} -or [System.IO.File]::GetLastWriteTimeUtc($__vsF) -ge $__vsCutoff) { $__vsRecent = $true; break }`,
+      "          }",
+      "          if ($__vsRecent) { break }",
+      "          foreach ($__vsSub in ([System.IO.Directory]::GetDirectories($__vsCur))) {",
+      `            $__vsSeen++; if ($__vsSeen -gt ${SCRATCH_PRUNE_MAX_ENTRIES} -or [System.IO.Directory]::GetLastWriteTimeUtc($__vsSub) -ge $__vsCutoff) { $__vsRecent = $true; break }`,
+      "            if (([System.IO.File]::GetAttributes($__vsSub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $__vsLinks.Add($__vsSub) }",
+      "            else { $__vsQ.Enqueue($__vsSub) }",
+      "          }",
       "        }",
-      "      }",
-      "      & cmd.exe /c rd /s /q \"$__vsFull\" 2>$null | Out-Null",
+      "        if ($__vsRecent) { continue }",
+      "        foreach ($__vsL in $__vsLinks) { [System.IO.Directory]::Delete($__vsL, $false) }",
+      "        & cmd.exe /c rd /s /q \"$__vsFull\" 2>$null | Out-Null",
+      "      } catch {}",
       "    }",
       "  }",
       "} catch {}",
@@ -389,22 +433,29 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
   return lines.join("\n");
 }
 
-/** Builds the raw shell command for --sh mode (adding mkdir/cd when --scratch is set). */
-export function buildShCommand(cmd, { scratch = false, agentId = null } = {}) {
+/** Builds the raw shell command for --sh mode (adding start marker and optional mkdir/cd when --scratch is set). */
+export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null } = {}) {
   const raw = String(cmd ?? "");
-  if (!scratch) return raw;
-  const safeAgent = sanitizeScratchAgent(agentId);
-  const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
-  return `(if not exist "${dir}" mkdir "${dir}") & cd /d "${dir}" && ${raw}`;
+  const safeMarker = sanitizeMarker(startMarker);
+  let body = raw;
+  if (scratch) {
+    const safeAgent = sanitizeScratchAgent(agentId);
+    const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
+    body = `(if not exist "${dir}" mkdir "${dir}") & cd /d "${dir}" && ${raw}`;
+  }
+  if (!safeMarker) return body;
+  return `(echo ${safeMarker})>&2 & ${body}`;
 }
 
 /**
  * Classifies whether a failed SSH call failed during connect BEFORE the remote command started.
- * Requires exit 255, not timed out, empty stdout, no PowerShell CLIXML, every non-empty stderr line
- * to be an anchored OpenSSH client line, and at least one anchored connect-failure line.
+ * Requires exit 255, not timed out, startMarker (if provided) absent from stderr, empty stdout,
+ * no PowerShell CLIXML, every non-empty stderr line to be an anchored OpenSSH client line, and
+ * at least one anchored connect-failure line.
  */
-export function isRetryableSshConnectError({ exitCode, stdout = "", stderr = "", timedOut = false } = {}) {
+export function isRetryableSshConnectError({ exitCode, stdout = "", stderr = "", timedOut = false, startMarker = null } = {}) {
   if (timedOut || exitCode !== 255) return false;
+  if (startMarker && hasStartMarker(stderr, startMarker)) return false;
   if (String(stdout).length > 0) return false;
   const errText = String(stderr);
   if (CLIXML_DETECT_RE.test(errText)) return false;
@@ -772,16 +823,18 @@ export async function runRemote(
   const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
   const cmdHead = maskedCmdHead(opts.cmd, 80);
 
-  // Build remote command early and enforce Windows cmd.exe 8191-char limit on PS -EncodedCommand.
+  // Build remote command early and enforce Windows cmd.exe length limit (with margin for sshd's `cmd.exe /c `).
   const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
+  const startMarker = makeStartMarker();
   const remoteCmd =
     mode === "ps"
-      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId }))}`
-      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId });
+      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId, startMarker }))}`
+      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId, startMarker });
 
-  if (mode === "ps" && remoteCmd.length > MAX_WIN_CMD_LEN) {
+  if (remoteCmd.length > MAX_WIN_CMD_LEN) {
+    const kind = mode === "ps" ? "encoded PowerShell command" : "remote command";
     stderr.write(
-      `vs remote: encoded PowerShell command is ${remoteCmd.length} chars (exceeds Windows ${MAX_WIN_CMD_LEN}-char limit); shorten the command or run a script file\n`,
+      `vs remote: ${kind} is ${remoteCmd.length} chars (exceeds Windows ${MAX_WIN_CMD_LEN}-char limit); shorten the command or run a script file\n`,
     );
     return 1;
   }
@@ -887,7 +940,7 @@ export async function runRemote(
           env,
           onChild: (c) => { activeChild = c; },
         });
-        if (aborted || attempt >= delays.length || !isRetryableSshConnectError(res)) break;
+        if (aborted || attempt >= delays.length || !isRetryableSshConnectError({ ...res, startMarker })) break;
         const leftAfterAttempt = deadlineMs - now();
         if (leftAfterAttempt <= 0) {
           res = { ...res, exitCode: EXIT_TIMEOUT, timedOut: true };
@@ -902,7 +955,7 @@ export async function runRemote(
 
     const secs = Math.max(0, (now() - startedMs) / 1000);
     const cleanOut = capTail(maskOutputSecrets(res.stdout), maxBytes, "stdout").text;
-    const strippedErr = stripStderrNoise(res.stderr);
+    const strippedErr = stripStderrNoise(stripStartMarker(res.stderr, startMarker));
     const cleanErr = capTail(maskOutputSecrets(strippedErr), maxBytes, "stderr").text;
 
     if (cleanOut) stdout.write(cleanOut);

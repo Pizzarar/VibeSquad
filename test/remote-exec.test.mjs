@@ -8,6 +8,8 @@ import {
   EXIT_BUSY,
   EXIT_GUI_HELD,
   EXIT_TIMEOUT,
+  MAX_WIN_CMD_LEN,
+  SCRATCH_PRUNE_MAX_ENTRIES,
   buildKillPidPsCommand,
   buildPsWrapper,
   buildShCommand,
@@ -15,8 +17,10 @@ import {
   cleanSshEnv,
   encodePowerShell,
   formatMetricLine,
+  hasStartMarker,
   isRetryableSshConnectError,
   loadHostMap,
+  makeStartMarker,
   maskOutputSecrets,
   maskSecrets,
   maskedCmdHead,
@@ -24,6 +28,7 @@ import {
   resolveHost,
   runRemote,
   sanitizeScratchAgent,
+  stripStartMarker,
   stripStderrNoise,
 } from "../cli/remote.mjs";
 
@@ -316,28 +321,31 @@ describe("runRemote (Block 1)", () => {
     assert.match(metrics[0], /^remote: host=mediapp agent=rn-test1 mode=ps exit=7 secs=/);
   });
 
-  test("--sh mode passes command raw to ssh after --", async () => {
+  test("--sh mode wraps command with start marker and passes it to ssh after --", async () => {
     const calls = [];
     const stdout = makeWriter();
+    const stderr = makeWriter();
     const spawnFn = (bin, args) => {
       calls.push({ bin, args });
-      return makeFakeChild({ stdout: "hi\r\n", code: 0 });
+      const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & (.+)$/.exec(args[6]);
+      return makeFakeChild({ stdout: "hi\r\n", stderr: m ? `${m[1]}\r\n` : "", code: 0 });
     };
     const code = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo hi"]), {
       spawnFn,
       env: {},
       stdout,
-      stderr: makeWriter(),
+      stderr,
       configPath: path.join(tmpRoot, "missing.json"),
       lockDir: defaultLockDir,
     });
     assert.equal(code, 0);
     assert.equal(stdout.text, "hi\r\n");
+    assert.equal(stderr.text, "");
     assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "devpc"]);
-    assert.equal(calls[0].args[6], "echo hi");
+    assert.match(calls[0].args[6], /^\(echo __VS_REMOTE_START_[0-9a-f]+__\)>&2 & echo hi$/);
   });
 
-  test("rejects oversized PowerShell EncodedCommand (>8191 chars) with clear error before spawning ssh", async () => {
+  test("rejects oversized PowerShell EncodedCommand (>MAX_WIN_CMD_LEN) with clear error before spawning ssh", async () => {
     const stderr = makeWriter();
     const hugeCmd = "Write-Output '" + "a".repeat(3500) + "'";
     const code = await runRemote(parseRemoteArgs(["mediapp", "--", hugeCmd]), {
@@ -351,7 +359,48 @@ describe("runRemote (Block 1)", () => {
       lockDir: defaultLockDir,
     });
     assert.equal(code, 1);
-    assert.match(stderr.text, /exceeds Windows 8191-char limit/);
+    assert.match(stderr.text, new RegExp(`exceeds Windows ${MAX_WIN_CMD_LEN}-char limit`));
+  });
+
+  test("enforces MAX_WIN_CMD_LEN (~8100) on the final wrapped remote string in both --ps and --sh modes", async () => {
+    assert.ok(MAX_WIN_CMD_LEN <= 8100 && MAX_WIN_CMD_LEN >= 8000, `expected cap around 8100, got ${MAX_WIN_CMD_LEN}`);
+
+    // --sh: raw cmd fits under 8100 by itself, but exceeds MAX_WIN_CMD_LEN once start-marker wrapper is added
+    const rawSh = "echo " + "x".repeat(MAX_WIN_CMD_LEN - 10);
+    assert.ok(rawSh.length <= MAX_WIN_CMD_LEN);
+    const shErr = makeWriter();
+    const shCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", rawSh]), {
+      spawnFn: () => {
+        throw new Error("ssh should not be spawned when wrapped --sh command exceeds cap");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: shErr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
+    });
+    assert.equal(shCode, 1);
+    assert.match(shErr.text, new RegExp(`exceeds Windows ${MAX_WIN_CMD_LEN}-char limit`));
+
+    // --ps: encoded command lands in the old 8101..8191 danger zone (margin for sshd's `cmd.exe /c `)
+    const baseLen = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper("", { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: "__VS_REMOTE_START_0123456789abcdef__" }))}`.length;
+    const neededChars = Math.ceil(((MAX_WIN_CMD_LEN + 20 - baseLen) * 3) / 8);
+    const borderlinePs = "#".repeat(neededChars);
+    const encodedLen = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(borderlinePs, { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: "__VS_REMOTE_START_0123456789abcdef__" }))}`.length;
+    assert.ok(encodedLen > MAX_WIN_CMD_LEN && encodedLen <= 8191, `expected borderline len in (${MAX_WIN_CMD_LEN}, 8191], got ${encodedLen}`);
+    const psErr = makeWriter();
+    const psCode = await runRemote(parseRemoteArgs(["mediapp", "--", borderlinePs]), {
+      spawnFn: () => {
+        throw new Error("ssh should not be spawned for borderline 8101..8191 PS command");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: psErr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
+    });
+    assert.equal(psCode, 1);
+    assert.match(psErr.text, new RegExp(`exceeds Windows ${MAX_WIN_CMD_LEN}-char limit`));
   });
 
   test("--timeout kills remote PID tree via second ssh call and exits 124", async () => {
@@ -753,6 +802,122 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.equal(attempts, 1);
   });
 
+  test("start marker prevents retrying nested ssh exit 255 in --sh and --ps, and is stripped from stderr", async () => {
+    const marker = makeStartMarker();
+    assert.match(marker, /^__VS_REMOTE_START_[0-9a-f]{16}__$/);
+    const nestedErr = `${marker}\r\nssh: connect to host other port 22: Connection refused\r\n`;
+    assert.equal(hasStartMarker(nestedErr, marker), true);
+    assert.equal(hasStartMarker("ssh: connect to host devpc port 22: Connection refused\r\n", marker), false);
+    assert.equal(stripStartMarker(nestedErr, marker), "ssh: connect to host other port 22: Connection refused\r\n");
+
+    // Direct classifier: marker absent -> retryable; marker present -> NOT retryable
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        startMarker: marker,
+      }),
+      true,
+    );
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: nestedErr,
+        startMarker: marker,
+      }),
+      false,
+    );
+
+    // End-to-end --sh: nested ssh fails with 255 after wrapper emitted marker -> runs once, marker stripped
+    const lockDirSh = path.join(tmpRoot, "locks-nested-sh-255");
+    let shAttempts = 0;
+    const shStderr = makeWriter();
+    const shCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "ssh -o BatchMode=yes 127.0.0.2 echo x"]), {
+      spawnFn: (_bin, args) => {
+        shAttempts++;
+        const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & /.exec(args[6]);
+        assert.ok(m, `expected --sh start marker in remoteCmd, got: ${args[6]}`);
+        return makeFakeChild({
+          code: 255,
+          stdout: "",
+          stderr: `${m[1]}\r\nssh: connect to host 127.0.0.2 port 22: Connection refused\r\n`,
+          delayMs: 2,
+        });
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: shStderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDirSh,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(shCode, 255);
+    assert.equal(shAttempts, 1);
+    assert.equal(shStderr.text, "ssh: connect to host 127.0.0.2 port 22: Connection refused\r\n");
+
+    // End-to-end --sh: outer ssh connect fails (marker never arrived) -> retries 2x and succeeds
+    const lockDirShRetry = path.join(tmpRoot, "locks-outer-sh-retry");
+    let shRetryAttempts = 0;
+    const shRetryOut = makeWriter();
+    const shRetryErr = makeWriter();
+    const shRetryCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo ok"]), {
+      spawnFn: (_bin, args) => {
+        shRetryAttempts++;
+        if (shRetryAttempts === 1) {
+          return makeFakeChild({
+            code: 255,
+            stdout: "",
+            stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+            delayMs: 2,
+          });
+        }
+        const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & /.exec(args[6]);
+        return makeFakeChild({ code: 0, stdout: "ok\r\n", stderr: `${m[1]}\r\n`, delayMs: 2 });
+      },
+      env: {},
+      stdout: shRetryOut,
+      stderr: shRetryErr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDirShRetry,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(shRetryCode, 0);
+    assert.equal(shRetryAttempts, 2);
+    assert.equal(shRetryOut.text, "ok\r\n");
+    assert.equal(shRetryErr.text, "");
+
+    // End-to-end --ps: nested ssh fails with 255 after PS wrapper emitted marker -> runs once, marker stripped
+    const lockDirPs = path.join(tmpRoot, "locks-nested-ps-255");
+    let psAttempts = 0;
+    const psStderr = makeWriter();
+    const psCode = await runRemote(parseRemoteArgs(["mediapp", "--", "ssh 127.0.0.2 echo x"]), {
+      spawnFn: (_bin, args) => {
+        psAttempts++;
+        const b64 = args[6].split(" ").pop();
+        const decoded = Buffer.from(b64, "base64").toString("utf16le");
+        const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+        assert.ok(m, `expected PS start marker in decoded wrapper`);
+        return makeFakeChild({
+          code: 255,
+          stdout: "",
+          stderr: `${m[1]}\r\nssh: connect to host 127.0.0.2 port 22: Connection refused\r\n`,
+          delayMs: 2,
+        });
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: psStderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDirPs,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(psCode, 255);
+    assert.equal(psAttempts, 1);
+    assert.equal(psStderr.text, "ssh: connect to host 127.0.0.2 port 22: Connection refused\r\n");
+  });
+
   test("runRemote never retries a command that already produced stdout", async () => {
     const lockDir = path.join(tmpRoot, "locks-no-retry");
     let attempts = 0;
@@ -833,12 +998,26 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.match(ps, /\.last-prune/);
     assert.match(ps, /AddDays\(-7\)/);
     assert.match(ps, /Set-Location -LiteralPath \$__vsScratchDir/);
-    // Junction safety: must check ReparsePoint, delete links via [System.IO.Directory]::Delete($..., $false),
-    // assert StartsWith($__vsPrefix), delete remaining dirs via cmd.exe /c rd /s /q, and NEVER use Remove-Item -Recurse.
+    // Junction safety & newest-mtime walk:
+    // - must walk files and dirs with GetLastWriteTimeUtc against $__vsCutoff, bounded by SCRATCH_PRUNE_MAX_ENTRIES
+    // - must check ReparsePoint and NEVER enqueue reparse points into $__vsQ
+    // - must guard deletion with `if ($__vsRecent) { continue }` BEFORE unlinking nested links or calling rd /s /q
+    // - must assert StartsWith($__vsPrefix), delete links via [System.IO.Directory]::Delete($..., $false),
+    //   delete remaining dirs via cmd.exe /c rd /s /q, and NEVER use Remove-Item -Recurse.
     assert.match(ps, /FileAttributes\]::ReparsePoint/);
+    assert.match(ps, /\[System\.IO\.Directory\]::GetFiles\(\$__vsCur\)/);
+    assert.match(ps, /\[System\.IO\.File\]::GetLastWriteTimeUtc\(\$__vsF\)\s*-ge\s*\$__vsCutoff/);
+    assert.match(ps, /\[System\.IO\.Directory\]::GetLastWriteTimeUtc\(\$__vsSub\)\s*-ge\s*\$__vsCutoff/);
+    assert.match(ps, new RegExp(`\\$__vsSeen\\s*-gt\\s*${SCRATCH_PRUNE_MAX_ENTRIES}`));
     assert.match(ps, /\[System\.IO\.Directory\]::Delete\([^,]+,\s*\$false\)/);
     assert.match(ps, /StartsWith\(\$__vsPrefix/);
     assert.match(ps, /cmd\.exe \/c rd \/s \/q/);
     assert.doesNotMatch(ps, /Remove-Item[^\n]*-Recurse/i);
+
+    // Ordering invariant: recent-entry skip must execute BEFORE any nested reparse-point unlink or rd /s /q
+    const recentSkipIdx = ps.indexOf("if ($__vsRecent) { continue }");
+    const unlinkNestedIdx = ps.indexOf("foreach ($__vsL in $__vsLinks)");
+    const rdIdx = ps.indexOf("cmd.exe /c rd /s /q");
+    assert.ok(recentSkipIdx > 0 && unlinkNestedIdx > recentSkipIdx && rdIdx > unlinkNestedIdx);
   });
 });
