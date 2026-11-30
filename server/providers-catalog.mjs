@@ -1493,30 +1493,52 @@ async function warmPooledMergedUnits(home, now = Date.now, { readHead = readHead
   }
 }
 
-/** usa-74: HEAD-keyed routeChangedAt cache for gitRepoRoot(). Off-loop warm in getUsageAsync so /usage never spawns sync git. */
-function readRouteChangedAtForRepo(now = Date.now, { spawn = true } = {}) {
-  const root = gitRepoRoot();
+export const ROUTE_BACKOFF_MS = 10 * 60_000;
+
+/** usa-74: HEAD-keyed routeChangedAt cache for gitRepoRoot(). Off-loop warm in getUsageAsync so /usage never spawns sync git.
+ * usa-75: backs off on persistent git failure so repeated requests do not re-spawn git log. */
+export function readRouteChangedAtForRepo(now = Date.now, { spawn = true, git, readHead = readHeadShaFs, root: customRoot } = {}) {
+  const root = customRoot ?? gitRepoRoot();
   const key = normRepoKey(root);
   const t = now();
   const hc = routeRepoCache.get(key);
   if (!spawn) return hc?.value ?? emptyRouteChangedAt();
+  if (hc && hc.backoffUntil && t < hc.backoffUntil) {
+    let fsHead = null;
+    try { fsHead = readHead(root); } catch { fsHead = null; }
+    const headChangedCheaply = Boolean(fsHead && fsHead !== hc.failedHead);
+    if (!headChangedCheaply) return hc.value;
+  }
   if (hc && t - hc.at < HEAD_CHECK_TTL_MS) {
-    const fsHead = readHeadShaFs(root);
+    let fsHead = null;
+    try { fsHead = readHead(root); } catch { fsHead = null; }
     if (!fsHead || fsHead === hc.head) return hc.value;
   }
-  let head = readHeadShaFs(root);
-  const git = gitIn(root);
+  let head = null;
+  try { head = readHead(root); } catch { head = null; }
+  const gitFn = git ?? gitIn(root);
+  let revParseFailed = false;
   if (!head) {
     if (!existsSync(join(root, ".git"))) {
       const value = emptyRouteChangedAt();
       routeRepoCache.set(key, { at: t, head: null, value });
       return value;
     }
-    try { head = git(["rev-parse", "HEAD"]).trim(); } catch {
-      const value = emptyRouteChangedAt();
-      routeRepoCache.set(key, { at: t, head: null, value });
-      return value;
+    try { head = gitFn(["rev-parse", "HEAD"]).trim(); } catch {
+      revParseFailed = true;
+      head = null;
     }
+  }
+  if (revParseFailed || !head) {
+    const value = emptyRouteChangedAt();
+    routeRepoCache.set(key, {
+      at: t,
+      head: null,
+      value,
+      backoffUntil: t + ROUTE_BACKOFF_MS,
+      failedHead: null,
+    });
+    return value;
   }
   if (hc && hc.head && hc.head === head) {
     routeRepoCache.set(key, { at: t, head, value: hc.value });
@@ -1531,35 +1553,60 @@ function readRouteChangedAtForRepo(now = Date.now, { spawn = true } = {}) {
   const byFile = {};
   let anyThrew = false;
   for (const f of present) {
-    try { byFile[f] = parseRouteIso(git(["log", "-1", "--format=%cI", "--", f])); } catch { byFile[f] = null; anyThrew = true; }
+    try { byFile[f] = parseRouteIso(gitFn(["log", "-1", "--format=%cI", "--", f])); } catch { byFile[f] = null; anyThrew = true; }
   }
   const value = finishRouteChangedAt(byFile);
-  routeRepoCache.set(key, { at: t, head: anyThrew ? null : head, value });
+  routeRepoCache.set(key, {
+    at: t,
+    head: anyThrew ? null : head,
+    value,
+    ...(anyThrew ? { backoffUntil: t + ROUTE_BACKOFF_MS, failedHead: head } : {}),
+  });
   return value;
 }
 
-async function warmRouteChangedAt(now = Date.now, { readHead = readHeadShaFs } = {}) {
-  const root = gitRepoRoot();
+export async function warmRouteChangedAt(now = Date.now, { readHead = readHeadShaFs, gitAsync, git, root: customRoot } = {}) {
+  const root = customRoot ?? gitRepoRoot();
   const key = normRepoKey(root);
   const hc = routeRepoCache.get(key);
-  if (hc && now() - hc.at < HEAD_CHECK_TTL_MS) {
-    const fsHead = readHead(root);
+  const t = now();
+  if (hc && hc.backoffUntil && t < hc.backoffUntil) {
+    let fsHead = null;
+    try { fsHead = readHead(root); } catch { fsHead = null; }
+    const headChangedCheaply = Boolean(fsHead && fsHead !== hc.failedHead);
+    if (!headChangedCheaply) return;
+  }
+  if (hc && t - hc.at < HEAD_CHECK_TTL_MS) {
+    let fsHead = null;
+    try { fsHead = readHead(root); } catch { fsHead = null; }
     if (!fsHead || fsHead === hc.head) return;
   }
   const inflight = routeRefreshInflight.get(key);
   if (inflight) return inflight;
   const p = (async () => {
-    const gitA = gitAsyncIn(root);
-    let head = readHead(root);
+    const gitA = gitAsync ?? (git ? async (args) => git(args) : gitAsyncIn(root));
+    let head = null;
+    try { head = readHead(root); } catch { head = null; }
+    let revParseFailed = false;
     if (!head) {
       if (!existsSync(join(root, ".git"))) {
         routeRepoCache.set(key, { at: now(), head: null, value: emptyRouteChangedAt() });
         return;
       }
       try { head = (await gitA(["rev-parse", "HEAD"])).trim(); } catch {
-        routeRepoCache.set(key, { at: now(), head: null, value: emptyRouteChangedAt() });
-        return;
+        revParseFailed = true;
+        head = null;
       }
+    }
+    if (revParseFailed || !head) {
+      routeRepoCache.set(key, {
+        at: now(),
+        head: null,
+        value: emptyRouteChangedAt(),
+        backoffUntil: now() + ROUTE_BACKOFF_MS,
+        failedHead: null,
+      });
+      return;
     }
     const prev = routeRepoCache.get(key);
     if (prev && prev.head && prev.head === head) {
@@ -1577,7 +1624,12 @@ async function warmRouteChangedAt(now = Date.now, { readHead = readHeadShaFs } =
       try { byFile[f] = parseRouteIso(await gitA(["log", "-1", "--format=%cI", "--", f])); } catch { byFile[f] = null; anyThrew = true; }
     }));
     const value = finishRouteChangedAt(byFile);
-    routeRepoCache.set(key, { at: now(), head: anyThrew ? null : head, value });
+    routeRepoCache.set(key, {
+      at: now(),
+      head: anyThrew ? null : head,
+      value,
+      ...(anyThrew ? { backoffUntil: now() + ROUTE_BACKOFF_MS, failedHead: head } : {}),
+    });
   })().finally(() => routeRefreshInflight.delete(key));
   routeRefreshInflight.set(key, p);
   return p;

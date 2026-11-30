@@ -9,8 +9,8 @@ import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
   buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
   loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
-  readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
-  ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, withPoolAgents,
+  readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
+  ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
 } from '../server/providers-catalog.mjs';
 import { saveUserSettings, loadUserSettings, saveRemoteAccess } from '../server/user-settings.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards } from '../server/inbox.mjs';
@@ -3797,4 +3797,110 @@ test('usa-74: real gitRepoRoot path warms routeChangedAt off-loop, reuses cache 
     if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT;
     else process.env.VIBESQUAD_ROOT = prevRoot;
   }
+});
+
+// ---------------------------------------------------------------- usa-75: routeChangedAt failure backoff
+
+test('usa-75: git failure triggers backoff so repeated warms inside the window spawn no git calls, retrying after backoff and on cheap HEAD change', async () => {
+  const home = tmp();
+  clearUsageCache();
+  let t = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const now = () => t;
+  let gitCalls = 0;
+  let shouldFail = true;
+  let head = 'sha-fail-1';
+  const git = (args) => {
+    gitCalls += 1;
+    if (shouldFail) throw new Error('git permission denied');
+    if (args[0] === 'rev-parse') return `${head}\n`;
+    if (args[0] === 'log') return '2026-11-28T10:00:00Z\n';
+    return '';
+  };
+  const readHead = () => head;
+
+  // 1. First warm fails due to git error; cached value is empty / null
+  await warmRouteChangedAt(now, { git, readHead });
+  const callsAfterFirst = gitCalls;
+  assert.ok(callsAfterFirst > 0, 'first warm invoked git');
+  assert.equal(readRouteChangedAtForRepo(now, { git, readHead }).latest, null);
+  assert.equal(readRouteChangedAtForRepo(now, { spawn: false }).latest, null);
+
+  // 2. Repeated warms inside the backoff window (e.g. +1m, +5m, +9m) spawn no new git calls
+  t += 60_000;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(gitCalls, callsAfterFirst, 'warm at +1m did not call git');
+
+  t += 4 * 60_000;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(gitCalls, callsAfterFirst, 'warm at +5m did not call git');
+
+  t += 4 * 60_000; // now at +9m, inside the 10m backoff window
+  assert.ok(t - Date.UTC(2026, 10, 30, 12, 0, 0) < ROUTE_BACKOFF_MS);
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(gitCalls, callsAfterFirst, 'warm at +9m did not call git');
+
+  // 3. Cheap HEAD change detected (head changes to sha-fail-2) clears the backoff immediately
+  head = 'sha-fail-2';
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.ok(gitCalls > callsAfterFirst, 'cheap HEAD change inside backoff cleared backoff and retried git');
+  const callsAfterHeadChange = gitCalls;
+
+  // 4. Another failure on the new HEAD starts a fresh backoff
+  t += 60_000;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(gitCalls, callsAfterHeadChange, 'warm at +1m after new failure did not call git');
+
+  // 5. After the backoff window passes, a retry happens; a later success returns dates
+  t += ROUTE_BACKOFF_MS;
+  shouldFail = false;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.ok(gitCalls > callsAfterHeadChange, 'after backoff window passed, retry occurred');
+
+  const res = readRouteChangedAtForRepo(now, { git, readHead });
+  assert.equal(res.latest, '2026-11-28T10:00:00Z');
+  assert.equal(res['server/stakes-ladder.mjs'], '2026-11-28T10:00:00Z');
+
+  // Success clears backoff permanently; repeated warm with unchanged HEAD reuses cache without new git calls
+  const callsAfterSuccess = gitCalls;
+  t += 60_000;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(gitCalls, callsAfterSuccess, 'subsequent warm with unchanged HEAD does not re-spawn git log');
+  assert.deepEqual(readRouteChangedAtForRepo(now, { git, readHead }), res);
+  assert.deepEqual(readRouteChangedAtForRepo(now, { spawn: false }), res);
+});
+
+test('usa-75: rev-parse HEAD failure backs off and does not retry rev-parse until window passes', async () => {
+  const home = tmp();
+  clearUsageCache();
+  let t = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const now = () => t;
+  let revParseCalls = 0;
+  let shouldFail = true;
+  const git = (args) => {
+    if (args[0] === 'rev-parse') {
+      revParseCalls += 1;
+      if (shouldFail) throw new Error('rev-parse failed');
+      return 'sha-resolved\n';
+    }
+    if (args[0] === 'log') return '2026-11-25T12:00:00Z\n';
+    return '';
+  };
+  const readHead = () => null; // FS readHead cannot determine sha, forcing rev-parse
+
+  // Initial call fails on rev-parse
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(revParseCalls, 1);
+  assert.equal(readRouteChangedAtForRepo(now, { git, readHead }).latest, null);
+
+  // Repeated warm inside backoff: 0 new rev-parse calls
+  t += 60_000;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(revParseCalls, 1, 'rev-parse was not re-run inside backoff window');
+
+  // After backoff passes, retry happens
+  t += ROUTE_BACKOFF_MS;
+  shouldFail = false;
+  await warmRouteChangedAt(now, { git, readHead });
+  assert.equal(revParseCalls, 2, 'rev-parse was retried after backoff window passed');
+  assert.equal(readRouteChangedAtForRepo(now, { git, readHead }).latest, '2026-11-25T12:00:00Z');
 });
