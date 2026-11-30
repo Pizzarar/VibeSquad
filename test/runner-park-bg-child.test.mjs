@@ -100,7 +100,8 @@ test('no background work: park happens right after the turn, as before', async (
 });
 
 test('max hold: a hold past parkHoldMaxMs is a logged forced park, not a silent kill', async () => {
-  const h = harness({ parkHoldMaxMs: 80 });
+  const parkHoldMaxMs = budget(80);
+  const h = harness({ parkHoldMaxMs });
   const id = h.create();
   h.shell(id);
   h.endTurn(id);
@@ -109,7 +110,7 @@ test('max hold: a hold past parkHoldMaxMs is a logged forced park, not a silent 
   await until(() => h.kills.length === 1);
   const forced = h.runner.timeline(id).filter((e) => e.type === 'park-forced');
   assert.equal(forced.length, 1);
-  assert.ok(forced[0].heldMs >= 80, `heldMs ${forced[0].heldMs}`);
+  assert.ok(forced[0].heldMs >= parkHoldMaxMs, `heldMs ${forced[0].heldMs} < ${parkHoldMaxMs}`);
   assert.equal(forced[0].work[0].pid, 9000, 'what was killed is on record');
   assert.equal(forced[0].reason, 'max');
   // idea-312: parked, then resumed once with the stopped-work notice (never left silent)
