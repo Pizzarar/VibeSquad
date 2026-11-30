@@ -6,7 +6,7 @@
 //
 // Usage: node win-git-runner.mjs <timeoutMs> <markerPath> [...gitArgs]
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { killTree } from "./proc-tree.mjs";
 
 const timeoutMs = Math.max(1, Number(process.argv[2]) || 30_000);
@@ -15,6 +15,10 @@ const gitArgs = process.argv.slice(4);
 
 const child = spawn("git", gitArgs, { stdio: "inherit", windowsHide: true });
 let timedOut = false;
+// idea-1393: record git's pid so defaultGit's outer backstop can still taskkill /T git's tree if the wrapper is killed first.
+if (markerPath && Number.isInteger(child.pid)) {
+  try { writeFileSync(markerPath, `pid:${child.pid}`); } catch {}
+}
 
 const timer = setTimeout(() => {
   timedOut = true;
@@ -29,6 +33,7 @@ timer.unref?.();
 child.on("error", (err) => {
   clearTimeout(timer);
   if (timedOut) return;
+  if (markerPath) { try { unlinkSync(markerPath); } catch {} }
   try { process.stderr.write(`${err?.message || err}\n`); } catch {}
   process.exit(127);
 });
@@ -36,5 +41,6 @@ child.on("error", (err) => {
 child.on("exit", (code) => {
   clearTimeout(timer);
   if (timedOut) return;
+  if (markerPath) { try { unlinkSync(markerPath); } catch {} }
   process.exit(code ?? 1);
 });

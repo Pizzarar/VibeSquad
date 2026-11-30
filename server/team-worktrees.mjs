@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { killTree } from "./proc-tree.mjs";
+import { killTrees } from "./proc-tree.mjs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,7 +22,18 @@ const WIN_BACKSTOP_EXTRA_MS = 35_000; // exceeds proc-tree's 30s TASKKILL_CEILIN
 export function defaultGit(
   args,
   cwd,
-  { env, input, buffer = false, timeoutMs, platform = process.platform, exec = execFileSync, kill = killTree, unlink = unlinkSync } = {},
+  {
+    env,
+    input,
+    buffer = false,
+    timeoutMs,
+    platform = process.platform,
+    exec = execFileSync,
+    kill = killTrees,
+    readFile = readFileSync,
+    unlink = unlinkSync,
+    backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
+  } = {},
 ) {
   const base = buffer || input !== undefined ? 300_000 : 30_000;
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
@@ -44,17 +55,29 @@ export function defaultGit(
     try {
       out = exec(process.execPath, [WIN_GIT_RUNNER, String(timeout), marker, ...args], {
         ...opts,
-        timeout: timeout + WIN_BACKSTOP_EXTRA_MS,
+        timeout: Math.max(1, timeout + backstopExtraMs),
       });
     } catch (e) {
-      let wrapperTimedOut = false;
-      try { unlink(marker); wrapperTimedOut = true; } catch {}
+      let markerText = "";
+      try { markerText = String(readFile(marker, "utf8")).trim(); } catch {}
+      const backstopTimedOut = e?.code === "ETIMEDOUT";
       // idea-1393: even if the wrapper could not write the marker file (full/unwritable tmpdir), its exit 124 still means timeout.
-      if (wrapperTimedOut || e?.status === 124) {
+      const wrapperTimedOut = markerText === "ETIMEDOUT" || e?.status === 124;
+      if (backstopTimedOut) {
+        // idea-1393: execFileSync's outer backstop kills only the node wrapper; kill git's tree (recorded by the wrapper on
+        // spawn) and the wrapper pid so git and its hook/alias children cannot outlive the backstop.
+        const m = /^pid:(\d+)$/.exec(markerText);
+        const gitPid = m ? Number(m[1]) : null;
+        const pids = [gitPid, e.pid].filter((p) => Number.isInteger(p) && p >= 2);
+        if (pids.length) kill(pids, { sync: true, platform });
+      }
+      if (wrapperTimedOut) {
         e.code = "ETIMEDOUT";
         e.killed = true;
       }
       throw e;
+    } finally {
+      try { unlink(marker); } catch {}
     }
     return buffer ? out : out.trim();
   }
@@ -64,7 +87,7 @@ export function defaultGit(
   try {
     out = exec("git", args, { ...opts, detached: true, timeout });
   } catch (e) {
-    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) kill(e.pid, { sync: true });
+    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) kill([e.pid], { sync: true, platform });
     throw e;
   }
   return buffer ? out : out.trim();
