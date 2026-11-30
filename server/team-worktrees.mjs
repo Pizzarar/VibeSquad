@@ -2,7 +2,7 @@
 // Only linked git worktrees are touched, never a main checkout. Nothing is forced: `git worktree remove`
 // refuses a dirty worktree and `git branch -d` refuses an unmerged branch, and both come back as "kept"
 // with git's reason so the dialog can say why.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -14,6 +14,51 @@ import { fileURLToPath } from "node:url";
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const WIN_GIT_RUNNER = fileURLToPath(new URL("./win-git-runner.mjs", import.meta.url));
 const WIN_BACKSTOP_EXTRA_MS = 35_000; // exceeds proc-tree's 30s TASKKILL_CEILING_MS so the wrapper finishes taskkill /T
+
+/**
+ * idea-1393: on win32, when execFileSync's outer backstop kills win-git-runner.mjs, both the wrapper and cmd\git.exe can
+ * already be dead while mingw64\bin\git.exe and its hook/alias children live on with ParentProcessId still pointing at the
+ * dead pid. `taskkill /T /PID <dead>` fails with "not found", so walk Win32_Process to collect surviving descendants.
+ */
+export function findWin32Orphans(rootPids, run = spawnSync) {
+  const roots = new Set((rootPids ?? []).filter((p) => Number.isInteger(p) && p >= 2));
+  if (!roots.size) return [];
+  let out = "";
+  try {
+    const r = run(
+      "powershell",
+      ["-NoProfile", "-Command", 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'],
+      { encoding: "utf8", windowsHide: true, timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    out = String(r?.stdout ?? "");
+  } catch {
+    return [];
+  }
+  const byParent = new Map();
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (pid < 2 || pid === ppid || pid === process.pid) continue;
+    let kids = byParent.get(ppid);
+    if (!kids) { kids = []; byParent.set(ppid, kids); }
+    kids.push(pid);
+  }
+  const found = [];
+  const seen = new Set(roots);
+  const queue = [...roots];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const k of byParent.get(cur) ?? []) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      found.push(k);
+      queue.push(k);
+    }
+  }
+  return found;
+}
 
 /**
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
@@ -30,6 +75,7 @@ export function defaultGit(
     platform = process.platform,
     exec = execFileSync,
     kill = killTrees,
+    findOrphans = findWin32Orphans,
     readFile = readFileSync,
     unlink = unlinkSync,
     backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
@@ -64,11 +110,14 @@ export function defaultGit(
       // idea-1393: even if the wrapper could not write the marker file (full/unwritable tmpdir), its exit 124 still means timeout.
       const wrapperTimedOut = markerText === "ETIMEDOUT" || e?.status === 124;
       if (backstopTimedOut) {
-        // idea-1393: execFileSync's outer backstop kills only the node wrapper; kill git's tree (recorded by the wrapper on
-        // spawn) and the wrapper pid so git and its hook/alias children cannot outlive the backstop.
+        // idea-1393: execFileSync's outer backstop kills only the node wrapper (and cmd\git.exe may already have exited),
+        // leaving mingw64\bin\git.exe and its hook/alias children alive. Collect any surviving descendants via Win32_Process
+        // and tree-kill them together with gitPid and the wrapper pid.
         const m = /^pid:(\d+)$/.exec(markerText);
         const gitPid = m ? Number(m[1]) : null;
-        const pids = [gitPid, e.pid].filter((p) => Number.isInteger(p) && p >= 2);
+        const roots = [gitPid, e.pid].filter((p) => Number.isInteger(p) && p >= 2);
+        const orphans = roots.length ? findOrphans(roots) : [];
+        const pids = [...new Set([...roots, ...orphans])];
         if (pids.length) kill(pids, { sync: true, platform });
       }
       if (wrapperTimedOut) {

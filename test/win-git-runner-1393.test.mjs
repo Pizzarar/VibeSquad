@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { defaultGit } from "../server/team-worktrees.mjs";
+import { defaultGit, findWin32Orphans } from "../server/team-worktrees.mjs";
 import { exitForSignal, runWinGit } from "../server/win-git-runner.mjs";
 
 const WIN_GIT_RUNNER = resolve(import.meta.dirname, "..", "server", "win-git-runner.mjs");
@@ -89,7 +89,7 @@ test("idea-1393 #1: win32 exit 124 maps to ETIMEDOUT even when timeout marker wa
   );
 });
 
-test("idea-1393 #2: win32 outer backstop timeout tree-kills both git pid (from marker) and wrapper pid", () => {
+test("idea-1393 #2: win32 outer backstop timeout tree-kills git pid (from marker), wrapper pid, and surviving Win32_Process orphans", () => {
   const calls = [];
   const unlinked = [];
   const backstopErr = Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", pid: 7777 });
@@ -103,14 +103,18 @@ test("idea-1393 #2: win32 outer backstop timeout tree-kills both git pid (from m
         },
         readFile: () => "pid:8888",
         unlink: (p) => unlinked.push(p),
+        findOrphans: (roots) => {
+          assert.deepEqual(roots, [8888, 7777]);
+          return [9001, 9002];
+        },
         kill: (pids, opts) => calls.push({ pids, opts }),
       }),
     (e) => e === backstopErr && e.code === "ETIMEDOUT",
   );
-  assert.deepEqual(calls, [{ pids: [8888, 7777], opts: { sync: true, platform: "win32" } }]);
+  assert.deepEqual(calls, [{ pids: [8888, 7777, 9001, 9002], opts: { sync: true, platform: "win32" } }]);
   assert.equal(unlinked.length, 1, "marker cleaned up in finally");
 
-  // Backstop fires before git spawned (no marker): still tree-kills the wrapper pid.
+  // Backstop fires before git spawned (no marker): still tree-kills the wrapper pid and any orphans.
   const calls2 = [];
   const backstopErr2 = Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", pid: 7778 });
   assert.throws(
@@ -125,11 +129,18 @@ test("idea-1393 #2: win32 outer backstop timeout tree-kills both git pid (from m
           throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
         },
         unlink: () => {},
+        findOrphans: () => [],
         kill: (pids, opts) => calls2.push({ pids, opts }),
       }),
     (e) => e === backstopErr2 && e.code === "ETIMEDOUT",
   );
   assert.deepEqual(calls2, [{ pids: [7778], opts: { sync: true, platform: "win32" } }]);
+
+  // findWin32Orphans walks dead-parent chains (e.g. dead cmd\git.exe 28008 -> mingw64 git 46376 -> sh 10620 -> sleep 13536).
+  const orphans = findWin32Orphans([28008, 25172], () => ({
+    stdout: ["46376 28008", "10620 46376", "13536 10620", "99999 1", "bad line"].join("\r\n"),
+  }));
+  assert.deepEqual(orphans, [46376, 10620, 13536]);
 });
 
 test(
