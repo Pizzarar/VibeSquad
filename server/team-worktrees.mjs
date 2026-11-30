@@ -19,7 +19,11 @@ const WIN_BACKSTOP_EXTRA_MS = 35_000; // exceeds proc-tree's 30s TASKKILL_CEILIN
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
  * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout (idea-1059: the sweep's per-step budget).
  */
-export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } = {}) {
+export function defaultGit(
+  args,
+  cwd,
+  { env, input, buffer = false, timeoutMs, platform = process.platform, exec = execFileSync, kill = killTree, unlink = unlinkSync } = {},
+) {
   const base = buffer || input !== undefined ? 300_000 : 30_000;
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
   const opts = {
@@ -31,21 +35,22 @@ export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } 
     windowsHide: true,
     maxBuffer: buffer ? 2 ** 31 : 64 << 20, // not `2 << 30`: that overflows int32 to a negative (ERR_OUT_OF_RANGE)
   };
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     // idea-1219: on win32 execFileSync's own timeout kills git.exe before taskkill /T can walk its tree, so hook / `!`
     // alias / filter children survive and hold the worktree dir open (EPERM on removal). Delegate the timeout to
     // win-git-runner.mjs, which runs taskkill /T /F /PID <git> while git is still alive; the outer timeout is a backstop.
     const marker = join(tmpdir(), `vs-git-to-${process.pid}-${randomUUID()}.flag`);
     let out;
     try {
-      out = execFileSync(process.execPath, [WIN_GIT_RUNNER, String(timeout), marker, ...args], {
+      out = exec(process.execPath, [WIN_GIT_RUNNER, String(timeout), marker, ...args], {
         ...opts,
         timeout: timeout + WIN_BACKSTOP_EXTRA_MS,
       });
     } catch (e) {
       let wrapperTimedOut = false;
-      try { unlinkSync(marker); wrapperTimedOut = true; } catch {}
-      if (wrapperTimedOut) {
+      try { unlink(marker); wrapperTimedOut = true; } catch {}
+      // idea-1393: even if the wrapper could not write the marker file (full/unwritable tmpdir), its exit 124 still means timeout.
+      if (wrapperTimedOut || e?.status === 124) {
         e.code = "ETIMEDOUT";
         e.killed = true;
       }
@@ -57,9 +62,9 @@ export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } 
   // SIGKILL that group via proc-tree (the group id survives git's death while any member lives).
   let out;
   try {
-    out = execFileSync("git", args, { ...opts, detached: true, timeout });
+    out = exec("git", args, { ...opts, detached: true, timeout });
   } catch (e) {
-    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) killTree(e.pid, { sync: true });
+    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) kill(e.pid, { sync: true });
     throw e;
   }
   return buffer ? out : out.trim();
