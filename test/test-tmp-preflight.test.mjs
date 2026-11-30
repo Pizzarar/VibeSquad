@@ -51,6 +51,16 @@ test("idea-1209: VS_TEST_TMPDIR inside ~/.vibesquad is refused and not applied",
   assert.deepEqual(testTmpdirEnv(env, { platform: "linux", home: "/home/u", current: "/tmp" }), {});
 });
 
+test("idea-1221: VS_TEST_TMPDIR naming a '..tmp' child inside ~/.vibesquad is refused, while siblings outside are allowed", () => {
+  const home = path.resolve(scratch());
+  const dotdotChild = join(home, ".vibesquad", "..tmp");
+  assert.match(testTmpdirOverride({ VS_TEST_TMPDIR: dotdotChild }, { home }).error, /real-home guard/);
+  assert.match(testTmpdirOverride({ VS_TEST_TMPDIR: join(dotdotChild, "sub") }, { home }).error, /real-home guard/);
+  assert.deepEqual(testTmpdirEnv({ VS_TEST_TMPDIR: dotdotChild }, { platform: process.platform, home, current: tmpdir() }), {});
+  assert.equal(testTmpdirOverride({ VS_TEST_TMPDIR: join(home, ".vibesquad2") }, { home }).error, undefined);
+  assert.equal(testTmpdirOverride({ VS_TEST_TMPDIR: join(home, "..tmp") }, { home }).error, undefined);
+});
+
 test("idea-1209: npm test entry exits 1 with the refusal (inside ~/.vibesquad) and does not hang", () => {
   const home = userInfo().homedir; // refused before anything is created there
   const r = spawnSync(process.execPath, [RUN_TESTS, "test/nonexistent.test.mjs"], {
@@ -81,6 +91,18 @@ test("idea-1209: a VS_TEST_TMPDIR symlink (or missing subdir under one) into ~/.
   mkdirSync(real);
   const link = join(scratch(), "link");
   symlinkSync(real, link);
+  assert.match(testTmpdirOverride({ VS_TEST_TMPDIR: link }, { home }).error, /real-home guard/);
+  assert.match(testTmpdirOverride({ VS_TEST_TMPDIR: join(link, "new", "sub") }, { home }).error, /real-home guard/);
+  assert.equal(existsSync(join(real, "new")), false);
+  assert.deepEqual(testTmpdirOverride({ VS_TEST_TMPDIR: scratch() }, { home }).error, undefined);
+});
+
+test("idea-1225: a VS_TEST_TMPDIR directory junction (or missing subdir under one) into ~/.vibesquad is refused on Windows and nothing is written there", { skip: process.platform !== "win32" }, () => {
+  const home = scratch();
+  const real = join(home, ".vibesquad");
+  mkdirSync(real);
+  const link = join(scratch(), "link");
+  symlinkSync(real, link, "junction");
   assert.match(testTmpdirOverride({ VS_TEST_TMPDIR: link }, { home }).error, /real-home guard/);
   assert.match(testTmpdirOverride({ VS_TEST_TMPDIR: join(link, "new", "sub") }, { home }).error, /real-home guard/);
   assert.equal(existsSync(join(real, "new")), false);

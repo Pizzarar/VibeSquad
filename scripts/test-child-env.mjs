@@ -35,7 +35,7 @@ export function realpathDeep(p) {
 
 const within = (base, dir) => {
   const rel = path.relative(base, dir);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
 };
 
 /** True when `dir` is the real ~/.vibesquad or inside it (the server/test-guard.mjs rule, without its test-runner gate). Judged
