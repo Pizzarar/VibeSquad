@@ -56,13 +56,22 @@ export function agentCallerFromEnv(env = process.env) {
  * Request headers for a caller: agent headers for a complete { id, token }; the bearer only for null/undefined (admin,
  * an explicit choice by the VS server or restart-runtime). An incomplete pair throws a 403 RunnerHttpError: nothing is
  * sent, and it is never the bearer.
+ * idea-1214: { id, token, viaServer: true } = the VS server spawning for a verified agent after it ran the spawn hook
+ * itself: the bearer AND the agent headers (the runner's only accepted agent POST /agents). Refused (403, nothing sent)
+ * in a process whose env carries an agent identity: an agent shell never sends the bearer (X1d R1 H1), so it cannot
+ * claim "via server" for itself.
  */
-export function authHeadersFor(caller, bearer) {
+export function authHeadersFor(caller, bearer, env = process.env) {
   if (caller === null || caller === undefined) return { authorization: `Bearer ${bearer}` };
   const id = clean(caller.id);
   const token = clean(caller.token);
   if (!id || !token) throw new RunnerHttpError(403, `403: agent token invalid for ${id || "(no VS_AGENT_ID)"} (an agent caller needs both VS_AGENT_ID and VS_AGENT_TOKEN; an agent shell never uses the runner's admin bearer)`);
-  return { "x-vs-agent-id": id, "x-vs-agent-token": token };
+  const headers = { "x-vs-agent-id": id, "x-vs-agent-token": token };
+  if (caller.viaServer !== true) return headers;
+  const self = agentCallerFromEnv(process.env) ?? agentCallerFromEnv(env ?? {});
+  if (self) throw new RunnerHttpError(403, `403: ${self.id || "(no VS_AGENT_ID)"} may not spawn "via the VS server" from an agent process (an agent shell never sends the runner's admin bearer; spawn via the VS server)`);
+  if (!clean(bearer)) throw new RunnerHttpError(403, "403: no runner admin bearer to forward an agent spawn with (runner discovery not read)");
+  return { authorization: `Bearer ${bearer}`, ...headers };
 }
 
 /** Thrown by every non-owner path when the runner is not up: they connect, they never start it. */
@@ -121,7 +130,7 @@ export class RunnerClient {
   /** Headers for a request: the explicit per-call caller, else this client's, else the process env. Admin = the bearer. */
   authHeaders(opts = {}) {
     const caller = "caller" in opts ? opts.caller : this.caller !== undefined ? this.caller : agentCallerFromEnv(this.env);
-    return authHeadersFor(caller, this.conn?.token);
+    return authHeadersFor(caller, this.conn?.token, this.env);
   }
 
   /**
