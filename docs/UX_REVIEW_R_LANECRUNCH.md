@@ -368,3 +368,55 @@ None open.
 - The 10+ alerts and worker-open sequences are outside this unit's area. The `?agent=demo-impl-1` deep link was used as the base for the focus runs.
 - My first 1080 timeline right-click missed: the first two messages were scrolled off-screen (negative y). I re-ran on the last message. That was a driver issue, not charged.
 - The idea-1353 note also mentioned the bbox fallback ignoring `rootZoom`. The new comment at `CommandPalette.tsx:244-245` explains why no scaling is needed. At 4K (dpr 1.2) the m9 hover/focus agreement held, so I did not charge it.
+
+# Round 5 (m7 owner decision: Squad name on the Desk/Usage pill)
+
+Date: 2026-11-30 · Build: `unit-ui-crunch-pill-squad` @ `ec264eb6` (one commit on origin/master `639e8591`) · Previous: Round 4 above (PASS 0/0/3 at `2c79897f`).
+
+**Scope.** The owner picked (b) for m7: the pill reads "Crunch all lanes … · <Squad>" on the Decision Desk and Usage pages only, and Squad Overview, Squad chat and phone stay as they were. Tooltip and aria are unchanged, "(N lanes override)" stays, and long Squad names truncate with an ellipsis at 160 px. I kept this round tight and covered only the change and its direct neighbours.
+
+**Setup.** Same as Rounds 1–4. Vite ran on port 5465 from the unit worktree, with `?demo`, the in-memory teams fixture (writes captured) and Chromium via `resolvePlaywright` + `findBrowser`. Every run launched, so there was no SKIP. I ran 3200×1800 @ dpr 1.2, 1920×1080 and 1280×720, each in dark and light, plus a long-name variant at 4K dark, 1080 light, 720 dark and 720 light. In that variant VibeSquad was renamed "Extremely Long Squad Name For The Ellipsis Check" and Project A was renamed "Project A With A Long Name Too". I also checked the phone drawer at 390×844 @ dpr 3 in dark and light. Page errors were 0 in every run. I made no source edits and no git writes. Drivers are in `~/.cache/ux-lanecrunch/r5/` (`m7.mjs`, `phone.mjs`). Shots are in `docs/ux-review-lanecrunch/r5/`.
+
+**Verdict at `ec264eb6`: PASS 0/0/1** (plus 1 nit). m7 is closed. There is no critical or major finding.
+
+## Status vs Round 4
+
+| Item | Now | Evidence |
+|---|---|---|
+| **m7** the Desk pill doesn't name the Squad | **Fixed as decided** | Decision Desk (landing): "Crunch all lanes on (1 lane overrides) · Project A". Usage after selecting VibeSquad: "Crunch all lanes off (2 lanes override) · VibeSquad". Usage after selecting Project A: "… · Project A". This is the same at all 6 size/theme combos (`r5/*-desk-top.png`, `r5/*-usage-top.png`, `r5/*-usage-vs-top.png`). |
+| ↳ Absent on Squad pages | Pass | Squad Overview for VibeSquad reads "Crunch all lanes off (2 lanes override)" and for Project A "Crunch all lanes on (1 lane overrides)". Squad chat (VibeSquad › Art Direction) reads "Crunch all lanes off (2 lanes override)". `crunch-toggle-squad` is absent on all of them, at all 6 combos (`r5/*-overview-top.png`, `r5/*-chat-top.png`). |
+| ↳ On / off / override states with the Squad part | Pass | Desk click 1 gives "Crunch all lanes off · Project A" (aria-pressed false). Click 2 brings back the on state with "(1 lane overrides)". That is 2 writes for 2 clicks. The Squad part survives both flips, and the label span is never clipped (`labTrunc` false everywhere). |
+| ↳ Tooltip / aria | Unchanged | `title` is "Crunch all lanes (N …) · <full Squad name>: …" and `aria-label` is "Crunch all lanes <state> (N …) · <full Squad name>" on every page, the same as R4. The full long name is in both. |
+| ↳ Long name truncates at 160 px | Pass | The Squad span is 160 px with `scrollWidth > clientWidth` and an ellipsis ("Extremely Long Squad Na…"). State and override count stay fully visible. Pill widths: on + override 383 px, off + 2 override 388 px, off only 290 px. Height stays 28 px (no wrap) and the topbar is 48 px, as before. Doc horizontal overflow is 0, and there is no overlap with Search, Shortcuts, "?" or the breadcrumb at 4K, 1080 or 720 (`r5/720d-long-usage-vs-top.png`, `r5/4kd-long-desk-top.png`). |
+| ↳ Compact by default | Pass | The pill stays one line and is the last item in `.boring-topbar-actions` (right edge 16 px from the viewport edge at every size). No new menu or panel. |
+| ↳ Phone | Unchanged from R4 | The drawer pill reads "Crunch all lanes on (1 lane overrides) · Project A" with doc overflow 0 (`r5/phd-drawer.png`, `r5/phl-drawer.png`). The phone variant already showed the Squad name before this unit (R4 row "Phone 390×844"), and `ec264eb6` does not touch it (`PhoneCockpit.tsx:396` passes no `showSquad`). The brief's "phone keeps Crunch all lanes" matches that existing label. Psycho (`App.tsx:1343`) is untouched. |
+
+**Regression checks (m7-adjacent, all hold):** the pill stays last in the topbar actions (R26 n1), so Search and Shortcuts shift left when the width changes with state, as before. The override count still agrees with the Overview/chat label for the same Squad (VibeSquad 2, Project A 1). Writes are 1 per click. I did not re-drive the lane ⋯ menu, palette or focus flows: `ec264eb6` only touches `CrunchToggle.tsx`, the topbar call site (`BoringAde.tsx:1407`) and 3 scoped CSS rules (`boring.css:1600-1603`).
+
+## Findings (Round 5)
+
+### Critical / Major
+
+None open.
+
+### Minor
+
+- **m12 · On Usage at 1280 with a long Squad name, the wider pill truncates the breadcrumb Squad, and the breadcrumb button has no tooltip.**
+  - **Job hurt:** job 1/3 (orient: which Squad am I looking at). On Usage the header reads "Extremely Long Squad … › Usage & workflows … Crunch all lanes off (2 lanes override) · Extremely Long Squad Na…". Both copies of the name are cut. Only the pill's tooltip has the full name. On Overview, where the pill is 168 px narrower, the same crumb shows in full (`r5/720d-long-overview-top.png` vs `r5/720d-long-usage-vs-top.png`). It doesn't happen at 1080 or 4K, or with normal-length names.
+  - **Cause:** `.boring-crumb-btn` truncates with an ellipsis (`src/boring.css:1671`) but has no `title` (`src/BoringAde.tsx:1361`). The truncation predates this unit. The +93–168 px pill on Usage is what triggers it at 1280.
+  - **Fix:** add `title={c.label}` to the crumb button (and to `.boring-crumb-cur`). XS. Optional: also drop the pill's Squad span on Usage, since its breadcrumb already names the Squad. That would change the owner's decision, so see the owner note below.
+  - **Files:** `src/BoringAde.tsx:1359-1361` · **Effort:** XS
+
+### Nits
+
+- **n8** The Squad name now shows twice on Usage: in the breadcrumb ("Project A › Usage & workflows") and in the pill ("· Project A"). This is harmless and was the owner's explicit choice. I'm noting it only because it is the root of m12.
+
+## Owner decisions (Round 5)
+
+- None needed. If the owner wants to recover header room on Usage, (b′) would keep the Squad name on the Decision Desk only and drop it on Usage, because Usage's breadcrumb already names the Squad. My recommendation: keep the decision as shipped and fix m12 with the tooltip.
+
+## Not driven / not charged (Round 5)
+
+- Lane ⋯ menu, palette, focus (m10/m11) and sidebar-mark flows: not touched by `ec264eb6`, so not re-driven. Their R4 status carries over (m5 residual, m10, m11 and n6/n7 stay open as in R4).
+- 10+ alerts, worker open and `?agent=` deep link: outside this change's area.
+- My first phone run reported no toggle because the phone button overrides `data-testid` to `phone-crunch-btn`. That was a driver selector issue, and the screenshot confirms the pill. Not charged.
