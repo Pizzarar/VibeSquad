@@ -120,7 +120,7 @@ by which console exe you point it at. Always point it at the console `.exe`, nev
 ENOENT). The dev pp's `C:\Dev` moved to `%USERPROFILE%\Documents\Dev` on 2026-11-24 (`%USERPROFILE%\projects` is unchanged). On 2026-11-25 the MediaPP runner check recreated `C:\Dev\Engines\Godot_v4.8-dev7_mono_win64` only, and user `EFI_GODOT` points there. On 2026-11-27 (idea-761) user `GODOT` and the user PATH entry (`C:\Dev\Tools\bin`) were repointed to `%USERPROFILE%\Documents\Dev`, and so were the `godot`/`godot.cmd` shims in `Documents\Dev\Tools\bin` (backups `*.bak-20261127`). `godot --version` gives 4.7.2. Console exes on the dev pp, by engine:
 
 - 4.7.x (SBB, ForgeWirk): `%USERPROFILE%\Documents\Dev\Engines\Godot_v4.7.2-stable_win64\Godot_v4.7.2-stable_win64_console.exe`
-- 4.8-dev7 mono (EFI, user `EFI_GODOT`): `C:\Dev\Engines\Godot_v4.8-dev7_mono_win64\Godot_v4.8-dev7_mono_win64_console.exe` (the duplicate Documents copy was deleted 2026-11-30 on the owner's OK; the owner declined a C:\Dev junction because C:\Dev holds EFI scratch files)
+- 4.8-dev7 mono (EFI, user `EFI_GODOT`): `C:\Dev\Engines\Godot_v4.8-dev7_mono_win64\Godot_v4.8-dev7_mono_win64_console.exe` (the duplicate Documents copy was deleted 2026-11-30 on the owner's OK; an earlier C:\Dev junction plan was superseded because C:\Dev now holds EFI scratch files)
 - 4.8-dev3 mono: `%USERPROFILE%\Documents\Dev\Engines\Godot_v4.8-dev3_mono_win64\Godot_v4.8-dev3_mono_win64_console.exe`
 
 Register that command as the stdio MCP server command in the forge agent's MCP config. The same pattern runs Windows-only
