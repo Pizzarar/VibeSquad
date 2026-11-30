@@ -197,6 +197,20 @@ export function isRemovedLane(lane: RegistryLane | null | undefined): boolean {
   return String(lane?.state ?? "").toLowerCase() === "removed" || Boolean(lane?.removedAt);
 }
 
+/**
+ * findLaneInRegistry that says why it failed closed: { team, lane, stale? } | { ambiguous: [{ team, lane }] } | null.
+ * Mirrors resolveLaneQuery in server/identity.mjs (idea-1215).
+ */
+export function resolveLaneQuery(
+  laneQuery: string | null | undefined,
+  teams: RegistryTeam[] = DEFAULT_TEAMS,
+  preferTeamId = "",
+): (LaneHit & { stale?: true }) | { ambiguous: LaneHit[] } | null {
+  const res = lookupLane(laneQuery, teams, preferTeamId);
+  if (!res || "ambiguous" in res) return res;
+  return isRemovedLane(res.lane) ? { team: res.team, lane: res.lane, stale: true } : { team: res.team, lane: res.lane };
+}
+
 type LaneHit = { team: RegistryTeam; lane: RegistryLane };
 type LaneLookup = LaneHit | { ambiguous: LaneHit[] } | null;
 

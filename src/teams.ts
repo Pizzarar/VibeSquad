@@ -6,13 +6,13 @@ import teamsFile from "../teams.example.json" with { type: "json" };
 import {
   UNASSIGNED_TEAM_ID,
   UNASSIGNED_TEAM_NAME,
-  findLaneInRegistry,
   formatDisplayTitle,
   laneCodesForTeam,
   isBrainstormAgent as identityIsBrainstormAgent,
   kindOf as identityKindOf,
   ordOf as identityOrdOf,
   resolveAgentIdentity,
+  resolveLaneQuery,
   topicOf as identityTopicOf,
 } from "./identity.ts";
 import type { PinFields } from "./pins.ts";
@@ -532,7 +532,14 @@ export async function assignAgentToLane(
   laneId: string,
   updateFn?: (id: string, patch: { name?: string; labels?: Record<string, string> }) => Promise<void>,
 ): Promise<{ laneId: string; teamId: string; labels: Record<string, string> }> {
-  const found = laneById(laneId) ?? findLaneInRegistry(laneId, TEAMS);
+  const direct = laneById(laneId);
+  const looked = direct ? null : resolveLaneQuery(laneId, TEAMS);
+  if (looked && "ambiguous" in looked) {
+    const code = `@${String(laneId).trim().replace(/^@+/, "")}`;
+    const names = looked.ambiguous.map((h) => h.lane.id).join(", ");
+    throw new Error(`Lane code ${code} is ambiguous: matches ${looked.ambiguous.length} live lanes (${names}); pick one`);
+  }
+  const found = direct ?? (looked ? { team: looked.team, lane: looked.lane } : null);
   if (!found) {
     throw new Error(`Unknown lane "${laneId}"`);
   }
