@@ -29,8 +29,8 @@ below looks for Claude Code or Gemini on this PC when it opens.
    https://github.com/Pizzarar/VibeSquad/releases/latest
    Only download it from that page. Do not use any other "VibeSquad" installer.
 2. Run `VibeSquad-setup.exe`. It installs for your user account only (`installMode: currentUser`,
-   `src-tauri/tauri.conf.json:48`), so no administrator prompt is expected (needs a clean-PC confirmation). v0.3.0 is
-   updater-signed with minisign but has no Windows Authenticode signature (`docs/releases/vibesquad-0.3.0.md:14`), so
+   `src-tauri/tauri.conf.json:48`), so no administrator prompt is expected (needs a clean-PC confirmation). v0.4.0 is
+   updater-signed with minisign but has no Windows Authenticode signature (`docs/releases/vibesquad-0.4.0.md:14`), so
    Windows SmartScreen can show "Windows protected your PC". Check with the person before they click **More info**,
    then **Run anyway**, and make sure the file came from the page above. (Exactly how SmartScreen looks needs a
    clean-PC confirmation.)
