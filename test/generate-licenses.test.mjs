@@ -323,3 +323,88 @@ test("--refresh-cargo-licenses handles license, license.workspace, license-file,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("--refresh-cargo-licenses distinguishes BSD-2-Clause from standard and variant BSD-3-Clause license files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "licenses-bsd-detect-"));
+  try {
+    const fixtureRoot = join(dir, "repo");
+    mkdirSync(join(fixtureRoot, "src-tauri"), { recursive: true });
+    mkdirSync(join(fixtureRoot, "server"), { recursive: true });
+    writeFileSync(
+      join(fixtureRoot, "package-lock.json"),
+      JSON.stringify({ name: "fixture", lockfileVersion: 3, packages: { "": { name: "fixture", version: "1.0.0" } } }),
+    );
+    writeFileSync(
+      join(fixtureRoot, "src-tauri", "Cargo.lock"),
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'name = "bsd2-crate"',
+        'version = "1.0.0"',
+        "",
+        "[[package]]",
+        'name = "bsd3-std-crate"',
+        'version = "1.0.0"',
+        "",
+        "[[package]]",
+        'name = "bsd3-variant-crate"',
+        'version = "1.0.0"',
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(fixtureRoot, "server", "cargo-licenses.json"), "{}\n");
+
+    const fakeCargo = join(dir, "fake-cargo");
+    const indexDir = join(fakeCargo, "registry", "src", "index.crates.io-test");
+    const addCrate = (name, licenseText) => {
+      const p = join(indexDir, `${name}-1.0.0`);
+      mkdirSync(p, { recursive: true });
+      writeFileSync(
+        join(p, "Cargo.toml"),
+        `[package]\nname = "${name}"\nversion = "1.0.0"\nlicense-file = "LICENSE"\n`,
+      );
+      writeFileSync(join(p, "LICENSE"), licenseText);
+    };
+
+    const bsdHeader = [
+      "Redistribution and use in source and binary forms, with or without",
+      "modification, are permitted provided that the following conditions are met:",
+      "1. Redistributions of source code must retain the above copyright notice.",
+      "2. Redistributions in binary form must reproduce the above copyright notice.",
+    ].join("\n");
+
+    addCrate("bsd2-crate", bsdHeader + "\n");
+    addCrate(
+      "bsd3-std-crate",
+      [
+        bsdHeader,
+        "3. Neither the name of the copyright holder nor the names of its contributors",
+        "may be used to endorse or promote products derived from this software without",
+        "specific prior written permission.",
+      ].join("\n"),
+    );
+    addCrate(
+      "bsd3-variant-crate",
+      [
+        bsdHeader,
+        "3. The name of the author may not be used to endorse or",
+        "promote products derived from this software without specific prior written permission.",
+      ].join("\n"),
+    );
+
+    run(
+      join(dir, "out.txt"),
+      { VIBESQUAD_LICENSES_ROOT: fixtureRoot, CARGO_HOME: fakeCargo },
+      ["--refresh-cargo-licenses"],
+    );
+    const updatedMap = JSON.parse(readFileSync(join(fixtureRoot, "server", "cargo-licenses.json"), "utf8"));
+    assert.deepEqual(updatedMap, {
+      "bsd2-crate@1.0.0": "BSD-2-Clause",
+      "bsd3-std-crate@1.0.0": "BSD-3-Clause",
+      "bsd3-variant-crate@1.0.0": "BSD-3-Clause",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

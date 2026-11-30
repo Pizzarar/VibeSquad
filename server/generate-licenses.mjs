@@ -167,8 +167,18 @@ function detectSpdxFromLicenseText(text) {
   if (/Apache License\s+Version 2\.0/i.test(norm)) return "Apache-2.0";
   if (/Permission is hereby granted, free of charge/i.test(norm)) return "MIT";
   if (/Mozilla Public License Version 2\.0/i.test(norm)) return "MPL-2.0";
-  if (/Neither the name of .* nor the names of its contributors/i.test(norm)) return "BSD-3-Clause";
-  if (/Redistribution and use in source and binary forms/i.test(norm)) return "BSD-2-Clause";
+  if (/Redistribution\s+and\s+use\s+in\s+source\s+and\s+binary\s+forms/i.test(norm)) {
+    if (
+      /Neither\s+the\s+name\s+of\s+[\s\S]*?\bnor\s+the\s+names\s+of\s+its\s+contributors/i.test(norm) ||
+      /endorse\s+or\s+promote\s+products/i.test(norm)
+    ) {
+      return "BSD-3-Clause";
+    }
+    return "BSD-2-Clause";
+  }
+  if (/Neither\s+the\s+name\s+of\s+[\s\S]*?\bnor\s+the\s+names\s+of\s+its\s+contributors/i.test(norm)) {
+    return "BSD-3-Clause";
+  }
   if (/Permission to use, copy, modify, and\/or distribute this software for any purpose/i.test(norm)) return "ISC";
   if (/This is free and unencumbered software released into the public domain/i.test(norm)) return "Unlicense";
   if (/Creative Commons.*CC0 1\.0/i.test(norm)) return "CC0-1.0";
