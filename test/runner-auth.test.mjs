@@ -1068,8 +1068,17 @@ test("idea-1214 #8: VS server down → the agent's spawn fails closed naming the
     assert.equal(hookCalls.length, 0, "no local hook, no local fallback");
     // Under a test runner with no VIBESQUAD_PORT the live default port is never tried.
     const fetchImpl = recordingFetch();
-    await assert.rejects(() => spawnViaVsServer({}, { id: "rn-a", token: "t" }, { env: {}, fetchImpl }), (e) => e.code === "VS_SERVER_DOWN" && /no VIBESQUAD_PORT under a test runner/.test(e.message));
+    await assert.rejects(() => spawnViaVsServer({}, { id: "rn-a", token: "t" }, { env: {}, fetchImpl }), (e) => e.code === "VS_SERVER_DOWN" && /no explicit VIBESQUAD_PORT under a test runner/.test(e.message));
     assert.equal(fetchImpl.calls.length, 0);
+    // An agent shell's own VIBESQUAD_PORT (process.env) is never used under a test runner, even passed as the env itself.
+    const savedPort = process.env.VIBESQUAD_PORT;
+    process.env.VIBESQUAD_PORT = "4999";
+    try {
+      for (const env of [{}, process.env]) {
+        await assert.rejects(() => spawnViaVsServer({}, { id: "rn-a", token: "t" }, { env, fetchImpl }), (e) => e.code === "VS_SERVER_DOWN");
+      }
+    } finally { if (savedPort === undefined) delete process.env.VIBESQUAD_PORT; else process.env.VIBESQUAD_PORT = savedPort; }
+    assert.equal(fetchImpl.calls.length, 0, "the live port was never tried");
     await assert.rejects(() => spawnViaVsServer({}, { id: "rn-a", token: "" }, { env: { VIBESQUAD_PORT: "1" }, fetchImpl }), (e) => e.status === 403);
     assert.equal(fetchImpl.calls.length, 0, "an incomplete pair sends nothing");
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
@@ -1119,4 +1128,30 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     assert.equal(s.runner.status(fw.id).meta.labels["vs.spawn-configured"], undefined);
     assert.equal(s.runner.status(fw.id).meta.labels["vs.parent"], s.ids.worker);
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+});
+
+test("idea-1214 test-safety: under a test runner an agent shell's own identity (process.env) never turns an injected client's spawn into a VS server hop", async () => {
+  const saved = { id: process.env.VS_AGENT_ID, token: process.env.VS_AGENT_TOKEN, port: process.env.VIBESQUAD_PORT };
+  process.env.VS_AGENT_ID = "rn-shell";
+  process.env.VS_AGENT_TOKEN = "shell-tok";
+  process.env.VIBESQUAD_PORT = "1";
+  try {
+    const posts = [];
+    const viaServer = [];
+    const backend = new RunnerBackend({
+      client: { async requireRunning() {}, async request(method, route) { posts.push(`${method} ${route}`); return method === "POST" ? { id: "rn-x" } : { id: "rn-x", provider: "claude", cwd: ".", status: "idle", meta: {} }; } },
+      hooks: false, buildPrefix: async () => "", whosHere: async () => {},
+      spawnViaServer: async (...a) => { viaServer.push(a); throw new Error("must not delegate"); },
+    });
+    assert.equal(backend.selfAgentCaller(), null);
+    await backend.createAgent({ config: { provider: "claude", cwd: "." }, labels: {} });
+    assert.deepEqual(viaServer, []);
+    assert.ok(posts.includes("POST /agents"), "the injected client got the spawn, as before");
+    // A real client built with the default env does read the agent identity, and then refuses the live port (fail closed).
+    const real = new RunnerBackend({ client: new RunnerClient({ home: clientHome(), fetchImpl: recordingFetch() }), hooks: false, buildPrefix: async () => "", whosHere: async () => {} });
+    assert.deepEqual(real.selfAgentCaller(), { id: "rn-shell", token: "shell-tok" });
+    await assert.rejects(() => real.createAgent({ config: { provider: "claude", cwd: "." }, labels: {} }), (e) => e.code === "VS_SERVER_DOWN");
+  } finally {
+    for (const [k, v] of [["VS_AGENT_ID", saved.id], ["VS_AGENT_TOKEN", saved.token], ["VIBESQUAD_PORT", saved.port]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });

@@ -88,11 +88,13 @@ export async function spawnViaVsServer(body, caller, { env = process.env, fetchI
   const id = String(caller?.id ?? "").trim();
   const token = String(caller?.token ?? "").trim();
   if (!id || !token) throw new RunnerHttpError(403, `403: agent token invalid for ${id || "(no VS_AGENT_ID)"} (an agent spawn needs both VS_AGENT_ID and VS_AGENT_TOKEN; nothing was sent)`);
-  const portVar = String(env?.VIBESQUAD_PORT || process.env.VIBESQUAD_PORT || "").trim();
+  // Under a test runner the process env (an agent shell's VIBESQUAD_PORT) and the default port both name the developer's live
+  // server: a test must pass its own port in an explicit env, else this fails closed and sends nothing.
+  const testRun = underTestRunner();
+  const portVar = String((testRun && env === process.env ? "" : env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
   const url = `http://127.0.0.1:${portVar || 4180}${VS_SERVER_SPAWN_ROUTE}`;
   const down = (why) => Object.assign(new RunnerHttpError(503, `VS server unreachable at ${url} (${why}): an agent spawns only through the VibeSquad server; nothing was spawned. Start or restart VibeSquad, then retry.`), { code: "VS_SERVER_DOWN", unreachable: true });
-  // Under a test runner the default port is the developer's live server: a test must name its own (fail closed, nothing sent).
-  if (!portVar && underTestRunner()) throw down("no VIBESQUAD_PORT under a test runner");
+  if (!portVar && testRun) throw down("no explicit VIBESQUAD_PORT under a test runner");
   let res;
   try {
     res = await fetchImpl(url, {
@@ -1025,8 +1027,10 @@ export class RunnerBackend {
    * process env wins (an agent shell is never admin, X1d); else this client's own default caller.
    */
   selfAgentCaller() {
-    const own = this.rc?.caller !== undefined ? this.rc.caller : agentCallerFromEnv(this.rc?.env ?? process.env);
-    return agentCallerFromEnv(process.env) ?? own ?? null;
+    const own = this.rc?.caller !== undefined ? this.rc.caller : this.rc?.env ? agentCallerFromEnv(this.rc.env) : null;
+    // Under a test runner the process env is the shell the tests were started from (often an agent's): a test's injected
+    // client decides, so a fake client is never bypassed into a live spawn. A real client still reads process.env by default.
+    return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
   }
 
   async createAgent({ config = {}, initialPrompt, prompt, labels = {}, env = {}, caller } = {}) {
@@ -1035,7 +1039,7 @@ export class RunnerBackend {
     const self = this.selfAgentCaller();
     if (self) {
       const body = { config, ...(initialPrompt ? { initialPrompt } : {}), ...(prompt ? { prompt } : {}), labels, env };
-      return this.spawnViaServer(body, caller || self, { env: this.rc?.env ?? process.env });
+      return this.spawnViaServer(body, caller || self, { env: this.rc?.env ?? {} });
     }
     // The VS server spawning for a verified agent (runner-api POST /spawn): it runs the hook here, so it tells the runner
     // with its bearer + the agent's headers (the runner still applies the agent's spawn scope, spawnMetaForAgent).
