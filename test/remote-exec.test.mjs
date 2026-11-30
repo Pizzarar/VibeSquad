@@ -10,16 +10,20 @@ import {
   EXIT_TIMEOUT,
   buildKillPidPsCommand,
   buildPsWrapper,
+  buildShCommand,
   capTail,
   cleanSshEnv,
   encodePowerShell,
   formatMetricLine,
+  isRetryableSshConnectError,
   loadHostMap,
+  maskOutputSecrets,
   maskSecrets,
   maskedCmdHead,
   parseRemoteArgs,
   resolveHost,
   runRemote,
+  sanitizeScratchAgent,
   stripStderrNoise,
 } from "../cli/remote.mjs";
 
@@ -184,9 +188,25 @@ describe("stderr noise stripping", () => {
       '#< CLIXML\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"></Objs>';
     assert.equal(stripStderrNoise(raw), "");
   });
+
+  test("preserves decoded Error lines from CLIXML while stripping XML boilerplate", () => {
+    const raw =
+      '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">' +
+      '<Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing</AV></PR></MS></Obj>' +
+      '<S S="Error">boom &amp; fail_x000D__x000A_</S></Objs>';
+    assert.equal(stripStderrNoise(raw), "boom & fail\r\n");
+  });
 });
 
 describe("output cap and secret masking", () => {
+  test("maskOutputSecrets keeps benign KEY=VAL lines while redacting tokens and secret env vars", () => {
+    const fakeGh = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2";
+    const out = maskOutputSecrets(`SLEEP_PID=12345\nAPI_KEY=secret999\ntok=${fakeGh}\nBearer abc123`);
+    assert.match(out, /SLEEP_PID=12345/);
+    assert.ok(!out.includes("secret999"));
+    assert.ok(!out.includes(fakeGh));
+    assert.ok(!out.includes("abc123"));
+  });
   test("capTail keeps tail and adds truncation notice without splitting UTF-8", () => {
     const big = "é".repeat(200); // 400 bytes
     const res = capTail(big, 50, "stdout");
@@ -518,5 +538,179 @@ describe("runRemote per-host lock (Block 2)", () => {
     rel2();
     assert.equal(await p1, 0);
     assert.equal(await p2, 0);
+  });
+});
+
+describe("SSH connect retry and --scratch (Block 3)", () => {
+  test("isRetryableSshConnectError retries only pre-exec exit 255 connect errors", () => {
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "kex_exchange_identification: read: Connection reset by peer\r\n",
+      }),
+      true,
+    );
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+      }),
+      true,
+    );
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "ssh: connect to host devpc port 22: Connection timed out\r\n",
+      }),
+      true,
+    );
+    // Must NOT retry if command produced stdout (already started)
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "started\n",
+        stderr: "Connection reset by peer\n",
+      }),
+      false,
+    );
+    // Must NOT retry if PowerShell CLIXML appeared (already started)
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "#< CLIXML\nConnection reset by peer\n",
+      }),
+      false,
+    );
+    // Must NOT retry non-255 exit codes
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 1,
+        stdout: "",
+        stderr: "Connection refused\n",
+      }),
+      false,
+    );
+    // Must NOT retry auth/hostkey errors
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "Permission denied (publickey).\n",
+      }),
+      false,
+    );
+    // Must NOT retry on local timeout
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "Connection reset by peer\n",
+        timedOut: true,
+      }),
+      false,
+    );
+  });
+
+  test("runRemote retries ssh connect reset up to 2x and succeeds on 3rd attempt", async () => {
+    const lockDir = path.join(tmpRoot, "locks-retry-ok");
+    let attempts = 0;
+    const stdout = makeWriter();
+    const stderr = makeWriter();
+    const spawnFn = () => {
+      attempts++;
+      if (attempts <= 2) {
+        return makeFakeChild({
+          code: 255,
+          stderr: "kex_exchange_identification: Connection reset by peer\r\n",
+          delayMs: 2,
+        });
+      }
+      return makeFakeChild({ code: 0, stdout: "recovered\r\n", delayMs: 2 });
+    };
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output recovered"]), {
+      spawnFn,
+      env: {},
+      stdout,
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(code, 0);
+    assert.equal(attempts, 3);
+    assert.equal(stdout.text, "recovered\r\n");
+    assert.equal(stderr.text, "");
+  });
+
+  test("runRemote stops after 2 retries (3 total attempts) and returns 255", async () => {
+    const lockDir = path.join(tmpRoot, "locks-retry-fail");
+    let attempts = 0;
+    const stderr = makeWriter();
+    const spawnFn = () => {
+      attempts++;
+      return makeFakeChild({
+        code: 255,
+        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        delayMs: 2,
+      });
+    };
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output hi"]), {
+      spawnFn,
+      env: {},
+      stdout: makeWriter(),
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(code, 255);
+    assert.equal(attempts, 3);
+    assert.match(stderr.text, /Connection refused/);
+  });
+
+  test("runRemote never retries a command that already started", async () => {
+    const lockDir = path.join(tmpRoot, "locks-no-retry");
+    let attempts = 0;
+    const spawnFn = () => {
+      attempts++;
+      return makeFakeChild({
+        code: 255,
+        stdout: "partial output",
+        stderr: "Connection reset by peer\r\n",
+        delayMs: 2,
+      });
+    };
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output partial"]), {
+      spawnFn,
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(code, 255);
+    assert.equal(attempts, 1);
+  });
+
+  test("sanitizeScratchAgent and --scratch wrapper in PS and --sh modes", () => {
+    assert.equal(sanitizeScratchAgent("rn-abc123"), "rn-abc123");
+    assert.equal(sanitizeScratchAgent("../evil/path"), "evil-path");
+    assert.equal(sanitizeScratchAgent(""), "owner");
+    assert.equal(sanitizeScratchAgent(".."), "owner");
+
+    const ps = buildPsWrapper("Get-Location", { pidFileName: "p.pid", scratch: true, agentId: "rn-abc123" });
+    assert.match(ps, /vs-scratch/);
+    assert.match(ps, /rn-abc123/);
+    assert.match(ps, /\.last-prune/);
+    assert.match(ps, /AddDays\(-7\)/);
+    assert.match(ps, /Set-Location -LiteralPath \$__vsScratchDir/);
+
+    const sh = buildShCommand("cd", { scratch: true, agentId: "rn-abc123" });
+    assert.equal(sh, 'if not exist "%USERPROFILE%\\vs-scratch\\rn-abc123" mkdir "%USERPROFILE%\\vs-scratch\\rn-abc123" && cd /d "%USERPROFILE%\\vs-scratch\\rn-abc123" && cd');
   });
 });

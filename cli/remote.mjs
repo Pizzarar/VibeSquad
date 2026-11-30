@@ -2,6 +2,7 @@
 // Block 1: core exec (host map, PS EncodedCommand + CLIXML/PQ-warning stripping, --sh raw mode,
 //          tail-capped stdout/stderr, token masking, --timeout remote process tree kill, metric line).
 // Block 2: per-host lock via cli/slot-pool.mjs pool `remote-<host>` (fail-fast exit 75, --wait <s>, --status).
+// Block 3: SSH connect-only retry (2x with backoff) + --scratch dir with weekly 7-day prune.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -20,9 +21,14 @@ export const DEFAULT_HOSTS = Object.freeze({
 
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const DEFAULT_MAX_BYTES = 65_536;
+export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
 export const EXIT_GUI_HELD = 64;
 export const EXIT_BUSY = 75;
 export const EXIT_TIMEOUT = 124;
+
+const CLIXML_DETECT_RE = /#<\s*CLIXML|<Objs\b[^>]*schemas\.microsoft\.com\/powershell/i;
+const SSH_CONNECT_RETRY_RE =
+  /(?:Connection reset by peer|Connection reset|kex_exchange_identification|ssh_exchange_identification|Connection refused|Connection timed out|Operation timed out|Banner exchange|No route to host|Network is unreachable|Could not resolve hostname|Connection closed by remote host)/i;
 
 const HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
@@ -281,22 +287,78 @@ export function encodePowerShell(script) {
   return Buffer.from(String(script ?? ""), "utf16le").toString("base64");
 }
 
+/** Sanitizes an agent id into a safe single directory name under %USERPROFILE%\vs-scratch\. */
+export function sanitizeScratchAgent(agentId) {
+  const cleaned = String(agentId ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 64);
+  if (!cleaned) return "owner";
+  return cleaned;
+}
+
 /**
  * Wraps a PowerShell command so it records $PID in %TEMP%\<pidFileName> and cleans it up on exit.
+ * When `scratch` is true, creates and cds into %USERPROFILE%\vs-scratch\<agentId>\ and
+ * opportunistically prunes scratch dirs older than 7 days at most once per week (via .last-prune).
  * `exit N` inside `try` still executes `finally` and propagates exit code N.
  */
-export function buildPsWrapper(cmd, { pidFileName } = {}) {
+export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null } = {}) {
   const safePidFile = String(pidFileName || `vs-remote-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
-  return [
+  const lines = [
     "$ProgressPreference = 'SilentlyContinue'",
     `$__vsPidFile = Join-Path $env:TEMP '${safePidFile}'`,
     "Set-Content -LiteralPath $__vsPidFile -Value $PID -Encoding Ascii -NoNewline",
+  ];
+  if (scratch) {
+    const safeAgent = sanitizeScratchAgent(agentId);
+    lines.push(
+      "$__vsScratchRoot = Join-Path $env:USERPROFILE 'vs-scratch'",
+      `$__vsScratchDir = Join-Path $__vsScratchRoot '${safeAgent}'`,
+      "New-Item -ItemType Directory -Force -Path $__vsScratchDir | Out-Null",
+      "try {",
+      "  (Get-Item -LiteralPath $__vsScratchDir).LastWriteTimeUtc = (Get-Date).ToUniversalTime()",
+      "  $__vsStamp = Join-Path $__vsScratchRoot '.last-prune'",
+      "  $__vsCutoff = (Get-Date).ToUniversalTime().AddDays(-7)",
+      "  $__vsDue = (-not (Test-Path -LiteralPath $__vsStamp)) -or ((Get-Item -LiteralPath $__vsStamp).LastWriteTimeUtc -lt $__vsCutoff)",
+      "  if ($__vsDue) {",
+      "    Set-Content -LiteralPath $__vsStamp -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding Ascii -NoNewline",
+      "    Get-ChildItem -LiteralPath $__vsScratchRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $__vsScratchDir -and $_.LastWriteTimeUtc -lt $__vsCutoff } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue",
+      "  }",
+      "} catch {}",
+      "Set-Location -LiteralPath $__vsScratchDir",
+    );
+  }
+  lines.push(
     "try {",
     String(cmd ?? ""),
     "} finally {",
     "  Remove-Item -LiteralPath $__vsPidFile -Force -ErrorAction SilentlyContinue",
     "}",
-  ].join("\n");
+  );
+  return lines.join("\n");
+}
+
+/** Builds the raw shell command for --sh mode (adding mkdir/cd when --scratch is set). */
+export function buildShCommand(cmd, { scratch = false, agentId = null } = {}) {
+  const raw = String(cmd ?? "");
+  if (!scratch) return raw;
+  const safeAgent = sanitizeScratchAgent(agentId);
+  const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
+  return `if not exist "${dir}" mkdir "${dir}" && cd /d "${dir}" && ${raw}`;
+}
+
+/**
+ * Classifies whether a failed SSH call failed during connect BEFORE the remote command started.
+ * Only retries exit 255 with no stdout, no PowerShell CLIXML, not timed out, and a known connect error.
+ */
+export function isRetryableSshConnectError({ exitCode, stdout = "", stderr = "", timedOut = false } = {}) {
+  if (timedOut || exitCode !== 255) return false;
+  if (String(stdout).length > 0) return false;
+  const errText = String(stderr);
+  if (CLIXML_DETECT_RE.test(errText)) return false;
+  return SSH_CONNECT_RETRY_RE.test(errText);
 }
 
 /** Builds a PowerShell -EncodedCommand one-liner that kills the PID recorded in %TEMP%\<pidFileName>. */
@@ -313,16 +375,40 @@ export function buildKillPidPsCommand(pidFileName) {
   return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(script)}`;
 }
 
+function decodeClixmlText(raw) {
+  return String(raw ?? "")
+    .replace(/_x([0-9A-Fa-f]{4})_/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function extractClixmlMessages(objsBlock) {
+  const parts = [];
+  const re = /<S\s+S="(?:Error|Warning)">([\s\S]*?)<\/S>/gi;
+  let m;
+  while ((m = re.exec(objsBlock)) !== null) {
+    const decoded = decodeClixmlText(m[1]);
+    if (decoded) parts.push(decoded);
+  }
+  return parts.join("");
+}
+
 /**
- * Strips Windows PowerShell CLIXML blocks and OpenSSH post-quantum key exchange warnings from stderr.
+ * Strips Windows PowerShell CLIXML boilerplate/progress noise and OpenSSH post-quantum
+ * key exchange warnings from stderr, while preserving decoded Error/Warning lines.
  */
 export function stripStderrNoise(text) {
   let s = String(text ?? "");
   if (!s) return "";
-  // Strip #< CLIXML followed by <Objs ...>...</Objs>
-  s = s.replace(/#<\s*CLIXML\r?\n?<Objs\b[\s\S]*?<\/Objs>\r?\n?/gi, "");
+  // Strip #< CLIXML followed by <Objs ...>...</Objs>, keeping any decoded Error/Warning strings
+  s = s.replace(/#<\s*CLIXML\r?\n?(<Objs\b[\s\S]*?<\/Objs>)\r?\n?/gi, (_m, block) => extractClixmlMessages(block));
   // Strip any standalone PowerShell CLIXML <Objs ...>...</Objs> or bare #< CLIXML marker
-  s = s.replace(/<Objs\b[^>]*schemas\.microsoft\.com\/powershell[^>]*>[\s\S]*?<\/Objs>\r?\n?/gi, "");
+  s = s.replace(/(<Objs\b[^>]*schemas\.microsoft\.com\/powershell[^>]*>[\s\S]*?<\/Objs>)\r?\n?/gi, (_m, block) =>
+    extractClixmlMessages(block),
+  );
   s = s.replace(/^#<\s*CLIXML\r?\n?/gm, "");
   // Strip OpenSSH post-quantum warning banner lines
   s = s.replace(/^\*\* WARNING: connection is not using a post-quantum[^\r\n]*(?:\r?\n|$)/gm, "");
@@ -333,15 +419,31 @@ export function stripStderrNoise(text) {
 
 const TOKEN_PATTERNS = [
   /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g,
+  /\b(Bearer\s+)([^\s"';|&]+)/gi,
   /\b(Basic\s+)[A-Za-z0-9+/=]{12,}/gi,
+  /(^|[\s"'(=,;])(--[\w-]*(?:token|key|secret|password))(\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s"';|&]+)/gi,
+  /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY)\s*=\s*)("[^"]*"|'[^']*'|[^\s"';|&]+)/gi,
 ];
 
-/** Redacts command/output secrets using the repo's redactCmdSecrets plus common token patterns. */
+/** Redacts command lines (reuses redactCmdSecrets + token patterns) for logs/status. */
 export function maskSecrets(text) {
   let s = redactCmdSecrets(String(text ?? ""));
   if (!s) return "";
   s = s.replace(TOKEN_PATTERNS[0], "[REDACTED]");
+  s = s.replace(TOKEN_PATTERNS[2], "$1[REDACTED]");
+  s = s.replace(TOKEN_PATTERNS[4], "$1[REDACTED]");
+  return s;
+}
+
+/** Redacts secret/token patterns from stdout/stderr without clobbering benign KEY=VAL output lines. */
+export function maskOutputSecrets(text) {
+  let s = String(text ?? "");
+  if (!s) return "";
+  s = s.replace(TOKEN_PATTERNS[0], "[REDACTED]");
   s = s.replace(TOKEN_PATTERNS[1], "$1[REDACTED]");
+  s = s.replace(TOKEN_PATTERNS[2], "$1[REDACTED]");
+  s = s.replace(TOKEN_PATTERNS[3], "$1$2$3[REDACTED]");
+  s = s.replace(TOKEN_PATTERNS[4], "$1[REDACTED]");
   return s;
 }
 
@@ -549,6 +651,7 @@ export async function runRemote(
     configPath,
     lockDir,
     pollMs,
+    retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
     logMetric,
     now = () => Date.now(),
   } = {},
@@ -644,28 +747,34 @@ export async function runRemote(
     const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
     const remoteCmd =
       mode === "ps"
-        ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName }))}`
-        : opts.cmd;
+        ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId }))}`
+        : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId });
 
     let res;
     try {
-      res = await runSshOnce({
-        sshHost: hostCfg.sshHost,
-        remoteCmd,
-        timeoutMs: Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000),
-        pidFileName,
-        mode,
-        spawnFn,
-        env,
-      });
+      const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
+      for (let attempt = 0; ; attempt++) {
+        res = await runSshOnce({
+          sshHost: hostCfg.sshHost,
+          remoteCmd,
+          timeoutMs: Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000),
+          pidFileName,
+          mode,
+          spawnFn,
+          env,
+        });
+        if (attempt >= delays.length || !isRetryableSshConnectError(res)) break;
+        const waitMs = Math.max(0, Number(delays[attempt]) || 0);
+        if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+      }
     } finally {
       clearInterval(beat);
     }
 
     const secs = Math.max(0, (now() - startedMs) / 1000);
-    const cleanOut = capTail(maskSecrets(res.stdout), maxBytes, "stdout").text;
+    const cleanOut = capTail(maskOutputSecrets(res.stdout), maxBytes, "stdout").text;
     const strippedErr = stripStderrNoise(res.stderr);
-    const cleanErr = capTail(maskSecrets(strippedErr), maxBytes, "stderr").text;
+    const cleanErr = capTail(maskOutputSecrets(strippedErr), maxBytes, "stderr").text;
 
     if (cleanOut) stdout.write(cleanOut);
     if (cleanErr) stderr.write(cleanErr);
