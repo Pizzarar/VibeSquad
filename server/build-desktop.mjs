@@ -3,12 +3,13 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync,
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import path, { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { packagedStamp } from "./stale-runtime.mjs";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "./secrets.mjs";
 import { hostPathHits, hostPathPrefixes, rustRemapChildEnv } from "./rust-path-remap.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
-const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === resolve(import.meta.filename);
+const isMain = isMainModule();
 
 if (isMain) {
   const require = createRequire(import.meta.url);
@@ -84,7 +85,7 @@ if (isMain) {
   mkdirSync(join(runtimeDir, "node_modules"), { recursive: true });
   copyFileSync(process.execPath, join(runtimeDir, process.platform === "win32" ? "node.exe" : "node"));
   const npmSrc = join(dirname(process.execPath), "node_modules", "npm");
-  if (!existsSync(join(npmSrc, "bin", "npm-cli.js"))) throw new Error(`Node's bundled npm not found at ${npmSrc}`);
+  if (!existsSync(join(npmSrc, "bin", "npm-cli.js"))) throw new Error(`Node's bundled npm not found at ${displayBuildPath(npmSrc)}`);
   cpSync(npmSrc, join(runtimeDir, "node_modules", "npm"), { recursive: true });
   for (const entry of ["dist", "public", "server", "cli", "runner"]) cpSync(join(rootDir, entry), join(runtimeDir, entry), { recursive: true });
   mkdirSync(join(runtimeDir, "docs", "profiles"), { recursive: true });
@@ -174,6 +175,21 @@ if (isMain) {
   const sizeMb = (statSync(destInstaller).size / (1024 * 1024)).toFixed(2);
   if (existsSync(licenseFile)) copyFileSync(licenseFile, join(distDesktopDir, "THIRD-PARTY-LICENSES.txt"));
   console.log(formatCopiedInstallerLog(srcInstaller, destInstaller, sizeMb));
+}
+
+/** True when `argv1` refers to `metaUrl` even across symlinks, junctions, or relative paths. */
+export function isMainModule(argv1 = process.argv[1], metaUrl = import.meta.url, { platform = process.platform } = {}) {
+  if (!argv1) return false;
+  const canon = (p) => {
+    let resolved;
+    try {
+      resolved = realpathSync(p);
+    } catch {
+      resolved = resolve(p);
+    }
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return canon(argv1) === canon(fileURLToPath(metaUrl));
 }
 
 /** Format a path for build logs: repo-relative (forward slashes) when inside root, otherwise basename only (never an absolute host path). */

@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
 import {
   displayBuildPath,
   formatCopiedInstallerLog,
   formatPinnedCaLog,
   formatSigningKeyLog,
+  isMainModule,
   killTargetVibeSquadProcesses,
   listTargetVibeSquadPids,
   selectTargetVibeSquadPids,
@@ -106,44 +110,87 @@ describe("build-desktop.mjs path logging (idea-1240: no absolute host paths in l
     const logLines = src.split("\n").filter((l) => /console\.(log|warn|error)\(/.test(l));
     assert.ok(logLines.length >= 10, "expected console.log lines in build-desktop.mjs");
     for (const line of logLines) {
-      assert.doesNotMatch(line, /\$\{(srcCa|destCa|signingKeyPath|srcInstaller|destInstaller|nsisDir|rootDir|certsDir|runtimeDir|distDesktopDir)\}/, `raw path logged: ${line.trim()}`);
+      assert.doesNotMatch(
+        line,
+        /\$\{[^}]*(?:Path|Dir|Ca|Installer|Src|File|Exe|Root|homedir|tlsDir|(?<!\.)\b(?:join|resolve)\()[^}]*\}/,
+        `raw path expression logged: ${line.trim()}`,
+      );
     }
     assert.match(src, /console\.log\(formatPinnedCaLog\(srcCa, destCa\)\)/);
     assert.match(src, /console\.log\(formatSigningKeyLog\(signingKeyPath\)\)/);
     assert.match(src, /console\.log\(formatCopiedInstallerLog\(srcInstaller, destInstaller, sizeMb\)\)/);
+    assert.match(src, /Node's bundled npm not found at \$\{displayBuildPath\(npmSrc\)\}/);
   });
 
   test("log capture harness: emitted CA, signing-key, and installer copy log lines contain 0 absolute paths", () => {
     const absPathRe = /(?:[A-Za-z]:[\\/]|\\\\|(?:^|\s)\/(?:home|Users|tmp|var|etc|opt|mnt)\b|tester)/i;
     const winRoot = "C:\\Users\\tester\\projects\\VibeSquad";
     const posixRoot = "/home/tester/projects/VibeSquad";
-    const captured = [
-      formatPinnedCaLog("C:\\Users\\tester\\.vibesquad\\tls\\ca.crt", `${winRoot}\\src-tauri\\certs\\vibesquad-ca.crt`, winRoot, { platform: "win32" }),
-      formatSigningKeyLog("C:\\Users\\tester\\.tauri\\vibesquad-updater.key", winRoot, { platform: "win32" }),
-      formatSigningKeyLog("D:\\vault\\vibesquad-updater.key", winRoot, { platform: "win32" }),
-      formatCopiedInstallerLog(
-        `${winRoot}\\src-tauri\\target\\release\\bundle\\nsis\\VibeSquad_0.4.0_x64-setup.exe`,
-        `${winRoot}\\dist-desktop\\VibeSquad-setup.exe`,
-        "33.82",
-        winRoot,
-        { platform: "win32" },
-      ),
-      formatPinnedCaLog("/home/tester/.vibesquad/tls/ca.crt", `${posixRoot}/src-tauri/certs/vibesquad-ca.crt`, posixRoot, { platform: "linux" }),
-      formatSigningKeyLog("/home/tester/.tauri/vibesquad-updater.key", posixRoot, { platform: "linux" }),
-      formatCopiedInstallerLog(
-        `${posixRoot}/src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe`,
-        `${posixRoot}/dist-desktop/VibeSquad-setup.exe`,
-        "33.82",
-        posixRoot,
-        { platform: "linux" },
-      ),
-    ];
+    const captured = [];
+    const origLog = console.log;
+    console.log = (...args) => captured.push(args.join(" "));
+    try {
+      console.log(formatPinnedCaLog("C:\\Users\\tester\\.vibesquad\\tls\\ca.crt", `${winRoot}\\src-tauri\\certs\\vibesquad-ca.crt`, winRoot, { platform: "win32" }));
+      console.log(formatSigningKeyLog("C:\\Users\\tester\\.tauri\\vibesquad-updater.key", winRoot, { platform: "win32" }));
+      console.log(formatSigningKeyLog("D:\\vault\\vibesquad-updater.key", winRoot, { platform: "win32" }));
+      console.log(
+        formatCopiedInstallerLog(
+          `${winRoot}\\src-tauri\\target\\release\\bundle\\nsis\\VibeSquad_0.4.0_x64-setup.exe`,
+          `${winRoot}\\dist-desktop\\VibeSquad-setup.exe`,
+          "33.82",
+          winRoot,
+          { platform: "win32" },
+        ),
+      );
+      console.log(formatPinnedCaLog("/home/tester/.vibesquad/tls/ca.crt", `${posixRoot}/src-tauri/certs/vibesquad-ca.crt`, posixRoot, { platform: "linux" }));
+      console.log(formatSigningKeyLog("/home/tester/.tauri/vibesquad-updater.key", posixRoot, { platform: "linux" }));
+      console.log(
+        formatCopiedInstallerLog(
+          `${posixRoot}/src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe`,
+          `${posixRoot}/dist-desktop/VibeSquad-setup.exe`,
+          "33.82",
+          posixRoot,
+          { platform: "linux" },
+        ),
+      );
+    } finally {
+      console.log = origLog;
+    }
     assert.equal(captured.length, 7);
     const hits = captured.filter((line) => absPathRe.test(line));
     assert.deepEqual(hits, []);
     assert.equal(captured[0], "[build:desktop] 0/3 Synced pinned Root CA ca.crt -> src-tauri/certs/vibesquad-ca.crt");
     assert.equal(captured[1], "[build:desktop] Using Tauri updater signing key vibesquad-updater.key");
     assert.equal(captured[3], "[build:desktop] 4/4 Copied src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe -> dist-desktop/VibeSquad-setup.exe (33.82 MB)");
+  });
+
+  test("isMainModule: resolves symlinks/junctions so a symlinked invocation executes instead of exiting silently", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "vs-build-desktop-symlink-"));
+    try {
+      const repoRoot = join(import.meta.dirname, "..");
+      const realBuildDesktop = join(repoRoot, "server", "build-desktop.mjs");
+      const linkRepo = join(tmp, "repo-link");
+      symlinkSync(repoRoot, linkRepo, process.platform === "win32" ? "junction" : "dir");
+      const linkedBuildDesktop = join(linkRepo, "server", "build-desktop.mjs");
+      assert.equal(isMainModule(linkedBuildDesktop, pathToFileURL(realBuildDesktop).href), true);
+      assert.equal(isMainModule(join(repoRoot, "server", "secrets.mjs"), pathToFileURL(realBuildDesktop).href), false);
+      assert.equal(isMainModule(undefined, pathToFileURL(realBuildDesktop).href), false);
+
+      // Run a real child Node process via a symlinked directory path to confirm process.argv[1] matches import.meta.url
+      const realProbeDir = join(tmp, "real-probe");
+      const linkProbeDir = join(tmp, "link-probe");
+      mkdirSync(realProbeDir, { recursive: true });
+      const probePath = join(realProbeDir, "probe.mjs");
+      writeFileSync(
+        probePath,
+        `import { isMainModule } from ${JSON.stringify(pathToFileURL(realBuildDesktop).href)};\nconsole.log(JSON.stringify({ isMain: isMainModule(process.argv[1], import.meta.url) }));\n`,
+      );
+      symlinkSync(realProbeDir, linkProbeDir, process.platform === "win32" ? "junction" : "dir");
+      const out = execFileSync(process.execPath, [join(linkProbeDir, "probe.mjs")], { encoding: "utf8" }).trim();
+      assert.deepEqual(JSON.parse(out), { isMain: true });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 
