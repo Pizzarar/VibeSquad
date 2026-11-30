@@ -5,7 +5,7 @@
 // Block 3: SSH connect-only retry (2x with backoff) + --scratch dir with weekly 7-day prune.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redactCmdSecrets } from "../runner/health-diag.mjs";
@@ -22,7 +22,11 @@ export const DEFAULT_HOSTS = Object.freeze({
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const DEFAULT_MAX_BYTES = 65_536;
 export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
-export const MAX_WIN_CMD_LEN = 8191;
+// Windows cmd.exe limit is 8191 chars; leave ~91 chars of margin for sshd's `cmd.exe /c ` prefix.
+export const MAX_WIN_CMD_LEN = 8100;
+export const SCRATCH_PRUNE_MAX_ENTRIES = 10_000;
+export const SCRATCH_PRUNE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SCRATCH_PRUNE_TIMEOUT_MS = 60_000;
 export const EXIT_GUI_HELD = 64;
 export const EXIT_BUSY = 75;
 export const EXIT_TIMEOUT = 124;
@@ -327,55 +331,56 @@ export function sanitizeScratchAgent(agentId) {
   return cleaned;
 }
 
+/** Generates a unique per-invocation start marker emitted by the remote wrapper before running user code. */
+export function makeStartMarker() {
+  return `__VS_REMOTE_START_${randomBytes(8).toString("hex")}__`;
+}
+
+function sanitizeMarker(marker) {
+  return String(marker ?? "").replace(/[^A-Za-z0-9._-]/g, "");
+}
+
+/** Returns true if `stderr` contains the standalone start marker line (proving the remote wrapper started). */
+export function hasStartMarker(stderr, marker) {
+  const safe = sanitizeMarker(marker);
+  if (!safe) return false;
+  const escaped = safe.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^[ \\t]*${escaped}[ \\t]*\\r?$`, "m").test(String(stderr ?? ""));
+}
+
+/** Strips the standalone start marker line from `stderr` before displaying it to the caller. */
+export function stripStartMarker(stderr, marker) {
+  const s = String(stderr ?? "");
+  const safe = sanitizeMarker(marker);
+  if (!safe || !s) return s;
+  const escaped = safe.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return s.replace(new RegExp(`^[ \\t]*${escaped}[ \\t]*(?:\\r?\\n|$)`, "gm"), "");
+}
+
 /**
  * Wraps a PowerShell command so it records $PID in %TEMP%\<pidFileName> and cleans it up on exit.
- * When `scratch` is true, creates and cds into %USERPROFILE%\vs-scratch\<agentId>\ and
- * opportunistically prunes scratch dirs older than 7 days at most once per week (via .last-prune).
+ * When `startMarker` is set, writes it to stderr before running user code so retry classification can
+ * distinguish an outer SSH connect failure from a started command exiting 255.
+ * When `scratch` is true, creates, touches, and cds into %USERPROFILE%\vs-scratch\<agentId>\.
+ * Weekly pruning runs in a separate best-effort SSH invocation (`buildScratchPrunePsCommand`) so
+ * the per-call wrapper stays compact.
  * `exit N` inside `try` still executes `finally` and propagates exit code N.
  */
-export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null } = {}) {
+export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null, startMarker = null } = {}) {
   const safePidFile = String(pidFileName || `vs-remote-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
+  const safeMarker = sanitizeMarker(startMarker);
   const lines = [
     "$ProgressPreference = 'SilentlyContinue'",
+    ...(safeMarker ? [`[Console]::Error.WriteLine('${safeMarker}')`] : []),
     `$__vsPidFile = Join-Path $env:TEMP '${safePidFile}'`,
     "Set-Content -LiteralPath $__vsPidFile -Value $PID -Encoding Ascii -NoNewline",
   ];
   if (scratch) {
     const safeAgent = sanitizeScratchAgent(agentId);
     lines.push(
-      "$__vsScratchRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'vs-scratch')).TrimEnd('\\')",
-      `$__vsScratchDir = Join-Path $__vsScratchRoot '${safeAgent}'`,
+      `$__vsScratchDir = Join-Path (Join-Path $env:USERPROFILE 'vs-scratch') '${safeAgent}'`,
       "New-Item -ItemType Directory -Force -Path $__vsScratchDir | Out-Null",
-      "try {",
-      "  (Get-Item -LiteralPath $__vsScratchDir).LastWriteTimeUtc = (Get-Date).ToUniversalTime()",
-      "  $__vsStamp = Join-Path $__vsScratchRoot '.last-prune'",
-      "  $__vsCutoff = (Get-Date).ToUniversalTime().AddDays(-7)",
-      "  $__vsDue = (-not (Test-Path -LiteralPath $__vsStamp)) -or ((Get-Item -LiteralPath $__vsStamp).LastWriteTimeUtc -lt $__vsCutoff)",
-      "  if ($__vsDue) {",
-      "    Set-Content -LiteralPath $__vsStamp -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding Ascii -NoNewline",
-      "    $__vsPrefix = $__vsScratchRoot + '\\'",
-      "    foreach ($__vsD in (Get-ChildItem -LiteralPath $__vsScratchRoot -Directory -ErrorAction SilentlyContinue)) {",
-      "      if ($__vsD.FullName -eq $__vsScratchDir -or $__vsD.LastWriteTimeUtc -ge $__vsCutoff) { continue }",
-      "      $__vsFull = [System.IO.Path]::GetFullPath($__vsD.FullName)",
-      "      if (-not $__vsFull.StartsWith($__vsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }",
-      "      if (($__vsD.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
-      "        [System.IO.Directory]::Delete($__vsFull, $false)",
-      "        continue",
-      "      }",
-      "      $__vsQ = New-Object System.Collections.Generic.Queue[string]",
-      "      $__vsQ.Enqueue($__vsFull)",
-      "      while ($__vsQ.Count -gt 0) {",
-      "        $__vsCur = $__vsQ.Dequeue()",
-      "        foreach ($__vsSub in ([System.IO.Directory]::GetDirectories($__vsCur))) {",
-      "          if (([System.IO.File]::GetAttributes($__vsSub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
-      "            [System.IO.Directory]::Delete($__vsSub, $false)",
-      "          } else { $__vsQ.Enqueue($__vsSub) }",
-      "        }",
-      "      }",
-      "      & cmd.exe /c rd /s /q \"$__vsFull\" 2>$null | Out-Null",
-      "    }",
-      "  }",
-      "} catch {}",
+      "try { (Get-Item -LiteralPath $__vsScratchDir).LastWriteTimeUtc = (Get-Date).ToUniversalTime() } catch {}",
       "Set-Location -LiteralPath $__vsScratchDir",
     );
   }
@@ -389,22 +394,127 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
   return lines.join("\n");
 }
 
-/** Builds the raw shell command for --sh mode (adding mkdir/cd when --scratch is set). */
-export function buildShCommand(cmd, { scratch = false, agentId = null } = {}) {
-  const raw = String(cmd ?? "");
-  if (!scratch) return raw;
+/**
+ * Builds the standalone PowerShell script for weekly scratch pruning.
+ * Checks remote `.last-prune`, skips the active agent's dir and any dir with a file/subdir
+ * modified within 7 days (bounded BFS walk, never following reparse points), unlinks nested
+ * reparse points only after confirming staleness, then removes stale dirs via `cmd.exe /c rd /s /q`.
+ */
+export function buildScratchPrunePsScript({ pidFileName, agentId = null } = {}) {
+  const safePidFile = String(pidFileName || `vs-remote-prune-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
   const safeAgent = sanitizeScratchAgent(agentId);
-  const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
-  return `(if not exist "${dir}" mkdir "${dir}") & cd /d "${dir}" && ${raw}`;
+  return [
+    "$ProgressPreference = 'SilentlyContinue'",
+    `$__vsPidFile = Join-Path $env:TEMP '${safePidFile}'`,
+    "Set-Content -LiteralPath $__vsPidFile -Value $PID -Encoding Ascii -NoNewline",
+    "try {",
+    "  $__vsScratchRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'vs-scratch')).TrimEnd('\\')",
+    "  if (-not (Test-Path -LiteralPath $__vsScratchRoot)) { exit 0 }",
+    `  $__vsScratchDir = Join-Path $__vsScratchRoot '${safeAgent}'`,
+    "  $__vsStamp = Join-Path $__vsScratchRoot '.last-prune'",
+    "  $__vsCutoff = (Get-Date).ToUniversalTime().AddDays(-7)",
+    "  $__vsDue = (-not (Test-Path -LiteralPath $__vsStamp)) -or ((Get-Item -LiteralPath $__vsStamp).LastWriteTimeUtc -lt $__vsCutoff)",
+    "  if ($__vsDue) {",
+    "    Set-Content -LiteralPath $__vsStamp -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding Ascii -NoNewline",
+    "    $__vsPrefix = $__vsScratchRoot + '\\'",
+    "    foreach ($__vsD in (Get-ChildItem -LiteralPath $__vsScratchRoot -Directory -ErrorAction SilentlyContinue)) {",
+    "      if ($__vsD.FullName -eq $__vsScratchDir -or $__vsD.LastWriteTimeUtc -ge $__vsCutoff) { continue }",
+    "      $__vsFull = [System.IO.Path]::GetFullPath($__vsD.FullName)",
+    "      if (-not $__vsFull.StartsWith($__vsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }",
+    "      if (($__vsD.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
+    "        [System.IO.Directory]::Delete($__vsFull, $false)",
+    "        continue",
+    "      }",
+    "      try {",
+    "        $__vsRecent = $false",
+    "        $__vsSeen = 0",
+    "        $__vsLinks = New-Object System.Collections.Generic.List[string]",
+    "        $__vsQ = New-Object System.Collections.Generic.Queue[string]",
+    "        $__vsQ.Enqueue($__vsFull)",
+    "        while ($__vsQ.Count -gt 0 -and -not $__vsRecent) {",
+    "          $__vsCur = $__vsQ.Dequeue()",
+    "          foreach ($__vsF in ([System.IO.Directory]::GetFiles($__vsCur))) {",
+    `            $__vsSeen++; if ($__vsSeen -gt ${SCRATCH_PRUNE_MAX_ENTRIES} -or [System.IO.File]::GetLastWriteTimeUtc($__vsF) -ge $__vsCutoff) { $__vsRecent = $true; break }`,
+    "          }",
+    "          if ($__vsRecent) { break }",
+    "          foreach ($__vsSub in ([System.IO.Directory]::GetDirectories($__vsCur))) {",
+    `            $__vsSeen++; if ($__vsSeen -gt ${SCRATCH_PRUNE_MAX_ENTRIES} -or [System.IO.Directory]::GetLastWriteTimeUtc($__vsSub) -ge $__vsCutoff) { $__vsRecent = $true; break }`,
+    "            if (([System.IO.File]::GetAttributes($__vsSub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $__vsLinks.Add($__vsSub) }",
+    "            else { $__vsQ.Enqueue($__vsSub) }",
+    "          }",
+    "        }",
+    "        if ($__vsRecent) { continue }",
+    "        foreach ($__vsL in $__vsLinks) { [System.IO.Directory]::Delete($__vsL, $false) }",
+    "        & cmd.exe /c rd /s /q \"$__vsFull\" 2>$null | Out-Null",
+    "      } catch {}",
+    "    }",
+    "  }",
+    "} catch {} finally {",
+    "  Remove-Item -LiteralPath $__vsPidFile -Force -ErrorAction SilentlyContinue",
+    "}",
+  ].join("\n");
+}
+
+/** Encodes the standalone weekly scratch-prune script as a `powershell -EncodedCommand` invocation. */
+export function buildScratchPrunePsCommand(opts = {}) {
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildScratchPrunePsScript(opts))}`;
+}
+
+/** Local forge-side stamp path for gating weekly scratch prune per remote host. */
+export function scratchPruneStampPath(hostName, { env = process.env, pruneStateDir, lockDir } = {}) {
+  const slug = String(hostName ?? "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "default";
+  const baseDir =
+    pruneStateDir ??
+    lockDir ??
+    path.join(env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"), "state");
+  return path.join(baseDir, `remote-prune-${slug}.stamp`);
+}
+
+/** Returns true if the local per-host scratch prune stamp is missing, unreadable, or >= intervalMs old. */
+export function isScratchPruneDue(stampPath, nowMs = Date.now(), intervalMs = SCRATCH_PRUNE_INTERVAL_MS) {
+  try {
+    if (!existsSync(stampPath)) return true;
+    const raw = readFileSync(stampPath, "utf8").trim();
+    const ts = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
+    if (!Number.isFinite(ts)) return true;
+    return nowMs - ts >= intervalMs;
+  } catch {
+    return true;
+  }
+}
+
+function recordScratchPruneStamp(stampPath, nowMs = Date.now()) {
+  try {
+    mkdirSync(path.dirname(stampPath), { recursive: true });
+    writeFileSync(stampPath, new Date(nowMs).toISOString() + "\n", "utf8");
+  } catch {
+    // Best-effort local stamp write.
+  }
+}
+
+/** Builds the raw shell command for --sh mode (adding start marker and optional mkdir/cd when --scratch is set). */
+export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null } = {}) {
+  const raw = String(cmd ?? "");
+  const safeMarker = sanitizeMarker(startMarker);
+  let body = raw;
+  if (scratch) {
+    const safeAgent = sanitizeScratchAgent(agentId);
+    const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
+    body = `(if not exist "${dir}" mkdir "${dir}") & cd /d "${dir}" && ${raw}`;
+  }
+  if (!safeMarker) return body;
+  return `(echo ${safeMarker})>&2 & ${body}`;
 }
 
 /**
  * Classifies whether a failed SSH call failed during connect BEFORE the remote command started.
- * Requires exit 255, not timed out, empty stdout, no PowerShell CLIXML, every non-empty stderr line
- * to be an anchored OpenSSH client line, and at least one anchored connect-failure line.
+ * Requires exit 255, not timed out, startMarker (if provided) absent from stderr, empty stdout,
+ * no PowerShell CLIXML, every non-empty stderr line to be an anchored OpenSSH client line, and
+ * at least one anchored connect-failure line.
  */
-export function isRetryableSshConnectError({ exitCode, stdout = "", stderr = "", timedOut = false } = {}) {
+export function isRetryableSshConnectError({ exitCode, stdout = "", stderr = "", timedOut = false, startMarker = null } = {}) {
   if (timedOut || exitCode !== 255) return false;
+  if (startMarker && hasStartMarker(stderr, startMarker)) return false;
   if (String(stdout).length > 0) return false;
   const errText = String(stderr);
   if (CLIXML_DETECT_RE.test(errText)) return false;
@@ -732,6 +842,9 @@ export async function runRemote(
     stderr = process.stderr,
     configPath,
     lockDir,
+    pruneStateDir,
+    pruneIntervalMs = SCRATCH_PRUNE_INTERVAL_MS,
+    pruneTimeoutMs = SCRATCH_PRUNE_TIMEOUT_MS,
     pollMs,
     retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
     logMetric,
@@ -772,16 +885,18 @@ export async function runRemote(
   const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
   const cmdHead = maskedCmdHead(opts.cmd, 80);
 
-  // Build remote command early and enforce Windows cmd.exe 8191-char limit on PS -EncodedCommand.
+  // Build remote command early and enforce Windows cmd.exe length limit (with margin for sshd's `cmd.exe /c `).
   const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
+  const startMarker = makeStartMarker();
   const remoteCmd =
     mode === "ps"
-      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId }))}`
-      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId });
+      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId, startMarker }))}`
+      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId, startMarker });
 
-  if (mode === "ps" && remoteCmd.length > MAX_WIN_CMD_LEN) {
+  if (remoteCmd.length > MAX_WIN_CMD_LEN) {
+    const kind = mode === "ps" ? "encoded PowerShell command" : "remote command";
     stderr.write(
-      `vs remote: encoded PowerShell command is ${remoteCmd.length} chars (exceeds Windows ${MAX_WIN_CMD_LEN}-char limit); shorten the command or run a script file\n`,
+      `vs remote: ${kind} is ${remoteCmd.length} chars (exceeds Windows ${MAX_WIN_CMD_LEN}-char limit); shorten the command or run a script file\n`,
     );
     return 1;
   }
@@ -794,6 +909,7 @@ export async function runRemote(
 
   let slot = null;
   let activeChild = null;
+  let activePidFile = null;
   let aborted = false;
   let leaveQueue = () => {};
   const onExit = () => {
@@ -815,8 +931,8 @@ export async function runRemote(
         else leaveQueue();
         process.exit(exitCode);
       };
-      if (slot && mode === "ps" && pidFileName) {
-        killRemotePidTree({ sshHost: hostCfg.sshHost, pidFileName, spawnFn, env, maxWaitMs: 3000 }).then(finishSig);
+      if (slot && activePidFile) {
+        killRemotePidTree({ sshHost: hostCfg.sshHost, pidFileName: activePidFile, spawnFn, env, maxWaitMs: 3000 }).then(finishSig);
       } else {
         finishSig();
       }
@@ -864,13 +980,44 @@ export async function runRemote(
     }, slotPool.HOLD_BEAT_MS);
     beat.unref?.();
 
-    const startedMs = now();
-    const totalTimeoutMs = Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
-    const deadlineMs = startedMs + totalTimeoutMs;
-
+    let startedMs;
     let res;
     try {
+      // Weekly scratch prune runs inside the same slot lock, before the user command, best-effort
+      // and outside the user's --timeout budget, gated forge-side by a per-host weekly stamp.
+      if (opts.scratch && mode === "ps" && !aborted) {
+        const stampPath = scratchPruneStampPath(hostCfg.name, { env, pruneStateDir, lockDir });
+        if (isScratchPruneDue(stampPath, now(), pruneIntervalMs)) {
+          const prunePidFile = `vs-remote-prune-${randomBytes(8).toString("hex")}.pid`;
+          activePidFile = prunePidFile;
+          try {
+            const pruneRes = await runSshOnce({
+              sshHost: hostCfg.sshHost,
+              remoteCmd: buildScratchPrunePsCommand({ pidFileName: prunePidFile, agentId }),
+              timeoutMs: pruneTimeoutMs,
+              pidFileName: prunePidFile,
+              mode: "ps",
+              spawnFn,
+              env,
+              onChild: (c) => { activeChild = c; },
+            });
+            if (pruneRes.exitCode === 0 && !pruneRes.timedOut) {
+              recordScratchPruneStamp(stampPath, now());
+            }
+          } catch {
+            // Best-effort prune: never fail or block the user command.
+          } finally {
+            activePidFile = null;
+          }
+        }
+      }
+
+      startedMs = now();
+      const totalTimeoutMs = Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
+      const deadlineMs = startedMs + totalTimeoutMs;
+
       const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
+      activePidFile = mode === "ps" ? pidFileName : null;
       for (let attempt = 0; ; attempt++) {
         const remainingMs = deadlineMs - now();
         if (remainingMs <= 0) {
@@ -887,7 +1034,7 @@ export async function runRemote(
           env,
           onChild: (c) => { activeChild = c; },
         });
-        if (aborted || attempt >= delays.length || !isRetryableSshConnectError(res)) break;
+        if (aborted || attempt >= delays.length || !isRetryableSshConnectError({ ...res, startMarker })) break;
         const leftAfterAttempt = deadlineMs - now();
         if (leftAfterAttempt <= 0) {
           res = { ...res, exitCode: EXIT_TIMEOUT, timedOut: true };
@@ -897,12 +1044,13 @@ export async function runRemote(
         if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
       }
     } finally {
+      activePidFile = null;
       clearInterval(beat);
     }
 
     const secs = Math.max(0, (now() - startedMs) / 1000);
     const cleanOut = capTail(maskOutputSecrets(res.stdout), maxBytes, "stdout").text;
-    const strippedErr = stripStderrNoise(res.stderr);
+    const strippedErr = stripStderrNoise(stripStartMarker(res.stderr, startMarker));
     const cleanErr = capTail(maskOutputSecrets(strippedErr), maxBytes, "stderr").text;
 
     if (cleanOut) stdout.write(cleanOut);

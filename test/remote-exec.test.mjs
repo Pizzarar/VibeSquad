@@ -8,15 +8,23 @@ import {
   EXIT_BUSY,
   EXIT_GUI_HELD,
   EXIT_TIMEOUT,
+  MAX_WIN_CMD_LEN,
+  SCRATCH_PRUNE_INTERVAL_MS,
+  SCRATCH_PRUNE_MAX_ENTRIES,
   buildKillPidPsCommand,
   buildPsWrapper,
+  buildScratchPrunePsCommand,
+  buildScratchPrunePsScript,
   buildShCommand,
   capTail,
   cleanSshEnv,
   encodePowerShell,
   formatMetricLine,
+  hasStartMarker,
   isRetryableSshConnectError,
+  isScratchPruneDue,
   loadHostMap,
+  makeStartMarker,
   maskOutputSecrets,
   maskSecrets,
   maskedCmdHead,
@@ -24,6 +32,8 @@ import {
   resolveHost,
   runRemote,
   sanitizeScratchAgent,
+  scratchPruneStampPath,
+  stripStartMarker,
   stripStderrNoise,
 } from "../cli/remote.mjs";
 
@@ -316,28 +326,31 @@ describe("runRemote (Block 1)", () => {
     assert.match(metrics[0], /^remote: host=mediapp agent=rn-test1 mode=ps exit=7 secs=/);
   });
 
-  test("--sh mode passes command raw to ssh after --", async () => {
+  test("--sh mode wraps command with start marker and passes it to ssh after --", async () => {
     const calls = [];
     const stdout = makeWriter();
+    const stderr = makeWriter();
     const spawnFn = (bin, args) => {
       calls.push({ bin, args });
-      return makeFakeChild({ stdout: "hi\r\n", code: 0 });
+      const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & (.+)$/.exec(args[6]);
+      return makeFakeChild({ stdout: "hi\r\n", stderr: m ? `${m[1]}\r\n` : "", code: 0 });
     };
     const code = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo hi"]), {
       spawnFn,
       env: {},
       stdout,
-      stderr: makeWriter(),
+      stderr,
       configPath: path.join(tmpRoot, "missing.json"),
       lockDir: defaultLockDir,
     });
     assert.equal(code, 0);
     assert.equal(stdout.text, "hi\r\n");
+    assert.equal(stderr.text, "");
     assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "devpc"]);
-    assert.equal(calls[0].args[6], "echo hi");
+    assert.match(calls[0].args[6], /^\(echo __VS_REMOTE_START_[0-9a-f]+__\)>&2 & echo hi$/);
   });
 
-  test("rejects oversized PowerShell EncodedCommand (>8191 chars) with clear error before spawning ssh", async () => {
+  test("rejects oversized PowerShell EncodedCommand (>MAX_WIN_CMD_LEN) with clear error before spawning ssh", async () => {
     const stderr = makeWriter();
     const hugeCmd = "Write-Output '" + "a".repeat(3500) + "'";
     const code = await runRemote(parseRemoteArgs(["mediapp", "--", hugeCmd]), {
@@ -351,7 +364,48 @@ describe("runRemote (Block 1)", () => {
       lockDir: defaultLockDir,
     });
     assert.equal(code, 1);
-    assert.match(stderr.text, /exceeds Windows 8191-char limit/);
+    assert.match(stderr.text, new RegExp(`exceeds Windows ${MAX_WIN_CMD_LEN}-char limit`));
+  });
+
+  test("enforces MAX_WIN_CMD_LEN (~8100) on the final wrapped remote string in both --ps and --sh modes", async () => {
+    assert.ok(MAX_WIN_CMD_LEN <= 8100 && MAX_WIN_CMD_LEN >= 8000, `expected cap around 8100, got ${MAX_WIN_CMD_LEN}`);
+
+    // --sh: raw cmd fits under 8100 by itself, but exceeds MAX_WIN_CMD_LEN once start-marker wrapper is added
+    const rawSh = "echo " + "x".repeat(MAX_WIN_CMD_LEN - 10);
+    assert.ok(rawSh.length <= MAX_WIN_CMD_LEN);
+    const shErr = makeWriter();
+    const shCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", rawSh]), {
+      spawnFn: () => {
+        throw new Error("ssh should not be spawned when wrapped --sh command exceeds cap");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: shErr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
+    });
+    assert.equal(shCode, 1);
+    assert.match(shErr.text, new RegExp(`exceeds Windows ${MAX_WIN_CMD_LEN}-char limit`));
+
+    // --ps: encoded command lands in the old 8101..8191 danger zone (margin for sshd's `cmd.exe /c `)
+    const baseLen = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper("", { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: "__VS_REMOTE_START_0123456789abcdef__" }))}`.length;
+    const neededChars = Math.ceil(((MAX_WIN_CMD_LEN + 20 - baseLen) * 3) / 8);
+    const borderlinePs = "#".repeat(neededChars);
+    const encodedLen = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(borderlinePs, { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: "__VS_REMOTE_START_0123456789abcdef__" }))}`.length;
+    assert.ok(encodedLen > MAX_WIN_CMD_LEN && encodedLen <= 8191, `expected borderline len in (${MAX_WIN_CMD_LEN}, 8191], got ${encodedLen}`);
+    const psErr = makeWriter();
+    const psCode = await runRemote(parseRemoteArgs(["mediapp", "--", borderlinePs]), {
+      spawnFn: () => {
+        throw new Error("ssh should not be spawned for borderline 8101..8191 PS command");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: psErr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
+    });
+    assert.equal(psCode, 1);
+    assert.match(psErr.text, new RegExp(`exceeds Windows ${MAX_WIN_CMD_LEN}-char limit`));
   });
 
   test("--timeout kills remote PID tree via second ssh call and exits 124", async () => {
@@ -753,6 +807,122 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.equal(attempts, 1);
   });
 
+  test("start marker prevents retrying nested ssh exit 255 in --sh and --ps, and is stripped from stderr", async () => {
+    const marker = makeStartMarker();
+    assert.match(marker, /^__VS_REMOTE_START_[0-9a-f]{16}__$/);
+    const nestedErr = `${marker}\r\nssh: connect to host other port 22: Connection refused\r\n`;
+    assert.equal(hasStartMarker(nestedErr, marker), true);
+    assert.equal(hasStartMarker("ssh: connect to host devpc port 22: Connection refused\r\n", marker), false);
+    assert.equal(stripStartMarker(nestedErr, marker), "ssh: connect to host other port 22: Connection refused\r\n");
+
+    // Direct classifier: marker absent -> retryable; marker present -> NOT retryable
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        startMarker: marker,
+      }),
+      true,
+    );
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: nestedErr,
+        startMarker: marker,
+      }),
+      false,
+    );
+
+    // End-to-end --sh: nested ssh fails with 255 after wrapper emitted marker -> runs once, marker stripped
+    const lockDirSh = path.join(tmpRoot, "locks-nested-sh-255");
+    let shAttempts = 0;
+    const shStderr = makeWriter();
+    const shCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "ssh -o BatchMode=yes 127.0.0.2 echo x"]), {
+      spawnFn: (_bin, args) => {
+        shAttempts++;
+        const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & /.exec(args[6]);
+        assert.ok(m, `expected --sh start marker in remoteCmd, got: ${args[6]}`);
+        return makeFakeChild({
+          code: 255,
+          stdout: "",
+          stderr: `${m[1]}\r\nssh: connect to host 127.0.0.2 port 22: Connection refused\r\n`,
+          delayMs: 2,
+        });
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: shStderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDirSh,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(shCode, 255);
+    assert.equal(shAttempts, 1);
+    assert.equal(shStderr.text, "ssh: connect to host 127.0.0.2 port 22: Connection refused\r\n");
+
+    // End-to-end --sh: outer ssh connect fails (marker never arrived) -> retries 2x and succeeds
+    const lockDirShRetry = path.join(tmpRoot, "locks-outer-sh-retry");
+    let shRetryAttempts = 0;
+    const shRetryOut = makeWriter();
+    const shRetryErr = makeWriter();
+    const shRetryCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo ok"]), {
+      spawnFn: (_bin, args) => {
+        shRetryAttempts++;
+        if (shRetryAttempts === 1) {
+          return makeFakeChild({
+            code: 255,
+            stdout: "",
+            stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+            delayMs: 2,
+          });
+        }
+        const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & /.exec(args[6]);
+        return makeFakeChild({ code: 0, stdout: "ok\r\n", stderr: `${m[1]}\r\n`, delayMs: 2 });
+      },
+      env: {},
+      stdout: shRetryOut,
+      stderr: shRetryErr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDirShRetry,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(shRetryCode, 0);
+    assert.equal(shRetryAttempts, 2);
+    assert.equal(shRetryOut.text, "ok\r\n");
+    assert.equal(shRetryErr.text, "");
+
+    // End-to-end --ps: nested ssh fails with 255 after PS wrapper emitted marker -> runs once, marker stripped
+    const lockDirPs = path.join(tmpRoot, "locks-nested-ps-255");
+    let psAttempts = 0;
+    const psStderr = makeWriter();
+    const psCode = await runRemote(parseRemoteArgs(["mediapp", "--", "ssh 127.0.0.2 echo x"]), {
+      spawnFn: (_bin, args) => {
+        psAttempts++;
+        const b64 = args[6].split(" ").pop();
+        const decoded = Buffer.from(b64, "base64").toString("utf16le");
+        const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+        assert.ok(m, `expected PS start marker in decoded wrapper`);
+        return makeFakeChild({
+          code: 255,
+          stdout: "",
+          stderr: `${m[1]}\r\nssh: connect to host 127.0.0.2 port 22: Connection refused\r\n`,
+          delayMs: 2,
+        });
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: psStderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDirPs,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(psCode, 255);
+    assert.equal(psAttempts, 1);
+    assert.equal(psStderr.text, "ssh: connect to host 127.0.0.2 port 22: Connection refused\r\n");
+  });
+
   test("runRemote never retries a command that already produced stdout", async () => {
     const lockDir = path.join(tmpRoot, "locks-no-retry");
     let attempts = 0;
@@ -821,24 +991,197 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     }
   });
 
-  test("sanitizeScratchAgent and PS --scratch prune avoids following junctions/reparse points", () => {
+  test("sanitizeScratchAgent and standalone PS --scratch prune avoids following junctions/reparse points", () => {
     assert.equal(sanitizeScratchAgent("rn-abc123"), "rn-abc123");
     assert.equal(sanitizeScratchAgent("../evil/path"), "evil-path");
     assert.equal(sanitizeScratchAgent(""), "owner");
     assert.equal(sanitizeScratchAgent(".."), "owner");
 
-    const ps = buildPsWrapper("Get-Location", { pidFileName: "p.pid", scratch: true, agentId: "rn-abc123" });
+    // Per-call --scratch wrapper stays compact (only scratch dir setup + cd; prune moved out)
+    const ps = buildPsWrapper("Get-Location", { pidFileName: "p.pid", scratch: true, agentId: "rn-abc123", startMarker: "__VS_REMOTE_START_0123456789abcdef__" });
     assert.match(ps, /vs-scratch/);
     assert.match(ps, /rn-abc123/);
-    assert.match(ps, /\.last-prune/);
-    assert.match(ps, /AddDays\(-7\)/);
     assert.match(ps, /Set-Location -LiteralPath \$__vsScratchDir/);
-    // Junction safety: must check ReparsePoint, delete links via [System.IO.Directory]::Delete($..., $false),
-    // assert StartsWith($__vsPrefix), delete remaining dirs via cmd.exe /c rd /s /q, and NEVER use Remove-Item -Recurse.
-    assert.match(ps, /FileAttributes\]::ReparsePoint/);
-    assert.match(ps, /\[System\.IO\.Directory\]::Delete\([^,]+,\s*\$false\)/);
-    assert.match(ps, /StartsWith\(\$__vsPrefix/);
-    assert.match(ps, /cmd\.exe \/c rd \/s \/q/);
-    assert.doesNotMatch(ps, /Remove-Item[^\n]*-Recurse/i);
+    assert.doesNotMatch(ps, /\.last-prune/);
+
+    // Standalone prune script keeps the exact reparse-safe, newest-mtime, bounded walk logic
+    const pruneScript = buildScratchPrunePsScript({ pidFileName: "prune.pid", agentId: "rn-abc123" });
+    assert.match(pruneScript, /vs-scratch/);
+    assert.match(pruneScript, /rn-abc123/);
+    assert.match(pruneScript, /\.last-prune/);
+    assert.match(pruneScript, /AddDays\(-7\)/);
+    assert.match(pruneScript, /FileAttributes\]::ReparsePoint/);
+    assert.match(pruneScript, /\[System\.IO\.Directory\]::GetFiles\(\$__vsCur\)/);
+    assert.match(pruneScript, /\[System\.IO\.File\]::GetLastWriteTimeUtc\(\$__vsF\)\s*-ge\s*\$__vsCutoff/);
+    assert.match(pruneScript, /\[System\.IO\.Directory\]::GetLastWriteTimeUtc\(\$__vsSub\)\s*-ge\s*\$__vsCutoff/);
+    assert.match(pruneScript, new RegExp(`\\$__vsSeen\\s*-gt\\s*${SCRATCH_PRUNE_MAX_ENTRIES}`));
+    assert.match(pruneScript, /\[System\.IO\.Directory\]::Delete\([^,]+,\s*\$false\)/);
+    assert.match(pruneScript, /StartsWith\(\$__vsPrefix/);
+    assert.match(pruneScript, /cmd\.exe \/c rd \/s \/q/);
+    assert.doesNotMatch(pruneScript, /Remove-Item[^\n]*-Recurse/i);
+
+    // Ordering invariant: recent-entry skip must execute BEFORE any nested reparse-point unlink or rd /s /q
+    const recentSkipIdx = pruneScript.indexOf("if ($__vsRecent) { continue }");
+    const unlinkNestedIdx = pruneScript.indexOf("foreach ($__vsL in $__vsLinks)");
+    const rdIdx = pruneScript.indexOf("cmd.exe /c rd /s /q");
+    assert.ok(recentSkipIdx > 0 && unlinkNestedIdx > recentSkipIdx && rdIdx > unlinkNestedIdx);
+
+    // Encoded standalone prune command fits comfortably under MAX_WIN_CMD_LEN
+    const pruneCmd = buildScratchPrunePsCommand({ pidFileName: "vs-remote-prune-0123456789abcdef.pid", agentId: "rn-abc123" });
+    assert.ok(pruneCmd.length <= MAX_WIN_CMD_LEN, `expected prune cmd <= ${MAX_WIN_CMD_LEN}, got ${pruneCmd.length}`);
+  });
+
+  test("--scratch PS wrapper has >= 700 user chars of headroom and passes a ~300-char command", async () => {
+    const marker = "__VS_REMOTE_START_0123456789abcdef__";
+    const cmd700 = "Write-Output '" + "x".repeat(685) + "'";
+    assert.ok(cmd700.length >= 700);
+    const encoded700 = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(
+      buildPsWrapper(cmd700, { pidFileName: "vs-remote-0123456789abcdef.pid", scratch: true, agentId: "rn-abc123", startMarker: marker }),
+    )}`;
+    assert.ok(
+      encoded700.length <= MAX_WIN_CMD_LEN,
+      `expected --scratch wrapper with 700-char cmd to fit under ${MAX_WIN_CMD_LEN}, got ${encoded700.length}`,
+    );
+
+    // End-to-end runRemote with a ~300-char --scratch PS command
+    const lockDir = path.join(tmpRoot, "locks-scratch-300");
+    const pruneStateDir = path.join(tmpRoot, "prune-state-300");
+    const cmd300 = "Write-Output '" + "a".repeat(285) + "'";
+    assert.ok(cmd300.length >= 300);
+    const stdout = makeWriter();
+    const stderr = makeWriter();
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", cmd300]), {
+      spawnFn: (_bin, args) => {
+        const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+        const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+        return makeFakeChild({ stdout: m ? "ran-300\r\n" : "", stderr: m ? `${m[1]}\r\n` : "", code: 0, delayMs: 2 });
+      },
+      env: { VS_AGENT_ID: "rn-headroom" },
+      stdout,
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+    });
+    assert.equal(code, 0);
+    assert.equal(stdout.text, "ran-300\r\n");
+    assert.equal(stderr.text, "");
+  });
+
+  test("scratch prune runs separately only when due and is skipped on subsequent calls within the week", async () => {
+    const lockDir = path.join(tmpRoot, "locks-prune-due");
+    const pruneStateDir = path.join(tmpRoot, "prune-state-due");
+    let fakeNow = Date.UTC(2026, 10, 30, 5, 0, 0);
+    const invocations = [];
+    const spawnFn = (_bin, args) => {
+      const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+      const isPrune = decoded.includes(".last-prune");
+      invocations.push(isPrune ? "prune" : "user");
+      const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+      return makeFakeChild({ stdout: isPrune ? "" : "ok\r\n", stderr: m ? `${m[1]}\r\n` : "", code: 0, delayMs: 2 });
+    };
+
+    const stamp = scratchPruneStampPath("mediapp", { pruneStateDir });
+    assert.equal(isScratchPruneDue(stamp, fakeNow), true);
+
+    // 1st call: prune is due -> prune runs first, then user command
+    const c1 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+      spawnFn,
+      env: { VS_AGENT_ID: "rn-prune1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+      now: () => fakeNow,
+    });
+    assert.equal(c1, 0);
+    assert.deepEqual(invocations, ["prune", "user"]);
+    assert.equal(isScratchPruneDue(stamp, fakeNow), false);
+
+    // 2nd call within the week (1 day later): prune is NOT due -> only user command runs
+    fakeNow += 24 * 60 * 60 * 1000;
+    const c2 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+      spawnFn,
+      env: { VS_AGENT_ID: "rn-prune1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+      now: () => fakeNow,
+    });
+    assert.equal(c2, 0);
+    assert.deepEqual(invocations, ["prune", "user", "user"]);
+
+    // 3rd call after 7 days: prune is due again
+    fakeNow += SCRATCH_PRUNE_INTERVAL_MS;
+    const c3 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+      spawnFn,
+      env: { VS_AGENT_ID: "rn-prune1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+      now: () => fakeNow,
+    });
+    assert.equal(c3, 0);
+    assert.deepEqual(invocations, ["prune", "user", "user", "prune", "user"]);
+  });
+
+  test("scratch prune failure or timeout does not affect user command exit code or timeout budget", async () => {
+    const lockDir = path.join(tmpRoot, "locks-prune-fail");
+    const pruneStateDir = path.join(tmpRoot, "prune-state-fail");
+    let callIdx = 0;
+    const stdout = makeWriter();
+    const stderr = makeWriter();
+    const spawnFn = (_bin, args) => {
+      callIdx++;
+      const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+      if (decoded.includes(".last-prune")) {
+        // Prune fails with non-zero and noisy stderr
+        return makeFakeChild({ code: 1, stdout: "prune-noise\n", stderr: "prune-err\n", delayMs: 2 });
+      }
+      const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+      return makeFakeChild({ code: 7, stdout: "user-out\r\n", stderr: `${m[1]}\r\n`, delayMs: 2 });
+    };
+
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "exit 7"]), {
+      spawnFn,
+      env: {},
+      stdout,
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      pruneStateDir,
+    });
+    assert.equal(code, 7);
+    assert.equal(callIdx, 2);
+    assert.equal(stdout.text, "user-out\r\n");
+    assert.equal(stderr.text, "");
+
+    // Prune timeout (exceeding pruneTimeoutMs) must not eat the user's --timeout budget
+    const lockDir2 = path.join(tmpRoot, "locks-prune-timeout");
+    const pruneStateDir2 = path.join(tmpRoot, "prune-state-timeout");
+    const stdout2 = makeWriter();
+    const code2 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--timeout", "0.08", "--", "Write-Output survived"]), {
+      spawnFn: (_bin, args) => {
+        const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
+        if (decoded.includes(".last-prune")) return makeFakeChild({ hang: true });
+        if (decoded.includes("taskkill.exe")) return makeFakeChild({ code: 0, delayMs: 2 });
+        const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
+        return makeFakeChild({ code: 0, stdout: "survived\r\n", stderr: `${m[1]}\r\n`, delayMs: 25 });
+      },
+      env: {},
+      stdout: stdout2,
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: lockDir2,
+      pruneStateDir: pruneStateDir2,
+      pruneTimeoutMs: 30,
+    });
+    assert.equal(code2, 0);
+    assert.equal(stdout2.text, "survived\r\n");
   });
 });
