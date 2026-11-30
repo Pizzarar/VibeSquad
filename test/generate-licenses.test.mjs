@@ -7,8 +7,11 @@ import { join, resolve } from "node:path";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const script = resolve(rootDir, "server", "generate-licenses.mjs");
-const run = (out, env = {}) => {
-  execFileSync(process.execPath, [script], { env: { ...process.env, VIBESQUAD_LICENSES_OUT: out, ...env }, stdio: "pipe" });
+const run = (out, env = {}, args = []) => {
+  execFileSync(process.execPath, [script, ...args], {
+    env: { ...process.env, VIBESQUAD_LICENSES_OUT: out, ...env },
+    stdio: "pipe",
+  });
   return readFileSync(out, "utf8");
 };
 
@@ -50,6 +53,13 @@ test("generate-licenses is deterministic across runs, independent of ~/.cargo, a
     });
     assert.deepEqual(npmKeys, npmSorted, "npm packages not stably sorted");
     assert.ok(npmKeys.includes("node-pty@1.2.0-beta.15"), "optional production dep node-pty missing");
+    assert.ok(npmKeys.includes("node-addon-api@7.1.1"), "optional production dep node-addon-api missing");
+
+    // Vendored license texts for optional npm deps carry their copyright notices deterministically.
+    assert.ok(first.includes("--- node-pty@1.2.0-beta.15 (MIT) ---"), "node-pty license text section missing");
+    assert.ok(first.includes("Copyright (c) 2018 - present Microsoft Corporation"), "node-pty copyright missing");
+    assert.ok(first.includes("--- node-addon-api@7.1.1 (MIT) ---"), "node-addon-api license text section missing");
+    assert.ok(first.includes("Copyright (c) 2017 [Node.js API collaborators]"), "node-addon-api copyright missing");
 
     const cargoLines = sectionLines(first, "Rust crates (src-tauri/Cargo.lock");
     const cargoKeys = cargoLines.map((l) => l.split("  ")[0]);
@@ -65,6 +75,21 @@ test("generate-licenses is deterministic across runs, independent of ~/.cargo, a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("server/cargo-licenses.json covers every crate in real src-tauri/Cargo.lock", () => {
+  const lockText = readFileSync(join(rootDir, "src-tauri", "Cargo.lock"), "utf8").replace(/\r\n/g, "\n");
+  const snapshot = JSON.parse(readFileSync(join(rootDir, "server", "cargo-licenses.json"), "utf8"));
+  const missing = [];
+  for (const block of lockText.split(/\n\[\[package\]\]\n/).slice(1)) {
+    const name = block.match(/^name = "(.+)"/m)?.[1];
+    const version = block.match(/^version = "(.+)"/m)?.[1];
+    if (name && version && name !== "vibesquad-desktop") {
+      const key = `${name}@${version}`;
+      if (typeof snapshot[key] !== "string" || !snapshot[key].trim()) missing.push(key);
+    }
+  }
+  assert.deepEqual(missing, [], `Cargo.lock crates missing from server/cargo-licenses.json: ${missing.join(", ")}`);
 });
 
 test("generate-licenses output is identical whether optional platform deps are installed or absent", () => {
@@ -100,13 +125,12 @@ test("generate-licenses output is identical whether optional platform deps are i
         'name = "mapped-crate"',
         'version = "1.0.0"',
         "",
-        "[[package]]",
-        'name = "unmapped-crate"',
-        'version = "0.2.0"',
-        "",
       ].join("\n"),
     );
-    writeFileSync(join(fixtureRoot, "server", "cargo-licenses.json"), JSON.stringify({ "mapped-crate@1.0.0": "MIT" }, null, 2));
+    writeFileSync(
+      join(fixtureRoot, "server", "cargo-licenses.json"),
+      JSON.stringify({ "mapped-crate@1.0.0": "MIT", "stale-crate@0.1.0": "Apache-2.0" }, null, 2),
+    );
 
     const installPkg = (relPath, pkgJson, licenseText) => {
       const p = join(fixtureRoot, relPath);
@@ -134,13 +158,13 @@ test("generate-licenses output is identical whether optional platform deps are i
     resetNodeModules();
     const outNoOpt = run(join(dir, "no-opt.txt"), { VIBESQUAD_LICENSES_ROOT: fixtureRoot });
 
-    // Case 4: Nested duplicate hoisting + populated CARGO_HOME with extra Cargo.toml
+    // Case 4: Nested duplicate hoisting + populated CARGO_HOME with conflicting Cargo.toml
     resetNodeModules();
     installPkg("node_modules/nested/node_modules/req-pkg", { name: "req-pkg", version: "1.0.0", license: "MIT" }, "MIT Copyright req-pkg");
     const fakeCargo = join(dir, "fake-cargo");
-    const fakeCrateDir = join(fakeCargo, "registry", "src", "index.crates.io-test", "unmapped-crate-0.2.0");
+    const fakeCrateDir = join(fakeCargo, "registry", "src", "index.crates.io-test", "mapped-crate-1.0.0");
     mkdirSync(fakeCrateDir, { recursive: true });
-    writeFileSync(join(fakeCrateDir, "Cargo.toml"), '[package]\nname = "unmapped-crate"\nversion = "0.2.0"\nlicense = "Apache-2.0"\n');
+    writeFileSync(join(fakeCrateDir, "Cargo.toml"), '[package]\nname = "mapped-crate"\nversion = "1.0.0"\nlicense = "Apache-2.0"\n');
     const outHoistedAndCargo = run(join(dir, "hoisted.txt"), {
       VIBESQUAD_LICENSES_ROOT: fixtureRoot,
       CARGO_HOME: fakeCargo,
@@ -158,8 +182,143 @@ test("generate-licenses output is identical whether optional platform deps are i
     ]);
     assert.ok(!outLinux.includes("dev-only"), "dev dependency leaked into output");
 
+    // Stale snapshot entries are ignored during normal runs.
     const cargoLines = sectionLines(outLinux, "Rust crates (src-tauri/Cargo.lock");
-    assert.deepEqual(cargoLines, ["mapped-crate@1.0.0  MIT", "unmapped-crate@0.2.0"]);
+    assert.deepEqual(cargoLines, ["mapped-crate@1.0.0  MIT"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectCargo throws loudly when a Cargo.lock crate is missing from server/cargo-licenses.json", () => {
+  const dir = mkdtempSync(join(tmpdir(), "licenses-missing-cargo-"));
+  try {
+    const fixtureRoot = join(dir, "repo");
+    mkdirSync(join(fixtureRoot, "src-tauri"), { recursive: true });
+    mkdirSync(join(fixtureRoot, "server"), { recursive: true });
+    writeFileSync(
+      join(fixtureRoot, "package-lock.json"),
+      JSON.stringify({ name: "fixture", lockfileVersion: 3, packages: { "": { name: "fixture", version: "1.0.0" } } }),
+    );
+    writeFileSync(
+      join(fixtureRoot, "src-tauri", "Cargo.lock"),
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'name = "mapped-crate"',
+        'version = "1.0.0"',
+        "",
+        "[[package]]",
+        'name = "unmapped-crate"',
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(fixtureRoot, "server", "cargo-licenses.json"), JSON.stringify({ "mapped-crate@1.0.0": "MIT" }));
+
+    // Even when CARGO_HOME has the crate's Cargo.toml, normal runs must not read it and must fail loudly.
+    const fakeCargo = join(dir, "fake-cargo");
+    const fakeCrateDir = join(fakeCargo, "registry", "src", "index.crates.io-test", "unmapped-crate-0.2.0");
+    mkdirSync(fakeCrateDir, { recursive: true });
+    writeFileSync(join(fakeCrateDir, "Cargo.toml"), '[package]\nname = "unmapped-crate"\nversion = "0.2.0"\nlicense = "Apache-2.0"\n');
+
+    assert.throws(
+      () => run(join(dir, "out.txt"), { VIBESQUAD_LICENSES_ROOT: fixtureRoot, CARGO_HOME: fakeCargo }),
+      (err) => {
+        const stderr = String(err.stderr || err.message);
+        assert.match(stderr, /unmapped-crate@0\.2\.0/);
+        assert.match(stderr, /npm run licenses:refresh-cargo/);
+        return true;
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--refresh-cargo-licenses handles license, license.workspace, license-file, and prunes stale entries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "licenses-refresh-cargo-"));
+  try {
+    const fixtureRoot = join(dir, "repo");
+    mkdirSync(join(fixtureRoot, "src-tauri"), { recursive: true });
+    mkdirSync(join(fixtureRoot, "server"), { recursive: true });
+    writeFileSync(
+      join(fixtureRoot, "package-lock.json"),
+      JSON.stringify({ name: "fixture", lockfileVersion: 3, packages: { "": { name: "fixture", version: "1.0.0" } } }),
+    );
+    writeFileSync(
+      join(fixtureRoot, "src-tauri", "Cargo.toml"),
+      '[workspace.package]\nlicense = "MIT OR Apache-2.0"\n',
+    );
+    writeFileSync(
+      join(fixtureRoot, "src-tauri", "Cargo.lock"),
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'name = "direct-crate"',
+        'version = "1.0.0"',
+        "",
+        "[[package]]",
+        'name = "ws-crate"',
+        'version = "1.0.0"',
+        "",
+        "[[package]]",
+        'name = "file-mit-crate"',
+        'version = "1.0.0"',
+        "",
+        "[[package]]",
+        'name = "file-custom-crate"',
+        'version = "1.0.0"',
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(fixtureRoot, "server", "cargo-licenses.json"),
+      JSON.stringify({ "stale-crate@9.9.9": "MIT" }, null, 2),
+    );
+
+    const fakeCargo = join(dir, "fake-cargo");
+    const indexDir = join(fakeCargo, "registry", "src", "index.crates.io-test");
+    const addCrate = (dirName, toml, extraFile) => {
+      const p = join(indexDir, dirName);
+      mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, "Cargo.toml"), toml);
+      if (extraFile) writeFileSync(join(p, extraFile.name), extraFile.content);
+    };
+    addCrate("direct-crate-1.0.0", '[package]\nname = "direct-crate"\nversion = "1.0.0"\nlicense = "ISC"\n');
+    addCrate("ws-crate-1.0.0", '[package]\nname = "ws-crate"\nversion = "1.0.0"\nlicense.workspace = true\n');
+    addCrate(
+      "file-mit-crate-1.0.0",
+      '[package]\nname = "file-mit-crate"\nversion = "1.0.0"\nlicense-file = "LICENSE"\n',
+      { name: "LICENSE", content: "MIT License\nPermission is hereby granted, free of charge..." },
+    );
+    addCrate(
+      "file-custom-crate-1.0.0",
+      '[package]\nname = "file-custom-crate"\nversion = "1.0.0"\nlicense-file = "COPYING.txt"\n',
+      { name: "COPYING.txt", content: "Custom permissive terms." },
+    );
+
+    const out = run(
+      join(dir, "out.txt"),
+      { VIBESQUAD_LICENSES_ROOT: fixtureRoot, CARGO_HOME: fakeCargo },
+      ["--refresh-cargo-licenses"],
+    );
+    const updatedMap = JSON.parse(readFileSync(join(fixtureRoot, "server", "cargo-licenses.json"), "utf8"));
+    assert.deepEqual(updatedMap, {
+      "direct-crate@1.0.0": "ISC",
+      "file-custom-crate@1.0.0": "SEE LICENSE IN COPYING.txt",
+      "file-mit-crate@1.0.0": "MIT",
+      "ws-crate@1.0.0": "MIT OR Apache-2.0",
+    });
+    assert.equal("stale-crate@9.9.9" in updatedMap, false, "stale entry was not pruned");
+    assert.deepEqual(sectionLines(out, "Rust crates (src-tauri/Cargo.lock"), [
+      "direct-crate@1.0.0  ISC",
+      "file-custom-crate@1.0.0  SEE LICENSE IN COPYING.txt",
+      "file-mit-crate@1.0.0  MIT",
+      "ws-crate@1.0.0  MIT OR Apache-2.0",
+    ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

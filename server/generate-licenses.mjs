@@ -30,8 +30,12 @@ const ALLOWED = new Set([
   "Unlicense", "MPL-2.0", "Unicode-3.0", "Unicode-DFS-2016", "Zlib", "CC-BY-4.0", "OFL-1.1", "Python-2.0",
 ]);
 
-// Packages that ship no license metadata of their own (none today).
-const EXPLICIT = {};
+// Packages that ship no license metadata of their own or are optional dependencies
+// whose full license text is vendored under server/licenses/ for cross-platform determinism.
+const EXPLICIT = {
+  "node-addon-api": { licenseFile: "node-addon-api.txt" },
+  "node-pty": { licenseFile: "node-pty.txt" },
+};
 
 // Codepoint order (not localeCompare: ICU/locale-dependent order).
 const compareStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -130,7 +134,9 @@ function collectNpm() {
     }
     let licenseText = "";
     let notice = "";
-    if (dir) {
+    if (explicit?.licenseFile) {
+      licenseText = readText(join(import.meta.dirname, "licenses", explicit.licenseFile));
+    } else if (dir) {
       const files = readdirSync(dir).sort(compareStr);
       const licenseFile = files.find((f) => /^(licen[sc]e|copying)(\.|$)/i.test(f));
       const noticeFile = files.find((f) => /^notice(\.|$)/i.test(f));
@@ -149,12 +155,71 @@ function collectNpm() {
   return out.sort((a, b) => compareStr(a.name, b.name) || compareStr(a.version, b.version));
 }
 
+function tomlSection(toml, header) {
+  const text = toml.replace(/\r\n/g, "\n");
+  const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = text.match(new RegExp(`^\\[${escaped}\\]\\s*$([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, "m"));
+  return m ? m[1] : "";
+}
+
+function detectSpdxFromLicenseText(text) {
+  const norm = text.replace(/\r\n/g, "\n");
+  if (/Apache License\s+Version 2\.0/i.test(norm)) return "Apache-2.0";
+  if (/Permission is hereby granted, free of charge/i.test(norm)) return "MIT";
+  if (/Mozilla Public License Version 2\.0/i.test(norm)) return "MPL-2.0";
+  if (/Neither the name of .* nor the names of its contributors/i.test(norm)) return "BSD-3-Clause";
+  if (/Redistribution and use in source and binary forms/i.test(norm)) return "BSD-2-Clause";
+  if (/Permission to use, copy, modify, and\/or distribute this software for any purpose/i.test(norm)) return "ISC";
+  if (/This is free and unencumbered software released into the public domain/i.test(norm)) return "Unlicense";
+  if (/Creative Commons.*CC0 1\.0/i.test(norm)) return "CC0-1.0";
+  if (/This software is provided 'as-is', without any express or implied warranty/i.test(norm)) return "Zlib";
+  return "";
+}
+
+function findWorkspaceCargoLicense(startDir, stopDir) {
+  let dir = dirname(startDir);
+  for (;;) {
+    const candidate = join(dir, "Cargo.toml");
+    if (existsSync(candidate)) {
+      const wsPkg = tomlSection(readFileSync(candidate, "utf8"), "workspace.package");
+      const m = wsPkg.match(/^license\s*=\s*"([^"]+)"/m);
+      if (m) return m[1];
+    }
+    if (dir === stopDir) break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const repoCargoToml = join(rootDir, "src-tauri", "Cargo.toml");
+  if (existsSync(repoCargoToml)) {
+    const wsPkg = tomlSection(readFileSync(repoCargoToml, "utf8"), "workspace.package");
+    const m = wsPkg.match(/^license\s*=\s*"([^"]+)"/m);
+    if (m) return m[1];
+  }
+  return "";
+}
+
 function findCargoLicense(name, version, srcRoots) {
   for (const root of srcRoots) {
-    const tomlPath = join(root, `${name}-${version}`, "Cargo.toml");
-    if (existsSync(tomlPath)) {
-      const m = readFileSync(tomlPath, "utf8").match(/^license\s*=\s*"([^"]+)"/m);
-      if (m) return m[1];
+    const crateDir = join(root, `${name}-${version}`);
+    const tomlPath = join(crateDir, "Cargo.toml");
+    if (!existsSync(tomlPath)) continue;
+    const raw = readFileSync(tomlPath, "utf8");
+    const pkgSec = tomlSection(raw, "package") || raw;
+    const direct = pkgSec.match(/^license\s*=\s*"([^"]+)"/m);
+    if (direct) return direct[1];
+    if (/^license\.workspace\s*=\s*true\b/m.test(pkgSec) || /^license\s*=\s*\{\s*workspace\s*=\s*true\b/m.test(pkgSec)) {
+      const wsLic = findWorkspaceCargoLicense(crateDir, root);
+      if (wsLic) return wsLic;
+    }
+    const licFile = pkgSec.match(/^license-file\s*=\s*"([^"]+)"/m);
+    if (licFile) {
+      const licPath = join(crateDir, licFile[1]);
+      if (existsSync(licPath)) {
+        const detected = detectSpdxFromLicenseText(readFileSync(licPath, "utf8"));
+        if (detected) return detected;
+      }
+      return `SEE LICENSE IN ${licFile[1]}`;
     }
   }
   return "";
@@ -167,9 +232,9 @@ function loadCargoLicenseMap(file) {
 
 /**
  * Derive Rust crates from src-tauri/Cargo.lock plus the committed server/cargo-licenses.json
- * table, falling back to a deterministic name@version entry when no SPDX mapping exists.
- * Never reads ~/.cargo/registry/src during normal builds; pass --refresh-cargo-licenses
- * explicitly to update server/cargo-licenses.json from a local cargo cache.
+ * table. Fails loudly if any Cargo.lock crate is missing a license in server/cargo-licenses.json.
+ * Never reads ~/.cargo/registry/src during normal builds; run `npm run licenses:refresh-cargo`
+ * (--refresh-cargo-licenses) to update server/cargo-licenses.json and prune stale entries.
  */
 function collectCargo() {
   const lock = join(rootDir, "src-tauri", "Cargo.lock");
@@ -195,7 +260,8 @@ function collectCargo() {
     if (name && version && name !== "vibesquad-desktop") {
       const key = `${name}@${version}`;
       if (!byKey.has(key)) {
-        const lic = licenseMap[key] || (refreshCargo ? findCargoLicense(name, version, srcRoots) : "") || "";
+        const existing = typeof licenseMap[key] === "string" ? licenseMap[key].trim() : "";
+        const lic = existing || (refreshCargo ? findCargoLicense(name, version, srcRoots) : "") || "";
         if (refreshCargo && lic) licenseMap[key] = lic;
         byKey.set(key, { name, version, lic });
       }
@@ -205,16 +271,24 @@ function collectCargo() {
   if (refreshCargo) {
     const sorted = Object.fromEntries(
       Object.entries(licenseMap)
-        .filter(([k]) => byKey.has(k))
+        .filter(([k, v]) => byKey.has(k) && typeof v === "string" && v.trim())
         .sort((a, b) => compareStr(a[0], b[0])),
     );
     mkdirSync(dirname(mapPath), { recursive: true });
     writeFileSync(mapPath, JSON.stringify(sorted, null, 2) + "\n");
   }
 
-  return [...byKey.values()]
-    .sort((a, b) => compareStr(a.name, b.name) || compareStr(a.version, b.version))
-    .map((c) => (c.lic ? `${c.name}@${c.version}  ${c.lic}` : `${c.name}@${c.version}`));
+  const sortedCrates = [...byKey.values()].sort(
+    (a, b) => compareStr(a.name, b.name) || compareStr(a.version, b.version),
+  );
+  const missing = sortedCrates.filter((c) => !c.lic).map((c) => `${c.name}@${c.version}`);
+  if (missing.length) {
+    throw new Error(
+      `generate-licenses: ${missing.length} Cargo.lock crate(s) missing license in server/cargo-licenses.json: ${missing.join(", ")} (run npm run licenses:refresh-cargo)`,
+    );
+  }
+
+  return sortedCrates.map((c) => `${c.name}@${c.version}  ${c.lic}`);
 }
 
 function build() {

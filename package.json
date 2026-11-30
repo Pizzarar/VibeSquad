@@ -10,6 +10,7 @@
     "dev": "vite",
     "start": "node server/serve.mjs",
     "build": "node server/generate-licenses.mjs && tsc --noEmit && tsc --noEmit -p tsconfig.server.json && vite build && node server/sync-runtime.mjs",
+    "licenses:refresh-cargo": "node server/generate-licenses.mjs --refresh-cargo-licenses",
     "sync-runtime": "node server/sync-runtime.mjs",
     "build:remote": "vite build --mode remote",
     "build:desktop": "node server/build-desktop.mjs",
