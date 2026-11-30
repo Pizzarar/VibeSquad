@@ -7,8 +7,8 @@
 | Frozen commit | `d8881601` + `d6c23109` (test-only win32 fix for `test-tmp-preflight`) + `a1ef3fd8` (build-desktop win32 Path fix) + `d21f8dbf` (Rust path remap + host-path scan) + `d7ea070d` (auto-update test fix) + `62b7f10f` (storybook-marks race fix); built and tested commit = `fa4fa8cf`, this record is docs-only on top; re-frozen from `b219e906`, then `405779e6` |
 | Release commits | `a95a4f53` (version bump, record, licenses), merge of master `405779e6`, `11a2ea14` (lockfile, credits format, record), then merges of `d8881601` on `release/vibesquad-0.4.0` |
 | Requester | Release Desk lead Rele7 (rn-8a7d68a8714e) |
-| Approval | pending owner (stable) |
-| Release URL | _pending (P3)_ |
+| Approval | owner GO via Decision Desk `ny-40e0f9c8447bfb3fd4ea`, 2026-11-30 03:27Z (10:27 PM ET 11-29): "publish; leave old assets" |
+| Release URL | https://github.com/Pizzarar/VibeSquad/releases/tag/v0.4.0 (tag `v0.4.0` = `fa4fa8cf0a975415fae3dc0c24fcbd237f98e531`, lightweight; published 2026-11-30 03:34:44Z) |
 | Range | `v0.3.0..fa4fa8cf`: 2232 commits, 774 merges (this record commit is docs-only on top) |
 
 Windows only. No Authenticode (no Azure Trusted Signing yet, owner waiver; `NO-AUTHENTICODE` marker): updater-signed with minisign only. `latest.json` is Windows-only. No Android APK is built or attached.
@@ -126,6 +126,40 @@ Final independent re-audit at `fa4fa8cf` (rn-31b210f0dd49): all 5 artifact hashe
 - Licenses file: Windows-generated (`public/THIRD-PARTY-LICENSES.txt`, 101679 bytes, no CRLF, sha256 `2bcb8a72...6471`). Privacy grep clean (only the crate names signal-hook-registry and windows-registry match). Same 596 unique package@version as before (0 dropped, 0 added), 11 duplicate headers collapsed, 158 bare headers now licensed. credits-attribution, public-release and one-stop-installer 37/37 with it (pre-check rn-4be985923903). Determinism follow-up: idea-1234.
 - `d6c23109` audit: Review-Sonnet PASS 0/0/0 rn-172769f01a2f. Delta `d8881601..d6c23109` = 1 file, `test/test-tmp-preflight.test.mjs` +6/-2, nothing shipped (Buddy-verified).
 - Open Lows: gitleaks and cargo-audit are not installed on the audit host; remap minors idea-1240; idea-1210, 1211, 1215, 1221, 1225, 1234, 1236.
+
+## Publish
+Published 2026-11-30 03:34:44Z, tag `v0.4.0` -> `fa4fa8cf` (lightweight tag; `git ls-remote` and `gh api git/ref/tags/v0.4.0` both give `fa4fa8cf0a975415fae3dc0c24fcbd237f98e531`, type commit). Release `VibeSquad v0.4.0`: not prerelease, not draft, marked Latest.
+
+- **Publish host: forge.** gh on the Windows build box needs a re-login (its stored token is rejected, HTTP 401, and git has no stored credential over SSH); the owner has been informed. The Buddy approved the host change as within the owner's publish GO: same audited bytes, same pinned commit. The 5 audited files were copied from the forge artifact copy into a clean worktree's gitignored `dist-desktop/` at `fa4fa8cf`.
+- **Command:** `node server/release.mjs publish --channel stable --version 0.4.0 --commit fa4fa8cf0a975415fae3dc0c24fcbd237f98e531 --requester owner --approval "owner GO via Decision Desk ny-40e0f9c8447bfb3fd4ea, 2026-11-30 03:27Z; publish host forge per Buddy"`. Pre-publish gates: HEAD == `fa4fa8cf`, tree clean, all 5 local files == the audit table (sha256 and bytes), no `v0.4.0` tag on origin. Exit 0:
+```
+[release:stable] Published v0.4.0 with 4 asset(s).
+Updated tag 'beta' (was e358766c)
+ + e358766c...fa4fa8cf beta -> beta (forced update)
+[release:stable] Also synced rolling beta tag to v0.4.0.
+PUBLISH exit=0
+```
+- The publish stage does no build or sign (release.mjs:469, :513, :547); `v0.4.0` received the on-disk audited `latest.json` before the beta sync regenerated the local copy (release.mjs:263 vs :266-293).
+
+**GitHub asset digests (downloaded from `v0.4.0`) == audit:**
+
+| File | Audit SHA-256 / bytes | GitHub `v0.4.0` SHA-256 / bytes | Match |
+| --- | --- | --- | --- |
+| VibeSquad-setup.exe | `d192a7c3401ede027b73f05eec3f3c3355fe8ee42de112c04f010692ab7ca804` / 35458312 | `d192a7c3401ede027b73f05eec3f3c3355fe8ee42de112c04f010692ab7ca804` / 35458312 | yes |
+| VibeSquad-setup.exe.sig | `acb610aa37eeb435cf74d57807c518ed3d8937349b40c6aca18c91213d0c2000` / 440 | `acb610aa37eeb435cf74d57807c518ed3d8937349b40c6aca18c91213d0c2000` / 440 | yes |
+| latest.json | `ccea3d57c679966870cc2d933b8f28743dfb1c7a2a7b18dd5e6a3552066c2955` / 2240 | `ccea3d57c679966870cc2d933b8f28743dfb1c7a2a7b18dd5e6a3552066c2955` / 2240 | yes |
+| THIRD-PARTY-LICENSES.txt | `2bcb8a72db3beb48a11677ffab4ca56ea8cbeb6d3392ace0fd46f92210526471` / 101679 | `2bcb8a72db3beb48a11677ffab4ca56ea8cbeb6d3392ace0fd46f92210526471` / 101679 | yes |
+| NO-AUTHENTICODE | `8c1c3f6a4e24034b9b1a25b512bf8f0cac8bcfe5c26fd5ad5c6e08ba5b02bb40` / 87 | not published (marker) | n/a |
+
+`latest.json` on `v0.4.0`: version `0.4.0`, `windows-x86_64` only, url `https://github.com/Pizzarar/VibeSquad/releases/download/v0.4.0/VibeSquad-setup.exe` (resolves 200, content-length 35458312). `releases/latest/download/latest.json` -> 302 to `releases/download/v0.4.0/latest.json` -> 200, sha256 `ccea3d57...2955`.
+
+**Rolling `beta` (synced by the stable publish):** tag `beta` force-moved `e358766c` -> `fa4fa8cf` on origin; release renamed `VibeSquad Beta (0.4.0)`, still prerelease. Beta `VibeSquad-setup.exe` sha256 `d192a7c3401ede027b73f05eec3f3c3355fe8ee42de112c04f010692ab7ca804` (35458312) and `.sig` `acb610aa...2000` (440), both == audit. Beta `latest.json` is regenerated by design: sha256 `42087defb31a5bfe0464b642e6d7813b9e28a728d0760cb9c230c2e5473dee55` (2236 bytes), version `0.4.0`, `pub_date` 2026-11-30T03:34:50.718Z, `windows-x86_64` only, url `https://github.com/Pizzarar/VibeSquad/releases/download/beta/VibeSquad-setup.exe` (resolves 200); its signature string is byte-identical to the audited `.sig` file (0 trailing whitespace bytes) and to the audited stable `latest.json` signature. The old beta `VibeSquad.apk` (0.2.7, 2026-11-06) was left in place.
+
+**Release notes:** the stage created the body from the short accolades manifest; `v0.3.0` carries full notes, so the `v0.4.0` body was replaced with this record's `## Release notes` section (`gh release edit v0.4.0 --notes-file`, incl. `### Credits` and the idea-373 line; privacy grep clean). No other release was edited.
+
+**Side effects:** (a) the publish stage's `git tag -f beta` (release.mjs:203) ran in a linked worktree, so the shared local `beta` tag moved to `fa4fa8cf`, matching origin. (b) On case-sensitive Linux the stage's default `--project VibeSquad` wrote a stray untracked `docs/releases/VibeSquad-0.4.0.md` from the template instead of updating this file; its content (approval, release URL, artifact shas, signature line) is folded into this section and the stray file was discarded. Fix queued as idea-1377.
+
+Old v0.2.0-v0.3.0 releases and assets were left untouched per the owner ("leave old assets").
 
 ## Release notes
 # VibeSquad v0.4.0
