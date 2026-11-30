@@ -49,19 +49,38 @@ function fakeReq({ url = "/", method = "GET", headers = {}, local = false, remot
 }
 
 describe("repo hygiene", () => {
-  // Real user-profile paths (Windows/macOS/Linux). JSON-escaped and mixed-slashed forms are
-  // caught; a placeholder is skipped only when it ends the username (so "alice.smith" is a real
-  // path), and CI/shared OS names (runner, shared, public, ...) are allowed.
-  const hardcodedHomePath = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|\/home\/)(?!(?:you|user|alice|example|runner|runneradmin|shared|public)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+/i;
+  // Real user-profile paths (Windows/macOS/Linux, including WSL /mnt/c/Users/ and Silverblue
+  // /var/home/). JSON-escaped and mixed-slashed forms are caught; a placeholder is skipped only
+  // when it ends the username (so "alice.smith" is a real path), and CI/shared OS names (runner,
+  // shared, public, ...) plus exact 1-letter placeholders (u, x) and the literal prose token
+  // "env/home/fs" (scripts/ui-overlap/env.mjs:59) are allowed.
+  const hardcodedHomePath = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|(?!(?<=env)\/home\/fs(?![A-Za-z0-9._-]))\/home\/)(?!(?:you|user|alice|example|runner|runneradmin|shared|public|u|x)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+/i;
+
+  const parts = [["fu", "gma"], ["au", "bross"], ["gma", "il"], ["escape-from", "-idle"], ["rosser", "logic"], ["192[.]168[.]", "50[.]"], ["100[.]", "83[.]"], ["[.]", "nord"]];
+  const personal = new RegExp(parts.map((p) => p.join("")).join("|"), "i");
+  const name = new RegExp("\\b" + ["Au", "b"].join("") + "\\b", "i");
+  const legacyLabel = new RegExp("needs-" + ["au", "b"].join(""), "i");
+
+  // Lane docs legitimately mention the owner by first name, so skip the bare
+  // first-name check there; unit test fixtures under test/ legitimately use
+  // synthetic user paths (me, someone, Ann, ...), so skip hardcodedHomePath
+  // there. Everywhere else — including docs/ux-review-*/, scripts/, runner/,
+  // src/, server/, cli/ — flag hardcoded user-profile paths too.
+  function hasPersonalIdentifier(file, text) {
+    const isLaneDoc = file.startsWith("docs/lanes/");
+    const isTestFixture = file.startsWith("test/");
+    return (
+      personal.test(text) ||
+      legacyLabel.test(text) ||
+      (!isLaneDoc && name.test(text)) ||
+      (!isTestFixture && hardcodedHomePath.test(text))
+    );
+  }
 
   test("no personal identifiers in tracked or untracked-unignored files", async () => {
     const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd: rootDir, encoding: "utf8" })
       .split("\n")
       .filter((f) => Boolean(f) && !/^(docs\/(brainstorm\/|PLAN_|audits\/|HANDOFF_|BRAINSTORM_HANDOFF_|art\/|research\/|journey\/|guide\/|FEATURE_COMPLETE\.md|UPSTREAM_ISSUES\.md|LESSONS\.md)|guide\/)/.test(f));
-    const parts = [["fu", "gma"], ["au", "bross"], ["gma", "il"], ["escape-from", "-idle"], ["rosser", "logic"], ["192[.]168[.]", "50[.]"], ["100[.]", "83[.]"], ["[.]", "nord"]];
-    const personal = new RegExp(parts.map((p) => p.join("")).join("|"), "i");
-    const name = new RegExp("\\b" + ["Au", "b"].join("") + "\\b", "i");
-    const legacyLabel = new RegExp("needs-" + ["au", "b"].join(""), "i");
     const skip = /\.(png|ico|exe|woff2?|icns|jpg|webp)$/i;
     const hits = [];
     for (const f of files) {
@@ -72,14 +91,7 @@ describe("repo hygiene", () => {
       } catch {
         continue;
       }
-      // Lane docs legitimately mention the owner by first name, so skip the bare
-      // first-name check there — but still flag the personal regex and hardcoded
-      // user-profile paths.
-      const isLaneDoc = f.startsWith("docs/lanes/");
-      const hit = isLaneDoc
-        ? personal.test(text) || legacyLabel.test(text) || hardcodedHomePath.test(text)
-        : personal.test(text) || name.test(text) || legacyLabel.test(text);
-      if (hit) hits.push(f);
+      if (hasPersonalIdentifier(f, text)) hits.push(f);
     }
     assert.deepEqual(hits, []);
   });
@@ -113,7 +125,14 @@ describe("repo hygiene", () => {
     assert.match(`C:${BS}Users${BS}alice.smith${BS}x`, hardcodedHomePath); // dotted full name, not the "alice" placeholder
     assert.match(`/Users/${realUser}/x`, hardcodedHomePath);
     assert.match(`/home/${realUser}/x`, hardcodedHomePath);
+    assert.match(`/mnt/c/Users/${realUser}/x`, hardcodedHomePath); // WSL profile
+    assert.match(`/var/home/${realUser}/x`, hardcodedHomePath); // Silverblue profile
+    assert.match(`file:///home/${realUser}/x`, hardcodedHomePath);
+    assert.match(`="/home/${realUser}/"`, hardcodedHomePath);
+    assert.match(`/home/xander/x`, hardcodedHomePath);
     // Negative: placeholders and CI/shared OS usernames are allowed.
+    assert.doesNotMatch(`env/home/fs`, hardcodedHomePath);
+    assert.doesNotMatch(`/home/x/proj`, hardcodedHomePath);
     assert.doesNotMatch(`C:${BS}Users${BS}<user>${BS}x`, hardcodedHomePath);
     assert.doesNotMatch(`C:${BS}Users${BS}you${BS}x`, hardcodedHomePath);
     assert.doesNotMatch(`C:${BS}Users${BS}USER${BS}x`, hardcodedHomePath);
@@ -123,6 +142,17 @@ describe("repo hygiene", () => {
     assert.doesNotMatch(`C:${BS}Users${BS}runneradmin${BS}x`, hardcodedHomePath);
     assert.doesNotMatch(`C:${BS}Users${BS}shared${BS}x`, hardcodedHomePath);
     assert.doesNotMatch(`C:${BS}Users${BS}public${BS}x`, hardcodedHomePath);
+  });
+
+  test("no-personal-identifiers scan flags synthetic /home/<user>/ paths in non-lane files", () => {
+    const synthUser = ["ma", "ple", "fox"].join("");
+    const synthSnippet = `const require = createRequire("/home/${synthUser}/.npm/_npx/abc/node_modules/");`;
+    assert.equal(hasPersonalIdentifier("docs/ux-review-r99/drive/lib.mjs", synthSnippet), true);
+    assert.equal(hasPersonalIdentifier("docs/lanes/demo/SPEC.md", synthSnippet), true);
+    assert.equal(hasPersonalIdentifier("server/example.mjs", `/mnt/c/Users/${synthUser}/proj`), true);
+    assert.equal(hasPersonalIdentifier("server/example.mjs", `/var/home/${synthUser}/proj`), true);
+    assert.equal(hasPersonalIdentifier("scripts/ui-overlap/env.mjs", "env/home/fs"), false);
+    assert.equal(hasPersonalIdentifier("docs/ux-review-r99/drive/lib.mjs", 'const require = createRequire(join(homedir(), ".npm"));'), false);
   });
 });
 

@@ -155,7 +155,7 @@ compact `<!-- vibesquad:lessons:begin -->` digest into prompts.
 ## 3. Worktree Sprawl & `projects/` Folder Hygiene
 
 ### 3.1 `git worktree add ../<repo>-<unit>` spammed `projects/` with 44+ sibling folders
-- **Symptom:** `C:\Users\Fugma\projects` filled with 44+ sibling directories (`VibeSquad-*`,
+- **Symptom:** `C:\Users\<user>\projects` filled with 44+ sibling directories (`VibeSquad-*`,
   `efi-uilab-*`) plus 50+ `VibeSquad\.worktrees\` folders; the Workspaces page showed ~200–317 "active"
   workspace records.
 - **Root Cause (How We Got Here):** Early spawns created unit worktrees as siblings of the main
@@ -168,7 +168,7 @@ compact `<!-- vibesquad:lessons:begin -->` digest into prompts.
   sweeps. Match workspace membership by `workspaceId` (fall back to cwd only when the protocol omits it),
   and treat "in use" as a live, non-archived agent active within `STALE_DAYS`.
 - **Evidence:** `docs/PLAN_WORKSPACES_CLEANUP.md` (Cause, Decided);
-  `~/.vibesquad/teams/vibesquad/log.jsonl` (`lane-autofix … cwd=C:\Users\Fugma\projects\VibeSquad\.worktrees\unit-…`);
+  `~/.vibesquad/teams/vibesquad/log.jsonl` (`lane-autofix … cwd=C:\Users\<user>\projects\VibeSquad\.worktrees\unit-…`);
   this work order's own isolated worktree path.
 
 ### 3.2 Archive-vs-delete confusion in the Workspaces UI

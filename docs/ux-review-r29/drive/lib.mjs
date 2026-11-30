@@ -1,5 +1,7 @@
 import { createRequire } from "node:module";
-const require = createRequire("/home/brimblebean/.npm/_npx/9833c18b2d85bc59/node_modules/");
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
+const require = createRequire(join(homedir(), ".npm", "_npx", "9833c18b2d85bc59", "node_modules") + sep);
 export const pw = require("playwright-core");
 export async function open(port, { w, h, zoom = 1, theme = "dark" }, q = "?demo") {
   const browser = await pw.chromium.launch({ executablePath: "/usr/bin/chromium-browser", headless: true });

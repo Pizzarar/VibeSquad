@@ -261,7 +261,7 @@ test("idea-463 PhoneCockpit: Bugs tab after RiffBot, openBuddy(bugsLane) routes 
 });
 
 test("H1: hostHealthLine takes a real host label and restart states", () => {
-  assert.deepEqual(hostHealthLine("up", "brimble-pc"), { text: "brimble-pc · Online", tone: "ok" });
+  assert.deepEqual(hostHealthLine("up", "devbox"), { text: "devbox · Online", tone: "ok" });
   assert.equal(hostHealthLine("up", undefined, "queued").text, "Home PC · Restart queued");
   assert.equal(hostHealthLine("up", "pc", "draining").text, "pc · Draining for restart…");
   assert.equal(hostHealthLine("down", "pc", "firing").text, "pc · Restarting host…");
