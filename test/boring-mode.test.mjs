@@ -2514,7 +2514,10 @@ test("idea-1388: breadcrumb shrinks the first (project/Squad) ancestor crumb bef
   assert.ok(start > 0 && end > start, "idea-945/985 overlap fixes section present");
   const sect = css.slice(start, end);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg \{ flex: 0 1 auto; \}/);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) \{ flex-shrink: 1000000; min-width: 3ch; \}/);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) \{ flex-shrink: 1000000; min-width: min\(calc\(10ch \+ 8px\), var\(--crumb-w, calc\(10ch \+ 8px\)\)\); \}/);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) > \.boring-crumb-btn \{ min-width: 0; \}/);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:last-child \{ flex: 0 0 auto; \}/);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-btn \{ min-width: 3ch;/);
+  const tsx = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringAde.tsx"), "utf8");
+  assert.match(tsx, /i === 0 && crumbs\.length > 1 \? \(\{ "--crumb-w": `\$\{c\.label\.length \+ 1\}ch` \}/);
 });

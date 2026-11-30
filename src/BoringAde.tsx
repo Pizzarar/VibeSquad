@@ -1353,7 +1353,11 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
           <div className="boring-topbar-lead">
             <nav className="boring-topbar-title boring-breadcrumb" data-testid="boring-breadcrumb" aria-label="Breadcrumb">
               {crumbs.map((c, i) => (
-                <span key={c.key} className="boring-crumb-seg">
+                <span
+                  key={c.key}
+                  className="boring-crumb-seg"
+                  style={i === 0 && crumbs.length > 1 ? ({ "--crumb-w": `${c.label.length + 1}ch` } as React.CSSProperties) : undefined}
+                >
                   {i > 0 && <span className="boring-crumb-sep" aria-hidden="true">›</span>}
                   {i === crumbs.length - 1 ? (
                     <span className="boring-crumb-cur" data-testid={`boring-crumb-${c.key}`} aria-current="page" title={c.label}>{c.label}</span>
