@@ -1,12 +1,15 @@
 // vs remote (idea-1395): execute one-shot commands on a configured remote Windows host over SSH.
 // Block 1: core exec (host map, PS EncodedCommand + CLIXML/PQ-warning stripping, --sh raw mode,
 //          tail-capped stdout/stderr, token masking, --timeout remote process tree kill, metric line).
+// Block 2: per-host lock via cli/slot-pool.mjs pool `remote-<host>` (fail-fast exit 75, --wait <s>, --status).
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redactCmdSecrets } from "../runner/health-diag.mjs";
+import { ensureTestLockDir, testLockDir } from "./fifo-queue.mjs";
+import * as slotPool from "./slot-pool.mjs";
 
 export const REMOTE_USAGE =
   "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--max-bytes <n>] [--json] -- <cmd>";
@@ -376,6 +379,58 @@ function agentIdOf(env = process.env) {
   return String(env.VS_AGENT_ID || env.PASEO_AGENT_ID || "").trim() || null;
 }
 
+/** Derives the slot-pool name for a remote host (`remote-<host>`). */
+export function remotePoolName(hostName) {
+  const slug = String(hostName ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return slotPool.validatePool(`remote-${slug}`.slice(0, 32));
+}
+
+export function formatAgeMs(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return `${min}m${String(remSec).padStart(2, "0")}s`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return `${hr}h${String(remMin).padStart(2, "0")}m`;
+}
+
+export function formatHolderLine(h, nowMs = Date.now()) {
+  const who = h.agentId ? `agent ${h.agentId} (pid ${h.pid})` : `pid ${h.pid}`;
+  const age = h.startedAt ? formatAgeMs(nowMs - h.startedAt) : "?";
+  const cmdPart = h.cmd ? ` cmd="${h.cmd}"` : "";
+  return `${who}, age ${age}${cmdPart}`;
+}
+
+/** Inspects `remote-<host>` slot pool status without modifying locks. */
+export function getRemoteStatus(hostCfg, { env = process.env, lockDir, now = () => Date.now() } = {}) {
+  const pool = remotePoolName(hostCfg.name);
+  const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
+  const dir = lockDir ?? testLockDir(env);
+  const st = slotPool.poolStatus(pool, { dir, max });
+  const nowMs = now();
+  const holders = st.holders
+    .filter((h) => h.fresh)
+    .map((h) => ({
+      index: h.index,
+      pid: h.pid,
+      agentId: h.agentId,
+      cmd: h.cmd,
+      startedAt: h.startedAt,
+      ageMs: h.startedAt ? Math.max(0, nowMs - h.startedAt) : null,
+    }));
+  return {
+    host: hostCfg.name,
+    pool,
+    max,
+    state: holders.length > 0 ? "busy" : "idle",
+    busy: holders.length,
+    holders,
+    waiting: st.waiting,
+  };
+}
+
 /** Spawns a single SSH command, collects stdout/stderr, and handles timeout + remote PID tree kill. */
 function runSshOnce({
   sshHost,
@@ -492,6 +547,8 @@ export async function runRemote(
     stdout = process.stdout,
     stderr = process.stderr,
     configPath,
+    lockDir,
+    pollMs,
     logMetric,
     now = () => Date.now(),
   } = {},
@@ -506,53 +563,135 @@ export async function runRemote(
   }
 
   const hostCfg = resolveHost(opts.host, { env, configPath });
+
+  if (opts.status) {
+    const st = getRemoteStatus(hostCfg, { env, lockDir, now });
+    if (opts.json) {
+      stdout.write(JSON.stringify(st, null, 2) + "\n");
+      return 0;
+    }
+    if (st.holders.length === 0) {
+      stdout.write(`${hostCfg.name}: idle (0/${st.max})\n`);
+      return 0;
+    }
+    const nowMs = now();
+    stdout.write(`${hostCfg.name}: busy (${st.busy}/${st.max}${st.waiting.length ? `, ${st.waiting.length} waiting` : ""})\n`);
+    for (const h of st.holders) {
+      stdout.write(`  slot ${h.index}: ${formatHolderLine(h, nowMs)}\n`);
+    }
+    return 0;
+  }
+
   const agentId = agentIdOf(env);
   const mode = opts.mode || "ps";
   const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
-  const startedMs = now();
+  const cmdHead = maskedCmdHead(opts.cmd, 80);
 
-  const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
-  const remoteCmd =
-    mode === "ps"
-      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName }))}`
-      : opts.cmd;
+  // Block 2: per-host lock via cli/slot-pool.mjs (`remote-<host>`).
+  const pool = remotePoolName(hostCfg.name);
+  const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
+  const paths = slotPool.poolPaths(pool, ensureTestLockDir(lockDir ?? testLockDir(env)));
+  const waitSec = Math.max(0, Number(opts.waitSec) || 0);
 
-  const res = await runSshOnce({
-    sshHost: hostCfg.sshHost,
-    remoteCmd,
-    timeoutMs: Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000),
-    pidFileName,
-    mode,
-    spawnFn,
-    env,
-  });
+  let slot = null;
+  let leaveQueue = () => {};
+  const onExit = () => {
+    if (!slot) leaveQueue();
+    else slotPool.releasePoolSlot(slot);
+  };
+  process.on("exit", onExit);
 
-  const secs = Math.max(0, (now() - startedMs) / 1000);
-  const cleanOut = capTail(maskSecrets(res.stdout), maxBytes, "stdout").text;
-  const strippedErr = stripStderrNoise(res.stderr);
-  const cleanErr = capTail(maskSecrets(strippedErr), maxBytes, "stderr").text;
-
-  if (cleanOut) stdout.write(cleanOut);
-  if (cleanErr) stderr.write(cleanErr);
-  if (res.timedOut) {
-    stderr.write(`vs remote: timed out after ${opts.timeoutSec}s on ${hostCfg.name} (exit ${EXIT_TIMEOUT})\n`);
-  }
-
-  const metricText = formatMetricLine({
-    host: hostCfg.name,
-    agentId,
-    mode,
-    exitCode: res.exitCode,
-    secs,
-    cmd: opts.cmd,
-  });
-  if (typeof logMetric === "function") {
-    try {
-      await logMetric(metricText);
-    } catch {
-      // Best-effort metric logging.
+  try {
+    if (waitSec > 0) {
+      slot = await slotPool.waitForPoolSlot(paths, {
+        max,
+        agentId,
+        cmd: cmdHead,
+        timeoutMs: Math.round(waitSec * 1000),
+        ...(pollMs ? { pollMs } : {}),
+        onJoin: (t) => { leaveQueue = t.leave; },
+        onWait: ({ ahead, busy, max: m, holders }) => {
+          const who = holders.map((h) => formatHolderLine(h, now())).join("; ");
+          stderr.write(`vs remote: waiting for ${hostCfg.name} (${ahead} ahead; ${busy}/${m} busy${who ? `: ${who}` : ""})\n`);
+        },
+      });
+    } else {
+      slot = slotPool.tryAcquirePoolSlot(paths, {
+        max,
+        agentId,
+        cmd: cmdHead,
+        staleMs: slotPool.HOLD_STALE_MS,
+      });
     }
-  }
 
-  return res.exitCode;
+    if (!slot) {
+      const holders = slotPool.poolHolders(paths, { now: now() }).filter((h) => h.fresh);
+      const detail = holders.length ? holders.map((h) => formatHolderLine(h, now())).join("; ") : "unknown holder";
+      stderr.write(
+        waitSec > 0
+          ? `vs remote: ${hostCfg.name} still busy after ${waitSec}s (${detail}; exit ${EXIT_BUSY})\n`
+          : `vs remote: ${hostCfg.name} is busy (${detail}; use --wait <s> to queue; exit ${EXIT_BUSY})\n`,
+      );
+      return EXIT_BUSY;
+    }
+
+    const beat = setInterval(() => {
+      if (!slotPool.beatPoolSlot(slot)) clearInterval(beat);
+    }, slotPool.HOLD_BEAT_MS);
+    beat.unref?.();
+
+    const startedMs = now();
+    const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
+    const remoteCmd =
+      mode === "ps"
+        ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName }))}`
+        : opts.cmd;
+
+    let res;
+    try {
+      res = await runSshOnce({
+        sshHost: hostCfg.sshHost,
+        remoteCmd,
+        timeoutMs: Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000),
+        pidFileName,
+        mode,
+        spawnFn,
+        env,
+      });
+    } finally {
+      clearInterval(beat);
+    }
+
+    const secs = Math.max(0, (now() - startedMs) / 1000);
+    const cleanOut = capTail(maskSecrets(res.stdout), maxBytes, "stdout").text;
+    const strippedErr = stripStderrNoise(res.stderr);
+    const cleanErr = capTail(maskSecrets(strippedErr), maxBytes, "stderr").text;
+
+    if (cleanOut) stdout.write(cleanOut);
+    if (cleanErr) stderr.write(cleanErr);
+    if (res.timedOut) {
+      stderr.write(`vs remote: timed out after ${opts.timeoutSec}s on ${hostCfg.name} (exit ${EXIT_TIMEOUT})\n`);
+    }
+
+    const metricText = formatMetricLine({
+      host: hostCfg.name,
+      agentId,
+      mode,
+      exitCode: res.exitCode,
+      secs,
+      cmd: opts.cmd,
+    });
+    if (typeof logMetric === "function") {
+      try {
+        await logMetric(metricText);
+      } catch {
+        // Best-effort metric logging.
+      }
+    }
+
+    return res.exitCode;
+  } finally {
+    if (slot) slotPool.releasePoolSlot(slot);
+    process.off("exit", onExit);
+  }
 }

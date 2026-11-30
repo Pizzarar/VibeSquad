@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import {
+  EXIT_BUSY,
   EXIT_GUI_HELD,
   EXIT_TIMEOUT,
   buildKillPidPsCommand,
@@ -23,6 +24,7 @@ import {
 } from "../cli/remote.mjs";
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "vs-remote-test-"));
+const defaultLockDir = path.join(tmpRoot, "locks");
 after(() => rmSync(tmpRoot, { recursive: true, force: true }));
 
 function makeWriter() {
@@ -270,6 +272,7 @@ describe("runRemote (Block 1)", () => {
       stdout,
       stderr,
       configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
       logMetric: (t) => metrics.push(t),
     });
     assert.equal(code, 7);
@@ -297,6 +300,7 @@ describe("runRemote (Block 1)", () => {
       stdout,
       stderr: makeWriter(),
       configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
     });
     assert.equal(code, 0);
     assert.equal(stdout.text, "hi\r\n");
@@ -320,6 +324,7 @@ describe("runRemote (Block 1)", () => {
       stdout: makeWriter(),
       stderr,
       configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
     });
     assert.equal(code, EXIT_TIMEOUT);
     assert.equal(calls.length, 2);
@@ -327,5 +332,191 @@ describe("runRemote (Block 1)", () => {
     const killScript = Buffer.from(killB64, "base64").toString("utf16le");
     assert.match(killScript, /taskkill\.exe \/T \/F \/PID/);
     assert.match(stderr.text, /timed out/);
+  });
+});
+
+describe("runRemote per-host lock (Block 2)", () => {
+  test("--status prints idle when free, and holder info while busy", async () => {
+    const lockDir = path.join(tmpRoot, "locks-status");
+    const cfg = path.join(tmpRoot, "missing.json");
+
+    const idleOut = makeWriter();
+    const idleCode = await runRemote(parseRemoteArgs(["mediapp", "--status"]), {
+      env: {},
+      stdout: idleOut,
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    assert.equal(idleCode, 0);
+    assert.match(idleOut.text, /mediapp: idle/);
+
+    let releaseFirst;
+    const firstDone = runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output slow"]), {
+      spawnFn: () => {
+        const c = makeFakeChild({ hang: true });
+        releaseFirst = () => c.emit("close", 0, null);
+        return c;
+      },
+      env: { VS_AGENT_ID: "rn-holder1" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+
+    // Wait a tick for the lock file to be acquired
+    await new Promise((r) => setTimeout(r, 20));
+
+    const busyOut = makeWriter();
+    const busyCode = await runRemote(parseRemoteArgs(["mediapp", "--status"]), {
+      env: {},
+      stdout: busyOut,
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    assert.equal(busyCode, 0);
+    assert.match(busyOut.text, /mediapp: busy \(1\/1\)/);
+    assert.match(busyOut.text, /rn-holder1/);
+    assert.match(busyOut.text, /Write-Output slow/);
+
+    // Second caller without --wait fails fast with exit 75
+    const fastErr = makeWriter();
+    const fastCode = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output fast"]), {
+      spawnFn: () => {
+        throw new Error("ssh should not be spawned when busy");
+      },
+      env: { VS_AGENT_ID: "rn-second" },
+      stdout: makeWriter(),
+      stderr: fastErr,
+      configPath: cfg,
+      lockDir,
+    });
+    assert.equal(fastCode, EXIT_BUSY);
+    assert.match(fastErr.text, /busy/);
+    assert.match(fastErr.text, /rn-holder1/);
+
+    // Third caller with --wait queues until first releases
+    const waitOut = makeWriter();
+    const waitErr = makeWriter();
+    const waitPromise = runRemote(parseRemoteArgs(["mediapp", "--wait", "5", "--", "Write-Output queued"]), {
+      spawnFn: () => makeFakeChild({ stdout: "queued-ok\n", code: 0, delayMs: 5 }),
+      env: { VS_AGENT_ID: "rn-waiter" },
+      stdout: waitOut,
+      stderr: waitErr,
+      configPath: cfg,
+      lockDir,
+      pollMs: 15,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    releaseFirst();
+
+    assert.equal(await firstDone, 0);
+    assert.equal(await waitPromise, 0);
+    assert.equal(waitOut.text, "queued-ok\n");
+    assert.match(waitErr.text, /waiting for mediapp/);
+
+    // After both finish, status is idle again
+    const afterOut = makeWriter();
+    await runRemote(parseRemoteArgs(["mediapp", "--status"]), {
+      env: {},
+      stdout: afterOut,
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    assert.match(afterOut.text, /mediapp: idle/);
+  });
+
+  test("--wait exits 75 when slot does not free in time", async () => {
+    const lockDir = path.join(tmpRoot, "locks-wait-timeout");
+    const cfg = path.join(tmpRoot, "missing.json");
+    let releaseFirst;
+    const first = runRemote(parseRemoteArgs(["mediapp", "--", "Start-Sleep 10"]), {
+      spawnFn: () => {
+        const c = makeFakeChild({ hang: true });
+        releaseFirst = () => c.emit("close", 0, null);
+        return c;
+      },
+      env: { VS_AGENT_ID: "rn-blocker" },
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const err = makeWriter();
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--wait", "0.06", "--", "echo hi"]), {
+      spawnFn: () => {
+        throw new Error("should not spawn");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: err,
+      configPath: cfg,
+      lockDir,
+      pollMs: 15,
+    });
+    assert.equal(code, EXIT_BUSY);
+    assert.match(err.text, /still busy/);
+
+    releaseFirst();
+    await first;
+  });
+
+  test("respects per-host max in config", async () => {
+    const lockDir = path.join(tmpRoot, "locks-max2");
+    const cfg = path.join(tmpRoot, "hosts-max2.json");
+    writeFileSync(cfg, JSON.stringify({ mediapp: { sshHost: "devpc", max: 2 } }));
+
+    let rel1;
+    let rel2;
+    const p1 = runRemote(parseRemoteArgs(["mediapp", "--", "one"]), {
+      spawnFn: () => {
+        const c = makeFakeChild({ hang: true });
+        rel1 = () => c.emit("close", 0, null);
+        return c;
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const p2 = runRemote(parseRemoteArgs(["mediapp", "--", "two"]), {
+      spawnFn: () => {
+        const c = makeFakeChild({ hang: true });
+        rel2 = () => c.emit("close", 0, null);
+        return c;
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Third fails fast
+    const c3 = await runRemote(parseRemoteArgs(["mediapp", "--", "three"]), {
+      spawnFn: () => {
+        throw new Error("should not spawn 3rd");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: cfg,
+      lockDir,
+    });
+    assert.equal(c3, EXIT_BUSY);
+
+    rel1();
+    rel2();
+    assert.equal(await p1, 0);
+    assert.equal(await p2, 0);
   });
 });
