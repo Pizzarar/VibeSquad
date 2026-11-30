@@ -92,9 +92,13 @@ export async function spawnViaVsServer(body, caller, { env = process.env, fetchI
   // server: a test must pass its own port in an explicit env, else this fails closed and sends nothing.
   const testRun = underTestRunner();
   const portVar = String((testRun && env === process.env ? "" : env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
-  const url = `http://127.0.0.1:${portVar || 4180}${VS_SERVER_SPAWN_ROUTE}`;
+  // idea-1381: the port is spliced into the URL that carries the agent's token, so only 1-5 digits in 1-65535 pass. Anything
+  // else ("4180@evil.example", "4180/x?", "99999", "0x10") fails closed like a missing port: 503, nothing sent, never the default.
+  const portOk = /^[0-9]{1,5}$/.test(portVar) && Number(portVar) >= 1 && Number(portVar) <= 65535;
+  const url = `http://127.0.0.1:${portVar ? (portOk ? Number(portVar) : "(invalid port)") : 4180}${VS_SERVER_SPAWN_ROUTE}`;
   const down = (why) => Object.assign(new RunnerHttpError(503, `VS server unreachable at ${url} (${why}): an agent spawns only through the VibeSquad server; nothing was spawned. Start or restart VibeSquad, then retry.`), { code: "VS_SERVER_DOWN", unreachable: true });
   if (!portVar && testRun) throw down("no explicit VIBESQUAD_PORT under a test runner");
+  if (portVar && !portOk) throw down(`VIBESQUAD_PORT ${JSON.stringify(portVar.slice(0, 32))} is not a port number (1-65535)`);
   let res;
   try {
     res = await fetchImpl(url, {

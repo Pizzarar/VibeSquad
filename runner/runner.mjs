@@ -136,12 +136,14 @@ export const PROTECTED_META_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pro
 // idea-1046: digestTurn (agent-duties.ts DIGEST_TURN_LABEL) is a digest marker like digestFor, so a meta patch may not set it either.
 // idea-1205: vs.route (the spawn hook's route, server/hooks/agent-duties.ts ROUTE_LABEL) is read by server/verdict.mjs
 // isReviewerAgent (role=) and the usage fold (family=); no agent may rewrite it after spawn.
-export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route'];
+// idea-1381: vs.spawn-configured likewise (enforceProfileAfterSpawn, server/hooks/agent-duties.ts agent.created: a patched "1"
+// skips its model/mode backstop). Its only writers are the spawn hook path (createAgent) and admin label writes (no caller).
+export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
  * and the hook's own value must survive. RunnerBackend.createAgent drops any caller-supplied value BEFORE the hook runs
- * (server/backend/runner-backend.mjs), and the meta patch 403 above keeps vs.route from being rewritten later.
+ * (server/backend/runner-backend.mjs), and the meta patch 403 above (PROTECTED_LABEL_KEYS) keeps both from being rewritten later.
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */

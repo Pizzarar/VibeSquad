@@ -1,12 +1,12 @@
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdtempSync, existsSync, mkdirSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, existsSync, mkdirSync, rmSync, readdirSync, statSync, symlinkSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
-import { parseClaudeRateLimit, parseAgyUsage, LimitStore, createAgyUsagePoller, runAgyUsage, runAgyUsageIsolated, makeAgyIsolatedHome, winCurrentUserSid } from '../runner/limits.mjs';
+import { parseClaudeRateLimit, parseAgyUsage, LimitStore, createAgyUsagePoller, runAgyUsage, runAgyUsageIsolated, makeAgyIsolatedHome, winCurrentUserSid, isWinUserSid, parseWhoamiUserSid, winOwnerOnlySddlOk, winPrivateParent } from '../runner/limits.mjs';
 import { execFileSync } from 'node:child_process';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { Runner } from '../runner/runner.mjs';
@@ -319,25 +319,29 @@ test('review Bug3: scratch home is private (0700/0600) and a failed token copy l
   assert.deepEqual(readdirSync(base2), []);
 });
 
-// idea-1217: mode bits are ignored on win32, where the scratch home inherits %TEMP%'s DACL (on mediapp 11-30 that carried
-// CodexSandboxUsers:(M)). Read each level's DACL as SDDL (icacls /save) and require: inheritance cut (P), and every ACE an
-// allow for the current user's SID alone.
-test('idea-1217: win32 scratch root, home, state dir and token are owner-only (no inherited ACEs, current user SID alone)', { skip: process.platform !== 'win32' }, () => {
+// idea-1217 / idea-1387: mode bits are ignored on win32, where a dir inherits its parent's DACL (%TEMP% on the Windows box 11-30 carried
+// CodexSandboxUsers:(M)). Read each level's security descriptor as SDDL (Get-Acl) and require: the per-user parent is owned by
+// the current user with inheritance cut (P) and one ACE for that user; the root, home, state dir and token below it carry
+// allow ACEs for the current user's SID alone (inherited from the parent from birth: no mkdtemp->icacls window).
+const winSddl = (p) => execFileSync(path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+  ['-NoProfile', '-NonInteractive', '-Command', '[Console]::Out.Write((Get-Acl -LiteralPath $env:VS_T_P).Sddl)'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, VS_T_P: p } });
+test('idea-1387: win32 scratch root is made inside an owner-only parent; root, home, state dir and token grant the current user SID alone', { skip: process.platform !== 'win32' }, () => {
   const real = tmp(); const base = tmp();
   const st = path.join(real, '.gemini', 'antigravity-cli'); mkdirSync(st, { recursive: true });
   writeFileSync(path.join(st, 'antigravity-oauth-token'), 't');
   const iso = makeAgyIsolatedHome({ realHome: real, tmpBase: base });
   assert.ok(iso, 'scratch home created');
   const sid = winCurrentUserSid();
+  const root = path.dirname(iso.home);
+  const parent = path.dirname(root);
+  assert.equal(parent, path.join(base, `vs-agy-private-${sid}`));
   const dst = path.join(iso.home, '.gemini', 'antigravity-cli');
-  const saveDir = tmp();
   try {
-    for (const [i, p] of [path.dirname(iso.home), iso.home, dst, path.join(dst, 'antigravity-oauth-token')].entries()) {
-      const out = path.join(saveDir, `acl${i}.txt`);
-      execFileSync('icacls', [p, '/save', out, '/Q'], { windowsHide: true, stdio: 'ignore' });
-      const sddl = readFileSync(out, 'utf16le').replace(/^﻿/, '').split(/\r?\n/)[1] ?? '';
+    const top = winSddl(parent);
+    assert.ok(winOwnerOnlySddlOk(top, sid), `parent is owned by ${sid}, protected, one full-control ACE: ${top}`);
+    for (const p of [root, iso.home, dst, path.join(dst, 'antigravity-oauth-token')]) {
+      const sddl = winSddl(p);
       const dacl = sddl.slice(sddl.indexOf('D:'));
-      if (i === 0) assert.match(dacl, /^D:P/, `${p}: inheritance from %TEMP% is cut: ${sddl}`);
       const aces = [...dacl.matchAll(/\(([^)]*)\)/g)].map((m) => m[1].split(';'));
       assert.ok(aces.length > 0, `${p}: DACL has ACEs: ${sddl}`);
       for (const ace of aces) {
@@ -345,21 +349,122 @@ test('idea-1217: win32 scratch root, home, state dir and token are owner-only (n
         assert.equal(ace[5], sid, `${p}: only the current user (${sid}) is granted: ${sddl}`);
       }
     }
+    // Reused, re-verified: a second home lands in the same parent.
+    const iso2 = makeAgyIsolatedHome({ realHome: real, tmpBase: base });
+    assert.equal(path.dirname(path.dirname(iso2.home)), parent);
+    iso2.cleanup();
   } finally { iso.cleanup(); }
-  assert.equal(existsSync(path.dirname(iso.home)), false, 'cleanup removes the scratch root');
+  assert.equal(existsSync(root), false, 'cleanup removes the scratch root');
+  assert.equal(existsSync(parent), true, 'the parent stays for the next poll');
 });
 
-test('idea-1217: a failed owner-only restriction, or a scratch root that changed before it, leaves no home and no token copy', () => {
+test('idea-1387: win32 real PowerShell path: a parent squatted with an inherited DACL (made by plain mkdir) or a drifted DACL fails closed: no home, no token copy', { skip: process.platform !== 'win32' }, () => {
+  const real = tmp();
+  const st = path.join(real, '.gemini', 'antigravity-cli'); mkdirSync(st, { recursive: true });
+  writeFileSync(path.join(st, 'antigravity-oauth-token'), 't');
+  const sid = winCurrentUserSid();
+  const base = tmp();
+  const squat = path.join(base, `vs-agy-private-${sid}`);
+  mkdirSync(squat); // inherits tmp's DACL, like a dir another Temp writer made first
+  assert.throws(() => winPrivateParent(base), /not owner-only/);
+  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base }), null);
+  assert.deepEqual(readdirSync(squat), [], 'no scratch root in a parent that failed the check');
+  // A good parent whose DACL later gains a second ACE (Everyone read): refused on the next poll.
+  const base2 = tmp();
+  const good = winPrivateParent(base2);
+  execFileSync(path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe'), [good, '/grant', '*S-1-1-0:(OI)(CI)R', '/Q'], { windowsHide: true, stdio: 'ignore' });
+  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base2 }), null);
+  assert.deepEqual(readdirSync(good), []);
+});
+
+test('idea-1387: win32 parent failure (no verified owner-only parent) leaves no home and no token copy; the root is made inside the parent it returns', () => {
   const real = tmp();
   const st = path.join(real, '.gemini', 'antigravity-cli'); mkdirSync(st, { recursive: true });
   writeFileSync(path.join(st, 'antigravity-oauth-token'), 't');
   const base = tmp();
-  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base, restrict: () => { throw new Error('icacls failed'); } }), null);
-  assert.deepEqual(readdirSync(base), [], 'restriction failure: nothing left behind');
+  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base, platform: 'win32', privateParent: () => { throw new Error('not owner-only'); } }), null);
+  assert.deepEqual(readdirSync(base), [], 'parent failure: nothing created');
   const base2 = tmp();
-  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base2, restrict: (root) => mkdirSync(path.join(root, 'home')) }), null, 'planted home');
-  assert.deepEqual(readdirSync(base2), [], 'planted entry: nothing left behind');
+  const parent = path.join(base2, 'vs-agy-private-S-1-5-21-1-2-3-1001'); mkdirSync(parent);
+  const seen = [];
+  const iso = makeAgyIsolatedHome({ realHome: real, tmpBase: base2, platform: 'win32', privateParent: (b) => { seen.push(b); return parent; } });
+  assert.deepEqual(seen, [base2], 'asked once per home, with the tmpBase');
+  assert.equal(path.dirname(path.dirname(iso.home)), parent, 'root is a child of the verified parent');
+  assert.equal(readFileSync(path.join(iso.home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'), 't');
+  iso.cleanup();
+  assert.deepEqual(readdirSync(parent), [], 'cleanup removes the root, keeps the parent');
+  // POSIX is unchanged: the parent hook is never asked, the root is a direct mkdtemp under tmpBase.
   const base3 = tmp();
-  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base3, restrict: (root) => writeFileSync(path.join(root, 'x'), '') }), null, 'any planted entry');
-  assert.deepEqual(readdirSync(base3), []);
+  const posix = makeAgyIsolatedHome({ realHome: real, tmpBase: base3, platform: 'linux', privateParent: () => { throw new Error('must not be called'); } });
+  assert.equal(path.dirname(path.dirname(posix.home)), base3);
+  posix.cleanup();
+});
+
+test('idea-1387: user SIDs: local/domain S-1-5-... and Entra ID S-1-12-1-... pass; anything else fails closed', () => {
+  for (const sid of ['S-1-5-21-1111111111-2222222222-3333333333-1001', 'S-1-12-1-1234567890-1234567890-1234567890-1234567890', 'S-1-5-18', 'S-1-12-1-1-2-3-4']) assert.equal(isWinUserSid(sid), true, sid);
+  for (const sid of ['', 'S-1-5', 'S-1-5-', 'S-1-5--21', 'S-1-5-21-', 'S-1-12-1', 'S-1-12-2-1-2-3-4', 'S-1-12-1-1-2-3-4x', 'S-1-1-0', 'S-1-16-12288', 's-1-5-21-1', 'S-1-5-21-1 ', ' S-1-5-21-1',
+    'S-1-5-21-1:(OI)(CI)F', 'S-1-5-21-12345678901', `S-1-5${'-1'.repeat(16)}`, 'S-1-5-21-1\nS-1-5-18', 'S-1-5-21-1"', null, 42]) assert.equal(isWinUserSid(sid), false, JSON.stringify(sid));
+  assert.equal(parseWhoamiUserSid('"host\\user","S-1-5-21-1111111111-2222222222-3333333333-1001"\r\n'), 'S-1-5-21-1111111111-2222222222-3333333333-1001');
+  assert.equal(parseWhoamiUserSid('"AzureAD\\user","S-1-12-1-1111111111-2222222222-3333333333-444444444"\r\n'), 'S-1-12-1-1111111111-2222222222-3333333333-444444444');
+  for (const out of ['', 'ERROR: x', '"a","S-1-1-0"', '"a","S-1-5-21-1"\r\n"b","S-1-5-21-2"', '"a","S-1-5-21-1-"', '"a","S-1-12-1-x"', 'S-1-5-21-1', '"S-1-5-21-1"', '"a","S-1-5-21-1",""']) {
+    assert.throws(() => parseWhoamiUserSid(out), /no SID/, JSON.stringify(out));
+  }
+  const run = (_f, args) => { assert.deepEqual(args, ['/user', '/fo', 'csv', '/nh']); return '"AzureAD\\u","S-1-12-1-1-2-3-4"\r\n'; };
+  assert.equal(winCurrentUserSid({ run }), 'S-1-12-1-1-2-3-4');
+});
+
+test('idea-1387: winOwnerOnlySddlOk accepts only owner = user, protected DACL, one inheritable full-control ACE for that user', () => {
+  const sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001';
+  const ok = `O:${sid}G:S-1-5-21-1111111111-2222222222-3333333333-513D:P(A;OICI;FA;;;${sid})`; // the Windows box, 11-30 (Get-Acl after the create)
+  assert.equal(winOwnerOnlySddlOk(ok, sid), true);
+  assert.equal(winOwnerOnlySddlOk(`O:${sid}G:DUD:PAI(A;OICI;FA;;;${sid})`, sid), true);
+  const entra = 'S-1-12-1-1-2-3-4';
+  assert.equal(winOwnerOnlySddlOk(`O:${entra}G:${entra}D:P(A;OICI;FA;;;${entra})`, entra), true);
+  const bad = [
+    `O:BAG:DUD:P(A;OICI;FA;;;${sid})`, // owned by Administrators (or anyone else): they can rewrite the DACL
+    `O:S-1-5-21-9-9-9-1002G:DUD:P(A;OICI;FA;;;${sid})`, // squatter owns it
+    `O:${sid}G:DUD:(A;OICI;FA;;;${sid})`, // not protected: inherits Temp's ACEs
+    `O:${sid}G:DUD:AI(A;OICIID;FA;;;${sid})`,
+    `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1005)`, // CodexSandboxUsers-style extra ACE
+    `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})(A;OICI;FR;;;WD)`,
+    `O:${sid}G:DUD:P(A;OICI;FR;;;${sid})`, // not full control
+    `O:${sid}G:DUD:P(A;CI;FA;;;${sid})`, // files would not inherit
+    `O:${sid}G:DUD:P(D;OICI;FA;;;${sid})`,
+    `O:${sid}G:DUD:P(A;OICI;FA;;;S-1-5-21-9-9-9-1002)`,
+    `O:${sid}G:DUD:P`, // empty DACL
+    `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})S:AI`, // trailing SACL / junk
+    `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})\n(A;OICI;FA;;;WD)`,
+    '', null,
+  ];
+  for (const b of bad) assert.equal(winOwnerOnlySddlOk(b, sid), false, String(b));
+  assert.equal(winOwnerOnlySddlOk(ok, 'S-1-1-0'), false, 'only a user SID is ever accepted');
+});
+
+test('idea-1387: winPrivateParent passes dir and SID by env (never in the script), runs Windows PowerShell by absolute path, and throws on a bad SID, a non-owner-only SDDL or a failed run', () => {
+  const base = tmp();
+  const sid = 'S-1-5-21-1-2-3-1001';
+  const dir = path.join(base, `vs-agy-private-${sid}`);
+  const calls = [];
+  const good = (file, args, opts) => { calls.push({ file, args, opts }); mkdirSync(dir, { recursive: true }); return `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})`; };
+  assert.equal(winPrivateParent(base, { sid, run: good }), dir);
+  const c = calls[0];
+  assert.match(c.file, /System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i);
+  assert.equal(c.args[c.args.length - 2], '-EncodedCommand');
+  const script = Buffer.from(c.args.at(-1), 'base64').toString('utf16le');
+  assert.ok(!script.includes(sid) && !script.includes(base), 'no input is spliced into the script');
+  assert.match(script, /CreateDirectory\(\$p, \$sec\)/, 'created with its DACL in one call');
+  assert.equal(c.opts.env.VS_AGY_PRIVATE_DIR, dir);
+  assert.equal(c.opts.env.VS_AGY_PRIVATE_SID, sid);
+  assert.throws(() => winPrivateParent(base, { sid: 'S-1-5-21-1:(OI)(CI)F', run: () => { throw new Error('must not run'); } }), /no valid user SID/);
+  assert.throws(() => winPrivateParent(base, { sid, run: () => `O:BAG:DUD:P(A;OICI;FA;;;${sid})` }), /not owner-only/);
+  assert.throws(() => winPrivateParent(base, { sid, run: () => { throw new Error('powershell failed'); } }), /powershell failed/);
+  // A verified SDDL on a path that is not a plain directory (a link swapped in) still fails.
+  const base2 = tmp();
+  writeFileSync(path.join(base2, `vs-agy-private-${sid}`), '');
+  assert.throws(() => winPrivateParent(base2, { sid, run: () => `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})` }), /not a plain directory/);
+  if (process.platform !== 'win32') {
+    const base3 = tmp();
+    symlinkSync(tmp(), path.join(base3, `vs-agy-private-${sid}`));
+    assert.throws(() => winPrivateParent(base3, { sid, run: () => `O:${sid}G:DUD:P(A;OICI;FA;;;${sid})` }), /not a plain directory/);
+  }
 });

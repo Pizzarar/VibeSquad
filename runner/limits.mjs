@@ -4,7 +4,7 @@
 //    so the runner polls it after turns (see createAgyUsagePoller).
 // Records land in <runner home>/limits.jsonl, append-only, one line each:
 //   { at, provider, window: "5h"|"weekly", usedPct (0-100), resetsAt (ISO), source: "provider"|"estimate", agentId }
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -118,36 +118,81 @@ const AGY_STATE_REL = path.join('.gemini', 'antigravity-cli');
 const AGY_AUTH_FILES = ['antigravity-oauth-token', 'settings.json', 'installation_id'];
 // The token is copied byte-for-byte and discarded: safe while Google does not rotate refresh tokens (a rotation would stale the real file).
 //
-// idea-1217 (Windows ACL): mode bits do nothing on win32; a new dir just inherits its parent's DACL. The default tmpBase there
-// (%LOCALAPPDATA%\Temp) is NOT owner-only: on mediapp (11-30) it carries MEDIAPP\CodexSandboxUsers:(OI)(CI)(M) and a sandbox
-// SID with (M), so a Codex sandbox user could read the copied token. So on win32 the mkdtemp root is cut off from inheritance
-// and granted to the current user's SID only (restrictDirToOwner), and HOME is a fresh subdir created AFTER that. Anything
-// created in the root during the window before the restriction (or via a handle opened then) makes mkdir fail or the root
-// non-empty: fail closed. If the restriction itself fails: no home, no token copy (same as the POSIX copy-failure path).
-// POSIX: mkdtemp is already 0700, the state dir is 0700 and the token 0600.
+// idea-1217 / idea-1387 (Windows ACL): mode bits do nothing on win32; a new dir just inherits its parent's DACL. The default
+// tmpBase there (%LOCALAPPDATA%\Temp) is NOT owner-only: on mediapp (11-30) it carries MEDIAPP\CodexSandboxUsers:(OI)(CI)(M)
+// and a sandbox SID with (M), so a Codex sandbox user could read the copied token. 1217 cut each mkdtemp root off with icacls
+// AFTER mkdtemp, which left a window where the root carried the Temp DACL (a sandbox user could open a handle or plant an
+// entry). 1387 closes it: the per-run root is made INSIDE a per-user parent (vs-agy-private-<SID>) that is created once with
+// its owner-only DACL already set (one CreateDirectory(path, DirectorySecurity) call: no window, even the first time), and
+// whose owner and DACL are checked on every poll (winPrivateParent). A root made in it inherits only the owner's ACE from
+// birth. A parent someone else created (owner is not us), one whose DACL drifted, a link, or any failure of the check: no
+// home, no token copy (same as the POSIX copy-failure path).
+// POSIX (unchanged): mkdtemp is already 0700, the state dir is 0700 and the token 0600.
 const WIN_SYSTEM32 = () => path.win32.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32');
-export function winCurrentUserSid() {
-  const out = execFileSync(path.win32.join(WIN_SYSTEM32(), 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
-  const m = out.match(/"(S-1-5-[0-9-]+)"/);
-  if (!m) throw new Error('whoami /user: no SID in output');
+// idea-1387: a local/domain account (S-1-5-...) or a Microsoft Entra ID account (S-1-12-1-...). Digits and dashes only, every
+// sub-authority 1-10 digits (32-bit), at most 15 of them (SID_MAX_SUB_AUTHORITIES): the SID is spliced into icacls / PowerShell input.
+const WIN_USER_SID_RE = /^S-1-(?:5(?:-[0-9]{1,10}){1,15}|12-1(?:-[0-9]{1,10}){1,14})$/;
+export const isWinUserSid = (sid) => typeof sid === 'string' && WIN_USER_SID_RE.test(sid);
+// `whoami /user /fo csv /nh` prints exactly one row: "domain\user","SID". Anything else is no SID (fail closed).
+export function parseWhoamiUserSid(out) {
+  const m = String(out ?? '').trim().match(/^"[^"\r\n]*","([^"\r\n]*)"$/);
+  if (!m || !isWinUserSid(m[1])) throw new Error('whoami /user: no SID in output');
   return m[1];
 }
-// win32: drop inherited ACEs and grant the current user alone full control (inherited by everything created inside). No-op on POSIX.
-export function restrictDirToOwner(dir, { platform = process.platform } = {}) {
-  if (platform !== 'win32') return;
-  execFileSync(path.win32.join(WIN_SYSTEM32(), 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${winCurrentUserSid()}:(OI)(CI)F`, '/Q'], { windowsHide: true, timeout: 15_000, stdio: 'ignore' });
+export function winCurrentUserSid({ run = execFileSync } = {}) {
+  return parseWhoamiUserSid(run(path.win32.join(WIN_SYSTEM32(), 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 }));
 }
-export function makeAgyIsolatedHome({ realHome = os.homedir(), tmpBase = os.tmpdir(), restrict = restrictDirToOwner } = {}) {
+// The parent's security descriptor (Get-Acl .Sddl) must be exactly: owner = the current user, DACL protected (no inherited
+// ACEs), one ACE granting that user full control inherited by every child. No SACL, no other ACE, nothing else.
+export function winOwnerOnlySddlOk(sddl, sid) {
+  if (!isWinUserSid(sid)) return false;
+  const m = String(sddl ?? '').trim().match(/^O:(S-1-[0-9-]+)G:(?:S-1-[0-9-]+|[A-Z]{2})D:P(?:AR)?(?:AI)?\(A;OICI;FA;;;(S-1-[0-9-]+)\)$/);
+  return !!m && m[1] === sid && m[2] === sid;
+}
+// Creates the parent (if missing) with the owner-only DACL in the same call, then prints its SDDL. Inputs come in by env, never
+// spliced into the script. Windows PowerShell 5.1 (.NET Framework: the CreateDirectory(string, DirectorySecurity) overload).
+const WIN_PRIVATE_PARENT_PS = [
+  "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'",
+  '$p = $env:VS_AGY_PRIVATE_DIR',
+  '$sid = New-Object System.Security.Principal.SecurityIdentifier($env:VS_AGY_PRIVATE_SID)',
+  'if (-not (Test-Path -LiteralPath $p)) {',
+  '  $sec = New-Object System.Security.AccessControl.DirectorySecurity',
+  '  $sec.SetOwner($sid)',
+  '  $sec.SetAccessRuleProtection($true, $false)',
+  "  $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))",
+  '  [void][System.IO.Directory]::CreateDirectory($p, $sec)',
+  '}',
+  '$item = Get-Item -LiteralPath $p -Force',
+  "if (-not $item.PSIsContainer) { throw 'not a directory' }",
+  "if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'reparse point' }",
+  '[Console]::Out.Write((Get-Acl -LiteralPath $p).Sddl)',
+].join('\n');
+// win32: the per-user owner-only parent under tmpBase (created once, verified every call). Throws unless it verifies.
+export function winPrivateParent(tmpBase, { sid = winCurrentUserSid(), run = execFileSync } = {}) {
+  if (!isWinUserSid(sid)) throw new Error('no valid user SID');
+  const dir = path.join(tmpBase, `vs-agy-private-${sid}`);
+  const ps = path.win32.join(WIN_SYSTEM32(), 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const sddl = run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WIN_PRIVATE_PARENT_PS, 'utf16le').toString('base64')], {
+    encoding: 'utf8', windowsHide: true, timeout: 60_000, stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, VS_AGY_PRIVATE_DIR: dir, VS_AGY_PRIVATE_SID: sid },
+  });
+  if (!winOwnerOnlySddlOk(sddl, sid)) throw new Error(`${dir} is not owner-only`);
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`${dir} is not a plain directory`);
+  return dir;
+}
+export function makeAgyIsolatedHome({ realHome = os.homedir(), tmpBase = os.tmpdir(), platform = process.platform, privateParent = winPrivateParent } = {}) {
   if (isForbiddenRealUserHome(realHome)) return null; // a test must never copy the developer's real sign-in into /tmp
   const src = path.join(realHome, AGY_STATE_REL);
   if (!existsSync(path.join(src, AGY_AUTH_FILES[0]))) return null; // not signed in: nothing to poll
-  const root = mkdtempSync(path.join(tmpBase, 'vs-agy-usage-'));
+  let root;
+  try { root = mkdtempSync(path.join(platform === 'win32' ? privateParent(tmpBase) : tmpBase, 'vs-agy-usage-')); }
+  catch { return null; } // win32: no verified owner-only parent, no scratch root
   const cleanup = () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } };
   const home = path.join(root, 'home');
   const dst = path.join(home, AGY_STATE_REL);
   try {
-    restrict(root);
-    if (readdirSync(root).length) throw new Error('scratch root changed before it was restricted');
+    if (readdirSync(root).length) throw new Error('scratch root is not empty');
     mkdirSync(home, { mode: 0o700 }); // not recursive: an entry planted under this name fails the call
     mkdirSync(dst, { recursive: true, mode: 0o700 });
     for (const f of AGY_AUTH_FILES) {
