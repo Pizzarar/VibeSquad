@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { renderToStaticMarkup } from "react-dom/server";
+import { transformSync } from "rolldown/utils";
 
 // C3 (PLAN_CRUNCH_MODE): one registry field (vibeMode), three surfaces through one component, so a click anywhere syncs the rest.
-const src = (f) => readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "src", f), "utf8");
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const src = (f) => readFileSync(join(ROOT, "src", f), "utf8");
 
 test("CrunchToggle writes only vibeMode on the matching Squad and reads it live from the registry", () => {
   const c = src("CrunchToggle.tsx");
@@ -24,7 +27,7 @@ test("CrunchToggle writes only vibeMode on the matching Squad and reads it live 
 
 test("all three surfaces use the Crunch all lanes label and the shared state", () => {
   const ade = src("BoringAde.tsx"), app = src("App.tsx"), modal = src("TeamSettingsModal.tsx");
-  assert.ok(ade.includes('<CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" />'), "Normal topbar pill");
+  assert.ok(ade.includes('<CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />'), "Normal topbar pill names Squad on Desk/Usage only");
   assert.ok(ade.indexOf("<CrunchToggle") > ade.indexOf('data-testid="boring-details-toggle"'), "last in the actions cluster, after Split/Details (does not shift)");
   assert.ok(ade.includes("<ProjectTabs projectId={view.team.id}"), "Code|Storybook tabs intact");
   assert.ok(app.includes('<CrunchToggle key={props.squadId} teamId={props.squadId} variant="psycho" />'), "Psycho chip, always rendered");
@@ -77,4 +80,66 @@ test("r3: Psycho chip keyed, flip hook resets on Squad change, Storybook-aware c
   assert.match(b, /html\[data-vibe="boring"\] \.btn\.phone-crunch-btn\.on \{[^}]*box-shadow: inset 3px 0 0 var\(--accent\)/);
   assert.match(b, /\.btn\.phone-crunch-btn\[data-failed\] \{ color: var\(--st-err/);
   assert.ok(!/phone-crunch-btn[^{]*\{[^}]*opacity: (?!1;)/.test(b));
+});
+
+test("idea-1339 m7: Desk/Usage Crunch pill names the Squad, Squad pages omit it, and long names truncate with full title", async () => {
+  const reactUrl = import.meta.resolve("react");
+  const longName = "Super Long Squad Name That Would Blow Out The Topbar Layout";
+  let mockTeam = { id: "vs", name: "VibeSquad", vibeMode: false, lanes: [{ id: "bug", crunch: true }, { id: "ui" }] };
+  globalThis.__ctUiMock = { getTeams: () => [mockTeam] };
+  const hooksData = `data:text/javascript;base64,${Buffer.from(
+    `export * from ${JSON.stringify(reactUrl)};
+export const useState = (i) => [typeof i === "function" ? i() : i, () => {}];
+export const useRef = (i) => ({ current: i });
+export const useEffect = () => {};
+export const useCallback = (fn) => fn;`,
+  ).toString("base64")}`;
+  const teamsData = `data:text/javascript;base64,${Buffer.from(
+    `export const getTeams = () => globalThis.__ctUiMock.getTeams();
+export const useTeams = () => globalThis.__ctUiMock.getTeams();
+export const saveTeams = async () => ({ disk: true });
+export const resetTeamsToDisk = () => {};`,
+  ).toString("base64")}`;
+  const cmUrl = new URL("../src/crunchMode.ts", import.meta.url).href;
+  const ctCode = transformSync("CrunchToggle.tsx", src("CrunchToggle.tsx"), {
+    lang: "tsx",
+    jsx: { runtime: "classic" },
+  })
+    .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
+    .replace(/from "react"/, `from ${JSON.stringify(hooksData)}`)
+    .replace(/from "\.\/crunchMode"/, `from ${JSON.stringify(cmUrl)}`)
+    .replace(/from "\.\/teams"/, `from ${JSON.stringify(teamsData)}`);
+  const { CrunchToggle } = await import(`data:text/javascript;base64,${Buffer.from(ctCode).toString("base64")}`);
+  const textOf = (el) => renderToStaticMarkup(el).replace(/<[^>]+>/g, "");
+
+  try {
+    // Squad page (showSquad false/omitted): no "· <Squad>" in visible text, tooltip + aria still name the Squad.
+    const squadEl = CrunchToggle({ teamId: "vs", variant: "boring", showSquad: false });
+    assert.equal(textOf(squadEl), "Crunch all lanes off (1 lane overrides)");
+    assert.ok(!textOf(squadEl).includes("· VibeSquad"));
+    assert.match(squadEl.props.title, /· VibeSquad:/);
+    assert.equal(squadEl.props["aria-label"], "Crunch all lanes off (1 lane overrides) · VibeSquad");
+
+    // Desk/Usage page (showSquad true): appends "· <Squad>" and keeps override suffix.
+    const deskEl = CrunchToggle({ teamId: "vs", variant: "boring", showSquad: true });
+    assert.equal(textOf(deskEl), "Crunch all lanes off (1 lane overrides) · VibeSquad");
+    assert.match(renderToStaticMarkup(deskEl), /class="boring-crunch-squad" data-testid="crunch-toggle-squad">VibeSquad<\/span>/);
+    assert.match(deskEl.props.title, /· VibeSquad:/);
+    assert.equal(deskEl.props["aria-label"], "Crunch all lanes off (1 lane overrides) · VibeSquad");
+
+    // Long Squad name: rendered in the truncating .boring-crunch-squad span with full name preserved in title + aria-label.
+    mockTeam = { id: "long", name: longName, vibeMode: true, lanes: [] };
+    const longEl = CrunchToggle({ teamId: "long", variant: "boring", showSquad: true });
+    assert.equal(textOf(longEl), `Crunch all lanes on · ${longName}`);
+    assert.ok(longEl.props.title.includes(longName), "full Squad name in title");
+    assert.equal(longEl.props["aria-label"], `Crunch all lanes on · ${longName}`);
+  } finally {
+    delete globalThis.__ctUiMock;
+  }
+
+  // CSS truncation rule sits before the B18a/c marker and dims by colour only (no opacity).
+  const b = src("boring.css");
+  const ruleIdx = b.indexOf(".boring-crunch-squad");
+  assert.ok(ruleIdx > 0 && ruleIdx < b.indexOf("/* B18a/c visual (@bor) */"), "truncation rule stays outside B18/D4 marker sections");
+  assert.match(b, /\.boring-crunch-squad \{[^}]*max-width:[^;]+;[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
 });

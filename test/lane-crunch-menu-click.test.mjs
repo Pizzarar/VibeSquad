@@ -585,3 +585,110 @@ test("idea-1359: item action that moves focus asynchronously ends on the new tar
   assert.deepEqual(errs, []);
   await context.close();
 });
+
+test("idea-1339 m7: Crunch pill shows '· <Squad>' on Desk and Usage only, omits on Squad pages, and truncates long names with full title", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const longName = "Super Long Squad Name That Would Blow Out The Topbar Layout";
+  const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
+  const vs = exampleReg.teams.find((tm) => tm.id === "vibesquad");
+  vs.vibeMode = true;
+  vs.lanes.find((l) => l.id === "plugins").crunch = false;
+  const reg = { ...exampleReg, revision: "m7-1" };
+
+  const runWithReg = async (fixture, viewport = { width: 1920, height: 1080 }) => {
+    const context = await browser.newContext({ viewport });
+    await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+    const routeTeams = async (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(fixture) });
+    await context.route("**/api/teams", routeTeams);
+    await context.route("**/__vibesquad/teams", routeTeams);
+    const page = await context.newPage();
+    const errs = [];
+    page.on("pageerror", (e) => errs.push(String(e)));
+    return { context, page, errs };
+  };
+
+  // 1. Desk & Usage show "· <Squad>" (preserving override suffix); Squad Overview & Chat omit it.
+  {
+    const { context, page, errs } = await runWithReg(reg);
+    await page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="boring-decisions-view"]', { timeout: 20000 });
+    await page.waitForSelector('[data-testid="crunch-toggle-squad"]', { timeout: 20000 });
+
+    const pill = page.locator('[data-testid="crunch-toggle"]');
+    const deskText = (await pill.textContent() ?? "").trim();
+    const squadName = (await page.locator('[data-testid="crunch-toggle-squad"]').textContent() ?? "").trim();
+    assert.ok(squadName.length > 0, `Desk pill names the Squad (got "${deskText}")`);
+    assert.ok(deskText.endsWith(`· ${squadName}`), `Desk pill ends with '· <Squad>' (got "${deskText}")`);
+    const deskBox = await pill.boundingBox();
+    assert.ok(deskBox && deskBox.height <= 32, `Desk pill stays single-line (height=${deskBox?.height})`);
+    assert.match(await pill.getAttribute("title"), new RegExp(`· ${squadName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:`));
+    assert.match(await pill.getAttribute("aria-label"), new RegExp(`· ${squadName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+
+    // Switch to Usage page: still shows "· <Squad>".
+    await page.locator('[data-testid="boring-usage-btn"]').click();
+    await page.waitForSelector('[data-testid="boring-usage-view"]', { timeout: 10000 });
+    const usageText = (await pill.textContent() ?? "").trim();
+    assert.equal(await page.locator('[data-testid="crunch-toggle-squad"]').count(), 1, "Usage page keeps Squad span");
+    assert.ok(usageText.endsWith(`· ${squadName}`), `Usage pill ends with '· <Squad>' (got "${usageText}")`);
+
+    // Navigate to Squad Overview (?team=vibesquad): omits "· <Squad>", keeps override suffix + tooltip/aria.
+    await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="boring-project-view"]', { timeout: 20000 });
+    await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
+    const projText = (await pill.textContent() ?? "").trim();
+    assert.equal(await page.locator('[data-testid="crunch-toggle-squad"]').count(), 0, "Squad Overview omits Squad span");
+    assert.equal(projText, "Crunch all lanes on (1 lane overrides)", `Squad Overview keeps state + override suffix without Squad (got "${projText}")`);
+    assert.match(await pill.getAttribute("title"), /· VibeSquad:/);
+    assert.equal(await pill.getAttribute("aria-label"), "Crunch all lanes on (1 lane overrides) · VibeSquad");
+
+    // Navigate to Squad Chat (?agent=demo-impl-1): omits "· <Squad>".
+    await page.goto(`${baseUrl}/?demo=&agent=demo-impl-1`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="crunch-toggle"]', { timeout: 20000 });
+    await page.waitForTimeout(300);
+    const chatText = (await pill.textContent() ?? "").trim();
+    assert.equal(await page.locator('[data-testid="crunch-toggle-squad"]').count(), 0, "Squad chat omits Squad span");
+    assert.ok(!chatText.includes("· "), `Squad chat omits '· <Squad>' (got "${chatText}")`);
+
+    assert.deepEqual(errs, []);
+    await context.close();
+  }
+
+  // 2. Long Squad name on Decision Desk at 1280x720: truncates with ellipsis, full name in title, no topbar/page overflow.
+  {
+    const longReg = JSON.parse(JSON.stringify(reg));
+    for (const tm of longReg.teams) tm.name = longName;
+    const { context, page, errs } = await runWithReg(longReg, { width: 1280, height: 720 });
+    await page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="crunch-toggle-squad"]', { timeout: 20000 });
+    const metrics = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid="crunch-toggle"]');
+      const sq = document.querySelector('[data-testid="crunch-toggle-squad"]');
+      const bar = document.querySelector('[data-testid="boring-topbar"]');
+      const cs = getComputedStyle(sq);
+      return {
+        title: btn.getAttribute("title") ?? "",
+        aria: btn.getAttribute("aria-label") ?? "",
+        sqText: sq.textContent ?? "",
+        sqSW: sq.scrollWidth,
+        sqCW: sq.clientWidth,
+        textOverflow: cs.textOverflow,
+        overflow: cs.overflow,
+        barSW: bar.scrollWidth,
+        barCW: bar.clientWidth,
+        docSW: document.documentElement.scrollWidth,
+        docCW: document.documentElement.clientWidth,
+      };
+    });
+    assert.equal(metrics.sqText, longName);
+    assert.ok(metrics.sqSW > metrics.sqCW, `long Squad name truncates (scrollWidth ${metrics.sqSW} > clientWidth ${metrics.sqCW})`);
+    assert.equal(metrics.textOverflow, "ellipsis");
+    assert.equal(metrics.overflow, "hidden");
+    assert.ok(metrics.title.includes(longName), "full Squad name in title");
+    assert.ok(metrics.aria.includes(longName), "full Squad name in aria-label");
+    assert.ok(metrics.barSW <= metrics.barCW, `topbar does not overflow (${metrics.barSW} <= ${metrics.barCW})`);
+    assert.ok(metrics.docSW <= metrics.docCW, `document does not overflow (${metrics.docSW} <= ${metrics.docCW})`);
+    assert.deepEqual(errs, []);
+    await context.close();
+  }
+});
