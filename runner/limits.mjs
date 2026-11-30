@@ -119,7 +119,7 @@ const AGY_AUTH_FILES = ['antigravity-oauth-token', 'settings.json', 'installatio
 // The token is copied byte-for-byte and discarded: safe while Google does not rotate refresh tokens (a rotation would stale the real file).
 //
 // idea-1217 / idea-1387 (Windows ACL): mode bits do nothing on win32; a new dir just inherits its parent's DACL. The default
-// tmpBase there (%LOCALAPPDATA%\Temp) is NOT owner-only: on mediapp (11-30) it carries MEDIAPP\CodexSandboxUsers:(OI)(CI)(M)
+// tmpBase there (%LOCALAPPDATA%\Temp) is NOT owner-only: on the Windows box (11-30) it carries <HOST>\CodexSandboxUsers:(OI)(CI)(M)
 // and a sandbox SID with (M), so a Codex sandbox user could read the copied token. 1217 cut each mkdtemp root off with icacls
 // AFTER mkdtemp, which left a window where the root carried the Temp DACL (a sandbox user could open a handle or plant an
 // entry). 1387 closes it: the per-run root is made INSIDE a per-user parent (vs-agy-private-<SID>) that is created once with

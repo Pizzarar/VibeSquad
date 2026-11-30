@@ -4,7 +4,7 @@
 **Auditor:** worker (DeepSeek) · **Branch:** `unit-owner-turn-audit`
 
 **Sources:**
-- `C:\Users\Fugma\.gemini\antigravity-cli\brain\0ccd7488-77d7-47f1-b289-b4f514805305\scratch\owner-turns-extracted.json` (176 extracted owner turns: 82 Gemini / 94 Claude, plus interrupt/steer telemetry).
+- `C:\Users\<user>\.gemini\antigravity-cli\brain\0ccd7488-77d7-47f1-b289-b4f514805305\scratch\owner-turns-extracted.json` (176 extracted owner turns: 82 Gemini / 94 Claude, plus interrupt/steer telemetry).
 - Verbatim owner quotes in `docs/PLAN_*.md` ("## Aub's words", "## Owner's words (verbatim)").
 - Live send-path confirmation in `src/paseo.ts` (`sendMessage` defaults `activeTurnBehavior: "steer"`).
 
