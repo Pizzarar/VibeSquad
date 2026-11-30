@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
 import { useNowTick } from "./useNowTick";
 import { AgentDrawer } from "./AgentDrawer";
@@ -802,6 +802,26 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
   const opening = boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
   const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
+  const firstCrumbLabel = crumbs.length > 1 ? crumbs[0].label : null;
+  const firstCrumbRef = useRef<HTMLButtonElement | null>(null);
+  const [firstCrumbMeasure, setFirstCrumbMeasure] = useState<{ label: string; width: number } | null>(null);
+  useLayoutEffect(() => {
+    if (firstCrumbLabel === null) {
+      setFirstCrumbMeasure(null);
+      return;
+    }
+    let cancelled = false;
+    const measure = () => {
+      const w = firstCrumbRef.current?.scrollWidth;
+      if (!cancelled && w && w > 0) {
+        setFirstCrumbMeasure((prev) => (prev && prev.label === firstCrumbLabel && prev.width === w ? prev : { label: firstCrumbLabel, width: w }));
+      }
+    };
+    measure();
+    if (typeof document !== "undefined") void document.fonts?.ready?.then(measure);
+    return () => { cancelled = true; };
+  }, [firstCrumbLabel]);
+  const firstCrumbW = firstCrumbLabel !== null && firstCrumbMeasure?.label === firstCrumbLabel ? firstCrumbMeasure.width : null;
   const onCrumb = (key: Crumb["key"]) => {
     if (key === "project" && mode === "project") setOverviewTab("overview"); // on a sub-tab, the project crumb is its Overview
     if (key === "project") setMode("project");
@@ -1356,13 +1376,13 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
                 <span
                   key={c.key}
                   className="boring-crumb-seg"
-                  style={i === 0 && crumbs.length > 1 ? ({ "--crumb-w": `${c.label.length + 1}ch` } as React.CSSProperties) : undefined}
+                  style={i === 0 && crumbs.length > 1 && firstCrumbW != null ? ({ "--crumb-w": `${firstCrumbW}px` } as CSSProperties) : undefined}
                 >
                   {i > 0 && <span className="boring-crumb-sep" aria-hidden="true">›</span>}
                   {i === crumbs.length - 1 ? (
                     <span className="boring-crumb-cur" data-testid={`boring-crumb-${c.key}`} aria-current="page" title={c.label}>{c.label}</span>
                   ) : (
-                    <button type="button" className="boring-crumb-btn" data-testid={`boring-crumb-${c.key}`} onClick={() => onCrumb(c.key)} title={c.label}>{c.label}</button>
+                    <button ref={i === 0 ? firstCrumbRef : undefined} type="button" className="boring-crumb-btn" data-testid={`boring-crumb-${c.key}`} onClick={() => onCrumb(c.key)} title={c.label}>{c.label}</button>
                   )}
                 </span>
               ))}

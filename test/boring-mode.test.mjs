@@ -110,7 +110,7 @@ writeFileSync(
   `export * from ${JSON.stringify(reactUrl)};
 export const useRef = (init) => { const h = globalThis.__hs; const k = h.i++; if (!h.slots[k]) h.slots[k] = { current: init }; return h.slots[k]; };
 export const useMemo = (fn) => fn();
-export const useEffect = (fn, deps) => { const h = globalThis.__hs; const k = h.i++; const prev = h.slots[k]; const same = prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => Object.is(d, prev.deps[j])); if (same) return; if (prev && typeof prev.cleanup === "function") prev.cleanup(); const cleanup = fn(); h.slots[k] = { deps, cleanup }; }; export const useState = (init) => { const h = globalThis.__hs; const k = h.i++; if (!(k in h.slots)) h.slots[k] = typeof init === "function" ? init() : init; return [h.slots[k], (v) => { h.slots[k] = typeof v === "function" ? v(h.slots[k]) : v; }]; };`,
+export const useEffect = (fn, deps) => { const h = globalThis.__hs; const k = h.i++; const prev = h.slots[k]; const same = prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => Object.is(d, prev.deps[j])); if (same) return; if (prev && typeof prev.cleanup === "function") prev.cleanup(); const cleanup = fn(); h.slots[k] = { deps, cleanup }; }; export const useLayoutEffect = useEffect; export const useState = (init) => { const h = globalThis.__hs; const k = h.i++; if (!(k in h.slots)) h.slots[k] = typeof init === "function" ? init() : init; return [h.slots[k], (v) => { h.slots[k] = typeof v === "function" ? v(h.slots[k]) : v; }]; };`,
 );
 // BoringApp now owns a 30s `now` tick (R3 L1); the useEffect stub really runs it, so unref it or node never exits.
 const realSetInterval = globalThis.setInterval;
@@ -2514,10 +2514,12 @@ test("idea-1388: breadcrumb shrinks the first (project/Squad) ancestor crumb bef
   assert.ok(start > 0 && end > start, "idea-945/985 overlap fixes section present");
   const sect = css.slice(start, end);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg \{ flex: 0 1 auto; \}/);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) \{ flex-shrink: 1000000; min-width: min\(calc\(10ch \+ 8px\), var\(--crumb-w, calc\(10ch \+ 8px\)\)\); \}/);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) \{ flex-shrink: 1000000; min-width: min\(calc\(10ch \+ 8px\), var\(--crumb-w, 0px\)\); \}/);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) > \.boring-crumb-btn \{ min-width: 0; \}/);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:last-child \{ flex: 0 0 auto; \}/);
   assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-btn \{ min-width: 3ch;/);
   const tsx = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringAde.tsx"), "utf8");
-  assert.match(tsx, /i === 0 && crumbs\.length > 1 \? \(\{ "--crumb-w": `\$\{c\.label\.length \+ 1\}ch` \}/);
+  assert.match(tsx, /firstCrumbRef\.current\?\.scrollWidth/);
+  assert.match(tsx, /document\.fonts\?\.ready\?\.then\(measure\)/);
+  assert.match(tsx, /i === 0 && crumbs\.length > 1 && firstCrumbW != null \? \(\{ "--crumb-w": `\$\{firstCrumbW\}px` \}/);
 });
