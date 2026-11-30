@@ -12,6 +12,11 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { killTree } from "./proc-tree.mjs";
 
+// idea-1393: distinct exit code (never used by git or timeout(1)'s 124) + stderr sentinel when the marker write fails,
+// so defaultGit can distinguish a wrapper timeout from a real git hook exiting 124.
+export const WIN_GIT_TIMEOUT_EXIT = 253;
+export const WIN_GIT_TIMEOUT_SENTINEL = "[vs-win-git-runner:ETIMEDOUT]";
+
 /**
  * Exit preserving `signal` when git died by a signal (idea-1393).
  * Off win32: re-raise via process.kill(pid, signal) so callers see e.signal === signal (fallback 128+n if non-fatal).
@@ -63,10 +68,14 @@ export function runWinGit({
   const timer = setTimer(() => {
     timedOut = true;
     if (Number.isInteger(child.pid)) killTreeImpl(child.pid, { sync: true });
+    let marked = false;
     if (markerPath) {
-      try { writeFile(markerPath, "ETIMEDOUT"); } catch {}
+      try { writeFile(markerPath, "ETIMEDOUT"); marked = true; } catch {}
     }
-    exit(124);
+    if (!marked) {
+      try { stderrWrite(`${WIN_GIT_TIMEOUT_SENTINEL}\n`); } catch {}
+    }
+    exit(WIN_GIT_TIMEOUT_EXIT);
   }, timeoutMs);
   timer?.unref?.();
 

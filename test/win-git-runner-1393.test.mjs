@@ -10,8 +10,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { defaultGit, findWin32Orphans } from "../server/team-worktrees.mjs";
-import { exitForSignal, runWinGit } from "../server/win-git-runner.mjs";
+import { defaultGit, readWin32ProcessTable, selectWin32BackstopTargets } from "../server/team-worktrees.mjs";
+import { WIN_GIT_TIMEOUT_EXIT, WIN_GIT_TIMEOUT_SENTINEL, exitForSignal, runWinGit } from "../server/win-git-runner.mjs";
 
 const WIN_GIT_RUNNER = resolve(import.meta.dirname, "..", "server", "win-git-runner.mjs");
 
@@ -28,8 +28,8 @@ function withTmp(fn) {
   }
 }
 
-test("idea-1393 #1: win32 exit 124 maps to ETIMEDOUT even when timeout marker was never written", () => {
-  const err = Object.assign(new Error("Command failed"), { status: 124, pid: 4242 });
+test("idea-1393 #1: win32 wrapper timeout exit (253) maps to ETIMEDOUT without marker, while real git/hook exit 124 does not", () => {
+  const err = Object.assign(new Error("Command failed"), { status: WIN_GIT_TIMEOUT_EXIT, pid: 4242, stderr: `${WIN_GIT_TIMEOUT_SENTINEL}\n` });
   const killed = [];
   assert.throws(
     () =>
@@ -49,10 +49,10 @@ test("idea-1393 #1: win32 exit 124 maps to ETIMEDOUT even when timeout marker wa
       }),
     (e) => e === err && e.code === "ETIMEDOUT" && e.killed === true,
   );
-  assert.equal(killed.length, 0, "wrapper exit 124 already tree-killed git");
+  assert.equal(killed.length, 0, "wrapper timeout already tree-killed git");
 
-  // Even if marker still has stale pid:<n> (spawn wrote it, timeout overwrite failed), exit 124 maps to ETIMEDOUT.
-  const errStale = Object.assign(new Error("Command failed"), { status: 124, pid: 4244 });
+  // Even if marker still has stale pid:<n> (spawn wrote it, timeout overwrite failed), exit 253 maps to ETIMEDOUT.
+  const errStale = Object.assign(new Error("Command failed"), { status: WIN_GIT_TIMEOUT_EXIT, pid: 4244 });
   assert.throws(
     () =>
       defaultGit(["status"], "/fake/repo", {
@@ -68,79 +68,158 @@ test("idea-1393 #1: win32 exit 124 maps to ETIMEDOUT even when timeout marker wa
     (e) => e === errStale && e.code === "ETIMEDOUT" && e.killed === true,
   );
 
-  // Normal non-zero exit (not 124, no ETIMEDOUT marker) is NOT rewritten to ETIMEDOUT.
-  const err128 = Object.assign(new Error("Command failed"), { status: 128, pid: 4243 });
-  assert.throws(
-    () =>
-      defaultGit(["rev-parse", "--verify", "nope"], "/fake/repo", {
-        platform: "win32",
-        timeoutMs: 500,
-        exec: () => {
-          throw err128;
-        },
-        readFile: () => {
-          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        },
-        unlink: () => {
-          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        },
-      }),
-    (e) => e === err128 && e.code !== "ETIMEDOUT" && e.status === 128,
-  );
+  // Real git / hook exit 124 (e.g. a hook running timeout(1)) must NOT be misread as ETIMEDOUT.
+  for (const status of [124, 128]) {
+    const errReal = Object.assign(new Error("Command failed"), { status, pid: 4243 });
+    assert.throws(
+      () =>
+        defaultGit(["commit"], "/fake/repo", {
+          platform: "win32",
+          timeoutMs: 500,
+          exec: () => {
+            throw errReal;
+          },
+          readFile: () => {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          },
+          unlink: () => {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          },
+        }),
+      (e) => e === errReal && e.code !== "ETIMEDOUT" && e.status === status,
+      `exit ${status} must stay non-ETIMEDOUT`,
+    );
+  }
+
+  // runWinGit timer: writes sentinel to stderr + exits 253 when marker write fails; no stderr sentinel when marker succeeds.
+  for (const failMarker of [true, false]) {
+    const child = Object.assign(new EventEmitter(), { pid: 6100 });
+    let timerCb = null;
+    const exits = [];
+    const stderr = [];
+    const killedPids = [];
+    runWinGit({
+      timeoutMs: 100,
+      markerPath: "/tmp/t.flag",
+      gitArgs: ["status"],
+      spawnImpl: () => child,
+      killTreeImpl: (pid, opts) => killedPids.push([pid, opts]),
+      writeFile: (_p, data) => {
+        if (failMarker && data === "ETIMEDOUT") throw new Error("ENOSPC");
+      },
+      stderrWrite: (s) => stderr.push(s),
+      exit: (c) => exits.push(c),
+      setTimer: (cb) => {
+        timerCb = cb;
+        return { unref() {} };
+      },
+      clearTimer: () => {},
+    });
+    timerCb();
+    assert.deepEqual(killedPids, [[6100, { sync: true }]]);
+    assert.deepEqual(exits, [WIN_GIT_TIMEOUT_EXIT]);
+    assert.equal(stderr.join("").includes(WIN_GIT_TIMEOUT_SENTINEL), failMarker);
+  }
 });
 
-test("idea-1393 #2: win32 outer backstop timeout tree-kills git pid (from marker), wrapper pid, and surviving Win32_Process orphans", () => {
+test("idea-1393 #2: win32 outer backstop guards against PID reuse (image name + CreationDate) before taskkill", () => {
+  const t0 = 1_700_000_000_000;
+  const tBackstop = t0 + 36_000;
   const calls = [];
   const unlinked = [];
   const backstopErr = Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", pid: 7777 });
+  const procTable = new Map([
+    // Dead roots 8888 (cmd\git.exe) and 7777 (wrapper) are absent; surviving git tree under 8888 is in-window:
+    [46376, { pid: 46376, ppid: 8888, createdMs: t0 + 150, name: "git.exe" }],
+    [10620, { pid: 10620, ppid: 46376, createdMs: t0 + 250, name: "sh.exe" }],
+    [13536, { pid: 13536, ppid: 10620, createdMs: t0 + 300, name: "node.exe" }],
+    // Unrelated process created way earlier:
+    [99999, { pid: 99999, ppid: 1, createdMs: t0 - 600_000, name: "explorer.exe" }],
+  ]);
+  let tick = 0;
   assert.throws(
     () =>
       defaultGit(["status"], "/fake/repo", {
         platform: "win32",
         timeoutMs: 500,
+        now: () => (tick++ === 0 ? t0 : tBackstop),
         exec: () => {
           throw backstopErr;
         },
         readFile: () => "pid:8888",
         unlink: (p) => unlinked.push(p),
-        findOrphans: (roots) => {
-          assert.deepEqual(roots, [8888, 7777]);
-          return [9001, 9002];
-        },
+        readProcTable: () => procTable,
         kill: (pids, opts) => calls.push({ pids, opts }),
       }),
     (e) => e === backstopErr && e.code === "ETIMEDOUT",
   );
-  assert.deepEqual(calls, [{ pids: [8888, 7777, 9001, 9002], opts: { sync: true, platform: "win32" } }]);
+  assert.deepEqual(calls, [{ pids: [46376, 10620, 13536], opts: { sync: true, platform: "win32" } }]);
   assert.equal(unlinked.length, 1, "marker cleaned up in finally");
 
-  // Backstop fires before git spawned (no marker): still tree-kills the wrapper pid and any orphans.
-  const calls2 = [];
-  const backstopErr2 = Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", pid: 7778 });
-  assert.throws(
-    () =>
-      defaultGit(["status"], "/fake/repo", {
-        platform: "win32",
-        timeoutMs: 500,
-        exec: () => {
-          throw backstopErr2;
-        },
-        readFile: () => {
-          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        },
-        unlink: () => {},
-        findOrphans: () => [],
-        kill: (pids, opts) => calls2.push({ pids, opts }),
-      }),
-    (e) => e === backstopErr2 && e.code === "ETIMEDOUT",
+  // Reused wrapperPid (now chrome.exe with a child renderer) and reused gitPid (node.exe started long before t0):
+  // neither the reused roots nor their children may be killed.
+  const reusedTable = new Map([
+    [7777, { pid: 7777, ppid: 1, createdMs: tBackstop + 50, name: "chrome.exe" }],
+    [7778, { pid: 7778, ppid: 7777, createdMs: tBackstop + 60, name: "chrome.exe" }],
+    [8888, { pid: 8888, ppid: 1, createdMs: t0 - 60_000, name: "git.exe" }],
+    [8889, { pid: 8889, ppid: 8888, createdMs: t0 - 59_000, name: "sh.exe" }],
+  ]);
+  assert.deepEqual(
+    selectWin32BackstopTargets({
+      wrapperPid: 7777,
+      gitPid: 8888,
+      spawnAtMs: t0,
+      backstopAtMs: tBackstop,
+      wrapperImage: "node.exe",
+      table: reusedTable,
+    }),
+    [],
+    "reused PIDs and their children are skipped",
   );
-  assert.deepEqual(calls2, [{ pids: [7778], opts: { sync: true, platform: "win32" } }]);
 
-  // findWin32Orphans walks dead-parent chains (e.g. dead cmd\git.exe 28008 -> mingw64 git 46376 -> sh 10620 -> sleep 13536).
-  const orphans = findWin32Orphans([28008, 25172], () => ({
-    stdout: ["46376 28008", "10620 46376", "13536 10620", "99999 1", "bad line"].join("\r\n"),
-  }));
-  assert.deepEqual(orphans, [46376, 10620, 13536]);
+  // Dead root with an unrelated image (notepad.exe) or pre-spawn child: rejected.
+  const oddChildTable = new Map([
+    [5001, { pid: 5001, ppid: 8888, createdMs: t0 + 100, name: "notepad.exe" }],
+    [5002, { pid: 5002, ppid: 8888, createdMs: t0 - 20_000, name: "git.exe" }],
+  ]);
+  assert.deepEqual(
+    selectWin32BackstopTargets({
+      wrapperPid: 7777,
+      gitPid: 8888,
+      spawnAtMs: t0,
+      backstopAtMs: tBackstop,
+      wrapperImage: "node.exe",
+      table: oddChildTable,
+    }),
+    [],
+    "non-git image and pre-spawn orphan are rejected",
+  );
+
+  // CIM failure (table === null): falls back to raw roots.
+  assert.deepEqual(
+    selectWin32BackstopTargets({
+      wrapperPid: 7777,
+      gitPid: 8888,
+      spawnAtMs: t0,
+      backstopAtMs: tBackstop,
+      table: null,
+    }),
+    [8888, 7777],
+  );
+
+  // readWin32ProcessTable uses full SystemRoot powershell.exe path, 20s timeout, and parses pid/ppid/createdMs/name.
+  let seenCall = null;
+  const parsed = readWin32ProcessTable(
+    (cmd, args, opts) => {
+      seenCall = { cmd, args, opts };
+      return { status: 0, stdout: `46376 28008 ${t0 + 100} git.exe\r\n10620 46376 ${t0 + 200} sh.exe\r\n` };
+    },
+    { SystemRoot: "C:\\Windows" },
+  );
+  assert.match(seenCall.cmd, /WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i);
+  assert.equal(seenCall.opts.timeout, 20_000);
+  assert.deepEqual(parsed.get(46376), { pid: 46376, ppid: 28008, createdMs: t0 + 100, name: "git.exe" });
+  assert.equal(readWin32ProcessTable(() => ({ status: 1, stdout: "" })), null);
 });
 
 test(
