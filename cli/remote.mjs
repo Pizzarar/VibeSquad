@@ -1,0 +1,558 @@
+// vs remote (idea-1395): execute one-shot commands on a configured remote Windows host over SSH.
+// Block 1: core exec (host map, PS EncodedCommand + CLIXML/PQ-warning stripping, --sh raw mode,
+//          tail-capped stdout/stderr, token masking, --timeout remote process tree kill, metric line).
+import { spawn as nodeSpawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { redactCmdSecrets } from "../runner/health-diag.mjs";
+
+export const REMOTE_USAGE =
+  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--max-bytes <n>] [--json] -- <cmd>";
+
+export const DEFAULT_HOSTS = Object.freeze({
+  mediapp: Object.freeze({ sshHost: "devpc", max: 1 }),
+});
+
+export const DEFAULT_TIMEOUT_SEC = 600;
+export const DEFAULT_MAX_BYTES = 65_536;
+export const EXIT_GUI_HELD = 64;
+export const EXIT_BUSY = 75;
+export const EXIT_TIMEOUT = 124;
+
+const HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+const SAFE_SSH_ENV_KEYS = Object.freeze([
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "PATH",
+  "SSH_AUTH_SOCK",
+  "SSH_AGENT_PID",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "SystemRoot",
+  "WINDIR",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+]);
+
+/** Minimal env for the ssh child: never forwards VS/provider tokens or arbitrary secrets. */
+export function cleanSshEnv(env = process.env) {
+  const out = {};
+  for (const k of SAFE_SSH_ENV_KEYS) {
+    if (env[k] !== undefined) out[k] = env[k];
+  }
+  return out;
+}
+
+/**
+ * Loads the remote host map: defaults (`mediapp -> devpc`), overridden by
+ * `<VIBESQUAD_HOME>/remote-hosts.json` (if present) and `VS_REMOTE_HOSTS` env var.
+ * Never prints resolved configs.
+ */
+export function loadHostMap({ env = process.env, configPath } = {}) {
+  const map = {};
+  for (const [k, v] of Object.entries(DEFAULT_HOSTS)) {
+    map[k.toLowerCase()] = { sshHost: v.sshHost, max: v.max, maxConfigured: false };
+  }
+  const cfgFile =
+    configPath ??
+    path.join(env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad"), "remote-hosts.json");
+
+  if (cfgFile && existsSync(cfgFile)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      throw new Error("remote host config is not valid JSON");
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      applyHostEntries(map, parsed);
+    }
+  }
+
+  const envRaw = String(env.VS_REMOTE_HOSTS ?? "").trim();
+  if (envRaw) {
+    if (envRaw.startsWith("{")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(envRaw);
+      } catch {
+        throw new Error("VS_REMOTE_HOSTS is not valid JSON");
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        applyHostEntries(map, parsed);
+      }
+    } else {
+      for (const part of envRaw.split(",")) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const eq = trimmed.indexOf("=");
+        if (eq <= 0) continue;
+        const name = trimmed.slice(0, eq).trim().toLowerCase();
+        const rhs = trimmed.slice(eq + 1).trim();
+        const colon = rhs.lastIndexOf(":");
+        let sshHost = rhs;
+        let max;
+        if (colon > 0 && /^\d+$/.test(rhs.slice(colon + 1))) {
+          sshHost = rhs.slice(0, colon).trim();
+          max = Number(rhs.slice(colon + 1));
+        }
+        if (HOST_NAME_RE.test(name) && sshHost) {
+          map[name] = {
+            sshHost,
+            max: Number.isInteger(max) && max >= 1 && max <= 64 ? max : (map[name]?.max ?? 1),
+            maxConfigured: max !== undefined,
+          };
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function applyHostEntries(map, obj) {
+  for (const [rawKey, val] of Object.entries(obj)) {
+    const key = String(rawKey).trim().toLowerCase();
+    if (!HOST_NAME_RE.test(key)) continue;
+    if (typeof val === "string" && val.trim()) {
+      map[key] = { sshHost: val.trim(), max: map[key]?.max ?? 1, maxConfigured: false };
+    } else if (val && typeof val === "object") {
+      const sshHost = String(val.sshHost ?? val.ssh ?? val.alias ?? "").trim();
+      if (!sshHost) continue;
+      const hasMax = val.max !== undefined && val.max !== null && val.max !== "";
+      const maxNum = hasMax ? Number(val.max) : (map[key]?.max ?? 1);
+      if (hasMax && (!Number.isInteger(maxNum) || maxNum < 1 || maxNum > 64)) {
+        throw new Error(`invalid max for remote host "${key}" (must be 1-64)`);
+      }
+      map[key] = { sshHost, max: maxNum, maxConfigured: hasMax };
+    }
+  }
+}
+
+export function resolveHost(host, opts = {}) {
+  const key = String(host ?? "").trim().toLowerCase();
+  if (!key || !HOST_NAME_RE.test(key)) {
+    throw new Error(`invalid remote host "${host}"`);
+  }
+  const map = loadHostMap(opts);
+  const entry = map[key];
+  if (!entry) {
+    const known = Object.keys(map).sort().join(", ") || "(none)";
+    throw new Error(`unknown remote host "${host}" (configured: ${known})`);
+  }
+  return { name: key, ...entry };
+}
+
+/**
+ * Parses `vs remote` argv (everything after "remote").
+ * Stops option parsing at "--" or the first non-option after <host>.
+ */
+export function parseRemoteArgs(argv) {
+  if (!argv.length || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+    return { help: true };
+  }
+  const out = {
+    help: false,
+    host: undefined,
+    mode: "ps",
+    modeExplicit: false,
+    timeoutSec: DEFAULT_TIMEOUT_SEC,
+    waitSec: 0,
+    maxBytes: DEFAULT_MAX_BYTES,
+    scratch: false,
+    status: false,
+    gui: false,
+    json: false,
+    cmd: "",
+  };
+
+  let i = 0;
+  let seenDashDash = false;
+  let psFlag = false;
+  let shFlag = false;
+
+  for (; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      seenDashDash = true;
+      i++;
+      break;
+    }
+    if (a === "-h" || a === "--help") {
+      return { help: true };
+    }
+    if (!a.startsWith("-")) {
+      if (!out.host) {
+        out.host = a;
+        continue;
+      }
+      // First positional after <host> starts the command if "--" was omitted.
+      break;
+    }
+    if (!a.startsWith("--")) {
+      throw new Error(`unknown option "${a}" for vs remote (put the command after --). ${REMOTE_USAGE}`);
+    }
+    const eq = a.indexOf("=");
+    const key = eq >= 0 ? a.slice(2, eq) : a.slice(2);
+    const hasInlineVal = eq >= 0;
+    const takeVal = () => {
+      const v = hasInlineVal ? a.slice(eq + 1) : argv[++i];
+      if (v === undefined) throw new Error(`--${key} needs a value`);
+      return v;
+    };
+
+    if (key === "ps" && !hasInlineVal) {
+      psFlag = true;
+      out.mode = "ps";
+      out.modeExplicit = true;
+    } else if (key === "sh" && !hasInlineVal) {
+      shFlag = true;
+      out.mode = "sh";
+      out.modeExplicit = true;
+    } else if (key === "scratch" && !hasInlineVal) {
+      out.scratch = true;
+    } else if (key === "status" && !hasInlineVal) {
+      out.status = true;
+    } else if (key === "gui" && !hasInlineVal) {
+      out.gui = true;
+    } else if (key === "json" && !hasInlineVal) {
+      out.json = true;
+    } else if (key === "timeout") {
+      const raw = takeVal();
+      const n = Number(raw);
+      if (!String(raw).trim() || !Number.isFinite(n) || n <= 0) {
+        throw new Error(`--timeout must be seconds > 0 (got "${raw}")`);
+      }
+      out.timeoutSec = n;
+    } else if (key === "wait") {
+      const raw = takeVal();
+      const n = Number(raw);
+      if (!String(raw).trim() || !Number.isFinite(n) || n < 0) {
+        throw new Error(`--wait must be seconds >= 0 (got "${raw}")`);
+      }
+      out.waitSec = n;
+    } else if (key === "max-bytes") {
+      const raw = takeVal();
+      const n = Number(raw);
+      if (!String(raw).trim() || !Number.isInteger(n) || n < 256) {
+        throw new Error(`--max-bytes must be an integer >= 256 (got "${raw}")`);
+      }
+      out.maxBytes = n;
+    } else {
+      throw new Error(`unknown option "--${key}" for vs remote (put the command after --). ${REMOTE_USAGE}`);
+    }
+  }
+
+  if (psFlag && shFlag) {
+    throw new Error("cannot combine --ps and --sh");
+  }
+  if (!out.host) {
+    throw new Error(`missing <host>. ${REMOTE_USAGE}`);
+  }
+  const rest = argv.slice(i);
+  if (out.gui) {
+    out.cmd = rest.join(" ");
+    return out;
+  }
+  if (out.status) {
+    if (rest.length > 0 || seenDashDash) {
+      throw new Error(`--status does not take a command. ${REMOTE_USAGE}`);
+    }
+    return out;
+  }
+  if (rest.length === 0) {
+    throw new Error(`missing <cmd> after --. ${REMOTE_USAGE}`);
+  }
+  out.cmd = rest.join(" ");
+  return out;
+}
+
+/** Encodes a PowerShell script as UTF-16LE base64 for `powershell -EncodedCommand`. */
+export function encodePowerShell(script) {
+  return Buffer.from(String(script ?? ""), "utf16le").toString("base64");
+}
+
+/**
+ * Wraps a PowerShell command so it records $PID in %TEMP%\<pidFileName> and cleans it up on exit.
+ * `exit N` inside `try` still executes `finally` and propagates exit code N.
+ */
+export function buildPsWrapper(cmd, { pidFileName } = {}) {
+  const safePidFile = String(pidFileName || `vs-remote-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
+  return [
+    "$ProgressPreference = 'SilentlyContinue'",
+    `$__vsPidFile = Join-Path $env:TEMP '${safePidFile}'`,
+    "Set-Content -LiteralPath $__vsPidFile -Value $PID -Encoding Ascii -NoNewline",
+    "try {",
+    String(cmd ?? ""),
+    "} finally {",
+    "  Remove-Item -LiteralPath $__vsPidFile -Force -ErrorAction SilentlyContinue",
+    "}",
+  ].join("\n");
+}
+
+/** Builds a PowerShell -EncodedCommand one-liner that kills the PID recorded in %TEMP%\<pidFileName>. */
+export function buildKillPidPsCommand(pidFileName) {
+  const safePidFile = String(pidFileName).replace(/[^A-Za-z0-9._-]/g, "");
+  const script = [
+    `$f = Join-Path $env:TEMP '${safePidFile}'`,
+    "if (Test-Path -LiteralPath $f) {",
+    "  $p = (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue).Trim()",
+    "  if ($p -match '^\\d+$') { & taskkill.exe /T /F /PID $p 2>$null | Out-Null }",
+    "  Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue",
+    "}",
+  ].join("\n");
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(script)}`;
+}
+
+/**
+ * Strips Windows PowerShell CLIXML blocks and OpenSSH post-quantum key exchange warnings from stderr.
+ */
+export function stripStderrNoise(text) {
+  let s = String(text ?? "");
+  if (!s) return "";
+  // Strip #< CLIXML followed by <Objs ...>...</Objs>
+  s = s.replace(/#<\s*CLIXML\r?\n?<Objs\b[\s\S]*?<\/Objs>\r?\n?/gi, "");
+  // Strip any standalone PowerShell CLIXML <Objs ...>...</Objs> or bare #< CLIXML marker
+  s = s.replace(/<Objs\b[^>]*schemas\.microsoft\.com\/powershell[^>]*>[\s\S]*?<\/Objs>\r?\n?/gi, "");
+  s = s.replace(/^#<\s*CLIXML\r?\n?/gm, "");
+  // Strip OpenSSH post-quantum warning banner lines
+  s = s.replace(/^\*\* WARNING: connection is not using a post-quantum[^\r\n]*(?:\r?\n|$)/gm, "");
+  s = s.replace(/^\*\* This session may be vulnerable to "store now, decrypt later"[^\r\n]*(?:\r?\n|$)/gm, "");
+  s = s.replace(/^\*\* The server may need to be upgraded\.[^\r\n]*(?:\r?\n|$)/gm, "");
+  return s;
+}
+
+const TOKEN_PATTERNS = [
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g,
+  /\b(Basic\s+)[A-Za-z0-9+/=]{12,}/gi,
+];
+
+/** Redacts command/output secrets using the repo's redactCmdSecrets plus common token patterns. */
+export function maskSecrets(text) {
+  let s = redactCmdSecrets(String(text ?? ""));
+  if (!s) return "";
+  s = s.replace(TOKEN_PATTERNS[0], "[REDACTED]");
+  s = s.replace(TOKEN_PATTERNS[1], "$1[REDACTED]");
+  return s;
+}
+
+/**
+ * Caps text to `maxBytes` UTF-8 bytes, keeping the tail. If truncated, prepends a short note.
+ */
+export function capTail(text, maxBytes = DEFAULT_MAX_BYTES, label = "output") {
+  const s = String(text ?? "");
+  const buf = Buffer.from(s, "utf8");
+  if (buf.length <= maxBytes) return { text: s, truncated: false, totalBytes: buf.length };
+  // Slice last `maxBytes` bytes; drop any leading UTF-8 continuation bytes (0x80..0xBF) so we never split a char.
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  const tail = buf.subarray(start).toString("utf8");
+  const note = `[vs remote: ${label} truncated; showing last ${buf.length - start} of ${buf.length} bytes]\n`;
+  return { text: note + tail, truncated: true, totalBytes: buf.length };
+}
+
+/** Single-line masked command preview (max 80 chars). */
+export function maskedCmdHead(cmd, maxChars = 80) {
+  const single = maskSecrets(String(cmd ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim());
+  if (single.length <= maxChars) return single;
+  return `${single.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+/** Formats the one-line metric summary for `vs log metric`. */
+export function formatMetricLine({ host, agentId, mode, exitCode, secs, cmd }) {
+  const who = agentId || "owner";
+  const secStr = Number.isFinite(secs) ? secs.toFixed(2) : "0.00";
+  const head = maskedCmdHead(cmd, 80).replace(/"/g, "'");
+  return `remote: host=${host} agent=${who} mode=${mode} exit=${exitCode} secs=${secStr} cmd="${head}"`;
+}
+
+function agentIdOf(env = process.env) {
+  return String(env.VS_AGENT_ID || env.PASEO_AGENT_ID || "").trim() || null;
+}
+
+/** Spawns a single SSH command, collects stdout/stderr, and handles timeout + remote PID tree kill. */
+function runSshOnce({
+  sshHost,
+  remoteCmd,
+  timeoutMs,
+  pidFileName,
+  mode,
+  spawnFn = nodeSpawn,
+  env = process.env,
+}) {
+  return new Promise((resolve) => {
+    const sshArgs = [...SSH_BASE_ARGS, sshHost, remoteCmd];
+    const child = spawnFn("ssh", sshArgs, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: cleanSshEnv(env),
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    child.stdout?.on("data", (chunk) => stdoutChunks.push(Buffer.from(chunk)));
+    child.stderr?.on("data", (chunk) => stderrChunks.push(Buffer.from(chunk)));
+
+    let killTimer = null;
+    let hardKillTimer = null;
+    if (timeoutMs > 0) {
+      killTimer = setTimeout(() => {
+        timedOut = true;
+        let localCleaned = false;
+        const cleanupLocal = () => {
+          if (localCleaned) return;
+          localCleaned = true;
+          try { child.kill("SIGTERM"); } catch {}
+          hardKillTimer = setTimeout(() => {
+            try { child.kill("SIGKILL"); } catch {}
+          }, 2000);
+          hardKillTimer.unref?.();
+        };
+
+        if (mode === "ps" && pidFileName) {
+          const killCmd = buildKillPidPsCommand(pidFileName);
+          try {
+            const killer = spawnFn("ssh", [...SSH_BASE_ARGS, sshHost, killCmd], {
+              stdio: "ignore",
+              env: cleanSshEnv(env),
+            });
+            const killFallback = setTimeout(cleanupLocal, 5000);
+            killFallback.unref?.();
+            killer.once("close", () => {
+              clearTimeout(killFallback);
+              cleanupLocal();
+            });
+            killer.once("exit", () => {
+              clearTimeout(killFallback);
+              cleanupLocal();
+            });
+            killer.once("error", () => {
+              clearTimeout(killFallback);
+              cleanupLocal();
+            });
+          } catch {
+            cleanupLocal();
+          }
+        } else {
+          cleanupLocal();
+        }
+      }, timeoutMs);
+    }
+
+    child.once("error", (err) => {
+      if (killTimer) clearTimeout(killTimer);
+      if (hardKillTimer) clearTimeout(hardKillTimer);
+      finish({
+        exitCode: 255,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8") + (err?.message ? `${err.message}\n` : ""),
+        timedOut,
+      });
+    });
+
+    child.once("close", (code, signal) => {
+      if (killTimer) clearTimeout(killTimer);
+      if (hardKillTimer) clearTimeout(hardKillTimer);
+      const exitCode = timedOut
+        ? EXIT_TIMEOUT
+        : (code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1));
+      finish({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        timedOut,
+      });
+    });
+  });
+}
+
+/**
+ * Executes a `vs remote` invocation.
+ * Returns the process exit code.
+ */
+export async function runRemote(
+  opts,
+  {
+    spawnFn = nodeSpawn,
+    env = process.env,
+    stdout = process.stdout,
+    stderr = process.stderr,
+    configPath,
+    logMetric,
+    now = () => Date.now(),
+  } = {},
+) {
+  if (opts.help) {
+    stdout.write(REMOTE_USAGE + "\n");
+    return 0;
+  }
+  if (opts.gui) {
+    stderr.write("not available yet (idea-1395 block 4)\n");
+    return EXIT_GUI_HELD;
+  }
+
+  const hostCfg = resolveHost(opts.host, { env, configPath });
+  const agentId = agentIdOf(env);
+  const mode = opts.mode || "ps";
+  const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
+  const startedMs = now();
+
+  const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
+  const remoteCmd =
+    mode === "ps"
+      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName }))}`
+      : opts.cmd;
+
+  const res = await runSshOnce({
+    sshHost: hostCfg.sshHost,
+    remoteCmd,
+    timeoutMs: Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000),
+    pidFileName,
+    mode,
+    spawnFn,
+    env,
+  });
+
+  const secs = Math.max(0, (now() - startedMs) / 1000);
+  const cleanOut = capTail(maskSecrets(res.stdout), maxBytes, "stdout").text;
+  const strippedErr = stripStderrNoise(res.stderr);
+  const cleanErr = capTail(maskSecrets(strippedErr), maxBytes, "stderr").text;
+
+  if (cleanOut) stdout.write(cleanOut);
+  if (cleanErr) stderr.write(cleanErr);
+  if (res.timedOut) {
+    stderr.write(`vs remote: timed out after ${opts.timeoutSec}s on ${hostCfg.name} (exit ${EXIT_TIMEOUT})\n`);
+  }
+
+  const metricText = formatMetricLine({
+    host: hostCfg.name,
+    agentId,
+    mode,
+    exitCode: res.exitCode,
+    secs,
+    cmd: opts.cmd,
+  });
+  if (typeof logMetric === "function") {
+    try {
+      await logMetric(metricText);
+    } catch {
+      // Best-effort metric logging.
+    }
+  }
+
+  return res.exitCode;
+}
