@@ -375,7 +375,7 @@ const logLineFiles = new Map(); // path -> { size, mtimeMs, offset, head, recs: 
 const archiveIndex = new Map(); // homeDir -> { mtimeMs, names, folded }
 let archiveScans = 0; // listings built (readdir of agents-archive)
 let archiveFolds = 0; // per-file stat passes over the archive
-export const clearUsageCache = () => { usageFiles.clear(); logLineFiles.clear(); usageResults.clear(); archiveIndex.clear(); squadReposCache = null; repoHeadCheck.clear(); };
+export const clearUsageCache = () => { usageFiles.clear(); logLineFiles.clear(); usageResults.clear(); archiveIndex.clear(); squadReposCache = null; repoHeadCheck.clear(); routeRepoCache.clear(); };
 let usageReadBytes = 0;
 export const usageStats = () => ({ files: usageFiles.size, logFiles: logLineFiles.size, readBytes: usageReadBytes, archive: { scans: archiveScans, folds: archiveFolds, files: [...archiveIndex.values()].reduce((n, a) => n + a.names.length, 0) } });
 
@@ -1150,6 +1150,65 @@ export function readMergedUnits(git = defaultGit) {
   return units;
 }
 
+export const ROUTING_FILES = [
+  "server/stakes-ladder.mjs",
+  "server/role-route.mjs",
+  "server/exp6-arm.mjs",
+  "server/provider-failover.mjs",
+];
+const ROUTE_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const routeChangedCache = new WeakMap(); // injected git fn -> { head, value }
+const routeRepoCache = new Map(); // normRepoKey(root) -> { at, head, value }
+const routeRefreshInflight = new Map(); // normRepoKey(root) -> Promise<void>
+
+function emptyRouteChangedAt() {
+  const out = {};
+  for (const f of ROUTING_FILES) out[f] = null;
+  out.latest = null;
+  return out;
+}
+
+function parseRouteIso(raw) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return ROUTE_ISO_RE.test(s) && Number.isFinite(Date.parse(s)) ? s : null;
+}
+
+function finishRouteChangedAt(byFile) {
+  const out = {};
+  let latest = null;
+  let latestMs = -Infinity;
+  for (const f of ROUTING_FILES) {
+    const iso = byFile[f] ?? null;
+    out[f] = iso;
+    if (iso !== null) {
+      const ms = Date.parse(iso);
+      if (ms > latestMs) { latestMs = ms; latest = iso; }
+    }
+  }
+  out.latest = latest;
+  return out;
+}
+
+/** Last commit ISO date (`%cI`) per routing file + `latest`, cached by HEAD sha. Never throws; returns null per file on failure. */
+export function readRouteChangedAt(git = defaultGit, { head: knownHead } = {}) {
+  if (git === defaultGit) return readRouteChangedAtForRepo();
+  let head = typeof knownHead === "string" ? knownHead.trim() : "";
+  if (!head) {
+    try { head = String(git(["rev-parse", "HEAD"]) ?? "").trim(); } catch { return emptyRouteChangedAt(); }
+  }
+  if (!head) return emptyRouteChangedAt();
+  const cached = routeChangedCache.get(git);
+  if (cached && cached.head === head) return cached.value;
+  const byFile = {};
+  let anyThrew = false;
+  for (const f of ROUTING_FILES) {
+    try { byFile[f] = parseRouteIso(git(["log", "-1", "--format=%cI", "--", f])); } catch { byFile[f] = null; anyThrew = true; }
+  }
+  const value = finishRouteChangedAt(byFile);
+  if (!anyThrew) routeChangedCache.set(git, { head, value });
+  return value;
+}
+
 const MERGED_LOG_ARGS = ["log", `-${MAX_COMMITS}`, "--format=%H%x1f%P%x1f%ct%x1f%s"];
 const NUMSTAT_LOG_ARGS = ["log", `-${MAX_COMMITS}`, "--first-parent", "--numstat", "--format=%H"];
 
@@ -1432,6 +1491,96 @@ async function warmPooledMergedUnits(home, now = Date.now, { readHead = readHead
     }
     await refreshRepoMergedUnits(r, now, readHead);
   }
+}
+
+/** usa-74: HEAD-keyed routeChangedAt cache for gitRepoRoot(). Off-loop warm in getUsageAsync so /usage never spawns sync git. */
+function readRouteChangedAtForRepo(now = Date.now, { spawn = true } = {}) {
+  const root = gitRepoRoot();
+  const key = normRepoKey(root);
+  const t = now();
+  const hc = routeRepoCache.get(key);
+  if (!spawn) return hc?.value ?? emptyRouteChangedAt();
+  if (hc && t - hc.at < HEAD_CHECK_TTL_MS) {
+    const fsHead = readHeadShaFs(root);
+    if (!fsHead || fsHead === hc.head) return hc.value;
+  }
+  let head = readHeadShaFs(root);
+  const git = gitIn(root);
+  if (!head) {
+    if (!existsSync(join(root, ".git"))) {
+      const value = emptyRouteChangedAt();
+      routeRepoCache.set(key, { at: t, head: null, value });
+      return value;
+    }
+    try { head = git(["rev-parse", "HEAD"]).trim(); } catch {
+      const value = emptyRouteChangedAt();
+      routeRepoCache.set(key, { at: t, head: null, value });
+      return value;
+    }
+  }
+  if (hc && hc.head && hc.head === head) {
+    routeRepoCache.set(key, { at: t, head, value: hc.value });
+    return hc.value;
+  }
+  const present = ROUTING_FILES.filter((f) => existsSync(join(root, f)));
+  if (!present.length) {
+    const value = emptyRouteChangedAt();
+    routeRepoCache.set(key, { at: t, head, value });
+    return value;
+  }
+  const byFile = {};
+  let anyThrew = false;
+  for (const f of present) {
+    try { byFile[f] = parseRouteIso(git(["log", "-1", "--format=%cI", "--", f])); } catch { byFile[f] = null; anyThrew = true; }
+  }
+  const value = finishRouteChangedAt(byFile);
+  routeRepoCache.set(key, { at: t, head: anyThrew ? null : head, value });
+  return value;
+}
+
+async function warmRouteChangedAt(now = Date.now, { readHead = readHeadShaFs } = {}) {
+  const root = gitRepoRoot();
+  const key = normRepoKey(root);
+  const hc = routeRepoCache.get(key);
+  if (hc && now() - hc.at < HEAD_CHECK_TTL_MS) {
+    const fsHead = readHead(root);
+    if (!fsHead || fsHead === hc.head) return;
+  }
+  const inflight = routeRefreshInflight.get(key);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const gitA = gitAsyncIn(root);
+    let head = readHead(root);
+    if (!head) {
+      if (!existsSync(join(root, ".git"))) {
+        routeRepoCache.set(key, { at: now(), head: null, value: emptyRouteChangedAt() });
+        return;
+      }
+      try { head = (await gitA(["rev-parse", "HEAD"])).trim(); } catch {
+        routeRepoCache.set(key, { at: now(), head: null, value: emptyRouteChangedAt() });
+        return;
+      }
+    }
+    const prev = routeRepoCache.get(key);
+    if (prev && prev.head && prev.head === head) {
+      routeRepoCache.set(key, { at: now(), head, value: prev.value });
+      return;
+    }
+    const present = ROUTING_FILES.filter((f) => existsSync(join(root, f)));
+    if (!present.length) {
+      routeRepoCache.set(key, { at: now(), head, value: emptyRouteChangedAt() });
+      return;
+    }
+    const byFile = {};
+    let anyThrew = false;
+    await Promise.all(present.map(async (f) => {
+      try { byFile[f] = parseRouteIso(await gitA(["log", "-1", "--format=%cI", "--", f])); } catch { byFile[f] = null; anyThrew = true; }
+    }));
+    const value = finishRouteChangedAt(byFile);
+    routeRepoCache.set(key, { at: now(), head: anyThrew ? null : head, value });
+  })().finally(() => routeRefreshInflight.delete(key));
+  routeRefreshInflight.set(key, p);
+  return p;
 }
 
 /** Test seam (idea-518): the pooled merged-unit cache internals. */
@@ -3196,6 +3345,24 @@ export function loadUsageReviewPrompt({ promptPath, runtimeRoot, envRoot, warn =
  * cap it must never ride (idea-580), and more than this many storms carry no extra signal for the reviewer. */
 const SPAWN_STORM_LIST_CAP = 20;
 
+const routeDay = (v) => (typeof v === "string" && v ? dayOf(v) : null);
+function formatRouteChangedLine(rc) {
+  if (!rc || typeof rc !== "object") return null;
+  const parts = [];
+  let maxDay = null;
+  for (const f of ROUTING_FILES) {
+    const name = basename(f);
+    const d = routeDay(rc[f] ?? rc[name]);
+    if (!d) continue;
+    parts.push(`${name} ${d}`);
+    if (!maxDay || d > maxDay) maxDay = d;
+  }
+  const latest = routeDay(rc.latest) ?? maxDay;
+  if (!latest) return null;
+  parts.push(`latest ${latest}`);
+  return `Routing last changed: ${parts.join(", ")} (window routing findings from latest; do not run git).`;
+}
+
 /** Compact prompt from the usage payload: totals, limits, loops, spawn storms, by-profile and per-lane review rounds, plus
  * usa-9 context — recent @usa/usage-lane notes, friction signals, mcp-alias counts, recent agent errors, the active
  * profile catalog and runner turn caps — so Opus and Gemini see *why* friction happened. `home` + `sinceMs` scope the
@@ -3252,6 +3419,8 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   out.push(`Active profiles: ${profiles.map((p) => `${p.name} (${p.role}/${p.provider}/${p.model})`).join("; ")}.`);
   const caps = turnCapsFromEnv();
   out.push(`Runner turn caps: ${Object.entries(caps).map(([k, v]) => `${k}=${v}`).join(" ")}.`);
+  const routeLine = formatRouteChangedLine(u.routing?.routeChangedAt);
+  if (routeLine) out.push(routeLine);
 
   // ---- usa-10 closed loop: grade whether the previous review moved the KPIs before proposing next actions.
   const bw = u.byWorkflow ?? [];
@@ -3740,7 +3909,10 @@ export function getUsageAsync(opts = {}) {
   if (hit) return hit;
   const p = usageQueue.then(async () => {
     const warmed = await warmUsageCaches(opts.home);
-    if (!opts.git) await warmPooledMergedUnits(opts.home, opts.now); // an injected git (tests) keeps the sync single-repo path
+    if (!opts.git) {
+      await warmPooledMergedUnits(opts.home, opts.now); // an injected git (tests) keeps the sync single-repo path
+      await warmRouteChangedAt(opts.now);
+    }
     const value = await drainSliced(usageSteps({ ...opts, warmed, noSyncGit: true })); // idea-518: steps read the warmed cache only
     if (ttl > 0) usageResults.set(key, { at: clock(), value });
     return value;
@@ -3866,6 +4038,8 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   // Injected git (tests) keeps the single-repo path; otherwise pool every Squad repo (usa-20).
   yield;
   const mergedSrc = git ? readMergedUnits(git) : null;
+  const cachedMerged = git ? mergedCache.get(git) : null;
+  const routeChangedAt = git ? readRouteChangedAt(git, { head: cachedMerged?.units === mergedSrc ? cachedMerged?.head : undefined }) : readRouteChangedAtForRepo(now, { spawn: !noSyncGit });
   const mergedRawAll = mergedSrc ? mergedSrc.map((u) => ({ ...u, lane: laneOf(u), repo: null, squad: null })) : readPooledMergedUnits(home, laneOf, now, { spawn: !noSyncGit });
   const mergedExcluded = (mergedSrc ?? mergedRawAll).excluded ?? new Map(); // usa-54: sha -> reason, for the ledger re-fold
   const unitSquad = (u) => u.squad ?? laneTeams.get(u.lane) ?? null;
@@ -4334,6 +4508,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     cohorts,
     burstCohorts,
     floor,
+    routing: { routeChangedAt },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
