@@ -34,6 +34,10 @@ export function skipDir(name) {
   return name.startsWith(".") || SKIP_DIRS.has(name);
 }
 
+export function withinRepo(repoPath) {
+  return repoPath === "" || (repoPath !== ".." && !repoPath.startsWith(".." + posix.sep) && !isAbsolute(repoPath));
+}
+
 export function collectGuide(srcDir) {
   const pages = new Map(); // rel path (posix, from srcDir) -> page name
   const images = new Map(); // rel path -> asset file name
@@ -174,7 +178,7 @@ function resolveTarget(fromRel, rawPath, anchor, isImage, where) {
   }
   // exists but not mirrored (skipped file, outside guide/, or a directory) -> GitHub URL
   const abs = resolve(repoRoot, repoPath);
-  if (!repoPath.startsWith("..") && existsSync(abs)) {
+  if (withinRepo(repoPath) && existsSync(abs)) {
     stats.github++;
     return ghUrl(repoPath, statSync(abs).isDirectory()) + anchor;
   }

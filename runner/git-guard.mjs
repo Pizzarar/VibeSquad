@@ -784,7 +784,7 @@ export function applyGitShim(env, { worker = false, platform = process.platform,
   return env;
 }
 
-const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && !r.startsWith('..') && !path.isAbsolute(r)); };
+const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
 
 /** Temp dirs whose main checkouts are scratch repos (tests, scripts), not a shared checkout: os.tmpdir() for `env`, plus its realpath. */
 export function scratchRootsOf(env = process.env) {
