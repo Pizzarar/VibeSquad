@@ -4,12 +4,16 @@
 // 3) Signal-terminated git preserves the signal (re-raise on POSIX, 128+n on win32) instead of flattening to exit 1.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { defaultGit } from "../server/team-worktrees.mjs";
+import { exitForSignal, runWinGit } from "../server/win-git-runner.mjs";
+
+const WIN_GIT_RUNNER = resolve(import.meta.dirname, "..", "server", "win-git-runner.mjs");
 
 const git = (args, cwd) =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 }).trim();
@@ -179,4 +183,132 @@ test(
       defaultGit(["worktree", "remove", "--force", wt], repo);
       assert.equal(existsSync(wt), false, "worktree dir removed cleanly without EPERM");
     }),
+);
+
+test("idea-1393 #3: win-git-runner preserves signal on child death (re-raise on POSIX, 128+n on win32, never collapses to 1)", () => {
+  const makeFakeChild = (pid = 5001) => Object.assign(new EventEmitter(), { pid });
+
+  // win32: SIGTERM -> 143 (128+15), SIGKILL -> 137 (128+9), unknown -> 128; never calls process.kill (which exits 1 on win32)
+  for (const [sig, expected] of [
+    ["SIGTERM", 143],
+    ["SIGKILL", 137],
+    ["SIGINT", 130],
+    ["SIGUNKNOWN", 128],
+  ]) {
+    const child = makeFakeChild(5010);
+    const exits = [];
+    const kills = [];
+    const writes = [];
+    const unlinks = [];
+    runWinGit({
+      timeoutMs: 5000,
+      markerPath: "/tmp/fake.flag",
+      gitArgs: ["status"],
+      spawnImpl: () => child,
+      writeFile: (p, d) => writes.push([p, d]),
+      unlink: (p) => unlinks.push(p),
+      exit: (c) => exits.push(c),
+      kill: (p, s) => kills.push([p, s]),
+      platform: "win32",
+      pid: 9000,
+      signals: { SIGINT: 2, SIGKILL: 9, SIGTERM: 15 },
+    });
+    assert.deepEqual(writes, [["/tmp/fake.flag", "pid:5010"]]);
+    child.emit("exit", null, sig);
+    assert.deepEqual(kills, [], `win32 must not call process.kill for ${sig}`);
+    assert.deepEqual(exits, [expected], `win32 ${sig} -> ${expected}`);
+    assert.deepEqual(unlinks, ["/tmp/fake.flag"]);
+  }
+
+  // POSIX: re-raises signal via kill(pid, signal); if kill returns without dying, falls back to 128+n (not 1).
+  {
+    const child = makeFakeChild(5020);
+    const exits = [];
+    const kills = [];
+    runWinGit({
+      timeoutMs: 5000,
+      markerPath: "/tmp/fake2.flag",
+      gitArgs: ["status"],
+      spawnImpl: () => child,
+      writeFile: () => {},
+      unlink: () => {},
+      exit: (c) => exits.push(c),
+      kill: (p, s) => kills.push([p, s]),
+      platform: "linux",
+      pid: 9001,
+      signals: { SIGTERM: 15 },
+    });
+    child.emit("exit", null, "SIGTERM");
+    assert.deepEqual(kills, [[9001, "SIGTERM"]]);
+    assert.deepEqual(exits, [143]);
+  }
+
+  // Normal exit codes (0, 128) still pass through unchanged.
+  for (const code of [0, 1, 128]) {
+    const child = makeFakeChild(5030);
+    const exits = [];
+    runWinGit({
+      timeoutMs: 5000,
+      markerPath: "/tmp/fake3.flag",
+      gitArgs: ["status"],
+      spawnImpl: () => child,
+      writeFile: () => {},
+      unlink: () => {},
+      exit: (c) => exits.push(c),
+      platform: "win32",
+    });
+    child.emit("exit", code, null);
+    assert.deepEqual(exits, [code]);
+  }
+
+  // exitForSignal direct check with unknown signal on POSIX (kill throws -> fallback 128).
+  const fallbackExits = [];
+  exitForSignal("SIGNOPE", {
+    platform: "linux",
+    pid: 9002,
+    kill: () => {
+      throw new Error("EINVAL");
+    },
+    exit: (c) => fallbackExits.push(c),
+    signals: { SIGTERM: 15 },
+  });
+  assert.deepEqual(fallbackExits, [128]);
+});
+
+test(
+  "idea-1393 #3 (POSIX real): killing git with SIGTERM makes win-git-runner die with SIGTERM (not exit 1)",
+  { skip: process.platform === "win32" && "POSIX real signal re-raise test" },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "vs-wingit1393-sig-"));
+    try {
+      const repo = join(root, "repo");
+      mkdirSync(repo, { recursive: true });
+      git(["init", "-q", "-b", "main"], repo);
+      const marker = join(root, "marker.flag");
+      const wrapper = spawn(process.execPath, [WIN_GIT_RUNNER, "15000", marker, "-c", "alias.slp=!sleep 30", "slp"], {
+        cwd: repo,
+        stdio: "ignore",
+      });
+      const deadline = Date.now() + 5000;
+      let gitPid = null;
+      while (Date.now() < deadline) {
+        try {
+          const m = /^pid:(\d+)$/.exec(readFileSync(marker, "utf8").trim());
+          if (m) {
+            gitPid = Number(m[1]);
+            break;
+          }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(gitPid && gitPid > 1, "win-git-runner wrote git pid to marker");
+      process.kill(gitPid, "SIGTERM");
+      const res = await new Promise((resolveExit) => wrapper.once("exit", (code, signal) => resolveExit({ code, signal })));
+      assert.equal(res.signal, "SIGTERM", `expected SIGTERM, got ${JSON.stringify(res)}`);
+      assert.equal(res.code, null);
+      assert.equal(existsSync(marker), false, "marker unlinked on signal exit");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
 );
