@@ -6,7 +6,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
-import { parseClaudeRateLimit, parseAgyUsage, LimitStore, createAgyUsagePoller, runAgyUsage, runAgyUsageIsolated, makeAgyIsolatedHome } from '../runner/limits.mjs';
+import { parseClaudeRateLimit, parseAgyUsage, LimitStore, createAgyUsagePoller, runAgyUsage, runAgyUsageIsolated, makeAgyIsolatedHome, winCurrentUserSid } from '../runner/limits.mjs';
+import { execFileSync } from 'node:child_process';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { Runner } from '../runner/runner.mjs';
 import { until } from './helpers/load-budget.mjs';
@@ -316,4 +317,49 @@ test('review Bug3: scratch home is private (0700/0600) and a failed token copy l
   mkdirSync(path.join(real2, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), { recursive: true });
   assert.equal(makeAgyIsolatedHome({ realHome: real2, tmpBase: base2 }), null);
   assert.deepEqual(readdirSync(base2), []);
+});
+
+// idea-1217: mode bits are ignored on win32, where the scratch home inherits %TEMP%'s DACL (on mediapp 11-30 that carried
+// CodexSandboxUsers:(M)). Read each level's DACL as SDDL (icacls /save) and require: inheritance cut (P), and every ACE an
+// allow for the current user's SID alone.
+test('idea-1217: win32 scratch root, home, state dir and token are owner-only (no inherited ACEs, current user SID alone)', { skip: process.platform !== 'win32' }, () => {
+  const real = tmp(); const base = tmp();
+  const st = path.join(real, '.gemini', 'antigravity-cli'); mkdirSync(st, { recursive: true });
+  writeFileSync(path.join(st, 'antigravity-oauth-token'), 't');
+  const iso = makeAgyIsolatedHome({ realHome: real, tmpBase: base });
+  assert.ok(iso, 'scratch home created');
+  const sid = winCurrentUserSid();
+  const dst = path.join(iso.home, '.gemini', 'antigravity-cli');
+  const saveDir = tmp();
+  try {
+    for (const [i, p] of [path.dirname(iso.home), iso.home, dst, path.join(dst, 'antigravity-oauth-token')].entries()) {
+      const out = path.join(saveDir, `acl${i}.txt`);
+      execFileSync('icacls', [p, '/save', out, '/Q'], { windowsHide: true, stdio: 'ignore' });
+      const sddl = readFileSync(out, 'utf16le').replace(/^﻿/, '').split(/\r?\n/)[1] ?? '';
+      const dacl = sddl.slice(sddl.indexOf('D:'));
+      if (i === 0) assert.match(dacl, /^D:P/, `${p}: inheritance from %TEMP% is cut: ${sddl}`);
+      const aces = [...dacl.matchAll(/\(([^)]*)\)/g)].map((m) => m[1].split(';'));
+      assert.ok(aces.length > 0, `${p}: DACL has ACEs: ${sddl}`);
+      for (const ace of aces) {
+        assert.equal(ace[0], 'A', `${p}: allow ACEs only: ${sddl}`);
+        assert.equal(ace[5], sid, `${p}: only the current user (${sid}) is granted: ${sddl}`);
+      }
+    }
+  } finally { iso.cleanup(); }
+  assert.equal(existsSync(path.dirname(iso.home)), false, 'cleanup removes the scratch root');
+});
+
+test('idea-1217: a failed owner-only restriction, or a scratch root that changed before it, leaves no home and no token copy', () => {
+  const real = tmp();
+  const st = path.join(real, '.gemini', 'antigravity-cli'); mkdirSync(st, { recursive: true });
+  writeFileSync(path.join(st, 'antigravity-oauth-token'), 't');
+  const base = tmp();
+  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base, restrict: () => { throw new Error('icacls failed'); } }), null);
+  assert.deepEqual(readdirSync(base), [], 'restriction failure: nothing left behind');
+  const base2 = tmp();
+  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base2, restrict: (root) => mkdirSync(path.join(root, 'home')) }), null, 'planted home');
+  assert.deepEqual(readdirSync(base2), [], 'planted entry: nothing left behind');
+  const base3 = tmp();
+  assert.equal(makeAgyIsolatedHome({ realHome: real, tmpBase: base3, restrict: (root) => writeFileSync(path.join(root, 'x'), '') }), null, 'any planted entry');
+  assert.deepEqual(readdirSync(base3), []);
 });

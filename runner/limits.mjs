@@ -4,7 +4,8 @@
 //    so the runner polls it after turns (see createAgyUsagePoller).
 // Records land in <runner home>/limits.jsonl, append-only, one line each:
 //   { at, provider, window: "5h"|"weekly", usedPct (0-100), resetsAt (ISO), source: "provider"|"estimate", agentId }
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
@@ -116,14 +117,38 @@ export function runAgyUsage({ spawnImpl, timeoutMs = 30_000, onChild, env = proc
 const AGY_STATE_REL = path.join('.gemini', 'antigravity-cli');
 const AGY_AUTH_FILES = ['antigravity-oauth-token', 'settings.json', 'installation_id'];
 // The token is copied byte-for-byte and discarded: safe while Google does not rotate refresh tokens (a rotation would stale the real file).
-export function makeAgyIsolatedHome({ realHome = os.homedir(), tmpBase = os.tmpdir() } = {}) {
+//
+// idea-1217 (Windows ACL): mode bits do nothing on win32; a new dir just inherits its parent's DACL. The default tmpBase there
+// (%LOCALAPPDATA%\Temp) is NOT owner-only: on mediapp (11-30) it carries MEDIAPP\CodexSandboxUsers:(OI)(CI)(M) and a sandbox
+// SID with (M), so a Codex sandbox user could read the copied token. So on win32 the mkdtemp root is cut off from inheritance
+// and granted to the current user's SID only (restrictDirToOwner), and HOME is a fresh subdir created AFTER that. Anything
+// created in the root during the window before the restriction (or via a handle opened then) makes mkdir fail or the root
+// non-empty: fail closed. If the restriction itself fails: no home, no token copy (same as the POSIX copy-failure path).
+// POSIX: mkdtemp is already 0700, the state dir is 0700 and the token 0600.
+const WIN_SYSTEM32 = () => path.win32.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32');
+export function winCurrentUserSid() {
+  const out = execFileSync(path.win32.join(WIN_SYSTEM32(), 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
+  const m = out.match(/"(S-1-5-[0-9-]+)"/);
+  if (!m) throw new Error('whoami /user: no SID in output');
+  return m[1];
+}
+// win32: drop inherited ACEs and grant the current user alone full control (inherited by everything created inside). No-op on POSIX.
+export function restrictDirToOwner(dir, { platform = process.platform } = {}) {
+  if (platform !== 'win32') return;
+  execFileSync(path.win32.join(WIN_SYSTEM32(), 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${winCurrentUserSid()}:(OI)(CI)F`, '/Q'], { windowsHide: true, timeout: 15_000, stdio: 'ignore' });
+}
+export function makeAgyIsolatedHome({ realHome = os.homedir(), tmpBase = os.tmpdir(), restrict = restrictDirToOwner } = {}) {
   if (isForbiddenRealUserHome(realHome)) return null; // a test must never copy the developer's real sign-in into /tmp
   const src = path.join(realHome, AGY_STATE_REL);
   if (!existsSync(path.join(src, AGY_AUTH_FILES[0]))) return null; // not signed in: nothing to poll
-  const home = mkdtempSync(path.join(tmpBase, 'vs-agy-usage-'));
-  const cleanup = () => { try { rmSync(home, { recursive: true, force: true }); } catch { /* best effort */ } };
+  const root = mkdtempSync(path.join(tmpBase, 'vs-agy-usage-'));
+  const cleanup = () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } };
+  const home = path.join(root, 'home');
   const dst = path.join(home, AGY_STATE_REL);
   try {
+    restrict(root);
+    if (readdirSync(root).length) throw new Error('scratch root changed before it was restricted');
+    mkdirSync(home, { mode: 0o700 }); // not recursive: an entry planted under this name fails the call
     mkdirSync(dst, { recursive: true, mode: 0o700 });
     for (const f of AGY_AUTH_FILES) {
       try { copyFileSync(path.join(src, f), path.join(dst, f)); chmodSync(path.join(dst, f), 0o600); }
