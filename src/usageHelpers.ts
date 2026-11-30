@@ -152,6 +152,15 @@ export type MergedUnit = {
   implementerShares?: { agentId?: string; model?: string | null; profile?: string | null; family?: string | null; costUsd?: number | null; share: number }[] | null;
   costUsd?: number | null;
 };
+export type RouteChangedAt = {
+  "server/stakes-ladder.mjs": string | null;
+  "server/role-route.mjs": string | null;
+  "server/exp6-arm.mjs": string | null;
+  "server/provider-failover.mjs": string | null;
+  latest: string | null;
+  [file: string]: string | null;
+};
+
 export type UsageData = {
   limits: LimitRow[];
   credits?: CreditRow[];
@@ -177,6 +186,7 @@ export type UsageData = {
   burstCohorts?: BurstCohorts;
   readyTime?: ReadyTime | null;
   compaction?: CompactionStats | null;
+  routing?: { routeChangedAt: RouteChangedAt };
 };
 
 /** usa-24 autonomy block (server/providers-catalog.mjs getUsage). Ratios are null when their denominator is 0. */

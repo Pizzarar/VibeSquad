@@ -7,10 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
-  buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, handleProvidersApi, intervalMs,
+  buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
   loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
-  readBootSizes, foldBootSizes, readMergedUnits, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
-  runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, withPoolAgents,
+  readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
+  ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, withPoolAgents,
 } from '../server/providers-catalog.mjs';
 import { saveUserSettings, loadUserSettings, saveRemoteAccess } from '../server/user-settings.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards } from '../server/inbox.mjs';
@@ -348,7 +348,12 @@ test('usage: merged units, review rounds, cost per merged unit', () => {
   const calls = gitCalls.length;
   getUsage({ home, git: fakeGit, laneCodes: { usa: 'usage' } });
   assert.equal(gitCalls.length, calls + 1, 'same HEAD: only rev-parse, merged units come from the cache');
-  assert.ok(gitCalls.every((c) => c[0] === 'rev-parse' || c[0] === 'log') && gitCalls.filter((c) => c[0] === 'log').length === 2, 'two bounded git logs (commits + numstat), no per-merge spawns');
+  assert.ok(
+    gitCalls.every((c) => c[0] === 'rev-parse' || c[0] === 'log')
+      && gitCalls.filter((c) => c[0] === 'log' && !c.includes('--format=%cI')).length === 2
+      && gitCalls.filter((c) => c[0] === 'log' && c.includes('--format=%cI')).length === ROUTING_FILES.length,
+    'two bounded merged-unit git logs (commits + numstat) + HEAD-cached routing-file logs, no per-merge spawns',
+  );
 });
 
 test('usage: limits from limits.jsonl with burn rate and ETA', () => {
@@ -3613,4 +3618,183 @@ test('idea-655 review: all-blocked is no-signal; byRole excludes blocked; narrow
   u = getUsage({ home: home2, git: noGit });
   p = byProfileOf(u, 'Review - Gemini');
   assert.deepEqual([p.successRate, p.successBasis], [null, 'no-signal']);
+});
+
+// ---------------------------------------------------------------- usa-74: routeChangedAt in usage payload + review prompt
+
+test('usa-74: injected git populates routing.routeChangedAt and adds Routing last changed line to buildUsageReviewPrompt', () => {
+  const home = tmp();
+  clearUsageCache();
+  const dates = {
+    'server/stakes-ladder.mjs': '2026-11-25T21:10:27Z',
+    'server/role-route.mjs': '2026-11-28T23:00:00Z',
+    // 2026-11-28T21:30:00-05:00 = 2026-11-29T02:30:00Z, later than role-route.mjs despite earlier local day string
+    'server/exp6-arm.mjs': '2026-11-28T21:30:00-05:00',
+    'server/provider-failover.mjs': '2026-11-26T12:00:00Z',
+  };
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return 'head-1\n';
+    if (args[0] === 'log' && args.includes('--format=%cI')) {
+      const f = args[args.length - 1];
+      return dates[f] ? `${dates[f]}\n` : '';
+    }
+    return '';
+  };
+
+  const u = getUsage({ home, git, usageReview: { suppressSchedule: true } });
+  assert.deepEqual(u.routing.routeChangedAt, {
+    ...dates,
+    latest: '2026-11-28T21:30:00-05:00',
+  });
+
+  const prompt = buildUsageReviewPrompt(u, { home });
+  assert.match(
+    prompt,
+    /Routing last changed: stakes-ladder\.mjs 2026-11-25, role-route\.mjs 2026-11-28, exp6-arm\.mjs 2026-11-29, provider-failover\.mjs 2026-11-26, latest 2026-11-29 \(window routing findings from latest; do not run git\)\./,
+  );
+  // Live USAGE_REVIEW_PROMPT.md prefers the Routing last changed line and preserves the 14-day fallback.
+  assert.match(prompt, /Prefer the "Routing last changed" line above/);
+  assert.match(prompt, /14 days/);
+});
+
+test('usa-74: git failure returns null per file without throwing and omits the prompt line; partial failure keeps valid files', () => {
+  const home = tmp();
+  clearUsageCache();
+  const failGit = () => { throw new Error('git permission denied'); };
+  const u = getUsage({ home, git: failGit, usageReview: { suppressSchedule: true } });
+  assert.deepEqual(u.routing.routeChangedAt, {
+    'server/stakes-ladder.mjs': null,
+    'server/role-route.mjs': null,
+    'server/exp6-arm.mjs': null,
+    'server/provider-failover.mjs': null,
+    latest: null,
+  });
+  const prompt = buildUsageReviewPrompt(u, { home, promptPath: path.join(home, 'missing.md'), warn: () => {} });
+  assert.doesNotMatch(prompt, /Routing last changed:/);
+  assert.doesNotMatch(prompt, /1970-01-01/);
+
+  // Partial failure (log throws on two files, succeeds on two): null on failed files, never 1970-01-01, valid files rendered.
+  const partialGit = (args) => {
+    if (args[0] === 'rev-parse') return 'head-partial\n';
+    if (args[0] === 'log' && args.includes('--format=%cI')) {
+      const f = args[args.length - 1];
+      if (f === 'server/stakes-ladder.mjs') return '2026-11-24T10:00:00Z\n';
+      if (f === 'server/role-route.mjs') return '2026-11-27T10:00:00Z\n';
+      throw new Error('log denied');
+    }
+    return '';
+  };
+  const partial = readRouteChangedAt(partialGit);
+  assert.deepEqual(partial, {
+    'server/stakes-ladder.mjs': '2026-11-24T10:00:00Z',
+    'server/role-route.mjs': '2026-11-27T10:00:00Z',
+    'server/exp6-arm.mjs': null,
+    'server/provider-failover.mjs': null,
+    latest: '2026-11-27T10:00:00Z',
+  });
+  const partialPrompt = buildUsageReviewPrompt({ routing: { routeChangedAt: partial } }, { home, promptPath: path.join(home, 'missing.md'), warn: () => {} });
+  assert.match(
+    partialPrompt,
+    /Routing last changed: stakes-ladder\.mjs 2026-11-24, role-route\.mjs 2026-11-27, latest 2026-11-27 \(window routing findings from latest; do not run git\)\./,
+  );
+  assert.doesNotMatch(partialPrompt, /1970-01-01/);
+});
+
+test('usa-74: routeChangedAt cache is keyed on HEAD and does not re-spawn git log until HEAD changes', async () => {
+  const home = tmp();
+  clearUsageCache();
+  let head = 'sha-aaa';
+  let ladderDate = '2026-11-20T08:00:00Z';
+  let routeLogCalls = 0;
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return `${head}\n`;
+    if (args[0] === 'log' && args.includes('--format=%cI')) {
+      routeLogCalls += 1;
+      const f = args[args.length - 1];
+      return f === 'server/stakes-ladder.mjs' ? `${ladderDate}\n` : '2026-11-19T08:00:00Z\n';
+    }
+    return '';
+  };
+
+  const first = getUsage({ home, git, usageReview: { suppressSchedule: true } });
+  assert.equal(routeLogCalls, ROUTING_FILES.length);
+  assert.equal(first.routing.routeChangedAt.latest, '2026-11-20T08:00:00Z');
+
+  // Unchanged HEAD: zero additional git log calls.
+  const second = getUsage({ home, git, usageReview: { suppressSchedule: true } });
+  assert.equal(routeLogCalls, ROUTING_FILES.length, 'HEAD unchanged -> cached routeChangedAt reused without git log');
+  assert.deepEqual(second.routing.routeChangedAt, first.routing.routeChangedAt);
+
+  // Moved HEAD: cache invalidates and refreshes.
+  head = 'sha-bbb';
+  ladderDate = '2026-11-30T15:00:00Z';
+  const third = await getUsageAsync({ home, git, usageReview: { suppressSchedule: true } });
+  assert.equal(routeLogCalls, ROUTING_FILES.length * 2, 'moved HEAD -> git log refreshed once per file');
+  assert.equal(third.routing.routeChangedAt['server/stakes-ladder.mjs'], '2026-11-30T15:00:00Z');
+  assert.equal(third.routing.routeChangedAt.latest, '2026-11-30T15:00:00Z');
+});
+
+test('usa-74: real gitRepoRoot path warms routeChangedAt off-loop, reuses cache when HEAD unchanged, and updates on new commit', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { gitSpawnStats, _resetGitSpawn } = await import('../server/git-spawn.mjs');
+  const home = tmp();
+  const repoDir = tmp();
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@example.invalid',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@example.invalid',
+  };
+  const runG = (iso, ...args) => execFileSync('git', args, {
+    cwd: repoDir,
+    env: { ...gitEnv, GIT_AUTHOR_DATE: iso, GIT_COMMITTER_DATE: iso },
+    stdio: 'pipe',
+    encoding: 'utf8',
+  });
+  runG('2026-11-20T12:00:00Z', 'init', '-q', '-b', 'main');
+  fs.mkdirSync(path.join(repoDir, 'server'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'server', 'stakes-ladder.mjs'), 'export default 1;\n');
+  fs.writeFileSync(path.join(repoDir, 'server', 'role-route.mjs'), 'export default 1;\n');
+  runG('2026-11-20T12:00:00Z', 'add', '.');
+  runG('2026-11-20T12:00:00Z', 'commit', '-q', '-m', 'init routing');
+
+  const prevRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repoDir;
+  let t = Date.UTC(2026, 10, 30, 12);
+  const now = () => t;
+  try {
+    clearUsageCache();
+    _resetGitSpawn();
+    const first = await getUsageAsync({ home, now, cacheMs: 0, usageReview: { suppressSchedule: true } });
+    assert.equal(first.routing.routeChangedAt['server/stakes-ladder.mjs'], '2026-11-20T12:00:00Z');
+    assert.equal(first.routing.routeChangedAt['server/role-route.mjs'], '2026-11-20T12:00:00Z');
+    assert.equal(first.routing.routeChangedAt['server/exp6-arm.mjs'], null);
+    assert.equal(first.routing.routeChangedAt['server/provider-failover.mjs'], null);
+    assert.equal(first.routing.routeChangedAt.latest, '2026-11-20T12:00:00Z');
+
+    // Past the 15s HEAD-check TTL with unchanged HEAD: readHeadShaFs matches cached HEAD -> 0 git dispatches.
+    t += 60_000;
+    _resetGitSpawn();
+    const second = await getUsageAsync({ home, now, cacheMs: 0, usageReview: { suppressSchedule: true } });
+    assert.equal(gitSpawnStats.dispatches, 0, 'unchanged HEAD past TTL does not re-spawn git');
+    assert.deepEqual(second.routing.routeChangedAt, first.routing.routeChangedAt);
+
+    // Sync getUsage agrees with async getUsageAsync.
+    const syncRes = getUsage({ home, now, usageReview: { suppressSchedule: true } });
+    assert.deepEqual(syncRes.routing.routeChangedAt, first.routing.routeChangedAt);
+
+    // New commit touching role-route.mjs advances HEAD and updates latest.
+    fs.writeFileSync(path.join(repoDir, 'server', 'role-route.mjs'), 'export default 2;\n');
+    runG('2026-11-29T16:45:00Z', 'add', '.');
+    runG('2026-11-29T16:45:00Z', 'commit', '-q', '-m', 'update role-route');
+    t += 60_000;
+    const third = await getUsageAsync({ home, now, cacheMs: 0, usageReview: { suppressSchedule: true } });
+    assert.equal(third.routing.routeChangedAt['server/stakes-ladder.mjs'], '2026-11-20T12:00:00Z');
+    assert.equal(third.routing.routeChangedAt['server/role-route.mjs'], '2026-11-29T16:45:00Z');
+    assert.equal(third.routing.routeChangedAt.latest, '2026-11-29T16:45:00Z');
+  } finally {
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_ROOT;
+    else process.env.VIBESQUAD_ROOT = prevRoot;
+  }
 });
