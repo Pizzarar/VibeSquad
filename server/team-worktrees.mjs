@@ -2,24 +2,146 @@
 // Only linked git worktrees are touched, never a main checkout. Nothing is forced: `git worktree remove`
 // refuses a dirty worktree and `git branch -d` refuses an unmerged branch, and both come back as "kept"
 // with git's reason so the dialog can say why.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isForbiddenRealHome } from "./test-guard.mjs";
-import { killTree } from "./proc-tree.mjs";
+import { killTrees } from "./proc-tree.mjs";
+import { WIN_GIT_TIMEOUT_EXIT, WIN_GIT_TIMEOUT_SENTINEL } from "./win-git-runner.mjs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const WIN_GIT_RUNNER = fileURLToPath(new URL("./win-git-runner.mjs", import.meta.url));
 const WIN_BACKSTOP_EXTRA_MS = 35_000; // exceeds proc-tree's 30s TASKKILL_CEILING_MS so the wrapper finishes taskkill /T
+const WIN_CIM_TIMEOUT_MS = 20_000; // generous for cold-start CIM on a loaded box; only runs after the 35s backstop
+const WIN_SPAWN_SKEW_MS = 5_000;
+const WIN_GIT_CHILD_IMAGES = /^(?:git(?:-[a-z0-9._-]+)?|sh|bash|dash|cmd|node|taskkill|powershell|pwsh|python(?:\d+(?:\.\d+)*)?|ssh|gpg|gpg-agent)\.exe$/i;
+
+/**
+ * idea-1393: snapshot Win32_Process (pid, ppid, CreationDate epoch ms, image Name) using the full SystemRoot PowerShell path
+ * so the backstop kill can verify image names and creation times before calling taskkill /T /F. Returns null on failure.
+ */
+export function readWin32ProcessTable(run = spawnSync, env = process.env) {
+  const psExe = env?.SystemRoot
+    ? join(env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    : "powershell.exe";
+  let r;
+  try {
+    r = run(
+      psExe,
+      [
+        "-NoProfile",
+        "-Command",
+        'Get-CimInstance Win32_Process | ForEach-Object { $c = if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 0 }; "$($_.ProcessId) $($_.ParentProcessId) $c $($_.Name)" }',
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: WIN_CIM_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] },
+    );
+  } catch {
+    return null;
+  }
+  if (!r || r.error || r.status !== 0) return null;
+  const table = new Map();
+  for (const line of String(r.stdout ?? "").split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const createdMs = Number(m[3]);
+    const name = m[4].trim();
+    if (pid < 2 || pid === ppid || pid === process.pid) continue;
+    table.set(pid, { pid, ppid, createdMs, name });
+  }
+  return table;
+}
+
+/**
+ * idea-1393: select verified PIDs to tree-kill after a win32 outer backstop timeout, guarding against PID reuse.
+ * - Live roots are killed/walked only if their image name matches (node.exe / git.exe) and CreationDate is within
+ *   [spawnAtMs - 5s, backstopAtMs + 5s]; a reused PID is skipped along with its children.
+ * - Dead roots (normal for the killed wrapper and cmd\git.exe) are not passed to taskkill; their direct surviving children
+ *   are adopted only if their image name is a known git/wrapper child and CreationDate is in the same window.
+ * - Fails closed: if CIM failed (table === null), returns [] (never kills unverified PIDs); descendants with unknown
+ *   CreationDate (<= 0) or predating the spawn window are also skipped.
+ */
+export function selectWin32BackstopTargets({
+  wrapperPid,
+  gitPid,
+  spawnAtMs,
+  backstopAtMs,
+  wrapperImage = basename(process.execPath),
+  table,
+}) {
+  if (!table) return [];
+  const minCreated = spawnAtMs - WIN_SPAWN_SKEW_MS;
+  const maxCreated = backstopAtMs + WIN_SPAWN_SKEW_MS;
+  const inWindow = (ms) => Number.isFinite(ms) && ms > 0 && ms >= minCreated && ms <= maxCreated;
+  const byParent = new Map();
+  for (const rec of table.values()) {
+    let kids = byParent.get(rec.ppid);
+    if (!kids) { kids = []; byParent.set(rec.ppid, kids); }
+    kids.push(rec);
+  }
+  const targets = new Set();
+  const seen = new Set();
+  const queue = [];
+  const rootSpecs = [
+    { pid: gitPid, expectedImage: "git.exe" },
+    { pid: wrapperPid, expectedImage: wrapperImage },
+  ];
+  for (const { pid, expectedImage } of rootSpecs) {
+    if (!Number.isInteger(pid) || pid < 2) continue;
+    const live = table.get(pid);
+    if (live) {
+      if (live.name.toLowerCase() === expectedImage.toLowerCase() && inWindow(live.createdMs)) {
+        if (!seen.has(pid)) { seen.add(pid); targets.add(pid); queue.push(pid); }
+      }
+      // Else: PID was reused by an unrelated or out-of-window process; do not kill it or walk its children.
+      continue;
+    }
+    // Root already exited: adopt only direct children matching known git/wrapper child images created in the window.
+    for (const child of byParent.get(pid) ?? []) {
+      if (!WIN_GIT_CHILD_IMAGES.test(child.name) || !inWindow(child.createdMs)) continue;
+      if (!seen.has(child.pid)) { seen.add(child.pid); targets.add(child.pid); queue.push(child.pid); }
+    }
+  }
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const child of byParent.get(cur) ?? []) {
+      if (seen.has(child.pid)) continue;
+      if (!Number.isFinite(child.createdMs) || child.createdMs <= 0 || child.createdMs < minCreated) continue;
+      seen.add(child.pid);
+      targets.add(child.pid);
+      queue.push(child.pid);
+    }
+  }
+  return [...targets];
+}
 
 /**
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
  * stdout Buffer (untrimmed, for blob bytes). `timeoutMs` lowers the default timeout (idea-1059: the sweep's per-step budget).
  */
-export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } = {}) {
+export function defaultGit(
+  args,
+  cwd,
+  {
+    env,
+    input,
+    buffer = false,
+    timeoutMs,
+    platform = process.platform,
+    exec = execFileSync,
+    kill = killTrees,
+    readProcTable = readWin32ProcessTable,
+    now = Date.now,
+    warn = console.warn,
+    readFile = readFileSync,
+    unlink = unlinkSync,
+    backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
+  } = {},
+) {
   const base = buffer || input !== undefined ? 300_000 : 30_000;
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
   const opts = {
@@ -31,25 +153,60 @@ export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } 
     windowsHide: true,
     maxBuffer: buffer ? 2 ** 31 : 64 << 20, // not `2 << 30`: that overflows int32 to a negative (ERR_OUT_OF_RANGE)
   };
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     // idea-1219: on win32 execFileSync's own timeout kills git.exe before taskkill /T can walk its tree, so hook / `!`
     // alias / filter children survive and hold the worktree dir open (EPERM on removal). Delegate the timeout to
     // win-git-runner.mjs, which runs taskkill /T /F /PID <git> while git is still alive; the outer timeout is a backstop.
     const marker = join(tmpdir(), `vs-git-to-${process.pid}-${randomUUID()}.flag`);
+    const spawnAtMs = now();
     let out;
     try {
-      out = execFileSync(process.execPath, [WIN_GIT_RUNNER, String(timeout), marker, ...args], {
+      out = exec(process.execPath, [WIN_GIT_RUNNER, String(timeout), marker, ...args], {
         ...opts,
-        timeout: timeout + WIN_BACKSTOP_EXTRA_MS,
+        timeout: Math.max(1, timeout + backstopExtraMs),
       });
     } catch (e) {
-      let wrapperTimedOut = false;
-      try { unlinkSync(marker); wrapperTimedOut = true; } catch {}
+      let markerText = "";
+      try { markerText = String(readFile(marker, "utf8")).trim(); } catch {}
+      const backstopTimedOut = e?.code === "ETIMEDOUT";
+      // idea-1393: win-git-runner exits WIN_GIT_TIMEOUT_EXIT (253, never returned by git or timeout(1)'s 124) on its own
+      // timeout and writes WIN_GIT_TIMEOUT_SENTINEL to stderr if the marker could not be written. Requiring the marker,
+      // exit 253, or the sentinel (when signal-killed) prevents a real git hook exit 124 from being misread as ETIMEDOUT.
+      const stderrText = String(e?.stderr ?? "");
+      const wrapperTimedOut =
+        markerText === "ETIMEDOUT" ||
+        e?.status === WIN_GIT_TIMEOUT_EXIT ||
+        (e?.status === null && stderrText.includes(WIN_GIT_TIMEOUT_SENTINEL));
+      if (backstopTimedOut) {
+        // idea-1393: execFileSync's outer backstop kills only the node wrapper (and cmd\git.exe may already have exited),
+        // leaving mingw64\bin\git.exe and its hook/alias children alive. Verify image names + CreationDate against the
+        // spawn window before tree-killing so a reused PID cannot hit an unrelated process tree. Fail closed if CIM fails.
+        const m = /^pid:(\d+)$/.exec(markerText);
+        const gitPid = m ? Number(m[1]) : null;
+        const table = readProcTable();
+        if (!table) {
+          const skipped = [gitPid, e.pid].filter((p) => Number.isInteger(p) && p >= 2);
+          warn(
+            `[vibesquad] win32 git backstop timed out; process table unavailable (CIM read failed), skipping unverified tree-kill for pid(s) ${skipped.length ? skipped.join(",") : "none"}`,
+          );
+        } else {
+          const pids = selectWin32BackstopTargets({
+            wrapperPid: e.pid,
+            gitPid,
+            spawnAtMs,
+            backstopAtMs: now(),
+            table,
+          });
+          if (pids.length) kill(pids, { sync: true, platform });
+        }
+      }
       if (wrapperTimedOut) {
         e.code = "ETIMEDOUT";
         e.killed = true;
       }
       throw e;
+    } finally {
+      try { unlink(marker); } catch {}
     }
     return buffer ? out : out.trim();
   }
@@ -57,9 +214,9 @@ export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } 
   // SIGKILL that group via proc-tree (the group id survives git's death while any member lives).
   let out;
   try {
-    out = execFileSync("git", args, { ...opts, detached: true, timeout });
+    out = exec("git", args, { ...opts, detached: true, timeout });
   } catch (e) {
-    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) killTree(e.pid, { sync: true });
+    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) kill([e.pid], { sync: true, platform });
     throw e;
   }
   return buffer ? out : out.trim();
