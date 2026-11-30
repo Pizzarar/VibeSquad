@@ -965,8 +965,11 @@ test("D2 BoringApp: clicking a lane opens its most urgent member and the breadcr
   assert.deepEqual(globalThis.__calls.map((c) => c[0]), ["openAgent"]);
   const t = render(props(view));
   assert.equal(byId(t, "boring-crumb-project").props.children, "VibeSquad");
+  assert.equal(byId(t, "boring-crumb-project").props.title, "VibeSquad");
   assert.equal(byId(t, "boring-crumb-lane").props.children, "Lane ADE");
+  assert.equal(byId(t, "boring-crumb-lane").props.title, "Lane ADE");
   assert.equal(byId(t, "boring-crumb-agent").props.children, "Lead");
+  assert.equal(byId(t, "boring-crumb-agent").props.title, "Lead");
   // Header tabs: Brainstorm and Lead only (B7a: worker pills live in the sidebar tree / Workers tab, not the topbar).
   assert.ok(byId(t, "boring-top-brainstorm") && byId(t, "boring-top-lead"));
   assert.equal(byId(t, "boring-top-worker-w1"), null, "no topbar worker pill");
@@ -976,6 +979,7 @@ test("D2 BoringApp: clicking a lane opens its most urgent member and the breadcr
   const t2 = render(props(view));
   assert.equal(byType(t2, "AgentDrawer").props.agent.id, "w1");
   assert.equal(byId(t2, "boring-crumb-agent").props.children, "Worker"); // role, never the title (idea-271)
+  assert.equal(byId(t2, "boring-crumb-agent").props.title, "Worker");
 });
 
 test("D2 BoringApp: a lane expands to a one-line '▸ N running · M idle' fold (R3.1); other projects can stay expanded", () => {

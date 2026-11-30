@@ -1356,9 +1356,9 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
                 <span key={c.key} className="boring-crumb-seg">
                   {i > 0 && <span className="boring-crumb-sep" aria-hidden="true">›</span>}
                   {i === crumbs.length - 1 ? (
-                    <span className="boring-crumb-cur" data-testid={`boring-crumb-${c.key}`} aria-current="page">{c.label}</span>
+                    <span className="boring-crumb-cur" data-testid={`boring-crumb-${c.key}`} aria-current="page" title={c.label}>{c.label}</span>
                   ) : (
-                    <button type="button" className="boring-crumb-btn" data-testid={`boring-crumb-${c.key}`} onClick={() => onCrumb(c.key)}>{c.label}</button>
+                    <button type="button" className="boring-crumb-btn" data-testid={`boring-crumb-${c.key}`} onClick={() => onCrumb(c.key)} title={c.label}>{c.label}</button>
                   )}
                 </span>
               ))}
