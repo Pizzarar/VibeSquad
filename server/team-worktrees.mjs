@@ -62,7 +62,8 @@ export function readWin32ProcessTable(run = spawnSync, env = process.env) {
  *   [spawnAtMs - 5s, backstopAtMs + 5s]; a reused PID is skipped along with its children.
  * - Dead roots (normal for the killed wrapper and cmd\git.exe) are not passed to taskkill; their direct surviving children
  *   are adopted only if their image name is a known git/wrapper child and CreationDate is in the same window.
- * - If CIM failed (table === null), falls back to the raw root PIDs.
+ * - Fails closed: if CIM failed (table === null), returns [] (never kills unverified PIDs); descendants with unknown
+ *   CreationDate (<= 0) or predating the spawn window are also skipped.
  */
 export function selectWin32BackstopTargets({
   wrapperPid,
@@ -72,8 +73,7 @@ export function selectWin32BackstopTargets({
   wrapperImage = basename(process.execPath),
   table,
 }) {
-  const rawRoots = [gitPid, wrapperPid].filter((p) => Number.isInteger(p) && p >= 2);
-  if (!table) return rawRoots;
+  if (!table) return [];
   const minCreated = spawnAtMs - WIN_SPAWN_SKEW_MS;
   const maxCreated = backstopAtMs + WIN_SPAWN_SKEW_MS;
   const inWindow = (ms) => Number.isFinite(ms) && ms > 0 && ms >= minCreated && ms <= maxCreated;
@@ -110,7 +110,7 @@ export function selectWin32BackstopTargets({
     const cur = queue.shift();
     for (const child of byParent.get(cur) ?? []) {
       if (seen.has(child.pid)) continue;
-      if (child.createdMs > 0 && child.createdMs < minCreated) continue;
+      if (!Number.isFinite(child.createdMs) || child.createdMs <= 0 || child.createdMs < minCreated) continue;
       seen.add(child.pid);
       targets.add(child.pid);
       queue.push(child.pid);
@@ -136,6 +136,7 @@ export function defaultGit(
     kill = killTrees,
     readProcTable = readWin32ProcessTable,
     now = Date.now,
+    warn = console.warn,
     readFile = readFileSync,
     unlink = unlinkSync,
     backstopExtraMs = WIN_BACKSTOP_EXTRA_MS,
@@ -179,17 +180,25 @@ export function defaultGit(
       if (backstopTimedOut) {
         // idea-1393: execFileSync's outer backstop kills only the node wrapper (and cmd\git.exe may already have exited),
         // leaving mingw64\bin\git.exe and its hook/alias children alive. Verify image names + CreationDate against the
-        // spawn window before tree-killing so a reused PID cannot hit an unrelated process tree.
+        // spawn window before tree-killing so a reused PID cannot hit an unrelated process tree. Fail closed if CIM fails.
         const m = /^pid:(\d+)$/.exec(markerText);
         const gitPid = m ? Number(m[1]) : null;
-        const pids = selectWin32BackstopTargets({
-          wrapperPid: e.pid,
-          gitPid,
-          spawnAtMs,
-          backstopAtMs: now(),
-          table: readProcTable(),
-        });
-        if (pids.length) kill(pids, { sync: true, platform });
+        const table = readProcTable();
+        if (!table) {
+          const skipped = [gitPid, e.pid].filter((p) => Number.isInteger(p) && p >= 2);
+          warn(
+            `[vibesquad] win32 git backstop timed out; process table unavailable (CIM read failed), skipping unverified tree-kill for pid(s) ${skipped.length ? skipped.join(",") : "none"}`,
+          );
+        } else {
+          const pids = selectWin32BackstopTargets({
+            wrapperPid: e.pid,
+            gitPid,
+            spawnAtMs,
+            backstopAtMs: now(),
+            table,
+          });
+          if (pids.length) kill(pids, { sync: true, platform });
+        }
       }
       if (wrapperTimedOut) {
         e.code = "ETIMEDOUT";

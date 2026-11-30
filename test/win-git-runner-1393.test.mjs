@@ -195,7 +195,26 @@ test("idea-1393 #2: win32 outer backstop guards against PID reuse (image name + 
     "non-git image and pre-spawn orphan are rejected",
   );
 
-  // CIM failure (table === null): falls back to raw roots.
+  // Descendant with unknown CreationDate (0) under a verified root is skipped (fail closed).
+  const unknownCreatedTable = new Map([
+    [46376, { pid: 46376, ppid: 8888, createdMs: t0 + 150, name: "git.exe" }],
+    [10620, { pid: 10620, ppid: 46376, createdMs: 0, name: "sh.exe" }],
+    [10621, { pid: 10621, ppid: 46376, createdMs: t0 + 200, name: "sh.exe" }],
+  ]);
+  assert.deepEqual(
+    selectWin32BackstopTargets({
+      wrapperPid: 7777,
+      gitPid: 8888,
+      spawnAtMs: t0,
+      backstopAtMs: tBackstop,
+      wrapperImage: "node.exe",
+      table: unknownCreatedTable,
+    }),
+    [46376, 10621],
+    "descendant with createdMs === 0 is skipped",
+  );
+
+  // CIM failure (table === null): fails closed (kills nothing), logs one loud warning naming the PIDs without paths, keeps ETIMEDOUT.
   assert.deepEqual(
     selectWin32BackstopTargets({
       wrapperPid: 7777,
@@ -204,8 +223,33 @@ test("idea-1393 #2: win32 outer backstop guards against PID reuse (image name + 
       backstopAtMs: tBackstop,
       table: null,
     }),
-    [8888, 7777],
+    [],
+    "null process table fails closed",
   );
+  const nullKills = [];
+  const warnings = [];
+  const backstopNullErr = Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT", pid: 7777 });
+  assert.throws(
+    () =>
+      defaultGit(["status"], "/Users/secretuser/repo", {
+        platform: "win32",
+        timeoutMs: 500,
+        exec: () => {
+          throw backstopNullErr;
+        },
+        readFile: () => "pid:8888",
+        unlink: () => {},
+        readProcTable: () => null,
+        kill: (pids, opts) => nullKills.push({ pids, opts }),
+        warn: (msg) => warnings.push(String(msg)),
+      }),
+    (e) => e === backstopNullErr && e.code === "ETIMEDOUT",
+  );
+  assert.equal(nullKills.length, 0, "null table must not kill unverified PIDs");
+  assert.equal(warnings.length, 1, "one loud warning emitted");
+  assert.match(warnings[0], /8888,7777/);
+  assert.match(warnings[0], /CIM read failed/i);
+  assert.doesNotMatch(warnings[0], /secretuser|[A-Za-z]:\\|\/Users\//, "no host path or username in warning");
 
   // readWin32ProcessTable uses full SystemRoot powershell.exe path, 20s timeout, and parses pid/ppid/createdMs/name.
   let seenCall = null;
