@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
-import { displayBuildPath } from "../server/build-desktop.mjs";
+import { displayBuildPath, killTargetVibeSquadProcesses, listTargetVibeSquadPids, selectTargetVibeSquadPids } from "../server/build-desktop.mjs";
 
 // Regression from bf4633ad: build-desktop's env snapshot is a plain object, so on win32 `env.PATH` missed the OS "Path"
 // key and children got Path (real) + PATH (";<cargo bin>"): `spawnSync cmd.exe ENOENT` at step 1/4.
@@ -105,5 +105,101 @@ describe("build-desktop.mjs path logging (idea-1240: no absolute host paths in l
     assert.match(src, /displayBuildPath\(signingKeyPath\)/);
     assert.match(src, /displayBuildPath\(srcInstaller\)/);
     assert.match(src, /displayBuildPath\(destInstaller\)/);
+  });
+});
+
+describe("build-desktop.mjs scoped taskkill guard (idea-1245)", () => {
+  const TARGET = "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target";
+
+  test("selectTargetVibeSquadPids picks only executables strictly under this checkout's src-tauri/target", () => {
+    const procs = [
+      { ProcessId: 101, ExecutablePath: "C:\\Users\\tester\\AppData\\Local\\VibeSquad\\VibeSquad.exe" },
+      { ProcessId: 102, ExecutablePath: "C:\\Program Files\\VibeSquad\\VibeSquad.exe" },
+      { ProcessId: 103, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target-other\\VibeSquad.exe" },
+      { ProcessId: 104, ExecutablePath: "C:\\Users\\tester\\projects\\OtherCheckout\\src-tauri\\target\\release\\VibeSquad.exe" },
+      { ProcessId: 105, ExecutablePath: null },
+      { ProcessId: 201, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" },
+      { ProcessId: 202, ExecutablePath: "c:/users/tester/projects/vibesquad/src-tauri/target/debug/VibeSquad.exe" },
+      { ProcessId: 203, ExecutablePath: "\\\\?\\C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" },
+      { ProcessId: 201, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" }, // dup
+      { ProcessId: 0, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" },
+    ];
+    assert.deepEqual(selectTargetVibeSquadPids(procs, TARGET), [201, 202, 203]);
+    // bare drive root is refused so a misconfigured targetDir can never match everything on C:\
+    assert.deepEqual(selectTargetVibeSquadPids(procs, "C:\\"), []);
+  });
+
+  test("killTargetVibeSquadProcesses kills only target-dir PIDs via /PID (never /IM), and does nothing when none match", () => {
+    const calls = [];
+    const env = { PATH: "C:\\Windows" };
+    const run = (file, args, opts) => {
+      calls.push({ file, args, env: opts.env });
+      if (file === "powershell.exe") {
+        return JSON.stringify([
+          { ProcessId: 101, ExecutablePath: "C:\\Users\\tester\\AppData\\Local\\VibeSquad\\VibeSquad.exe" },
+          { ProcessId: 301, ExecutablePath: `${TARGET}\\release\\VibeSquad.exe` },
+        ]);
+      }
+      return "";
+    };
+    const killed = killTargetVibeSquadProcesses(TARGET, { env, run, platform: "win32" });
+    assert.deepEqual(killed, [301]);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].file, "powershell.exe");
+    assert.equal(calls[1].file, "taskkill");
+    assert.deepEqual(calls[1].args, ["/F", "/PID", "301"]);
+    assert.equal(calls[1].env, env);
+
+    // Installed-only process: no taskkill invoked at all
+    const installedOnlyCalls = [];
+    const installedKilled = killTargetVibeSquadProcesses(TARGET, {
+      env,
+      platform: "win32",
+      run: (file, args) => {
+        installedOnlyCalls.push({ file, args });
+        return JSON.stringify({ ProcessId: 101, ExecutablePath: "C:\\Users\\tester\\AppData\\Local\\VibeSquad\\VibeSquad.exe" }); // PS 5.1 single-object JSON
+      },
+    });
+    assert.deepEqual(installedKilled, []);
+    assert.equal(installedOnlyCalls.length, 1);
+    assert.equal(installedOnlyCalls[0].file, "powershell.exe");
+  });
+
+  test("listTargetVibeSquadPids handles PS 5.1 single-object JSON, empty/null output, errors, and non-win32", () => {
+    const single = listTargetVibeSquadPids(TARGET, {
+      platform: "win32",
+      run: () => JSON.stringify({ ProcessId: 404, ExecutablePath: `${TARGET}\\release\\VibeSquad.exe` }),
+    });
+    assert.deepEqual(single, [404]);
+    assert.deepEqual(listTargetVibeSquadPids(TARGET, { platform: "win32", run: () => "" }), []);
+    assert.deepEqual(listTargetVibeSquadPids(TARGET, { platform: "win32", run: () => "null" }), []);
+    assert.deepEqual(listTargetVibeSquadPids(TARGET, { platform: "win32", run: () => "not-json" }), []);
+    assert.deepEqual(
+      listTargetVibeSquadPids(TARGET, {
+        platform: "win32",
+        run: () => {
+          throw new Error("cim unavailable");
+        },
+      }),
+      [],
+    );
+    let ranOnLinux = false;
+    assert.deepEqual(
+      killTargetVibeSquadProcesses(TARGET, {
+        platform: "linux",
+        run: () => {
+          ranOnLinux = true;
+          return "";
+        },
+      }),
+      [],
+    );
+    assert.equal(ranOnLinux, false);
+  });
+
+  test("build-desktop.mjs never runs blanket taskkill /IM VibeSquad.exe", () => {
+    const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
+    assert.doesNotMatch(src, /"\/IM",\s*"VibeSquad\.exe"/);
+    assert.match(src, /killTargetVibeSquadProcesses\(targetDirs,\s*\{\s*env\s*\}\)/);
   });
 });

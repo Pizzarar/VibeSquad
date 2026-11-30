@@ -38,9 +38,8 @@ if (isMain) {
   }
 
   if (process.platform === "win32") {
-    try {
-      execFileSync("taskkill", ["/F", "/IM", "VibeSquad.exe"], { env, stdio: "ignore", windowsHide: true });
-    } catch {}
+    const targetDirs = [...new Set([rootDir, realpathSync(rootDir)].map((r) => join(r, "src-tauri", "target")))];
+    killTargetVibeSquadProcesses(targetDirs, { env });
   }
 
   console.log("[build:desktop] 1/4 Building web frontend (dist/)...");
@@ -186,4 +185,71 @@ export function displayBuildPath(filePath, root = rootDir, { platform = process.
     return rel.replace(/\\/g, "/");
   }
   return p.basename(filePath);
+}
+
+function normalizeWinPath(p) {
+  if (typeof p !== "string" || !p.trim()) return "";
+  const stripped = p.trim().replace(/^\\\\\?\\/, "");
+  return path.win32.normalize(stripped).toLowerCase();
+}
+
+/**
+ * Filter CIM/process records to VibeSquad.exe PIDs whose executable path lives strictly under one of `targetDirs`
+ * (this checkout's src-tauri/target). Never selects installed copies outside the checkout or processes with no path.
+ */
+export function selectTargetVibeSquadPids(processes, targetDirs) {
+  const dirs = Array.isArray(targetDirs) ? targetDirs : [targetDirs];
+  const prefixes = [];
+  for (const dir of dirs) {
+    const norm = normalizeWinPath(dir);
+    if (!norm) continue;
+    const root = path.win32.parse(norm).root;
+    const trimmed = norm.replace(/\\+$/, "");
+    if (!trimmed || trimmed === root.replace(/\\+$/, "")) continue; // never match a bare drive root
+    prefixes.push(`${trimmed}\\`);
+  }
+  if (!prefixes.length || !processes) return [];
+  const rows = Array.isArray(processes) ? processes : [processes];
+  const pids = new Set();
+  for (const row of rows) {
+    const pid = Number(row?.ProcessId ?? row?.pid);
+    const exe = normalizeWinPath(row?.ExecutablePath ?? row?.executablePath);
+    if (!Number.isInteger(pid) || pid <= 0 || !exe) continue;
+    if (prefixes.some((prefix) => exe.startsWith(prefix))) pids.add(pid);
+  }
+  return [...pids];
+}
+
+const LIST_VIBESQUAD_PS =
+  "@(Get-CimInstance Win32_Process -Filter \"Name='VibeSquad.exe'\" -ErrorAction SilentlyContinue | Select-Object ProcessId, ExecutablePath) | ConvertTo-Json -Compress";
+
+/** Read-only query: list VibeSquad.exe PIDs whose ExecutablePath is under `targetDirs`. Best-effort, non-fatal. */
+export function listTargetVibeSquadPids(targetDirs, { env = process.env, run, platform = process.platform } = {}) {
+  if (platform !== "win32") return [];
+  try {
+    const args = ["-NoProfile", "-NonInteractive", "-Command", LIST_VIBESQUAD_PS];
+    const raw = String(
+      (run
+        ? run("powershell.exe", args, { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 15000 })
+        : execFileSync("powershell.exe", args, { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 15000 })) ?? "",
+    ).trim();
+    if (!raw || raw === "null") return [];
+    const parsed = JSON.parse(raw);
+    return selectTargetVibeSquadPids(parsed, targetDirs);
+  } catch {
+    return [];
+  }
+}
+
+/** Kill only VibeSquad.exe processes running from this checkout's src-tauri/target dir. Best-effort, non-fatal. */
+export function killTargetVibeSquadProcesses(targetDirs, { env = process.env, run, platform = process.platform } = {}) {
+  if (platform !== "win32") return [];
+  const pids = listTargetVibeSquadPids(targetDirs, { env, run, platform });
+  if (!pids.length) return [];
+  try {
+    const args = ["/F", ...pids.flatMap((pid) => ["/PID", String(pid)])];
+    if (run) run("taskkill", args, { env, stdio: "ignore", windowsHide: true, timeout: 15000 });
+    else execFileSync("taskkill", args, { env, stdio: "ignore", windowsHide: true, timeout: 15000 });
+  } catch {}
+  return pids;
 }
