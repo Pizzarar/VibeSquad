@@ -90,6 +90,7 @@ import {
 import { appendLesson, readLessons, retireLesson } from "../server/lessons.mjs";
 import { laneWorkingDir } from "../server/brief-path.mjs";
 import * as slotPool from "./slot-pool.mjs";
+import * as remoteExec from "./remote.mjs";
 import {
   LEGACY_NEEDS_LABEL,
   LEGACY_NEEDS_REASON,
@@ -593,6 +594,7 @@ Usage:
   vs slot run --pool <name> [--max <N>] [--timeout <sec>] [--squad <id>] -- <cmd> [args...]   run <cmd> in a machine-wide N-slot pool (idea-267): waits FIFO for a free slot ("waiting for <pool> slot (N ahead)" every ~30s; N counts only waiters that can block you), passes the exit code through; a dead or silent holder is reclaimed. Godot suites: --pool godot (3 slots; VS_SLOT_MAX_GODOT overrides). --timeout: max wait for a slot, then exit 124. Reservations (idea-578): VS_SLOT_RESERVE_<POOL>=<squad>:<n>[,<squad>:<n>] or none; godot defaults to efi:2, so Squad efi may use all 3 slots and every other Squad together at most 1 (a caller takes a slot only if the unused part of each other Squad's reservation stays free). Your Squad is your agent's team label (VS_AGENT_ID); no agent or an unknown one = shared slots only; --squad <id> sets it. FIFO within each class; a waiter the rule blocks never holds up the waiters behind it
   vs storybook check <project> [--json]   report-only Storybook consistency check of a project (Squad id, e.g. efi) at origin/<default>: prints [STORYBOOK] sha=<short> #<check>=<n> ... total=<n> (--json: the snapshot); never gates, exit 0
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
+  vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (e.g. mediapp -> devpc) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
   vs archive <agent>   archive a single agent
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
@@ -3650,6 +3652,7 @@ export const KNOWN_VERBS = [
   "install-shim",
   "temp-ttl",
   "slot",
+  "remote",
   "storybook",
   "open",
   "help",
@@ -3755,6 +3758,21 @@ async function commandSlot(argv) {
   return slotPool.runInSlot({ pool, max, reserve, squad, timeoutSec: Number(opts.timeout ?? 0), cmd: opts.cmd, args: opts.args });
 }
 
+async function commandRemote(argv) {
+  const opts = remoteExec.parseRemoteArgs(argv);
+  const logMetric = async (text) => {
+    try {
+      const identity = resolveIdentity({ _: [] });
+      const who = clientLogFields(identity, { type: "metric", refs: [] });
+      const ctx = createContext({ env: process.env, identity: callerIdentity(identity) });
+      await ctx.writeLog({ type: "metric", text, refs: who.refs, agent: who.agent });
+    } catch {
+      // Best-effort telemetry: never fail a remote command if the VS server/log is unavailable.
+    }
+  };
+  return remoteExec.runRemote(opts, { logMetric });
+}
+
 const VERB_HINTS = {
   list: "ls",
   ps: "ls",
@@ -3812,9 +3830,15 @@ export function suggestVerb(raw, verbs = KNOWN_VERBS) {
 }
 
 export function main(argv) {
-  // `vs slot run ... -- <cmd> [args]` parses its own argv: the wrapped command's flags never reach the shared parser.
+  // `vs slot run ... -- <cmd> [args]` and `vs remote <host> ... -- <cmd>` parse their own argv so wrapped command flags never reach the shared parser.
   if (argv[0] === "slot") {
     return commandSlot(argv.slice(1)).catch((err) => {
+      process.stderr.write(`Error: ${err.message}\n`);
+      return 1;
+    });
+  }
+  if (argv[0] === "remote") {
+    return commandRemote(argv.slice(1)).catch((err) => {
       process.stderr.write(`Error: ${err.message}\n`);
       return 1;
     });

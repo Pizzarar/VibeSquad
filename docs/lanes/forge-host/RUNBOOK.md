@@ -104,7 +104,36 @@ The VS CA is self-signed, so each client pins it (E6/idea-384 flow; addon design
 - **Phone (Android app):** it fetches `https://<host>:<port>/ca.crt` over a not-yet-trusted TLS socket and enforces that the CA's fingerprint starts with the fingerprint from the scanned pair QR (or typed on the pair screen); it refuses to pin on mismatch. No manual compare is needed when you scan the QR.
 - **Playtest Overlay addon** (the `vs_playtest` Godot addon lives outside this repo; this is its design per PLAN_V1): it GETs `/ca.crt`, shows the fingerprint in its dock, and after you confirm pins the CA (`$VIBESQUAD_HOME/playtest-ca.crt`, override `vs_playtest/ca_cert_path`). No pin means no device token is sent; the system trust store is not a fallback for the Meshnet host. Unpair deletes the pin.
 
+## Remote exec on mediapp
+
+One-shot commands on mediapp (Windows) run from the forge via `vs remote` instead of hand-rolled `ssh devpc` + `powershell -EncodedCommand` recipes (idea-1395):
+
+```bash
+vs remote mediapp [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>
+```
+
+- **Host map:** `mediapp` maps to SSH alias `devpc` by default (configurable via `~/.vibesquad/remote-hosts.json` or `VS_REMOTE_HOSTS`, e.g. `{"mediapp":{"sshHost":"devpc","max":1}}`). Resolved configs are never printed.
+- **Modes:**
+  - `--ps` (default): encodes `<cmd>` as UTF-16LE base64 and runs `powershell -NoProfile -NonInteractive -EncodedCommand <b64>`. Avoids shell-quoting issues and strips PowerShell CLIXML noise and OpenSSH post-quantum warning banners from stderr.
+  - `--sh`: passes `<cmd>` raw to `ssh -o BatchMode=yes -o ConnectTimeout=8 devpc <cmd>`. On mediapp, OpenSSH's default shell is `cmd.exe`, so `--sh` runs under `cmd.exe` quoting/builtin rules (e.g. `echo hi`, `dir`, `%USERPROFILE%`).
+- **Per-host lock:** every call runs inside the `remote-mediapp` slot pool (`cli/slot-pool.mjs`, max 1 by default; per-host `max` in config or `VS_SLOT_MAX_REMOTE_MEDIAPP`).
+  - If mediapp is busy, a caller fails fast with holder info (agent, pid, age, masked command head) and exit `75`.
+  - Pass `--wait <s>` to queue FIFO for up to `<s>` seconds instead of failing immediately.
+  - Check who holds it with `vs remote mediapp --status` (`--json` for machine output): prints `idle` or the active holder.
+- **Timeout & tree kill:** `--timeout <s>` (default `600`, shared across connect retries) kills the remote process tree on expiry (`taskkill /T /F /PID <pid>` via a wrapper PID file in `%TEMP%` in `--ps` mode) and exits `124`. Note: `--sh` mode has no remote PID-file tree kill — on timeout only the local `ssh` process is killed, so long-running remote processes may survive; use default `--ps` mode when remote tree kill is needed.
+- **Connect retries:** transient SSH connect failures *before* the remote command starts (exit `255` with reset/refused/timeout/kex banner errors and no stdout/CLIXML) are retried up to 2 times with backoff. A command that already started is never rerun.
+- **Scratch directory (`--scratch`):** creates and `cd`s into `%USERPROFILE%\vs-scratch\<agent-id>\` (sanitized; `owner` when no `VS_AGENT_ID` is set). In `--ps` mode, opportunistic pruning removes other scratch dirs older than 7 days at most once per week (tracked by `%USERPROFILE%\vs-scratch\.last-prune`), without installing any Windows scheduled task.
+- **Exit codes:**
+  - `<N>`: real exit code from the remote command
+  - `124`: command timed out (`--timeout`), remote process tree killed
+  - `75`: host lock busy (fail-fast or `--wait` expired)
+  - `64`: `--gui` requested (held for Block 4)
+  - `255`: SSH connect/transport failure (after connect-only retries)
+- **No-secrets rule:** `vs remote` never passes agent/provider env vars through to SSH, never prints resolved host/SSH configs, caps stdout/stderr at 64 KB each (tail kept, truncation noted), masks secret/token patterns in output and logs, and writes one `vs log metric` line per call (host, agent, mode, exit, secs, masked first 80 chars of cmd).
+
 ## Godot and Windows-only jobs: SSH stdio bridge
+
+For one-shot Windows commands (builds, exports, checks), use `vs remote mediapp` above instead of hand-rolled `ssh devpc` commands. Persistent stdio MCP bridges still connect directly over SSH stdio:
 
 Godot-lane agents run on the forge but drive the dev pp's loopback-only godot-mcp-runtime bridge over SSH stdio. The server
 must be told which Godot to launch — it is not on the dev pp's PATH as a real exe (only a `.cmd` shim), so set `GODOT_PATH` to
