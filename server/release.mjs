@@ -413,12 +413,19 @@ export function setSection(source, heading, body) {
   return `${text.slice(0, bodyStart)}\n${body}\n${tail}`;
 }
 
+/** Record file name: lowercase project (`VibeSquad` -> `vibesquad-0.4.0.md`, as tracked), so case-sensitive and
+ * case-insensitive file systems both hit the same file (idea-1377). */
+export function releaseRecordName(project, version) {
+  return `${String(project).toLowerCase()}-${version}.md`;
+}
+
 /**
- * Create docs/releases/<project>-<version>.md from the template, or, when it already exists, update only the
- * fields the caller passed. Requester/Approval/Changelog and the Audit table survive later stages.
+ * Create docs/releases/<project>-<version>.md (project lowercased, see releaseRecordName) from the template, or, when
+ * it already exists, update only the fields the caller passed. Requester/Approval/Changelog and the Audit table
+ * survive later stages.
  */
 export function writeReleaseRecord({ dir = rootDir, project, repo, version, channel, commit, requester, approval, changelog, releaseUrl, artifacts, signature, templatePath, outDir }) {
-  const target = join(outDir || join(dir, "docs", "releases"), `${project}-${version}.md`);
+  const target = join(outDir || join(dir, "docs", "releases"), releaseRecordName(project, version));
   const artifactLines = artifacts?.length ? artifacts.map((a) => `- \`${a.name}\`: \`${a.sha256}\``).join("\n") : "";
   mkdirSync(resolve(target, ".."), { recursive: true });
 

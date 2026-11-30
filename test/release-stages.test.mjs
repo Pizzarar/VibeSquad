@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -7,6 +7,7 @@ import {
   assertFrozenCommit,
   DEFAULT_RELEASE_REPO,
   parseArgs,
+  releaseRecordName,
   resolveTagCommit,
   publishRelease,
   buildLatestJson,
@@ -342,7 +343,7 @@ describe("publish", () => {
     const root = makeRoot();
     const { exec } = fakeExec();
     runRelease(["publish", "--channel", "stable", "--commit", HEAD, "--project", "Demo", "--repo", "o/r"], { rootDir: root, exec, env: {}, log: () => {} });
-    const rec = readFileSync(join(root, "docs", "releases", "Demo-0.3.0.md"), "utf8");
+    const rec = readFileSync(join(root, "docs", "releases", "demo-0.3.0.md"), "utf8");
     assert.match(rec, /https:\/\/github\.com\/o\/r\/releases\/tag\/v0\.3\.0/);
     assert.match(rec, /VibeSquad-setup\.exe`: `[0-9a-f]{64}`/);
     assert.match(rec, new RegExp(HEAD));
@@ -363,7 +364,7 @@ describe("stage", () => {
     const { exec, calls } = fakeExec();
     runRelease(["stage", "--channel", "stable", "--version", "0.5.0", "--project", "Demo", "--repo", "o/r", "--requester", "Requester One"], { rootDir: root, exec, env: {}, log: () => {} });
     assert.equal(JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8")).version, "0.5.0");
-    const rec = readFileSync(join(root, "docs", "releases", "Demo-0.5.0.md"), "utf8");
+    const rec = readFileSync(join(root, "docs", "releases", "demo-0.5.0.md"), "utf8");
     assert.match(rec, /Requester One/);
     assert.ok(!calls.some((c) => c[0] === "gh" || c[0] === process.execPath));
   });
@@ -371,8 +372,37 @@ describe("stage", () => {
   test("record writer is project-agnostic", () => {
     const root = makeRoot();
     const p = writeReleaseRecord({ dir: root, project: "Roster", repo: "Pizzarar/Roster", version: "1.0.0", channel: "stable", commit: "c0ffee" });
-    assert.match(p, /Roster-1\.0\.0\.md$/);
+    assert.match(p, /[\\/]roster-1\.0\.0\.md$/);
     assert.match(readFileSync(p, "utf8"), /# Roster 1\.0\.0 release record/);
+  });
+
+  test("default --project VibeSquad hits the tracked lowercase vibesquad-<ver>.md on case-sensitive and case-insensitive file systems (idea-1377)", () => {
+    const repoReleases = join(import.meta.dirname, "..", "docs", "releases");
+    const tracked = readdirSync(repoReleases).filter((n) => /^vibesquad-\d+\.\d+\.\d+.*\.md$/.test(n));
+    assert.ok(tracked.includes("vibesquad-0.4.0.md"), tracked.join(","));
+    const { project } = parseArgs(["stage"]);
+    assert.equal(project, "VibeSquad");
+    for (const name of tracked) assert.equal(releaseRecordName(project, name.slice("vibesquad-".length, -".md".length)), name);
+
+    const root = makeRoot();
+    const relDir = join(root, "docs", "releases");
+    writeFileSync(join(relDir, "vibesquad-0.4.0.md"), readFileSync(join(repoReleases, "vibesquad-0.4.0.md")));
+    const before = readdirSync(relDir).sort();
+    const p = writeReleaseRecord({ dir: root, project, version: "0.4.0", releaseUrl: "https://example.invalid/r" });
+    // case-sensitive (this FS): the exact tracked name is updated in place; no second file appears
+    assert.equal(basename(p), "vibesquad-0.4.0.md");
+    assert.deepEqual(readdirSync(relDir).sort(), before);
+    assert.match(readFileSync(p, "utf8"), /\| Release URL \| https:\/\/example\.invalid\/r \|/);
+    assert.match(readFileSync(p, "utf8"), /\| Requester \| Release Desk lead/); // existing fields survive
+    // case-insensitive (simulated: NTFS/APFS resolve names case-folded): exactly one entry folds to the target and it
+    // is byte-equal to it, so a write there neither creates a second file nor shows as a case-only rename in git
+    const folded = (name) => readdirSync(relDir).filter((n) => n.toLowerCase() === name.toLowerCase());
+    assert.deepEqual(folded(basename(p)), [basename(p)]);
+    assert.deepEqual(folded("VibeSquad-0.4.0.md"), ["vibesquad-0.4.0.md"]);
+    // a fresh record is created lowercase too
+    const fresh = writeReleaseRecord({ dir: root, project, version: "0.9.0", channel: "beta", commit: "c0ffee" });
+    assert.equal(basename(fresh), "vibesquad-0.9.0.md");
+    assert.match(readFileSync(fresh, "utf8"), /# VibeSquad 0\.9\.0 release record/); // display name keeps its case
   });
 });
 
@@ -483,7 +513,7 @@ describe("review fixes", () => {
     const root = makeRoot();
     const { exec } = fakeExec();
     runRelease(["--channel", "stable", "--skip-build"], { rootDir: root, exec, env: { TAURI_SIGNING_PRIVATE_KEY: "k" }, log: () => {}, resolveTauriCli: () => "t.js", readSecret: noStore });
-    assert.equal(existsSync(join(root, "docs", "releases", "VibeSquad-0.3.0.md")), false);
+    assert.equal(existsSync(join(root, "docs", "releases", "vibesquad-0.3.0.md")), false);
   });
 
   test("latest.json android entry only when a matching APK was built (sign and publish agree)", () => {
@@ -520,7 +550,7 @@ describe("review fixes", () => {
     assert.equal(existsSync(join(root, "dist-desktop", "NO-AUTHENTICODE")), true);
     run(["sign", "--commit", HEAD]);
     run(["publish", "--channel", "stable", "--commit", HEAD, "--project", "Demo"]);
-    assert.match(readFileSync(join(root, "docs", "releases", "Demo-0.3.0.md"), "utf8"), /Windows: updater-signed \(minisign\) only, no Authenticode \(owner waiver\)/);
+    assert.match(readFileSync(join(root, "docs", "releases", "demo-0.3.0.md"), "utf8"), /Windows: updater-signed \(minisign\) only, no Authenticode \(owner waiver\)/);
     run(["build", "--commit", HEAD]);
     assert.equal(existsSync(join(root, "dist-desktop", "NO-AUTHENTICODE")), false);
   });
