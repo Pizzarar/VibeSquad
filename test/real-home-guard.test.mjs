@@ -2,6 +2,7 @@
 // even when a test forgot to set VIBESQUAD_HOME / VIBESQUAD_IGNORE_HOME_TEAMS.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isForbiddenRealHome, underTestRunner } from "../server/test-guard.mjs";
@@ -17,6 +18,24 @@ test("guard: real home is forbidden under the test runner, temp homes are not, V
   assert.ok(!isForbiddenRealHome(path.join(os.tmpdir(), "x", ".vibesquad")));
   assert.ok(!isForbiddenRealHome(real, { NODE_TEST_CONTEXT: "child-v8", VS_ALLOW_REAL_HOME: "1" }));
   assert.ok(!isForbiddenRealHome(real, {}));
+});
+
+test("idea-1383: '..tmp' children inside VS_TEST_REAL_HOME are forbidden while siblings outside are allowed", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "vs-guard-1383-"));
+  const home = path.join(parent, ".vibesquad");
+  const prev = process.env.VS_TEST_REAL_HOME;
+  process.env.VS_TEST_REAL_HOME = home;
+  try {
+    assert.ok(isForbiddenRealHome(home));
+    assert.ok(isForbiddenRealHome(path.join(home, "..tmp")));
+    assert.ok(isForbiddenRealHome(path.join(home, "..tmp", "sub")));
+    assert.ok(!isForbiddenRealHome(`${home}2`));
+    assert.ok(!isForbiddenRealHome(path.join(parent, "..tmp")));
+    assert.ok(!isForbiddenRealHome(parent));
+  } finally {
+    prev === undefined ? delete process.env.VS_TEST_REAL_HOME : (process.env.VS_TEST_REAL_HOME = prev);
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
 });
 
 test("teams-file never resolves to the real home teams.json when VIBESQUAD_HOME is unset", () => {
