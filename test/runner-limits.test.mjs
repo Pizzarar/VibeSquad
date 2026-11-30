@@ -319,7 +319,7 @@ test('review Bug3: scratch home is private (0700/0600) and a failed token copy l
   assert.deepEqual(readdirSync(base2), []);
 });
 
-// idea-1217 / idea-1387: mode bits are ignored on win32, where a dir inherits its parent's DACL (%TEMP% on mediapp 11-30 carried
+// idea-1217 / idea-1387: mode bits are ignored on win32, where a dir inherits its parent's DACL (%TEMP% on the Windows box 11-30 carried
 // CodexSandboxUsers:(M)). Read each level's security descriptor as SDDL (Get-Acl) and require: the per-user parent is owned by
 // the current user with inheritance cut (P) and one ACE for that user; the root, home, state dir and token below it carry
 // allow ACEs for the current user's SID alone (inherited from the parent from birth: no mkdtemp->icacls window).
@@ -401,11 +401,11 @@ test('idea-1387: win32 parent failure (no verified owner-only parent) leaves no 
 });
 
 test('idea-1387: user SIDs: local/domain S-1-5-... and Entra ID S-1-12-1-... pass; anything else fails closed', () => {
-  for (const sid of ['S-1-5-21-3513363668-2518073732-1316233142-1001', 'S-1-12-1-1234567890-1234567890-1234567890-1234567890', 'S-1-5-18', 'S-1-12-1-1-2-3-4']) assert.equal(isWinUserSid(sid), true, sid);
+  for (const sid of ['S-1-5-21-1111111111-2222222222-3333333333-1001', 'S-1-12-1-1234567890-1234567890-1234567890-1234567890', 'S-1-5-18', 'S-1-12-1-1-2-3-4']) assert.equal(isWinUserSid(sid), true, sid);
   for (const sid of ['', 'S-1-5', 'S-1-5-', 'S-1-5--21', 'S-1-5-21-', 'S-1-12-1', 'S-1-12-2-1-2-3-4', 'S-1-12-1-1-2-3-4x', 'S-1-1-0', 'S-1-16-12288', 's-1-5-21-1', 'S-1-5-21-1 ', ' S-1-5-21-1',
     'S-1-5-21-1:(OI)(CI)F', 'S-1-5-21-12345678901', `S-1-5${'-1'.repeat(16)}`, 'S-1-5-21-1\nS-1-5-18', 'S-1-5-21-1"', null, 42]) assert.equal(isWinUserSid(sid), false, JSON.stringify(sid));
-  assert.equal(parseWhoamiUserSid('"mediapp\\fugma","S-1-5-21-3513363668-2518073732-1316233142-1001"\r\n'), 'S-1-5-21-3513363668-2518073732-1316233142-1001');
-  assert.equal(parseWhoamiUserSid('"AzureAD\\AubRoss","S-1-12-1-1111111111-2222222222-3333333333-444444444"\r\n'), 'S-1-12-1-1111111111-2222222222-3333333333-444444444');
+  assert.equal(parseWhoamiUserSid('"host\\user","S-1-5-21-1111111111-2222222222-3333333333-1001"\r\n'), 'S-1-5-21-1111111111-2222222222-3333333333-1001');
+  assert.equal(parseWhoamiUserSid('"AzureAD\\user","S-1-12-1-1111111111-2222222222-3333333333-444444444"\r\n'), 'S-1-12-1-1111111111-2222222222-3333333333-444444444');
   for (const out of ['', 'ERROR: x', '"a","S-1-1-0"', '"a","S-1-5-21-1"\r\n"b","S-1-5-21-2"', '"a","S-1-5-21-1-"', '"a","S-1-12-1-x"', 'S-1-5-21-1', '"S-1-5-21-1"', '"a","S-1-5-21-1",""']) {
     assert.throws(() => parseWhoamiUserSid(out), /no SID/, JSON.stringify(out));
   }
@@ -414,8 +414,8 @@ test('idea-1387: user SIDs: local/domain S-1-5-... and Entra ID S-1-12-1-... pas
 });
 
 test('idea-1387: winOwnerOnlySddlOk accepts only owner = user, protected DACL, one inheritable full-control ACE for that user', () => {
-  const sid = 'S-1-5-21-3513363668-2518073732-1316233142-1001';
-  const ok = `O:${sid}G:S-1-5-21-3513363668-2518073732-1316233142-513D:P(A;OICI;FA;;;${sid})`; // mediapp, 11-30 (Get-Acl after the create)
+  const sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001';
+  const ok = `O:${sid}G:S-1-5-21-1111111111-2222222222-3333333333-513D:P(A;OICI;FA;;;${sid})`; // the Windows box, 11-30 (Get-Acl after the create)
   assert.equal(winOwnerOnlySddlOk(ok, sid), true);
   assert.equal(winOwnerOnlySddlOk(`O:${sid}G:DUD:PAI(A;OICI;FA;;;${sid})`, sid), true);
   const entra = 'S-1-12-1-1-2-3-4';
