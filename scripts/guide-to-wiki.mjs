@@ -5,7 +5,7 @@
 // - Links to skipped files or files outside guide/ become absolute GitHub URLs at the tag (or master).
 // - Exits 1 and lists every link that points at nothing (the done-check).
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 
 // Root-only skips (matched on the path relative to guide/, so Setup/templates/AGENTS.md stays mirrored).
 export const SKIP_ROOT = new Set(["AGENTS.md", "CLAUDE.md", "GEMINI.md", "LEAD_BRIEF.md"]);
@@ -125,7 +125,7 @@ if (!argv.includes("--out")) {
 // Safety: this script only ever writes into --out; refuse anything that is cwd, the source, the repo, or an ancestor of them.
 const isAncestorOrSame = (a, b) => {
   const r = relative(a, b);
-  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+  return r === "" || (r !== ".." && !r.startsWith(".." + sep) && !isAbsolute(r));
 };
 if (isAncestorOrSame(srcDir, outDir)) {
   console.error(`refusing --out ${outDir}: it is inside the source ${srcDir}`);

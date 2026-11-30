@@ -21,7 +21,7 @@ export const realVibesquadHome = () => (underTestRunner() && process.env.VS_TEST
 export function isForbiddenRealHome(dir, env = process.env) {
   if (!underTestRunner(env) || env.VS_ALLOW_REAL_HOME === "1") return false;
   const rel = path.relative(realVibesquadHome(), path.resolve(dir));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
 }
 
 const repoRoot = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

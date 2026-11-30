@@ -308,9 +308,11 @@ test("guide-to-wiki refuses an --out that contains the source", () => {
 });
 
 test("guide-to-wiki refuses an --out inside the source", () => {
-  const r = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "guide-to-wiki.mjs"), "--src", GUIDE_DIR, "--out", join(GUIDE_DIR, "wiki-out")], {
-    encoding: "utf8",
-  });
-  assert.equal(r.status, 2);
-  assert.ok(!existsSync(join(GUIDE_DIR, "wiki-out")));
+  for (const sub of ["wiki-out", "..tmp", join("..tmp", "sub")]) {
+    const r = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "guide-to-wiki.mjs"), "--src", GUIDE_DIR, "--out", join(GUIDE_DIR, sub)], {
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 2);
+    assert.ok(!existsSync(join(GUIDE_DIR, sub)));
+  }
 });
