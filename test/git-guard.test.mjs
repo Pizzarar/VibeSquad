@@ -375,6 +375,26 @@ test('win32: scratchRootsOf maps an MSYS TMPDIR to its drive path and never keep
   }
 });
 
+test('idea-1392: gitArgvViolation scratchRoots treats ..x children as inside, and .., ../x, and outside absolute/other-drive paths as outside', () => {
+  const scratch = path.join(root, 'scratch-1392');
+  const dotdotRepo = path.join(scratch, '..x');
+  const dotdotSubRepo = path.join(dotdotRepo, 'sub');
+  mkdirSync(path.join(dotdotRepo, '.git'), { recursive: true });
+  mkdirSync(path.join(dotdotSubRepo, '.git'), { recursive: true });
+
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: dotdotRepo, env: {}, scratchRoots: [scratch] }), null, '..x child inside scratchRoot');
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: dotdotSubRepo, env: {}, scratchRoots: [scratch] }), null, '..x/sub child inside scratchRoot');
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: dotdotRepo, env: {}, scratchRoots: [dotdotRepo] }), null, 'exact scratchRoot (r === "")');
+
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: MAIN, env: {}, scratchRoots: [path.join(MAIN, 'src')] })?.root, MAIN, '".." is outside');
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: MAIN, env: {}, scratchRoots: [PLAIN] })?.root, MAIN, '"../x" is outside');
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: dotdotRepo, env: {}, scratchRoots: [path.join(scratch, 'sibling')] })?.root, dotdotRepo, '"../..x" is outside');
+  const otherAbs = process.platform === 'win32'
+    ? `${MAIN[0].toUpperCase() === 'C' ? 'D' : 'C'}:\\vs-other-scratch`
+    : '/vs-outside-scratch-root';
+  assert.equal(gitArgvViolation(['reset', '--hard'], { cwd: MAIN, env: {}, scratchRoots: [otherAbs] })?.root, MAIN, 'outside absolute / other-drive path');
+});
+
 test('gitGuardDecision: Bash and PowerShell only, refusal names vs worktree create + cd', () => {
   const why = gitGuardDecision({ tool_name: 'Bash', cwd: MAIN, tool_input: { command: 'git reset --hard' } }, { env });
   assert.match(why, /vs git-guard: refused `git reset --hard`/);

@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findLaneInRegistry, resolveWorktreeRootPath } from "./identity.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
@@ -85,7 +85,7 @@ function insideProjectRoots(full, bases) {
   const norm = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
   return bases.some((base) => {
     const rel = relative(norm(resolve(base)), norm(full));
-    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+    return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
   });
 }
 

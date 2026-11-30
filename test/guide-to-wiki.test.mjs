@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, posix, relative, resolve } from "node:path";
 import test from "node:test";
-import { LINK_RE, WIKI_RE, collectGuide, resolveWikilink, slugHeading, toPosix } from "../scripts/guide-to-wiki.mjs";
+import { LINK_RE, WIKI_RE, collectGuide, resolveWikilink, slugHeading, toPosix, withinRepo } from "../scripts/guide-to-wiki.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const GUIDE_DIR = join(REPO_ROOT, "guide");
@@ -75,11 +75,11 @@ function auditGuideTree(srcDir, repoRoot = resolve(srcDir, "..")) {
     const guideRel = posix.normalize(posix.join(posix.dirname(fromRel), decoded));
     for (const c of [guideRel, `${guideRel}.md`]) {
       if (parsedByRel.has(c)) return { kind: "md", rel: c };
-      if (images.has(c) || existsSync(join(srcDir, c))) return { kind: "file", rel: c };
+      if (images.has(c) || (withinRepo(c) && existsSync(join(srcDir, c)))) return { kind: "file", rel: c };
     }
     const srcRel = toPosix(relative(repoRoot, srcDir)) || "guide";
     const repoPath = posix.normalize(posix.join(srcRel, guideRel));
-    if (!repoPath.startsWith("..") && existsSync(resolve(repoRoot, repoPath))) {
+    if (withinRepo(repoPath) && existsSync(resolve(repoRoot, repoPath))) {
       return { kind: "repo", rel: repoPath };
     }
     return null;
@@ -314,5 +314,51 @@ test("guide-to-wiki refuses an --out inside the source", () => {
     });
     assert.equal(r.status, 2);
     assert.ok(!existsSync(join(GUIDE_DIR, sub)));
+  }
+});
+
+test("idea-1392: repo-relative link check allows a ..x child in the repo and rejects .., ../x, and absolute or other-drive paths", () => {
+  assert.equal(withinRepo("..x"), true);
+  assert.equal(withinRepo("..x/notes.txt"), true);
+  assert.equal(withinRepo(""), true);
+  assert.equal(withinRepo(".."), false);
+  assert.equal(withinRepo("../x"), false);
+  assert.equal(withinRepo("../..x"), false);
+  assert.equal(withinRepo("/abs/outside.txt"), false);
+  if (process.platform === "win32") assert.equal(withinRepo("D:/outside.txt"), false);
+
+  const tmp = mkdtempSync(join(tmpdir(), "vs-wiki-1392-"));
+  try {
+    writeFileSync(join(tmp, "outside.txt"), "out\n");
+    writeFileSync(join(tmp, "..x"), "out-dotdot\n");
+    const repoRoot = join(tmp, "repo");
+    const srcDir = join(repoRoot, "guide");
+    const outDir = join(tmp, "out");
+    mkdirSync(join(repoRoot, "..x"), { recursive: true });
+    writeFileSync(join(repoRoot, "..x", "inside.txt"), "in\n");
+    mkdirSync(srcDir, { recursive: true });
+
+    writeFileSync(join(srcDir, "README.md"), "# Home\nSee [dir](../..x) and [file](../..x/inside.txt).\n");
+    assert.deepEqual(auditGuideTree(srcDir, repoRoot).unresolved, []);
+    const okRun = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "guide-to-wiki.mjs"), "--src", srcDir, "--out", outDir], {
+      encoding: "utf8",
+    });
+    assert.equal(okRun.status, 0, okRun.stderr);
+    const homeMd = readFileSync(join(outDir, "Home.md"), "utf8");
+    assert.match(homeMd, /\/tree\/master\/\.\.x\)/);
+    assert.match(homeMd, /\/blob\/master\/\.\.x\/inside\.txt\)/);
+
+    const absTarget = process.platform === "win32" ? "/vs-outside-abs.txt" : toPosix(join(tmp, "outside.txt"));
+    for (const badTarget of ["../..", "../../outside.txt", "../../..x", absTarget]) {
+      writeFileSync(join(srcDir, "README.md"), `# Home\nBad [link](${badTarget}).\n`);
+      assert.equal(auditGuideTree(srcDir, repoRoot).unresolved.length, 1, `audit should reject ${badTarget}`);
+      const badRun = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "guide-to-wiki.mjs"), "--src", srcDir, "--out", outDir], {
+        encoding: "utf8",
+      });
+      assert.equal(badRun.status, 1, `CLI should reject ${badTarget}`);
+      assert.ok(badRun.stderr.includes(badTarget), `stderr should name ${badTarget}: ${badRun.stderr}`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

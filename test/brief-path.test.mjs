@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
 import { buildBrainstormInitialPrompt, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
+import { resolveProjectPath } from "../server/brief-path.mjs";
 
 const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
 afterEach(() => {
@@ -64,4 +65,42 @@ test("with no project dir the rootDir brief is used (dev)", () => {
   mkdirSync(join(runtime, "docs", "brainstorm"), { recursive: true });
   writeFileSync(join(runtime, "docs", "brainstorm", "unknown-lane.md"), "dev brief");
   assert.equal(readBrainstormSummary("unknown-lane", runtime).content, "dev brief");
+});
+
+test("idea-1392: resolveProjectPath allows a ..x child project and rejects .., ../x, root itself, and outside absolute or other-drive paths", () => {
+  const outer = mkdtempSync(join(tmpdir(), "vs-brief-1392-")); tmpDirs.push(outer);
+  const outsideAbs = mkdtempSync(join(tmpdir(), "vs-brief-1392-out-")); tmpDirs.push(outsideAbs);
+  const base = join(outer, "projects");
+  const runtime = join(base, "runtime");
+  const dotdotProj = join(base, "..x");
+  const dotdotSub = join(dotdotProj, "nested");
+  const outsideSibling = join(outer, "outside");
+  const outsideDotdot = join(outer, "..x");
+  mkdirSync(runtime, { recursive: true });
+  mkdirSync(join(dotdotProj, "docs", "brainstorm"), { recursive: true });
+  mkdirSync(dotdotSub, { recursive: true });
+  mkdirSync(outsideSibling, { recursive: true });
+  mkdirSync(outsideDotdot, { recursive: true });
+
+  assert.equal(resolveProjectPath("..x", runtime), dotdotProj);
+  assert.equal(resolveProjectPath(dotdotProj, runtime), dotdotProj);
+  assert.equal(resolveProjectPath(join("..x", "nested"), runtime), dotdotSub);
+
+  const teamsFile = join(outer, "teams.json");
+  writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "dotteam", name: "Dot", paths: ["..x"], lanes: [{ id: "dotlane", name: "Dot" }] }] }));
+  process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  writeFileSync(join(dotdotProj, "docs", "brainstorm", "dotlane.md"), "dotdot brief");
+  assert.equal(readBrainstormSummary("dotlane", runtime).content, "dotdot brief");
+
+  assert.equal(resolveProjectPath(".", runtime), null, 'root itself (rel === "") stays excluded');
+  assert.equal(resolveProjectPath(base, runtime), null, "root itself by absolute path stays excluded");
+  assert.equal(resolveProjectPath("..", runtime), null, '".." is outside');
+  assert.equal(resolveProjectPath(outer, runtime), null, "parent of base is outside");
+  assert.equal(resolveProjectPath("../outside", runtime), null, '"../x" is outside');
+  assert.equal(resolveProjectPath("../..x", runtime), null, '"../..x" is outside');
+  assert.equal(resolveProjectPath(outsideAbs, runtime), null, "outside absolute path");
+  const otherDrive = process.platform === "win32"
+    ? `${base[0].toUpperCase() === "C" ? "D" : "C"}:\\vs-outside-proj`
+    : "/vs-outside-project-root";
+  assert.equal(resolveProjectPath(otherDrive, runtime), null, "outside other-drive / rooted path");
 });
