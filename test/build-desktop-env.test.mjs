@@ -48,6 +48,27 @@ describe("build-desktop child env PATH (win32 Path survives the updater-key deta
     assert.deepEqual(appendPathEntry({}, "/c", { platform: "darwin" }), { PATH: "/c" });
   });
 
+  test("idea-1236 win32: no empty segment from a trailing ';', and no duplicate when the dir is already on Path", () => {
+    assert.equal(appendPathEntry({ Path: "C:\\a;C:\\b;" }, CARGO, { platform: "win32" }).PATH, `C:\\a;C:\\b;${CARGO}`);
+    assert.equal(appendPathEntry({ Path: "C:\\a;;;" }, CARGO, { platform: "win32" }).PATH, `C:\\a;${CARGO}`);
+    assert.equal(appendPathEntry({ Path: ";" }, CARGO, { platform: "win32" }).PATH, CARGO);
+    // already present: case-insensitive, trailing backslash ignored; Path keeps its order, still folded to one PATH key
+    for (const seg of [CARGO, CARGO.toUpperCase(), CARGO.toLowerCase(), `${CARGO}\\`, CARGO.replace("C:", "c:")]) {
+      const out = appendPathEntry({ Path: `C:\\a;${seg};C:\\b;` }, CARGO, { platform: "win32" });
+      assert.deepEqual(pathKeys(out), ["PATH"]);
+      assert.equal(out.PATH, `C:\\a;${seg};C:\\b`);
+    }
+    // an empty dir appends nothing (no trailing ';')
+    assert.equal(appendPathEntry({ Path: "C:\\a" }, "", { platform: "win32" }).PATH, "C:\\a");
+    for (const p of ["C:\\a;C:\\b;", "C:\\a;;", ";"]) assert.ok(!appendPathEntry({ Path: p }, CARGO, { platform: "win32" }).PATH.split(";").includes(""), p);
+  });
+
+  test("idea-1236 POSIX: same rules, case-sensitive", () => {
+    assert.equal(appendPathEntry({ PATH: "/usr/bin:" }, "/c", { platform: "linux" }).PATH, "/usr/bin:/c");
+    assert.equal(appendPathEntry({ PATH: "/usr/bin:/c/:/bin" }, "/c", { platform: "linux" }).PATH, "/usr/bin:/c/:/bin");
+    assert.equal(appendPathEntry({ PATH: "/usr/bin:/C" }, "/c", { platform: "linux" }).PATH, "/usr/bin:/C:/c");
+  });
+
   test("build-desktop.mjs builds baseEnv with appendPathEntry, not a literal PATH override", () => {
     const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
     assert.match(src, /const baseEnv = appendPathEntry\(inheritedEnv, cargoBin\);/);

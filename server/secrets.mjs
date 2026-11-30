@@ -149,6 +149,8 @@ export function detachUpdaterKeyPassword(procEnv = process.env) {
  * so on win32 its key keeps the OS case ("Path") and `env.PATH` misses it: every case variant is read and dropped
  * here, and exactly one PATH key carries original + dir. POSIX: only the exact PATH key, joined with ":".
  * The delimiter follows `platform` (= path.delimiter on the real one), so tests can model win32 anywhere.
+ * idea-1236: trailing delimiters on the original are dropped (no empty segment, no ";;"), and `dir` is not appended
+ * when it is already a segment (win32: case-insensitive; both: a trailing slash/backslash is ignored).
  */
 export function appendPathEntry(env, dir, { platform = process.platform } = {}) {
   const out = { ...env };
@@ -163,7 +165,11 @@ export function appendPathEntry(env, dir, { platform = process.platform } = {}) 
   } else {
     original = out.PATH || "";
   }
-  out.PATH = original ? `${original}${win ? ";" : ":"}${dir}` : dir;
+  const delim = win ? ";" : ":";
+  const base = original.replace(win ? /;+$/ : /:+$/, "");
+  const norm = (p) => (win ? p.replace(/[\\/]+$/, "").toLowerCase() : p.replace(/\/+$/, ""));
+  const present = !dir || base.split(delim).some((seg) => seg && norm(seg) === norm(dir));
+  out.PATH = present ? base : base ? `${base}${delim}${dir}` : dir;
   return out;
 }
 
