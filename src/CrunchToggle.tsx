@@ -56,7 +56,7 @@ export function useCrunchFlip(teamId: string) {
   return { on, busy, failed, flip };
 }
 
-export function CrunchToggle({ teamId, variant }: { teamId: string; variant: "boring" | "psycho" | "phone" }) {
+export function CrunchToggle({ teamId, variant, showSquad = false }: { teamId: string; variant: "boring" | "psycho" | "phone"; showSquad?: boolean }) {
   const { on, busy, failed, flip } = useCrunchFlip(teamId);
   const team = getTeams().find((t) => t.id === teamId);
   if (!team) return null; // Unassigned/hub pseudo-teams have no registry row to save to
@@ -81,7 +81,16 @@ export function CrunchToggle({ teamId, variant }: { teamId: string; variant: "bo
   }
   return (
     <button {...common} type="button" className={`boring-switch-pill boring-crunch-pill${on ? " on" : ""}`}>
-      {failed ? "Save failed" : label}
+      {failed ? (
+        "Save failed"
+      ) : showSquad ? (
+        <>
+          <span className="boring-crunch-label">{`${label} · `}</span>
+          <span className="boring-crunch-squad" data-testid="crunch-toggle-squad">{team.name}</span>
+        </>
+      ) : (
+        label
+      )}
     </button>
   );
 }

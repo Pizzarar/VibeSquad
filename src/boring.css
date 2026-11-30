@@ -1597,6 +1597,10 @@ html[data-vibe="boring"] .boring-sidebar { container-type: inline-size; containe
   html[data-vibe="boring"] .boring-lane-crunch.mini { padding: 2px; gap: 0; }
   html[data-vibe="boring"] .boring-lane-crunch.mini .boring-lane-crunch-word { display: none; }
 }
+/* idea-1339 (m7): Desk/Usage Crunch pill names the Squad; cap the Squad span so long names truncate with ellipsis without blowing out the topbar. */
+html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill { gap: 0; white-space: nowrap; }
+html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill .boring-crunch-label { flex: 0 0 auto; white-space: pre; }
+html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill .boring-crunch-squad { min-width: 0; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* B18a/c visual (@bor) */
 html[data-vibe="boring"] .boring-project-tree { padding-bottom: 24px; -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); }
 html[data-vibe="boring"] .boring-sidebar-footer { border-top: 1px solid var(--border); background: var(--surface-0); }
