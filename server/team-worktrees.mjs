@@ -9,8 +9,11 @@ import { homedir, tmpdir } from "node:os";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { killTree } from "./proc-tree.mjs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
+const WIN_GIT_RUNNER = fileURLToPath(new URL("./win-git-runner.mjs", import.meta.url));
+const WIN_BACKSTOP_EXTRA_MS = 35_000; // exceeds proc-tree's 30s TASKKILL_CEILING_MS so the wrapper finishes taskkill /T
 
 /**
  * Run git. Options (R1 retention): `env` extra environment (e.g. GIT_INDEX_FILE), `input` stdin, `buffer` returns the raw
@@ -18,27 +21,45 @@ const PROTECTED_BRANCHES = new Set(["main", "master"]);
  */
 export function defaultGit(args, cwd, { env, input, buffer = false, timeoutMs } = {}) {
   const base = buffer || input !== undefined ? 300_000 : 30_000;
-  // idea-1210: execFileSync's timeout kills only git, so a hook / `!` alias / filter child outlives it (on Windows it then holds the
-  // worktree dir open and a later removal fails EPERM). A sync API cannot kill a tree mid-run, so off win32 git leads its own
-  // session/process group (`detached`), and once the timeout fired we SIGKILL that group via proc-tree (the group id survives
-  // git's death while any member lives). win32 limit: `detached` there opens a new console and taskkill /T needs the parent
-  // alive, which the sync timeout has already killed, so the tree is not reachable there; only git itself is killed.
-  const detached = process.platform !== "win32";
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base;
+  const opts = {
+    cwd,
+    ...(buffer ? {} : { encoding: "utf8" }), // no encoding = Buffer out; "buffer" would also be used to encode a string `input` (ERR_UNKNOWN_ENCODING)
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    ...(input === undefined ? {} : { input }),
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+    windowsHide: true,
+    maxBuffer: buffer ? 2 ** 31 : 64 << 20, // not `2 << 30`: that overflows int32 to a negative (ERR_OUT_OF_RANGE)
+  };
+  if (process.platform === "win32") {
+    // idea-1219: on win32 execFileSync's own timeout kills git.exe before taskkill /T can walk its tree, so hook / `!`
+    // alias / filter children survive and hold the worktree dir open (EPERM on removal). Delegate the timeout to
+    // win-git-runner.mjs, which runs taskkill /T /F /PID <git> while git is still alive; the outer timeout is a backstop.
+    const marker = join(tmpdir(), `vs-git-to-${process.pid}-${randomUUID()}.flag`);
+    let out;
+    try {
+      out = execFileSync(process.execPath, [WIN_GIT_RUNNER, String(timeout), marker, ...args], {
+        ...opts,
+        timeout: timeout + WIN_BACKSTOP_EXTRA_MS,
+      });
+    } catch (e) {
+      let wrapperTimedOut = false;
+      try { unlinkSync(marker); wrapperTimedOut = true; } catch {}
+      if (wrapperTimedOut) {
+        e.code = "ETIMEDOUT";
+        e.killed = true;
+      }
+      throw e;
+    }
+    return buffer ? out : out.trim();
+  }
+  // idea-1210: off win32 git leads its own session/process group (`detached`), and once execFileSync's timeout fires we
+  // SIGKILL that group via proc-tree (the group id survives git's death while any member lives).
   let out;
   try {
-    out = execFileSync("git", args, {
-      cwd,
-      ...(detached ? { detached: true } : {}),
-      ...(buffer ? {} : { encoding: "utf8" }), // no encoding = Buffer out; "buffer" would also be used to encode a string `input` (ERR_UNKNOWN_ENCODING)
-      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-      ...(input === undefined ? {} : { input }),
-      ...(env ? { env: { ...process.env, ...env } } : {}),
-      windowsHide: true,
-      timeout: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.min(base, Math.ceil(timeoutMs))) : base,
-      maxBuffer: buffer ? 2 ** 31 : 64 << 20, // not `2 << 30`: that overflows int32 to a negative (ERR_OUT_OF_RANGE)
-    });
+    out = execFileSync("git", args, { ...opts, detached: true, timeout });
   } catch (e) {
-    if (detached && e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) killTree(e.pid, { sync: true });
+    if (e?.code === "ETIMEDOUT" && Number.isInteger(e.pid)) killTree(e.pid, { sync: true });
     throw e;
   }
   return buffer ? out : out.trim();
