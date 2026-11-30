@@ -264,7 +264,7 @@ test("idea-1059: defaultGit honors timeoutMs; a removal past its deadline remove
     assert.ok(existsSync(join(wt, "dist", "deep", "x.js")) && existsSync(join(wt, "README.md")));
   }));
 
-test("idea-1210: a defaultGit timeout kills git's whole process tree, not just git (POSIX)", { skip: process.platform === "win32" && "taskkill /T cannot reach a tree whose parent the sync timeout already killed" }, () =>
+test("idea-1210: a defaultGit timeout kills git's whole process tree, not just git (POSIX)", { skip: process.platform === "win32" && "POSIX process-group test; win32 is covered by idea-1219 below" }, () =>
   withTmp((root) => {
     const repo = join(root, "repo");
     initRepo(repo);
@@ -279,6 +279,55 @@ test("idea-1210: a defaultGit timeout kills git's whole process tree, not just g
     const stillAlive = alive();
     if (stillAlive) { try { process.kill(pid, "SIGKILL"); } catch {} }
     assert.equal(stillAlive, false, "grandchild gone after the timeout");
+  }));
+
+test("idea-1219: a defaultGit timeout kills git's whole process tree on win32 so worktree removal does not EPERM", { skip: process.platform !== "win32" && "win32-only (taskkill /T via win-git-runner)" }, () =>
+  withTmp((root) => {
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    initRepo(repo);
+    const wt = addWorktree(repo, sanct, "unit-win-lock");
+    const pidFile = join(root, "grandchild.pid");
+    const holdScript = join(root, "hold-wt.mjs");
+    writeFileSync(holdScript, [
+      `import { writeFileSync } from "node:fs";`,
+      `writeFileSync(process.argv[2], String(process.pid));`,
+      `setTimeout(() => {}, 60_000);`,
+    ].join("\n"));
+    const posix = (p) => p.replace(/\\/g, "/");
+    const alias = `!"${posix(process.execPath)}" "${posix(holdScript)}" "${posix(pidFile)}"`;
+    assert.throws(
+      () => defaultGit(["-c", `alias.hold=${alias}`, "hold"], wt, { timeoutMs: 1500 }),
+      (e) => e?.code === "ETIMEDOUT",
+    );
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    assert.ok(pid > 1, "the alias spawned a long-lived child holding the worktree");
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const end = Date.now() + 3000;
+    while (alive() && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    const stillAlive = alive();
+    if (stillAlive) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    assert.equal(stillAlive, false, "grandchild gone after the timeout");
+    defaultGit(["worktree", "remove", "--force", wt], repo);
+    assert.equal(existsSync(wt), false, "worktree dir removed cleanly without EPERM");
+  }));
+
+test("idea-1219: defaultGit preserves stdin input, buffer mode, env, and normal non-zero exit codes", () =>
+  withTmp((root) => {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    const payload = Buffer.from([0x00, 0x01, 0x02, 0x0a, 0xff, 0x61, 0x62, 0x0a]);
+    const oid = defaultGit(["hash-object", "-w", "--stdin"], repo, { input: payload });
+    assert.match(oid, /^[0-9a-f]{40}$/);
+    const roundtrip = defaultGit(["cat-file", "blob", oid], repo, { buffer: true });
+    assert.ok(Buffer.isBuffer(roundtrip), "buffer mode returns a Buffer");
+    assert.deepEqual(roundtrip, payload, "buffer mode preserves raw bytes without trimming");
+    const envVal = defaultGit(["-c", "alias.pr=!sh -c 'printf %s \"$VS_TEST_ENV_1219\"'", "pr"], repo, { env: { VS_TEST_ENV_1219: "ok-1219" } });
+    assert.equal(envVal, "ok-1219");
+    assert.throws(
+      () => defaultGit(["rev-parse", "--verify", "refs/heads/does-not-exist-1219"], repo),
+      (e) => e?.code !== "ETIMEDOUT" && Number.isInteger(e?.status) && e.status !== 0 && String(e?.stderr ?? "").length > 0,
+    );
   }));
 
 test("idea-1059: `vs worktree sweep` prints progress on stderr (stdout stays JSON); --quiet silences it", () =>
