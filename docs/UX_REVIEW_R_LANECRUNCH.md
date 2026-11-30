@@ -420,3 +420,60 @@ None open.
 - Lane ⋯ menu, palette, focus (m10/m11) and sidebar-mark flows: not touched by `ec264eb6`, so not re-driven. Their R4 status carries over (m5 residual, m10, m11 and n6/n7 stay open as in R4).
 - 10+ alerts, worker open and `?agent=` deep link: outside this change's area.
 - My first phone run reported no toggle because the phone button overrides `data-testid` to `phone-crunch-btn`. That was a driver selector issue, and the screenshot confirms the pill. Not charged.
+
+---
+
+# Round 6 (m12 fix: breadcrumb tooltip)
+
+Date: 2026-11-30 · Build: throwaway detached merge of `unit-ui-crumb-tooltip` @ `b2fd0939` into origin/master `ca8ac02d` (which already has the m7 Squad-name pill). Nothing was committed, and the worktree went back to its branch afterwards. · Previous: Round 5 above (PASS 0/0/1 at `ec264eb6`).
+
+**Scope.** `b2fd0939` adds `title={c.label}` to both breadcrumb crumb types: the ancestor `.boring-crumb-btn` and the current `.boring-crumb-cur` (`src/BoringAde.tsx:1359`, `:1361`). It also adds 4 `title` asserts to `test/boring-mode.test.mjs`. The diff touches no CSS and no other markup. I kept the round tight: the crumb tooltip on every page that has a breadcrumb, plus the topbar around it.
+
+**Setup.** Same as Rounds 1–5. Vite ran on port 5466 from the unit worktree, with `?demo`, the in-memory teams fixture and Chromium via `resolvePlaywright` + `findBrowser`. Every run launched, so there was no SKIP. I used the Round 5 long-name fixture: VibeSquad renamed "Extremely Long Squad Name For The Ellipsis Check" and Project A renamed "Project A With A Long Name Too". For a truncated lane crumb, I also renamed the Art Direction lane to "Art Direction And Pixel Pipeline Long Lane Name". Sizes were 3200×1800 @ dpr 1.2, 1920×1080 and 1280×720, each in dark and light. I added normal-name control runs at 720 dark and 4K dark. Each run drove these pages in order: Decision Desk (landing), Usage with VibeSquad selected, Desk lane chat, Art Direction lane chat (Lead), a Desk worker, and then a click on the Squad crumb (back to Overview). That is 8 runs × 6 pages (48 page measurements, 112 crumbs), with 40 hovers. Page errors were 0 in every run. I made no source edits and no commits. Drivers are in `~/.cache/ux-lanecrunch/r6/` (`crumbs.mjs`, `runs.log`, `runs-720d-long.log`). Shots are in `docs/ux-review-lanecrunch/r6/` (`<size><theme>-<long|norm>-<page>.png`).
+
+**How "hover shows the full label" was checked.** Headless Chromium does not paint native `title` tooltips, so no screenshot can show the bubble. For every crumb on every page I checked four things instead. First, `title` equals the crumb's own text, which is the full label. Second, whether the crumb is visibly truncated (`scrollWidth > clientWidth`). Third, `elementFromPoint` at the crumb's centre is the crumb itself, so nothing covers it and steals the hover. Fourth, after `locator.hover()` the crumb matches `:hover`. The shots show the hovered crumb with its hover background.
+
+**Verdict at `b2fd0939`: PASS 0/0/1** (on the merged tree). m12 is closed. There is no critical or major finding. The new minor (m13) predates this unit and is not caused by it.
+
+## Status vs Round 5
+
+| Item | Now | Evidence |
+|---|---|---|
+| **m12** On Usage at 1280 with a long Squad name, the breadcrumb Squad truncates with no tooltip | **Fixed** | 720 dark and 720 light, Usage: the project crumb is truncated (310 px, "Extremely Long Squad Name For Th…") and has `title` = "Extremely Long Squad Name For The Ellipsis Check". The hit-test passes and `:hover` is true (`r6/720d-long-usage.png`, `r6/720l-long-usage.png`). The pill still carries the name in its own tooltip, as in R5. |
+| ↳ Usage page, all sizes | Pass | "Usage & workflows" (current crumb) has a matching `title` at all 6 combos. At 1080 and 4K the Squad crumb is not truncated (420 px), and its `title` is present but redundant, which does no harm. |
+| ↳ Decision Desk | Pass | There is a single current crumb, "Decision Desk" (124 px), never truncated, with a matching `title`, at all 6 combos plus both controls (`r6/*-desk.png`). |
+| ↳ Lane / agent crumbs | Pass | Art Direction lane at 720 dark and 720 light: the Squad crumb is truncated to 223 px, the lane crumb is truncated to 205 px ("Art Direction And Pixel …"), and both have full-text titles. "Lead" (current) is full (`r6/720d-long-artlane.png`). Desk lane chat: "… › Desk lane › Brainstorm", all titled. Worker: "… › Desk › Worker", all titled. In 112/112 crumbs, `title === text` and the hit-test was OK. |
+| ↳ Current crumb never clips | Pass | The breadcrumb `nav` never overflows (`navClip` false everywhere). The current crumb (`flex: 0 0 auto`) is never truncated, so its new `title` only matters for very long agent labels. |
+| ↳ Crumb click still navigates | Pass | Clicking the Squad crumb from the worker view lands on "<Squad> › Overview" at every combo (`after-project-crumb-click` in `runs.log`). |
+| ↳ Accessible name | Unchanged | The `title` equals the text content, so the button's accessible name is still the full label (truncation is visual only), and screen readers get no duplicate description. |
+
+**Topbar regression checks (all hold):** there is no change from R5. The topbar is 48 px on Desk, Usage, Overview and worker views and 53 px on lane chat views (the Brainstorm/Lead switcher row). That 53 px is the same in the normal-name controls, so it is not caused by this unit, which changes no CSS. Doc horizontal overflow is 0 everywhere. The breadcrumb never overlaps `.boring-topbar-actions` or `.boring-topbar-switcher` (overlap count 0 in all 48 page measurements). The pill reads as in R5 ("Crunch all lanes off · Extremely Long Squad Na…" on Usage at 720). With normal names (720d/4kd `norm`), no crumb truncates anywhere and the shots match R5.
+
+## Findings (Round 6)
+
+### Critical / Major
+
+None open.
+
+### Minor
+
+- **m13 · At 1280 with a long Squad name, a short lane crumb is cut to 2 letters ("De…") while the Squad crumb keeps 385 px.** This predates this unit.
+  - **Job hurt:** job 1/3 (orient: which lane does this worker belong to). On a Desk worker at 1280×720 the header reads "Extremely Long Squad Name For The Ellipsis … › De… › Worker" (`r6/720d-long-worker.png`, `r6/720l-long-worker.png`). The lane crumb needs 49 px and gets 44 px. Since `b2fd0939`, hover recovers "Desk", and the sidebar highlight also shows the lane, so the job is slowed rather than blocked. It does not happen at 1080 or 4K, or with normal-length names.
+  - **Cause:** every ancestor segment has the same `flex: 0 1 auto` (`src/boring.css:1668`). Flex shrink is weighted by basis, so the 420 px Squad crumb gives up about 35 px and the 49 px lane crumb gives up about 5 px. That is enough to ellipsize a 4-letter name, down to the `min-width: 3ch` floor (`src/boring.css:1671`). The section's own comment says "breadcrumb ellipsizes ancestors first" (`src/boring.css:1665`), but nothing tells the outermost ancestor (the Squad) to give way before the lane.
+  - **Fix:** make the Squad segment shrink first, for example `html[data-vibe="boring"] .boring-crumb-seg:first-child { flex-shrink: 20; }` (it stays floored by `min-width: 3ch`). Then re-run 720 with the long-name fixture: "De…" should read "Desk", and the long-lane case should still ellipsize both crumbs.
+  - **Files:** `src/boring.css:1668` · **Effort:** XS
+
+### Nits
+
+None new. n8 (Squad name twice on Usage) carries over from R5 as the owner's choice.
+
+## Owner decisions (Round 6)
+
+- None needed.
+
+## Not driven / not charged (Round 6)
+
+- The native tooltip bubble itself was not painted, because headless Chromium doesn't draw `title` tooltips. The check above stands in for it (title text, truncation, hit-test, `:hover`).
+- Keyboard focus does not show a native `title` tooltip in any browser. Keyboard users get the full label from the accessible name. Not charged.
+- Phone (390×844): `b2fd0939` does not touch the phone header, and the phone drawer has no Boring breadcrumb. Not re-driven.
+- Lane ⋯ menu, palette, focus (m10/m11), sidebar marks, 10+ alerts and the `?agent=` deep link are outside this change. Their R4/R5 status carries over (m5 residual, m10, m11 and n6/n7 stay open as in R4).
