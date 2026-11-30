@@ -3,7 +3,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
-import { displayBuildPath, killTargetVibeSquadProcesses, listTargetVibeSquadPids, selectTargetVibeSquadPids } from "../server/build-desktop.mjs";
+import {
+  displayBuildPath,
+  formatCopiedInstallerLog,
+  formatPinnedCaLog,
+  formatSigningKeyLog,
+  killTargetVibeSquadProcesses,
+  listTargetVibeSquadPids,
+  selectTargetVibeSquadPids,
+} from "../server/build-desktop.mjs";
 
 // Regression from bf4633ad: build-desktop's env snapshot is a plain object, so on win32 `env.PATH` missed the OS "Path"
 // key and children got Path (real) + PATH (";<cargo bin>"): `spawnSync cmd.exe ENOENT` at step 1/4.
@@ -100,11 +108,42 @@ describe("build-desktop.mjs path logging (idea-1240: no absolute host paths in l
     for (const line of logLines) {
       assert.doesNotMatch(line, /\$\{(srcCa|destCa|signingKeyPath|srcInstaller|destInstaller|nsisDir|rootDir|certsDir|runtimeDir|distDesktopDir)\}/, `raw path logged: ${line.trim()}`);
     }
-    assert.match(src, /displayBuildPath\(srcCa\)/);
-    assert.match(src, /displayBuildPath\(destCa\)/);
-    assert.match(src, /displayBuildPath\(signingKeyPath\)/);
-    assert.match(src, /displayBuildPath\(srcInstaller\)/);
-    assert.match(src, /displayBuildPath\(destInstaller\)/);
+    assert.match(src, /console\.log\(formatPinnedCaLog\(srcCa, destCa\)\)/);
+    assert.match(src, /console\.log\(formatSigningKeyLog\(signingKeyPath\)\)/);
+    assert.match(src, /console\.log\(formatCopiedInstallerLog\(srcInstaller, destInstaller, sizeMb\)\)/);
+  });
+
+  test("log capture harness: emitted CA, signing-key, and installer copy log lines contain 0 absolute paths", () => {
+    const absPathRe = /(?:[A-Za-z]:[\\/]|\\\\|(?:^|\s)\/(?:home|Users|tmp|var|etc|opt|mnt)\b|tester)/i;
+    const winRoot = "C:\\Users\\tester\\projects\\VibeSquad";
+    const posixRoot = "/home/tester/projects/VibeSquad";
+    const captured = [
+      formatPinnedCaLog("C:\\Users\\tester\\.vibesquad\\tls\\ca.crt", `${winRoot}\\src-tauri\\certs\\vibesquad-ca.crt`, winRoot, { platform: "win32" }),
+      formatSigningKeyLog("C:\\Users\\tester\\.tauri\\vibesquad-updater.key", winRoot, { platform: "win32" }),
+      formatSigningKeyLog("D:\\vault\\vibesquad-updater.key", winRoot, { platform: "win32" }),
+      formatCopiedInstallerLog(
+        `${winRoot}\\src-tauri\\target\\release\\bundle\\nsis\\VibeSquad_0.4.0_x64-setup.exe`,
+        `${winRoot}\\dist-desktop\\VibeSquad-setup.exe`,
+        "33.82",
+        winRoot,
+        { platform: "win32" },
+      ),
+      formatPinnedCaLog("/home/tester/.vibesquad/tls/ca.crt", `${posixRoot}/src-tauri/certs/vibesquad-ca.crt`, posixRoot, { platform: "linux" }),
+      formatSigningKeyLog("/home/tester/.tauri/vibesquad-updater.key", posixRoot, { platform: "linux" }),
+      formatCopiedInstallerLog(
+        `${posixRoot}/src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe`,
+        `${posixRoot}/dist-desktop/VibeSquad-setup.exe`,
+        "33.82",
+        posixRoot,
+        { platform: "linux" },
+      ),
+    ];
+    assert.equal(captured.length, 7);
+    const hits = captured.filter((line) => absPathRe.test(line));
+    assert.deepEqual(hits, []);
+    assert.equal(captured[0], "[build:desktop] 0/3 Synced pinned Root CA ca.crt -> src-tauri/certs/vibesquad-ca.crt");
+    assert.equal(captured[1], "[build:desktop] Using Tauri updater signing key vibesquad-updater.key");
+    assert.equal(captured[3], "[build:desktop] 4/4 Copied src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe -> dist-desktop/VibeSquad-setup.exe (33.82 MB)");
   });
 });
 

@@ -31,7 +31,7 @@ if (isMain) {
     ensureTls();
     const srcCa = join(tlsDir(), "ca.crt");
     copyFileSync(srcCa, destCa);
-    console.log(`[build:desktop] 0/3 Synced pinned Root CA ${displayBuildPath(srcCa)} -> ${displayBuildPath(destCa)}`);
+    console.log(formatPinnedCaLog(srcCa, destCa));
   } else {
     writeFileSync(destCa, "");
     console.log("[build:desktop] 0/3 Using runtime ~/.vibesquad/tls/ca.crt (generic public installer build; pass --pin-local-ca to embed host CA)");
@@ -110,7 +110,7 @@ if (isMain) {
   // Same resolver as release.mjs; the value the desk passed (even "" = no password) wins, so no second store read.
   const { tauri: tauriKeyEnv, signer: signerEnv } = updaterKeyChildEnvs(baseEnv, { keyPath: hasSigningKey ? signingKeyPath : "" });
   if (hasSigningKey) {
-    console.log(`[build:desktop] Using Tauri updater signing key ${displayBuildPath(signingKeyPath)}`);
+    console.log(formatSigningKeyLog(signingKeyPath));
   }
 
   console.log("[build:desktop] 3/4 Building Tauri 2 NSIS installer...");
@@ -173,7 +173,7 @@ if (isMain) {
   }
   const sizeMb = (statSync(destInstaller).size / (1024 * 1024)).toFixed(2);
   if (existsSync(licenseFile)) copyFileSync(licenseFile, join(distDesktopDir, "THIRD-PARTY-LICENSES.txt"));
-  console.log(`[build:desktop] 4/4 Copied ${displayBuildPath(srcInstaller)} -> ${displayBuildPath(destInstaller)} (${sizeMb} MB)`);
+  console.log(formatCopiedInstallerLog(srcInstaller, destInstaller, sizeMb));
 }
 
 /** Format a path for build logs: repo-relative (forward slashes) when inside root, otherwise basename only (never an absolute host path). */
@@ -185,6 +185,18 @@ export function displayBuildPath(filePath, root = rootDir, { platform = process.
     return rel.replace(/\\/g, "/");
   }
   return p.basename(filePath);
+}
+
+export function formatPinnedCaLog(srcCa, destCa, root = rootDir, opts) {
+  return `[build:desktop] 0/3 Synced pinned Root CA ${displayBuildPath(srcCa, root, opts)} -> ${displayBuildPath(destCa, root, opts)}`;
+}
+
+export function formatSigningKeyLog(signingKeyPath, root = rootDir, opts) {
+  return `[build:desktop] Using Tauri updater signing key ${displayBuildPath(signingKeyPath, root, opts)}`;
+}
+
+export function formatCopiedInstallerLog(srcInstaller, destInstaller, sizeMb, root = rootDir, opts) {
+  return `[build:desktop] 4/4 Copied ${displayBuildPath(srcInstaller, root, opts)} -> ${displayBuildPath(destInstaller, root, opts)} (${sizeMb} MB)`;
 }
 
 function normalizeWinPath(p) {
