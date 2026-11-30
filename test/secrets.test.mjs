@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { detachUpdaterKeyPassword, readCredential, resolveSecret, resolveUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword, withSecretEnv } from "../server/secrets.mjs";
+import { detachUpdaterKeyPassword, readCredential, readCredentialOrThrow, resolveSecret, resolveUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword, withSecretEnv } from "../server/secrets.mjs";
 import { ensureAndroidKeystore, signAndVerifyApk } from "../server/build-android.mjs";
 
 const SECRET = "s3cr3t-VALUE-xyz";
@@ -48,6 +48,70 @@ describe("readCredential", () => {
     assert.equal(readCredential("t", { platform: "linux", exec: () => SECRET }), null);
     assert.equal(readCredential("t", { platform: "win32", exec: () => { throw new Error("x"); } }), null);
     assert.equal(readCredential("t", { platform: "win32", exec: () => "" }), null);
+  });
+});
+
+// idea-1232: an unreadable Credential Manager (e.g. CredRead -> 1312 ERROR_NO_SUCH_LOGON_SESSION over SSH) must not
+// read as "no password" on the updater key path.
+const TARGET = "vibesquad/updater-key";
+const execFail = (status, { stderr = "", stdout = "", code } = {}) => () => {
+  const e = new Error(`Command failed: powershell ${SECRET}`); // a message carrying a value must never be echoed
+  Object.assign(e, { status, stderr, stdout }, code ? { code } : {});
+  throw e;
+};
+const unreadable = (e) =>
+  /credential unreadable/.test(e.message) && e.message.includes(`"${TARGET}"`) && !e.message.includes(SECRET) && !e.message.includes("s3cr3t") && e.cause === undefined;
+
+describe("readCredential strict / readCredentialOrThrow (idea-1232)", () => {
+  test("not found (exit 3) is null in both modes", () => {
+    assert.equal(readCredential(TARGET, { platform: "win32", exec: execFail(3) }), null);
+    assert.equal(readCredentialOrThrow(TARGET, { platform: "win32", exec: execFail(3) }), null);
+  });
+  test("a read failure is null by default but throws when strict, naming the target and never any value", () => {
+    const noSession = execFail(4, { stderr: "win32=1312", stdout: SECRET });
+    assert.equal(readCredential(TARGET, { platform: "win32", exec: noSession }), null);
+    assert.throws(() => readCredentialOrThrow(TARGET, { platform: "win32", exec: noSession }), (e) => unreadable(e) && /exit 4, win32 error 1312/.test(e.message));
+    // powershell missing / generic errors / noisy stderr: still throws, still value-free
+    assert.throws(() => readCredentialOrThrow(TARGET, { platform: "win32", exec: execFail(undefined, { code: "ENOENT" }) }), (e) => unreadable(e) && /ENOENT/.test(e.message));
+    assert.throws(() => readCredentialOrThrow(TARGET, { platform: "win32", exec: execFail(1, { stderr: `boom ${SECRET} win32=${SECRET}` }) }), (e) => unreadable(e) && !/win32 error/.test(e.message));
+    assert.throws(() => readCredentialOrThrow(TARGET, { platform: "win32", exec: () => { throw new Error(SECRET); } }), unreadable);
+  });
+  test("found, empty, and non-windows are unchanged in strict mode", () => {
+    assert.equal(readCredentialOrThrow(TARGET, { platform: "win32", exec: () => SECRET }), SECRET);
+    assert.equal(readCredentialOrThrow(TARGET, { platform: "win32", exec: () => "" }), null);
+    assert.equal(readCredentialOrThrow(TARGET, { platform: "linux", exec: execFail(4) }), null);
+  });
+  test("the script tells not-found (1168 -> exit 3) from other CredRead failures (exit 4, code on stderr only)", () => {
+    let script;
+    readCredential(TARGET, { platform: "win32", exec: (cmd, args, opts) => ((script = args.at(-1)), assert.deepEqual(opts.stdio, ["ignore", "pipe", "pipe"]), "") });
+    assert.match(script, /LastError = Marshal\.GetLastWin32Error\(\)/);
+    assert.match(script, /if \(\[VsCred\]::LastError -eq 1168\) \{ exit 3 \}/);
+    assert.match(script, /\[Console\]::Error\.Write\('win32=' \+ \[VsCred\]::LastError\)\s*exit 4/);
+  });
+});
+
+describe("updater key password fails closed on an unreadable store (idea-1232)", () => {
+  const PW = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
+  const strictRead = (exec) => (t) => readCredentialOrThrow(t, { platform: "win32", exec });
+  test("explicit empty env var: still allowed, store never read", () => {
+    assert.equal(resolveUpdaterKeyPassword({ env: { [PW]: "" }, read: strictRead(execFail(4, { stderr: "win32=1312" })) }), "");
+  });
+  test("credential not found: still the empty string (unpassworded key builds)", () => {
+    assert.equal(resolveUpdaterKeyPassword({ env: {}, read: strictRead(execFail(3)) }), "");
+  });
+  test("credential unreadable: throws instead of a silent empty password", () => {
+    assert.throws(() => resolveUpdaterKeyPassword({ env: {}, read: strictRead(execFail(4, { stderr: "win32=1312" })) }), unreadable);
+    assert.throws(() => updaterKeyChildEnvs({ PATH: "p" }, { keyPath: "/k/key", read: strictRead(execFail(4, { stderr: "win32=1312" })) }), unreadable);
+    // no key -> no password needed -> the store is not touched
+    assert.doesNotThrow(() => updaterKeyChildEnvs({ PATH: "p" }, { read: strictRead(execFail(4)) }));
+  });
+  test("defaults are the strict reader on the updater path only", () => {
+    const src = readFileSync(new URL("../server/secrets.mjs", import.meta.url), "utf8");
+    assert.match(src, /export function resolveUpdaterKeyPassword\(\{ env = process\.env, read = readCredentialOrThrow \} = \{\}\)/);
+    assert.match(src, /export function updaterKeyChildEnvs\(baseEnv, \{ keyPath = "", read = readCredentialOrThrow \} = \{\}\)/);
+    assert.match(src, /export function resolveSecret\([^)]*read = readCredential \}/);
+    const rel = readFileSync(new URL("../server/release.mjs", import.meta.url), "utf8");
+    assert.match(rel, /readSecret = readCredentialOrThrow \}/);
   });
 });
 

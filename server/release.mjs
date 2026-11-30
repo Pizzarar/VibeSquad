@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { detachUpdaterKeyPassword, readCredential, resolveUpdaterKeyPassword, withoutUpdaterKeyPassword } from "./secrets.mjs";
+import { detachUpdaterKeyPassword, readCredentialOrThrow, resolveUpdaterKeyPassword, withoutUpdaterKeyPassword } from "./secrets.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const require = createRequire(import.meta.url);
@@ -413,12 +413,19 @@ export function setSection(source, heading, body) {
   return `${text.slice(0, bodyStart)}\n${body}\n${tail}`;
 }
 
+/** Record file name: lowercase project (`VibeSquad` -> `vibesquad-0.4.0.md`, as tracked), so case-sensitive and
+ * case-insensitive file systems both hit the same file (idea-1377). */
+export function releaseRecordName(project, version) {
+  return `${String(project).toLowerCase()}-${version}.md`;
+}
+
 /**
- * Create docs/releases/<project>-<version>.md from the template, or, when it already exists, update only the
- * fields the caller passed. Requester/Approval/Changelog and the Audit table survive later stages.
+ * Create docs/releases/<project>-<version>.md (project lowercased, see releaseRecordName) from the template, or, when
+ * it already exists, update only the fields the caller passed. Requester/Approval/Changelog and the Audit table
+ * survive later stages.
  */
 export function writeReleaseRecord({ dir = rootDir, project, repo, version, channel, commit, requester, approval, changelog, releaseUrl, artifacts, signature, templatePath, outDir }) {
-  const target = join(outDir || join(dir, "docs", "releases"), `${project}-${version}.md`);
+  const target = join(outDir || join(dir, "docs", "releases"), releaseRecordName(project, version));
   const artifactLines = artifacts?.length ? artifacts.map((a) => `- \`${a.name}\`: \`${a.sha256}\``).join("\n") : "";
   mkdirSync(resolve(target, ".."), { recursive: true });
 
@@ -456,7 +463,7 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
   return target;
 }
 
-export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync, env = process.env, log = console.log, resolveTauriCli = () => require.resolve("@tauri-apps/cli/tauri.js"), readSecret = readCredential } = {}) {
+export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync, env = process.env, log = console.log, resolveTauriCli = () => require.resolve("@tauri-apps/cli/tauri.js"), readSecret = readCredentialOrThrow } = {}) {
   const opts = parseArgs(argv);
   if (opts.help) {
     log(USAGE);
