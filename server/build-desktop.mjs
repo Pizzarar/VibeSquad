@@ -3,7 +3,6 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync,
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import path, { basename, dirname, join, resolve } from "node:path";
-import { ensureTls, tlsDir } from "./auth.mjs";
 import { packagedStamp } from "./stale-runtime.mjs";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "./secrets.mjs";
 import { hostPathHits, hostPathPrefixes, rustRemapChildEnv } from "./rust-path-remap.mjs";
@@ -28,6 +27,7 @@ if (isMain) {
   mkdirSync(certsDir, { recursive: true });
   const destCa = join(certsDir, "vibesquad-ca.crt");
   if (pinLocalCa) {
+    const { ensureTls, tlsDir } = await import("./auth.mjs");
     ensureTls();
     const srcCa = join(tlsDir(), "ca.crt");
     copyFileSync(srcCa, destCa);
