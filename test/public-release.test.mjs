@@ -49,11 +49,12 @@ function fakeReq({ url = "/", method = "GET", headers = {}, local = false, remot
 }
 
 describe("repo hygiene", () => {
-  // Real user-profile paths (Windows/macOS/Linux). JSON-escaped and mixed-slashed forms are
-  // caught; a placeholder is skipped only when it ends the username (so "alice.smith" is a real
-  // path), and CI/shared OS names (runner, shared, public, ...) plus 1-letter placeholders (u, x)
-  // are allowed. Leading /Users/ and /home/ must not continue an earlier path segment (e.g. env/home/fs).
-  const hardcodedHomePath = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|(?<![A-Za-z0-9._-])\/Users\/|(?<![A-Za-z0-9._-])\/home\/)(?!(?:you|user|alice|example|runner|runneradmin|shared|public|u|x)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+/i;
+  // Real user-profile paths (Windows/macOS/Linux, including WSL /mnt/c/Users/ and Silverblue
+  // /var/home/). JSON-escaped and mixed-slashed forms are caught; a placeholder is skipped only
+  // when it ends the username (so "alice.smith" is a real path), and CI/shared OS names (runner,
+  // shared, public, ...) plus exact 1-letter placeholders (u, x) and the literal prose token
+  // "env/home/fs" (scripts/ui-overlap/env.mjs:59) are allowed.
+  const hardcodedHomePath = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|(?!(?<=env)\/home\/fs(?![A-Za-z0-9._-]))\/home\/)(?!(?:you|user|alice|example|runner|runneradmin|shared|public|u|x)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+/i;
 
   const parts = [["fu", "gma"], ["au", "bross"], ["gma", "il"], ["escape-from", "-idle"], ["rosser", "logic"], ["192[.]168[.]", "50[.]"], ["100[.]", "83[.]"], ["[.]", "nord"]];
   const personal = new RegExp(parts.map((p) => p.join("")).join("|"), "i");
@@ -124,6 +125,10 @@ describe("repo hygiene", () => {
     assert.match(`C:${BS}Users${BS}alice.smith${BS}x`, hardcodedHomePath); // dotted full name, not the "alice" placeholder
     assert.match(`/Users/${realUser}/x`, hardcodedHomePath);
     assert.match(`/home/${realUser}/x`, hardcodedHomePath);
+    assert.match(`/mnt/c/Users/${realUser}/x`, hardcodedHomePath); // WSL profile
+    assert.match(`/var/home/${realUser}/x`, hardcodedHomePath); // Silverblue profile
+    assert.match(`file:///home/${realUser}/x`, hardcodedHomePath);
+    assert.match(`="/home/${realUser}/"`, hardcodedHomePath);
     assert.match(`/home/xander/x`, hardcodedHomePath);
     // Negative: placeholders and CI/shared OS usernames are allowed.
     assert.doesNotMatch(`env/home/fs`, hardcodedHomePath);
@@ -144,6 +149,9 @@ describe("repo hygiene", () => {
     const synthSnippet = `const require = createRequire("/home/${synthUser}/.npm/_npx/abc/node_modules/");`;
     assert.equal(hasPersonalIdentifier("docs/ux-review-r99/drive/lib.mjs", synthSnippet), true);
     assert.equal(hasPersonalIdentifier("docs/lanes/demo/SPEC.md", synthSnippet), true);
+    assert.equal(hasPersonalIdentifier("server/example.mjs", `/mnt/c/Users/${synthUser}/proj`), true);
+    assert.equal(hasPersonalIdentifier("server/example.mjs", `/var/home/${synthUser}/proj`), true);
+    assert.equal(hasPersonalIdentifier("scripts/ui-overlap/env.mjs", "env/home/fs"), false);
     assert.equal(hasPersonalIdentifier("docs/ux-review-r99/drive/lib.mjs", 'const require = createRequire(join(homedir(), ".npm"));'), false);
   });
 });
