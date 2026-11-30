@@ -22,13 +22,32 @@ export const DEFAULT_HOSTS = Object.freeze({
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const DEFAULT_MAX_BYTES = 65_536;
 export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
+export const MAX_WIN_CMD_LEN = 8191;
 export const EXIT_GUI_HELD = 64;
 export const EXIT_BUSY = 75;
 export const EXIT_TIMEOUT = 124;
 
 const CLIXML_DETECT_RE = /#<\s*CLIXML|<Objs\b[^>]*schemas\.microsoft\.com\/powershell/i;
-const SSH_CONNECT_RETRY_RE =
-  /(?:Connection reset by peer|Connection reset|kex_exchange_identification|ssh_exchange_identification|Connection refused|Connection timed out|Operation timed out|Banner exchange|No route to host|Network is unreachable|Could not resolve hostname|Connection closed by remote host)/i;
+const SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
+
+// Anchored OpenSSH client connect-failure lines (only emitted before remote exec starts).
+const SSH_CONNECT_ERROR_LINE_RES = [
+  /^ssh: connect to host \S+ port \d+: (?:Connection refused|Connection timed out|Operation timed out|No route to host|Network is unreachable)/i,
+  /^ssh: Could not resolve hostname /i,
+  /^(?:kex_exchange_identification|ssh_exchange_identification): .*(?:Connection reset|Connection closed|read: |banner)/i,
+  /^Connection (?:reset|closed) by (?:peer|remote host|\S+ port \d+)/i,
+  /^Banner exchange: Connection to \S+ port \d+: /i,
+];
+
+// Anchored OpenSSH client noise/diagnostic lines allowed alongside a connect-failure line.
+const SSH_CLIENT_LINE_RES = [
+  ...SSH_CONNECT_ERROR_LINE_RES,
+  /^\*\* WARNING: connection is not using a post-quantum/i,
+  /^\*\* This session may be vulnerable to "store now, decrypt later"/i,
+  /^\*\* The server may need to be upgraded\./i,
+  /^Warning: Permanently added /i,
+  /^ssh: /i,
+];
 
 const HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
@@ -113,6 +132,9 @@ export function loadHostMap({ env = process.env, configPath } = {}) {
           max = Number(rhs.slice(colon + 1));
         }
         if (HOST_NAME_RE.test(name) && sshHost) {
+          if (!SSH_HOST_RE.test(sshHost)) {
+            throw new Error(`invalid sshHost for remote host "${name}"`);
+          }
           map[name] = {
             sshHost,
             max: Number.isInteger(max) && max >= 1 && max <= 64 ? max : (map[name]?.max ?? 1),
@@ -130,10 +152,17 @@ function applyHostEntries(map, obj) {
     const key = String(rawKey).trim().toLowerCase();
     if (!HOST_NAME_RE.test(key)) continue;
     if (typeof val === "string" && val.trim()) {
-      map[key] = { sshHost: val.trim(), max: map[key]?.max ?? 1, maxConfigured: false };
+      const sshHost = val.trim();
+      if (!SSH_HOST_RE.test(sshHost)) {
+        throw new Error(`invalid sshHost for remote host "${key}"`);
+      }
+      map[key] = { sshHost, max: map[key]?.max ?? 1, maxConfigured: false };
     } else if (val && typeof val === "object") {
       const sshHost = String(val.sshHost ?? val.ssh ?? val.alias ?? "").trim();
       if (!sshHost) continue;
+      if (!SSH_HOST_RE.test(sshHost)) {
+        throw new Error(`invalid sshHost for remote host "${key}"`);
+      }
       const hasMax = val.max !== undefined && val.max !== null && val.max !== "";
       const maxNum = hasMax ? Number(val.max) : (map[key]?.max ?? 1);
       if (hasMax && (!Number.isInteger(maxNum) || maxNum < 1 || maxNum > 64)) {
@@ -314,7 +343,7 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
   if (scratch) {
     const safeAgent = sanitizeScratchAgent(agentId);
     lines.push(
-      "$__vsScratchRoot = Join-Path $env:USERPROFILE 'vs-scratch'",
+      "$__vsScratchRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'vs-scratch')).TrimEnd('\\')",
       `$__vsScratchDir = Join-Path $__vsScratchRoot '${safeAgent}'`,
       "New-Item -ItemType Directory -Force -Path $__vsScratchDir | Out-Null",
       "try {",
@@ -324,7 +353,27 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
       "  $__vsDue = (-not (Test-Path -LiteralPath $__vsStamp)) -or ((Get-Item -LiteralPath $__vsStamp).LastWriteTimeUtc -lt $__vsCutoff)",
       "  if ($__vsDue) {",
       "    Set-Content -LiteralPath $__vsStamp -Value ((Get-Date).ToUniversalTime().ToString('o')) -Encoding Ascii -NoNewline",
-      "    Get-ChildItem -LiteralPath $__vsScratchRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $__vsScratchDir -and $_.LastWriteTimeUtc -lt $__vsCutoff } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue",
+      "    $__vsPrefix = $__vsScratchRoot + '\\'",
+      "    foreach ($__vsD in (Get-ChildItem -LiteralPath $__vsScratchRoot -Directory -ErrorAction SilentlyContinue)) {",
+      "      if ($__vsD.FullName -eq $__vsScratchDir -or $__vsD.LastWriteTimeUtc -ge $__vsCutoff) { continue }",
+      "      $__vsFull = [System.IO.Path]::GetFullPath($__vsD.FullName)",
+      "      if (-not $__vsFull.StartsWith($__vsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }",
+      "      if (($__vsD.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
+      "        [System.IO.Directory]::Delete($__vsFull, $false)",
+      "        continue",
+      "      }",
+      "      $__vsQ = New-Object System.Collections.Generic.Queue[string]",
+      "      $__vsQ.Enqueue($__vsFull)",
+      "      while ($__vsQ.Count -gt 0) {",
+      "        $__vsCur = $__vsQ.Dequeue()",
+      "        foreach ($__vsSub in ([System.IO.Directory]::GetDirectories($__vsCur))) {",
+      "          if (([System.IO.File]::GetAttributes($__vsSub) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
+      "            [System.IO.Directory]::Delete($__vsSub, $false)",
+      "          } else { $__vsQ.Enqueue($__vsSub) }",
+      "        }",
+      "      }",
+      "      & cmd.exe /c rd /s /q \"$__vsFull\" 2>$null | Out-Null",
+      "    }",
       "  }",
       "} catch {}",
       "Set-Location -LiteralPath $__vsScratchDir",
@@ -346,30 +395,47 @@ export function buildShCommand(cmd, { scratch = false, agentId = null } = {}) {
   if (!scratch) return raw;
   const safeAgent = sanitizeScratchAgent(agentId);
   const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
-  return `if not exist "${dir}" mkdir "${dir}" && cd /d "${dir}" && ${raw}`;
+  return `(if not exist "${dir}" mkdir "${dir}") & cd /d "${dir}" && ${raw}`;
 }
 
 /**
  * Classifies whether a failed SSH call failed during connect BEFORE the remote command started.
- * Only retries exit 255 with no stdout, no PowerShell CLIXML, not timed out, and a known connect error.
+ * Requires exit 255, not timed out, empty stdout, no PowerShell CLIXML, every non-empty stderr line
+ * to be an anchored OpenSSH client line, and at least one anchored connect-failure line.
  */
 export function isRetryableSshConnectError({ exitCode, stdout = "", stderr = "", timedOut = false } = {}) {
   if (timedOut || exitCode !== 255) return false;
   if (String(stdout).length > 0) return false;
   const errText = String(stderr);
   if (CLIXML_DETECT_RE.test(errText)) return false;
-  return SSH_CONNECT_RETRY_RE.test(errText);
+  const lines = errText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  let hasConnectError = false;
+  for (const line of lines) {
+    if (!SSH_CLIENT_LINE_RES.some((re) => re.test(line))) return false;
+    if (SSH_CONNECT_ERROR_LINE_RES.some((re) => re.test(line))) hasConnectError = true;
+  }
+  return hasConnectError;
 }
 
-/** Builds a PowerShell -EncodedCommand one-liner that kills the PID recorded in %TEMP%\<pidFileName>. */
+/** Builds a PowerShell -EncodedCommand one-liner that retries reading %TEMP%\<pidFileName> (~2s) and kills its process tree. */
 export function buildKillPidPsCommand(pidFileName) {
   const safePidFile = String(pidFileName).replace(/[^A-Za-z0-9._-]/g, "");
   const script = [
     `$f = Join-Path $env:TEMP '${safePidFile}'`,
-    "if (Test-Path -LiteralPath $f) {",
-    "  $p = (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue).Trim()",
-    "  if ($p -match '^\\d+$') { & taskkill.exe /T /F /PID $p 2>$null | Out-Null }",
-    "  Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue",
+    "for ($i = 0; $i -lt 20; $i++) {",
+    "  if (Test-Path -LiteralPath $f) {",
+    "    $p = (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue)",
+    "    if ($p -and $p.Trim() -match '^\\d+$') {",
+    "      & taskkill.exe /T /F /PID $p.Trim() 2>$null | Out-Null",
+    "      Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue",
+    "      break",
+    "    }",
+    "  }",
+    "  Start-Sleep -Milliseconds 100",
     "}",
   ].join("\n");
   return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(script)}`;
@@ -533,6 +599,41 @@ export function getRemoteStatus(hostCfg, { env = process.env, lockDir, now = () 
   };
 }
 
+/** Fires a one-shot SSH helper to kill the remote PS PID tree recorded in %TEMP%\<pidFileName>. */
+function killRemotePidTree({ sshHost, pidFileName, spawnFn = nodeSpawn, env = process.env, maxWaitMs = 5000 }) {
+  return new Promise((resolve) => {
+    const killCmd = buildKillPidPsCommand(pidFileName);
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    try {
+      const killer = spawnFn("ssh", [...SSH_BASE_ARGS, "--", sshHost, killCmd], {
+        stdio: "ignore",
+        env: cleanSshEnv(env),
+      });
+      const fallback = setTimeout(finish, maxWaitMs);
+      fallback.unref?.();
+      killer.once("close", () => {
+        clearTimeout(fallback);
+        finish();
+      });
+      killer.once("exit", () => {
+        clearTimeout(fallback);
+        finish();
+      });
+      killer.once("error", () => {
+        clearTimeout(fallback);
+        finish();
+      });
+    } catch {
+      finish();
+    }
+  });
+}
+
 /** Spawns a single SSH command, collects stdout/stderr, and handles timeout + remote PID tree kill. */
 function runSshOnce({
   sshHost,
@@ -542,13 +643,15 @@ function runSshOnce({
   mode,
   spawnFn = nodeSpawn,
   env = process.env,
+  onChild,
 }) {
   return new Promise((resolve) => {
-    const sshArgs = [...SSH_BASE_ARGS, sshHost, remoteCmd];
+    const sshArgs = [...SSH_BASE_ARGS, "--", sshHost, remoteCmd];
     const child = spawnFn("ssh", sshArgs, {
       stdio: ["ignore", "pipe", "pipe"],
       env: cleanSshEnv(env),
     });
+    onChild?.(child);
 
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -558,6 +661,7 @@ function runSshOnce({
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      onChild?.(null);
       resolve(result);
     };
 
@@ -581,29 +685,7 @@ function runSshOnce({
         };
 
         if (mode === "ps" && pidFileName) {
-          const killCmd = buildKillPidPsCommand(pidFileName);
-          try {
-            const killer = spawnFn("ssh", [...SSH_BASE_ARGS, sshHost, killCmd], {
-              stdio: "ignore",
-              env: cleanSshEnv(env),
-            });
-            const killFallback = setTimeout(cleanupLocal, 5000);
-            killFallback.unref?.();
-            killer.once("close", () => {
-              clearTimeout(killFallback);
-              cleanupLocal();
-            });
-            killer.once("exit", () => {
-              clearTimeout(killFallback);
-              cleanupLocal();
-            });
-            killer.once("error", () => {
-              clearTimeout(killFallback);
-              cleanupLocal();
-            });
-          } catch {
-            cleanupLocal();
-          }
+          killRemotePidTree({ sshHost, pidFileName, spawnFn, env, maxWaitMs: 5000 }).then(cleanupLocal);
         } else {
           cleanupLocal();
         }
@@ -690,6 +772,20 @@ export async function runRemote(
   const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
   const cmdHead = maskedCmdHead(opts.cmd, 80);
 
+  // Build remote command early and enforce Windows cmd.exe 8191-char limit on PS -EncodedCommand.
+  const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
+  const remoteCmd =
+    mode === "ps"
+      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId }))}`
+      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId });
+
+  if (mode === "ps" && remoteCmd.length > MAX_WIN_CMD_LEN) {
+    stderr.write(
+      `vs remote: encoded PowerShell command is ${remoteCmd.length} chars (exceeds Windows ${MAX_WIN_CMD_LEN}-char limit); shorten the command or run a script file\n`,
+    );
+    return 1;
+  }
+
   // Block 2: per-host lock via cli/slot-pool.mjs (`remote-<host>`).
   const pool = remotePoolName(hostCfg.name);
   const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
@@ -697,11 +793,36 @@ export async function runRemote(
   const waitSec = Math.max(0, Number(opts.waitSec) || 0);
 
   let slot = null;
+  let activeChild = null;
+  let aborted = false;
   let leaveQueue = () => {};
   const onExit = () => {
     if (!slot) leaveQueue();
     else slotPool.releasePoolSlot(slot);
   };
+  const sigs = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+  const sigHandlers = sigs.map((sig) => [
+    sig,
+    () => {
+      if (aborted) return;
+      aborted = true;
+      const exitCode = sig === "SIGINT" ? 130 : 143;
+      const finishSig = () => {
+        if (activeChild) {
+          try { activeChild.kill("SIGTERM"); } catch {}
+        }
+        if (slot) slotPool.releasePoolSlot(slot);
+        else leaveQueue();
+        process.exit(exitCode);
+      };
+      if (slot && mode === "ps" && pidFileName) {
+        killRemotePidTree({ sshHost: hostCfg.sshHost, pidFileName, spawnFn, env, maxWaitMs: 3000 }).then(finishSig);
+      } else {
+        finishSig();
+      }
+    },
+  ]);
+  for (const [s, h] of sigHandlers) process.on(s, h);
   process.on("exit", onExit);
 
   try {
@@ -744,27 +865,35 @@ export async function runRemote(
     beat.unref?.();
 
     const startedMs = now();
-    const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
-    const remoteCmd =
-      mode === "ps"
-        ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId }))}`
-        : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId });
+    const totalTimeoutMs = Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
+    const deadlineMs = startedMs + totalTimeoutMs;
 
     let res;
     try {
       const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
       for (let attempt = 0; ; attempt++) {
+        const remainingMs = deadlineMs - now();
+        if (remainingMs <= 0) {
+          res = { exitCode: EXIT_TIMEOUT, stdout: "", stderr: res?.stderr ?? "", timedOut: true };
+          break;
+        }
         res = await runSshOnce({
           sshHost: hostCfg.sshHost,
           remoteCmd,
-          timeoutMs: Math.round((opts.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000),
+          timeoutMs: remainingMs,
           pidFileName,
           mode,
           spawnFn,
           env,
+          onChild: (c) => { activeChild = c; },
         });
-        if (attempt >= delays.length || !isRetryableSshConnectError(res)) break;
-        const waitMs = Math.max(0, Number(delays[attempt]) || 0);
+        if (aborted || attempt >= delays.length || !isRetryableSshConnectError(res)) break;
+        const leftAfterAttempt = deadlineMs - now();
+        if (leftAfterAttempt <= 0) {
+          res = { ...res, exitCode: EXIT_TIMEOUT, timedOut: true };
+          break;
+        }
+        const waitMs = Math.min(Math.max(0, Number(delays[attempt]) || 0), leftAfterAttempt);
         if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
       }
     } finally {
@@ -800,6 +929,7 @@ export async function runRemote(
 
     return res.exitCode;
   } finally {
+    for (const [s, h] of sigHandlers) process.off(s, h);
     if (slot) slotPool.releasePoolSlot(slot);
     process.off("exit", onExit);
   }

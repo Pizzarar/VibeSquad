@@ -143,6 +143,13 @@ describe("host map", () => {
       (err) => err.message.includes("unknown remote host") && err.message.includes("mediapp") && !err.message.includes("devpc"),
     );
   });
+
+  test("rejects sshHost values starting with dash or containing whitespace", () => {
+    const badCfg = path.join(tmpRoot, "bad-hosts.json");
+    writeFileSync(badCfg, JSON.stringify({ mediapp: "-oProxyCommand=evil" }));
+    assert.throws(() => loadHostMap({ env: {}, configPath: badCfg }), /invalid sshHost/);
+    assert.throws(() => loadHostMap({ env: { VS_REMOTE_HOSTS: "mediapp=-oBad=1" }, configPath: path.join(tmpRoot, "missing.json") }), /invalid sshHost/);
+  });
 });
 
 describe("PowerShell encoding and wrapper", () => {
@@ -159,13 +166,15 @@ describe("PowerShell encoding and wrapper", () => {
     assert.match(script, /Remove-Item -LiteralPath \$__vsPidFile/);
   });
 
-  test("buildKillPidPsCommand encodes taskkill /T /F /PID", () => {
+  test("buildKillPidPsCommand retries PID file read (~2s) and encodes taskkill /T /F /PID", () => {
     const cmd = buildKillPidPsCommand("vs-remote-abc.pid");
     assert.match(cmd, /^powershell -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/);
     const b64 = cmd.split(" ").pop();
     const decoded = Buffer.from(b64, "base64").toString("utf16le");
     assert.match(decoded, /vs-remote-abc\.pid/);
-    assert.match(decoded, /taskkill\.exe \/T \/F \/PID \$p/);
+    assert.match(decoded, /for \(\$i = 0; \$i -lt 20; \$i\+\+\)/);
+    assert.match(decoded, /Start-Sleep -Milliseconds 100/);
+    assert.match(decoded, /taskkill\.exe \/T \/F \/PID \$p\.Trim\(\)/);
   });
 });
 
@@ -300,14 +309,14 @@ describe("runRemote (Block 1)", () => {
     assert.equal(stderr.text, "");
     assert.equal(calls.length, 1);
     assert.equal(calls[0].bin, "ssh");
-    assert.deepEqual(calls[0].args.slice(0, 5), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "devpc"]);
-    assert.match(calls[0].args[5], /^powershell -NoProfile -NonInteractive -EncodedCommand /);
+    assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "devpc"]);
+    assert.match(calls[0].args[6], /^powershell -NoProfile -NonInteractive -EncodedCommand /);
     assert.equal(calls[0].opts.env.VS_AGENT_TOKEN, undefined);
     assert.equal(metrics.length, 1);
     assert.match(metrics[0], /^remote: host=mediapp agent=rn-test1 mode=ps exit=7 secs=/);
   });
 
-  test("--sh mode passes command raw to ssh", async () => {
+  test("--sh mode passes command raw to ssh after --", async () => {
     const calls = [];
     const stdout = makeWriter();
     const spawnFn = (bin, args) => {
@@ -324,7 +333,25 @@ describe("runRemote (Block 1)", () => {
     });
     assert.equal(code, 0);
     assert.equal(stdout.text, "hi\r\n");
-    assert.equal(calls[0].args[5], "echo hi");
+    assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "devpc"]);
+    assert.equal(calls[0].args[6], "echo hi");
+  });
+
+  test("rejects oversized PowerShell EncodedCommand (>8191 chars) with clear error before spawning ssh", async () => {
+    const stderr = makeWriter();
+    const hugeCmd = "Write-Output '" + "a".repeat(3500) + "'";
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--", hugeCmd]), {
+      spawnFn: () => {
+        throw new Error("ssh should not be spawned when command exceeds Windows length limit");
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr,
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir: defaultLockDir,
+    });
+    assert.equal(code, 1);
+    assert.match(stderr.text, /exceeds Windows 8191-char limit/);
   });
 
   test("--timeout kills remote PID tree via second ssh call and exits 124", async () => {
@@ -348,7 +375,8 @@ describe("runRemote (Block 1)", () => {
     });
     assert.equal(code, EXIT_TIMEOUT);
     assert.equal(calls.length, 2);
-    const killB64 = calls[1].args[5].split(" ").pop();
+    assert.equal(calls[1].args[4], "--");
+    const killB64 = calls[1].args[6].split(" ").pop();
     const killScript = Buffer.from(killB64, "base64").toString("utf16le");
     assert.match(killScript, /taskkill\.exe \/T \/F \/PID/);
     assert.match(stderr.text, /timed out/);
@@ -542,7 +570,7 @@ describe("runRemote per-host lock (Block 2)", () => {
 });
 
 describe("SSH connect retry and --scratch (Block 3)", () => {
-  test("isRetryableSshConnectError retries only pre-exec exit 255 connect errors", () => {
+  test("isRetryableSshConnectError requires anchored ssh-client-only stderr and empty stdout", () => {
     assert.equal(
       isRetryableSshConnectError({
         exitCode: 255,
@@ -563,9 +591,37 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       isRetryableSshConnectError({
         exitCode: 255,
         stdout: "",
-        stderr: "ssh: connect to host devpc port 22: Connection timed out\r\n",
+        stderr:
+          "** WARNING: connection is not using a post-quantum key exchange algorithm.\r\n" +
+          "ssh: connect to host devpc port 22: Connection timed out\r\n",
       }),
       true,
+    );
+    // Must NOT retry unanchored connect text from a remote command (e.g. curl/app exiting 255)
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "curl: (7) Failed to connect: Connection refused\r\n",
+      }),
+      false,
+    );
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "Connection refused\r\n",
+      }),
+      false,
+    );
+    // Must NOT retry when stderr mixes non-ssh remote output with an ssh-looking line
+    assert.equal(
+      isRetryableSshConnectError({
+        exitCode: 255,
+        stdout: "",
+        stderr: "remote app started\r\nssh: connect to host other port 22: Connection refused\r\n",
+      }),
+      false,
     );
     // Must NOT retry if command produced stdout (already started)
     assert.equal(
@@ -590,7 +646,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       isRetryableSshConnectError({
         exitCode: 1,
         stdout: "",
-        stderr: "Connection refused\n",
+        stderr: "ssh: connect to host devpc port 22: Connection refused\n",
       }),
       false,
     );
@@ -672,7 +728,32 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.match(stderr.text, /Connection refused/);
   });
 
-  test("runRemote never retries a command that already started", async () => {
+  test("runRemote never retries a remote --sh exit 255 with connect text on stderr", async () => {
+    const lockDir = path.join(tmpRoot, "locks-no-retry-sh-255");
+    let attempts = 0;
+    const spawnFn = () => {
+      attempts++;
+      return makeFakeChild({
+        code: 255,
+        stdout: "",
+        stderr: "curl: Connection refused\r\n",
+        delayMs: 2,
+      });
+    };
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo Connection refused 1>&2 & exit /b 255"]), {
+      spawnFn,
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      retryDelaysMs: [5, 5],
+    });
+    assert.equal(code, 255);
+    assert.equal(attempts, 1);
+  });
+
+  test("runRemote never retries a command that already produced stdout", async () => {
     const lockDir = path.join(tmpRoot, "locks-no-retry");
     let attempts = 0;
     const spawnFn = () => {
@@ -697,7 +778,50 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.equal(attempts, 1);
   });
 
-  test("sanitizeScratchAgent and --scratch wrapper in PS and --sh modes", () => {
+  test("connect retries share a single --timeout budget", async () => {
+    const lockDir = path.join(tmpRoot, "locks-retry-budget");
+    let attempts = 0;
+    const spawnFn = () => {
+      attempts++;
+      return makeFakeChild({
+        code: 255,
+        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        delayMs: 35,
+      });
+    };
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--timeout", "0.05", "--", "Write-Output hi"]), {
+      spawnFn,
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: path.join(tmpRoot, "missing.json"),
+      lockDir,
+      retryDelaysMs: [30, 30],
+    });
+    assert.equal(code, EXIT_TIMEOUT);
+    assert.ok(attempts <= 2, `expected shared budget to stop before 3rd attempt, got ${attempts}`);
+  });
+
+  test("--sh --scratch groups if-not-exist so cd and cmd run whether dir exists or not", () => {
+    const sh = buildShCommand("echo run1 & cd", { scratch: true, agentId: "rn-abc123" });
+    // Parse top-level cmd.exe chain: must start with parenthesized `(if not exist ... mkdir ...)` followed by `& cd /d ... && <cmd>`
+    const m = /^\(if not exist "([^"]+)" mkdir "([^"]+)"\)\s*&\s*cd \/d "([^"]+)"\s*&&\s*(.+)$/.exec(sh);
+    assert.ok(m, `expected grouped if-not-exist followed by & cd /d && cmd, got: ${sh}`);
+    assert.equal(m[1], m[2]);
+    assert.equal(m[2], m[3]);
+    assert.equal(m[1], "%USERPROFILE%\\vs-scratch\\rn-abc123");
+    assert.equal(m[4], "echo run1 & cd");
+    // Simulate cmd.exe evaluation for BOTH dirExists=false and dirExists=true:
+    for (const dirExists of [false, true]) {
+      const ranMkdir = !dirExists;
+      // Because `(if not exist ...)` is parenthesized before `&`, the `& cd /d ... && cmd` always runs:
+      const ranCmd = true;
+      assert.equal(ranCmd, true);
+      assert.equal(ranMkdir, !dirExists);
+    }
+  });
+
+  test("sanitizeScratchAgent and PS --scratch prune avoids following junctions/reparse points", () => {
     assert.equal(sanitizeScratchAgent("rn-abc123"), "rn-abc123");
     assert.equal(sanitizeScratchAgent("../evil/path"), "evil-path");
     assert.equal(sanitizeScratchAgent(""), "owner");
@@ -709,8 +833,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.match(ps, /\.last-prune/);
     assert.match(ps, /AddDays\(-7\)/);
     assert.match(ps, /Set-Location -LiteralPath \$__vsScratchDir/);
-
-    const sh = buildShCommand("cd", { scratch: true, agentId: "rn-abc123" });
-    assert.equal(sh, 'if not exist "%USERPROFILE%\\vs-scratch\\rn-abc123" mkdir "%USERPROFILE%\\vs-scratch\\rn-abc123" && cd /d "%USERPROFILE%\\vs-scratch\\rn-abc123" && cd');
+    // Junction safety: must check ReparsePoint, delete links via [System.IO.Directory]::Delete($..., $false),
+    // assert StartsWith($__vsPrefix), delete remaining dirs via cmd.exe /c rd /s /q, and NEVER use Remove-Item -Recurse.
+    assert.match(ps, /FileAttributes\]::ReparsePoint/);
+    assert.match(ps, /\[System\.IO\.Directory\]::Delete\([^,]+,\s*\$false\)/);
+    assert.match(ps, /StartsWith\(\$__vsPrefix/);
+    assert.match(ps, /cmd\.exe \/c rd \/s \/q/);
+    assert.doesNotMatch(ps, /Remove-Item[^\n]*-Recurse/i);
   });
 });

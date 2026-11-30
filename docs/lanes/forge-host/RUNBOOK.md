@@ -120,7 +120,7 @@ vs remote mediapp [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status
   - If mediapp is busy, a caller fails fast with holder info (agent, pid, age, masked command head) and exit `75`.
   - Pass `--wait <s>` to queue FIFO for up to `<s>` seconds instead of failing immediately.
   - Check who holds it with `vs remote mediapp --status` (`--json` for machine output): prints `idle` or the active holder.
-- **Timeout & tree kill:** `--timeout <s>` (default `600`) kills the remote process tree on expiry (`taskkill /T /F /PID <pid>` via a wrapper PID file in `%TEMP%` in `--ps` mode) and exits `124`.
+- **Timeout & tree kill:** `--timeout <s>` (default `600`, shared across connect retries) kills the remote process tree on expiry (`taskkill /T /F /PID <pid>` via a wrapper PID file in `%TEMP%` in `--ps` mode) and exits `124`. Note: `--sh` mode has no remote PID-file tree kill — on timeout only the local `ssh` process is killed, so long-running remote processes may survive; use default `--ps` mode when remote tree kill is needed.
 - **Connect retries:** transient SSH connect failures *before* the remote command starts (exit `255` with reset/refused/timeout/kex banner errors and no stdout/CLIXML) are retried up to 2 times with backoff. A command that already started is never rerun.
 - **Scratch directory (`--scratch`):** creates and `cd`s into `%USERPROFILE%\vs-scratch\<agent-id>\` (sanitized; `owner` when no `VS_AGENT_ID` is set). In `--ps` mode, opportunistic pruning removes other scratch dirs older than 7 days at most once per week (tracked by `%USERPROFILE%\vs-scratch\.last-prune`), without installing any Windows scheduled task.
 - **Exit codes:**
