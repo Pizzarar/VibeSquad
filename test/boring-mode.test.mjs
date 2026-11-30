@@ -2506,3 +2506,15 @@ test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY wh
   assert.equal(byId(t, "boring-lane-crunch-ui"), null);
   assert.equal(byId(t, "boring-lane-crunch-_bugs"), null);
 });
+
+test("idea-1388: breadcrumb shrinks the first (project/Squad) ancestor crumb before middle ancestors", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "..", "src", "boring.css"), "utf8");
+  const start = css.indexOf("/* --- @bug idea-945/985 overlap fixes");
+  const end = css.indexOf("/* === PLAN_PROJECT_ORDER O2", start);
+  assert.ok(start > 0 && end > start, "idea-945/985 overlap fixes section present");
+  const sect = css.slice(start, end);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg \{ flex: 0 1 auto; \}/);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) \{ flex-shrink: 1000000; min-width: 3ch; \}/);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:last-child \{ flex: 0 0 auto; \}/);
+  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-btn \{ min-width: 3ch;/);
+});
