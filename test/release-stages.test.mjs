@@ -151,6 +151,16 @@ describe("signing env (F1)", () => {
     assert.equal(capture(noStore, {}).TAURI_SIGNING_PRIVATE_KEY_PASSWORD, "");
   });
 
+  test("build stage: an unreadable Credential Manager stops the run before build-desktop (idea-1232)", () => {
+    const { exec, calls } = fakeExec();
+    const readSecret = (target) => { throw new Error(`credential unreadable: Credential Manager target "${target}" could not be read`); };
+    assert.throws(
+      () => runRelease(["build", "--commit", HEAD, "--no-authenticode"], { rootDir: makeRoot(), exec, env: { TAURI_SIGNING_PRIVATE_KEY_PATH: "/k/key" }, log: () => {}, resolveTauriCli: () => "t.js", readSecret }),
+      /credential unreadable: .*"vibesquad\/updater-key"/,
+    );
+    assert.ok(!calls.some((c) => String(c[1]).endsWith("build-desktop.mjs")), "build-desktop never ran with an empty password");
+  });
+
   test("build + sign in one run resolve the password once and hand the same value to both children", () => {
     const root = makeRoot();
     rmSync(join(root, "dist-desktop", "VibeSquad-setup.exe.sig"));

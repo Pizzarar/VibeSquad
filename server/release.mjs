@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { detachUpdaterKeyPassword, readCredential, resolveUpdaterKeyPassword, withoutUpdaterKeyPassword } from "./secrets.mjs";
+import { detachUpdaterKeyPassword, readCredentialOrThrow, resolveUpdaterKeyPassword, withoutUpdaterKeyPassword } from "./secrets.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const require = createRequire(import.meta.url);
@@ -456,7 +456,7 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
   return target;
 }
 
-export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync, env = process.env, log = console.log, resolveTauriCli = () => require.resolve("@tauri-apps/cli/tauri.js"), readSecret = readCredential } = {}) {
+export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync, env = process.env, log = console.log, resolveTauriCli = () => require.resolve("@tauri-apps/cli/tauri.js"), readSecret = readCredentialOrThrow } = {}) {
   const opts = parseArgs(argv);
   if (opts.help) {
     log(USAGE);

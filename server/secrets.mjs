@@ -19,9 +19,10 @@ public static class VsCred {
   [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool CredRead(string target, uint type, uint flags, out IntPtr cred);
   [DllImport("advapi32.dll")] static extern void CredFree(IntPtr buf);
+  public static int LastError;
   public static string Read(string target) {
     IntPtr p;
-    if (!CredRead(target, 1, 0, out p)) return null;
+    if (!CredRead(target, 1, 0, out p)) { LastError = Marshal.GetLastWin32Error(); return null; }
     try {
       CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
       if (c.CredentialBlobSize == 0) return "";
@@ -33,25 +34,59 @@ public static class VsCred {
 }
 '@
 $v = [VsCred]::Read($env:VS_CRED_TARGET)
-if ($null -eq $v) { exit 3 }
+if ($null -eq $v) {
+  if ([VsCred]::LastError -eq 1168) { exit 3 }
+  [Console]::Error.Write('win32=' + [VsCred]::LastError)
+  exit 4
+}
 [Console]::Out.Write($v.TrimEnd([char]0))
 `;
 
-/** Reads a Windows generic credential; returns null when missing, unsupported, or on any error. */
-export function readCredential(target, { exec = execFileSync, platform = process.platform } = {}) {
+// Exit 3 = ERROR_NOT_FOUND (1168): no such credential. Any other CredRead failure (e.g. 1312
+// ERROR_NO_SUCH_LOGON_SESSION over SSH) exits 4 with only "win32=<code>" on stderr, never on stdout.
+const CRED_NOT_FOUND_EXIT = 3;
+
+// Built from the target, the exit status, and a numeric win32 code / errno token only: never from stdout or any part
+// of the exec error that could carry a value. No `cause`, for the same reason.
+function credentialUnreadable(target, err) {
+  const bits = [];
+  if (Number.isInteger(err?.status)) bits.push(`exit ${err.status}`);
+  const win32 = /win32=(\d{1,10})/.exec(String(err?.stderr ?? ""))?.[1];
+  if (win32) bits.push(`win32 error ${win32}`);
+  if (typeof err?.code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/.test(err.code)) bits.push(err.code);
+  return new Error(
+    `credential unreadable: Credential Manager target "${target}" could not be read` +
+      (bits.length ? ` (${bits.join(", ")})` : "") +
+      ". With no logon session (e.g. over SSH) the store is unavailable: run from an interactive session, or set the secret's env var.",
+  );
+}
+
+/**
+ * Reads a Windows generic credential; null when missing (or empty), or off Windows. A read failure (anything but
+ * "not found": no logon session, powershell missing, Add-Type blocked...) is null too, unless `strict`, where it
+ * throws "credential unreadable: ..." naming the target only (idea-1232).
+ */
+export function readCredential(target, { exec = execFileSync, platform = process.platform, strict = false } = {}) {
   if (platform !== "win32" || !target) return null;
+  let out;
   try {
-    const out = exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", READ_CRED_SCRIPT], {
+    out = exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", READ_CRED_SCRIPT], {
       env: { ...process.env, VS_CRED_TARGET: String(target) },
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
       windowsHide: true,
     });
-    const s = Buffer.isBuffer(out) ? out.toString("utf8") : out;
-    return typeof s === "string" && s.length ? s : null;
-  } catch {
-    return null;
+  } catch (err) {
+    if (!strict || err?.status === CRED_NOT_FOUND_EXIT) return null;
+    throw credentialUnreadable(target, err);
   }
+  const s = Buffer.isBuffer(out) ? out.toString("utf8") : out;
+  return typeof s === "string" && s.length ? s : null;
+}
+
+/** readCredential that fails closed: not found = null, unreadable = throws. The updater key password reader. */
+export function readCredentialOrThrow(target, deps = {}) {
+  return readCredential(target, { ...deps, strict: true });
 }
 
 /**
@@ -89,8 +124,12 @@ export function withSecretEnv(baseEnv, specs, deps) {
  */
 export const UPDATER_KEY_PASSWORD = Object.freeze({ envVar: "TAURI_SIGNING_PRIVATE_KEY_PASSWORD", target: "vibesquad/updater-key", required: false, emptyEnvWins: true });
 
-/** Resolves UPDATER_KEY_PASSWORD; "" when absent (tauri reads "" as "no password"). Never logs the value. */
-export function resolveUpdaterKeyPassword({ env = process.env, read = readCredential } = {}) {
+/**
+ * Resolves UPDATER_KEY_PASSWORD; "" when the env var is set-but-empty or the credential is not found (tauri reads ""
+ * as "no password"). An unreadable store throws (readCredentialOrThrow), so a passworded key never gets a silent "".
+ * Never logs the value.
+ */
+export function resolveUpdaterKeyPassword({ env = process.env, read = readCredentialOrThrow } = {}) {
   return resolveSecret(UPDATER_KEY_PASSWORD, { env, read }) ?? "";
 }
 
@@ -148,7 +187,7 @@ function deleteUpdaterKeyPassword(env) {
  * (`tauri build`, which signs updater artifacts) and `signer` (`tauri signer sign`) do. The password is resolved
  * once, and only when there is a key (`keyPath`, or an inline TAURI_SIGNING_PRIVATE_KEY).
  */
-export function updaterKeyChildEnvs(baseEnv, { keyPath = "", read = readCredential } = {}) {
+export function updaterKeyChildEnvs(baseEnv, { keyPath = "", read = readCredentialOrThrow } = {}) {
   const plain = withoutUpdaterKeyPassword(baseEnv);
   if (!keyPath && !baseEnv.TAURI_SIGNING_PRIVATE_KEY) return { plain, tauri: plain, signer: null };
   const password = resolveUpdaterKeyPassword({ env: baseEnv, read });
