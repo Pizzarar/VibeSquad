@@ -72,6 +72,8 @@ npm run build
 npm start
 ```
 
+> **Third-party licenses:** `npm run build` runs `server/generate-licenses.mjs` deterministically from `package-lock.json`, `src-tauri/Cargo.lock`, and `server/cargo-licenses.json` (never reading `~/.cargo`). When `src-tauri/Cargo.lock` adds or updates crates, run `npm run licenses:refresh-cargo` (after fetching crates into `~/.cargo`) to update `server/cargo-licenses.json` and prune stale entries.
+
 ### teams.json
 
 `teams.json` (gitignored) defines your Squads and their Teams (stored as `lanes`). Copy `teams.example.json` to start. Each entry maps a lane ID to the project paths on disk:
