@@ -477,3 +477,107 @@ None new. n8 (Squad name twice on Usage) carries over from R5 as the owner's cho
 - Keyboard focus does not show a native `title` tooltip in any browser. Keyboard users get the full label from the accessible name. Not charged.
 - Phone (390×844): `b2fd0939` does not touch the phone header, and the phone drawer has no Boring breadcrumb. Not re-driven.
 - Lane ⋯ menu, palette, focus (m10/m11), sidebar marks, 10+ alerts and the `?agent=` deep link are outside this change. Their R4/R5 status carries over (m5 residual, m10, m11 and n6/n7 stay open as in R4).
+
+---
+
+# Round 7 (m13 fix: Squad crumb shrinks first)
+
+Date: 2026-11-30 · Build: throwaway detached merge of `unit-ui-crumb-shrink` @ `a6f9c315` into origin/master `a21d9738` (which has the idea-1382 crumb tooltip). Nothing was committed, and the worktree went back to its branch afterwards. · Previous: Round 6 above (PASS 0/0/1 at `b2fd0939`).
+
+**Scope.** `a6f9c315` adds one rule, `.boring-crumb-seg:first-child:not(:last-child) { flex-shrink: 1000000; min-width: 3ch; }` (`src/boring.css:1669`), plus a test assert. In practice the Squad crumb now gives up all its width, down to the 3ch floor, before any lane crumb shrinks. I kept the round tight: the breadcrumb on every page that has one, the floor, the tooltips and the topbar around it.
+
+**Setup.** Same as Round 6. Vite ran on port 5467 from the merged tree, with `?demo`, the in-memory teams fixture and Chromium via `resolvePlaywright` + `findBrowser`. Every run launched, so there was no SKIP. I used the Round 6 long-name fixture: VibeSquad renamed "Extremely Long Squad Name For The Ellipsis Check", Project A renamed "Project A With A Long Name Too", and the Art Direction lane renamed "Art Direction And Pixel Pipeline Long Lane Name". Sizes were 3200×1800 @ dpr 1.2, 1920×1080 and 1280×720, each in dark and light. I added normal-name controls at 720 dark and 4K dark, and a 720 dark run with the Storybook probe answering 200, so the Code | Storybook tabs sit in the topbar and squeeze the breadcrumb further. Each run drove these pages: Decision Desk, Usage (VibeSquad), Desk lane chat, Art Direction lane chat (Lead), a Desk worker, Squad crumb click (Overview), then the Idea Inbox and Standup Feed sub-tabs. That is 9 runs × 8 pages (72 page measurements). Visible text of truncated crumbs was computed from canvas text metrics. Last, I injected candidate floors (3/8/10/12ch and `min(10ch, label width)`) at 1280 with long, short ("VS") and Storybook variants. Page errors were 0 in every run. I made no source edits. Drivers are in the reviewer's scratch dir (`ux-lanecrunch/r7/`: `crumbs.mjs`, `floor.mjs`, `runs.log`, `floor.log`). Shots are in `docs/ux-review-lanecrunch/r7/` (`<size><theme>-<long|norm>[-sb]-<page>.png`, `floor-*.png`).
+
+**Verdict at `a6f9c315`: PASS 0/0/1** (on the merged tree). m13 is closed. There is no critical or major finding. The new minor (m14) is caused by this unit: the 3ch floor is too small. I recommend fixing it in this unit before merge, because the fix is XS.
+
+## Status vs Round 6
+
+| Item | Now | Evidence |
+|---|---|---|
+| **m13** At 1280 with a long Squad name, the Desk worker lane crumb reads "De…" | **Fixed** | 720 dark and 720 light, Desk worker: "Extremely Long Squad Name For The Ellipsis … › Desk › Worker". The lane crumb is 49 px and not truncated, and the Squad crumb takes the squeeze (420 → 380 px) (`r7/720d-long-worker.png`, `r7/720l-long-worker.png`). With the Storybook tabs present, the Squad crumb drops to 225 px ("Extremely Long Squad N…") and "Desk" still stays whole (`r7/720d-long-sb-worker.png`). |
+| ↳ Lane crumb keeps full text, Squad absorbs | Pass, with one exception | Usage (310 px Squad, "Usage & workflows" whole), Desk lane chat, the Overview / Idea Inbox / Standup Feed sub-tabs and the worker all keep the lane or sub-tab crumb whole at every combo. The exception is when the lane crumb is itself too long to fit: there the Squad floors at 3ch, see m14. |
+| ↳ Project sub-tabs | Pass | Without Storybook tabs the nav has room and nothing truncates at any size. With the Storybook tabs at 1280: "Extremely Long Squad Name For The Ellipsis C… › Idea Inbox" and "… For The Ellips… › Standup Feed". The sub-tab crumb stays whole and the Squad absorbs (`r7/720d-long-sb-tab-inbox.png`, `-tab-feed.png`). |
+| ↳ Squad crumb recognisable | **Fails at the floor** (m14) | Art Direction lane at 1280, dark and light: "E… › Art Direction And Pixel Pipeline Long Lane Na… › Lead". The Squad crumb is 37 px. In R6 the same view read "Extremely Long Squad N… › Art Direction And Pixel …" (`r7/720d-long-artlane.png`, `r7/720d-long-sb-artlane.png`). |
+| ↳ Tooltips | Pass | In 56/56 measured page states (the 7 main runs), every crumb has `title` = its full text, the `elementFromPoint` hit-test is OK, and all 28 hovers match `:hover`. That includes the 37 px "E…" crumb, whose `title` carries the full Squad name. |
+| ↳ 1080 and 4K | Unchanged from R6 | Nothing truncates at 1920×1080 or 3200×1800 @1.2 in either theme. The Art lane reads in full at 885 px nav width. |
+| ↳ Normal names | Unchanged | 720d / 4kd `norm`: no crumb truncates anywhere. "VibeSquad" stays 99 px. The new rule does nothing when there is room. |
+
+**Topbar regression checks (all hold):** the topbar is 48 px on Desk, Usage, Overview, sub-tabs and worker views and 53 px on lane chat views, the same as R6. Doc horizontal overflow is 0 everywhere. The breadcrumb `nav` never overflows, and it never overlaps `.boring-topbar-actions`, `.boring-topbar-switcher` or `.project-tabs` (overlap count 0 in all 72 page measurements). The current crumb (`:last-child`, `flex: 0 0 auto`) is never truncated. The pill reads as in R5/R6. The Decision Desk (a single crumb) is untouched by the `:not(:last-child)` guard (124 px, "Decision Desk").
+
+## Findings (Round 7)
+
+### Critical / Major
+
+None open.
+
+### Minor
+
+- **m14 · When the lane crumb is long too, the Squad crumb collapses to "E…": the 3ch floor is too small.** This unit introduced it.
+  - **Job hurt:** job 1/3 (orient: which Squad am I in). At 1280 with a long Squad and a long lane, the header reads "E… › Art Direction And Pixel Pipeline Long Lane Na… › Lead" (`r7/720d-long-artlane.png`, `r7/720l-long-artlane.png`). With the Storybook tabs present it also reads "E… › Art Direction And Pixel Pip… › Lead" (`r7/720d-long-sb-artlane.png`). That is one letter of the Squad name, so the Squad is not recognisable. Hover recovers it, and the sidebar highlight sits under the Squad header, so the job is slowed rather than blocked. It does not happen at 1080 or 4K, or when either name is normal length. It is the reverse of m13: the lane crumb now gets everything.
+  - **Cause:** `flex-shrink: 1000000` makes the Squad give up all of its width before the lane shrinks at all, which is the intended order. But the floor that stops it, `min-width: 3ch` (`src/boring.css:1669`), leaves 37 px including padding: one character plus the ellipsis.
+  - **Fix:** keep the shrink order and raise the floor to about 10ch, which shows "Extremely L…" (122 px), and the lane keeps "Art Direction And Pixel Pipeline Lon…". Measured on the long fixture at 1280:
+
+    | Floor | Squad crumb | Lane crumb (no tabs) | Lane crumb (Storybook tabs) |
+    |---|---|---|---|
+    | 3ch (shipped) | 37 px "E…" | 392 px "…Long Lane Na…" | 237 px "…Pixel Pip…" |
+    | 8ch | 97 px "Extremel…" | 331 px | 176 px "Art Direction And P…" |
+    | **10ch** | 122 px "Extremely L…" | 306 px | 151 px "Art Direction An…" |
+    | 12ch | 146 px "Extremely Lon…" | 282 px | 127 px "Art Direction…" |
+
+    A plain `min-width: 10ch` has a catch. With a short Squad name ("VS"), the segment grows to the floor and leaves an 85 px blank gap before the "›" (`floor.log`, "short" rows). So the floor must be capped at the label's own width: `min-width: min(10ch, var(--crumb-w))`, with `--crumb-w` set inline on the first segment from the label (for example `calc(${label.length}ch + 12px)`). That gives the same 122 px "Extremely L…" for the long name, no gap for "VS", and leaves m13 fixed (worker "Desk" whole in every variant). Re-run the 1280 long and long+Storybook cases afterwards.
+  - **Files:** `src/boring.css:1669`, `src/BoringAde.tsx:1356` (inline var on the first `.boring-crumb-seg`) · **Effort:** XS
+
+### Nits
+
+None new. n8 (Squad name twice on Usage) carries over from R5 as the owner's choice.
+
+## Owner decisions (Round 7)
+
+- None needed.
+
+## Not driven / not charged (Round 7)
+
+- The native tooltip bubble itself was not painted (headless Chromium), so the R6 stand-in check (title text, truncation, hit-test, `:hover`) was used again.
+- `test/boring-mode.test.mjs` changes in `a6f9c315` were not run by this review. The merge gate's full suite covers them.
+- Phone (390×844): `a6f9c315` does not touch the phone header, and the phone drawer has no Boring breadcrumb. Not re-driven.
+- Lane ⋯ menu, palette, focus (m10/m11), sidebar marks, 10+ alerts, `?agent=` deep link, and Ctrl+J / Needs-you jumps: outside this change (one CSS rule on the breadcrumb). Their R4–R6 status carries over (m5 residual, m10, m11 and n6/n7 stay open as in R4).
+
+# Round 7b (delta: m14 fix, Squad crumb floor)
+
+**Setup.** Throwaway merge of `be850c90` onto origin/master `fa089f41` in the unit worktree (aborted afterwards). Vite on port 5468, `?demo`, the same in-memory teams fixture as R6/R7, and Chromium via `resolvePlaywright` + `findBrowser`. Every run launched, so there was no SKIP. Lane fixture: Art Direction renamed "Art Direction And Pixel Pipeline Long Lane Name". I tested four Squad name variants: long ("Extremely Long Squad Name For The Ellipsis Check"), short ("VS"), normal ("VibeSquad", the real default) and "Project A". Combos: 1280×720 dark and light (long, short, normal), 1280 dark with the Storybook tabs (long, short), 1920×1080 (dark long, light normal) and 3200×1800 @1.2 (dark long, dark normal). Pages: Usage, Desk lane, Art lane (Lead), Desk worker, Overview. Page errors were 0 in every run. I made no source edits. Shots are in `r7b/` (`<size><theme>-<variant>-<page>.png`).
+
+**Verdict at `be850c90`: FAIL 0/1/0.** m14 is fixed, but the new floor adds a blank gap after every normal-length Squad name, at every size (M15).
+
+| Item | Status | Evidence |
+|---|---|---|
+| **m14** Long Squad + long lane: Squad collapses to "E…" | **Fixed** | 720 dark and light, Art lane: "Extremely Lo… › Art Direction And Pixel Pipeline Lo… › Lead". The Squad crumb is 130 px and the lane 298 px (`r7b/720d-long-artlane.png`, `720l-long-artlane.png`). With the Storybook tabs it reads "Extremely Lo… › Art Direction A… › Lead" (130 / 143 px). 1080 and 4K: both crumbs show in full. |
+| **m13** Desk worker | Holds | "Extremely Long Squad Name For The Ellipsis … › Desk › Worker" at 720 dark and light. "Desk" is 49 px and not truncated. With the Storybook tabs: "Extremely Long Squad N… › Desk › Worker" (`r7b/720d-long-worker.png`). |
+| Short "VS" | No ellipsis, 6 px gap | "VS" is 31 px with no ellipsis. The segment floors at 36.5 px (3ch), so 6 px of blank space sits before "›" (`r7b/720d-short-worker.png`). Alone this would be a nit; see M15. |
+| Tooltips / hit-test | Hold | `title` equals the full label on every truncated crumb. `:hover` is true for the Squad and lane crumbs in every combo. |
+| Topbar | Holds | 48 px (53 px on lane chat, as in R6/R7). Doc overflow 0, no nav clip, 0 overlaps with actions, switcher or tabs. |
+
+## Findings
+
+- **M15 (major) · Normal-length Squad names get a 15–39 px blank gap before "›" on every page with ancestors, at every size.** The delta introduced this.
+  - **Job hurt:** job 1/3 (orient). The main breadcrumb looks broken on the default path. At 4K the owner's own Squad reads "VibeSquad␣␣␣␣ › Desk › Worker", with a 23 px gap (`r7b/4kd-norm-worker.png`). The same gap shows at 1080 light and 720 dark and light (`1080l-norm-worker.png`, `720l-norm-worker.png`). Measured gaps at 1280: VibeSquad 23, Project A 39, IRL Flipper 36, SerbiseNow 21, Squadz Meet 15, VS 6 px. Long names have no gap.
+  - **Cause:** `src/BoringAde.tsx:1359` sets `--crumb-w` to `label.length + 1` ch. In Plus Jakarta Sans at 17 px, 1ch (the "0" glyph) is 12.17 px, wider than an average letter, so the cap overshoots the real label width for any name shorter than about 11 characters. `src/boring.css:1669` applies that `min-width` even when nothing is squeezed, so the segment is always wider than its button.
+  - **Fix (verified by injection at 1280):** set `--crumb-w` from the button's measured width, i.e. `${btn.scrollWidth}px` (a ref plus a layout effect keyed on the label, or canvas `measureText` plus 8 px padding). With that change, every name above has 0 gap, and the long name is unchanged: 130 px "Extremely Lo…", lane 298 px. Update the test regex at `test/boring-mode.test.mjs`.
+  - **Files:** `src/BoringAde.tsx`, `test/boring-mode.test.mjs`. **Effort:** XS–S.
+
+# Round 7c (delta: M15 fix, measured Squad crumb floor)
+
+**Setup.** Throwaway merge of `d0e7732b` onto origin/master `fa089f41` in the unit worktree, aborted afterwards. Vite on port 5468, `?demo`, the same teams fixture and r7b drivers, and Chromium via `resolvePlaywright` + `findBrowser`. Every run launched (no SKIP), and page errors were 0 in every run. The merge **conflicts** in `src/BoringAde.tsx` on the crumb `<button>` line: master added `title={c.label}` and the branch added `ref`. For the review I resolved it by keeping both. The touched tests (`boring-mode`, `bor-b14b-overview`, `desk-nav-history`) pass 184/0 on that tree. Shots are in `r7c/`.
+
+**Verdict at `d0e7732b`: PASS 0/0/0.** M15 is fixed.
+
+| Item | Status | Evidence |
+|---|---|---|
+| **M15** Blank gap after normal Squad names | **Fixed** | 1280×720 dark and light. Seven names (VS, VibeSquad, Project A, Squadz Meet, SerbiseNow, IRL Flipper, the long name) on the Usage, Art lane and Desk worker pages. The worst segment-minus-button gap is 1 px, from rounding, where r7b measured 6–39 px. `--crumb-w` equals the measured width: VibeSquad 99, Project A 83, VS 31 px. The lane crumb gets the freed space back: Art lane is 329 px next to VibeSquad (306 in r7b). Shots: `1280d-VibeSquad-worker.png`, `1280l-VibeSquad-artlane.png`, `1280d-VS-artlane.png`. |
+| **m14** Long Squad + long lane | Holds | 720 dark and light: "Extremely Lo… › Art Direction And Pixel Pipeline Lo… › Lead", 130 / 298 px, the same as r7b (`720d-long-artlane.png`, `720l-long-artlane.png`). |
+| **m13** Desk worker | Holds | "Extremely Long Squad Name For The Ellipsis … › Desk › Worker". "Desk" is 49 px with no ellipsis (`720d-long-worker.png`). |
+| 1080 / 4K@1.2 | Hold | VibeSquad is 99 px with a 99 px floor and no gap at 1080 light and 3200×1800 @1.2 dark (`1080l-norm-worker.png`, `4kd-norm-worker.png`). The long name shows in full at 1080 dark and 4K light. |
+| Squad switch in-session | Clean | VibeSquad → long Squad → VS → VibeSquad → long → VibeSquad, on both Overview and lane pages. On the first painted frame after each click, the segment width equals the button width and `--crumb-w` belongs to the new name, so there is no stale floor (`switch-*.png`). |
+| Theme toggle | Clean | Dark ↔ light in-session: widths and `--crumb-w` are unchanged, with no gap (`toggle-*.png`). |
+| Tooltips / topbar | Hold | `title` equals the label, and `:hover` is true for the Squad and lane crumbs. Topbar height is 48 px (53 px on lane chat). Doc overflow 0, no nav clip, 0 overlaps. |
+
+**Merge note (not a UX finding):** the branch needs the conflict above resolved before merging. Keep both the master `title={c.label}` and the branch `ref={i === 0 ? firstCrumbRef : undefined}`.
