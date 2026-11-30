@@ -86,8 +86,15 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       return sendJson(res, 200, await host.sweepDoneWorkersReport({ apply: body?.apply === true }));
     }
     if (parts[0] === "spawn" && req.method === "POST") {
-      const { caller: _claimed, ...body } = (await readBody(req)) ?? {};
-      return sendJson(res, 201, { agent: await backend.createAgent({ ...body, ...as }) });
+      // idea-1214: every agent spawn lands here (RunnerBackend.createAgent in an agent process delegates to this route). The
+      // backend runs before("agent.create") in this server, then calls the runner with the bearer + the verified agent's
+      // headers, the only agent POST /agents the runner accepts. A body `caller` is never read; only the known keys pass.
+      const { config, initialPrompt, prompt, labels, env } = (await readBody(req)) ?? {};
+      const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+      for (const [k, v] of Object.entries({ config, labels, env })) if (v !== undefined && !isObj(v)) return sendJson(res, 400, { error: `spawn: ${k} must be an object` });
+      const spawnReq = { config, initialPrompt, prompt, labels, env };
+      for (const k of Object.keys(spawnReq)) if (spawnReq[k] === undefined) delete spawnReq[k];
+      return sendJson(res, 201, { agent: await backend.createAgent({ ...spawnReq, ...as }) });
     }
     if (parts[0] === "agents" && ID_RE.test(parts[1] ?? "")) {
       const id = parts[1];

@@ -1,6 +1,6 @@
 // idea-1046 (PLAN_INBOX_1125E block S): the agent spawn guard keys on what marks a Buddy or a digest, not on a role-name
 // prefix. Agents may spawn the R1 Pre-check role and its legacy names; no alias, case or spacing variant reaches a Buddy or
-// digest profile, and a digest label from an agent is a 403. Pure rule table + the runner's POST /agents (agent headers).
+// digest profile, and a digest label from an agent is a 403. Pure rule table + the runner's POST /agents (via the VS server: bearer + agent headers, idea-1214).
 import "./helpers/clean-env.mjs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -99,7 +99,7 @@ test("idea-1046: a digest label from an agent is 403 (never silently stripped in
   }
 });
 
-test("idea-1046: runner POST /agents with agent headers: Pre-check / Scout - Flash 201, Buddy/digest spellings 403", async () => {
+test("idea-1046: runner POST /agents with agent headers (via the VS server, idea-1214): Pre-check / Scout - Flash 201, Buddy/digest spellings 403", async () => {
   const dir = path.join(mkdtempSync(path.join(os.tmpdir(), "vs-1046-")), "agents");
   dirs.push(path.dirname(dir));
   const adapter = {
@@ -118,17 +118,31 @@ test("idea-1046: runner POST /agents with agent headers: Pre-check / Scout - Fla
   ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
   const srv = createRunnerServer(runner, { token: "adm", hash: "h", onShutdown: () => {} });
   const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
-  const spawn = async (who, meta) => {
+  // idea-1214: the VS server forwards agent spawns with admin bearer + agent headers; agent headers alone ({ via: false }) are 403 at the boundary.
+  const spawn = async (who, meta, { via = true } = {}) => {
     const r = await fetch(`http://127.0.0.1:${port}/agents`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-vs-agent-id": who, "x-vs-agent-token": runner.tokensById.get(who) },
+      headers: {
+        "content-type": "application/json",
+        ...(via ? { authorization: "Bearer adm" } : {}),
+        "x-vs-agent-id": who,
+        "x-vs-agent-token": runner.tokensById.get(who),
+      },
       body: JSON.stringify({ provider: "claude", cwd: process.cwd(), meta }),
     });
     const text = await r.text();
     let body = null; try { body = JSON.parse(text); } catch { /* empty */ }
     return { status: r.status, body, text };
   };
+  const assertGuard403 = (r, msg) => {
+    assert.equal(r.status, 403, `${msg}: ${r.text}`);
+    assert.doesNotMatch(r.body?.error ?? "", /spawn via the VS server/, `${msg}: refused by the digest/Buddy guard, not the route boundary`);
+  };
   try {
+    const direct = await spawn(ids.lead, { profile: "Pre-check", labels: { profile: "Pre-check" } }, { via: false });
+    assert.equal(direct.status, 403, `agent-only POST /agents: ${direct.text}`);
+    assert.match(direct.body?.error ?? "", /spawn via the VS server/);
+
     for (const who of [ids.lead, ids.worker]) {
       for (const profile of ["Pre-check", "Scout - Flash"]) {
         const r = await spawn(who, { profile, labels: { profile } });
@@ -140,13 +154,13 @@ test("idea-1046: runner POST /agents with agent headers: Pre-check / Scout - Fla
         assert.equal(isDigestMeta(meta), false);
       }
       for (const profile of ["Brainstorm", "brainstorm - claude", "Buddy", "RiffBot", "Pre-check - Flash", "pre-check-flash", "Fast"]) {
-        assert.equal((await spawn(who, { profile })).status, 403, `${who} ${profile}`);
-        assert.equal((await spawn(who, { labels: { profile } })).status, 403, `${who} labels.profile ${profile}`);
+        assertGuard403(await spawn(who, { profile }), `${who} ${profile}`);
+        assertGuard403(await spawn(who, { labels: { profile } }), `${who} labels.profile ${profile}`);
       }
-      assert.equal((await spawn(who, { role: "brainstorm" })).status, 403, "role brainstorm");
-      assert.equal((await spawn(who, { profile: "Pre-check", labels: { digestFor: ids.worker } })).status, 403, "digestFor");
+      assertGuard403(await spawn(who, { role: "brainstorm" }), "role brainstorm");
+      assertGuard403(await spawn(who, { profile: "Pre-check", labels: { digestFor: ids.worker } }), "digestFor");
     }
-    assert.equal((await spawn(ids.buddy, { profile: "Brainstorm - Gemini" })).status, 403, "a Buddy may not spawn a Buddy either");
+    assertGuard403(await spawn(ids.buddy, { profile: "Brainstorm - Gemini" }), "a Buddy may not spawn a Buddy either");
   } finally {
     await new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
     runner.shutdown();
@@ -164,8 +178,9 @@ async function agentSpawnHarness() {
   ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
   const srv = createRunnerServer(runner, { token: "adm", hash: "h", onShutdown: () => {} });
   const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
+  // idea-1214: via-server agent spawn = admin bearer + agent headers.
   const spawn = async (who, meta) => {
-    const r = await fetch(`http://127.0.0.1:${port}/agents`, { method: "POST", headers: { "content-type": "application/json", "x-vs-agent-id": who, "x-vs-agent-token": runner.tokensById.get(who) }, body: JSON.stringify({ provider: "claude", cwd: process.cwd(), meta }) });
+    const r = await fetch(`http://127.0.0.1:${port}/agents`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer adm", "x-vs-agent-id": who, "x-vs-agent-token": runner.tokensById.get(who) }, body: JSON.stringify({ provider: "claude", cwd: process.cwd(), meta }) });
     const text = await r.text();
     let body = null; try { body = JSON.parse(text); } catch { /* empty */ }
     return { status: r.status, body, text };
@@ -215,6 +230,7 @@ test("idea-1046 (b): a spawn that sets labels.digestFor, or uses the exact DIGES
       for (const meta of refused) {
         const r = await h.spawn(who, meta);
         assert.equal(r.status, 403, `${who} ${JSON.stringify(meta)}: ${r.text}`);
+        assert.doesNotMatch(r.body?.error ?? "", /spawn via the VS server/, `${who} ${JSON.stringify(meta)}: refused by the digest guard, not the route boundary`);
       }
     }
   } finally { await h.stop(); }

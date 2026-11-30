@@ -8,9 +8,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
-import { RunnerClient, RunnerHttpError, readDiscovery, runnerHome } from "./runner-client.mjs";
+import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
 import { HOOK_ONLY_SPAWN_LABELS, protectedMetaIn } from "../../runner/runner.mjs";
-import { isForbiddenRealHome } from "../test-guard.mjs";
+import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { pidAlive } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
@@ -73,6 +73,50 @@ const asCaller = (opts) => (opts && "caller" in opts ? { caller: opts.caller } :
 // Non-enumerable key on a created agent carrying per-await createAgent timing (ms, in order) so the caller's
 // `spawn-timing` metric can print createAgent sub-parts (docs/PLAN_WORKAROUND_FOLLOWUPS.md F1b). Object spread drops it.
 export const SPAWN_TIMING = Symbol("spawn-timing");
+
+/** idea-1214: how long an agent waits on the VS server's spawn (hook + runner create + roster read). Hooks can be slow. */
+export const VS_SERVER_SPAWN_TIMEOUT_MS = 180_000;
+const VS_SERVER_SPAWN_ROUTE = "/__vibesquad/runner/spawn";
+
+/**
+ * idea-1214: an agent process's spawn, sent to the VS server (POST /__vibesquad/runner/spawn) as that agent. The server
+ * verifies the agent, runs before("agent.create") itself and asks the runner with its bearer + the agent's headers; the
+ * runner refuses an agent-only POST /agents. Fails closed: no answer is an error naming the VS server, never a local spawn.
+ * Returns the created agent (the route's `{ agent }`).
+ */
+export async function spawnViaVsServer(body, caller, { env = process.env, fetchImpl = fetch, timeoutMs = VS_SERVER_SPAWN_TIMEOUT_MS } = {}) {
+  const id = String(caller?.id ?? "").trim();
+  const token = String(caller?.token ?? "").trim();
+  if (!id || !token) throw new RunnerHttpError(403, `403: agent token invalid for ${id || "(no VS_AGENT_ID)"} (an agent spawn needs both VS_AGENT_ID and VS_AGENT_TOKEN; nothing was sent)`);
+  // Under a test runner the process env (an agent shell's VIBESQUAD_PORT) and the default port both name the developer's live
+  // server: a test must pass its own port in an explicit env, else this fails closed and sends nothing.
+  const testRun = underTestRunner();
+  const portVar = String((testRun && env === process.env ? "" : env?.VIBESQUAD_PORT) || (testRun ? "" : process.env.VIBESQUAD_PORT) || "").trim();
+  const url = `http://127.0.0.1:${portVar || 4180}${VS_SERVER_SPAWN_ROUTE}`;
+  const down = (why) => Object.assign(new RunnerHttpError(503, `VS server unreachable at ${url} (${why}): an agent spawns only through the VibeSquad server; nothing was spawned. Start or restart VibeSquad, then retry.`), { code: "VS_SERVER_DOWN", unreachable: true });
+  if (!portVar && testRun) throw down("no explicit VIBESQUAD_PORT under a test runner");
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vs-agent-id": id, "x-vs-agent-token": token },
+      body: JSON.stringify(body ?? {}),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+    if (timedOut) {
+      throw Object.assign(new RunnerHttpError(504, `VS server did not answer the spawn in ${Math.round(timeoutMs / 1000)}s (${url}): the spawn may still land; check vs who before retrying.`), { code: "VS_SERVER_TIMEOUT" });
+    }
+    throw down(e?.cause?.code || e?.message || "connection failed");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new RunnerHttpError(res.status, `${res.status}: VS server spawn refused: ${data?.error ?? `server answered ${res.status}`}`);
+  const agent = data?.agent;
+  if (!agent || typeof agent !== "object" || !agent.id) throw new RunnerHttpError(502, `VS server spawn answered without an agent (${url})`);
+  return agent;
+}
 
 const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 
@@ -948,7 +992,8 @@ export class RunnerBackend {
    * watcher), unless the caller injected its own `buildPrefix` (tests) or passed `hooks: false`. startRunnerLifecycle() attaches
    * the server's watcher-enabled host with attachHooks().
    */
-  constructor({ client = new RunnerClient(), buildPrefix = injectedPrefix, whosHere = refreshWhosHere, rootDir = REPO_ROOT, hooks } = {}) {
+  constructor({ client = new RunnerClient(), buildPrefix = injectedPrefix, whosHere = refreshWhosHere, rootDir = REPO_ROOT, hooks, spawnViaServer = spawnViaVsServer } = {}) {
+    Object.defineProperty(this, "spawnViaServer", { value: spawnViaServer });
     const hooksOff = hooks === false || (hooks === undefined && buildPrefix !== injectedPrefix);
     Object.defineProperty(this, "hooksState", { value: { host: hooks && hooks !== true ? hooks : null, pending: null, off: hooksOff } });
     Object.defineProperty(this, "rc", { value: client });
@@ -977,8 +1022,28 @@ export class RunnerBackend {
     return this.rc.verifyAgent(caller);
   }
 
+  /**
+   * idea-1214: the agent this process runs as, or null for the VS server / the owner's shell. Any agent identity in the
+   * process env wins (an agent shell is never admin, X1d); else this client's own default caller.
+   */
+  selfAgentCaller() {
+    const own = this.rc?.caller !== undefined ? this.rc.caller : this.rc?.env ? agentCallerFromEnv(this.rc.env) : null;
+    // Under a test runner the process env is the shell the tests were started from (often an agent's): a test's injected
+    // client decides, so a fake client is never bypassed into a live spawn. A real client still reads process.env by default.
+    return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
+  }
+
   async createAgent({ config = {}, initialPrompt, prompt, labels = {}, env = {}, caller } = {}) {
-    const as = caller !== undefined ? { caller } : {};
+    // idea-1214: in an agent process (MCP sidecar, vs CLI in an agent shell) the spawn goes to the VS server, which runs the
+    // hook below itself and is the only agent spawn the runner accepts. Never the runner directly, never a local fallback.
+    const self = this.selfAgentCaller();
+    if (self) {
+      const body = { config, ...(initialPrompt ? { initialPrompt } : {}), ...(prompt ? { prompt } : {}), labels, env };
+      return this.spawnViaServer(body, caller || self, { env: this.rc?.env ?? {} });
+    }
+    // The VS server spawning for a verified agent (runner-api POST /spawn): it runs the hook here, so it tells the runner
+    // with its bearer + the agent's headers (the runner still applies the agent's spawn scope, spawnMetaForAgent).
+    const as = caller ? { caller: { ...caller, viaServer: true } } : caller !== undefined ? { caller } : {};
     // Per-await spawn timing (docs/PLAN_WORKAROUND_FOLLOWUPS.md F1b): ms since the previous await, so a slow step
     // shows up in the caller's `spawn-timing` metric as createAgent sub-parts. Each mark runs in a finally so a
     // throw mid-spawn keeps the partial timing; it is attached to the returned agent under SPAWN_TIMING (non-
@@ -995,6 +1060,7 @@ export class RunnerBackend {
       config = { ...config };
       // idea-1205: vs.route is the spawn hook's own record of the route it took (HOOK_ONLY_SPAWN_LABELS); a caller's value
       // (any path: MCP, vs CLI, UI, a respawn or successor copying old labels) is dropped here, before the hook stamps its own.
+      // idea-1214: so is vs.spawn-configured (set below only when the hook ran), or enforceProfileAfterSpawn would skip its backstop.
       if (HOOK_ONLY_SPAWN_LABELS.some((k) => k in labels)) {
         labels = { ...labels };
         for (const k of HOOK_ONLY_SPAWN_LABELS) delete labels[k];

@@ -138,12 +138,14 @@ export const PROTECTED_META_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pro
 // isReviewerAgent (role=) and the usage fold (family=); no agent may rewrite it after spawn.
 export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route'];
 /**
- * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: the hook runs in-process
- * in RunnerBackend.createAgent, which also runs in an agent's MCP sidecar / vs CLI and reaches this runner with that agent's
- * token, so the runner cannot tell the hook's value from a forged one. createAgent drops any caller-supplied value BEFORE the
- * hook runs instead (server/backend/runner-backend.mjs), and the meta patch 403 above keeps it from being rewritten later.
+ * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
+ * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
+ * and the hook's own value must survive. RunnerBackend.createAgent drops any caller-supplied value BEFORE the hook runs
+ * (server/backend/runner-backend.mjs), and the meta patch 403 above keeps vs.route from being rewritten later.
+ * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
+ * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = ['vs.route'];
+export const HOOK_ONLY_SPAWN_LABELS = ['vs.route', 'vs.spawn-configured'];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.

@@ -7,6 +7,9 @@
 //   agent: `x-vs-agent-id` + `x-vs-agent-token` (the per-agent token the runner minted into that agent's env). Verified
 //          against runner memory (GET /verify-agent tells the VS server who is calling); scoped per route (see agentMay).
 //          A request that carries `x-vs-agent-id` without a matching token is 403 whatever else it carries.
+//   via server (idea-1214): valid agent headers AND the admin bearer on one request. Only POST /agents reads it: the VS server
+//          ran the before("agent.create") hook itself and spawns for that verified agent (still scoped by spawnMetaForAgent).
+//          An agent-only POST /agents is 403 "spawn via the VS server". Every other route keeps the agent scope (agentMay).
 // Discovery for VS: <home>/runner.json = { port, pid, startedAt }.
 import { startLoopLagMonitor, loopLagStats } from './loop-lag.mjs';
 import http from 'node:http';
@@ -247,6 +250,12 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       if (parts[0] !== 'agents') return json(res, 404, { error: 'not found' });
       if (parts.length === 1) {
         if (req.method === 'POST') {
+          // idea-1214: an agent spawns only through the VS server, which runs the spawn hook (prompt layering, spawn guard, route,
+          // quota/cap refusal) and then calls here with the admin bearer + that agent's headers. Agent headers alone would skip
+          // the hook entirely (a curl with VS_AGENT_ID/VS_AGENT_TOKEN), so they are refused before the body is read.
+          if (isAgent && !(token && tokenMatches(req.headers.authorization, token))) {
+            return forbid(res, `${caller.id}: spawn via the VS server (POST /__vibesquad/runner/spawn); the runner refuses an agent-only POST /agents`);
+          }
           const b = await readBody(req);
           // An agent spawn gets the caller's team + parent stamped and its role checked (never silently downgraded): see spawnMetaForAgent.
           if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
