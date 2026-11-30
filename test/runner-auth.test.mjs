@@ -298,7 +298,7 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
     const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
     const patches = [{ role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead - Claude" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
       { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
-      { labels: { "vs.route": "stakes=normal role=implement why=default" } }]; // idea-1205
+      { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }]; // idea-1205, idea-1381
     for (const patch of patches) {
       const r = await s.call(s.as(ids.overlord), "POST", `/agents/${child}/meta`, patch);
       assert.equal(r.status, 403, `${JSON.stringify(patch)} → ${r.status}`);
@@ -310,6 +310,8 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
     assert.equal(protectedMetaIn({ title: "t", labels: { job: "x" } }), null);
     assert.deepEqual(protectedMetaIn({ role: "lead", labels: { digestFor: "a", job: "x" } }), ["role", "labels.digestFor"]);
     assert.deepEqual(protectedMetaIn({ labels: { "vs.route": "role=implement", job: "x" } }), ["labels.vs.route"]); // idea-1205
+    assert.deepEqual(protectedMetaIn({ labels: { "vs.spawn-configured": "1", job: "x" } }), ["labels.vs.spawn-configured"]); // idea-1381
+    assert.deepEqual(protectedMetaIn({ labels: { "vs.spawn-configured": "" } }), ["labels.vs.spawn-configured"], "clearing it is a write too");
   } finally { await s.stop(); }
 });
 
@@ -1102,6 +1104,26 @@ test("idea-1214 #8: spawnViaVsServer: agent headers only, the spawn route, a tim
   await assert.rejects(() => spawnViaVsServer({}, { id: "rn-a", token: "t" }, { env: { VIBESQUAD_PORT: "4999" }, fetchImpl: empty }), (e) => e.status === 502);
 });
 
+test("idea-1381 L2: spawnViaVsServer accepts only a 1-5 digit VIBESQUAD_PORT in 1-65535; anything else is a 503 that sends nothing (no default-port fallback)", async () => {
+  const calls = [];
+  const ok = async (url, init) => { calls.push({ url, init }); return { ok: true, status: 201, json: async () => ({ agent: { id: "rn-new" } }) }; };
+  const bad = ["4180@evil.example", "4180/x?", "evil.example", "99999", "65536", "0", "00000", "-1", "+80", "0x10", "1e3", "80.0", "123456", "4 180", "４１８０", "8\u00000", "80\n1", "1:2", "[::1]"];
+  for (const port of bad) {
+    await assert.rejects(
+      () => spawnViaVsServer({}, { id: "rn-a", token: "t" }, { env: { VIBESQUAD_PORT: port }, fetchImpl: ok }),
+      (e) => e instanceof RunnerHttpError && e.status === 503 && e.code === "VS_SERVER_DOWN" && /not a port number/.test(e.message) && /\(invalid port\)/.test(e.message),
+      `VIBESQUAD_PORT=${JSON.stringify(port)} must fail closed`,
+    );
+  }
+  assert.equal(calls.length, 0, "a bad port never sends the agent token anywhere");
+  // A value that trims to a valid port is fine (env vars often carry stray whitespace); edges and leading zeros normalise.
+  for (const [port, want] of [["1", 1], ["65535", 65535], [" 4999 ", 4999], ["08080", 8080]]) {
+    await spawnViaVsServer({}, { id: "rn-a", token: "t" }, { env: { VIBESQUAD_PORT: port }, fetchImpl: ok });
+    assert.equal(calls.at(-1).url, `http://127.0.0.1:${want}/__vibesquad/runner/spawn`);
+  }
+  assert.equal(calls.length, 4);
+});
+
 test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in createAgent (hooks off, failed hook, admin or forwarded agent), so enforceProfileAfterSpawn keeps its backstop; a hook that ran sets it", async () => {
   const s = await squad();
   try {
@@ -1127,6 +1149,38 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const fw = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "fw" }, labels: { job: "k", "vs.spawn-configured": "1" }, caller: worker });
     assert.equal(s.runner.status(fw.id).meta.labels["vs.spawn-configured"], undefined);
     assert.equal(s.runner.status(fw.id).meta.labels["vs.parent"], s.ids.worker);
+  } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+});
+
+test("idea-1381 L1: vs.spawn-configured is protected after spawn: an agent meta patch is 403 (backend and runner), the hook's stamp survives, admin writes still land", async () => {
+  const s = await squad();
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    process.env.VIBESQUAD_HOME = tmp();
+    const rc = new RunnerClient({ home, env: {} });
+    const mk = (hooks) => new RunnerBackend({ client: rc, hooks, buildPrefix: async () => "", whosHere: async () => {} });
+    const lead = { id: s.ids.lead, token: s.runner.tokensById.get(s.ids.lead) };
+    // The hook-less spawn has no stamp; the lead (its parent) tries to forge one afterwards.
+    const plain = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "p" }, labels: { job: "j" }, caller: lead });
+    assert.equal(s.runner.status(plain.id).meta.labels["vs.spawn-configured"], undefined);
+    const backend = mk(false);
+    await assert.rejects(() => backend.updateAgent(plain.id, { labels: { "vs.spawn-configured": "1" } }, { caller: lead }), (e) => e instanceof RunnerHttpError && e.status === 403 && /vs\.spawn-configured/.test(e.message));
+    const direct = await s.call(s.as(s.ids.lead), "POST", `/agents/${plain.id}/meta`, { labels: { "vs.spawn-configured": "1" } });
+    assert.equal(direct.status, 403);
+    // Riding along with an allowed label does not slip it through, and the allowed label is not half-applied.
+    await assert.rejects(() => backend.updateAgent(plain.id, { labels: { job: "k", "vs.spawn-configured": "1" } }, { caller: lead }), (e) => e.status === 403);
+    assert.equal(s.runner.status(plain.id).meta.labels["vs.spawn-configured"], undefined, "still unset after the refused patches");
+    assert.equal(s.runner.status(plain.id).meta.labels.job, "j");
+    // A hook that ran stamps it on an agent spawn, and an agent cannot clear it either.
+    const passThrough = { before: async (_n, { request }) => request };
+    const ran = await mk(passThrough).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "r" }, labels: { job: "j" }, caller: lead });
+    assert.equal(s.runner.status(ran.id).meta.labels["vs.spawn-configured"], "1", "the spawn path is unchanged (not a STRIPPED_SPAWN_LABEL)");
+    await assert.rejects(() => backend.updateAgent(ran.id, { labels: { "vs.spawn-configured": "" } }, { caller: lead }), (e) => e.status === 403);
+    assert.equal(s.runner.status(ran.id).meta.labels["vs.spawn-configured"], "1");
+    // Admin (the VS server: agent-duties setLabels full-label resend, token-watch) is unchanged.
+    await backend.updateAgent(plain.id, { labels: { job: "k", "vs.spawn-configured": "1" } });
+    assert.equal(s.runner.status(plain.id).meta.labels["vs.spawn-configured"], "1");
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
 });
 
