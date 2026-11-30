@@ -75,6 +75,15 @@ describe("rustRemapChildEnv (existing rustflags are preserved)", () => {
     assert.ok(parts.includes("--remap-path-prefix=C:\\Users\\Test User=/home"));
   });
 
+  test("RUSTFLAGS splits on any whitespace (tabs, newlines, spaces), matching cargo", () => {
+    const prefixes = hostPathPrefixes({ home: "/home/tester", repoRoots: [], platform: "linux" });
+    const r = rustRemapChildEnv({ RUSTFLAGS: "\t-C\ttarget-feature=+crt-static\n-C\r\nlink-arg=/X\t" }, prefixes, { platform: "linux" });
+    assert.equal(r.via, "CARGO_ENCODED_RUSTFLAGS");
+    const parts = r.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f");
+    assert.deepEqual(parts.slice(0, 4), ["-C", "target-feature=+crt-static", "-C", "link-arg=/X"]);
+    assert.deepEqual(parts.slice(4), r.flags);
+  });
+
   test("CARGO_ENCODED_RUSTFLAGS set: appended to it; RUSTFLAGS (ignored by cargo then) dropped; '' = no existing flags", () => {
     const prefixes = hostPathPrefixes({ home: "/home/tester", repoRoots: [], platform: "linux" });
     const r = rustRemapChildEnv({ CARGO_ENCODED_RUSTFLAGS: "-Ctarget-cpu=x86-64-v2\x1f-Cstrip=symbols", RUSTFLAGS: "-Cignored" }, prefixes, { platform: "linux" });
@@ -117,11 +126,35 @@ describe("hostPathHits (post-build fail-closed scan)", () => {
     assert.doesNotMatch(JSON.stringify(hits), /tester/i);
     assert.deepEqual(hostPathHits(Buffer.from("/cargo/registry/src/x.rs\0/rustup/x\0/vibesquad/src-tauri/src/main.rs"), winPrefixes()), {});
   });
+
+  test("idea-1240: scans UTF-16LE wide strings (even and odd byte offsets, case-insensitive, both slash styles)", () => {
+    const bin = Buffer.concat([
+      Buffer.from("C:\\Users\\TESTER\\projects\\VibeSquad\\src-tauri\\src\\main.rs\0", "utf16le"), // even offset
+      Buffer.from([0x01]), // shift to odd offset
+      Buffer.from("c:/users/tester/.cargo/registry/src/lib.rs\0", "utf16le"),
+    ]);
+    const hits = hostPathHits(bin, winPrefixes());
+    assert.deepEqual(hits, { home: 2, repo: 1, cargo: 1 });
+    assert.doesNotMatch(JSON.stringify(hits), /tester/i);
+  });
+
+  test("idea-1240: non-ASCII path segments match case-insensitively in both UTF-8 and UTF-16LE", () => {
+    const prefixes = hostPathPrefixes({ home: "C:\\Users\\Café", repoRoots: ["C:\\Users\\Café\\VibeSquad"], platform: "win32" });
+    const bin = Buffer.concat([
+      Buffer.from([0xff, 0xfe]), // non-UTF-8 noise around the UTF-8 path
+      Buffer.from("C:\\Users\\CAFÉ\\VibeSquad\\src\\main.rs\0", "utf8"),
+      Buffer.from([0x00]), // odd byte alignment for UTF-16LE
+      Buffer.from("c:/users/café/.cargo/registry/x.rs\0", "utf16le"),
+    ]);
+    const hits = hostPathHits(bin, prefixes);
+    assert.deepEqual(hits, { home: 2, repo: 1, cargo: 1 });
+    assert.doesNotMatch(JSON.stringify(hits), /caf[eé]/i);
+  });
 });
 
 test("build-desktop.mjs: remap goes only to the tauri build child (after --), scan runs before the copy to dist-desktop", () => {
   const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
-  assert.match(src, /const remap = rustRemapChildEnv\(tauriKeyEnv, remapPrefixes\);\nconst tauriEnv = remap\.env;/);
+  assert.match(src, /const remap = rustRemapChildEnv\(tauriKeyEnv, remapPrefixes\);\n\s*const tauriEnv = remap\.env;/);
   assert.match(src, /\[tauriCliJs, "build", "--bundles", "nsis", \.\.\.tauriConfigArgs, \.\.\.\(remap\.cargoArgs\.length \? \["--", \.\.\.remap\.cargoArgs\] : \[\]\)\]/);
   assert.equal(src.match(/env: tauriEnv\b/g)?.length, 1);
   assert.doesNotMatch(src, /env:\s*tauriKeyEnv/); // the un-remapped key env never reaches a child

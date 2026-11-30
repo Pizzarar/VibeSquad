@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
+import {
+  displayBuildPath,
+  formatCopiedInstallerLog,
+  formatPinnedCaLog,
+  formatSigningKeyLog,
+  isMainModule,
+  killTargetVibeSquadProcesses,
+  listTargetVibeSquadPids,
+  selectTargetVibeSquadPids,
+} from "../server/build-desktop.mjs";
 
 // Regression from bf4633ad: build-desktop's env snapshot is a plain object, so on win32 `env.PATH` missed the OS "Path"
 // key and children got Path (real) + PATH (";<cargo bin>"): `spawnSync cmd.exe ENOENT` at step 1/4.
@@ -73,5 +86,206 @@ describe("build-desktop child env PATH (win32 Path survives the updater-key deta
     const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
     assert.match(src, /const baseEnv = appendPathEntry\(inheritedEnv, cargoBin\);/);
     assert.doesNotMatch(src, /\bPATH:\s*`/);
+  });
+});
+
+describe("build-desktop.mjs path logging (idea-1240: no absolute host paths in logs)", () => {
+  test("displayBuildPath returns repo-relative path inside root and basename outside root (win32 + POSIX)", () => {
+    const winRoot = "C:\\Users\\tester\\projects\\VibeSquad";
+    assert.equal(displayBuildPath("C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\certs\\vibesquad-ca.crt", winRoot, { platform: "win32" }), "src-tauri/certs/vibesquad-ca.crt");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\projects\\VibeSquad\\dist-desktop\\VibeSquad-setup.exe", winRoot, { platform: "win32" }), "dist-desktop/VibeSquad-setup.exe");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\.tauri\\vibesquad-updater.key", winRoot, { platform: "win32" }), "vibesquad-updater.key");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\.vibesquad\\tls\\ca.crt", winRoot, { platform: "win32" }), "ca.crt");
+    assert.equal(displayBuildPath("D:\\keys\\vibesquad-updater.key", winRoot, { platform: "win32" }), "vibesquad-updater.key");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\projects\\VibeSquad-other\\file.txt", winRoot, { platform: "win32" }), "file.txt");
+
+    const posixRoot = "/home/tester/projects/VibeSquad";
+    assert.equal(displayBuildPath("/home/tester/projects/VibeSquad/dist-desktop/VibeSquad-setup.exe", posixRoot, { platform: "linux" }), "dist-desktop/VibeSquad-setup.exe");
+    assert.equal(displayBuildPath("/home/tester/.vibesquad/tls/ca.crt", posixRoot, { platform: "linux" }), "ca.crt");
+    assert.equal(displayBuildPath("", posixRoot, { platform: "linux" }), "");
+  });
+
+  test("build-desktop.mjs never logs raw absolute path variables (CA, signing key, installer)", () => {
+    const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
+    const logLines = src.split("\n").filter((l) => /console\.(log|warn|error)\(/.test(l));
+    assert.ok(logLines.length >= 10, "expected console.log lines in build-desktop.mjs");
+    for (const line of logLines) {
+      assert.doesNotMatch(
+        line,
+        /\$\{[^}]*(?:Path|Dir|Ca|Installer|Src|File|Exe|Root|homedir|tlsDir|(?<!\.)\b(?:join|resolve)\()[^}]*\}/,
+        `raw path expression logged: ${line.trim()}`,
+      );
+    }
+    assert.match(src, /console\.log\(formatPinnedCaLog\(srcCa, destCa\)\)/);
+    assert.match(src, /console\.log\(formatSigningKeyLog\(signingKeyPath\)\)/);
+    assert.match(src, /console\.log\(formatCopiedInstallerLog\(srcInstaller, destInstaller, sizeMb\)\)/);
+    assert.match(src, /Node's bundled npm not found at \$\{displayBuildPath\(npmSrc\)\}/);
+  });
+
+  test("log capture harness: emitted CA, signing-key, and installer copy log lines contain 0 absolute paths", () => {
+    const absPathRe = /(?:[A-Za-z]:[\\/]|\\\\|(?:^|\s)\/(?:home|Users|tmp|var|etc|opt|mnt)\b|tester)/i;
+    const winRoot = "C:\\Users\\tester\\projects\\VibeSquad";
+    const posixRoot = "/home/tester/projects/VibeSquad";
+    const captured = [];
+    const origLog = console.log;
+    console.log = (...args) => captured.push(args.join(" "));
+    try {
+      console.log(formatPinnedCaLog("C:\\Users\\tester\\.vibesquad\\tls\\ca.crt", `${winRoot}\\src-tauri\\certs\\vibesquad-ca.crt`, winRoot, { platform: "win32" }));
+      console.log(formatSigningKeyLog("C:\\Users\\tester\\.tauri\\vibesquad-updater.key", winRoot, { platform: "win32" }));
+      console.log(formatSigningKeyLog("D:\\vault\\vibesquad-updater.key", winRoot, { platform: "win32" }));
+      console.log(
+        formatCopiedInstallerLog(
+          `${winRoot}\\src-tauri\\target\\release\\bundle\\nsis\\VibeSquad_0.4.0_x64-setup.exe`,
+          `${winRoot}\\dist-desktop\\VibeSquad-setup.exe`,
+          "33.82",
+          winRoot,
+          { platform: "win32" },
+        ),
+      );
+      console.log(formatPinnedCaLog("/home/tester/.vibesquad/tls/ca.crt", `${posixRoot}/src-tauri/certs/vibesquad-ca.crt`, posixRoot, { platform: "linux" }));
+      console.log(formatSigningKeyLog("/home/tester/.tauri/vibesquad-updater.key", posixRoot, { platform: "linux" }));
+      console.log(
+        formatCopiedInstallerLog(
+          `${posixRoot}/src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe`,
+          `${posixRoot}/dist-desktop/VibeSquad-setup.exe`,
+          "33.82",
+          posixRoot,
+          { platform: "linux" },
+        ),
+      );
+    } finally {
+      console.log = origLog;
+    }
+    assert.equal(captured.length, 7);
+    const hits = captured.filter((line) => absPathRe.test(line));
+    assert.deepEqual(hits, []);
+    assert.equal(captured[0], "[build:desktop] 0/3 Synced pinned Root CA ca.crt -> src-tauri/certs/vibesquad-ca.crt");
+    assert.equal(captured[1], "[build:desktop] Using Tauri updater signing key vibesquad-updater.key");
+    assert.equal(captured[3], "[build:desktop] 4/4 Copied src-tauri/target/release/bundle/nsis/VibeSquad_0.4.0_x64-setup.exe -> dist-desktop/VibeSquad-setup.exe (33.82 MB)");
+  });
+
+  test("isMainModule: resolves symlinks/junctions so a symlinked invocation executes instead of exiting silently", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "vs-build-desktop-symlink-"));
+    try {
+      const repoRoot = join(import.meta.dirname, "..");
+      const realBuildDesktop = join(repoRoot, "server", "build-desktop.mjs");
+      const linkRepo = join(tmp, "repo-link");
+      symlinkSync(repoRoot, linkRepo, process.platform === "win32" ? "junction" : "dir");
+      const linkedBuildDesktop = join(linkRepo, "server", "build-desktop.mjs");
+      assert.equal(isMainModule(linkedBuildDesktop, pathToFileURL(realBuildDesktop).href), true);
+      assert.equal(isMainModule(join(repoRoot, "server", "secrets.mjs"), pathToFileURL(realBuildDesktop).href), false);
+      assert.equal(isMainModule(undefined, pathToFileURL(realBuildDesktop).href), false);
+
+      // Run a real child Node process via a symlinked directory path to confirm process.argv[1] matches import.meta.url
+      const realProbeDir = join(tmp, "real-probe");
+      const linkProbeDir = join(tmp, "link-probe");
+      mkdirSync(realProbeDir, { recursive: true });
+      const probePath = join(realProbeDir, "probe.mjs");
+      writeFileSync(
+        probePath,
+        `import { isMainModule } from ${JSON.stringify(pathToFileURL(realBuildDesktop).href)};\nconsole.log(JSON.stringify({ isMain: isMainModule(process.argv[1], import.meta.url) }));\n`,
+      );
+      symlinkSync(realProbeDir, linkProbeDir, process.platform === "win32" ? "junction" : "dir");
+      const out = execFileSync(process.execPath, [join(linkProbeDir, "probe.mjs")], { encoding: "utf8" }).trim();
+      assert.deepEqual(JSON.parse(out), { isMain: true });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("build-desktop.mjs scoped taskkill guard (idea-1245)", () => {
+  const TARGET = "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target";
+
+  test("selectTargetVibeSquadPids picks only executables strictly under this checkout's src-tauri/target", () => {
+    const procs = [
+      { ProcessId: 101, ExecutablePath: "C:\\Users\\tester\\AppData\\Local\\VibeSquad\\VibeSquad.exe" },
+      { ProcessId: 102, ExecutablePath: "C:\\Program Files\\VibeSquad\\VibeSquad.exe" },
+      { ProcessId: 103, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target-other\\VibeSquad.exe" },
+      { ProcessId: 104, ExecutablePath: "C:\\Users\\tester\\projects\\OtherCheckout\\src-tauri\\target\\release\\VibeSquad.exe" },
+      { ProcessId: 105, ExecutablePath: null },
+      { ProcessId: 201, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" },
+      { ProcessId: 202, ExecutablePath: "c:/users/tester/projects/vibesquad/src-tauri/target/debug/VibeSquad.exe" },
+      { ProcessId: 203, ExecutablePath: "\\\\?\\C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" },
+      { ProcessId: 201, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" }, // dup
+      { ProcessId: 0, ExecutablePath: "C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\target\\release\\VibeSquad.exe" },
+    ];
+    assert.deepEqual(selectTargetVibeSquadPids(procs, TARGET), [201, 202, 203]);
+    // bare drive root is refused so a misconfigured targetDir can never match everything on C:\
+    assert.deepEqual(selectTargetVibeSquadPids(procs, "C:\\"), []);
+  });
+
+  test("killTargetVibeSquadProcesses kills only target-dir PIDs via /PID (never /IM), and does nothing when none match", () => {
+    const calls = [];
+    const env = { PATH: "C:\\Windows" };
+    const run = (file, args, opts) => {
+      calls.push({ file, args, env: opts.env });
+      if (file === "powershell.exe") {
+        return JSON.stringify([
+          { ProcessId: 101, ExecutablePath: "C:\\Users\\tester\\AppData\\Local\\VibeSquad\\VibeSquad.exe" },
+          { ProcessId: 301, ExecutablePath: `${TARGET}\\release\\VibeSquad.exe` },
+        ]);
+      }
+      return "";
+    };
+    const killed = killTargetVibeSquadProcesses(TARGET, { env, run, platform: "win32" });
+    assert.deepEqual(killed, [301]);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].file, "powershell.exe");
+    assert.equal(calls[1].file, "taskkill");
+    assert.deepEqual(calls[1].args, ["/F", "/PID", "301"]);
+    assert.equal(calls[1].env, env);
+
+    // Installed-only process: no taskkill invoked at all
+    const installedOnlyCalls = [];
+    const installedKilled = killTargetVibeSquadProcesses(TARGET, {
+      env,
+      platform: "win32",
+      run: (file, args) => {
+        installedOnlyCalls.push({ file, args });
+        return JSON.stringify({ ProcessId: 101, ExecutablePath: "C:\\Users\\tester\\AppData\\Local\\VibeSquad\\VibeSquad.exe" }); // PS 5.1 single-object JSON
+      },
+    });
+    assert.deepEqual(installedKilled, []);
+    assert.equal(installedOnlyCalls.length, 1);
+    assert.equal(installedOnlyCalls[0].file, "powershell.exe");
+  });
+
+  test("listTargetVibeSquadPids handles PS 5.1 single-object JSON, empty/null output, errors, and non-win32", () => {
+    const single = listTargetVibeSquadPids(TARGET, {
+      platform: "win32",
+      run: () => JSON.stringify({ ProcessId: 404, ExecutablePath: `${TARGET}\\release\\VibeSquad.exe` }),
+    });
+    assert.deepEqual(single, [404]);
+    assert.deepEqual(listTargetVibeSquadPids(TARGET, { platform: "win32", run: () => "" }), []);
+    assert.deepEqual(listTargetVibeSquadPids(TARGET, { platform: "win32", run: () => "null" }), []);
+    assert.deepEqual(listTargetVibeSquadPids(TARGET, { platform: "win32", run: () => "not-json" }), []);
+    assert.deepEqual(
+      listTargetVibeSquadPids(TARGET, {
+        platform: "win32",
+        run: () => {
+          throw new Error("cim unavailable");
+        },
+      }),
+      [],
+    );
+    let ranOnLinux = false;
+    assert.deepEqual(
+      killTargetVibeSquadProcesses(TARGET, {
+        platform: "linux",
+        run: () => {
+          ranOnLinux = true;
+          return "";
+        },
+      }),
+      [],
+    );
+    assert.equal(ranOnLinux, false);
+  });
+
+  test("build-desktop.mjs never runs blanket taskkill /IM VibeSquad.exe", () => {
+    const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
+    assert.doesNotMatch(src, /"\/IM",\s*"VibeSquad\.exe"/);
+    assert.match(src, /killTargetVibeSquadProcesses\(targetDirs,\s*\{\s*env\s*\}\)/);
   });
 });

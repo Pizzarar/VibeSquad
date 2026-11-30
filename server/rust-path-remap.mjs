@@ -84,14 +84,13 @@ export function rustRemapChildEnv(env, prefixes, { platform = process.platform }
   const encoded = envEntry(env, "CARGO_ENCODED_RUSTFLAGS", win);
   const plain = envEntry(env, "RUSTFLAGS", win);
   if (encoded || plain) {
-    // Same splitting as cargo: encoded "" = no flags; RUSTFLAGS splits on spaces, empty pieces dropped.
+    // Same splitting as cargo: encoded "" = no flags; RUSTFLAGS splits on whitespace, empty pieces dropped.
     const existing = encoded
       ? encoded[1] === "" || encoded[1] == null
         ? []
         : String(encoded[1]).split("\x1f")
       : String(plain[1] ?? "")
-          .split(" ")
-          .map((s) => s.trim())
+          .split(/\s+/)
           .filter(Boolean);
     dropEnv(out, "CARGO_ENCODED_RUSTFLAGS", win);
     dropEnv(out, "RUSTFLAGS", win);
@@ -103,21 +102,32 @@ export function rustRemapChildEnv(env, prefixes, { platform = process.platform }
 }
 
 /**
- * Post-build guard: occurrences of each host prefix (both slash styles, case-insensitive) in a built binary. Returns
- * counts per role only, never the matched text, so the caller can fail the build without printing the username.
+ * Post-build guard: occurrences of each host prefix (both slash styles, case-insensitive, in both UTF-8 and UTF-16LE
+ * encodings) in a built binary. Returns counts per role only, never the matched text, so the caller can fail the build
+ * without printing the username.
  */
 export function hostPathHits(buf, prefixes) {
-  const hay = Buffer.from(buf).toString("latin1").toLowerCase();
+  const bin = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (!bin.length || !prefixes?.length) return {};
+  // Decode haystack and needle in the same encoding before case-folding so non-ASCII UTF-8 bytes are not mangled
+  // (latin1 .toLowerCase() turns UTF-8 lead byte 0xC3 into 0xE3). Scan both even and odd UTF-16LE alignments.
+  const haystacks = [
+    bin.toString("utf8").toLowerCase(),
+    bin.toString("utf16le").toLowerCase(),
+    bin.length > 1 ? bin.subarray(1).toString("utf16le").toLowerCase() : "",
+  ].filter(Boolean);
   const hits = {};
   const needles = new Set();
   for (const { role, from } of prefixes) {
     if (from.startsWith("\\\\?\\")) continue; // contains the plain form, which is scanned already
     for (const form of [from, from.replace(/\\/g, "/")]) {
-      const needle = Buffer.from(form.toLowerCase(), "utf8").toString("latin1");
+      const needle = form.toLowerCase();
       if (!needle || needles.has(needle)) continue;
       needles.add(needle);
       let n = 0;
-      for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + needle.length)) n++;
+      for (const hay of haystacks) {
+        for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + needle.length)) n++;
+      }
       if (n) hits[role] = (hits[role] ?? 0) + n;
     }
   }
