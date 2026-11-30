@@ -154,7 +154,7 @@ describe("hostPathHits (post-build fail-closed scan)", () => {
 
 test("build-desktop.mjs: remap goes only to the tauri build child (after --), scan runs before the copy to dist-desktop", () => {
   const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
-  assert.match(src, /const remap = rustRemapChildEnv\(tauriKeyEnv, remapPrefixes\);\nconst tauriEnv = remap\.env;/);
+  assert.match(src, /const remap = rustRemapChildEnv\(tauriKeyEnv, remapPrefixes\);\n\s*const tauriEnv = remap\.env;/);
   assert.match(src, /\[tauriCliJs, "build", "--bundles", "nsis", \.\.\.tauriConfigArgs, \.\.\.\(remap\.cargoArgs\.length \? \["--", \.\.\.remap\.cargoArgs\] : \[\]\)\]/);
   assert.equal(src.match(/env: tauriEnv\b/g)?.length, 1);
   assert.doesNotMatch(src, /env:\s*tauriKeyEnv/); // the un-remapped key env never reaches a child

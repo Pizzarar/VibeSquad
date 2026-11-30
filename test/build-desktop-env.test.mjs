@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { appendPathEntry, detachUpdaterKeyPassword, updaterKeyChildEnvs, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
+import { displayBuildPath } from "../server/build-desktop.mjs";
 
 // Regression from bf4633ad: build-desktop's env snapshot is a plain object, so on win32 `env.PATH` missed the OS "Path"
 // key and children got Path (real) + PATH (";<cargo bin>"): `spawnSync cmd.exe ENOENT` at step 1/4.
@@ -73,5 +74,36 @@ describe("build-desktop child env PATH (win32 Path survives the updater-key deta
     const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
     assert.match(src, /const baseEnv = appendPathEntry\(inheritedEnv, cargoBin\);/);
     assert.doesNotMatch(src, /\bPATH:\s*`/);
+  });
+});
+
+describe("build-desktop.mjs path logging (idea-1240: no absolute host paths in logs)", () => {
+  test("displayBuildPath returns repo-relative path inside root and basename outside root (win32 + POSIX)", () => {
+    const winRoot = "C:\\Users\\tester\\projects\\VibeSquad";
+    assert.equal(displayBuildPath("C:\\Users\\tester\\projects\\VibeSquad\\src-tauri\\certs\\vibesquad-ca.crt", winRoot, { platform: "win32" }), "src-tauri/certs/vibesquad-ca.crt");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\projects\\VibeSquad\\dist-desktop\\VibeSquad-setup.exe", winRoot, { platform: "win32" }), "dist-desktop/VibeSquad-setup.exe");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\.tauri\\vibesquad-updater.key", winRoot, { platform: "win32" }), "vibesquad-updater.key");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\.vibesquad\\tls\\ca.crt", winRoot, { platform: "win32" }), "ca.crt");
+    assert.equal(displayBuildPath("D:\\keys\\vibesquad-updater.key", winRoot, { platform: "win32" }), "vibesquad-updater.key");
+    assert.equal(displayBuildPath("C:\\Users\\tester\\projects\\VibeSquad-other\\file.txt", winRoot, { platform: "win32" }), "file.txt");
+
+    const posixRoot = "/home/tester/projects/VibeSquad";
+    assert.equal(displayBuildPath("/home/tester/projects/VibeSquad/dist-desktop/VibeSquad-setup.exe", posixRoot, { platform: "linux" }), "dist-desktop/VibeSquad-setup.exe");
+    assert.equal(displayBuildPath("/home/tester/.vibesquad/tls/ca.crt", posixRoot, { platform: "linux" }), "ca.crt");
+    assert.equal(displayBuildPath("", posixRoot, { platform: "linux" }), "");
+  });
+
+  test("build-desktop.mjs never logs raw absolute path variables (CA, signing key, installer)", () => {
+    const src = readFileSync(join(import.meta.dirname, "..", "server", "build-desktop.mjs"), "utf8");
+    const logLines = src.split("\n").filter((l) => /console\.(log|warn|error)\(/.test(l));
+    assert.ok(logLines.length >= 10, "expected console.log lines in build-desktop.mjs");
+    for (const line of logLines) {
+      assert.doesNotMatch(line, /\$\{(srcCa|destCa|signingKeyPath|srcInstaller|destInstaller|nsisDir|rootDir|certsDir|runtimeDir|distDesktopDir)\}/, `raw path logged: ${line.trim()}`);
+    }
+    assert.match(src, /displayBuildPath\(srcCa\)/);
+    assert.match(src, /displayBuildPath\(destCa\)/);
+    assert.match(src, /displayBuildPath\(signingKeyPath\)/);
+    assert.match(src, /displayBuildPath\(srcInstaller\)/);
+    assert.match(src, /displayBuildPath\(destInstaller\)/);
   });
 });
