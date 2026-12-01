@@ -60,7 +60,7 @@ If the server itself restarted, an agent turn that finished while it was down is
 
 ## Profiles
 
-![The Profiles tab: the AGENT PROFILES list (Lead, Brainstorm and Worker profiles with provider, model, mode and thinking) and the profile editor below it](../assets/screenshots/07e-settings-profiles.png)
+![The Profiles tab in Settings: the ROLES editor with role chips and tier badges (Lead, Brainstorm, Implement, Planner, Review, UX Review, Pre-check, Art Director, Art Painter) and the Lead role's tier, shared prompt, tools, and provider failover order below](../assets/screenshots/07e-settings-profiles.png)
 
 The **Profiles** tab configures how agents are dispatched across roles and provider models. It has three sections:
 
