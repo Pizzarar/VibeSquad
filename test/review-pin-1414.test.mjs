@@ -1,6 +1,6 @@
 // idea-1414 (a): explicit provider/model pins on review-kind spawns must never reroute across provider families
 // by soft-line or quota logic; hard-capped pins are refused with a clear error; unpinned spawns keep today's failover.
-import "./helpers/clean-env.mjs";
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

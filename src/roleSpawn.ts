@@ -154,18 +154,37 @@ function normalizeSoftCapped(softCapped?: readonly string[] | Record<string, str
   return out;
 }
 
+const REVIEW_ROLE_KEYS = new Set(["review", "ux-review"]);
+function isReviewRoleKey(role: RoleLike, roleKey?: string): boolean {
+  const raw = String(roleKey ?? role.key ?? role.name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+  return REVIEW_ROLE_KEYS.has(raw);
+}
+
 export function landingPick(
   role: RoleLike,
   ladder: LadderLike | undefined,
   stakes: string,
   opts: { capped?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string } = {},
-): { provider: string; model: string; via: string; allCapped: boolean; detail?: string } {
+): { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string } {
   const ov = opts.override ?? null;
   const capped = opts.capped ?? [];
   const tier = tierFor(role, stakes);
   const modelOf = (provider: string) => ladder?.[provider]?.[tier]?.model ?? "";
   if (ov && !capped.includes(ov.provider)) {
     return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
+  }
+  // idea-1414: an explicit provider/model pin on a review-kind spawn never hops across provider families; when hard-capped it is refused.
+  if (ov && capped.includes(ov.provider) && isReviewRoleKey(role, opts.roleKey)) {
+    return {
+      provider: ov.provider,
+      model: ov.model ?? modelOf(ov.provider),
+      via: `refused (${providerName(ov.provider)} capped)`,
+      allCapped: false,
+      refused: true,
+    };
   }
   const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey);
   const interruptible = isInterruptibleRole({ stakes, kind: opts.kind, role: opts.roleKey ?? role.key ?? role.name });

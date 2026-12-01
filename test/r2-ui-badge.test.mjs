@@ -119,6 +119,7 @@ test("seam: landingPick lands on the same provider (and model) as the hook's rol
           const at = `${roleRow.name} ${stakes} caps=[${capped}] ov=${override?.provider ?? "-"}`;
           assert.equal(ui.provider, srv.route.provider, `${at}: provider`);
           assert.equal(ui.model, String(srv.profile.model ?? ""), `${at}: model`);
+          assert.equal(Boolean(ui.refused), Boolean(srv.override?.refused), `${at}: refused`);
           n++;
         }
       }
