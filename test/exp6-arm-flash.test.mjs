@@ -142,7 +142,7 @@ test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-3.8
   assert.equal(fl.route, "arm=flash reason=opt-in model=gemini-3.8-flash (Implement -> antigravity-cli)");
   assert.deepEqual(countArms(agents, { lane: "feat", team: "mx" }), { sonnet: 0, neon: 0, carbon: 0 }, "flash does not skew sonnet/neon/carbon counts");
 
-  // Default normal Implement spawns alternate sonnet, neon, carbon (X2 1:1:1, Gemini keeps G1's 2 of 3; never flash).
+  // Default normal Implement spawns alternate sonnet, carbon, carbon (E1 1:0:2, Gemini keeps G1's 2 of 3; never neon or flash).
   const seq = [];
   for (let i = 0; i < 4; i++) {
     const r = await go(ctx, { profile: "Implement", stakes: "normal" });
@@ -151,7 +151,7 @@ test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-3.8
   // R10: the sonnet arm runs Sonnet on agy (agy-claude has headroom: no pool rows in this temp home).
   assert.deepEqual(seq, [
     ["sonnet", "claude-sonnet-5-5-medium"],
-    ["neon", "gemini-4-neon"],
+    ["carbon", "gemini-4-carbon"],
     ["carbon", "gemini-4-carbon"],
     ["sonnet", "claude-sonnet-5-5-medium"],
   ]);

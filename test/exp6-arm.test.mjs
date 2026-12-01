@@ -41,7 +41,7 @@ test("decideArm: per-lane alternation sonnet -> neon -> sonnet (only vs.arm pick
     lane.push(ag(r.arm));
   }
   assert.deepEqual(seen, ["sonnet", "neon", "neon", "sonnet", "neon", "neon"]); // G1: 2:1 Neon:Sonnet
-  assert.deepEqual(ARM_WEIGHTS, { sonnet: 1, neon: 1, carbon: 1 }); // X2: old names fold carbon into neon = G1's 1:2
+  assert.deepEqual(ARM_WEIGHTS, { sonnet: 1, neon: 0, carbon: 2 }); // E1: old names fold carbon into neon (0+2) = G1's 1:2
   // EXP6-era history (wf only, no vs.arm), other lanes/teams, respawned, digests, non-normal and leads never count.
   const noise = [ag(null, { labels: { wf: "sonnet" } }), ag("sonnet", { labels: { lane: "other" } }), ag("sonnet", { labels: { team: "zz" } }), ag("sonnet", { labels: { respawnedAs: "x" } }), ag("sonnet", { labels: { digestFor: "x" } }), ag("sonnet", { labels: { stakes: "tierA-invariant" } }), ag("sonnet", { labels: { role: "lead" } })];
   assert.deepEqual(countArms(noise, { lane: "feat", team: "mx" }), { sonnet: 0, neon: 0, carbon: 0 });
@@ -104,8 +104,8 @@ const PLANNING = [
 
 test("R1 decideArm: the role name Implement alternates but keeps its name; the arm only picks the provider", async () => {
   const r1 = await decideArm(base({ profile: "Implement", listAgents: async () => [ag("sonnet")] }));
-  assert.deepEqual([r1.arm, r1.reason, r1.swapped, r1.profile, r1.role, r1.provider], ["neon", "alternation", true, "Implement", true, "antigravity-cli"]);
-  const r2 = await decideArm(base({ profile: "implement", listAgents: async () => [ag("sonnet"), ag("neon"), ag("carbon")] }));
+  assert.deepEqual([r1.arm, r1.reason, r1.swapped, r1.profile, r1.role, r1.provider], ["carbon", "alternation", true, "Implement", true, "antigravity-cli"]);
+  const r2 = await decideArm(base({ profile: "implement", listAgents: async () => [ag("sonnet"), ag("carbon"), ag("carbon")] }));
   assert.deepEqual([r2.arm, r2.swapped, r2.profile, r2.provider], ["sonnet", false, "implement", "claude"]);
   // Shared per-lane counts: old-name and role-name picks feed one alternation.
   const r3 = await decideArm(base({ profile: SONNET, listAgents: async () => [ag("neon")] }));
@@ -260,7 +260,7 @@ test("spawn_worker: tierA/mechanical/lead-less/planning/role-name spawns keep to
   }
 });
 
-test("R1 spawn_worker: role-name Implement alternates Sonnet -> Neon -> Carbon visibly, keeps profile=Implement", async () => {
+test("R1 spawn_worker: role-name Implement alternates Sonnet -> Carbon -> Carbon visibly (E1: neon weight 0), keeps profile=Implement", async () => {
   const agents = [];
   const logs = [];
   const { ctx, creates } = ctxWith(agents, logs);
@@ -268,10 +268,10 @@ test("R1 spawn_worker: role-name Implement alternates Sonnet -> Neon -> Carbon v
   // Neon's model is the ladder rung; X2: the Carbon arm pins gemini-4-carbon on the same provider.
   const want = [
     ["sonnet", "antigravity-cli", "claude-sonnet-5-5-medium", false],
-    ["neon", "antigravity-cli", "gemini-4-neon", true],
+    ["carbon", "antigravity-cli", "gemini-4-carbon", true],
     ["carbon", "antigravity-cli", "gemini-4-carbon", true],
     ["sonnet", "antigravity-cli", "claude-sonnet-5-5-medium", false],
-    ["neon", "antigravity-cli", "gemini-4-neon", true],
+    ["carbon", "antigravity-cli", "gemini-4-carbon", true],
     ["carbon", "antigravity-cli", "gemini-4-carbon", true],
   ];
   for (const [i, [arm, provider, model, swapped]] of want.entries()) {
@@ -322,8 +322,8 @@ test("ctx.implementerArms: [] turns the alternation off (R3/R8 seam)", async () 
   assert.deepEqual([creates[0].labels.profile, res.ab], [SONNET, undefined]);
 });
 
-test("G1 pickArm: weighted 2:1 Neon:Sonnet, ties keep requested, caps win, bad weights count as 1", () => {
-  // The G1 two-arm table (pickArm mechanics; X2's live table is sonnet/neon/carbon 1:1:1, tested in exp6-arm-carbon).
+test("G1 pickArm: weighted 2:1 Neon:Sonnet, ties keep requested, caps win, bad weights count as 1, weight 0 never picked", () => {
+  // The G1 two-arm table (pickArm mechanics; E1's live table is sonnet/neon/carbon 1:0:2, tested in exp6-arm-carbon).
   const G1 = { arms: ["sonnet", "neon"], weights: { sonnet: 1, neon: 2 } };
   const pickArmG1 = (req, counts, opts = {}) => pickArm(req, counts, { ...G1, ...opts });
   const counts = { sonnet: 0, neon: 0 };
@@ -338,10 +338,18 @@ test("G1 pickArm: weighted 2:1 Neon:Sonnet, ties keep requested, caps win, bad w
   // Neon capped -> sonnet.
   assert.equal(pickArmG1(ARMS.sonnet, { sonnet: 5, neon: 0 }, { capped: new Set(["neon"]) }).wf, "sonnet");
   // Bad weights fall back to 1 (plain 1:1 alternation).
-  for (const bad of [{ neon: 0 }, { neon: -3 }, { neon: NaN }, { neon: Infinity }, { neon: "2" }, {}, null]) {
+  for (const bad of [{ neon: -3 }, { neon: NaN }, { neon: Infinity }, { neon: "2" }, {}, null]) {
     assert.equal(pickArmG1(ARMS.sonnet, { sonnet: 1, neon: 1 }, { weights: bad }).wf, "sonnet", JSON.stringify(bad));
     assert.equal(pickArmG1(ARMS.sonnet, { sonnet: 1, neon: 0 }, { weights: bad }).wf, "neon", JSON.stringify(bad));
   }
+  // E1: weight 0 = never picked by alternation, even when requested, on a tie or far behind (no 0/0 or n/0 ratio).
+  for (const counts of [{ sonnet: 0, neon: 0 }, { sonnet: 9, neon: 0 }, {}, null]) {
+    assert.equal(pickArmG1(ARMS.neon, counts, { weights: { sonnet: 1, neon: 0 } }).wf, "sonnet", JSON.stringify(counts));
+  }
+  // Every non-zero arm capped -> null (all-capped path), never the weight-0 arm.
+  assert.equal(pickArmG1(ARMS.sonnet, { sonnet: 0, neon: 0 }, { weights: { sonnet: 1, neon: 0 }, capped: new Set(["sonnet"]) }), null);
+  // No arm above 0: read as unweighted (1:1), never an empty set.
+  assert.equal(pickArmG1(ARMS.sonnet, { sonnet: 1, neon: 0 }, { weights: { sonnet: 0, neon: 0 } }).wf, "neon");
 });
 
 test("G1 decideArm: weights param, capped neon -> sonnet with reason capped:*", async () => {
