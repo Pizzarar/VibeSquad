@@ -2,11 +2,11 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { guardIgnoresDirt, parseSyncArgv, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
+import { guardIgnoresDirt, parseSyncArgv, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
 import { guardHandler } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -427,4 +427,55 @@ test("idea-1406: runSync with --tip refuses unknown tip and parseSyncArgv parses
   assert.match(parseSyncArgv(["--tip"]).error ?? "", /--tip requires/);
   assert.match(parseSyncArgv(["--require-ancestor"]).error ?? "", /--require-ancestor requires/);
   assert.match(parseSyncArgv(["--bogus"]).error ?? "", /unknown flag/);
+});
+
+test("idea-1406 H1: removeTempWorktree detaches node_modules link before removal and skips remove on detach failure", () => {
+  const dir = trackedRepo();
+  const fakeModules = join(dir, "node_modules");
+  mkdirSync(fakeModules, { recursive: true });
+  const sentinel = join(fakeModules, "sentinel.txt");
+  writeFileSync(sentinel, "keep-me");
+  const head = git(dir, "rev-parse", "HEAD");
+
+  // 1) Full runSync --tip links node_modules into the temp worktree; cleanup detaches it and preserves the target.
+  const { env } = fakeInstall();
+  const cacheHome = tmp();
+  const envWithCache = { ...env, XDG_CACHE_HOME: cacheHome };
+  let linkedInWt = false;
+  let builtDir = null;
+  const res = runSync({
+    repoRoot: dir,
+    env: envWithCache,
+    tip: head,
+    build: (r) => {
+      builtDir = r;
+      linkedInWt = lstatSync(join(r, "node_modules")).isSymbolicLink();
+      put(r, "dist/index.html", "built");
+      return { ok: true };
+    },
+    log: () => {},
+  });
+  assert.equal(res.synced, true, res.refused);
+  assert.equal(linkedInWt, true, "temp worktree had a node_modules symlink/junction");
+  assert.ok(!existsSync(builtDir), "temp worktree removed after detaching link");
+  assert.ok(existsSync(sentinel), "main checkout node_modules sentinel still exists after cleanup");
+  assert.equal(readFileSync(sentinel, "utf8"), "keep-me");
+
+  // 2) If detaching fails, removeTempWorktree warns loudly and skips both git worktree remove and rmSync.
+  const wt = join(tmp(), "wt-fail-detach");
+  mkdirSync(wt, { recursive: true });
+  symlinkSync(fakeModules, join(wt, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const warnings = [];
+  let gitCalled = false;
+  const removed = removeTempWorktree(dir, wt, () => { gitCalled = true; }, {
+    log: (l) => warnings.push(l),
+    detach: () => { throw Object.assign(new Error("link still attached"), { code: "ELINK" }); },
+  });
+  assert.equal(removed, false);
+  assert.equal(gitCalled, false, "git worktree remove must be skipped when detach fails");
+  assert.ok(existsSync(wt), "worktree dir must not be rmSync'd when detach fails");
+  assert.ok(warnings.some((w) => /WARNING.*detach/i.test(w)), `expected loud warning, got: ${warnings.join(" | ")}`);
+  assert.equal(readFileSync(sentinel, "utf8"), "keep-me");
+  // Clean up our synthetic symlink before test.after runs rmSync on tmpDirs.
+  rmSync(join(wt, "node_modules"), { force: true });
 });

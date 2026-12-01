@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
+import { detachDependencyLinks } from "./team-worktrees.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
 
@@ -581,10 +582,21 @@ export function cacheWorktreesDir(env = process.env) {
   return join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "vibesquad-sync-worktrees");
 }
 
-function removeTempWorktree(repoRoot, wtDir, git) {
+export function removeTempWorktree(repoRoot, wtDir, git = defaultGit, { log = (line) => console.warn(line), detach = detachDependencyLinks } = {}) {
+  if (existsSync(wtDir)) {
+    // A node_modules or .venv link/junction (see linkNodeModules) must be detached before removal:
+    // git worktree remove / rmSync walking it on Windows deletes the main checkout's real node_modules.
+    try {
+      detach(wtDir);
+    } catch (err) {
+      log(`[sync-runtime] WARNING: could not detach dependency links in ${wtDir} (${err?.code ?? firstLine(err)}); skipping worktree remove and rmSync to protect main checkout node_modules`);
+      return false;
+    }
+  }
   try { git(repoRoot, "worktree", "remove", "--force", wtDir); } catch {}
   try { rmSync(wtDir, { recursive: true, force: true }); } catch {}
   try { git(repoRoot, "worktree", "prune"); } catch {}
+  return true;
 }
 
 export function runSync({
@@ -682,7 +694,7 @@ export function runSync({
       try {
         git(repoRoot, "worktree", "add", "--detach", "--force", wtDir, tipSha);
       } catch (err) {
-        removeTempWorktree(repoRoot, wtDir, git);
+        removeTempWorktree(repoRoot, wtDir, git, { log });
         return refuse(`cannot create clean worktree for tip ${short(tipSha)} under ${cacheBase} (${firstLine(err)})`);
       }
       try {
@@ -713,7 +725,7 @@ export function runSync({
         report({ log, range, live, built, dist, pending });
         return { ...res, built, live, dist, pending, worktreeDir: wtDir, ...(drainOverride ? { drainOverride } : {}) };
       } finally {
-        removeTempWorktree(repoRoot, wtDir, git);
+        removeTempWorktree(repoRoot, wtDir, git, { log });
       }
     }
 
