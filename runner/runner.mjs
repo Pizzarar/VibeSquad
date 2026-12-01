@@ -12,6 +12,8 @@ import { sha256 } from './reap.mjs';
 import { readDetachedLedger, writeDetachedLedger } from './detached.mjs';
 import { pidAlive as defaultPidAlive } from './lock.mjs';
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
+import { maskCommandSecrets } from './mask-cmd.mjs';
+export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
@@ -409,25 +411,27 @@ export function parkHoldPollFromEnv(env = process.env) {
 // spawn). A hold snapshots every parkHoldPollMs for its first parkHoldSlowAfterMs, then every parkHoldSlowPollMs (default
 // 4 x poll = 60 s); the poll ticks between are a pid liveness check only (Runner._heldTickCheap).
 export const DEFAULT_PARK_HOLD_SLOW_AFTER_MS = 60_000;
-// idea-1408: a running turn whose in-flight shell tool is a git push, PR create, merge or pre-push gate must defer a
-// restart past its wait deadline (via heldIds/heldWork) rather than be cut mid-push. Bounded by this cap so a hung tool
-// call can never hold restarts forever.
+// idea-1408: a running turn whose in-flight shell tool is a git push, git merge, or gh pr create|merge is exposed in
+// /health `critical` (separate from heldIds/heldWork) so restart-runtime can grant a short bounded grace instead of cutting
+// mid-push. Bounded by this cap so a hung tool call can never hold the grace forever.
 export const DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS = 15 * 60 * 1000;
 const CRITICAL_TOOL_TERMINAL = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error']);
 const CRITICAL_TOOL_CLEAR = new Set(['turn_done', 'error', 'cancel', 'exit', 'archive', 'unarchive', 'parked']);
-const CMD_PREFIX = String.raw`(?:^|[;&|(\n` + '`' + String.raw`]|&&|\|\|)\s*(?:(?:then|do|else|sudo|exec|command|time|env)\s+)*(?:[A-Za-z_]\w*=\S*\s+)*`;
+const QUOTED_OR_WORD = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const CMD_PREFIX = String.raw`(?:^|&&|\|\||;)\s*(?:(?:then|do|else|exec|command|time|env)\s+|nice(?:\s+(?:-n\s*-?\d+|--adjustment=-?\d+|-\d+))?\s+|timeout(?:\s+(?:--[a-z-]+(?:=\S+|\s+\S+)|-[a-zA-Z](?:\s+\S+)?))*\s+\d+(?:\.\d+)?[smhd]?\s+|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)*`;
+const GIT_BIN = String.raw`(?:[^\s;&|]*[/\\])?git(?:\.exe)?`;
+const GH_BIN = String.raw`(?:[^\s;&|]*[/\\])?gh(?:\.exe)?`;
+const GIT_OPTS = String.raw`(?:(?:-(?:C|c)|--(?:git-dir|work-tree|namespace|super-prefix|config-env))\s+${QUOTED_OR_WORD}\s+|--[a-z-]+(?:=${QUOTED_OR_WORD})?\s+|-p\s+)*`;
+const GH_OPTS = String.raw`(?:-[A-Za-z]\s+${QUOTED_OR_WORD}\s+|--[a-z-]+(?:=${QUOTED_OR_WORD}|\s+(?!pr(?=$|[\s;&|]))${QUOTED_OR_WORD})?\s+)*`;
 const CRITICAL_CMD_PATTERNS = [
-  new RegExp(CMD_PREFIX + String.raw`git(?:\.exe)?\s+(?:-(?:C|c)\s+\S+\s+|--[a-z-]+(?:=\S+|\s+\S+)\s+)*(?:push|merge)(?=$|[\s;&|)])`, 'm'),
-  new RegExp(CMD_PREFIX + String.raw`gh(?:\.exe)?\s+(?:-[A-Za-z]\s+\S+\s+|--[a-z-]+(?:=\S+|\s+\S+)\s+)*pr\s+(?:create|merge)(?=$|[\s;&|)])`, 'm'),
-  new RegExp(CMD_PREFIX + String.raw`(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe))?\s+(?:run\s+)?test(?=$|[\s;&|)])`, 'm'),
-  new RegExp(CMD_PREFIX + String.raw`npx(?:\.(?:cmd|exe))?\s+tsc(?=$|[\s;&|)])`, 'm'),
-  new RegExp(CMD_PREFIX + String.raw`node(?:\.exe)?\s+(?:[^\n;&|]*\s)?--test(?=$|[\s;&|)])`, 'm'),
-  new RegExp(CMD_PREFIX + String.raw`(?:pytest|cargo\s+test|go\s+test|vitest|jest)(?=$|[\s;&|)])`, 'm'),
+  new RegExp(CMD_PREFIX + GIT_BIN + String.raw`\s+` + GIT_OPTS + String.raw`(?:push|merge)(?=$|[\s;&|])`),
+  new RegExp(CMD_PREFIX + GH_BIN + String.raw`\s+` + GH_OPTS + String.raw`pr\s+(?:create|merge)(?=$|[\s;&|])`),
 ];
 export function isCriticalDrainCommand(cmd) {
   const raw = String(cmd ?? '');
-  if (!raw.trim()) return false;
-  return CRITICAL_CMD_PATTERNS.some((re) => re.test(raw));
+  const firstLine = raw.split(/\r?\n/, 1)[0];
+  if (!firstLine.trim()) return false;
+  return CRITICAL_CMD_PATTERNS.some((re) => re.test(firstLine));
 }
 export function criticalToolCommand(data) {
   if (!data || typeof data !== 'object') return null;
@@ -986,7 +990,7 @@ export class Runner {
             const cmd = criticalToolCommand(data);
             if (cmd) {
               const name = String(data.kind || data.name || 'tool').trim().split(/\s+/)[0].slice(0, 24) || 'tool';
-              entry.criticalTools.set(callId, { name, cmd: cmd.slice(0, 512), since: Date.now() });
+              entry.criticalTools.set(callId, { name, cmd: maskCommandSecrets(cmd).slice(0, 512), since: Date.now() });
             }
           }
         }
@@ -1907,8 +1911,9 @@ export class Runner {
   // idea-305: "held until its first probe" is only true while that probe is coming (a park timer armed or a probe in flight).
   // An idle agent left unprobed with neither (a lost re-arm) would be listed forever while vs stop --background finds no
   // shell, so the park check is re-armed here (logged park-rearm): listed this once, dropped within one grace + probe.
-  // idea-1408: in-flight critical shell tool calls (git push / PR create / merge / pre-push gate) on a running turn.
-  // Bounded by criticalToolHoldMaxMs so a hung tool call cannot hold restarts forever.
+  // idea-1408: in-flight critical shell tool calls (git push, git merge, gh pr create|merge) on a running turn.
+  // Reported separately from heldIds/heldWork on /health so restart-runtime can grant a short bounded grace without
+  // triggering background-work deferral or auto-drain withdrawal. Bounded by criticalToolHoldMaxMs.
   _activeCriticalTools(e, now = Date.now()) {
     if (!e || !(e.inflight > 0) || !e.criticalTools?.size || !(this.criticalToolHoldMaxMs > 0)) return [];
     const out = [];
@@ -1919,13 +1924,21 @@ export class Runner {
     return out;
   }
 
+  criticalCalls(now = Date.now()) {
+    const out = [];
+    for (const [id, e] of this.live) {
+      for (const t of this._activeCriticalTools(e, now)) {
+        out.push({ id, tool: t.name, cmd: shellCmdTail(t.cmd, 160), since: t.since });
+      }
+    }
+    return out;
+  }
+
   heldIds() {
     this._reconcileHeld();
-    const now = Date.now();
     const ids = [];
     for (const [id, e] of this.live) {
       if (e.heldSince !== null && e.heldSince !== undefined) ids.push(id);
-      else if (this._activeCriticalTools(e, now).length > 0) ids.push(id);
       else if (this._parkable(e) && this._mayHoldWork(e) && e.work?.length !== 0) {
         ids.push(id);
         if (e.work == null && !e.parkTimer && !e.probing && e.perms.size === 0 && !this._shutDown) {
@@ -1938,17 +1951,12 @@ export class Runner {
   }
 
   // What each held agent's hold is on right now: id -> [{ pid, name, cmd, createdMs? }] (the latest probe's shells that are still
-  // alive, plus any in-flight critical tool calls on a running turn; [] for an agent held only until its first probe). For /health,
-  // so a deferral can name the actual command.
+  // alive; [] for an agent held only until its first probe). For /health, so a deferral can name the actual command.
   heldWork() {
-    const now = Date.now();
     const out = {};
     for (const id of this.heldIds()) {
-      const e = this.live.get(id);
-      const work = Array.isArray(e?.heldNow) ? e.heldNow : [];
-      const shells = work.filter((w) => !this.pidAlive || this.pidAlive(w.pid)).map((w) => ({ pid: w.pid, name: w.name, cmd: shellCmdTail(w.cmd, 160), ...(Number.isFinite(w.createdMs) ? { createdMs: w.createdMs } : {}) })); // idea-475: createdMs dates each shell in a deferral
-      const critical = this._activeCriticalTools(e, now).map((t) => ({ pid: Number.isInteger(e?.handle?.pid) ? e.handle.pid : 0, name: t.name, cmd: shellCmdTail(t.cmd, 160), createdMs: t.since }));
-      out[id] = [...shells, ...critical];
+      const work = Array.isArray(this.live.get(id)?.heldNow) ? this.live.get(id).heldNow : [];
+      out[id] = work.filter((w) => !this.pidAlive || this.pidAlive(w.pid)).map((w) => ({ pid: w.pid, name: w.name, cmd: shellCmdTail(w.cmd, 160), ...(Number.isFinite(w.createdMs) ? { createdMs: w.createdMs } : {}) })); // idea-475: createdMs dates each shell in a deferral
     }
     return out;
   }

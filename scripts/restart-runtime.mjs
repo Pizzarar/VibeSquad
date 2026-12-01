@@ -87,6 +87,10 @@ export function drainTtlMs(opts) {
 }
 // Blank, non-numeric or <= 0 env values fall back to the default (a 0ms wait would fail every slow start).
 export function bootDefault(v) { const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN; return Number.isFinite(n) && n > 0 ? n : BOOT_TIMEOUT_DEFAULT_SEC; }
+// idea-1408: bounded grace past the wait deadline when /health reports an in-flight critical shell call (git push,
+// git merge, gh pr create|merge). Never defers or aborts: polls up to this grace until critical clears, then cuts.
+export const CRITICAL_GRACE_DEFAULT_SEC = 180;
+export function criticalGraceDefault(v) { const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN; return Number.isFinite(n) && n >= 0 ? n : CRITICAL_GRACE_DEFAULT_SEC; }
 
 // idea-695: the agent that asked for this restart (vs restart passes its caller; the restart-request loop its requester).
 export const REQUESTER_RE = /^[A-Za-z0-9][\w.-]{0,63}$/;
@@ -105,7 +109,7 @@ export function withoutRequester(h, requester) {
 }
 
 export function parseArgs(argv) {
-  const o = { dryRun: false, wait: true, force: true, resume: true, killBackground: false, waitTimeoutSec: 600, stopTimeoutSec: 30, resumeVerifySec: 90, bootTimeoutSec: bootDefault(process.env.VS_RESTART_BOOT_TIMEOUT) };
+  const o = { dryRun: false, wait: true, force: true, resume: true, killBackground: false, waitTimeoutSec: 600, stopTimeoutSec: 30, resumeVerifySec: 90, bootTimeoutSec: bootDefault(process.env.VS_RESTART_BOOT_TIMEOUT), criticalGraceSec: criticalGraceDefault(process.env.VS_RESTART_CRITICAL_GRACE) };
   const val = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -117,6 +121,7 @@ export function parseArgs(argv) {
     else if (a === '--kill-background') o.killBackground = true;
     else if (a === '--resume-verify') o.resumeVerifySec = Number(val(i++));
     else if (a === '--wait-timeout') o.waitTimeoutSec = Number(val(i++));
+    else if (a === '--critical-grace') o.criticalGraceSec = Number(val(i++));
     else if (a === '--boot-timeout') { const v = val(i++); o.bootTimeoutSec = v.trim() === '' ? NaN : Number(v); }
     else if (a === '--stop-timeout') o.stopTimeoutSec = Number(val(i++));
     else if (a === '--port') o.port = Number(val(i++));
@@ -130,7 +135,7 @@ export function parseArgs(argv) {
     else if (a === '--requester') { const v = val(i++); if (!REQUESTER_RE.test(v)) throw new Error('bad --requester (an agent id)'); o.requester = v; }
     else throw new Error(`unknown flag ${a}`);
   }
-  for (const k of ['waitTimeoutSec', 'stopTimeoutSec', 'resumeVerifySec']) if (!Number.isFinite(o[k]) || o[k] < 0) throw new Error(`bad ${k}`);
+  for (const k of ['waitTimeoutSec', 'stopTimeoutSec', 'resumeVerifySec', 'criticalGraceSec']) if (!Number.isFinite(o[k]) || o[k] < 0) throw new Error(`bad ${k}`);
   if (!Number.isFinite(o.bootTimeoutSec) || o.bootTimeoutSec <= 0) throw new Error('bad bootTimeoutSec');
   return o;
 }
@@ -892,10 +897,14 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       let heldAgents = health0.heldAgents ?? [];
       let held = health0.held ?? heldAgents.length;
       let heldWork = health0.heldWork ?? {};
+      let critical = Array.isArray(health0.critical) ? health0.critical : [];
+      const criticalGraceSec = opts.criticalGraceSec !== undefined && Number.isFinite(Number(opts.criticalGraceSec)) && Number(opts.criticalGraceSec) >= 0
+        ? Number(opts.criticalGraceSec)
+        : criticalGraceDefault(env?.VS_RESTART_CRITICAL_GRACE);
       // idea-604: the last /health as read (the settle below reads its held list the restart request's way).
       let lastHealth = health0;
       step('waiting for runner idle', { running, held, timeoutSec: opts.waitTimeoutSec, ...(opts.requester ? { requester: opts.requester } : {}) });
-      const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, heldAgents: heldAgents.slice(0, 20), ...(lastControl ? { control: lastControl } : {}) });
+      const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, heldAgents: heldAgents.slice(0, 20), ...(critical.length ? { critical: critical.slice(0, 20) } : {}), ...(lastControl ? { control: lastControl } : {}) });
       // idea-673: extend or abort the wait (vs restart extend / abort). An extend refreshes the drain to cover the new deadline.
       const applyControl = async () => {
         const c = takeControl(outDir);
@@ -933,12 +942,26 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         heldAgents = h.heldAgents ?? [];
         held = h.held ?? heldAgents.length;
         heldWork = h.heldWork ?? {};
+        critical = Array.isArray(h.critical) ? h.critical : [];
       };
       while ((running !== 0 || held > 0) && d.now() < deadline) {
         await d.sleep(2000);
         await applyControl();
-        try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; waitErr = e?.message ?? String(e); break; } // runner died on its own (or did not answer)
+        try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; critical = []; waitErr = e?.message ?? String(e); break; } // runner died on its own (or did not answer)
         waitProgress();
+      }
+      if (critical.length > 0 && criticalGraceSec > 0) {
+        // idea-1408: bounded grace past the wait deadline while a git push / git merge / gh pr create|merge is in flight.
+        // Never defers or aborts on critical calls: polls until critical clears or the grace expires, then proceeds.
+        const graceDeadline = d.now() + criticalGraceSec * 1000;
+        step('critical grace: waiting for in-flight push/merge/PR', { critical, graceSec: criticalGraceSec });
+        while (critical.length > 0 && d.now() < graceDeadline) {
+          await d.sleep(2000);
+          await applyControl();
+          try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; critical = []; waitErr = e?.message ?? String(e); break; }
+          waitProgress();
+        }
+        if (critical.length === 0 && !waitErr) step('critical grace cleared', { running, held });
       }
       if (held > 0 && !opts.killBackground) {
         // idea-604 (rr-20261123012408-ac64): the deadline's last /health may catch an agent whose turn just ended, listed
@@ -986,10 +1009,15 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           throw new Error('abort');
         }
       }
-      if (running !== 0 || held > 0) {
+      if (running !== 0 || held > 0 || critical.length > 0) {
         try { result.cutAgents = agentList((await runnerCall(det, d, 'GET', '/agents?full=1')).body).filter((a) => a.status === 'running').map(brief); } catch (e) { fail('list cut agents', e); }
         if (held > 0) result.killedBackground = heldAgents;
-        step('wait timed out, proceeding', { running, cutAgents: result.cutAgents, ...(held > 0 ? { killedBackground: heldAgents } : {}) });
+        if (critical.length > 0) {
+          result.cutCritical = critical;
+          const who = critical.map((c) => `${c.id} (${c.tool}${c.cmd ? `: ${c.cmd}` : ''})`).join(', ');
+          log(`critical grace expired after ${criticalGraceSec}s; cutting mid-push/merge/PR: ${who}`);
+        }
+        step('wait timed out, proceeding', { running, cutAgents: result.cutAgents, ...(held > 0 ? { killedBackground: heldAgents } : {}), ...(critical.length > 0 ? { cutCritical: critical } : {}) });
       } else if (waitErr) step('runner unreachable during idle wait', { error: waitErr, note: 'not confirmed idle: /health failed; re-detected below before any stop' });
       else step('runner idle');
     } else step('wait skipped', { reason: det.runner.health ? 'no-wait' : 'runner not healthy' });

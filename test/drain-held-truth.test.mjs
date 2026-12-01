@@ -10,11 +10,11 @@ import http from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Runner, isCriticalDrainCommand, criticalToolCommand } from '../runner/runner.mjs';
+import { Runner, isCriticalDrainCommand, criticalToolCommand, maskCommandSecrets } from '../runner/runner.mjs';
 import { killPidTree } from '../runner/spawn.mjs';
 import { createServer as createRunnerServer, writeDiscovery } from '../runner/server.mjs';
 import { drainGuard, drainGuardMessage } from '../server/restart-coord.mjs';
-import { restartRuntime } from '../scripts/restart-runtime.mjs';
+import { restartRuntime, parseArgs, criticalGraceDefault, CRITICAL_GRACE_DEFAULT_SEC } from '../scripts/restart-runtime.mjs';
 
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -31,12 +31,14 @@ function harness(opts = {}) {
   const kills = [];
   const treeKills = [];
   const ems = new Map();
+  const exits = new Map();
   let nextPid = 1000;
   const adapter = {
     canPark: true,
-    start({ id, emit }) {
+    start({ id, emit, onExit }) {
       const pid = nextPid++;
       ems.set(id, emit);
+      exits.set(id, onExit);
       return { pid, sends: [], send(t) { this.sends.push(t); emit('status', { status: 'running' }); }, cancel() {}, kill() { kills.push(id); } };
     },
   };
@@ -50,7 +52,7 @@ function harness(opts = {}) {
   const endTurn = (id) => { const em = ems.get(id); em('turn_done', {}); em('status', { status: 'idle' }); };
   const pidOf = (id) => runner.live.get(id)?.handle.pid;
   const shells = (id, list) => { work.set(pidOf(id), list); for (const s of list) alive.add(s.pid); };
-  return { runner, work, alive, kills, treeKills, ems, create, endTurn, pidOf, shells };
+  return { runner, work, alive, kills, treeKills, ems, exits, create, endTurn, pidOf, shells };
 }
 const GODOT = { pid: 27324, name: 'bash', cmd: "bash tools/run_godot.sh suite --timeout 7000 > /tmp/so_suite.out 2>&1; echo exit=$? >> /tmp/so_suite.out" };
 const WAITER = { pid: 24420, name: 'bash', cmd: "until grep -q '^exit=' /tmp/so_suite.out; do sleep 30; done" };
@@ -289,29 +291,57 @@ test('vs restart passes the runner held list to the drain guard', async () => {
   } finally { process.stdout.write = orig; }
 });
 
-// ---- idea-1408: in-flight git push / PR create / merge / pre-push gate defers at wait deadline -----------------------
+// ---- idea-1408: in-flight git push / git merge / gh pr create|merge gets a bounded critical grace (never held/deferred)
 
-test('idea-1408: isCriticalDrainCommand / criticalToolCommand match push, PR, merge and pre-push gates, not normal tools', () => {
+test('idea-1408: isCriticalDrainCommand / criticalToolCommand match only push, merge and PR create|merge (L1 + L2 + H1 narrowing)', () => {
   for (const cmd of [
     'git push origin bug-1408',
     'git -C /repo push -u origin feat',
+    'git -C "/path with space" push origin main',
+    'git --no-pager push origin main',
+    'git --no-pager -C /repo -c a=b push',
+    '/usr/bin/git push origin main',
+    '/usr/local/bin/git --no-pager merge --no-ff feat',
     'cd /repo && git push --force-with-lease',
-    'git merge --no-ff feat',
+    'true || git push',
+    'echo ok; git merge --no-ff feat',
+    'timeout 60 git push origin main',
+    'timeout -k 5 60s git push',
+    'nice git push',
+    'nice -n 10 git push',
+    'env A=B git push',
+    'env FOO=1 BAR=2 timeout 30 nice -n 5 /usr/bin/git --no-pager push origin main',
     'gh pr create --title "fix" --body "ok"',
     'gh -R org/repo pr merge 42 --squash',
-    'npm test -- --queue',
-    'pnpm run test',
-    'npx tsc --noEmit -p tsconfig.server.json',
-    'env FOO=1 node --test test/drain-held-truth.test.mjs',
-    'pytest tests/',
-    'cargo test',
-    'go test ./...',
+    'GH_TOKEN=ghp_abc123 gh pr merge 3',
+    '/usr/bin/gh pr create --fill',
   ]) {
     assert.equal(isCriticalDrainCommand(cmd), true, `should match: ${cmd}`);
     assert.ok(criticalToolCommand({ phase: 'call', name: 'Bash', input: { command: cmd } }), `Bash should match: ${cmd}`);
   }
   for (const cmd of [
     '',
+    // H1 narrowing: routine test/typecheck commands must NOT be critical.
+    'npm test -- --queue',
+    'pnpm run test',
+    'yarn test',
+    'bun test',
+    'npx tsc --noEmit -p tsconfig.server.json',
+    'env FOO=1 node --test test/drain-held-truth.test.mjs',
+    'pytest tests/',
+    'cargo test',
+    'go test ./...',
+    'vitest run',
+    'jest',
+    // L2 explicitly skipped wrappers:
+    'bash -c "git push"',
+    'sudo git push',
+    'sudo -u root git push',
+    // L1 multi-line / heredoc / commit-message negatives:
+    'git commit -m "fix\ngit push later"',
+    'cat <<EOF\ngit push origin main\nEOF',
+    'echo hi\ngit push origin main',
+    // Ordinary commands:
     'git status',
     'git diff --stat',
     'git log --grep="git push"',
@@ -322,12 +352,93 @@ test('idea-1408: isCriticalDrainCommand / criticalToolCommand match push, PR, me
     assert.equal(isCriticalDrainCommand(cmd), false, `should NOT match: ${cmd}`);
     assert.equal(criticalToolCommand({ phase: 'call', name: 'Bash', input: { command: cmd } }), null, `Bash should NOT match: ${cmd}`);
   }
-  // Non-shell tools (Edit/Write) whose body mentions "git push" must never trigger a hold.
+  // Non-shell tools (Edit/Write) whose body mentions "git push" must never trigger critical.
   assert.equal(criticalToolCommand({ phase: 'call', name: 'Edit', input: { file_path: 'a.md', new_string: 'git push origin main' } }), null);
   // ACP execute tool: both explicit `command` (from rawInput) and `name` (title) work.
   assert.equal(criticalToolCommand({ phase: 'call', kind: 'execute', name: 'Push branch', command: 'git push origin feat' }), 'git push origin feat');
   assert.equal(criticalToolCommand({ phase: 'call', kind: 'execute', name: 'git push origin feat' }), 'git push origin feat');
   assert.equal(criticalToolCommand({ phase: 'call', kind: 'edit', name: 'git push origin feat' }), null);
+});
+
+test('idea-1408 (M2): maskCommandSecrets masks URL userinfo and env-style secrets before storage/exposure', () => {
+  assert.equal(
+    maskCommandSecrets('git push https://x-access-token:ghp_SECRET123@github.com/org/repo.git main'),
+    'git push https://***@github.com/org/repo.git main',
+  );
+  assert.equal(
+    maskCommandSecrets('git push https://user:pass@example.com/r.git'),
+    'git push https://***@example.com/r.git',
+  );
+  assert.equal(
+    maskCommandSecrets('GH_TOKEN=ghp_ABCDEF123456 API_KEY=k999 MY_SECRET="s 1" DB_PASSWORD=hunter2 gh pr merge 3'),
+    'GH_TOKEN=*** API_KEY=*** MY_SECRET=*** DB_PASSWORD=*** gh pr merge 3',
+  );
+  assert.equal(maskCommandSecrets('git push origin main'), 'git push origin main');
+
+  const h = harness();
+  try {
+    const id = h.create();
+    h.ems.get(id)('tool', {
+      phase: 'call', id: 'tc-sec', name: 'Bash',
+      input: { command: 'GH_TOKEN=ghp_TOPSECRET git push https://user:pw123@github.com/o/r.git' },
+    });
+    const crit = h.runner.criticalCalls();
+    assert.equal(crit.length, 1);
+    assert.equal(crit[0].id, id);
+    assert.ok(!crit[0].cmd.includes('ghp_TOPSECRET'), `GH_TOKEN leaked: ${crit[0].cmd}`);
+    assert.ok(!crit[0].cmd.includes('user:pw123'), `URL userinfo leaked: ${crit[0].cmd}`);
+    assert.match(crit[0].cmd, /GH_TOKEN=\*\*\*/);
+    assert.match(crit[0].cmd, /https:\/\/\*\*\*@github\.com\/o\/r\.git/);
+  } finally {
+    h.runner.shutdown();
+  }
+});
+
+test('idea-1408 (L4): critical calls release on result, ACP update completed/failed, status idle, turn_done, and exit', () => {
+  const h = harness();
+  try {
+    // 1. phase: 'result'
+    const a = h.create();
+    h.ems.get(a)('tool', { phase: 'call', id: 'c1', name: 'Bash', input: { command: 'git push origin a' } });
+    assert.equal(h.runner.criticalCalls().length, 1);
+    assert.deepEqual(h.runner.heldIds(), [], 'critical call must NOT appear in heldIds');
+    assert.deepEqual(h.runner.heldWork(), {}, 'critical call must NOT appear in heldWork');
+    h.ems.get(a)('tool', { phase: 'result', id: 'c1' });
+    assert.deepEqual(h.runner.criticalCalls(), []);
+
+    // 2. ACP tool_call_update completed & failed
+    h.ems.get(a)('tool', { phase: 'call', id: 'c2', kind: 'execute', name: 'git push origin a' });
+    assert.equal(h.runner.criticalCalls().length, 1);
+    h.ems.get(a)('tool', { phase: 'update', id: 'c2', status: 'completed' });
+    assert.deepEqual(h.runner.criticalCalls(), []);
+
+    h.ems.get(a)('tool', { phase: 'call', id: 'c3', kind: 'execute', name: 'git merge feat' });
+    assert.equal(h.runner.criticalCalls().length, 1);
+    h.ems.get(a)('tool', { phase: 'update', id: 'c3', status: 'failed' });
+    assert.deepEqual(h.runner.criticalCalls(), []);
+
+    // 3. status: 'idle'
+    h.ems.get(a)('tool', { phase: 'call', id: 'c4', name: 'Bash', input: { command: 'git push origin a' } });
+    assert.equal(h.runner.criticalCalls().length, 1);
+    h.ems.get(a)('status', { status: 'idle' });
+    assert.deepEqual(h.runner.criticalCalls(), []);
+
+    // 4. turn_done
+    const b = h.create();
+    h.ems.get(b)('tool', { phase: 'call', id: 'c5', name: 'Bash', input: { command: 'gh pr create --fill' } });
+    assert.equal(h.runner.criticalCalls().length, 1);
+    h.ems.get(b)('turn_done', {});
+    assert.deepEqual(h.runner.criticalCalls(), []);
+
+    // 5. exit
+    const c = h.create();
+    h.ems.get(c)('tool', { phase: 'call', id: 'c6', name: 'Bash', input: { command: 'git push origin c' } });
+    assert.equal(h.runner.criticalCalls().length, 1);
+    h.exits.get(c)({ code: 0 });
+    assert.deepEqual(h.runner.criticalCalls(), []);
+  } finally {
+    h.runner.shutdown();
+  }
 });
 
 async function startRealRunnerForRestart(opts = {}) {
@@ -344,11 +455,12 @@ async function startRealRunnerForRestart(opts = {}) {
   const outDir = tmp();
   const runtimeDir = tmp();
   let t = Date.now();
-  const runRestart = (extra = {}) => restartRuntime(
-    { home, configDir, outDir, runtimeDir, port: serverPort, wait: true, waitTimeoutSec: 0.05, stopTimeoutSec: 1, bootTimeoutSec: 1, resume: false, force: false, ...extra },
+  const logs = [];
+  const runRestart = (extra = {}, { onSleep } = {}) => restartRuntime(
+    { home, configDir, outDir, runtimeDir, port: serverPort, wait: true, waitTimeoutSec: 0.05, criticalGraceSec: 10, stopTimeoutSec: 1, bootTimeoutSec: 1, resume: false, force: false, ...extra },
     {
       now: () => t,
-      sleep: async (ms) => { t += Math.max(ms, 60); },
+      sleep: async (ms) => { t += Math.max(ms, 60); await onSleep?.(t); },
       pidAlive: () => true,
       procInfo: (pid) => ({ pid, ppid: 1, cmd: pid === 99999 ? 'node server/serve.mjs' : 'node runner/server.mjs' }),
       listenerPid: () => 99999,
@@ -357,51 +469,89 @@ async function startRealRunnerForRestart(opts = {}) {
       coord: () => import('../server/restart-coord.mjs'),
     },
     { VIBESQUAD_HOME: outDir },
-    () => {},
+    (msg) => logs.push(msg),
   );
   const cleanup = async () => {
     h.runner.shutdown();
     await new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
     await new Promise((r) => { serverStub.closeAllConnections?.(); serverStub.close(() => r()); });
   };
-  return { h, getShutdowns: () => shutdowns, runRestart, cleanup };
+  return { h, port, token, logs, getShutdowns: () => shutdowns, runRestart, cleanup };
 }
 
-test('idea-1408: a mid-push turn at the wait deadline defers rather than cuts; clearing the tool releases the hold', async () => {
+test('idea-1408: /health exposes critical separately from held; restart-runtime grace waits until critical clears, then proceeds', async () => {
   const env = await startRealRunnerForRestart();
   try {
     const id = env.h.create();
     env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-push', name: 'Bash', input: { command: 'git push origin bug-1408' } });
-    assert.deepEqual(env.h.runner.heldIds(), [id]);
-    const hw = env.h.runner.heldWork();
-    assert.equal(hw[id].length, 1);
-    assert.match(hw[id][0].cmd, /git push origin bug-1408/);
 
-    const r = await env.runRestart();
-    assert.equal(r.ok, false);
-    assert.ok(r.deferred, 'mid-push turn must defer at the wait deadline');
-    assert.deepEqual(r.deferred.heldAgents, [id]);
-    assert.match(r.deferred.heldWork[id][0].cmd, /git push origin bug-1408/);
-    assert.deepEqual(r.cutAgents, [], 'mid-push turn must never be cut');
-    assert.equal(env.getShutdowns(), 0, 'runner /shutdown must not be called on deferral');
+    // /health keeps held=0 / heldAgents=[] / heldWork={} and reports critical separately.
+    const health = await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port: env.port, path: '/health', headers: { authorization: `Bearer ${env.token}` } }, (res) => {
+        let s = ''; res.on('data', (c) => { s += c; }); res.on('end', () => resolve(JSON.parse(s)));
+      });
+      req.on('error', reject);
+    });
+    assert.equal(health.held, 0, 'critical call must not increment held');
+    assert.deepEqual(health.heldAgents, [], 'critical call must not populate heldAgents');
+    assert.deepEqual(health.heldWork, {}, 'critical call must not populate heldWork');
+    assert.equal(health.critical.length, 1);
+    assert.equal(health.critical[0].id, id);
+    assert.equal(health.critical[0].tool, 'Bash');
+    assert.equal(typeof health.critical[0].since, 'number');
 
-    // Once the push tool finishes, the hold clears even while the turn is still running.
-    env.h.ems.get(id)('tool', { phase: 'result', id: 'tc-push' });
-    assert.deepEqual(env.h.runner.heldIds(), []);
+    // Clear the critical call on the 2nd sleep tick (inside the grace window) and end the turn.
+    let sleeps = 0;
+    const r = await env.runRestart({ criticalGraceSec: 10 }, {
+      onSleep: () => {
+        sleeps += 1;
+        if (sleeps === 2) {
+          env.h.ems.get(id)('tool', { phase: 'result', id: 'tc-push' });
+          env.h.endTurn(id);
+        }
+      },
+    });
+    assert.equal(r.deferred, undefined, 'critical call must never defer the restart');
+    assert.equal(r.cutCritical, undefined, 'cleared critical call must not be reported as cutCritical');
+    assert.deepEqual(r.cutAgents, [], 'turn ended during critical grace, so nothing cut');
+    assert.ok(r.steps.some((s) => s.step === 'critical grace: waiting for in-flight push/merge/PR'), 'grace step logged');
+    assert.ok(r.steps.some((s) => s.step === 'critical grace cleared'), 'grace cleared step logged');
+    assert.equal(env.getShutdowns(), 1, 'runner /shutdown runs once critical clears');
   } finally {
     await env.cleanup();
   }
 });
 
-test('idea-1408: a normal running turn is still cut at the wait deadline as before', async () => {
+test('idea-1408: when critical grace expires, restart-runtime cuts as before and logs which agents were cut mid-push', async () => {
   const env = await startRealRunnerForRestart();
   try {
     const id = env.h.create();
-    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-stat', name: 'Bash', input: { command: 'git status' } });
+    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-hung', name: 'Bash', input: { command: 'git push origin stuck' } });
+
+    const r = await env.runRestart({ criticalGraceSec: 4 });
+    assert.equal(r.deferred, undefined, 'expired critical grace must never defer or abort');
+    assert.equal(r.cutAgents.length, 1);
+    assert.equal(r.cutAgents[0].id, id);
+    assert.equal(r.cutCritical.length, 1);
+    assert.equal(r.cutCritical[0].id, id);
+    assert.ok(env.logs.some((l) => l.includes('critical grace expired') && l.includes(id)), `log must name cut agent: ${env.logs.join(' | ')}`);
+    assert.equal(env.getShutdowns(), 1, 'runner /shutdown is called after grace expires');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('idea-1408: a normal running turn (including npm test) is cut at wait deadline with no critical grace', async () => {
+  const env = await startRealRunnerForRestart();
+  try {
+    const id = env.h.create();
+    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-test', name: 'Bash', input: { command: 'npm test -- --queue' } });
     assert.deepEqual(env.h.runner.heldIds(), []);
+    assert.deepEqual(env.h.runner.criticalCalls(), []);
 
     const r = await env.runRestart();
     assert.equal(r.deferred, undefined, 'normal running turn must not defer');
+    assert.ok(!r.steps.some((s) => s.step === 'critical grace: waiting for in-flight push/merge/PR'), 'npm test must not trigger critical grace');
     assert.equal(r.cutAgents.length, 1, 'normal running turn is recorded in cutAgents');
     assert.equal(r.cutAgents[0].id, id);
     assert.equal(env.getShutdowns(), 1, 'runner /shutdown is called to cut the normal turn');
@@ -410,23 +560,13 @@ test('idea-1408: a normal running turn is still cut at the wait deadline as befo
   }
 });
 
-test('idea-1408: the critical-tool defer is bounded (criticalToolHoldMaxMs expires a hung tool; --kill-background overrides)', async () => {
-  const env = await startRealRunnerForRestart({ criticalToolHoldMaxMs: 40 });
-  try {
-    const id = env.h.create();
-    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-hung', name: 'Bash', input: { command: 'gh pr create --title "x"' } });
-    assert.deepEqual(env.h.runner.heldIds(), [id]);
-
-    // Before expiry: --kill-background still overrides the hold as for background work.
-    const forced = await env.runRestart({ killBackground: true });
-    assert.equal(forced.deferred, undefined);
-    assert.deepEqual(forced.killedBackground, [id]);
-    assert.equal(env.getShutdowns(), 1);
-
-    // After criticalToolHoldMaxMs elapses, the hung tool call is no longer held (no infinite hold).
-    await tick(60);
-    assert.deepEqual(env.h.runner.heldIds(), [], 'expired critical tool call no longer holds restarts');
-  } finally {
-    await env.cleanup();
-  }
+test('idea-1408: criticalGraceSec defaults to 180s and is overridable by --critical-grace or VS_RESTART_CRITICAL_GRACE', () => {
+  assert.equal(CRITICAL_GRACE_DEFAULT_SEC, 180);
+  assert.equal(criticalGraceDefault(undefined), 180);
+  assert.equal(criticalGraceDefault(''), 180);
+  assert.equal(criticalGraceDefault('-5'), 180);
+  assert.equal(criticalGraceDefault('0'), 0);
+  assert.equal(criticalGraceDefault('45'), 45);
+  assert.equal(parseArgs(['--critical-grace', '90']).criticalGraceSec, 90);
+  assert.throws(() => parseArgs(['--critical-grace', '-1']), /bad criticalGraceSec/);
 });
