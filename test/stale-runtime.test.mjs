@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeStale, getStale, packagedStamp, readBuildStamp, readRefSha, resetStaleCache, staleWarning } from "../server/stale-runtime.mjs";
+import { checkStampAgainstTip, computeStale, getStale, packagedStamp, readBuildStamp, readRefSha, resetStaleCache, staleWarning } from "../server/stale-runtime.mjs";
 
 const tmpDirs = [];
 test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
@@ -170,4 +170,18 @@ test("idea-595: a master that moved (reset away) invalidates the 60s cache for r
   assert.equal(peekStale(rootDir), null, "peek drops the value at once");
   await refreshStale({ rootDir, env: { VIBESQUAD_HOME: home }, now: 3000, compute });
   assert.equal(calls, 2, "refresh recomputes despite being inside 60s");
+});
+
+test("idea-1406: checkStampAgainstTip compares short/full shas and branch refs against build-stamp", () => {
+  const full = "42c0e32d11112222333344445555666677778888";
+  const old = "dbe0206911112222333344445555666677778888";
+  assert.deepEqual(checkStampAgainstTip({ commit: full }, "42c0e32d"), { checked: true, match: true, stampCommit: full, tipCommit: "42c0e32d" });
+  assert.deepEqual(checkStampAgainstTip({ commit: old }, "42c0e32d"), { checked: true, match: false, stampCommit: old, tipCommit: "42c0e32d" });
+  assert.deepEqual(checkStampAgainstTip(null, "42c0e32d"), { checked: false, match: true, stampCommit: null, tipCommit: null });
+
+  const repo = tmp();
+  mkdirSync(join(repo, ".git", "refs", "heads"), { recursive: true });
+  writeFileSync(join(repo, ".git", "refs", "heads", "master"), `${full}\n`);
+  assert.deepEqual(checkStampAgainstTip({ commit: old, repo: join(repo, ".git") }, "master"), { checked: true, match: false, stampCommit: old, tipCommit: full });
+  assert.deepEqual(checkStampAgainstTip({ commit: full, repo: join(repo, ".git") }, "master"), { checked: true, match: true, stampCommit: full, tipCommit: full });
 });
