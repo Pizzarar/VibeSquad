@@ -14,6 +14,7 @@ Data: every `compact-step` metric line with outcome=failed|timeout in `~/.vibesq
 - C1/C3: fresh runner status before sending. If the agent is running or queued, return skipped busy: the lead ladder defers and the next idle re-evaluates.
 - C2: `sendAgentPrompt` now returns the runner's `{ queued }` (runner-backend). While queued, a turn_ended before turn_started is ignored. The attempt clock starts at turn start, and the queue wait has its own 10 min cap.
 - C1/C3/C4 residual: a no-boundary turn end retries /compact alone once the runner shows idle with nothing queued, up to 3 sends. A late boundary (CLI-queued steer) counts as ok.
+- Metric `retries=` labels (usa-78, label-only): `C1` (steered into a running turn), `C4` (CLI-buffered turn behind idle), `C3/4` (direct no-boundary turn), `gone` (agent parked/exited after the /compact, so the CLI-held /compact died with it; never C1/C4).
 - C1 late boundary: when the runner log shows the /compact input landed while the turn was already running (`compactLanding` = steered), the retry first waits up to 240 s for the CLI to run the held /compact as its own turn. It stops early if the process is parked or exits. Without this, an immediate re-send compacted twice and skewed the adapter's open-turn count (the CLI runs the held /compact while the runner shows idle).
 - C5: per-attempt timeout is 240 s from turn start.
 - Metric: ` reason=<no-boundary|turn-failed|send|label-write|turn|queue>` and ` attempts=<n>` are appended after tokens=, so the providers-catalog regexes are unchanged.

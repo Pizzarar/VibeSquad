@@ -68,6 +68,7 @@ export function compactSpendFromLog(events) {
  *     (a) a `session` event appeared between s and `/compact` (C4: CLI already opened Turn 2), OR
  *     (b) a non-compact `input` was steered into the running turn that just ended at s (C4: CLI still has that input buffered as Turn 2).
  * "gone" = the process was parked or exited after `/compact` (a CLI-held /compact died with it); else "direct".
+ * `cause` is the metric retries= label only (state, not cause, drives control flow): C1 | C4 | C3/4 | gone.
  * since (ms): anchors on THIS send -- an input logged before it (an earlier attempt's) is never read as this one; an event
  * without a ts is not filtered. A coalesced input ("<wake>\n\n/compact") counts as the send's input.
  */
@@ -116,7 +117,7 @@ function classifyLanding(events, { since } = {}) {
       }
     }
   }
-  if (gone) return { state: "gone", cause: steerCause ?? "C3/4" };
+  if (gone) return { state: "gone", cause: "gone" }; // label-only: the /compact died with the process, so the retry is not a C1/C4 steer
   if (steerCause) return { state: "steered", cause: steerCause };
   return { state: "direct", cause: "C3/4" };
 }
@@ -344,6 +345,8 @@ const busyForCompact = (agent) => !isIdleForCompact(agent) || !!agent?.queued;
  *    A turn end before the /compact's own turn started is ignored, and the attempt clock starts at turn start.
  *  - C3/C4 merge: /compact folded into a queued input or batched with a steer still pending in the CLI -> plain text, no boundary.
  *    Same retry: once the agent is idle again its queue is drained, so the re-sent /compact runs alone.
+ *  - retries= labels (one per retry, label-only): C1 (steered into a running turn), C4 (CLI-buffered turn behind idle), C3/4 (direct
+ *    no-boundary turn), gone (agent parked/exited after /compact; the CLI-held /compact died with it, so not a C1/C4 steer).
  *  - C5 slow: compactions of 126-136s: per-attempt timeout 240s (from turn start).
  */
 export function createCompactor({
