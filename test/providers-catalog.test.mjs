@@ -3904,3 +3904,102 @@ test('usa-75: rev-parse HEAD failure backs off and does not retry rev-parse unti
   assert.equal(revParseCalls, 2, 'rev-parse was retried after backoff window passed');
   assert.equal(readRouteChangedAtForRepo(now, { git, readHead }).latest, '2026-11-25T12:00:00Z');
 });
+
+// ---------------------------------------------------------------- usa-76: windowed KPIs since previous review
+
+test('usa-76: buildUsageReviewPrompt computes windowed KPIs strictly after previousReview.at, tags small samples (<5), handles N=0, and labels lifetime delta', () => {
+  const home = tmp();
+  const promptOpts = { home, promptPath: path.join(home, 'missing.md'), warn: () => {} };
+  const prevAt = '2026-11-28T12:00:00.000Z';
+  const prevAtMs = Date.parse(prevAt);
+
+  // 200 historical units merged before/at prevAt -> lifetime KPIs barely move when 2 new units land
+  const oldUnits = Array.from({ length: 199 }, (_, i) => ({
+    mergedAtMs: prevAtMs - (i + 1) * 60_000,
+    reviewRounds: 1,
+    fixAfterMerge: false,
+    costUsd: 1,
+  }));
+  // Boundary unit at exact prevAtMs must ALSO be excluded (strict >)
+  const atBoundaryUnit = { mergedAtMs: prevAtMs, reviewRounds: 1, fixAfterMerge: false, costUsd: 1 };
+  const prevKpis = {
+    firstTryPassRate: 1,
+    avgReviewRounds: 1,
+    costPerUnit: 1,
+    cleanShare: 0.8,
+    fixAfterMergeRate: 0,
+    unitsMerged: 200,
+  };
+  const previousReview = { at: prevAt, kpis: prevKpis, opus: { ok: true, text: 'watch rounds' } };
+
+  // Case 1: N = 0 (only historical + exact-boundary units)
+  const zeroPrompt = buildUsageReviewPrompt(
+    { totals: { turns: 10, costUsd: 200 }, merged: { units: [...oldUnits, atBoundaryUnit] }, floor: { cleanShare: 0.8 } },
+    { ...promptOpts, previousReview },
+  );
+  assert.match(zeroPrompt, /Since last review \(0 units merged since 2026-11-28T12:00:00\.000Z\): no units merged\./);
+  assert.doesNotMatch(zeroPrompt, /\(small sample\)/, 'N=0 does not append small sample');
+  assert.match(zeroPrompt, /KPI delta since last review \(lifetime, 200 units\):.*firstTryPassRate 1->1 \(Δ0\)/, 'lifetime delta present and labeled');
+
+  // Case 2: 0 < N < 5 (2 units merged after prevAt with distinct KPIs -> small sample tag + real movement shown while lifetime rounds to ~1)
+  const windowUnitsSmall = [
+    { mergedAtMs: prevAtMs + 1_000, reviewRounds: 3, fixAfterMerge: true, costUsd: 4 },
+    { mergedAtMs: prevAtMs + 2_000, reviewRounds: 1, fixAfterMerge: false, costUsd: 2 },
+  ];
+  const smallPrompt = buildUsageReviewPrompt(
+    { totals: { turns: 12, costUsd: 206 }, merged: { units: [...oldUnits, atBoundaryUnit, ...windowUnitsSmall] }, floor: { cleanShare: 0.8 } },
+    { ...promptOpts, previousReview },
+  );
+  assert.match(
+    smallPrompt,
+    /Since last review \(2 units merged since 2026-11-28T12:00:00\.000Z\): firstTryPassRate 0\.5 \(lifetime 1\), avgReviewRounds 2 \(lifetime 1\.01\), costPerUnit 3 \(lifetime 1\.02\), fixAfterMergeRate 0\.5 \(lifetime 0\) \(small sample\)\./,
+    'windowed KPIs exclude pre-review/boundary units and append (small sample) when N < 5',
+  );
+  assert.match(smallPrompt, /KPI delta since last review \(lifetime, 202 units\):/, 'lifetime line still present and labeled');
+
+  // Case 3: N >= 5 (5 units merged after prevAt -> no small-sample tag)
+  const windowUnitsFive = [
+    ...windowUnitsSmall,
+    { mergedAtMs: prevAtMs + 3_000, reviewRounds: 1, fixAfterMerge: false, costUsd: 1 },
+    { mergedAtMs: prevAtMs + 4_000, reviewRounds: 1, fixAfterMerge: false, costUsd: 1 },
+    { mergedAtMs: prevAtMs + 5_000, reviewRounds: 2, fixAfterMerge: false, costUsd: 2 },
+  ];
+  const fivePrompt = buildUsageReviewPrompt(
+    { totals: { turns: 15, costUsd: 210 }, merged: { units: [...oldUnits, atBoundaryUnit, ...windowUnitsFive] }, floor: { cleanShare: 0.8 } },
+    { ...promptOpts, previousReview },
+  );
+  assert.match(
+    fivePrompt,
+    /Since last review \(5 units merged since 2026-11-28T12:00:00\.000Z\): firstTryPassRate 0\.6 \(lifetime 0\.99\), avgReviewRounds 1\.6 \(lifetime 1\.01\), costPerUnit 2 \(lifetime 1\.02\), fixAfterMergeRate 0\.2 \(lifetime 0\)\./,
+    'N=5 shows windowed KPIs without (small sample)',
+  );
+  assert.doesNotMatch(fivePrompt, /\(small sample\)/, 'N >= 5 omits (small sample)');
+});
+
+test('usa-76: runUsageReview persists kpisSinceLast on review records (null on first review, windowed thereafter)', async () => {
+  const home = tmp();
+  const promptFile = path.join(home, 'review-prompt.md');
+  fs.writeFileSync(promptFile, DEFAULT_USAGE_REVIEW_PROMPT, 'utf8');
+  let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+  const now = () => clock;
+  const runOpus = async () => ({ ok: true, text: 'Grade: none.', ms: 1 });
+  const runGemini = async () => ({ ok: true, text: 'Grade: none.', ms: 1 });
+
+  const u1 = { mergedAtMs: clock - 10_000, reviewRounds: 1, fixAfterMerge: false, costUsd: 1 };
+  await runUsageReview({ home, trigger: 'manual', usage: { totals: { turns: 1, costUsd: 1 }, merged: { units: [u1] }, floor: { cleanShare: 1 } }, runOpus, runGemini, promptPath: promptFile, now });
+
+  clock += 3_600_000;
+  const u2 = { mergedAtMs: clock - 1_000, reviewRounds: 3, fixAfterMerge: true, costUsd: 5 };
+  await runUsageReview({ home, trigger: 'manual', usage: { totals: { turns: 2, costUsd: 6 }, merged: { units: [u1, u2] }, floor: { cleanShare: 0.5 } }, runOpus, runGemini, promptPath: promptFile, now });
+
+  const records = readUsageReviews(home);
+  assert.equal(records.length, 2);
+  assert.equal(records[0].kpisSinceLast, null, 'first review has no prior review window');
+  assert.deepEqual(records[1].kpisSinceLast, {
+    firstTryPassRate: 0,
+    avgReviewRounds: 3,
+    costPerUnit: 5,
+    fixAfterMergeRate: 1,
+    unitsMerged: 1,
+  });
+});

@@ -3294,9 +3294,13 @@ function buildLedgerSnapshot(merged, rows) {
   return [...units, ...days];
 }
 
-/** usage KPI snapshot (used on each review record + for closed-loop deltas). */
-function usageKpis(u) {
-  const merged = u?.merged?.units ?? [];
+const SMALL_KPI_WINDOW_N = 5;
+
+const unitMergedAtMs = (x) =>
+  typeof x?.mergedAtMs === "number" && Number.isFinite(x.mergedAtMs) ? x.mergedAtMs : tsMs(x?.mergedAt);
+
+/** KPI snapshot over a merged-unit list (`cleanShare` omitted: floor needs agent/total spend, not per-unit). */
+function kpisForUnits(merged = []) {
   const n = merged.length;
   const rounds = merged.reduce((s, x) => s + (x.reviewRounds ?? 0), 0);
   const ftt = firstTryTally(merged);
@@ -3306,10 +3310,34 @@ function usageKpis(u) {
     firstTryPassRate: ftt.known ? round2(ftt.yes / ftt.known) : null,
     avgReviewRounds: n ? round2(rounds / n) : null,
     costPerUnit: n ? round2(cost / n) : null,
-    cleanShare: u?.floor?.cleanShare ?? null,
     fixAfterMergeRate: n ? round2(fix / n) : null,
     unitsMerged: n,
   };
+}
+
+/** usage KPI snapshot (used on each review record + for closed-loop deltas). Accepts a unit list or usage payload. */
+function usageKpis(u) {
+  if (Array.isArray(u)) return kpisForUnits(u);
+  const k = kpisForUnits(u?.merged?.units ?? []);
+  return {
+    firstTryPassRate: k.firstTryPassRate,
+    avgReviewRounds: k.avgReviewRounds,
+    costPerUnit: k.costPerUnit,
+    cleanShare: u?.floor?.cleanShare ?? null,
+    fixAfterMergeRate: k.fixAfterMergeRate,
+    unitsMerged: k.unitsMerged,
+  };
+}
+
+/** Windowed KPI snapshot for units merged strictly after `sinceAt` (or null when `sinceAt` is missing/invalid). */
+function usageKpisSince(u, sinceAt) {
+  const cutoff = toMs(sinceAt);
+  if (cutoff === null) return null;
+  const merged = (u?.merged?.units ?? []).filter((x) => {
+    const m = unitMergedAtMs(x);
+    return m !== null && m > cutoff;
+  });
+  return usageKpis(merged);
 }
 
 // ---------------------------------------------------------------- periodic Opus + Gemini usage review (usa-7)
@@ -3496,12 +3524,22 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     if (opusText) out.push(`Previous review Opus said: ${clip(opusText, 400)}`);
     if (geminiText) out.push(`Previous review Gemini said: ${clip(geminiText, 400)}`);
     const cur = usageKpis(u);
+    const sinceKpis = usageKpisSince(u, previousReview.at);
+    if (sinceKpis) {
+      const n = sinceKpis.unitsMerged;
+      if (n === 0) {
+        out.push(`Since last review (0 units merged since ${previousReview.at}): no units merged.`);
+      } else {
+        const sampleTag = n < SMALL_KPI_WINDOW_N ? " (small sample)" : "";
+        out.push(`Since last review (${n} unit${n === 1 ? "" : "s"} merged since ${previousReview.at}): firstTryPassRate ${sinceKpis.firstTryPassRate ?? "-"} (lifetime ${cur.firstTryPassRate ?? "-"}), avgReviewRounds ${sinceKpis.avgReviewRounds ?? "-"} (lifetime ${cur.avgReviewRounds ?? "-"}), costPerUnit ${sinceKpis.costPerUnit ?? "-"} (lifetime ${cur.costPerUnit ?? "-"}), fixAfterMergeRate ${sinceKpis.fixAfterMergeRate ?? "-"} (lifetime ${cur.fixAfterMergeRate ?? "-"})${sampleTag}.`);
+      }
+    }
     if (prevKpis) {
       const delta = {};
       for (const k of ["firstTryPassRate", "avgReviewRounds", "costPerUnit", "cleanShare", "fixAfterMergeRate"]) {
         delta[k] = prevKpis[k] === null || cur[k] === null ? null : round2(cur[k] - prevKpis[k]);
       }
-      out.push(`KPI delta since last review: firstTryPassRate ${prevKpis.firstTryPassRate ?? "-"}->${cur.firstTryPassRate ?? "-"} (Δ${delta.firstTryPassRate ?? "-"}), avgReviewRounds ${prevKpis.avgReviewRounds ?? "-"}->${cur.avgReviewRounds ?? "-"} (Δ${delta.avgReviewRounds ?? "-"}), costPerUnit ${prevKpis.costPerUnit ?? "-"}->${cur.costPerUnit ?? "-"} (Δ${delta.costPerUnit ?? "-"}), cleanShare ${prevKpis.cleanShare ?? "-"}->${cur.cleanShare ?? "-"} (Δ${delta.cleanShare ?? "-"}), fixAfterMergeRate ${prevKpis.fixAfterMergeRate ?? "-"}->${cur.fixAfterMergeRate ?? "-"}.`);
+      out.push(`KPI delta since last review (lifetime, ${cur.unitsMerged} unit${cur.unitsMerged === 1 ? "" : "s"}): firstTryPassRate ${prevKpis.firstTryPassRate ?? "-"}->${cur.firstTryPassRate ?? "-"} (Δ${delta.firstTryPassRate ?? "-"}), avgReviewRounds ${prevKpis.avgReviewRounds ?? "-"}->${cur.avgReviewRounds ?? "-"} (Δ${delta.avgReviewRounds ?? "-"}), costPerUnit ${prevKpis.costPerUnit ?? "-"}->${cur.costPerUnit ?? "-"} (Δ${delta.costPerUnit ?? "-"}), cleanShare ${prevKpis.cleanShare ?? "-"}->${cur.cleanShare ?? "-"} (Δ${delta.cleanShare ?? "-"}), fixAfterMergeRate ${prevKpis.fixAfterMergeRate ?? "-"}->${cur.fixAfterMergeRate ?? "-"}.`);
     }
   }
 
@@ -3713,6 +3751,7 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         interval,
         turnsAtRun: usage?.totals?.turns ?? 0,
         kpis: usageKpis(usage),
+        kpisSinceLast: usageKpisSince(usage, last?.at),
         opus: results[0],
         gemini: results[1],
         sentCardIds,
