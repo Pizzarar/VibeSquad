@@ -3767,7 +3767,15 @@ async function commandRemote(argv) {
       // Best-effort telemetry: never fail a remote command if the VS server/log is unavailable.
     }
   };
-  return remoteExec.runRemote(opts, { logMetric });
+  // idea-1395 B4: --gui asks the owner through the VS server as this agent (server/remote-gui-approvals.mjs).
+  const guiApi = {
+    post: (action, body) => {
+      const ctx = createContext({ env: process.env, identity: callerIdentity(resolveIdentity({ _: [] }, { recordWins: true })) });
+      if (!agentCallerOf(ctx)) throw Object.assign(new Error("403: vs remote --gui needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN)"), { status: 403 });
+      return postToVsServer(ctx, `/__vibesquad/remote-gui/${action}`, body);
+    },
+  };
+  return remoteExec.runRemote(opts, { logMetric, guiDeps: { guiApi } });
 }
 
 const VERB_HINTS = {

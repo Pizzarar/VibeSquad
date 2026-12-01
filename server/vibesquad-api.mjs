@@ -51,6 +51,7 @@ import {
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
 import { handleDecisionsAnswer, handleDecisionsList } from "./decisions.mjs";
+import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider } from "./auth.mjs";
 import {
   appendVsLogEntry,
@@ -378,6 +379,9 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   "/__vibesquad/runner/spawn",
   /^\/__vibesquad\/runner\/agents\/[^/]+\/(input|cancel|meta|archive|unarchive|resume)$/,
   /^\/api\/storybook\/[A-Za-z0-9._-]{1,64}\/suggestions\/?$/,
+  // idea-1395 B4: a verified agent asks for / polls / consumes / cancels its own `vs remote --gui` card. Never an answer:
+  // only the owner's Decision Desk answer (decisions/answer, not in this list) approves it.
+  /^\/__vibesquad\/remote-gui\/(request|poll|consume|cancel)$/,
 ]);
 // ---- E6a: what a bug-tester device may reach (deny-by-default; docs/PLAN_E6_TESTER_ROLES.md) ----
 // A tester is never the owner and never gets the read-only all-GET view: only these method + path pairs, on a canonical
@@ -577,6 +581,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
+  if (String(path).startsWith("/__vibesquad/remote-gui/")) return true; // idea-1395 B4: approval state is POST-only, never an open GET
   if (isTerminalsPath(path)) return true; // live shells and script logs
   if (isGitPath(path)) return true; // diffs are file contents (writes are owner-gated as non-GET)
   if (ADE_GATED_READ_PATHS.includes(path)) return true; // quick open / find in files: workspace file names and contents
@@ -2828,6 +2833,12 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };
         return path === "/__vibesquad/decisions" ? handleDecisionsList(req, res, dctx) : handleDecisionsAnswer(req, res, dctx);
       }
+      // idea-1395 B4 (tierA-security): `vs remote --gui` approval cards. Agent callers only (re-checked in the handler).
+      case "/__vibesquad/remote-gui/request":
+      case "/__vibesquad/remote-gui/poll":
+      case "/__vibesquad/remote-gui/consume":
+      case "/__vibesquad/remote-gui/cancel":
+        return handleRemoteGui(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 32 * 1024)), appendLog: appendVsLogEntry });
       case "/__vibesquad/brainstorm-restart":
         return handleBrainstormRestart(req, res, rootDir);
       case "/__vibesquad/lead-handoff":
