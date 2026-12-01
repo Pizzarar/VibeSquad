@@ -60,9 +60,14 @@ export function compactSpendFromLog(events) {
 }
 
 /**
- * K2a C1: where the last `/compact` input landed, from the agent's runner log. "steered" = the last status before it read running
- * (a wake opened the turn first: the CLI holds the /compact and, 16 of 20 times, runs it as its own turn right after, with the
- * runner showing idle); "gone" = the process was parked or exited after it (a CLI-held /compact died with it); else "direct".
+ * K2a C1 / F1 C4: where the last `/compact` input landed, from the agent's runner log.
+ * "steered" = the CLI is still running or has a buffered turn ahead of `/compact`, so `/compact` is queued behind it and will
+ * usually run as its own turn after that turn's result (while the runner shows idle):
+ *   - last status before `/compact` is "running" (C1), OR
+ *   - last status before `/compact` (at s) is "idle" AND either:
+ *     (a) a `session` event appeared between s and `/compact` (C4: CLI already opened Turn 2), OR
+ *     (b) a non-compact `input` was steered into the running turn that just ended at s (C4: CLI still has that input buffered as Turn 2).
+ * "gone" = the process was parked or exited after `/compact` (a CLI-held /compact died with it); else "direct".
  * since (ms): anchors on THIS send -- an input logged before it (an earlier attempt's) is never read as this one; an event
  * without a ts is not filtered. A coalesced input ("<wake>\n\n/compact") counts as the send's input.
  */
@@ -75,7 +80,33 @@ export function compactLanding(events, { since } = {}) {
   }
   if (j < 0) return "direct";
   for (let i = j + 1; i < events.length; i++) if (events[i]?.type === "parked" || events[i]?.type === "exit") return "gone";
-  for (let i = j - 1; i >= 0; i--) if (events[i]?.type === "status") return events[i].status === "running" ? "steered" : "direct";
+  let s = -1;
+  for (let i = j - 1; i >= 0; i--) if (events[i]?.type === "status") { s = i; break; }
+  if (s < 0) return "direct";
+  if (events[s].status === "running") return "steered";
+  if (events[s].status !== "idle") return "direct";
+  // C4 (a): CLI already opened the buffered turn (`session` emitted) after idle and before `/compact`.
+  for (let i = s + 1; i < j; i++) if (events[i]?.type === "session") return "steered";
+  // C4 (b): a non-compact input was steered into the running turn that just ended at s (CLI still has it buffered as Turn 2).
+  let sawTurnDone = false;
+  let sawRunning = false;
+  let sawSteeredInput = false;
+  for (let i = s - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.type === "parked" || e?.type === "exit") break;
+    if (e?.type === "status") {
+      if (e.status === "idle") break;
+      if (e.status === "running") {
+        if (sawSteeredInput) return "steered";
+        sawRunning = true;
+      }
+    } else if (e?.type === "turn_done") {
+      if (sawTurnDone || sawRunning) break;
+      sawTurnDone = true;
+    } else if (e?.type === "input" && !COMPACT_LINE_RE.test(String(e.text ?? ""))) {
+      sawSteeredInput = true;
+    }
+  }
   return "direct";
 }
 
