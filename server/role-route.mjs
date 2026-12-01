@@ -302,6 +302,14 @@ function nonEmpty(v) {
 /** R10: roles that never walk agy-claude (they keep direct claude first). */
 export const AGY_CLAUDE_EXCLUDED_ROLES = Object.freeze(new Set(["lead", "brainstorm"]));
 
+/** idea-1414: review-kind roles whose explicit provider/model pin must never failover across provider families. */
+export const REVIEW_ROLES = Object.freeze(new Set(["review", "ux-review"]));
+
+export function isReviewRole(nameOrKey, opts) {
+  const k = lookupRole(nameOrKey, opts)?.key ?? roleKey(nameOrKey);
+  return REVIEW_ROLES.has(k);
+}
+
 const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**

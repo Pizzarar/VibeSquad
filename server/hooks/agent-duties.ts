@@ -48,18 +48,21 @@ import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
-import { dropExpiredCaps, normalizeProviderFamily, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
+import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normalizeProviderFamily, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { normalizeStakes, resolveStakesRoute } from "../stakes-ladder.mjs";
 import { AGY_CLAUDE_FAMILY, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
+  PROVIDER_PIN_ENV,
+  PROVIDER_PIN_LABEL,
   ROUTE_OVERRIDE_ENV,
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
   cappedFamilies,
   isForeignModel,
+  isReviewRole,
   legacyDeepSeekReroute,
   legacyRouteMeta,
   legacyShadowMismatch,
@@ -185,6 +188,7 @@ const RESPAWN_DROPPED_LABELS = new Set([
   RESPAWNED_AS_LABEL, RESUME_MODE_LABEL, "digestFor", "digestTurn", // digestTurn = DIGEST_TURN_LABEL (declared below)
   // The respawn moves to the alternate provider on purpose: an inherited caller override would pin it back on the dead one.
   ROUTE_OVERRIDE_LABEL,
+  PROVIDER_PIN_LABEL,
 ]);
 
 /**
@@ -2402,7 +2406,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           profile: any;
           route: any;
           explicitCapped: boolean;
-          override: { provider: string; model: string; hopped: boolean; modelDropped: boolean } | null;
+          override: { provider: string; model: string; hopped: boolean; modelDropped: boolean; refused?: boolean } | null;
         } | null = null;
         // R10 (@per): agy-claude takes routed spawns only. A caller's own (not spawn_worker-derived) Claude model or effort
         // that differs from the agy rung, on a spawn that would have kept it before R10 (claude caller provider), pins
@@ -2433,6 +2437,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
             roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
+            if (roleRoute?.override?.refused) {
+              const fam = roleRoute.route?.provider || routeOverride?.provider || "unknown";
+              throw Object.assign(
+                new Error(
+                  `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                ),
+                { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
+              );
+            }
           }
         }
         // A2 (idea-986): an old name that pins DeepSeek (Work Order - DSP, Mechanical - DSF, alias Coder) runs as a role
@@ -2502,7 +2515,28 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerPm = splitProviderModel(config.provider, config.model);
           const matchedPm = splitProviderModel(matchedProfile.provider, matchedProfile.model);
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
-          if (wasExplicit || fuzzyOnCallerProvider) {
+          const legacyReviewPinned =
+            wasExplicit &&
+            isReviewRole(matchedProfile.name) &&
+            Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV] || rawCallerModel);
+          if (legacyReviewPinned) {
+            // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
+            // families by soft-line or quota logic; refuse with a clear error when hard-capped.
+            const q = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
+              stakes: stakesRaw,
+              kind: kindRaw,
+              role: matchedProfile.name,
+            });
+            if (q.overQuota) {
+              const fam = normalizeProviderFamily(matchedProfile.provider) || matchedProfile.provider;
+              throw Object.assign(
+                new Error(
+                  `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                ),
+                { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
+              );
+            }
+          } else if (wasExplicit || fuzzyOnCallerProvider) {
             const fo = resolveProfileWithFailover(matchedProfile, loadStoredProfiles(), usageList, {
               stakes: stakesRaw,
               kind: kindRaw,

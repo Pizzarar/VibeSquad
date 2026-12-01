@@ -21,6 +21,13 @@ export const ROUTE_OVERRIDE_LABEL = "vs.route-override";
  */
 export const ROUTE_OVERRIDE_ENV = "VS_ROUTE_OVERRIDE";
 
+/**
+ * idea-1414: marks a legacy review profile spawn (`Review - Sonnet`, `Review - Gemini`, `UX Reviewer - Opus`) where the
+ * caller explicitly pinned `provider` and/or `model` (legacy names never carry ROUTE_OVERRIDE_LABEL). Stripped if forged.
+ */
+export const PROVIDER_PIN_LABEL = "vs.provider-pin";
+export const PROVIDER_PIN_ENV = "VS_PROVIDER_PIN";
+
 const LADDER_FAMILIES = new Set(["claude", "antigravity-cli", "opencode", AGY_CLAUDE_FAMILY]);
 
 /**

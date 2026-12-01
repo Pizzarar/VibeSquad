@@ -17,8 +17,8 @@ import { planPathInText } from "../plan-log.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
-import { ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
-import { lookupRole } from "../role-route.mjs";
+import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
+import { isReviewRole, lookupRole } from "../role-route.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS } from "../art-duet.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
@@ -562,9 +562,13 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // H1 (idea-974): a ROLE-name spawn's caller provider/model win in the spawn hook (resolveRoute `explicit`); the hook can't
   // tell them from a filled-in default by config alone, so name them here. Only this tool writes it (forged ones are stripped).
   delete labels[ROUTE_OVERRIDE_LABEL];
+  delete labels[PROVIDER_PIN_LABEL];
   if (profile?.roleKey && (given.provider || given.model)) {
     const ov = routeOverrideLabel({ provider: given.provider, model: given.model });
     if (ov) labels[ROUTE_OVERRIDE_LABEL] = ov;
+  } else if (!profile?.roleKey && isReviewRole(profile?.name || profileName) && (given.provider || given.model)) {
+    // idea-1414: legacy review profiles never carry vs.route-override, so mark an explicit pin separately.
+    labels[PROVIDER_PIN_LABEL] = "1";
   }
   // R0 arm stamps are written only by this tool (a caller-supplied vs.arm would skew the per-lane counts).
   for (const k of [ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL]) delete labels[k];
@@ -577,7 +581,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // the stakes ladder, or drops it when the provider's own default runs.
   if (model) labels[MODEL_LABEL] = model;
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
-  const env = { VS_ROLE: role, ...(labels.profile ? { VS_PROFILE: labels.profile } : {}), ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}), ...(labels.lane ? { VS_LANE: labels.lane } : {}), ...(labels.team ? { VS_TEAM: labels.team } : {}) };
+  const env = { VS_ROLE: role, ...(labels.profile ? { VS_PROFILE: labels.profile } : {}), ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}), ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}), ...(labels.lane ? { VS_LANE: labels.lane } : {}), ...(labels.team ? { VS_TEAM: labels.team } : {}) };
   const created = await ctx.withBackend({ lane: labels.lane, requireRunner: true }, (b) =>
     b.createAgent({
       config: {

@@ -15,12 +15,13 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROLE_TABLE, lookupRole, resolveRoute, routeProviderFamily } from "./role-route.mjs";
+import { ROLE_TABLE, REVIEW_ROLES, isReviewRole, lookupRole, resolveRoute, routeProviderFamily } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
-export { ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
+export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
+export { REVIEW_ROLES, isReviewRole };
 
 /** Labels every routed spawn is stamped with (plus `profile` = the role or old profile name, and `wf`). */
 export const ROUTE_STAMP_LABELS = Object.freeze(["provider", "model", "tier", "stakes"]);
@@ -196,14 +197,21 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   let explicitCapped = false;
   let applied = null;
   if (explicit) {
-    applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped };
+    applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: false };
     if (route.reasons.includes("explicit-capped")) {
-      // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
-      const walk = resolveRoute(base, { roles: table });
-      if (walk?.provider && !walk.capped && walk.provider !== route.provider) {
-        route = ovModel && ovModelFam === walk.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
-        applied.hopped = true;
+      if (isReviewRole(found.key)) {
+        // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider families;
+        // keep route.capped = true and signal refusal so the caller returns a clear error.
         explicitCapped = true;
+        applied.refused = true;
+      } else {
+        // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
+        const walk = resolveRoute(base, { roles: table });
+        if (walk?.provider && !walk.capped && walk.provider !== route.provider) {
+          route = ovModel && ovModelFam === walk.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
+          applied.hopped = true;
+          explicitCapped = true;
+        }
       }
     }
   } else {
