@@ -127,9 +127,32 @@ vs remote mediapp [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status
   - `<N>`: real exit code from the remote command
   - `124`: command timed out (`--timeout`), remote process tree killed
   - `75`: host lock busy (fail-fast or `--wait` expired)
-  - `64`: `--gui` requested (held for Block 4)
   - `255`: SSH connect/transport failure (after connect-only retries)
 - **No-secrets rule:** `vs remote` never passes agent/provider env vars through to SSH, never prints resolved host/SSH configs, caps stdout/stderr at 64 KB each (tail kept, truncation noted), masks secret/token patterns in output and logs, and writes one `vs log metric` line per call (host, agent, mode, exit, secs, masked first 80 chars of cmd).
+
+### GUI launches (`--gui`)
+
+Opens a window in the owner's active Windows session via a one-shot interactive scheduled task (`schtasks /it /rl LIMITED`, `scripts/remote/gui-wrapper.ps1` staged under `%USERPROFILE%\vs-scratch\<agent>\gui-<id>\`):
+
+```bash
+vs remote mediapp --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]
+```
+
+- **Server prerequisite:** the approval endpoint (`/__vibesquad/remote-gui/*`) requires a running VS server build that includes it (restart the server after merging). Only agents can run `--gui` (the card is tied to the calling agent; the owner's own shell cannot).
+- **Approval card (G gate):** after checking `query user` for an Active owner session, the server posts a yes/no Decision Desk card. Its lean is `"No: don't launch"`, and only an explicit pick of `"Yes: launch it once now"` approves (lean, not, dismiss, reply, or timeout all decline). Approvals are single-use, bound to host + command (`argv`) + timeout + screenshot, and expire after 30 min (`--approve-wait` defaults to `15m`, max `30m`). The per-host slot lock (`--wait`, default `300` s) is acquired only after approval.
+- **Task cleanup:** the wrapper kills the program at `--timeout` (for Store-stub apps like Windows 11 Notepad, newly started same-name processes in the session are also tracked and killed). Both normal exit and signal handlers always stop tracked PIDs, end and delete the `VS-remote-gui-<id>` task (`schtasks /delete /f`), and verify deletion with `/query` (3 attempts). `--gui-dry-run` verifies create, query and delete with no card and no `/run`.
+- **Screenshot (`--screenshot <s>`):** captures a PNG after `<s>` seconds, copies it back to forge at `$VIBESQUAD_HOME/scratch/remote-gui/<agent>/gui-<id>/shot.png`, and prints `screenshot: <path>`.
+- **GUI exit codes:**
+  - `77`: not approved (declined, lean, dismissed, `--approve-wait` timeout, card post error, or refused consume)
+  - `78`: the owner is not logged in (no Active session in `query user`)
+  - `79`: scheduled task deletion not confirmed after retries (manual delete command printed)
+  - `75`: host lock busy after `--wait` (approval is cancelled)
+  - `124`: program hit `--timeout` and was killed
+- **Owner done-check** (from forge, after server restart, with the owner logged in):
+  ```bash
+  vs remote mediapp --gui --timeout 30 --screenshot 10 -- notepad.exe
+  ```
+  Pick `"Yes: launch it once now"` on the Desk: Notepad opens, closes after ~30 s (exit `124`), prints `screenshot: .../shot.png`, and `vs remote mediapp -- 'schtasks /query /fo csv /nh | Select-String VS-remote-gui'` returns nothing.
 
 ## Godot and Windows-only jobs: SSH stdio bridge
 

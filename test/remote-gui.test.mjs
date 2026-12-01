@@ -49,7 +49,7 @@ const decodeStep = (args) => {
 const resultLine = (done, out = "", err = "") =>
   `VSGUI_RESULT ${Buffer.from(JSON.stringify({ done: done ? JSON.stringify(done) : null, stdout: out, stderr: err })).toString("base64")}\n`;
 
-const QUERY_ACTIVE = "VSGUI_USER fugma\n USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\n fugma                 rdp-tcp#0           1  Active         11  12/1/2026 5:34 PM\n";
+const QUERY_ACTIVE = "VSGUI_USER winuser\n USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\n winuser                 rdp-tcp#0           1  Active         11  12/1/2026 5:34 PM\n";
 
 /** A scenario harness. `answers` overrides per-step ssh output; `api` overrides approval statuses. */
 function harness({ answers = {}, pollStatuses = ["approved"], requestError, consumeError, onStep } = {}) {
@@ -139,11 +139,11 @@ describe("remote --gui helpers", () => {
   });
 
   test("parseQueryUser needs the user's session Active (rdp or console), not Disc", () => {
-    assert.equal(parseQueryUser(QUERY_ACTIVE.replace(/^VSGUI_USER.*\n/, ""), "fugma").active, true);
-    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n>fugma     console      1  Active  none  x\n", "Fugma").active, true);
-    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n fugma                  2  Disc  none  x\n", "fugma").active, false);
-    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n other     console      1  Active  none  x\n", "fugma").active, false);
-    assert.equal(parseQueryUser("No User exists for *\n", "fugma").active, false);
+    assert.equal(parseQueryUser(QUERY_ACTIVE.replace(/^VSGUI_USER.*\n/, ""), "winuser").active, true);
+    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n>winuser     console      1  Active  none  x\n", "WinUser").active, true);
+    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n winuser                  2  Disc  none  x\n", "winuser").active, false);
+    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n other     console      1  Active  none  x\n", "winuser").active, false);
+    assert.equal(parseQueryUser("No User exists for *\n", "winuser").active, false);
   });
 
   test("every remote step fits the 8100 cap", () => {
@@ -204,14 +204,14 @@ describe("remote --gui flow", () => {
   });
 
   test("owner not logged in: exit 78 before any card", async () => {
-    const h = harness({ answers: { query: { stdout: "VSGUI_USER fugma\nNo User exists for *\n" } } });
+    const h = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
     assert.equal(h.posts.length, 0);
     assert.match(h.stderr.text, /owner not logged in/);
   });
 
   test("owner left between approval and run: exit 78 after consume, no task", async () => {
-    const h = harness({ answers: { query: (n) => ({ stdout: n === 1 ? QUERY_ACTIVE : "VSGUI_USER fugma\n fugma   2  Disc  none x\n" }) } });
+    const h = harness({ answers: { query: (n) => ({ stdout: n === 1 ? QUERY_ACTIVE : "VSGUI_USER winuser\n winuser   2  Disc  none x\n" }) } });
     assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
     assert.deepEqual(h.names(), ["query", "query"]);
   });
