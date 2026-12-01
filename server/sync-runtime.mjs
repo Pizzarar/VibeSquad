@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -149,9 +149,10 @@ const describeErr = (err) => String(err?.stderr || "").trim().split("\n")[0] || 
  * step back, leaves build-stamp.json at the old commit and returns `{synced: false, error}`.
  * `commit` defaults to HEAD; runSync passes the sha it guarded. `ops.rename` is injectable for tests.
  */
-export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}, commit = null } = {}) {
+export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}, commit = null, builtFrom = null } = {}) {
   const rename = ops.rename ?? renameSync;
   const runtimeDir = runtimeDirFor(env);
+  const builtRoot = builtFrom ?? repoRoot;
 
   let sha;
   let tracked;
@@ -176,7 +177,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
       throw new Error(`cannot write the tracked files at ${short(sha)} (${describeErr(err)})`);
     }
     for (const entry of BUILT_ENTRIES) {
-      const src = join(repoRoot, entry);
+      const src = join(builtRoot, entry);
       if (existsSync(src)) cpSync(src, join(stage, entry), { recursive: true });
     }
     const files = existsSync(stage) ? listFiles(stage).sort() : [];
@@ -186,7 +187,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     for (const rel of files) {
       if (trackedKeys.has(pathKey(rel))) continue;
       if (!BUILT_ENTRIES.some((e) => rel.startsWith(`${e}/`))) throw new Error(`staged ${rel} is not tracked at ${short(sha)}`);
-      if (statSync(join(stage, rel)).size !== statSync(join(repoRoot, rel)).size) throw new Error(`staged ${rel} does not match the repo copy`);
+      if (statSync(join(stage, rel)).size !== statSync(join(builtRoot, rel)).size) throw new Error(`staged ${rel} does not match the repo copy`);
     }
     const stale = [];
     for (const dir of MIRRORED_DIRS) {
@@ -576,22 +577,28 @@ const ACTION = {
  * live-needs report since the last synced commit. It never restarts the server or runner.
  * Returns `{synced, refused?, skipped?, live, dist, pending}`.
  */
+export function cacheWorktreesDir(env = process.env) {
+  return join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "vibesquad-sync-worktrees");
+}
+
+function removeTempWorktree(repoRoot, wtDir, git) {
+  try { git(repoRoot, "worktree", "remove", "--force", wtDir); } catch {}
+  try { rmSync(wtDir, { recursive: true, force: true }); } catch {}
+  try { git(repoRoot, "worktree", "prune"); } catch {}
+}
+
 export function runSync({
   repoRoot = rootDir, env = process.env, force = false, noBuild = false, dryRun = false, lockTimeoutMs = 5000,
   git = defaultGit, build = viteBuild, log = (line) => console.log(line), now = Date.now, ignoreDrain = false, logVs = null,
-  tip = null,
+  tip = null, ancestors = [],
 } = {}) {
   let head = null;
   try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
-  let graph = importGraph(repoRoot);
+  const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
+  const graph = importGraph(repoRoot);
   // `npm run build` runs vite and then this script: the dist it just wrote is the build of the current tree.
-  if (!dryRun && head && env.npm_lifecycle_event === "build" && existsSync(join(repoRoot, "dist"))) {
+  if (!dryRun && !wantTip && head && env.npm_lifecycle_event === "build" && existsSync(join(repoRoot, "dist"))) {
     try { writeDistStamp(repoRoot, head, git, graph); } catch {}
-  }
-  const skip = syncSkipReason(repoRoot, { force, git });
-  if (skip) {
-    log(`[sync-runtime] skipped: ${skip} (use --force or VIBESQUAD_SYNC_FORCE=1)`);
-    return { synced: false, skipped: skip };
   }
   const runtimeDir = runtimeDirFor(env);
   // The runtime dir is created only once the git and drain guards and the --no-build check have passed (the sync lock or
@@ -600,31 +607,41 @@ export function runSync({
     log(`[sync-runtime] refused: ${why}; the live runtime is unchanged`);
     return { synced: false, refused: why, ...extra };
   };
-  // idea-1406: when a specific tip is requested, never silently build a different HEAD. Fast-forward the main checkout
-  // ONLY when it is completely clean (zero tracked modifications) and the tip is a descendant of HEAD; otherwise refuse.
-  const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
+
+  // idea-1406 (Hub4 binding constraints):
+  // - When a specific `tip` is requested, NEVER checkout, reset, or fast-forward the shared main checkout (other lanes
+  //   keep dirty docs/files there). Build ONLY from a clean detached worktree under ~/.cache.
+  // - For folded requests (`ancestors`), refuse if any earlier folded tip is not an ancestor of `tip`.
   let tipSha = null;
-  const checkFastForward = (curHead) => {
-    if (!tipSha || tipSha === curHead) return null;
-    const dirt = statusPaths(repoRoot, git, "no");
-    if (dirt.length) return `cannot fast-forward main checkout to tip ${short(tipSha)}: working tree has uncommitted changes (${dirt[0]}${dirt.length > 1 ? ` +${dirt.length - 1} more` : ""})`;
-    if (!curHead) return `cannot verify HEAD before fast-forwarding to tip ${short(tipSha)}`;
-    try {
-      git(repoRoot, "merge-base", "--is-ancestor", curHead, tipSha);
-    } catch {
-      return `requested tip ${short(tipSha)} is not a descendant of HEAD ${short(curHead)}; refusing to build a different commit`;
-    }
-    return null;
-  };
   if (wantTip) {
     try {
       tipSha = git(repoRoot, "rev-parse", "--verify", `${wantTip}^{commit}`);
     } catch (err) {
       return refuse(`requested tip ${wantTip} is not a known commit (${firstLine(err)})`);
     }
-    const ffErr = checkFastForward(head);
-    if (ffErr) return refuse(ffErr);
+    const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
+    for (const anc of reqAncestors) {
+      let ancSha;
+      try {
+        ancSha = git(repoRoot, "rev-parse", "--verify", `${anc}^{commit}`);
+      } catch (err) {
+        return refuse(`earlier folded tip ${anc} is not a known commit (${firstLine(err)})`);
+      }
+      if (ancSha === tipSha) continue;
+      try {
+        git(repoRoot, "merge-base", "--is-ancestor", ancSha, tipSha);
+      } catch {
+        return refuse(`earlier folded tip ${short(ancSha)} is not an ancestor of newest tip ${short(tipSha)}; refusing to drop folded work`);
+      }
+    }
+  } else {
+    const skip = syncSkipReason(repoRoot, { force, git });
+    if (skip) {
+      log(`[sync-runtime] skipped: ${skip} (use --force or VIBESQUAD_SYNC_FORCE=1)`);
+      return { synced: false, skipped: skip };
+    }
   }
+
   // idea-197: a sync while a `vs restart` waits on a coordinated drain swaps live runtime files under that restart (and the
   // runner supervisor restarts on runner changes). Refuse until the restart goes through or the D2 window ends; --force
   // covers the git guard only; the owner's --ignore-drain / VIBESQUAD_IGNORE_DRAIN=1 goes ahead and logs one
@@ -643,36 +660,66 @@ export function runSync({
   }
 
   const body = () => {
-    if (!dryRun && tipSha) {
-      try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
-      if (tipSha !== head) {
-        const ffErr = checkFastForward(head);
-        if (ffErr) return refuse(ffErr);
-        try {
-          git(repoRoot, "merge", "--ff-only", tipSha);
-        } catch (err) {
-          return refuse(`cannot fast-forward main checkout to tip ${short(tipSha)} (${firstLine(err)})`);
-        }
-        try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
-        if (head !== tipSha) return refuse(`HEAD ${short(head)} does not match requested tip ${short(tipSha)} after fast-forward`);
-        graph = importGraph(repoRoot);
-        log(`[sync-runtime] fast-forwarded main checkout to tip ${short(tipSha)}`);
-      }
-    }
-    const target = dryRun && tipSha ? tipSha : head;
+    const target = tipSha ?? head;
     const prev = readJson(join(runtimeDir, "build-stamp.json"))?.commit ?? null;
-    const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, target, { git, graph });
-    const dist = distStatus(repoRoot, target, { git, graph });
-    const range = `${typeof prev === "string" ? short(prev) : "?"}..${short(target) || "?"}`;
     const at = new Date(now()).toISOString();
 
     if (dryRun) {
-      if (tipSha && tipSha !== head) log(`[sync-runtime] dry run: would fast-forward main checkout from ${short(head)} to tip ${short(tipSha)}`);
+      const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, target, { git, graph });
+      const dist = distStatus(repoRoot, target, { git, graph });
+      const range = `${typeof prev === "string" ? short(prev) : "?"}..${short(target) || "?"}`;
+      if (tipSha) log(`[sync-runtime] dry run: would build tip ${short(tipSha)} in a clean worktree under ${cacheWorktreesDir(env)}`);
       log("[sync-runtime] dry run: nothing copied or built");
       const pending = restartDebt(repoRoot, runtimeDir, env, live, at, { git });
       report({ log, range, live, built: false, dist, pending, dryRun: true });
       return { synced: false, dryRun: true, live, dist, pending };
     }
+
+    if (tipSha) {
+      const cacheBase = cacheWorktreesDir(env);
+      mkdirSync(cacheBase, { recursive: true });
+      const wtDir = join(cacheBase, `tip-${short(tipSha)}-${process.pid}-${randomBytes(4).toString("hex")}`);
+      try {
+        git(repoRoot, "worktree", "add", "--detach", "--force", wtDir, tipSha);
+      } catch (err) {
+        removeTempWorktree(repoRoot, wtDir, git);
+        return refuse(`cannot create clean worktree for tip ${short(tipSha)} under ${cacheBase} (${firstLine(err)})`);
+      }
+      try {
+        linkNodeModules(repoRoot, wtDir);
+        const wtGraph = importGraph(wtDir);
+        const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, tipSha, { git, graph: wtGraph });
+        const dist = distStatus(wtDir, tipSha, { git, graph: wtGraph });
+        const range = `${typeof prev === "string" ? short(prev) : "?"}..${short(tipSha)}`;
+        let built = false;
+        if (dist.stale) {
+          if (noBuild) return refuse(`dist is stale (${dist.reason}) and --no-build was given`, { live, dist });
+          log(`[sync-runtime] building tip ${short(tipSha)} in clean worktree ${wtDir}: ${dist.reason}`);
+          const b = build(wtDir);
+          if (!b?.ok) return refuse(`dist is stale (${dist.reason}) and the build failed: ${b?.error ?? "unknown error"}`, { live, dist });
+          try { writeDistStamp(wtDir, tipSha, git, wtGraph); } catch {}
+          built = true;
+        }
+
+        const res = syncRuntimeDir(repoRoot, { env, commit: tipSha, builtFrom: wtDir });
+        if (!res.synced) return refuse(`${res.error ?? "copy failed"}; build-stamp.json not advanced`, { live, dist });
+        const gone = res.pruned?.length ? `, removed ${res.pruned.length} file(s) no longer tracked: ${res.pruned.slice(0, 5).join(" ")}${res.pruned.length > 5 ? ` +${res.pruned.length - 5} more` : ""}` : "";
+        log(`[sync-runtime] synced ${res.runtimeDir} (${short(res.commit)}, clean worktree under ${cacheBase}${gone})`);
+
+        const pending = restartDebt(repoRoot, runtimeDir, env, live, at, { git });
+        try {
+          writeFileSync(join(runtimeDir, LIVE_NEEDS_FILE), JSON.stringify({ at, from: prev, to: tipSha, live, pending }, null, 2), "utf8");
+        } catch {}
+        report({ log, range, live, built, dist, pending });
+        return { ...res, built, live, dist, pending, worktreeDir: wtDir, ...(drainOverride ? { drainOverride } : {}) };
+      } finally {
+        removeTempWorktree(repoRoot, wtDir, git);
+      }
+    }
+
+    const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, head, { git, graph });
+    const dist = distStatus(repoRoot, head, { git, graph });
+    const range = `${typeof prev === "string" ? short(prev) : "?"}..${short(head) || "?"}`;
 
     let built = false;
     if (dist.stale) {
@@ -700,8 +747,8 @@ export function runSync({
 
   if (dryRun) return body();
   // --no-build with a stale dist is refused before the lock: the lock file lives in the runtime dir and would create it.
-  if (noBuild) {
-    const early = distStatus(repoRoot, tipSha ?? head, { git, graph });
+  if (noBuild && !tipSha) {
+    const early = distStatus(repoRoot, head, { git, graph });
     if (early.stale) return refuse(`dist is stale (${early.reason}) and --no-build was given`, { dist: early });
   }
   let entered = false;
@@ -741,6 +788,7 @@ export function parseSyncArgv(argv) {
   let dryRun = false;
   let ignoreDrain = false;
   let tip = null;
+  const ancestors = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--force") force = true;
@@ -755,11 +803,19 @@ export function parseSyncArgv(argv) {
       const v = a.slice("--tip=".length);
       if (!v || v.startsWith("-")) return { error: "--tip requires a commit or ref" };
       tip = v;
+    } else if (a === "--require-ancestor") {
+      const v = argv[++i];
+      if (!v || v.startsWith("-")) return { error: "--require-ancestor requires a commit or ref" };
+      ancestors.push(v);
+    } else if (a.startsWith("--require-ancestor=")) {
+      const v = a.slice("--require-ancestor=".length);
+      if (!v || v.startsWith("-")) return { error: "--require-ancestor requires a commit or ref" };
+      ancestors.push(v);
     } else {
-      return { error: `unknown flag ${a} (known: ${[...FLAGS, "--tip <ref>"].join(" ")})` };
+      return { error: `unknown flag ${a} (known: ${[...FLAGS, "--tip <ref>", "--require-ancestor <ref>"].join(" ")})` };
     }
   }
-  return { force, noBuild, dryRun, ignoreDrain, tip };
+  return { force, noBuild, dryRun, ignoreDrain, tip, ancestors };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
@@ -775,6 +831,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
       dryRun: parsed.dryRun,
       ignoreDrain: parsed.ignoreDrain || drainOverrideRequested(argv),
       tip: parsed.tip,
+      ancestors: parsed.ancestors,
     });
     if (res.refused) process.exitCode = 1;
     // idea-398: the restart-request loop runs this script and reads the outcome here instead of parsing log lines.

@@ -328,10 +328,11 @@ test("idea-404: a failure while removing stale files rolls back the new files an
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base);
 });
 
-test("idea-1406: runSync with --tip fast-forwards clean behind main checkout and builds the requested tip", () => {
+test("idea-1406 (Hub4 #2): runSync --tip builds ONLY in a clean worktree under ~/.cache and never touches main checkout HEAD or dirty files", () => {
   const dir = trackedRepo();
-  const oldHead = git(dir, "rev-parse", "HEAD");
-  // Create a newer commit on a separate branch (simulating origin/master or a worktree push while main checkout is behind).
+  put(dir, "docs/note.md", "doc-v1");
+  const oldHead = commitAll(dir, "add doc");
+  // Create a newer commit on a separate branch while main checkout stays behind AND dirty.
   git(dir, "checkout", "-qb", "ahead");
   put(dir, "server/a.mjs", "a-at-tip");
   put(dir, "src/app.ts", "export const v = 2;");
@@ -339,80 +340,91 @@ test("idea-1406: runSync with --tip fast-forwards clean behind main checkout and
   git(dir, "checkout", "-q", "master");
   assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
 
+  // Leave dirty docs AND dirty server code in the shared main checkout.
+  put(dir, "docs/note.md", "other-lane-dirty-doc");
+  put(dir, "server/a.mjs", "other-lane-dirty-code");
+
   const { runtime, env } = fakeInstall();
+  const cacheHome = tmp();
+  const envWithCache = { ...env, XDG_CACHE_HOME: cacheHome };
   const lines = [];
+  let builtDir = null;
   let builtAt = null;
   const res = runSync({
     repoRoot: dir,
-    env,
+    env: envWithCache,
     tip: tipSha.slice(0, 8),
-    build: (r) => { builtAt = git(r, "rev-parse", "HEAD"); put(r, "dist/index.html", "built-tip"); return { ok: true }; },
+    build: (r) => {
+      builtDir = r;
+      builtAt = git(r, "rev-parse", "HEAD");
+      put(r, "dist/index.html", "built-tip");
+      return { ok: true };
+    },
     log: (l) => lines.push(l),
   });
   assert.equal(res.synced, true, lines.join("\n"));
   assert.equal(res.commit, tipSha);
-  assert.equal(builtAt, tipSha, "vite build ran at the requested tip, not the old HEAD");
-  assert.equal(git(dir, "rev-parse", "HEAD"), tipSha, "main checkout was fast-forwarded to tip");
+  assert.ok(builtDir && builtDir.startsWith(join(cacheHome, "vibesquad-sync-worktrees")), `expected build under ~/.cache worktree, got ${builtDir}`);
+  assert.notEqual(builtDir, dir, "never builds inside the shared main checkout");
+  assert.equal(builtAt, tipSha, "build ran at the requested tip");
+  assert.ok(!existsSync(builtDir), "temporary worktree under ~/.cache is cleaned up");
+  // Shared main checkout was NEVER checked out, reset, or fast-forwarded, and all dirty files are untouched.
+  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead, "main checkout HEAD never moved");
+  assert.equal(read(dir, "docs/note.md"), "other-lane-dirty-doc", "dirty docs in main checkout untouched");
+  assert.equal(read(dir, "server/a.mjs"), "other-lane-dirty-code", "dirty code in main checkout untouched");
+  // Live runtime received the requested tip's tracked files and built dist.
   assert.equal(read(runtime, "server/a.mjs"), "a-at-tip");
   assert.equal(read(runtime, "dist/index.html"), "built-tip");
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, tipSha);
-  assert.match(lines.join("\n"), /fast-forwarded main checkout to tip/);
 });
 
-test("idea-1406: dirty main checkout behind tip never discards edits (code dirt skips; docs dirt refuses)", () => {
+test("idea-1406 (Hub4 #3): folded requests build newest tip when earlier tips are ancestors, and refuse when an earlier tip is not an ancestor", () => {
   const dir = trackedRepo();
-  put(dir, "docs/note.md", "v1");
-  const oldHead = commitAll(dir, "add doc");
-  git(dir, "checkout", "-qb", "ahead");
-  put(dir, "server/a.mjs", "a-at-tip");
-  const tipSha = commitAll(dir, "tip commit");
+  const base = git(dir, "rev-parse", "HEAD");
+  git(dir, "checkout", "-qb", "linear");
+  put(dir, "server/a.mjs", "a-mid");
+  const mid = commitAll(dir, "mid");
+  put(dir, "server/a.mjs", "a-newest");
+  const newest = commitAll(dir, "newest");
+
+  // A diverged branch off base (not an ancestor of newest).
+  git(dir, "checkout", "-qb", "diverged", base);
+  put(dir, "server/a.mjs", "a-diverged");
+  const diverged = commitAll(dir, "diverged");
   git(dir, "checkout", "-q", "master");
 
   const { runtime, env } = fakeInstall();
-  writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: oldHead }));
+  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+  writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: base }));
 
-  // 1) Dirty code file -> skipped, edits intact, HEAD & stamp unchanged.
-  put(dir, "server/a.mjs", "wip-edit");
-  const skipped = runSync({ repoRoot: dir, env, tip: tipSha, build: okBuild, log: () => {} });
-  assert.equal(skipped.synced, false);
-  assert.match(skipped.skipped ?? "", /working tree not clean/);
-  assert.equal(read(dir, "server/a.mjs"), "wip-edit", "dirty code edit is preserved");
-  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
-  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, oldHead);
-
-  // 2) Clean code, dirty docs/ (ignored by guardDirt) -> refused to fast-forward, docs edit intact, HEAD & stamp unchanged.
-  git(dir, "checkout", "-q", "--", "server/a.mjs");
-  put(dir, "docs/note.md", "uncommitted-doc-edit");
-  const refused = runSync({ repoRoot: dir, env, tip: tipSha, build: okBuild, log: () => {} });
+  // 1) Earlier folded tip `diverged` is NOT an ancestor of `newest` -> refuse loudly, runtime untouched.
+  const refused = runSync({ repoRoot: dir, env: envWithCache, tip: newest, ancestors: [mid, diverged], build: okBuild, log: () => {} });
   assert.equal(refused.synced, false);
-  assert.match(refused.refused ?? "", /cannot fast-forward main checkout.*uncommitted changes/);
-  assert.equal(read(dir, "docs/note.md"), "uncommitted-doc-edit", "dirty docs edit is preserved");
-  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
-  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, oldHead);
+  assert.match(refused.refused ?? "", /earlier folded tip .* is not an ancestor of newest tip/);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "old runtime stamp preserved on refusal");
+
+  // 2) Earlier folded tips [base, mid] ARE ancestors of `newest` -> builds `newest` cleanly.
+  const ok = runSync({ repoRoot: dir, env: envWithCache, tip: newest, ancestors: [base, mid], build: okBuild, log: () => {} });
+  assert.equal(ok.synced, true, ok.refused);
+  assert.equal(ok.commit, newest);
+  assert.equal(read(runtime, "server/a.mjs"), "a-newest");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, newest);
+  assert.equal(git(dir, "rev-parse", "HEAD"), base, "main checkout HEAD still untouched");
 });
 
-test("idea-1406: runSync with --tip refuses non-descendant or unknown tip instead of building a different HEAD", () => {
+test("idea-1406: runSync with --tip refuses unknown tip and parseSyncArgv parses --tip and --require-ancestor", () => {
   const dir = trackedRepo();
-  const base = git(dir, "rev-parse", "HEAD");
-  put(dir, "server/a.mjs", "a2");
-  const ahead = commitAll(dir, "a2");
   const { runtime, env } = fakeInstall();
-
-  // Tip is behind HEAD (not a descendant of HEAD) -> refuse, never build HEAD.
-  const behind = runSync({ repoRoot: dir, env, tip: base, build: okBuild, log: () => {} });
-  assert.equal(behind.synced, false);
-  assert.match(behind.refused ?? "", /not a descendant of HEAD/);
-  assert.equal(git(dir, "rev-parse", "HEAD"), ahead);
-  assert.ok(!existsSync(join(runtime, "build-stamp.json")));
-
-  // Unknown tip -> refuse.
   const unknown = runSync({ repoRoot: dir, env, tip: "deadbeef1234", build: okBuild, log: () => {} });
   assert.equal(unknown.synced, false);
   assert.match(unknown.refused ?? "", /not a known commit/);
+  assert.ok(!existsSync(join(runtime, "build-stamp.json")));
 
-  // parseSyncArgv supports --tip <ref> and --tip=<ref> and rejects missing/unknown flags.
-  assert.equal(parseSyncArgv(["--tip", "42c0e32d"]).tip, "42c0e32d");
+  const parsed = parseSyncArgv(["--tip", "42c0e32d", "--require-ancestor", "1111111", "--require-ancestor=2222222"]);
+  assert.equal(parsed.tip, "42c0e32d");
+  assert.deepEqual(parsed.ancestors, ["1111111", "2222222"]);
   assert.equal(parseSyncArgv(["--tip=42c0e32d", "--dry-run"]).tip, "42c0e32d");
   assert.match(parseSyncArgv(["--tip"]).error ?? "", /--tip requires/);
+  assert.match(parseSyncArgv(["--require-ancestor"]).error ?? "", /--require-ancestor requires/);
   assert.match(parseSyncArgv(["--bogus"]).error ?? "", /unknown flag/);
 });
