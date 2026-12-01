@@ -12,7 +12,7 @@ import { parseClaudeRateLimit } from '../limits.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
 
-const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'execute']);
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_command', 'execute']);
 function maskToolInput(name, input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   if (!SHELL_TOOLS.has(String(name ?? '').toLowerCase())) return input;

@@ -2,14 +2,18 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
-import { Runner } from "../runner/runner.mjs";
+import { Runner, criticalToolCommand } from "../runner/runner.mjs";
 import { createServer as createRunnerServer } from "../runner/server.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
+import { createAcpAdapter } from "../runner/adapters/acp.mjs";
+import { reapCmdText } from "../runner/reap.mjs";
+import { planDetached } from "../runner/detached.mjs";
 import { blockingLines, drainGuardMessage, heldCmdRedacted } from "../server/restart-coord.mjs";
 import { heldByLead } from "../server/restart-request.mjs";
 
@@ -265,4 +269,198 @@ test("idea-1431: claude adapter masks Bash tool_use input.command while leaving 
   const editEvt = events.find((e) => e.type === "tool" && e.id === "tu-edit");
   assert.ok(editEvt, "Edit tool event emitted");
   assert.deepEqual(editEvt.input, bashCall.message.content[1].input, "non-Bash tool input must remain unchanged");
+});
+
+test("idea-1431 M2: maskCommandSecrets is linear on 200k inputs (URL and all other regexes < 200 ms)", () => {
+  const cases = [
+    {
+      label: "URL userinfo after 200k alnum run",
+      input: `${"a".repeat(200_000)} https://user:fake_secret_pw@example.com/org/repo.git`,
+      expectMasked: "https://***@example.com/org/repo.git",
+      forbid: "fake_secret_pw",
+    },
+    {
+      label: "Authorization header after 200k spaces",
+      input: `Authorization${" ".repeat(200_000)}Authorization: Bearer fake_bearer_tok`,
+      expectMasked: "Authorization: Bearer ***",
+      forbid: "fake_bearer_tok",
+    },
+    {
+      label: "Env var after 200k uppercase run",
+      input: `${"A".repeat(200_000)} MY_API_TOKEN=fake_env_val`,
+      expectMasked: "MY_API_TOKEN=***",
+      forbid: "fake_env_val",
+    },
+    {
+      label: "Secret flags (= and space) after 200k dashes/spaces",
+      input: `${"-- ".repeat(67_000)} --token=fake_eq_val --password fake_sp_val`,
+      expectMasked: "--token=*** --password ***",
+      forbid: "fake_eq_val",
+    },
+    {
+      label: "Token prefix backstop on 200k input",
+      input: `${"x".repeat(200_000)} sk-fake_linear_12345678`,
+      expectMasked: " ***",
+      forbid: "sk-fake_linear_12345678",
+    },
+  ];
+  for (const c of cases) {
+    const t0 = performance.now();
+    const out = maskCommandSecrets(c.input);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 200, `${c.label} took ${ms.toFixed(1)} ms (expected < 200 ms)`);
+    assert.ok(!out.includes(c.forbid), `${c.label} leaked ${c.forbid}`);
+    assert.ok(out.endsWith(c.expectMasked), `${c.label} did not mask tail`);
+  }
+});
+
+test("idea-1431 M1: ACP adapter masks execute tool_call title and permission toolName while preserving criticalToolCommand", async (t) => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let child;
+  const spawnImpl = () => {
+    child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    return child;
+  };
+  const events = [];
+  const adapter = createAcpAdapter({ spawnImpl, provider: "opencode", command: process.execPath, args: [], mcp: false });
+  adapter.start({
+    cwd: root,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit() {},
+  });
+
+  const execCall = {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "acp-exec-1",
+        kind: "execute",
+        title: "GH_TOKEN=ghp_FAKEACP123 git push https://user:fake_acp_pw@github.com/org/repo.git main",
+      },
+    },
+  };
+  const readCall = {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "acp-read-1",
+        kind: "read",
+        title: "Read GH_TOKEN=ghp_LITERAL_FILE_NAME",
+      },
+    },
+  };
+  const permReq = {
+    jsonrpc: "2.0",
+    id: 42,
+    method: "session/request_permission",
+    params: {
+      toolCall: {
+        toolCallId: "acp-perm-1",
+        kind: "execute",
+        title: 'curl -H "Authorization: Bearer fake_perm_tok" https://api.example.com',
+      },
+      options: [{ kind: "allow_once", optionId: "allow" }],
+    },
+  };
+  child.stdout.write(JSON.stringify(execCall) + "\n");
+  child.stdout.write(JSON.stringify(readCall) + "\n");
+  child.stdout.write(JSON.stringify(permReq) + "\n");
+  await new Promise((r) => setTimeout(r, 30));
+
+  const execEvt = events.find((e) => e.type === "tool" && e.id === "acp-exec-1");
+  assert.ok(execEvt, "execute tool event emitted");
+  assert.equal(execEvt.name, "GH_TOKEN=*** git push https://***@github.com/org/repo.git main");
+  assert.ok(!execEvt.name.includes("ghp_FAKEACP123"));
+  assert.ok(!execEvt.name.includes("fake_acp_pw"));
+  assert.equal(
+    criticalToolCommand(execEvt),
+    "GH_TOKEN=*** git push https://***@github.com/org/repo.git main",
+    "criticalToolCommand must still match git push after masking",
+  );
+
+  const readEvt = events.find((e) => e.type === "tool" && e.id === "acp-read-1");
+  assert.ok(readEvt, "non-execute tool event emitted");
+  assert.equal(readEvt.name, "Read GH_TOKEN=ghp_LITERAL_FILE_NAME");
+
+  const permEvt = events.find((e) => e.type === "permission" && e.phase === "request" && e.id === "acp-perm-1");
+  assert.ok(permEvt, "permission request event emitted");
+  assert.equal(permEvt.toolName, 'curl -H "Authorization: Bearer ***" https://api.example.com');
+  assert.ok(!permEvt.toolName.includes("fake_perm_tok"));
+});
+
+test("idea-1431 L1: claude adapter masks PowerShell tool_use input.command (case-insensitive)", async (t) => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let child;
+  const spawnImpl = () => {
+    child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => child.emit("exit", null, "SIGTERM");
+    return child;
+  };
+  const events = [];
+  const adapter = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: false, promptsDir: path.join(root, "prompts") });
+  adapter.start({
+    id: "rn-claude-ps",
+    cwd: root,
+    env: {},
+    emit: (type, data) => events.push({ type, ...data }),
+    onExit() {},
+  });
+
+  const psCall = {
+    type: "assistant",
+    message: {
+      content: [
+        {
+          type: "tool_use",
+          id: "tu-ps",
+          name: "PowerShell",
+          input: {
+            command: "Invoke-RestMethod -Uri https://api.example.com --token fake_ps_secret",
+          },
+        },
+      ],
+    },
+  };
+  child.stdout.write(JSON.stringify(psCall) + "\n");
+  await new Promise((r) => setTimeout(r, 30));
+
+  const psEvt = events.find((e) => e.type === "tool" && e.id === "tu-ps");
+  assert.ok(psEvt, "PowerShell tool event emitted");
+  assert.equal(psEvt.input.command, "Invoke-RestMethod -Uri https://api.example.com --token ***");
+  assert.ok(!psEvt.input.command.includes("fake_ps_secret"));
+});
+
+test("idea-1431 L2: reapCmdText and planDetached mask secrets BEFORE 160-char truncation", () => {
+  // Place `--token FAKE_STRADDLE_SECRET` so `--token` is before the -160 cut and `FAKE_STRADDLE_SECRET` is inside the tail.
+  const secret = "FAKE_STRADDLE_SECRET";
+  const tailPad = " " + "z".repeat(138);
+  const fullCmd = `tool --flag-before --token ${secret}${tailPad}`;
+  // Verify the cut actually straddles `--token`: last 160 chars start inside `--token`, keeping `FAKE_STRADDLE_SECRET` whole.
+  const rawTail = fullCmd.slice(-160);
+  assert.ok(rawTail.includes(secret) && !rawTail.includes("--token"), "test setup: cut must straddle --token");
+
+  const reaped = reapCmdText(fullCmd);
+  assert.ok(!reaped.includes(secret), `reapCmdText leaked straddling secret: ${reaped}`);
+
+  const planned = planDetached({
+    procs: [{ pid: 9001, ppid: 1, pgid: 9001, createdMs: 1000, name: "tool", cmd: fullCmd }],
+    markers: new Map([[9001, { agentId: "rn-a1", tokenSha: "sha-1" }]]),
+    agents: new Map([["sha-1", "rn-a1"]]),
+  });
+  assert.equal(planned.length, 1);
+  assert.ok(!planned[0].cmd.includes(secret), `planDetached leaked straddling secret: ${planned[0].cmd}`);
 });

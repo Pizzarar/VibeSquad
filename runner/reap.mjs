@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnCaptureOffLoop } from './spawn-off-loop.mjs';
 import { shellCmdTail } from './background.mjs';
+import { maskCommandSecrets } from './mask-cmd.mjs';
 import { redactHostPathTokens } from '../server/redact-host-paths.mjs';
 
 export const sha256 = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
@@ -35,7 +36,7 @@ export const VS_RUNTIME = /(?:^|[\\/\s"'])(?:scripts[\\/]serve|scripts[\\/]resta
 
 /** A reaped command fit for runner.log and the team log: Claude's wrapper stripped, host paths redacted to their script name, tail kept. */
 export function reapCmdText(cmd, max = 160) {
-  const t = redactHostPathTokens(shellCmdTail(cmd, Infinity), { keepBasename: true }).replace(/\\/g, '/').replace(/[\r\n\t`"]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const t = redactHostPathTokens(maskCommandSecrets(shellCmdTail(cmd, Infinity)), { keepBasename: true }).replace(/\\/g, '/').replace(/[\r\n\t`"]+/g, ' ').replace(/\s+/g, ' ').trim();
   return t.length > max ? `...${t.slice(-max).replace(/^\S*\s*/, '')}` : t;
 }
 
