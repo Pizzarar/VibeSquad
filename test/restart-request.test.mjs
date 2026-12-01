@@ -999,6 +999,7 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   git("add", ".");
   git("commit", "-qm", "tip");
   const tipSha = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/master", tipSha);
 
   git("checkout", "-qb", "diverged", oldSha);
   writeFileSync(path.join(repo, "server", "marker.txt"), "diverged");

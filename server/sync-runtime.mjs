@@ -631,6 +631,18 @@ export function runSync({
     } catch (err) {
       return refuse(`requested tip ${wantTip} is not a known commit (${firstLine(err)})`);
     }
+    const isOnMaster = (sha) => {
+      for (const ref of ["refs/remotes/origin/master", "refs/heads/master"]) {
+        try {
+          git(repoRoot, "merge-base", "--is-ancestor", sha, ref);
+          return true;
+        } catch {}
+      }
+      return false;
+    };
+    if (!isOnMaster(tipSha)) {
+      return refuse(`requested tip ${wantTip} (${short(tipSha)}) is not an ancestor of refs/remotes/origin/master or refs/heads/master`);
+    }
     const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
     for (const anc of reqAncestors) {
       let ancSha;

@@ -332,11 +332,12 @@ test("idea-1406 (Hub4 #2): runSync --tip builds ONLY in a clean worktree under ~
   const dir = trackedRepo();
   put(dir, "docs/note.md", "doc-v1");
   const oldHead = commitAll(dir, "add doc");
-  // Create a newer commit on a separate branch while main checkout stays behind AND dirty.
+  // Create a newer commit on origin/master while main checkout stays behind AND dirty.
   git(dir, "checkout", "-qb", "ahead");
   put(dir, "server/a.mjs", "a-at-tip");
   put(dir, "src/app.ts", "export const v = 2;");
   const tipSha = commitAll(dir, "tip commit");
+  git(dir, "update-ref", "refs/remotes/origin/master", tipSha);
   git(dir, "checkout", "-q", "master");
   assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
 
@@ -386,6 +387,7 @@ test("idea-1406 (Hub4 #3): folded requests build newest tip when earlier tips ar
   const mid = commitAll(dir, "mid");
   put(dir, "server/a.mjs", "a-newest");
   const newest = commitAll(dir, "newest");
+  git(dir, "update-ref", "refs/remotes/origin/master", newest);
 
   // A diverged branch off base (not an ancestor of newest).
   git(dir, "checkout", "-qb", "diverged", base);
@@ -478,4 +480,44 @@ test("idea-1406 H1: removeTempWorktree detaches node_modules link before removal
   assert.equal(readFileSync(sentinel, "utf8"), "keep-me");
   // Clean up our synthetic symlink before test.after runs rmSync on tmpDirs.
   rmSync(join(wt, "node_modules"), { force: true });
+});
+
+test("idea-1406 M1: runSync --tip refuses unmerged branch tips and accepts commits on master or origin/master", () => {
+  const dir = trackedRepo();
+  const base = git(dir, "rev-parse", "HEAD");
+  git(dir, "checkout", "-qb", "feature/unmerged");
+  put(dir, "server/a.mjs", "unmerged-code");
+  const unmergedSha = commitAll(dir, "unmerged feature");
+  git(dir, "checkout", "-q", "master");
+
+  const { runtime, env } = fakeInstall();
+  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+  writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: base }));
+
+  // 1) Unmerged branch name and unmerged sha are both refused.
+  const refByName = runSync({ repoRoot: dir, env: envWithCache, tip: "feature/unmerged", build: okBuild, log: () => {} });
+  assert.equal(refByName.synced, false);
+  assert.match(refByName.refused ?? "", /not an ancestor of refs\/remotes\/origin\/master or refs\/heads\/master/);
+  const refBySha = runSync({ repoRoot: dir, env: envWithCache, tip: unmergedSha, build: okBuild, log: () => {} });
+  assert.equal(refBySha.synced, false);
+  assert.match(refBySha.refused ?? "", /not an ancestor of refs\/remotes\/origin\/master or refs\/heads\/master/);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "runtime untouched on refusal");
+
+  // 2) Once merged to master (or reachable from refs/remotes/origin/master), the sha is accepted.
+  git(dir, "merge", "--ff-only", "feature/unmerged");
+  const okMaster = runSync({ repoRoot: dir, env: envWithCache, tip: unmergedSha, build: okBuild, log: () => {} });
+  assert.equal(okMaster.synced, true, okMaster.refused);
+  assert.equal(okMaster.commit, unmergedSha);
+  assert.equal(read(runtime, "server/a.mjs"), "unmerged-code");
+
+  // 3) Commit on refs/remotes/origin/master while local master lags is also accepted.
+  git(dir, "checkout", "-qb", "ahead-remote");
+  put(dir, "server/a.mjs", "origin-master-code");
+  const originTip = commitAll(dir, "origin master tip");
+  git(dir, "update-ref", "refs/remotes/origin/master", originTip);
+  git(dir, "checkout", "-q", "master");
+  const okOrigin = runSync({ repoRoot: dir, env: envWithCache, tip: originTip, build: okBuild, log: () => {} });
+  assert.equal(okOrigin.synced, true, okOrigin.refused);
+  assert.equal(okOrigin.commit, originTip);
+  assert.equal(read(runtime, "server/a.mjs"), "origin-master-code");
 });
