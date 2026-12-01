@@ -738,6 +738,18 @@ export function runSync({
       }
       try {
         linkNodeModules(repoRoot, wtDir);
+        const warnings = [];
+        // L2: warn loudly if the tip's package-lock.json differs from the main checkout whose node_modules we linked.
+        const hashLock = (dir) => {
+          try { return createHash("sha256").update(readFileSync(join(dir, "package-lock.json"))).digest("hex"); } catch { return null; }
+        };
+        const tipLock = hashLock(wtDir);
+        const mainLock = hashLock(repoRoot);
+        if (tipLock !== mainLock) {
+          const warnMsg = `package-lock.json at tip ${short(tipSha)} (${tipLock ? tipLock.slice(0, 12) : "missing"}) differs from main checkout (${mainLock ? mainLock.slice(0, 12) : "missing"}); temp worktree uses main checkout node_modules`;
+          warnings.push(warnMsg);
+          log(`[sync-runtime] WARNING: ${warnMsg}`);
+        }
         const wtGraph = importGraph(wtDir);
         const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, tipSha, { git, graph: wtGraph });
         const dist = distStatus(wtDir, tipSha, { git, graph: wtGraph });
@@ -762,7 +774,7 @@ export function runSync({
           writeFileSync(join(runtimeDir, LIVE_NEEDS_FILE), JSON.stringify({ at, from: prev, to: tipSha, live, pending }, null, 2), "utf8");
         } catch {}
         report({ log, range, live, built, dist, pending });
-        return { ...res, built, live, dist, pending, worktreeDir: wtDir, ...(drainOverride ? { drainOverride } : {}) };
+        return { ...res, built, live, dist, pending, worktreeDir: wtDir, ...(warnings.length ? { warnings } : {}), ...(drainOverride ? { drainOverride } : {}) };
       } finally {
         removeTempWorktree(repoRoot, wtDir, git, { log });
       }
@@ -888,8 +900,8 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     // idea-398: the restart-request loop runs this script and reads the outcome here instead of parsing log lines.
     const out = process.env[SYNC_RESULT_ENV];
     if (out) {
-      const { synced = false, skipped = null, refused = null, commit = null, built = false } = res;
-      try { writeFileSync(out, JSON.stringify({ synced, skipped, refused, commit, built }), "utf8"); } catch {}
+      const { synced = false, skipped = null, refused = null, commit = null, built = false, warnings } = res;
+      try { writeFileSync(out, JSON.stringify({ synced, skipped, refused, commit, built, ...(warnings?.length ? { warnings } : {}) }), "utf8"); } catch {}
     }
   }
 }

@@ -564,3 +564,34 @@ test("idea-1406 L1: tip sync prunes stale tip-* worktrees after detaching links 
   const wtList = git(dir, "worktree", "list", "--porcelain");
   assert.ok(!wtList.includes("tip-deadbee-99999-leaked"), "git worktree metadata pruned");
 });
+
+test("idea-1406 L2: tip sync warns loudly when tip package-lock.json differs from main checkout without refusing", () => {
+  const dir = trackedRepo();
+  put(dir, "package-lock.json", JSON.stringify({ name: "vibesquad", lockfileVersion: 3, packages: { "": { version: "1.0.0" } } }));
+  const base = commitAll(dir, "add lockfile v1");
+
+  git(dir, "checkout", "-qb", "ahead-lock");
+  put(dir, "package-lock.json", JSON.stringify({ name: "vibesquad", lockfileVersion: 3, packages: { "": { version: "2.0.0" } } }));
+  const tipSha = commitAll(dir, "bump lockfile v2");
+  git(dir, "update-ref", "refs/remotes/origin/master", tipSha);
+  git(dir, "checkout", "-q", "master");
+
+  const { env } = fakeInstall();
+  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+
+  // 1) Matching package-lock.json (tip == base) -> no warning.
+  const logsMatch = [];
+  const resMatch = runSync({ repoRoot: dir, env: envWithCache, tip: base, build: okBuild, log: (l) => logsMatch.push(l) });
+  assert.equal(resMatch.synced, true, resMatch.refused);
+  assert.equal(resMatch.warnings, undefined);
+  assert.ok(!logsMatch.some((l) => /package-lock\.json/.test(l)));
+
+  // 2) Different package-lock.json (tip == tipSha, main == base) -> succeeds with loud warning in logs and result.
+  const logsDiff = [];
+  const resDiff = runSync({ repoRoot: dir, env: envWithCache, tip: tipSha, build: okBuild, log: (l) => logsDiff.push(l) });
+  assert.equal(resDiff.synced, true, resDiff.refused);
+  assert.equal(resDiff.commit, tipSha);
+  assert.ok(Array.isArray(resDiff.warnings) && resDiff.warnings.length === 1);
+  assert.match(resDiff.warnings[0], /package-lock\.json .* differs from main checkout/);
+  assert.ok(logsDiff.some((l) => /WARNING:.*package-lock\.json .* differs from main checkout/.test(l)), `expected lockfile warning in logs, got: ${logsDiff.join(" | ")}`);
+});
