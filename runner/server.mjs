@@ -160,11 +160,13 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const heldAgents = runner.heldIds?.() ?? [];
         // heldWork: id -> the live shells each hold is on ({ pid, name, cmd }), so a deferral names what actually holds.
         const heldWork = runner.heldWork?.() ?? {};
+        // critical: in-flight critical shell calls (git push, git merge, gh pr create|merge) on running turns (idea-1408).
+        const critical = runner.criticalCalls?.() ?? [];
         // idea-909: read-only live breakdown (provider × state, per-agent rows with process count) + orphan provider processes.
         const procs = await getHealthProcs();
         const diag = buildHealthLiveDiag(runner, { heldAgents, heldWork, procs });
         // drain: { since, until, reason } while a `vs restart` refuses new background work (ideas 198 + 186), else null.
-        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, ...loopLagStats() });
+        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, ...loopLagStats() });
       }
       if (req.method === 'GET' && parts[0] === 'write-seq' && parts.length === 1) return json(res, 200, { boot: writes.boot, seq: writes.seq });
       if (parts[0] === 'drain' && parts.length === 1 && (req.method === 'POST' || req.method === 'DELETE')) {

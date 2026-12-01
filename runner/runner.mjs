@@ -11,7 +11,9 @@ import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
 import { readDetachedLedger, writeDetachedLedger } from './detached.mjs';
 import { pidAlive as defaultPidAlive } from './lock.mjs';
-import { oldestOpenTool } from './open-tools.mjs';
+import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
+import { maskCommandSecrets } from './mask-cmd.mjs';
+export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
@@ -409,6 +411,40 @@ export function parkHoldPollFromEnv(env = process.env) {
 // spawn). A hold snapshots every parkHoldPollMs for its first parkHoldSlowAfterMs, then every parkHoldSlowPollMs (default
 // 4 x poll = 60 s); the poll ticks between are a pid liveness check only (Runner._heldTickCheap).
 export const DEFAULT_PARK_HOLD_SLOW_AFTER_MS = 60_000;
+// idea-1408: a running turn whose in-flight shell tool is a git push, git merge, or gh pr create|merge is exposed in
+// /health `critical` (separate from heldIds/heldWork) so restart-runtime can grant a short bounded grace instead of cutting
+// mid-push. Bounded by this cap so a hung tool call can never hold the grace forever.
+export const DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS = 15 * 60 * 1000;
+const CRITICAL_TOOL_TERMINAL = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error']);
+const CRITICAL_TOOL_CLEAR = new Set(['turn_done', 'error', 'cancel', 'exit', 'archive', 'unarchive', 'parked']);
+const QUOTED_OR_WORD = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const CMD_PREFIX = String.raw`(?:^|&&|\|\||;)\s*(?:(?:then|do|else|exec|command|time|env)\s+|nice(?:\s+(?:-n\s*-?\d+|--adjustment=-?\d+|-\d+))?\s+|timeout(?:\s+(?:--[a-z-]+(?:=\S+|\s+\S+)|-[a-zA-Z](?:\s+\S+)?))*\s+\d+(?:\.\d+)?[smhd]?\s+|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)*`;
+const GIT_BIN = String.raw`(?:[^\s;&|]*[/\\])?git(?:\.exe)?`;
+const GH_BIN = String.raw`(?:[^\s;&|]*[/\\])?gh(?:\.exe)?`;
+const GIT_OPTS = String.raw`(?:(?:-(?:C|c)|--(?:git-dir|work-tree|namespace|super-prefix|config-env))\s+${QUOTED_OR_WORD}\s+|--[a-z-]+(?:=${QUOTED_OR_WORD})?\s+|-p\s+)*`;
+const GH_OPTS = String.raw`(?:-[A-Za-z]\s+${QUOTED_OR_WORD}\s+|--[a-z-]+(?:=${QUOTED_OR_WORD}|\s+(?!pr(?=$|[\s;&|]))${QUOTED_OR_WORD})?\s+)*`;
+const CRITICAL_CMD_PATTERNS = [
+  new RegExp(CMD_PREFIX + GIT_BIN + String.raw`\s+` + GIT_OPTS + String.raw`(?:push|merge)(?=$|[\s;&|])`),
+  new RegExp(CMD_PREFIX + GH_BIN + String.raw`\s+` + GH_OPTS + String.raw`pr\s+(?:create|merge)(?=$|[\s;&|])`),
+];
+export function isCriticalDrainCommand(cmd) {
+  const raw = String(cmd ?? '');
+  const firstLine = raw.split(/\r?\n/, 1)[0];
+  if (!firstLine.trim()) return false;
+  return CRITICAL_CMD_PATTERNS.some((re) => re.test(firstLine));
+}
+export function criticalToolCommand(data) {
+  if (!data || typeof data !== 'object') return null;
+  let cmd = null;
+  if (typeof data.command === 'string') cmd = data.command;
+  else if (data.input && typeof data.input === 'object') {
+    const c = data.input.command ?? data.input.CommandLine ?? data.input.cmd;
+    if (typeof c === 'string') cmd = c;
+  } else if (data.kind === 'execute' && typeof data.name === 'string') {
+    cmd = data.name;
+  }
+  return cmd && isCriticalDrainCommand(cmd) ? cmd.trim() : null;
+}
 // An archived agent that is mid-turn gets a cancel; if it has not stopped by then it is killed (session kept).
 export const DEFAULT_ARCHIVE_KILL_MS = 10_000;
 // Shutdown fold-index save budget (saveFoldIndexSync): logs still unprobed after this are left out of the index.
@@ -459,7 +495,7 @@ export class Runner {
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
+  constructor({ dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
     this.store = new LogStore(dir);
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
@@ -499,6 +535,7 @@ export class Runner {
     this.parkHoldPollMs = parkHoldPollMs;
     this.parkHoldSlowAfterMs = parkHoldSlowAfterMs;
     this.parkHoldSlowPollMs = Math.max(parkHoldPollMs, parkHoldSlowPollMs);
+    this.criticalToolHoldMaxMs = Number.isFinite(criticalToolHoldMaxMs) && criticalToolHoldMaxMs >= 0 ? criticalToolHoldMaxMs : DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS;
     this.bgProbe = bgProbe === undefined ? createBackgroundProbe() : bgProbe; // (pid) -> Promise<[{ pid, name, cmd }]>: background shells under an agent's CLI; null = no hold
     // (pid) -> bool: the held reality check (heldIds). Real pids only: a test that fakes the probe's pids fakes this too, or
     // gets no check (its fake pids are not real processes).
@@ -912,7 +949,7 @@ export class Runner {
     // inflight: OPEN TURNS, not prompts (each adapter emits one idle per finished turn); > 0 means this agent holds a
     // turn slot. A steer into a turn already running merges into it (one idle), so it must not open a second slot.
     this._startGen.set(id, (this._startGen.get(id) ?? 0) + 1); // before the start: a reap armed by an earlier end sees it at once
-    const entry = { status: 'starting', handle: null, provider, family: providerFamily(provider), systemPrompt, sessionId: resume ?? null, parked: false, lastActive: Date.now(), lastEvent: Date.now(), quiet: false, inflight: 0, turns: resume ? 1 : 0, perms: new Set(), parkTimer: null, progress: 0, idleProgress: 0, turnGen: 0, work: null, heldSince: null, role: roleOf(meta), team: meta?.team ?? meta?.labels?.team ?? null, lane: meta?.lane ?? meta?.labels?.lane ?? null };
+    const entry = { status: 'starting', handle: null, provider, family: providerFamily(provider), systemPrompt, sessionId: resume ?? null, parked: false, lastActive: Date.now(), lastEvent: Date.now(), quiet: false, inflight: 0, turns: resume ? 1 : 0, perms: new Set(), criticalTools: new Map(), parkTimer: null, progress: 0, idleProgress: 0, turnGen: 0, work: null, heldSince: null, role: roleOf(meta), team: meta?.team ?? meta?.labels?.team ?? null, lane: meta?.lane ?? meta?.labels?.lane ?? null };
     this.live.set(id, entry);
     const emit = (type, data) => {
       // A late event from a child that was just parked/killed (killTree is async on Windows) must not touch a dead
@@ -943,10 +980,25 @@ export class Runner {
           turnEnded = true;
           this._releaseOverCap(entry, 1); // an owner/digest turn that was running over the cap just ended
         }
+        if (data.status !== 'running') entry.criticalTools.clear();
+      } else if (type === 'tool') {
+        if (data?.id != null) {
+          const callId = String(data.id);
+          const done = data.phase === 'result' || data.isError === true || CRITICAL_TOOL_TERMINAL.has(String(data.status ?? ''));
+          if (done) entry.criticalTools.delete(callId);
+          else if (data.phase === 'call' && !entry.criticalTools.has(callId) && entry.criticalTools.size < MAX_OPEN_TOOLS) {
+            const cmd = criticalToolCommand(data);
+            if (cmd) {
+              const name = String(data.kind || data.name || 'tool').trim().split(/\s+/)[0].slice(0, 24) || 'tool';
+              entry.criticalTools.set(callId, { name, cmd: maskCommandSecrets(cmd).slice(0, 512), since: Date.now() });
+            }
+          }
+        }
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
       else if (type === 'session' && data.sessionId) entry.sessionId = data.sessionId;
       else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
       else if (type === 'turn_done' && (PROVIDER_ALIASES[provider] ?? provider) === 'antigravity-cli') this._pollAgy?.(id);
+      if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
       this.store.append(id, type === 'status' ? 'status' : type, data);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
       // the agent is idle (no turn left to end and re-arm) would leave it unparked forever, so re-arm when the last one clears.
@@ -964,6 +1016,7 @@ export class Runner {
           if (entry.parked) return; // stopped on purpose; the log already says parked
           entry.status = 'exited';
           entry.inflight = 0;
+          entry.criticalTools.clear();
           this._releaseOverCap(entry, Infinity); // any owner/digest over-cap turns end with the process
           clearTimeout(entry.parkTimer);
           this._clearArchive(entry);
@@ -1858,6 +1911,29 @@ export class Runner {
   // idea-305: "held until its first probe" is only true while that probe is coming (a park timer armed or a probe in flight).
   // An idle agent left unprobed with neither (a lost re-arm) would be listed forever while vs stop --background finds no
   // shell, so the park check is re-armed here (logged park-rearm): listed this once, dropped within one grace + probe.
+  // idea-1408: in-flight critical shell tool calls (git push, git merge, gh pr create|merge) on a running turn.
+  // Reported separately from heldIds/heldWork on /health so restart-runtime can grant a short bounded grace without
+  // triggering background-work deferral or auto-drain withdrawal. Bounded by criticalToolHoldMaxMs.
+  _activeCriticalTools(e, now = Date.now()) {
+    if (!e || !(e.inflight > 0) || !e.criticalTools?.size || !(this.criticalToolHoldMaxMs > 0)) return [];
+    const out = [];
+    for (const [callId, t] of e.criticalTools) {
+      if (now - t.since >= this.criticalToolHoldMaxMs) { e.criticalTools.delete(callId); continue; }
+      out.push(t);
+    }
+    return out;
+  }
+
+  criticalCalls(now = Date.now()) {
+    const out = [];
+    for (const [id, e] of this.live) {
+      for (const t of this._activeCriticalTools(e, now)) {
+        out.push({ id, tool: t.name, cmd: shellCmdTail(t.cmd, 160), since: t.since });
+      }
+    }
+    return out;
+  }
+
   heldIds() {
     this._reconcileHeld();
     const ids = [];
@@ -1879,8 +1955,7 @@ export class Runner {
   heldWork() {
     const out = {};
     for (const id of this.heldIds()) {
-      const e = this.live.get(id);
-      const work = Array.isArray(e?.heldNow) ? e.heldNow : [];
+      const work = Array.isArray(this.live.get(id)?.heldNow) ? this.live.get(id).heldNow : [];
       out[id] = work.filter((w) => !this.pidAlive || this.pidAlive(w.pid)).map((w) => ({ pid: w.pid, name: w.name, cmd: shellCmdTail(w.cmd, 160), ...(Number.isFinite(w.createdMs) ? { createdMs: w.createdMs } : {}) })); // idea-475: createdMs dates each shell in a deferral
     }
     return out;
