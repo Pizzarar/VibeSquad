@@ -872,3 +872,153 @@ test("idea-674 RW2: vs --help documents --urgent/--reason and the windows", () =
   assert.match(src, /vs restart request <tip> \[--deadline <min, default 30>\] \[--needs <Live-Needs tokens>\] \[--team-only\] \[--urgent \[--reason "<why>"\]\]/);
   assert.match(src, /QUEUED for the next fixed UTC window \(13:00Z \/ 21:00Z; VS_RESTART_WINDOWS/);
 });
+
+test("idea-1370 / idea-1406: no-build request with a stale build-stamp auto-adds build and runs sync", async () => {
+  const home = tmp();
+  const lad = tmp();
+  const env = rtEnv(lad);
+  mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
+  writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: "dbe0206911112222333344445555666677778888" }));
+
+  // 1) createRestartRequest auto-adds `build` when stamp != tip.
+  const req = createRestartRequest(home, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, env });
+  assert.equal(needsBuild(req.needs), true, `expected build in needs, got ${req.needs}`);
+  assert.ok(req.events.some((e) => /auto-added build to needs/.test(e.text)));
+
+  // 2) Even if a request was created without `build` (e.g. stamp matched or absent at creation, then stale at fire),
+  // the loop auto-adds `build` before firing and invokes sync(req).
+  const home2 = tmp();
+  const calls = [];
+  let syncs = 0;
+  createRestartRequest(home2, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, stamp: null });
+  assert.equal(needsBuild(readRestartRequest(home2).needs), false);
+  let now = T0;
+  const loop = createRestartRequestLoop({
+    home: home2,
+    env,
+    teams: () => TEAMS,
+    now: () => now,
+    listAgents: async () => [OVE, BUG],
+    heldList: async () => null,
+    runVs: async (args) => { calls.push(args); return { ok: true }; },
+    sync: async (r) => { syncs++; return { ok: true, commit: `${r.tip}0000`, built: true }; },
+    fire: async () => ({ ok: true }),
+    stampOf: () => ({ commit: "dbe0206911112222333344445555666677778888" }),
+  });
+  await loop.tick();
+  now = T0 + MIN;
+  logLine(home2, "rn-bug", "drained restart 42c0e32d", now);
+  await loop.tick();
+  assert.equal(syncs, 1, "loop auto-added build and ran sync before firing");
+  assert.equal(needsBuild(readRestartRequest(home2).needs), true);
+});
+
+test("idea-1406: restart completion compares build-stamp.commit to requested tip; mismatch is degraded/failed with both shas, never ok", async () => {
+  const home = tmp();
+  const calls = [];
+  let now = T0;
+  let currentStamp = { commit: "dbe0206911112222333344445555666677778888" };
+  const loop = createRestartRequestLoop({
+    home,
+    teams: () => TEAMS,
+    now: () => now,
+    listAgents: async () => [OVE, BUG],
+    heldList: async () => null,
+    runVs: async (args) => { calls.push(args); return { ok: true }; },
+    sync: async () => ({ ok: false, reason: "refused: working tree dirty" }),
+    runtimeLag: async () => ({ sha: "dbe02069", behind: 107 }),
+    fire: async () => ({ ok: true }),
+    stampOf: () => currentStamp,
+  });
+  createRestartRequest(home, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build,server-restart", urgent: true, now: T0, stamp: currentStamp });
+  await loop.tick();
+  now = T0 + MIN;
+  logLine(home, "rn-bug", "drained restart 42c0e32d", now);
+  await loop.tick();
+  assert.equal(readRestartRequest(home).state, "firing");
+
+  // Restart script reports ok:true, but runtime build-stamp is STILL at dbe02069 instead of 42c0e32d!
+  now = T0 + 3 * MIN;
+  writeResult(home, T0 + 2 * MIN, { ok: true });
+  const step = await loop.tick();
+  assert.equal(step.state, "aborted", "must never report done/ok on build-stamp mismatch");
+  const req = readRestartRequest(home);
+  assert.equal(req.result.ok, false);
+  assert.equal(req.result.degraded, true);
+  assert.match(req.abortReason, /dbe0206/);
+  assert.match(req.abortReason, /42c0e32/);
+  assert.match(req.abortReason, /degraded|mismatch/i);
+  const logs = calls.filter((c) => c[0] === "log" && c[1] === "restart-feedback").map((c) => c[2]);
+  assert.ok(!logs.some((l) => l.startsWith("restart-done")), `must not log restart-done: ${logs.join("\n")}`);
+  assert.ok(logs.some((l) => /aborted.*dbe0206.*42c0e32/.test(l)), logs.join("\n"));
+
+  // Now verify matching stamp DOES complete as done + ok:true.
+  const homeOk = tmp();
+  const matchStamp = { commit: "42c0e32d11112222333344445555666677778888" };
+  let now2 = T0;
+  const loopOk = createRestartRequestLoop({
+    home: homeOk,
+    teams: () => TEAMS,
+    now: () => now2,
+    listAgents: async () => [OVE, BUG],
+    heldList: async () => null,
+    runVs: async () => ({ ok: true }),
+    sync: async () => ({ ok: true, commit: matchStamp.commit, built: false }),
+    fire: async () => ({ ok: true }),
+    stampOf: () => matchStamp,
+  });
+  createRestartRequest(homeOk, { tip: "42c0e32d", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, stamp: matchStamp });
+  await loopOk.tick();
+  now2 = T0 + MIN;
+  logLine(homeOk, "rn-bug", "drained restart 42c0e32d", now2);
+  await loopOk.tick();
+  now2 = T0 + 3 * MIN;
+  writeResult(homeOk, T0 + 2 * MIN, { ok: true });
+  assert.equal((await loopOk.tick()).state, "done");
+  assert.equal(readRestartRequest(homeOk).result.ok, true);
+});
+
+test("idea-1406: runSyncAsync passes --tip and builds the tip when main checkout is behind (and refuses dirty)", async () => {
+  const repo = tmp();
+  const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git("init", "-q", "-b", "master");
+  git("config", "user.email", "t@t");
+  git("config", "user.name", "t");
+  git("config", "commit.gpgsign", "false");
+  const srcRoot = path.resolve(import.meta.dirname, "..");
+  for (const d of ["server", "runner"]) cpSync(path.join(srcRoot, d), path.join(repo, d), { recursive: true, filter: (p) => !p.includes("node_modules") });
+  writeFileSync(path.join(repo, "server", "marker.txt"), "old");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const oldSha = git("rev-parse", "HEAD");
+
+  // Create a newer commit on branch `ahead` while `master` stays behind.
+  git("checkout", "-qb", "ahead");
+  writeFileSync(path.join(repo, "server", "marker.txt"), "new-at-tip");
+  git("add", ".");
+  git("commit", "-qm", "tip");
+  const tipSha = git("rev-parse", "HEAD");
+  git("checkout", "-q", "master");
+
+  const lad = tmp();
+  const env = { ...process.env, ...rtEnv(lad), VIBESQUAD_HOME: tmp() };
+  mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
+  writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: oldSha, repo: path.join(repo, ".git") }));
+
+  // 1) Dirty main checkout -> fails, edits preserved, stamp unchanged.
+  writeFileSync(path.join(repo, "server", "marker.txt"), "uncommitted");
+  const dirty = await runSyncAsync({ env, tip: tipSha.slice(0, 8) });
+  assert.equal(dirty.ok, false);
+  assert.match(dirty.reason, /working tree not clean/);
+  assert.equal(readFileSync(path.join(repo, "server", "marker.txt"), "utf8"), "uncommitted");
+  assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), "utf8")).commit, oldSha);
+
+  // 2) Clean main checkout behind tip -> fast-forwards and syncs the requested tip.
+  git("checkout", "-q", "--", "server/marker.txt");
+  const cleanRes = await runSyncAsync({ env, tip: tipSha.slice(0, 8) });
+  assert.equal(cleanRes.ok, true, cleanRes.reason);
+  assert.equal(cleanRes.commit, tipSha);
+  assert.equal(git("rev-parse", "HEAD"), tipSha);
+  assert.equal(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "server", "marker.txt"), "utf8"), "new-at-tip");
+  assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), "utf8")).commit, tipSha);
+});

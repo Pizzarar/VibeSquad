@@ -37,6 +37,7 @@ import { randomBytes } from "node:crypto";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { pidAlive } from "../runner/lock.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
+import { checkStampAgainstTip, readBuildStamp } from "./stale-runtime.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
@@ -210,14 +211,23 @@ export function readRestartRequest(home) {
  * is queued is folded into it (never refused). `urgent` -> `requested` at once (today's path), promoting an open queued
  * request with the new tip folded in. While a request is requested/draining/ready/firing any new one is refused, as before.
  */
-export function createRestartRequest(home, { tip, requestedBy, team = "", lane = "", needs = "", deadlineMin = DEFAULT_DEADLINE_MIN, scope = "all", urgent = false, reason = "", windows = restartWindows(), now = Date.now() } = {}) {
+export function createRestartRequest(home, { tip, requestedBy, team = "", lane = "", needs = "", deadlineMin = DEFAULT_DEADLINE_MIN, scope = "all", urgent = false, reason = "", windows = restartWindows(), now = Date.now(), env = process.env, stamp = undefined } = {}) {
   if (scope !== "all" && scope !== "team") throw new Error("vs restart request: scope must be all or team");
   const t = String(tip ?? "").trim();
   if (!TIP_RE.test(t)) throw new Error(`vs restart request: <tip> must be a commit or branch name (letters, digits, . _ / -), got ${JSON.stringify(String(tip ?? ""))}`);
   const min = Number(deadlineMin);
   if (!Number.isInteger(min) || min < 1 || min > MAX_DEADLINE_MIN) throw new Error(`vs restart request: --deadline must be whole minutes, 1-${MAX_DEADLINE_MIN}`);
-  const need = String(needs ?? "").trim();
+  let need = String(needs ?? "").trim();
   if (need && !/^[\w,.\s-]{1,120}$/.test(need)) throw new Error("vs restart request: --needs takes Live-Needs tokens (e.g. server-restart,runner-restart)");
+  // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build` so the
+  // restart never fires on a stale runtime just because the caller omitted `--needs build`.
+  let autoBuildNote = "";
+  const curStamp = stamp !== undefined ? stamp : readBuildStamp(runtimeDirOf(env));
+  const stampCheck = checkStampAgainstTip(curStamp, t);
+  if (stampCheck.checked && !stampCheck.match && !needsBuild(need)) {
+    need = mergeNeeds(need, "build");
+    autoBuildNote = `auto-added build to needs (runtime build-stamp ${stampCheck.stampCommit.slice(0, 7)} != tip ${t})`;
+  }
   const why = clean(reason, 200);
   if (why && !urgent) throw new Error("vs restart request: --reason is only for --urgent (a non-urgent request waits for the next restart window)");
   const by = String(requestedBy || "owner");
@@ -227,6 +237,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     if (cur && cur.state === "queued") {
       // idea-674: fold into the open queued request (tip = latest, tips[] kept, needs merged, scope only widens).
       foldInto(cur, { tip: t, by, team: String(team ?? ""), needs: need, scope, at });
+      if (autoBuildNote) event(cur, at, autoBuildNote);
       if (urgent) {
         cur.state = "requested";
         cur.urgent = true;
@@ -257,6 +268,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
       createdAt: at,
       deadlineMin: min,
     };
+    const extraEvents = autoBuildNote ? [{ at, text: autoBuildNote }] : [];
     if (urgent) {
       doc.current = {
         ...base,
@@ -266,7 +278,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
         deadline: iso(now + min * 60_000),
         state: "requested",
         asked: {}, drained: {}, gone: {}, held: null,
-        events: [{ at, text: `URGENT request by ${by}${why ? ` (${why})` : ""} (deadline ${min} min)` }],
+        events: [{ at, text: `URGENT request by ${by}${why ? ` (${why})` : ""} (deadline ${min} min)` }, ...extraEvents],
       };
     } else {
       const win = nextRestartWindow(now, windows);
@@ -278,7 +290,7 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
         deadline: iso(win + min * 60_000),
         state: "queued",
         asked: {}, drained: {}, gone: {}, held: null,
-        events: [{ at, text: `queued by ${by} for the restart window ${iso(win)} (drain deadline ${min} min after it)` }],
+        events: [{ at, text: `queued by ${by} for the restart window ${iso(win)} (drain deadline ${min} min after it)` }, ...extraEvents],
       };
     }
     return doc.current;
@@ -618,7 +630,7 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null, stamp = null } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
@@ -763,10 +775,26 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       const fired = Date.parse(req.firedAt ?? "") || now;
       const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
       if (r?.ok) {
-        req.state = "done";
-        req.doneAt = at;
-        req.result = { file: r.file ?? null, ok: true, finishedAt: r.finishedAt ?? null };
-        event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
+        // idea-1406: compare the runtime build-stamp commit against the requested tip before reporting done/ok.
+        const stampCheck = checkStampAgainstTip(stamp, req.tip);
+        if (stampCheck.checked && !stampCheck.match) {
+          const got = stampCheck.stampCommit.slice(0, 7);
+          const want = (stampCheck.tipCommit ?? req.tip).slice(0, 7);
+          req.result = {
+            file: r.file ?? null,
+            ok: false,
+            degraded: true,
+            stampCommit: stampCheck.stampCommit,
+            expectedTip: stampCheck.tipCommit ?? req.tip,
+            finishedAt: r.finishedAt ?? null,
+          };
+          abort(req, at, `restart degraded (build-stamp mismatch): runtime is at ${got}, expected tip ${want}`);
+        } else {
+          req.state = "done";
+          req.doneAt = at;
+          req.result = { file: r.file ?? null, ok: true, finishedAt: r.finishedAt ?? null };
+          event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
+        }
       } else if (r) {
         req.result = { file: r.file ?? null, ok: false, finishedAt: r.finishedAt ?? null };
         abort(req, at, r.controlAbort ? `vs restart abort by ${clean(r.controlAbort.by, 64)} while the restart waited for runner idle${r.controlAbort.reason ? `: ${clean(r.controlAbort.reason, 200)}` : ""}; nothing was stopped`
@@ -883,19 +911,21 @@ const SYNC_TIMEOUT_MS = 20 * 60_000; // sync-runtime's own lock staleMs: it outl
  * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
  * Returns { ok: true, commit, built } | { ok: false, reason }.
  */
-export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS } = {}) {
+export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null } = {}) {
   if (!repoRoot) return Promise.resolve({ ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" });
   const script = path.join(repoRoot, "server", "sync-runtime.mjs");
   if (!fs.existsSync(script)) return Promise.resolve({ ok: false, reason: `no server/sync-runtime.mjs in ${repoRoot}` });
   const resultFile = path.join(os.tmpdir(), `vs-sync-result-${process.pid}-${randomBytes(4).toString("hex")}.json`);
   const e = { ...env, VIBESQUAD_SYNC_RESULT: resultFile, VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
   for (const k of AGENT_ENV_KEYS) delete e[k];
+  const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
+  const args = [script, ...(wantTip ? ["--tip", wantTip] : [])];
   return new Promise((resolve) => {
     let out = "";
     let child;
     const done = (r) => { try { fs.rmSync(resultFile, { force: true }); } catch {} resolve(r); };
     try {
-      child = spawn(process.execPath, [script], { env: e, cwd: repoRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(process.execPath, args, { env: e, cwd: repoRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) { done({ ok: false, reason: `sync-runtime did not start: ${clean(err?.message ?? err, 200)}` }); return; }
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch {} }, timeoutMs);
@@ -907,7 +937,12 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
       clearTimeout(timer);
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
-      if (res?.synced) return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built) });
+      if (res?.synced) {
+        if (wantTip && /^[0-9a-f]{7,40}$/i.test(wantTip) && (!res.commit || !tipMatches(wantTip, res.commit))) {
+          return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip ${wantTip}` });
+        }
+        return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built) });
+      }
       const why = timedOut ? `sync-runtime timed out after ${Math.round(timeoutMs / 60_000)} min`
         : res?.skipped ? `skipped: ${res.skipped}`
         : res?.refused ? `refused: ${res.refused}`
@@ -1007,14 +1042,16 @@ export function fireArgs(req) {
  */
 export function createRestartRequestLoop({
   home,
+  env = process.env,
   listAgents,
   listAgentsWithArchived = null,
   heldList = async () => null,
   runVs = (args) => runVsAsync(args),
   // idea-695: the fire names the request's requester, so its own held work does not hold or defer the restart it asked for.
   fire = (req) => runVsAsync(["restart", ...fireArgs(req)], { timeoutMs: 120_000 }),
-  sync = () => runSyncAsync(),
-  runtimeLag = (req) => runtimeLagAsync(req),
+  sync = (req) => runSyncAsync({ env, tip: req?.tip ?? null }),
+  runtimeLag = (req) => runtimeLagAsync(req, { env }),
+  stampOf = () => readBuildStamp(runtimeDirOf(env)),
   teams = () => loadTeamsRegistry(),
   // B11a: lowercased ids of asleep Squads, read each tick (mtime-cached).
   asleepTeams = () => asleepTeamIds(readTeamsConfig()),
@@ -1106,13 +1143,15 @@ export function createRestartRequestLoop({
       drained = drainedSince(home, { sinceMs, stopMs: scanned?.id === cur.id ? scanned.at : sinceMs, tip: cur.tip });
     }
     let progress = null;
+    let stamp = null;
     if (!open && cur.state === "firing") {
       try { progress = progressOf(cur); } catch { progress = null; } // idea-653: read before the results (see readRestartProgress)
       results = restartResults(home);
+      try { stamp = stampOf(); } catch { stamp = null; }
     }
     const { req, actions } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
-      return { req: doc.current, actions: stepRequest(doc.current, { now: now(), leads, drained, held, results, asleep, verdicts, progress }) };
+      return { req: doc.current, actions: stepRequest(doc.current, { now: now(), leads, drained, held, results, asleep, verdicts, progress, stamp }) };
     });
     if (open && due) scanned = { id: cur.id, at: scanAt };
     // The drain follows the stepped state (requestHoldsDrain): held while the request is open and until its vs restart
@@ -1123,8 +1162,25 @@ export function createRestartRequestLoop({
     const outcomes = {};
     for (const a of actions) {
       if (a.kind === "fire") {
+        // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build`
+        // before firing even if the request was created without `--needs build` (or master moved while queued).
+        let autoBuild = false;
+        if (!needsBuild(req.needs)) {
+          let preStamp = null;
+          try { preStamp = stampOf(); } catch { preStamp = null; }
+          const preCheck = checkStampAgainstTip(preStamp, req.tip);
+          if (preCheck.checked && !preCheck.match) {
+            autoBuild = true;
+            req.needs = mergeNeeds(req.needs, "build");
+            await mutateAsync(home, (doc) => {
+              if (doc.current?.id !== req.id) return;
+              doc.current.needs = mergeNeeds(doc.current.needs, "build");
+              event(doc.current, iso(now()), `auto-added build to needs before fire (runtime build-stamp ${preCheck.stampCommit.slice(0, 7)} != tip ${req.tip})`);
+            });
+          }
+        }
         // idea-398: --needs build syncs (and rebuilds) first. firedAt is already on disk, so a crash here never fires twice.
-        if (needsBuild(req.needs)) {
+        if (needsBuild(req.needs) || autoBuild) {
           let s;
           try { s = await sync(req); } catch (e) { s = { ok: false, reason: String(e?.message ?? e) }; }
           if (!s?.ok) {
