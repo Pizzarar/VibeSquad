@@ -4510,7 +4510,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const bootSize = yield* bootSizesSteps(home, { since, until });
   yield;
 
-  const limitRows = readLimits(home);
+  const limitRows = readLimits(home, { now: now() });
   const rawCredits = readCredits(home);
   const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now: now() }) : {};
   const creditRows = rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c));

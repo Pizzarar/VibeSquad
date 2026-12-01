@@ -236,7 +236,7 @@ test('usa-45: unchanged value between two polls still advances the sidecar check
   assert.ok(s.record(rec, t0));
   assert.equal(s.record(rec, t1), null, 'deduped');
   assert.equal(readFileSync(f, 'utf8').trim().split('\n').length, 1, 'jsonl did not grow');
-  const [row] = readLimits(home);
+  const [row] = readLimits(home, { now: t1 });
   assert.equal(row.at, new Date(t0).toISOString());
   assert.equal(row.checkedAt, new Date(t1).toISOString());
 });
@@ -249,7 +249,7 @@ test('usa-45: readLimits falls back to the latest `at` when there is no sidecar'
   const t0 = Date.parse('2026-11-23T10:00:00.000Z');
   s.record({ provider: 'claude', window: 'weekly', usedPct: 10, resetsAt: '2026-11-27T00:00:00.000Z' }, t0);
   rmSync(path.join(home, 'runner', 'limits-checked.json'));
-  assert.equal(readLimits(home)[0].checkedAt, new Date(t0).toISOString());
+  assert.equal(readLimits(home, { now: t0 })[0].checkedAt, new Date(t0).toISOString());
 });
 
 test('usa-45: readLimits survives a bogus numeric sidecar value and never reports checkedAt older than at', async () => {
@@ -262,12 +262,73 @@ test('usa-45: readLimits survives a bogus numeric sidecar value and never report
   s.record({ provider: 'claude', window: 'weekly', usedPct: 10, resetsAt: '2026-11-27T00:00:00.000Z' }, t0);
   const sc = path.join(home, 'runner', 'limits-checked.json');
   writeFileSync(sc, JSON.stringify({ 'claude|weekly': 1e20 }));
-  assert.equal(readLimits(home)[0].checkedAt, new Date(t0).toISOString(), 'out-of-range number falls back to at');
+  assert.equal(readLimits(home, { now: t0 })[0].checkedAt, new Date(t0).toISOString(), 'out-of-range number falls back to at');
   writeFileSync(sc, JSON.stringify({ 'claude|weekly': new Date(t0 - 3600_000).toISOString() }));
-  assert.equal(readLimits(home)[0].checkedAt, new Date(t0).toISOString(), 'older sidecar clamped to at');
+  assert.equal(readLimits(home, { now: t0 })[0].checkedAt, new Date(t0).toISOString(), 'older sidecar clamped to at');
   writeFileSync(sc, '[]');
   s.record({ provider: 'claude', window: 'weekly', usedPct: 10, resetsAt: '2026-11-27T00:00:00.000Z' }, t0 + 1000);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(sc, 'utf8'))), ['claude|weekly'], 'array sidecar replaced by an object');
+});
+
+test('idea-1330: parseClaudeRateLimit, parseAgyUsage, and LimitStore.record normalize epoch-0/missing/invalid resetsAt to null', () => {
+  for (const bad of [0, -10, null, undefined, '', Number.NaN, Infinity]) {
+    const [w] = parseClaudeRateLimit({ rate_limit_info: { unifiedWindows: { five_hour: { utilization: 0.4, resetsAt: bad } } } });
+    assert.equal(w.resetsAt, null, `claude unified resetsAt=${JSON.stringify(bad)}`);
+    const [w2] = parseClaudeRateLimit({ rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.2, resetsAt: bad } });
+    assert.equal(w2.resetsAt, null, `claude top-level resetsAt=${JSON.stringify(bad)}`);
+  }
+  const agy = parseAgyUsage('Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t1970-01-01T00:00:00.000Z\n');
+  assert.equal(agy.length, 2);
+  assert.equal(agy[0].resetsAt, null);
+  assert.equal(agy[1].resetsAt, null);
+
+  const f = path.join(tmp(), 'limits.jsonl');
+  const s = new LimitStore(f);
+  const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+  const first = s.record({ provider: 'claude', window: '5h', usedPct: 25, resetsAt: '1970-01-01T00:00:00.000Z' }, t0);
+  assert.equal(first.resetsAt, null);
+  assert.equal(s.record({ provider: 'claude', window: '5h', usedPct: 25, resetsAt: 0 }, t0 + 1000), null, 'epoch 0 dedupes with null');
+  assert.equal(s.record({ provider: 'claude', window: '5h', usedPct: 25, resetsAt: 'not-a-date' }, t0 + 2000), null, 'invalid date dedupes with null');
+  const got = lines(f);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].resetsAt, null);
+});
+
+test('idea-1439 / idea-1330: readLimits drops expired windows (resetsAt <= now), keeps future/null, honors includeExpired, and normalizes legacy epoch-0', async () => {
+  const { readLimits } = await import('../server/limits-read.mjs');
+  const home = tmp();
+  const dir = path.join(home, 'runner');
+  mkdirSync(dir, { recursive: true });
+  const now = Date.parse('2026-12-01T12:00:00.000Z');
+  const at = new Date(now - 3600_000).toISOString();
+  writeFileSync(path.join(dir, 'limits.jsonl'), [
+    // Stale 100% cap from days ago (expired)
+    JSON.stringify({ at: '2026-11-28T10:00:00.000Z', provider: 'claude', window: '5h', usedPct: 100, resetsAt: '2026-11-28T15:00:00.000Z', source: 'provider' }),
+    // Exact boundary resetsAt === now (expired)
+    JSON.stringify({ at, provider: 'codex', window: '5h', usedPct: 80, resetsAt: new Date(now).toISOString(), source: 'provider' }),
+    // Future window (kept)
+    JSON.stringify({ at, provider: 'claude', window: 'weekly', usedPct: 42, resetsAt: new Date(now + 24 * 3600_000).toISOString(), source: 'provider' }),
+    // Unknown resetsAt: null (kept)
+    JSON.stringify({ at, provider: 'antigravity-cli', window: '5h', usedPct: 15, resetsAt: null, source: 'provider' }),
+    // Legacy epoch-0 resetsAt in limits.jsonl (normalized to null and kept)
+    JSON.stringify({ at, provider: 'antigravity-cli', window: 'weekly', usedPct: 30, resetsAt: '1970-01-01T00:00:00.000Z', source: 'provider' }),
+  ].join('\n') + '\n');
+
+  const active = readLimits(home, { now });
+  assert.deepEqual(
+    active.map((r) => [r.provider, r.window, r.resetsAt]),
+    [
+      ['antigravity-cli', '5h', null],
+      ['antigravity-cli', 'weekly', null],
+      ['claude', 'weekly', new Date(now + 24 * 3600_000).toISOString()],
+    ],
+  );
+
+  const all = readLimits(home, { now, includeExpired: true });
+  assert.equal(all.length, 5);
+  assert.equal(all.find((r) => r.provider === 'claude' && r.window === '5h')?.usedPct, 100);
+  assert.equal(all.find((r) => r.provider === 'codex' && r.window === '5h')?.usedPct, 80);
+  assert.equal(all.find((r) => r.provider === 'antigravity-cli' && r.window === 'weekly')?.resetsAt, null);
 });
 
 test('idea-701: makeAgyIsolatedHome copies only the sign-in files into a scratch HOME; none when signed out', () => {

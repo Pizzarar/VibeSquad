@@ -14,6 +14,14 @@ import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '.
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
 const CLAUDE_WINDOWS = { five_hour: '5h', seven_day: 'weekly' };
 
+function normalizeResetsAt(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 // rate_limit_event -> [{ window, usedPct, resetsAt }]. utilization is a 0-1 fraction, resetsAt epoch seconds.
 // Windows other than 5h/weekly (e.g. seven_day_opus) are ignored.
 export function parseClaudeRateLimit(m) {
@@ -26,8 +34,9 @@ export function parseClaudeRateLimit(m) {
   for (const [key, w] of Object.entries(windows)) {
     const window = CLAUDE_WINDOWS[key];
     if (!window || !Number.isFinite(w?.utilization)) continue;
-    const resets = Number(w.resetsAt ?? info.resetsAt);
-    out.push({ window, usedPct: round1(w.utilization * 100), resetsAt: Number.isFinite(resets) ? new Date(resets * 1000).toISOString() : null });
+    const rawReset = w.resetsAt ?? info.resetsAt;
+    const resets = rawReset === null || rawReset === undefined || rawReset === '' ? NaN : Number(rawReset);
+    out.push({ window, usedPct: round1(w.utilization * 100), resetsAt: Number.isFinite(resets) && resets > 0 ? normalizeResetsAt(resets * 1000) : null });
   }
   return out;
 }
@@ -45,7 +54,7 @@ export function parseAgyUsage(text) {
     const remaining = /^(\d+(?:\.\d+)?)%$/.exec(pct ?? '');
     if (!provider || !window || !remaining) continue;
     const t = Date.parse(reset);
-    out.push({ provider, window, usedPct: round1(100 - Number(remaining[1])), resetsAt: Number.isFinite(t) ? new Date(t).toISOString() : null });
+    out.push({ provider, window, usedPct: round1(100 - Number(remaining[1])), resetsAt: Number.isFinite(t) && t > 0 ? new Date(t).toISOString() : null });
   }
   return out;
 }
@@ -75,13 +84,14 @@ export class LimitStore {
   constructor(file) { this.file = file; this.last = new Map(); }
   record({ provider, window, usedPct, resetsAt, source = 'provider', agentId = null }, now = Date.now()) {
     if (isForbiddenRealHome(this.file)) return null; // a test must never write the developer's real ~/.vibesquad
+    const normResetsAt = normalizeResetsAt(resetsAt);
     const key = `${provider}|${window}`;
     const prev = this.last.get(key);
     const checkedAt = new Date(now).toISOString();
     // Record the check on every poll so the UI can show "sampled Xh ago" from the last *check*, not the last *change*.
     try { writeChecked(this.file, key, checkedAt); } catch { /* sidecar is best-effort */ }
-    if (prev && prev.usedPct === usedPct && prev.resetsAt === resetsAt && prev.source === source) return null;
-    const rec = { at: checkedAt, provider, window, usedPct, resetsAt, source, agentId };
+    if (prev && prev.usedPct === usedPct && prev.resetsAt === normResetsAt && prev.source === source) return null;
+    const rec = { at: checkedAt, provider, window, usedPct, resetsAt: normResetsAt, source, agentId };
     mkdirSync(path.dirname(this.file), { recursive: true });
     appendFileSync(this.file, JSON.stringify(rec) + '\n');
     this.last.set(key, rec);
