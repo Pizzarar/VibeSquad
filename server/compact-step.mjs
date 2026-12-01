@@ -288,7 +288,7 @@ const busyForCompact = (agent) => !isIdleForCompact(agent) || !!agent?.queued;
  * readEvents(id) (parsed runner-log events; default reads the agent log under VIBESQUAD_HOME), pending (Set of agent ids with a run in
  * flight; default the shared compactPending, read by lead-handoff evaluateLead). run() never throws; its outcome is one of
  * ok | still-over | failed | timeout | skipped (skipped carries a reason and sends nothing). Non-ok outcomes carry a reason, also on
- * the metric line (reason=, attempts=; K2a).
+ * the metric line (reason=, attempts=, plus retries= when attempts>=2 and c2Ignored= when >0; K2a / usa-77).
  *
  * K2a causes this guards (docs/lanes/perfection/K2A.md):
  *  - C1 steer: a stale "idle" snapshot (or a wake that won the race) put /compact INTO a live turn. The runner's status NOW decides
@@ -360,7 +360,7 @@ export function createCompactor({
    * Waits for this attempt's outcome: compacted | no-boundary | turn-failed | turn-timeout | queue-timeout, or { stop: "hard-cap", raw }
    * once the turn has started and the fresh raw meter reaches hardCap (polled every idlePollMs; a running turn can grow it).
    */
-  async function awaitAttempt(w, queued, id, hardCap) {
+  async function awaitAttempt(w, queued, id, hardCap, onC2Ignore) {
     let started = !queued; // a direct delivery opened (or steered into) a turn at send time
     let deadline = Date.now() + (started ? timeoutMs : queueTimeoutMs);
     const poll = Number.isFinite(hardCap);
@@ -381,7 +381,7 @@ export function createCompactor({
         if (!started) { started = true; deadline = Date.now() + timeoutMs; }
         continue;
       }
-      if (!started) continue; // C2: the park of a queued agent reads as a turn end; the /compact has not run yet
+      if (!started) { onC2Ignore?.(); continue; } // C2: the park of a queued agent reads as a turn end; the /compact has not run yet
       return s === "failed" ? "turn-failed" : "no-boundary";
     }
   }
@@ -481,16 +481,27 @@ export function createCompactor({
     tried.add(id);
     const startedAt = Date.now();
     let attempts = 0;
+    let c2Ignored = 0;
+    const retries = [];
     const finish = (outcome, extra = {}) => {
       const { costUsd, tokens, ...rest } = extra;
-      const res = { outcome, before, attempts, ...rest, ...(costUsd != null ? { costUsd } : {}), ...(tokens != null ? { tokens } : {}) };
+      const res = {
+        outcome,
+        before,
+        attempts,
+        ...(retries.length ? { retries: [...retries] } : {}),
+        ...(c2Ignored > 0 ? { c2Ignored } : {}),
+        ...rest,
+        ...(costUsd != null ? { costUsd } : {}),
+        ...(tokens != null ? { tokens } : {}),
+      };
       try {
-        // Field order is parsed by providers-catalog readCompactStepEvents: new fields (reason, attempts) go after tokens.
+        // Field order is parsed by providers-catalog readCompactStepEvents: new fields (reason, attempts, retries, c2Ignored) go after tokens.
         log({
           agent: id,
           teamId,
           laneId,
-          text: `compact-step ${kind} agent=${id} outcome=${outcome} before=${before} after=${extra.after ?? "?"} cap=${cap ?? "?"} ms=${Date.now() - startedAt}${extra.costUsd != null ? ` costUsd=${extra.costUsd}` : ""}${extra.tokens != null ? ` tokens=${extra.tokens}` : ""}${extra.reason ? ` reason=${extra.reason}` : ""} attempts=${attempts}${outcome === "ok" ? "" : " -> falling through to handoff"}`,
+          text: `compact-step ${kind} agent=${id} outcome=${outcome} before=${before} after=${extra.after ?? "?"} cap=${cap ?? "?"} ms=${Date.now() - startedAt}${extra.costUsd != null ? ` costUsd=${extra.costUsd}` : ""}${extra.tokens != null ? ` tokens=${extra.tokens}` : ""}${extra.reason ? ` reason=${extra.reason}` : ""} attempts=${attempts}${retries.length ? ` retries=${retries.join(",")}` : ""}${c2Ignored > 0 ? ` c2Ignored=${c2Ignored}` : ""}${outcome === "ok" ? "" : " -> falling through to handoff"}`,
         });
       } catch { /* logging never blocks the ladder */ }
       return res;
@@ -505,10 +516,13 @@ export function createCompactor({
     const w = watchAgent(id);
     let got;
     let capRaw; // the raw meter reading that stopped the run at the hard cap (no refetch: a later read can be stale or missing)
+    let pendingRetry = null;
     const capped = (r) => { if (r?.stop !== "hard-cap") return false; capRaw = r.raw; got = "hard-cap"; return true; };
+    const onC2Ignore = () => { c2Ignored++; };
     try {
       for (;;) {
         if (w.drain()) { got = "compacted"; break; }
+        if (pendingRetry) { retries.push(pendingRetry); pendingRetry = null; }
         attempts++;
         let sent;
         const sentAt = Date.now();
@@ -517,13 +531,14 @@ export function createCompactor({
         } catch {
           return finish("failed", { reason: "send" });
         }
-        got = await awaitAttempt(w, sent?.queued === true, id, hardCap);
+        got = await awaitAttempt(w, sent?.queued === true, id, hardCap, onC2Ignore);
         if (capped(got)) break;
         if (got !== "no-boundary") break;
         // C1/C3/C4: the /compact rode along with another message. A steered one first gets its late boundary window (C1), also
         // on the last attempt: the CLI can still run the held /compact, and the caller's handoff must not overlap it.
         const readForLate = readEvents === readAgentLogTail ? createAgentLogTailReader(id) : readEvents;
-        if ((await landing(id, sentAt, readForLate)) === "steered") {
+        const landed = await landing(id, sentAt, readForLate);
+        if (landed === "steered") {
           const late = await awaitLate(w, id, sentAt, hardCap, readForLate);
           if (late === "compacted") { got = "compacted"; break; }
           if (capped(late)) break;
@@ -534,6 +549,10 @@ export function createCompactor({
         if (idle === "compacted") { got = "compacted"; break; }
         if (capped(idle)) break;
         if (idle !== "idle") { got = "no-boundary"; break; }
+        // C3 vs C4 cannot be separated reliably from existing signals: runner.send logs only the bare `/compact` input before
+        // joining in-memory queued.text (and idea-869 prevents slash coalescing while acp.mjs merges steerOnly in memory), and
+        // sent.queued marks any family-queued /compact that later hits a CLI-pending steer (C4) or non-end_turn stop.
+        pendingRetry = landed === "steered" ? "C1" : "C3/4";
       }
     } finally {
       w.off();
