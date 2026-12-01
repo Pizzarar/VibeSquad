@@ -58,7 +58,7 @@ const go = (ctx, args) => callTool(ctx, "spawn_worker", { title: "t", prompt: "g
 
 test("X2 arm table: carbon is an antigravity-cli arm with its own model, role spawns only", () => {
   assert.deepEqual(IMPLEMENTER_ARMS, ["sonnet", "neon", "carbon"]);
-  assert.deepEqual(ARM_WEIGHTS, { sonnet: 1, neon: 1, carbon: 1 });
+  assert.deepEqual(ARM_WEIGHTS, { sonnet: 1, neon: 0, carbon: 2 }); // E1 (@per EXP13 verdict change)
   assert.equal(GEMINI_CARBON_MODEL, "gemini-4-carbon");
   assert.deepEqual([ARMS.carbon.provider, ARMS.carbon.model, ARMS.carbon.profile, ARMS.carbon.legacyAs], ["antigravity-cli", "gemini-4-carbon", null, "neon"]);
   assert.deepEqual([armModel("carbon"), armModel("CARBON"), armModel("neon"), armModel("")], ["gemini-4-carbon", "gemini-4-carbon", "", ""]);
@@ -66,22 +66,30 @@ test("X2 arm table: carbon is an antigravity-cli arm with its own model, role sp
   assert.deepEqual(armRouteFor("Review", "carbon"), { prefer: "", tier: "" });
 });
 
-test("X2 alternation: role Implement picks sonnet/neon/carbon 1:1:1 (Gemini keeps 2 of 3); old names fold carbon into neon", async () => {
+test("E1 alternation: role Implement picks sonnet/carbon 1:2, neon never (weight 0); old names fold carbon into neon", async () => {
   const lane = [];
   const seen = [];
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 30; i++) {
     const r = await decideArm(base({ listAgents: async () => lane }));
     assert.equal(r.reason, "alternation");
     seen.push(r.arm);
     lane.push(ag(r.arm));
   }
-  assert.deepEqual(seen, ["sonnet", "neon", "carbon", "sonnet", "neon", "carbon", "sonnet", "neon", "carbon"]);
-  assert.equal(seen.filter((a) => a === "sonnet").length / seen.length, 1 / 3, "Claude share unchanged from G1");
+  assert.deepEqual(seen.slice(0, 6), ["sonnet", "carbon", "carbon", "sonnet", "carbon", "carbon"]);
+  const tally = (a) => seen.filter((x) => x === a).length;
+  assert.deepEqual([tally("sonnet"), tally("neon"), tally("carbon")], [10, 0, 20], "30 picks: neon 0, carbon:sonnet 2:1");
+  // Existing neon picks in the lane (pre-E1 history) never pull the alternation back onto neon.
   const c = await decideArm(base({ listAgents: async () => [ag("sonnet"), ag("neon")] }));
   assert.deepEqual([c.arm, c.provider, c.armModel, c.swapped, c.profile], ["carbon", "antigravity-cli", "gemini-4-carbon", true, "Implement"]);
   assert.deepEqual(c.counts, { sonnet: 1, neon: 1, carbon: 0 });
-  const n = await decideArm(base({ listAgents: async () => [ag("sonnet")] }));
-  assert.equal(n.armModel, undefined, "neon names no model: the ladder rung does");
+  // Explicit requests are not alternation: an old-name Neon spawn with wf=neon or ab=pin still runs Neon.
+  for (const labels of [{ wf: "neon" }, { ab: "pin" }]) {
+    const x = await decideArm(base({ profile: "Implement - Gemini (trial)", labels, listAgents: async () => [ag("neon"), ag("neon")] }));
+    assert.deepEqual([x.arm, x.swapped, x.profile], ["neon", false, "Implement - Gemini (trial)"], JSON.stringify(labels));
+  }
+  // Gemini capped -> sonnet (agy capped falls to Claude).
+  const capped = await decideArm(base({ listAgents: async () => [ag("sonnet")], capProbe: async () => ({ "antigravity-cli": {} }) }));
+  assert.deepEqual([capped.arm, capped.reason, capped.provider], ["sonnet", "capped:antigravity-cli", "claude"]);
   // Old name (`Implement - Sonnet`): carbon has no old profile, so it folds into neon (weight 2, picks summed) = G1's S,N,N.
   const old = [];
   const oseq = [];

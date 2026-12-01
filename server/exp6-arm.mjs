@@ -1,14 +1,16 @@
 // Normal implementer arm pick (PLAN_PER_ROLES_LADDER_1125 R0; grew out of the EXP6 pick, idea-440). The server alternates
-// (weighted 2:1 Neon:Sonnet, ARM_WEIGHTS, @per G1) stakes=normal implementer spawns per lane between the Claude Sonnet arm (`Implement - Sonnet`, wf=sonnet) and the Gemini
+// (weighted 2:1 Gemini:Sonnet, ARM_WEIGHTS, @per G1) stakes=normal implementer spawns per lane between the Claude Sonnet arm (`Implement - Sonnet`, wf=sonnet) and the Gemini
 // Neon arm (`Implement - Gemini (trial)`, wf=neon), so the alternation survives lead handoffs and feeds EXP10/EXP11.
-// X2 (11-27): a third arm, Gemini Carbon (wf=carbon, role spawns only), takes half of Neon's share (1:1:1) for EXP13.
+// X2 (11-27): a third arm, Gemini Carbon (wf=carbon, role spawns only), took half of Neon's share (1:1:1) for EXP13.
+// E1 (@per EXP13 verdict change, 12-01): Carbon takes all of the Gemini share: sonnet 1, neon 0, carbon 2 (weight 0 = never
+// picked by alternation; an explicit wf/ab request still runs Neon).
 // DSP (`Work Order - DSP`) is never an arm: it runs only when asked for by name or reached by provider failover.
 // Every pick is visible: decideArm returns { arm, reason, swapped, profile } and spawn_worker prints/stamps it (no silent swap).
 // R1 (roles only): the role name `Implement` joins the same alternation. A role spawn is never swapped onto an old
 // profile name: it keeps profile=Implement and the picked arm only sets the provider the role route tries first
 // (`provider` below; spawn_worker + the spawn hook pass it as roleSpawnProfile `prefer`, read back from `vs.arm`).
 // Pure functions; the caller injects the agent list and the cap probe. Everything fails open: any error keeps the requested
-// profile. R3 replaces the two-arm set with the EXP10 per-kind table (IMPLEMENTER_ARMS is the seam; R8 adds tier arms).
+// profile. R3 replaces the arm set with the EXP10 per-kind table (IMPLEMENTER_ARMS is the seam; R8 adds tier arms).
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -38,15 +40,16 @@ export const ARMS = {
 export const IMPLEMENTER_ARMS = ["sonnet", "neon", "carbon"];
 /**
  * Alternation weights: picks go to the uncapped arm with the lowest picks/weight. @per G1 set Claude:Gemini to 1:2
- * (sonnet 1, neon 2). X2 keeps that family split unchanged and halves Neon's share for Carbon: sonnet 1, neon 1, carbon 1,
- * so each arm gets 1 of every 3 picks and Gemini still gets 2 of 3. Carbon is a quality trial (EXP13 reads it against Neon on
- * first-try review PASS), so it takes picks from Neon only, never from Sonnet. An old-name spawn folds carbon into neon
- * (sonnet 1, neon 1+1 = 2): exactly the G1 split.
+ * (sonnet 1, neon 2). X2 split the Gemini share 1:1 between Neon and Carbon for EXP13; @per EXP13 verdict change (E1,
+ * 12-01) gives Carbon all of it: sonnet 1, neon 0, carbon 2, so Gemini still gets 2 of 3 picks. Weight 0 = the arm is never
+ * picked by alternation (an explicit labels.wf / labels.ab request is not alternation and still runs it). An old-name spawn
+ * folds carbon into neon (sonnet 1, neon 0+2 = 2): exactly the G1 split.
  */
-export const ARM_WEIGHTS = { sonnet: 1, neon: 1, carbon: 1 };
+export const ARM_WEIGHTS = { sonnet: 1, neon: 0, carbon: 2 };
+// 0 is a real weight (never picked by alternation); missing / negative / non-finite / non-number count as 1.
 const weightOf = (weights, wf) => {
   const w = weights?.[wf];
-  return typeof w === "number" && Number.isFinite(w) && w > 0 ? w : 1;
+  return typeof w === "number" && Number.isFinite(w) && w >= 0 ? w : 1;
 };
 /** Label stamped on every picked spawn: the arm it was picked for (countArms counts these, so both arms start at 0). */
 export const ARM_LABEL = "vs.arm";
@@ -223,12 +226,19 @@ export function countArms(agents, { lane, team = "", arms = IMPLEMENTER_ARMS } =
   return counts;
 }
 
-/** The uncapped arm with the lowest picks/weight; a tie keeps the requested arm, else the first in `arms` order. */
+/**
+ * The uncapped arm with the lowest picks/weight; a tie keeps the requested arm, else the first in `arms` order. A weight-0
+ * arm is skipped (never a 0/0 or n/0 ratio); when every weight-0 skip leaves only capped arms the result is null as for
+ * any all-capped set. If no arm in `arms` has a weight above 0 the set is read as unweighted (all 1), never as empty.
+ */
 export function pickArm(requested, counts, { arms = IMPLEMENTER_ARMS, capped = new Set(), weights = ARM_WEIGHTS } = {}) {
+  const unweighted = !arms.some((wf) => weightOf(weights, wf) > 0);
   let best = null;
   for (const wf of arms) {
     if (capped.has(wf)) continue;
-    const n = (counts?.[wf] ?? 0) / weightOf(weights, wf);
+    const w = unweighted ? 1 : weightOf(weights, wf);
+    if (w <= 0) continue;
+    const n = (counts?.[wf] ?? 0) / w;
     if (!best || n < best.n || (n === best.n && wf === requested.wf)) best = { wf, n };
   }
   return best ? ARMS[best.wf] : null;

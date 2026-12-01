@@ -449,11 +449,11 @@ test("G2 r1 M1: at claude >=95% live quota a plain Implement spawn picks the Neo
   const claudeOnly = await spawnOnce(96);
   assert.deepEqual(claudeOnly.caps.claude, { reason: "claude usage 96% >= 95%", quota: true });
   assert.deepEqual([claudeOnly.res.ab.arm, claudeOnly.res.ab.reason, claudeOnly.c.config.provider], ["sonnet", "alternation", "antigravity-cli"]);
-  // 96% claude AND an exhausted agy-claude pool (>= 85%): the sonnet arm is capped by quota, the pick (and its labels) go to Neon on Gemini.
+  // 96% claude AND an exhausted agy-claude pool (>= 85%): the sonnet arm is capped by quota, the pick (and its labels) go to the Gemini arm (Carbon since E1).
   const over = await spawnOnce(96, 90);
   assert.deepEqual(over.caps.claude, { reason: "claude usage 96% >= 95%", quota: true });
-  assert.deepEqual([over.res.ab.arm, over.res.ab.reason, over.c.config.provider], ["neon", "capped:claude", "antigravity-cli"]);
-  assert.deepEqual([over.c.labels["vs.arm"], over.c.labels["vs.arm-reason"], over.c.labels["vs.model"]], ["neon", "capped:claude", over.c.config.model]);
+  assert.deepEqual([over.res.ab.arm, over.res.ab.reason, over.c.config.provider], ["carbon", "capped:claude", "antigravity-cli"]);
+  assert.deepEqual([over.c.labels["vs.arm"], over.c.labels["vs.arm-reason"], over.c.labels["vs.model"]], ["carbon", "capped:claude", over.c.config.model]);
   assert.match(over.c.config.model, /^gemini-/);
   // 94%: no quota cap, Sonnet as before.
   const under = await spawnOnce(94);

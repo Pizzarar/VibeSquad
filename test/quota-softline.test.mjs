@@ -237,7 +237,7 @@ test("6. exp6-arm decideArm respects soft line (and falls back when all arms >= 
       listAgents: async () => [],
       capProbe: async () => caps,
     });
-    assert.equal(pick.arm, "neon");
+    assert.equal(pick.arm, "carbon"); // E1: neon weight 0, the Gemini share is Carbon's
     assert.equal(pick.provider, "antigravity-cli");
     assert.equal(pick.softFailover, true);
     assert.equal(pick.reason, "agy-claude pool 75% >= soft 70: interruptible only -> antigravity-cli");
@@ -466,7 +466,7 @@ test("fu1 L3: the soft reason is its own reason (result, drawer, tooltip) and a 
   // Arm picks: the alternation and the opt-in branch report soft, never capped.
   const softCaps = { claude: { reason: "pool 75% >= soft 70: interruptible only", quota: true, soft: true }, [AGY_CLAUDE_FAMILY]: { reason: "pool 75% >= soft 70: interruptible only", quota: true, soft: true } };
   const alt = await decideArm({ profile: "Implement", stakes: "normal", lane: "feat", team: "mx", listAgents: async () => [], capProbe: async () => softCaps });
-  assert.equal(alt.arm, "neon");
+  assert.equal(alt.arm, "carbon"); // E1: neon weight 0
   assert.equal(alt.soft, true);
   assert.equal(alt.capped, undefined, "soft is not capped");
   const gemSoft = { "antigravity-cli": { reason: "pool 80% >= soft 70: interruptible only", quota: true, soft: true } };
@@ -797,13 +797,13 @@ test("fu3: spawn_worker result.ab.provider reports the landed provider (soft hop
     assert.equal(soft.res.soft, "Claude (AGY) pool at 83%, soft line 70%");
     assert.match(soft.logs[0].text, /Implement@claude\b/);
 
-    // 2. Hard-cap failover in hook: neon arm lands on claude direct -> ab.provider === "claude" and route shows -> claude.
+    // 2. Hard-cap failover in hook: the Gemini arm (carbon since E1) lands on claude direct -> ab.provider === "claude" and route shows -> claude.
     const hard = await runScenario({
       cappedProviders: { "antigravity-cli": { capped: true }, [AGY_CLAUDE_FAMILY]: { capped: true } },
       seedAgents: [{ createdAt: "2026-11-27T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }],
     });
     assert.equal(hard.agent.provider, "claude");
-    assert.equal(hard.res.ab.arm, "neon");
+    assert.equal(hard.res.ab.arm, "carbon");
     assert.equal(hard.res.ab.provider, "claude");
     assert.match(hard.res.route, /\(Implement -> claude\)$/);
     assert.match(hard.logs[0].text, /Implement@claude\b/);
