@@ -1,0 +1,512 @@
+// idea-1395 B4 (tierA-security): `vs remote <host> --gui -- <program> [args...]` opens one window on the owner's desktop.
+// G gate = ask first (docs/lanes/forge-host/PLAN_REMOTE_EXEC.md "G gate"). Order, fail-closed at every step:
+//   1. cap check (8100) and `query user` (owner logged in, session Active) before any card: exit 1 / 78, nothing posted.
+//   2. the VS server posts a yes/no card for this agent (server/remote-gui-approvals.mjs); poll up to --approve-wait
+//      (default 15m). Only the owner's explicit "Yes" pick approves; no / dismiss / lean / timeout = exit 77.
+//   3. only then the per-host slot lock, with wait semantics (--wait, default 300 s): a 15-min human wait never holds it.
+//   4. consume the approval (single use, bound to host + argv + timeout + screenshot), re-check `query user`.
+//   5. upload scripts/remote/gui-wrapper.ps1 + spec.json to %USERPROFILE%\vs-scratch\<agent>\gui-<id>\, then
+//      `schtasks /create /it /rl LIMITED` + `/run`; wait for done.json (timeout + grace). The wrapper kills at --timeout.
+//   6. ALWAYS (finally + signal handlers): kill tracked pids, `schtasks /end`, `schtasks /delete /f`, confirm with /query.
+//   7. --screenshot <s>: the wrapper saves a PNG at s seconds; it is copied back to forge and its path printed.
+// --gui-dry-run: steps 1, 3, 5 without /run and 6, with no card (proves create + delete leaves nothing behind).
+import { spawn as nodeSpawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ensureTestLockDir, testLockDir } from "./fifo-queue.mjs";
+import {
+  capTail,
+  cleanSshEnv,
+  encodePowerShell,
+  EXIT_BUSY,
+  EXIT_TIMEOUT,
+  formatHolderLine,
+  formatMetricLine,
+  MAX_WIN_CMD_LEN,
+  maskedCmdHead,
+  maskOutputSecrets,
+  remotePoolName,
+  resolveHost,
+  runSshOnce,
+  sanitizeScratchAgent,
+  stripStderrNoise,
+  DEFAULT_MAX_BYTES,
+} from "./remote.mjs";
+import * as slotPool from "./slot-pool.mjs";
+
+export const EXIT_GUI_NOT_APPROVED = 77;
+export const EXIT_GUI_NO_SESSION = 78;
+export const EXIT_GUI_CLEANUP = 79;
+export const DEFAULT_APPROVE_WAIT_SEC = 15 * 60;
+export const MAX_APPROVE_WAIT_SEC = 30 * 60; // the server's approval TTL: waiting longer cannot succeed
+export const DEFAULT_GUI_LOCK_WAIT_SEC = 300;
+export const GUI_WAIT_GRACE_SEC = 20;
+export const GUI_WRAPPER_PATH = fileURLToPath(new URL("../scripts/remote/gui-wrapper.ps1", import.meta.url));
+const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+const CLOSED = new Set(["denied", "expired", "cancelled", "voided", "consumed"]);
+
+/** Parses an --approve-wait duration: "90", "90s", "15m", "1h". Returns seconds, or throws. */
+export function parseDurationSec(raw) {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\s*$/i.exec(String(raw ?? ""));
+  if (!m) throw new Error(`--approve-wait must be a duration like 90s, 15m (got "${raw}")`);
+  const n = Number(m[1]) * ({ s: 1, m: 60, h: 3600 }[(m[2] || "s").toLowerCase()]);
+  if (!(n > 0)) throw new Error(`--approve-wait must be > 0 (got "${raw}")`);
+  return n;
+}
+
+/** Quotes one argument for a Windows command line (CommandLineToArgvW rules). */
+export function quoteWinArg(a) {
+  const s = String(a ?? "");
+  if (s && !/[\s"]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+/** The spec the wrapper reads: program, quoted argument string, times. Nothing from the environment. */
+export function buildGuiSpec({ argv, timeoutSec, screenshotSec = 0 }) {
+  return { exe: String(argv[0]), args: argv.slice(1).map(quoteWinArg).join(" "), timeoutSec: Number(timeoutSec), screenshotSec: Number(screenshotSec || 0) };
+}
+
+/** The full Windows command line of the program (what the 8100 cap applies to). */
+export const guiCmdLine = (argv) => argv.map(quoteWinArg).join(" ");
+
+const safeName = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "");
+const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
+const runDirExpr = (rel) => `$d = Join-Path $env:USERPROFILE ${psq(rel)}`;
+
+// Runs a native exe with an exact argument string (Windows PowerShell 5.1 mangles embedded quotes in `& exe args`).
+const INVOKE_NATIVE = [
+  "function Invoke-Native([string]$exe, [string]$argLine) {",
+  "  $psi = New-Object Diagnostics.ProcessStartInfo $exe, $argLine",
+  "  $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true",
+  "  $pr = [Diagnostics.Process]::Start($psi)",
+  "  $o = $pr.StandardOutput.ReadToEnd() + $pr.StandardError.ReadToEnd()",
+  "  $pr.WaitForExit()",
+  "  [pscustomobject]@{ code = $pr.ExitCode; out = $o }",
+  "}",
+].join("\n");
+
+/** Remote PowerShell scripts, one per step. `rel` = vs-scratch\<agent>\gui-<id>, `task` = VS-remote-gui-<id>. */
+export const guiScripts = {
+  query: () => ["# vsgui:query", "Write-Output ('VSGUI_USER ' + $env:USERNAME)", "$q = & query.exe user 2>&1 | Out-String", "Write-Output $q"].join("\n"),
+  setup: (rel) => ["# vsgui:setup", "$ProgressPreference = 'SilentlyContinue'", runDirExpr(rel), "New-Item -ItemType Directory -Force -Path $d | Out-Null", "Write-Output 'VSGUI_DIR_OK'"].join("\n"),
+  launch: (rel, task, { dryRun = false } = {}) =>
+    [
+      "# vsgui:launch",
+      INVOKE_NATIVE,
+      runDirExpr(rel),
+      "if (-not (Test-Path -LiteralPath (Join-Path $d 'gui-wrapper.ps1'))) { Write-Output 'VSGUI_NO_WRAPPER'; exit 21 }",
+      `$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \\"' + $d + '\\gui-wrapper.ps1\\"'`,
+      `$c = Invoke-Native 'schtasks.exe' ('/create /tn ${safeName(task)} /tr "' + $tr + '" /sc ONCE /st 00:00 /it /rl LIMITED /f')`,
+      "Write-Output \"VSGUI_CREATE $($c.code)\"",
+      "if ($c.code -ne 0) { Write-Output $c.out; exit 22 }",
+      ...(dryRun
+        ? [`$q = Invoke-Native 'schtasks.exe' '/query /tn ${safeName(task)} /fo csv /nh'`, "Write-Output \"VSGUI_QUERY $($q.code)\"", "Write-Output $q.out"]
+        : [`$r = Invoke-Native 'schtasks.exe' '/run /tn ${safeName(task)}'`, "Write-Output \"VSGUI_RUN $($r.code)\"", "if ($r.code -ne 0) { Write-Output $r.out; exit 23 }"]),
+    ].join("\n"),
+  wait: (rel, waitSec, maxBytes = DEFAULT_MAX_BYTES) =>
+    [
+      "# vsgui:wait",
+      runDirExpr(rel),
+      "$done = Join-Path $d 'done.json'",
+      `$t0 = Get-Date; $deadline = $t0.AddSeconds(${Math.ceil(Number(waitSec))})`,
+      "while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $done)) {",
+      "  if (((Get-Date) - $t0).TotalSeconds -gt 20 -and -not (Test-Path -LiteralPath (Join-Path $d 'pids.txt'))) { Write-Output 'VSGUI_NOT_STARTED'; break }",
+      "  Start-Sleep -Milliseconds 500",
+      "}",
+      `function Tail($f) { if (Test-Path -LiteralPath $f) { $b = [IO.File]::ReadAllBytes($f); $n = [Math]::Min($b.Length, ${Math.floor(maxBytes)}); [Text.Encoding]::UTF8.GetString($b, $b.Length - $n, $n) } else { '' } }`,
+      "$o = [ordered]@{ done = $(if (Test-Path -LiteralPath $done) { Get-Content -LiteralPath $done -Raw } else { $null }); stdout = (Tail (Join-Path $d 'stdout.txt')); stderr = (Tail (Join-Path $d 'stderr.txt')) }",
+      "Write-Output ('VSGUI_RESULT ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($o | ConvertTo-Json -Compress))))",
+    ].join("\n"),
+  cleanup: (rel, task) =>
+    [
+      "# vsgui:cleanup",
+      INVOKE_NATIVE,
+      runDirExpr(rel),
+      `$null = Invoke-Native 'schtasks.exe' '/end /tn ${safeName(task)}'`,
+      "$pf = Join-Path $d 'pids.txt'",
+      "if (Test-Path -LiteralPath $pf) { foreach ($l in Get-Content -LiteralPath $pf) { $a = $l -split ','; if ($a.Count -ne 2) { continue }",
+      "  $q = Get-Process -Id ([int]$a[0]) -ErrorAction SilentlyContinue",
+      "  if ($q) { try { if ($q.StartTime.ToUniversalTime().Ticks -eq [long]$a[1]) { & taskkill.exe /T /F /PID $q.Id 2>&1 | Out-Null; Write-Output \"VSGUI_KILLED $($q.Id)\" } } catch {} } } }",
+      `$null = Invoke-Native 'schtasks.exe' '/delete /tn ${safeName(task)} /f'`,
+      `$q = Invoke-Native 'schtasks.exe' '/query /tn ${safeName(task)}'`,
+      "if ($q.code -eq 0) { Write-Output 'VSGUI_TASK_LEFT'; exit 30 } else { Write-Output 'VSGUI_TASK_GONE' }",
+    ].join("\n"),
+};
+
+export const encodedPs = (script) => `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(script)}`;
+
+/**
+ * Parses `query user` output: is `user` logged in with an Active session? Usernames are truncated to 20 chars by
+ * query.exe; a leading ">" marks the caller's own session.
+ */
+export function parseQueryUser(text, user) {
+  const want = String(user ?? "").trim().toLowerCase();
+  const rows = String(text ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\s*>/, "").trim())
+    .filter((l) => l && !/^USERNAME\b/i.test(l));
+  const sessions = rows.map((l) => {
+    const t = l.split(/\s+/);
+    return { user: t[0].toLowerCase(), state: t.find((x) => /^(Active|Disc|Conn|Listen|Idle|Down|Init|ConnQ|Shadow|Reset)$/i.test(x)) ?? "" };
+  });
+  const mine = sessions.filter((s) => want && (s.user === want || (want.length > 20 && s.user === want.slice(0, 20))));
+  return { active: mine.some((s) => /^active$/i.test(s.state)), sessions };
+}
+
+const lineVal = (out, tag) => {
+  const m = new RegExp(`^${tag}[ \\t]+(.*?)\\s*$`, "m").exec(String(out ?? ""));
+  return m ? m[1] : null;
+};
+
+/** Decodes the wait step's VSGUI_RESULT line: { done, stdout, stderr } (done parsed from done.json, or null). */
+export function parseGuiResult(out) {
+  const b64 = lineVal(out, "VSGUI_RESULT");
+  if (!b64) return null;
+  try {
+    const o = JSON.parse(Buffer.from(b64, "base64").toString("utf8").replace(/^﻿/, ""));
+    const doneRaw = typeof o.done === "string" ? o.done.replace(/^﻿/, "").trim() : "";
+    return { done: doneRaw ? JSON.parse(doneRaw) : null, stdout: String(o.stdout ?? ""), stderr: String(o.stderr ?? "") };
+  } catch {
+    return null;
+  }
+}
+
+function runScp(args, { spawnFn, env, timeoutMs = 60_000 }) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnFn("scp", ["-q", ...SSH_BASE_ARGS, ...args], { stdio: ["ignore", "ignore", "pipe"], env: cleanSshEnv(env) });
+    } catch (e) {
+      resolve({ exitCode: 255, stderr: String(e?.message ?? e) });
+      return;
+    }
+    const err = [];
+    const t = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+    }, timeoutMs);
+    t.unref?.();
+    child.stderr?.on("data", (c) => err.push(Buffer.from(c)));
+    child.once("error", (e) => {
+      clearTimeout(t);
+      resolve({ exitCode: 255, stderr: String(e?.message ?? e) });
+    });
+    child.once("close", (code) => {
+      clearTimeout(t);
+      resolve({ exitCode: code ?? 1, stderr: Buffer.concat(err).toString("utf8") });
+    });
+  });
+}
+
+function defaultRegisterSignals(handler) {
+  const sigs = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+  const hs = sigs.map((s) => [s, () => handler(s)]);
+  for (const [s, h] of hs) process.on(s, h);
+  return () => {
+    for (const [s, h] of hs) process.off(s, h);
+  };
+}
+
+const vsHome = (env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
+
+/**
+ * Runs one `vs remote <host> --gui` call. Returns the exit code. deps.guiApi.post(action, body) talks to
+ * /__vibesquad/remote-gui/<action> as this agent (throws on non-2xx with `.status`).
+ */
+export async function runRemoteGui(
+  opts,
+  {
+    spawnFn = nodeSpawn,
+    env = process.env,
+    stdout = process.stdout,
+    stderr = process.stderr,
+    configPath,
+    lockDir,
+    pollMs,
+    logMetric,
+    now = () => Date.now(),
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    guiApi,
+    approvePollMs = 5000,
+    wrapperPath = GUI_WRAPPER_PATH,
+    registerSignals = defaultRegisterSignals,
+    exitFn = (code) => process.exit(code),
+  } = {},
+) {
+  const argv = Array.isArray(opts.argv) ? opts.argv.map(String) : [];
+  if (!argv.length || !argv[0].trim()) {
+    stderr.write("vs remote --gui: missing <program> after --\n");
+    return 1;
+  }
+  const dryRun = Boolean(opts.guiDryRun);
+  const hostCfg = resolveHost(opts.host, { env, configPath });
+  const agentId = String(env.VS_AGENT_ID || env.PASEO_AGENT_ID || "").trim() || null;
+  const timeoutSec = Number(opts.timeoutSec);
+  const screenshotSec = Number(opts.screenshotSec || 0);
+  const approveWaitSec = Math.min(MAX_APPROVE_WAIT_SEC, Number(opts.approveWaitSec) || DEFAULT_APPROVE_WAIT_SEC);
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+  const cmdLine = guiCmdLine(argv);
+  const say = (s) => stderr.write(`vs remote --gui: ${s}\n`);
+
+  if (screenshotSec > timeoutSec) {
+    say(`--screenshot ${screenshotSec} is after --timeout ${timeoutSec}`);
+    return 1;
+  }
+  // The 8100 cap (Windows cmd.exe line limit, as for headless calls): the program line and every remote step.
+  if (cmdLine.length > MAX_WIN_CMD_LEN) {
+    say(`program command line is ${cmdLine.length} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
+    return 1;
+  }
+  if (!dryRun && !agentId) {
+    say("needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN): the owner's approval card is attributed to the calling agent");
+    return 1;
+  }
+  if (!dryRun && !guiApi) {
+    say("no VS server client for the approval card");
+    return 1;
+  }
+
+  const sshPs = (script, timeoutMs) => runSshOnce({ sshHost: hostCfg.sshHost, remoteCmd: encodedPs(script), timeoutMs, mode: "sh", spawnFn, env });
+  const checkSession = async () => {
+    const r = await sshPs(guiScripts.query(), 30_000);
+    const out = String(r.stdout ?? "");
+    const user = lineVal(out, "VSGUI_USER");
+    if (r.exitCode !== 0 || !user) return { ok: false, why: `could not run query user on ${hostCfg.name} (ssh exit ${r.exitCode})` };
+    const q = parseQueryUser(out.replace(/^VSGUI_USER.*$/m, ""), user);
+    return q.active ? { ok: true } : { ok: false, why: `owner not logged in on ${hostCfg.name} (no Active session for ${user}); the window would have nowhere to open` };
+  };
+
+  const startedAt = now();
+  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, taskMaybeCreated: false, cleaned: false, aborted: false };
+  const localId = randomBytes(8).toString("hex");
+  let runId = localId;
+  const scratchAgent = sanitizeScratchAgent(agentId);
+  const rel = () => `vs-scratch\\${scratchAgent}\\gui-${runId}`;
+  const task = () => `VS-remote-gui-${runId}`;
+
+  const cancelCard = async () => {
+    if (!state.rid || state.consumed || !guiApi) return;
+    const rid = state.rid;
+    state.rid = null;
+    try { await guiApi.post("cancel", { id: rid }); } catch {}
+  };
+  const releaseSlot = () => {
+    if (state.slot) slotPool.releasePoolSlot(state.slot);
+    else state.leaveQueue();
+    state.slot = null;
+    state.leaveQueue = () => {};
+  };
+  /** ALWAYS-run task removal: up to 3 tries until /query confirms the task is gone. Returns true when confirmed. */
+  const cleanupTask = async () => {
+    if (!state.taskMaybeCreated || state.cleaned) return true;
+    state.cleaned = true;
+    for (let i = 0; i < 3; i++) {
+      const r = await sshPs(guiScripts.cleanup(rel(), task()), 60_000);
+      if (/^VSGUI_TASK_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
+      if (i < 2) await sleep(1500);
+    }
+    say(`WARNING: could not confirm ${task()} was deleted on ${hostCfg.name}; remove it with: vs remote ${hostCfg.name} -- 'schtasks /delete /tn ${task()} /f'`);
+    return false;
+  };
+
+  const disposeSignals = registerSignals((sig) => {
+    if (state.aborted) return;
+    state.aborted = true;
+    const code = sig === "SIGINT" ? 130 : 143;
+    (async () => {
+      try {
+        await cancelCard();
+        await cleanupTask();
+      } finally {
+        releaseSlot();
+        exitFn(code);
+      }
+    })();
+  });
+
+  let cleanupOk = true;
+  const body = async () => {
+    // 0. every remote step under the cap (fixed-size scripts; checked with the real ids before anything runs).
+    for (const s of [guiScripts.query(), guiScripts.setup(rel()), guiScripts.launch(rel(), task(), { dryRun }), guiScripts.wait(rel(), timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes), guiScripts.cleanup(rel(), task())]) {
+      const len = encodedPs(s).length;
+      if (len > MAX_WIN_CMD_LEN) {
+        say(`a remote step is ${len} chars (exceeds the ${MAX_WIN_CMD_LEN}-char limit); nothing was posted or run`);
+        return 1;
+      }
+    }
+
+    // 1. the owner must be at the desktop before anyone is asked.
+    let sess = await checkSession();
+    if (!sess.ok) {
+      say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
+      return EXIT_GUI_NO_SESSION;
+    }
+
+    // 2. the card (never in a dry run).
+    if (!dryRun) {
+      const body = { host: hostCfg.name, argv, timeoutSec, screenshotSec };
+      let req;
+      try {
+        req = await guiApi.post("request", body);
+      } catch (e) {
+        say(`could not post the approval card (${e?.message ?? e}); not approved (exit ${EXIT_GUI_NOT_APPROVED})`);
+        return EXIT_GUI_NOT_APPROVED;
+      }
+      state.rid = String(req?.rid ?? "");
+      runId = state.rid.replace(/^gui-/, "") || localId;
+      say(`asked the owner on the Decision Desk (card ${req?.id ?? "?"}); waiting up to ${Math.round(approveWaitSec)}s for "Yes: launch it once now"`);
+      const deadline = now() + approveWaitSec * 1000;
+      let status = "pending";
+      while (status === "pending" && !state.aborted) {
+        if (now() >= deadline) break;
+        await sleep(Math.max(1, Math.min(approvePollMs, deadline - now())));
+        try {
+          status = String((await guiApi.post("poll", { id: state.rid }))?.status ?? "pending");
+        } catch (e) {
+          if (e?.status === 403 || e?.status === 404) status = "unknown";
+          // else: transient (server restarting); keep waiting until the deadline
+        }
+        if (CLOSED.has(status)) break;
+      }
+      if (status !== "approved") {
+        await cancelCard();
+        say(`not approved (${status === "pending" ? `no answer within ${Math.round(approveWaitSec)}s` : status}); nothing was run (exit ${EXIT_GUI_NOT_APPROVED})`);
+        return EXIT_GUI_NOT_APPROVED;
+      }
+    }
+
+    // 3. the per-host slot, with wait semantics (approval first: a human wait never holds the host).
+    const pool = remotePoolName(hostCfg.name);
+    const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
+    const paths = slotPool.poolPaths(pool, ensureTestLockDir(lockDir ?? testLockDir(env)));
+    const waitSec = Number(opts.waitSec) > 0 ? Number(opts.waitSec) : DEFAULT_GUI_LOCK_WAIT_SEC;
+    state.slot = await slotPool.waitForPoolSlot(paths, {
+      max,
+      agentId,
+      cmd: maskedCmdHead(`gui ${cmdLine}`, 80),
+      timeoutMs: Math.round(waitSec * 1000),
+      ...(pollMs ? { pollMs } : {}),
+      onJoin: (t) => { state.leaveQueue = t.leave; },
+      onWait: ({ ahead, busy, max: m, holders }) => {
+        const who = holders.map((h) => formatHolderLine(h, now())).join("; ");
+        say(`waiting for ${hostCfg.name} (${ahead} ahead; ${busy}/${m} busy${who ? `: ${who}` : ""})`);
+      },
+    });
+    if (!state.slot) {
+      await cancelCard();
+      say(`${hostCfg.name} still busy after ${waitSec}s; the approval was cancelled (exit ${EXIT_BUSY})`);
+      return EXIT_BUSY;
+    }
+    const beat = setInterval(() => {
+      if (state.slot && !slotPool.beatPoolSlot(state.slot)) clearInterval(beat);
+    }, slotPool.HOLD_BEAT_MS);
+    beat.unref?.();
+
+    try {
+      // 4. single-use consume, bound to exactly this run; then the session again (the owner may have left meanwhile).
+      if (!dryRun) {
+        try {
+          await guiApi.post("consume", { id: state.rid, host: hostCfg.name, argv, timeoutSec, screenshotSec });
+          state.consumed = true;
+        } catch (e) {
+          say(`approval could not be used (${e?.message ?? e}); nothing was run (exit ${EXIT_GUI_NOT_APPROVED})`);
+          return EXIT_GUI_NOT_APPROVED;
+        }
+      }
+      if (state.aborted) return 130;
+      sess = await checkSession();
+      if (!sess.ok) {
+        say(`${sess.why} (exit ${EXIT_GUI_NO_SESSION})`);
+        return EXIT_GUI_NO_SESSION;
+      }
+
+      // 5. stage wrapper + spec, create the one-shot /it task, run it, wait for done.json.
+      const localDir = path.join(vsHome(env), "scratch", "remote-gui", scratchAgent, `gui-${runId}`);
+      mkdirSync(localDir, { recursive: true });
+      writeFileSync(path.join(localDir, "spec.json"), JSON.stringify(buildGuiSpec({ argv, timeoutSec, screenshotSec })), { mode: 0o600 });
+      const setup = await sshPs(guiScripts.setup(rel()), 30_000);
+      if (!/^VSGUI_DIR_OK\s*$/m.test(String(setup.stdout ?? ""))) {
+        say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
+        return 1;
+      }
+      const remoteDir = `${hostCfg.sshHost}:${rel().replace(/\\/g, "/")}/`;
+      const up = await runScp([wrapperPath, path.join(localDir, "spec.json"), remoteDir], { spawnFn, env });
+      if (up.exitCode !== 0) {
+        say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${up.exitCode})`);
+        return 1;
+      }
+      if (state.aborted) return 130;
+      state.taskMaybeCreated = true;
+      const launch = await sshPs(guiScripts.launch(rel(), task(), { dryRun }), 60_000);
+      const lout = String(launch.stdout ?? "");
+      if (lineVal(lout, "VSGUI_CREATE") !== "0") {
+        say(`schtasks /create failed on ${hostCfg.name} (ssh exit ${launch.exitCode}): ${capTail(maskOutputSecrets(lout), 2000).text.trim()}`);
+        return 1;
+      }
+      if (dryRun) {
+        const q = lineVal(lout, "VSGUI_QUERY");
+        stdout.write(`dry run: created ${task()} (/it /rl LIMITED), schtasks /query exit ${q}; not run\n`);
+        stdout.write(capTail(lout.replace(/^VSGUI_\w+.*$/gm, "").trim(), 2000).text + "\n");
+        return q === "0" ? 0 : 1;
+      }
+      if (lineVal(lout, "VSGUI_RUN") !== "0") {
+        say(`schtasks /run failed on ${hostCfg.name}: ${capTail(maskOutputSecrets(lout), 2000).text.trim()}`);
+        return 1;
+      }
+      stderr.write(`vs remote --gui: launched on ${hostCfg.name} for ${timeoutSec}s (task ${task()})\n`);
+      const waited = await sshPs(guiScripts.wait(rel(), timeoutSec + GUI_WAIT_GRACE_SEC, maxBytes), (timeoutSec + GUI_WAIT_GRACE_SEC + 30) * 1000);
+      const result = parseGuiResult(waited.stdout);
+      let code;
+      if (!result || !result.done) {
+        const why = /^VSGUI_NOT_STARTED\s*$/m.test(String(waited.stdout ?? "")) ? "the task never started (owner logged out or locked?)" : `no result from the wrapper (ssh exit ${waited.exitCode})`;
+        say(why);
+        code = 1;
+      } else {
+        const d = result.done;
+        const out = capTail(maskOutputSecrets(result.stdout), maxBytes, "stdout").text;
+        const err = capTail(maskOutputSecrets(stripStderrNoise(result.stderr)), maxBytes, "stderr").text;
+        if (out) stdout.write(out.endsWith("\n") ? out : `${out}\n`);
+        if (err) stderr.write(err.endsWith("\n") ? err : `${err}\n`);
+        if (d.error) say(`wrapper error: ${maskOutputSecrets(String(d.error)).slice(0, 300)}`);
+        if (d.timedOut) say(`closed after the ${timeoutSec}s timeout (${d.killed ?? 0} process(es) killed; exit ${EXIT_TIMEOUT})`);
+        code = d.error ? 1 : d.timedOut ? EXIT_TIMEOUT : Number.isInteger(d.exitCode) ? d.exitCode : 1;
+        // 7. the screenshot comes back to forge.
+        if (screenshotSec > 0) {
+          if (d.shot) {
+            const png = path.join(localDir, "shot.png");
+            const down = await runScp([`${remoteDir}shot.png`, png], { spawnFn, env });
+            if (down.exitCode === 0) stdout.write(`screenshot: ${png}\n`);
+            else say(`could not copy the screenshot back (scp exit ${down.exitCode})`);
+          } else {
+            say(`no screenshot (${maskOutputSecrets(String(d.shotError ?? "not taken")).slice(0, 200)})`);
+          }
+        }
+      }
+      return code;
+    } finally {
+      clearInterval(beat);
+      // 6. ALWAYS delete the task (finally path; the signal handler runs the same cleanup).
+      cleanupOk = await cleanupTask();
+    }
+  };
+
+  let code = 1;
+  try {
+    code = await body();
+  } finally {
+    disposeSignals();
+    await cancelCard();
+    releaseSlot();
+  }
+  if (!cleanupOk) code = EXIT_GUI_CLEANUP;
+  if (typeof logMetric === "function") {
+    try {
+      await logMetric(formatMetricLine({ host: hostCfg.name, agentId, mode: dryRun ? "gui-dry" : "gui", exitCode: code, secs: Math.max(0, (now() - startedAt) / 1000), cmd: cmdLine }));
+    } catch {
+      // best-effort telemetry
+    }
+  }
+  return code;
+}

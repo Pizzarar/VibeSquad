@@ -745,7 +745,7 @@ function killRemotePidTree({ sshHost, pidFileName, spawnFn = nodeSpawn, env = pr
 }
 
 /** Spawns a single SSH command, collects stdout/stderr, and handles timeout + remote PID tree kill. */
-function runSshOnce({
+export function runSshOnce({
   sshHost,
   remoteCmd,
   timeoutMs,
