@@ -6,7 +6,7 @@ import { cpSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, write
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { guardIgnoresDirt, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
+import { guardIgnoresDirt, parseSyncArgv, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
 import { guardHandler } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -326,4 +326,93 @@ test("idea-404: a failure while removing stale files rolls back the new files an
   assert.equal(read(runtime, "server/gone2.mjs"), "g2");
   assert.ok(!existsSync(join(runtime, "cli/vs.mjs")), "newly placed files are taken out again");
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base);
+});
+
+test("idea-1406: runSync with --tip fast-forwards clean behind main checkout and builds the requested tip", () => {
+  const dir = trackedRepo();
+  const oldHead = git(dir, "rev-parse", "HEAD");
+  // Create a newer commit on a separate branch (simulating origin/master or a worktree push while main checkout is behind).
+  git(dir, "checkout", "-qb", "ahead");
+  put(dir, "server/a.mjs", "a-at-tip");
+  put(dir, "src/app.ts", "export const v = 2;");
+  const tipSha = commitAll(dir, "tip commit");
+  git(dir, "checkout", "-q", "master");
+  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
+
+  const { runtime, env } = fakeInstall();
+  const lines = [];
+  let builtAt = null;
+  const res = runSync({
+    repoRoot: dir,
+    env,
+    tip: tipSha.slice(0, 8),
+    build: (r) => { builtAt = git(r, "rev-parse", "HEAD"); put(r, "dist/index.html", "built-tip"); return { ok: true }; },
+    log: (l) => lines.push(l),
+  });
+  assert.equal(res.synced, true, lines.join("\n"));
+  assert.equal(res.commit, tipSha);
+  assert.equal(builtAt, tipSha, "vite build ran at the requested tip, not the old HEAD");
+  assert.equal(git(dir, "rev-parse", "HEAD"), tipSha, "main checkout was fast-forwarded to tip");
+  assert.equal(read(runtime, "server/a.mjs"), "a-at-tip");
+  assert.equal(read(runtime, "dist/index.html"), "built-tip");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, tipSha);
+  assert.match(lines.join("\n"), /fast-forwarded main checkout to tip/);
+});
+
+test("idea-1406: dirty main checkout behind tip never discards edits (code dirt skips; docs dirt refuses)", () => {
+  const dir = trackedRepo();
+  put(dir, "docs/note.md", "v1");
+  const oldHead = commitAll(dir, "add doc");
+  git(dir, "checkout", "-qb", "ahead");
+  put(dir, "server/a.mjs", "a-at-tip");
+  const tipSha = commitAll(dir, "tip commit");
+  git(dir, "checkout", "-q", "master");
+
+  const { runtime, env } = fakeInstall();
+  writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: oldHead }));
+
+  // 1) Dirty code file -> skipped, edits intact, HEAD & stamp unchanged.
+  put(dir, "server/a.mjs", "wip-edit");
+  const skipped = runSync({ repoRoot: dir, env, tip: tipSha, build: okBuild, log: () => {} });
+  assert.equal(skipped.synced, false);
+  assert.match(skipped.skipped ?? "", /working tree not clean/);
+  assert.equal(read(dir, "server/a.mjs"), "wip-edit", "dirty code edit is preserved");
+  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, oldHead);
+
+  // 2) Clean code, dirty docs/ (ignored by guardDirt) -> refused to fast-forward, docs edit intact, HEAD & stamp unchanged.
+  git(dir, "checkout", "-q", "--", "server/a.mjs");
+  put(dir, "docs/note.md", "uncommitted-doc-edit");
+  const refused = runSync({ repoRoot: dir, env, tip: tipSha, build: okBuild, log: () => {} });
+  assert.equal(refused.synced, false);
+  assert.match(refused.refused ?? "", /cannot fast-forward main checkout.*uncommitted changes/);
+  assert.equal(read(dir, "docs/note.md"), "uncommitted-doc-edit", "dirty docs edit is preserved");
+  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, oldHead);
+});
+
+test("idea-1406: runSync with --tip refuses non-descendant or unknown tip instead of building a different HEAD", () => {
+  const dir = trackedRepo();
+  const base = git(dir, "rev-parse", "HEAD");
+  put(dir, "server/a.mjs", "a2");
+  const ahead = commitAll(dir, "a2");
+  const { runtime, env } = fakeInstall();
+
+  // Tip is behind HEAD (not a descendant of HEAD) -> refuse, never build HEAD.
+  const behind = runSync({ repoRoot: dir, env, tip: base, build: okBuild, log: () => {} });
+  assert.equal(behind.synced, false);
+  assert.match(behind.refused ?? "", /not a descendant of HEAD/);
+  assert.equal(git(dir, "rev-parse", "HEAD"), ahead);
+  assert.ok(!existsSync(join(runtime, "build-stamp.json")));
+
+  // Unknown tip -> refuse.
+  const unknown = runSync({ repoRoot: dir, env, tip: "deadbeef1234", build: okBuild, log: () => {} });
+  assert.equal(unknown.synced, false);
+  assert.match(unknown.refused ?? "", /not a known commit/);
+
+  // parseSyncArgv supports --tip <ref> and --tip=<ref> and rejects missing/unknown flags.
+  assert.equal(parseSyncArgv(["--tip", "42c0e32d"]).tip, "42c0e32d");
+  assert.equal(parseSyncArgv(["--tip=42c0e32d", "--dry-run"]).tip, "42c0e32d");
+  assert.match(parseSyncArgv(["--tip"]).error ?? "", /--tip requires/);
+  assert.match(parseSyncArgv(["--bogus"]).error ?? "", /unknown flag/);
 });

@@ -579,10 +579,11 @@ const ACTION = {
 export function runSync({
   repoRoot = rootDir, env = process.env, force = false, noBuild = false, dryRun = false, lockTimeoutMs = 5000,
   git = defaultGit, build = viteBuild, log = (line) => console.log(line), now = Date.now, ignoreDrain = false, logVs = null,
+  tip = null,
 } = {}) {
   let head = null;
   try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
-  const graph = importGraph(repoRoot);
+  let graph = importGraph(repoRoot);
   // `npm run build` runs vite and then this script: the dist it just wrote is the build of the current tree.
   if (!dryRun && head && env.npm_lifecycle_event === "build" && existsSync(join(repoRoot, "dist"))) {
     try { writeDistStamp(repoRoot, head, git, graph); } catch {}
@@ -599,6 +600,31 @@ export function runSync({
     log(`[sync-runtime] refused: ${why}; the live runtime is unchanged`);
     return { synced: false, refused: why, ...extra };
   };
+  // idea-1406: when a specific tip is requested, never silently build a different HEAD. Fast-forward the main checkout
+  // ONLY when it is completely clean (zero tracked modifications) and the tip is a descendant of HEAD; otherwise refuse.
+  const wantTip = typeof tip === "string" && tip.trim() ? tip.trim() : null;
+  let tipSha = null;
+  const checkFastForward = (curHead) => {
+    if (!tipSha || tipSha === curHead) return null;
+    const dirt = statusPaths(repoRoot, git, "no");
+    if (dirt.length) return `cannot fast-forward main checkout to tip ${short(tipSha)}: working tree has uncommitted changes (${dirt[0]}${dirt.length > 1 ? ` +${dirt.length - 1} more` : ""})`;
+    if (!curHead) return `cannot verify HEAD before fast-forwarding to tip ${short(tipSha)}`;
+    try {
+      git(repoRoot, "merge-base", "--is-ancestor", curHead, tipSha);
+    } catch {
+      return `requested tip ${short(tipSha)} is not a descendant of HEAD ${short(curHead)}; refusing to build a different commit`;
+    }
+    return null;
+  };
+  if (wantTip) {
+    try {
+      tipSha = git(repoRoot, "rev-parse", "--verify", `${wantTip}^{commit}`);
+    } catch (err) {
+      return refuse(`requested tip ${wantTip} is not a known commit (${firstLine(err)})`);
+    }
+    const ffErr = checkFastForward(head);
+    if (ffErr) return refuse(ffErr);
+  }
   // idea-197: a sync while a `vs restart` waits on a coordinated drain swaps live runtime files under that restart (and the
   // runner supervisor restarts on runner changes). Refuse until the restart goes through or the D2 window ends; --force
   // covers the git guard only; the owner's --ignore-drain / VIBESQUAD_IGNORE_DRAIN=1 goes ahead and logs one
@@ -617,13 +643,31 @@ export function runSync({
   }
 
   const body = () => {
+    if (!dryRun && tipSha) {
+      try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
+      if (tipSha !== head) {
+        const ffErr = checkFastForward(head);
+        if (ffErr) return refuse(ffErr);
+        try {
+          git(repoRoot, "merge", "--ff-only", tipSha);
+        } catch (err) {
+          return refuse(`cannot fast-forward main checkout to tip ${short(tipSha)} (${firstLine(err)})`);
+        }
+        try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
+        if (head !== tipSha) return refuse(`HEAD ${short(head)} does not match requested tip ${short(tipSha)} after fast-forward`);
+        graph = importGraph(repoRoot);
+        log(`[sync-runtime] fast-forwarded main checkout to tip ${short(tipSha)}`);
+      }
+    }
+    const target = dryRun && tipSha ? tipSha : head;
     const prev = readJson(join(runtimeDir, "build-stamp.json"))?.commit ?? null;
-    const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, head, { git, graph });
-    const dist = distStatus(repoRoot, head, { git, graph });
-    const range = `${typeof prev === "string" ? short(prev) : "?"}..${short(head) || "?"}`;
+    const live = liveNeedsSince(repoRoot, typeof prev === "string" ? prev : null, target, { git, graph });
+    const dist = distStatus(repoRoot, target, { git, graph });
+    const range = `${typeof prev === "string" ? short(prev) : "?"}..${short(target) || "?"}`;
     const at = new Date(now()).toISOString();
 
     if (dryRun) {
+      if (tipSha && tipSha !== head) log(`[sync-runtime] dry run: would fast-forward main checkout from ${short(head)} to tip ${short(tipSha)}`);
       log("[sync-runtime] dry run: nothing copied or built");
       const pending = restartDebt(repoRoot, runtimeDir, env, live, at, { git });
       report({ log, range, live, built: false, dist, pending, dryRun: true });
@@ -657,7 +701,7 @@ export function runSync({
   if (dryRun) return body();
   // --no-build with a stale dist is refused before the lock: the lock file lives in the runtime dir and would create it.
   if (noBuild) {
-    const early = distStatus(repoRoot, head, { git, graph });
+    const early = distStatus(repoRoot, tipSha ?? head, { git, graph });
     if (early.stale) return refuse(`dist is stale (${early.reason}) and --no-build was given`, { dist: early });
   }
   let entered = false;
@@ -691,18 +735,46 @@ function report({ log, range, live, built, dist, pending, dryRun = false }) {
 const FLAGS = ["--force", "--no-build", "--dry-run", DRAIN_OVERRIDE_FLAG];
 export const SYNC_RESULT_ENV = "VIBESQUAD_SYNC_RESULT";
 
+export function parseSyncArgv(argv) {
+  let force = false;
+  let noBuild = false;
+  let dryRun = false;
+  let ignoreDrain = false;
+  let tip = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--force") force = true;
+    else if (a === "--no-build") noBuild = true;
+    else if (a === "--dry-run") dryRun = true;
+    else if (a === DRAIN_OVERRIDE_FLAG) ignoreDrain = true;
+    else if (a === "--tip") {
+      const v = argv[++i];
+      if (!v || v.startsWith("-")) return { error: "--tip requires a commit or ref" };
+      tip = v;
+    } else if (a.startsWith("--tip=")) {
+      const v = a.slice("--tip=".length);
+      if (!v || v.startsWith("-")) return { error: "--tip requires a commit or ref" };
+      tip = v;
+    } else {
+      return { error: `unknown flag ${a} (known: ${[...FLAGS, "--tip <ref>"].join(" ")})` };
+    }
+  }
+  return { force, noBuild, dryRun, ignoreDrain, tip };
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
   const argv = process.argv.slice(2);
-  const bad = argv.find((a) => !FLAGS.includes(a));
-  if (bad !== undefined) {
-    console.error(`[sync-runtime] unknown flag ${bad} (known: ${FLAGS.join(" ")})`);
+  const parsed = parseSyncArgv(argv);
+  if (parsed.error) {
+    console.error(`[sync-runtime] ${parsed.error}`);
     process.exitCode = 2;
   } else {
     const res = runSync({
-      force: argv.includes("--force") || process.env.VIBESQUAD_SYNC_FORCE === "1",
-      noBuild: argv.includes("--no-build"),
-      dryRun: argv.includes("--dry-run"),
-      ignoreDrain: drainOverrideRequested(argv),
+      force: parsed.force || process.env.VIBESQUAD_SYNC_FORCE === "1",
+      noBuild: parsed.noBuild,
+      dryRun: parsed.dryRun,
+      ignoreDrain: parsed.ignoreDrain || drainOverrideRequested(argv),
+      tip: parsed.tip,
     });
     if (res.refused) process.exitCode = 1;
     // idea-398: the restart-request loop runs this script and reads the outcome here instead of parsing log lines.
