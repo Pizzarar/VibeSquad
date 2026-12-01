@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { BLIP_LINES, blipLine, isTransientErrorText, recoveredBlips } from "../src/transientBlip.ts";
+import { classifyTransientError } from "../src/antigravity.ts";
 
 const e = (item, seqStart) => ({ item, seqStart });
 const EOF_ERR = "⚠ API error (attempt 1): Post https://example.googleapis.com/v1: unexpected EOF";
@@ -12,19 +13,28 @@ test("classifier reuse: transient texts yes, quota/other/empty no", () => {
   assert.equal(isTransientErrorText("read ECONNRESET"), true);
   for (const m of [
     "API Error: SSL certificate has expired",
+    "SSL certificate expired",
     "request failed: certificate has expired",
     "fetch failed (CERT_HAS_EXPIRED)",
-    "curl: (60) SSL certificate problem: self-signed",
-    "Error: unable to verify the first certificate",
     "write EPROTO 140234:error:14094410:SSL routines",
     "Post https://api.example.com: net/http: TLS handshake timeout",
   ]) {
     assert.equal(isTransientErrorText(m), true, m);
+    const classified = classifyTransientError({ status: "error", lastError: m });
+    assert.equal(classified?.kind, "tls", m);
+    assert.equal(classified?.retryable, true, m);
   }
-  assert.equal(isTransientErrorText("429 rate limit"), false);
-  assert.equal(isTransientErrorText("syntax error in EPROTOCOL parser"), false);
-  assert.equal(isTransientErrorText("boom"), false);
-  assert.equal(isTransientErrorText(""), false);
+  for (const m of [
+    "curl: (60) SSL certificate problem: self signed certificate",
+    "unable to get local issuer certificate",
+    "unable to verify the first certificate",
+    "429 rate limit",
+    "syntax error in EPROTOCOL parser",
+    "boom",
+    "",
+  ]) {
+    assert.equal(isTransientErrorText(m), false, m);
+  }
 });
 
 const blipAt = (list, i, status) => recoveredBlips(list, status).get(list[i]) ?? null;
