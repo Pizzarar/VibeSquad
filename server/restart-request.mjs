@@ -17,9 +17,12 @@
 // happen is never silent: the request logs `sync-skipped reason=...` (restart-feedback) and fires on the runtime as last synced.
 // idea-402: auto-drain. A lead whose lane the runner holds no background work for (restart-coord laneHolders: the very check
 // that gates a lead's own 'drained restart' log) is recorded as drained by the loop (asked[id].auto, source auto) and gets no
-// prompt; re-checked every tick, so a prompted lead whose work finishes is drained without a turn. Leads never prompted
-// (asked[id].quiet) get no aborted / restart-done send either: the team log line and vs restart status carry it. Fail safe:
+// drain prompt; re-checked every tick, so a prompted lead whose work finishes is drained without a turn. Fail safe:
 // no fresh held list or agent list -> no auto-drain, the lead is asked as before.
+// idea-1407: after a restart finishes (done or failed/refused), every lead drained for the request — logged drained,
+// auto-drained leads that are alive after the restart, and deadline laggards — gets a wake (idempotent, never double-waking).
+// Dead/archived leads (gone before the restart and still archived, or archived after) are not resurrected; they are reported
+// in restart-done's woken/skipped counts with reasons.
 // idea-674 (restart windows): a NON-urgent request is recorded `queued` for the next fixed UTC window (DEFAULT_WINDOWS_UTC,
 // VS_RESTART_WINDOWS) and asks nobody, holds no runner drain and has no running deadline until then:
 //
@@ -636,7 +639,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   req.asked ??= {};
   req.drained ??= {};
   req.gone ??= {};
-  const close = () => notifyClosed(req, at, actions, asleep);
+  const close = () => notifyClosed(req, at, actions, asleep, leads);
   if (TERMINAL.has(req.state)) return close();
   if (req.state === "queued") {
     // idea-674: nothing happens before the window: no asks, no held list kept, no deadline running.
@@ -816,36 +819,112 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   return actions;
 }
 
+/** Summarize skipped wake entries by reason in deterministic order, e.g. "1 gone, 2 archived". */
+function formatSkippedReasons(skipped) {
+  if (!Array.isArray(skipped) || !skipped.length) return "";
+  const counts = new Map();
+  for (const s of skipped) {
+    const r = String(s?.reason ?? "skipped");
+    counts.set(r, (counts.get(r) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([r, n]) => `${n} ${r}`).join(", ");
+}
+
+/** Whether an abort reason represents a manual `vs restart abort` (vs a failed/refused/timed-out restart). */
+function isManualAbortReason(reason) {
+  return /^(?:aborted by |vs restart abort by )/i.test(String(reason ?? "").trim());
+}
+
 /**
- * Once per finished request: log the outcome and tell every prompted lead still live to lift its hold. idea-402: a lead
- * that was never prompted (quiet: auto-drained, or its ask still held) has no hold to lift and is not woken; the team-log
- * line names how many were left out, and vs restart status shows each.
+ * Once per finished request: log the outcome and wake every lead drained for the request that is still alive (logged
+ * drained, auto-drained, and deadline laggards; idea-1407). Dead/archived leads (req.gone and still not live, or not in
+ * post-restart `live` with no live lane successor) are never resurrected — only reported in the woken/skipped summary.
+ * Asleep Squads (B11a) are skipped and reported. Idempotent via `req.notifiedAt` and deduplicated by target lead id.
  */
-function notifyClosed(req, at, actions, asleep = null) {
+function notifyClosed(req, at, actions, asleep = null, live = null) {
   if (req.notifiedAt) return actions;
   req.notifiedAt = at;
   const done = req.state === "done";
   // idea-398 fix round: a restart after a skipped sync ran the old runtime; never let its done line read as a clean one.
   const stale = req.sync && req.sync.ok === false ? `; ${req.sync.note ?? notUpdatedNote({ tip: req.tip, reason: req.sync.reason })}` : "";
-  const quiet = Object.keys(req.asked ?? {}).filter((id) => req.asked[id]?.quiet && !req.gone?.[id]).length;
-  const q = quiet ? ` [${quiet} auto-drained lead(s) not woken]` : "";
   const isFailureDone = !done && String(req.abortReason ?? "").startsWith(`${DONE_TEXT} FAILED`);
+  const isFailedAbort = !done && !isFailureDone && !isManualAbortReason(req.abortReason);
+
+  const askedEntries = Object.entries(req.asked ?? {});
+  const hasLive = Array.isArray(live);
+  const liveById = hasLive ? new Map(live.map((l) => [l.leadId, l])) : null;
+  const woken = [];
+  const wokenIds = new Set();
+  const skipped = [];
+  const pendingFallback = [];
+
+  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads.
+  for (const [id, a] of askedEntries) {
+    if (req.gone?.[id]) {
+      if (hasLive && liveById.has(id) && !asleep?.has?.(String(a?.team ?? "").toLowerCase())) {
+        // Marked gone during draining, but confirmed alive after restart.
+        if (!wokenIds.has(id)) { wokenIds.add(id); woken.push({ leadId: id, resolved: true }); }
+      } else {
+        skipped.push({ leadId: id, reason: "gone" });
+      }
+      continue;
+    }
+    if (asleep?.has?.(String(a?.team ?? "").toLowerCase())) {
+      skipped.push({ leadId: id, reason: "asleep" }); // B11a: an asleep Squad is not woken
+      continue;
+    }
+    if (!hasLive) {
+      if (!wokenIds.has(id)) { wokenIds.add(id); woken.push({ leadId: id, resolved: false }); }
+      continue;
+    }
+    if (liveById.has(id)) {
+      if (!wokenIds.has(id)) { wokenIds.add(id); woken.push({ leadId: id, resolved: true }); }
+    } else {
+      pendingFallback.push([id, a]);
+    }
+  }
+
+  // Pass 2: leads not in post-restart live list — route to a live lane successor if not already woken, else skip as archived.
+  for (const [id, a] of pendingFallback) {
+    const team = String(a?.team ?? "").toLowerCase();
+    const lane = String(a?.lane ?? "").toLowerCase();
+    const same = live.filter((l) => String(l.team).toLowerCase() === team && String(l.lane).toLowerCase() === lane);
+    if (same.length === 1) {
+      const successor = same[0].leadId;
+      if (wokenIds.has(successor)) {
+        skipped.push({ leadId: id, reason: "superseded" });
+      } else {
+        wokenIds.add(successor);
+        woken.push({ leadId: successor, resolved: true });
+      }
+    } else {
+      skipped.push({ leadId: id, reason: "archived" });
+    }
+  }
+
+  const reasons = formatSkippedReasons(skipped);
+  const wakeTag = done || askedEntries.length
+    ? ` [woken ${woken.length}, skipped ${skipped.length}${reasons ? `: ${reasons}` : ""}]`
+    : "";
+  req.wake = { at, woken: woken.map((w) => w.leadId), skipped };
+
   // The note goes before the stale tail on a done line (it must not be cut by fitLog), after the reason on an abort line.
   const logLine = done
-    ? `${DONE_TEXT} ${req.tip} (restart-request ${req.id})${q}${stale}`
+    ? `${DONE_TEXT} ${req.tip} (restart-request ${req.id})${wakeTag}${stale}`
     : isFailureDone
-      ? `${req.abortReason} (${req.id})${q}`
-      : `restart-request ${req.id} aborted${q}: ${req.abortReason}${stale}`;
+      ? `${req.abortReason} (${req.id})${wakeTag}`
+      : `restart-request ${req.id} aborted: ${req.abortReason}${stale}${wakeTag}`;
   actions.push({ kind: "log", text: logLine });
-  const text = done ? `${doneText(at)} (restart-request ${req.id}, tip ${req.tip})${stale}`
+
+  const text = done
+    ? `${doneText(at)} (restart-request ${req.id}, tip ${req.tip})${stale}`
     : isFailureDone
       ? `${req.abortReason} (restart-request ${req.id}, tip ${req.tip}). No restart is pending from it; lift your background-suite hold.`
-      : `Restart request ${req.id} (tip ${req.tip}) was aborted: ${req.abortReason}${stale}. No restart is pending from it; lift your background-suite hold.`;
-  for (const id of Object.keys(req.asked ?? {})) {
-    if (req.gone?.[id]) continue;
-    if (asleep?.has?.(String(req.asked[id]?.team ?? "").toLowerCase())) continue; // B11a: an asleep Squad is not woken
-    if (req.asked[id]?.quiet) continue; // idea-402: never prompted, nothing to lift
-    actions.push({ kind: "send", leadId: id, text });
+      : isFailedAbort
+        ? `Restart request ${req.id} (tip ${req.tip}) FAILED (was aborted: ${req.abortReason}${stale}). No restart is pending from it; lift your background-suite hold.`
+        : `Restart request ${req.id} (tip ${req.tip}) was aborted: ${req.abortReason}${stale}. No restart is pending from it; lift your background-suite hold.`;
+  for (const w of woken) {
+    actions.push({ kind: "send", leadId: w.leadId, text, ...(w.resolved ? { resolved: true } : {}) });
   }
   return actions;
 }
@@ -893,6 +972,10 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.firedAt) lines.push(`  fired ${req.firedAt}${req.launch ? (req.launch.ok ? " (vs restart launched)" : ` (launch failed: ${req.launch.error})`) : ""}`);
   if (req.state === "firing") lines.push(progressLine(progress, now) ?? (req.launch?.ok ? "  vs restart progress: none yet (the script writes vs-restart-progress.json once it holds the restart lock)" : "  vs restart progress: not launched yet"));
   if (req.result?.file) lines.push(`  result: ${req.result.file}`);
+  if (req.wake) {
+    const reasons = formatSkippedReasons(req.wake.skipped);
+    lines.push(`  wake: ${(req.wake.woken ?? []).length} woken, ${(req.wake.skipped ?? []).length} skipped${reasons ? ` (${reasons})` : ""}`);
+  }
   if (req.abortReason) lines.push(`  aborted: ${req.abortReason}`);
   for (const e of (req.events ?? []).slice(-6)) lines.push(`  ${e.at}  ${e.text}`);
   return lines.join("\n");
@@ -1171,10 +1254,28 @@ export function createRestartRequestLoop({
     }
     let progress = null;
     let stamp = null;
-    if (!open && cur.state === "firing") {
-      try { progress = progressOf(cur); } catch { progress = null; } // idea-653: read before the results (see readRestartProgress)
-      results = restartResults(home);
-      try { stamp = stampOf(); } catch { stamp = null; }
+    if (!open) {
+      let willClose = TERMINAL.has(cur.state);
+      if (cur.state === "firing") {
+        try { progress = progressOf(cur); } catch { progress = null; } // idea-653: read before the results (see readRestartProgress)
+        results = restartResults(home);
+        try { stamp = stampOf(); } catch { stamp = null; }
+        const fired = Date.parse(cur.firedAt ?? "") || now();
+        const hasResult = results.some((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
+        willClose = Boolean((cur.launch && cur.launch.ok === false) || hasResult || (progress && progress.alive === false) || (now() - fired > FIRING_TIMEOUT_MS));
+      }
+      if (willClose) {
+        // idea-1407: read post-restart live leads once before closing so auto-drained/laggard leads alive after the
+        // restart are woken, while dead/archived leads are skipped (not resurrected) and reported.
+        let agents = null;
+        try { agents = await listAgents(); } catch (e) { log(`restart-request: post-restart agent list failed: ${e?.message ?? e}`); }
+        if (Array.isArray(agents)) {
+          const reg = teams();
+          if (agents.length > 0 || (Array.isArray(reg) && reg.length > 0)) {
+            leads = liveLeads(agents, reg);
+          }
+        }
+      }
     }
     const { req, actions } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
@@ -1187,6 +1288,7 @@ export function createRestartRequestLoop({
     else await releaseDrain();
     // Effects, after the state that caused them is on disk (an ask is never re-sent, a fire never repeated).
     const outcomes = {};
+    const sentTo = new Set();
     for (const a of actions) {
       if (a.kind === "fire") {
         // idea-1370 / idea-1406: if the runtime build-stamp commit differs from the requested tip, auto-add `build`
@@ -1236,7 +1338,7 @@ export function createRestartRequestLoop({
               doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };
               const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(s?.reason ?? "unknown", 240)}`;
               abort(doc.current, at, failReason);
-              closeActions = notifyClosed(doc.current, at, [], asleep);
+              closeActions = notifyClosed(doc.current, at, [], asleep, leads);
             }
           });
           log(text);
@@ -1250,11 +1352,16 @@ export function createRestartRequestLoop({
               const sr = await runVs(["send", req.requestedBy, ny]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
               if (!sr?.ok) log(`restart-request ${req.id}: send to ${req.requestedBy} failed: ${sr?.error}`);
             }
+            const closeSent = new Set();
             for (const ca of closeActions) {
               if (ca.kind === "send") {
-                const to = await currentLeadFor(ca.leadId, req.asked?.[ca.leadId]);
-                if (to !== ca.leadId) log(`restart-request ${req.id}: notice for ${ca.leadId} routed to current lead ${to}`);
-                ca.leadId = to;
+                if (!ca.resolved) {
+                  const to = await currentLeadFor(ca.leadId, req.asked?.[ca.leadId]);
+                  if (to !== ca.leadId) log(`restart-request ${req.id}: notice for ${ca.leadId} routed to current lead ${to}`);
+                  ca.leadId = to;
+                }
+                if (closeSent.has(ca.leadId)) continue;
+                closeSent.add(ca.leadId);
               }
               const cr = await runVs(ca.kind === "log" ? logArgs(req, ca.text) : ["send", ca.leadId, ca.text]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
               if (!cr?.ok) log(`restart-request ${req.id}: ${ca.kind}${ca.leadId ? ` ${ca.leadId}` : ""} failed: ${cr?.error}`);
@@ -1273,9 +1380,13 @@ export function createRestartRequestLoop({
       }
       // idea-871: a done/aborted notice goes to the lane's CURRENT lead; an asked lead that handed off since gets nothing.
       if (a.kind === "send") {
-        const to = await currentLeadFor(a.leadId, req.asked?.[a.leadId]);
-        if (to !== a.leadId) log(`restart-request ${req.id}: notice for ${a.leadId} routed to current lead ${to}`);
-        a.leadId = to;
+        if (!a.resolved) {
+          const to = await currentLeadFor(a.leadId, req.asked?.[a.leadId]);
+          if (to !== a.leadId) log(`restart-request ${req.id}: notice for ${a.leadId} routed to current lead ${to}`);
+          a.leadId = to;
+        }
+        if (sentTo.has(a.leadId)) continue;
+        sentTo.add(a.leadId);
       }
       const r = await runVs(a.kind === "log" ? logArgs(req, a.text) : ["send", a.leadId, a.text]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
       if (a.kind === "ask") outcomes[a.leadId] = r;
