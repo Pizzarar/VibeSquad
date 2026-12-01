@@ -231,6 +231,14 @@ const gitError = (e) => {
   return first ? first.replace(QUOTED_HOST_PATH, "'<path>'") : `git failed${Number.isInteger(e?.status) ? ` (exit ${e.status})` : ""}; see the server log`;
 };
 
+const tryGit = (git, args, cwd, opts) => {
+  try {
+    return String(git(args, cwd, opts) ?? "");
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Remove each worktree and its branch. `items` are { path, branch? } from the confirm dialog.
  * Returns one result per item: { path, branch, worktree: "removed" | "kept" | "missing", branchResult, reason? }.
@@ -342,14 +350,141 @@ export function resolveManagedWorktreePath(repoRootOrName, branchOrUnit, env = p
   return resolve(resolveManagedWorktreeRoot(env), repoName, unitSlug);
 }
 
+/** Bounded timeout for `git fetch origin` in `vs worktree create` (idea-1376). */
+export const WORKTREE_CREATE_FETCH_TIMEOUT_MS = 30_000;
+
+const defaultStderrWarn = (line) => {
+  process.stderr.write(`${String(line).replace(/[\r\n]+/g, " ").trim()}\n`);
+};
+
+const shortCommit = (sha) => (sha ? String(sha).trim().slice(0, 8) : "none");
+
+/**
+ * idea-1376: resolve the base ref for a new managed worktree when `--base` was not passed.
+ * - When remote `origin` exists, runs a bounded `git fetch --quiet --no-tags origin` via `git` (`defaultGit`: 30s bound,
+ *   win32 `win-git-runner` tree kill, POSIX detached process-group kill, `GIT_TERMINAL_PROMPT=0`) and returns
+ *   `origin/<default>`. Never touches the main checkout's working tree or local default branch.
+ * - When `git fetch origin` fails (offline / timeout), falls back to the local default branch and emits a single-line
+ *   warning naming both shas (`local <branch>` and cached `origin/<branch>`).
+ * - When no `origin` remote exists, uses the local default branch (`origin/HEAD` target -> checked-out branch -> `master`
+ *   -> `main` -> `HEAD`, preserving idea-332) with no warning.
+ */
+export function resolveWorktreeBase(
+  repoRoot,
+  { git = defaultGit, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+) {
+  const commitOf = (ref) => tryGit(git, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], repoRoot)?.trim() || null;
+  const hasOrigin = tryGit(git, ["remote", "get-url", "origin"], repoRoot) !== null;
+
+  let fetchErr = null;
+  let fetched = false;
+  if (hasOrigin) {
+    try {
+      git(["fetch", "--quiet", "--no-tags", "origin"], repoRoot, {
+        timeoutMs: fetchTimeoutMs,
+        env: { GIT_TERMINAL_PROMPT: "0" },
+      });
+      fetched = true;
+    } catch (e) {
+      fetchErr = e;
+    }
+  }
+
+  // Default branch name (idea-332 + idea-1376):
+  // 1. refs/remotes/origin/HEAD symbolic target (set by `git clone` / `git remote set-head`),
+  // 2. when origin exists: main checkout's current branch if it exists on origin, else master/main on origin,
+  // 3. main checkout's current local branch (idea-332: e.g. `dev` beats a stray `master`),
+  // 4. local `master` / `main`, else null (`HEAD`).
+  const symOrigin = tryGit(git, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], repoRoot)?.trim() ?? "";
+  const originHeadName = symOrigin.startsWith("origin/") ? symOrigin.slice("origin/".length) : "";
+  const curBranch = tryGit(git, ["symbolic-ref", "--quiet", "--short", "HEAD"], repoRoot)?.trim() ?? "";
+
+  let defaultBranch = null;
+  if (originHeadName && (commitOf(`refs/remotes/origin/${originHeadName}`) || commitOf(`refs/heads/${originHeadName}`))) {
+    defaultBranch = originHeadName;
+  } else if (hasOrigin && curBranch && commitOf(`refs/remotes/origin/${curBranch}`)) {
+    defaultBranch = curBranch;
+  } else if (hasOrigin) {
+    for (const b of ["master", "main"]) {
+      if (commitOf(`refs/remotes/origin/${b}`)) {
+        defaultBranch = b;
+        break;
+      }
+    }
+  }
+  if (!defaultBranch) {
+    if (curBranch && commitOf(`refs/heads/${curBranch}`)) {
+      defaultBranch = curBranch;
+    } else {
+      for (const b of ["master", "main"]) {
+        if (commitOf(`refs/heads/${b}`)) {
+          defaultBranch = b;
+          break;
+        }
+      }
+    }
+  }
+
+  const localSha = defaultBranch ? commitOf(`refs/heads/${defaultBranch}`) : commitOf("HEAD");
+  const originSha = defaultBranch ? commitOf(`refs/remotes/origin/${defaultBranch}`) : null;
+
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
+
+  if (hasOrigin && fetchErr) {
+    const firstErr = String(fetchErr?.stderr ?? fetchErr?.message ?? "offline")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    const why = firstErr ? firstErr.replace(URL_USERINFO, "$1<redacted>@").replace(QUOTED_HOST_PATH, "'<path>'") : "offline";
+    const localLabel = defaultBranch || "HEAD";
+    const originLabel = defaultBranch ? `origin/${defaultBranch}` : "origin/HEAD";
+    const line = `Warning: git fetch origin failed (${why}); falling back to local ${localLabel} (${shortCommit(localSha)}; ${originLabel} is ${shortCommit(originSha)})`
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+    warn?.(line);
+    const fallbackRef = defaultBranch && localSha ? defaultBranch : defaultBranch && originSha ? `origin/${defaultBranch}` : "HEAD";
+    return { baseRef: fallbackRef, defaultBranch, fetched: false, localSha, originSha };
+  }
+
+  if (hasOrigin && defaultBranch && originSha) {
+    return { baseRef: `origin/${defaultBranch}`, defaultBranch, fetched, localSha, originSha };
+  }
+
+  if (defaultBranch && localSha) {
+    return { baseRef: defaultBranch, defaultBranch, fetched, localSha, originSha };
+  }
+
+  return { baseRef: "HEAD", defaultBranch, fetched, localSha, originSha };
+}
+
 /**
  * Create a managed worktree for `repoRoot` on `branch`, rooted under the sanctuary.
- * Returns { path, branch, repoRoot }.
+ * An existing local branch is checked out as-is (never reset); a new branch is based on `baseRef` when passed,
+ * else `resolveWorktreeBase(repoRoot)` (`origin/<default>` after a bounded fetch, or local `<default>` with a warning).
+ * Returns { path, branch, repoRoot, nodeModules, venv }.
  */
-export function createManagedWorktree(repoRoot, branch, { baseRef = "HEAD", git = defaultGit, env = process.env } = {}) {
-  const dest = resolveManagedWorktreePath(repoRoot, branch, env);
+export function createManagedWorktree(
+  repoRoot,
+  branch,
+  { baseRef, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+) {
+  const cleanBranch = String(branch ?? "").trim();
+  if (!cleanBranch || cleanBranch.startsWith("-")) {
+    throw new Error(`invalid worktree branch: ${JSON.stringify(branch)}`);
+  }
+  const dest = resolveManagedWorktreePath(repoRoot, cleanBranch, env);
   mkdirSync(dirname(dest), { recursive: true });
-  git(["worktree", "add", "-f", "-B", branch, dest, baseRef], repoRoot);
+  const existingTip = tryGit(git, ["rev-parse", "--verify", "--quiet", `refs/heads/${cleanBranch}^{commit}`], repoRoot)?.trim() || null;
+  if (existingTip) {
+    git(["worktree", "add", dest, cleanBranch], repoRoot);
+  } else {
+    const explicitBase = typeof baseRef === "string" && baseRef.trim() ? baseRef.trim() : null;
+    if (explicitBase && explicitBase.startsWith("-")) {
+      throw new Error(`invalid worktree baseRef: ${JSON.stringify(baseRef)}`);
+    }
+    const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
+    git(["worktree", "add", "--no-track", "-b", cleanBranch, dest, resolvedBase], repoRoot);
+  }
   let nodeModules = "none";
   try {
     nodeModules = linkNodeModules(repoRoot, dest, git);
@@ -362,7 +497,7 @@ export function createManagedWorktree(repoRoot, branch, { baseRef = "HEAD", git 
   } catch {
     // best-effort: a worker can still build its own venv
   }
-  return { path: dest, branch, repoRoot: resolve(repoRoot), nodeModules, venv };
+  return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), nodeModules, venv };
 }
 
 /**
@@ -521,13 +656,6 @@ export const FRESH_GRACE_MS = 2 * 60 * 60_000;
 /** Commits of the default branch scanned for a tree match (squash merges). */
 const TREE_SCAN_MAX = 50_000;
 
-const tryGit = (git, args, cwd, opts) => {
-  try {
-    return String(git(args, cwd, opts) ?? "");
-  } catch {
-    return null;
-  }
-};
 /** Like tryGit but untrimmed (buffer mode): `status --porcelain` records start with a space (" M", " D") that trim() eats. */
 const tryGitRaw = (git, args, cwd, env) => {
   try {

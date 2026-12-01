@@ -4,19 +4,22 @@
 // server/identity.mjs (extractManagedWorktreeRepoName + matchPathInRegistry).
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import {
+  WORKTREE_CREATE_FETCH_TIMEOUT_MS,
   cleanupProjectsFolder,
   createManagedWorktree,
+  defaultGit,
   detachDependencyLinks,
   linkNodeModules,
   linkVenv,
   listRepoWorktrees,
   removeTeamWorktrees,
+  resolveWorktreeBase,
   unlinkNodeModulesLink,
   resolveManagedWorktreePath,
   resolveManagedWorktreeRoot,
@@ -473,4 +476,221 @@ test("defaultBaseRef picks the main checkout's current branch when it is not mas
     g("checkout", "-q", "--detach");
     assert.equal(defaultBaseRef(repo), "master");
   } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
+// ── idea-1376: fetch origin + base new unit worktrees on origin/<default> ─────
+
+const VS_CLI = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+
+/** Set up a bare `origin`, an upstream `pusher` checkout, and a shared `clone` checkout on `branch`. */
+function initOriginAndClone(root, { branch = "master" } = {}) {
+  const origin = join(root, "origin.git");
+  const pusher = join(root, "pusher");
+  const clone = join(root, "clone");
+  execFileSync("git", ["init", "-q", "--bare", `-b`, branch, origin], { windowsHide: true });
+  execFileSync("git", ["init", "-q", `-b`, branch, pusher], { windowsHide: true });
+  runGit(["remote", "add", "origin", origin], pusher);
+  writeFileSync(join(pusher, "file.txt"), "v1\n");
+  runGit(["add", "file.txt"], pusher);
+  runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c1"], pusher);
+  runGit(["push", "-q", "-u", "origin", branch], pusher);
+  execFileSync("git", ["clone", "-q", origin, clone], { windowsHide: true });
+  return { origin, pusher, clone, baseSha: runGit(["rev-parse", "HEAD"], clone) };
+}
+
+test("idea-1376: vs worktree create fetches origin and bases new unit branches on origin/<default> without touching main checkout", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-origin-"));
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const { pusher, clone, baseSha } = initOriginAndClone(root, { branch: "master" });
+
+    // Advance origin/master while clone's local master lags behind and has uncommitted edits in its working tree.
+    writeFileSync(join(pusher, "file.txt"), "v2-from-origin\n");
+    runGit(["add", "file.txt"], pusher);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c2-origin"], pusher);
+    runGit(["push", "-q", "origin", "master"], pusher);
+    const originTip = runGit(["rev-parse", "HEAD"], pusher);
+    assert.notEqual(originTip, baseSha);
+
+    writeFileSync(join(clone, "file.txt"), "local-dirty-edit\n");
+    writeFileSync(join(clone, "untracked.tmp"), "keep-untracked\n");
+
+    const r = spawnSync(process.execPath, [VS_CLI, "worktree", "create", "unit-1376-fresh"], {
+      cwd: clone,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, "");
+    const wtPath = r.stdout.trim();
+    assert.equal(wtPath, resolve(wtDir, "clone", "unit-1376-fresh"));
+
+    // New branch sits at origin/master tip, with no upstream tracking origin/master.
+    assert.equal(runGit(["rev-parse", "HEAD"], wtPath), originTip);
+    assert.equal(runGit(["rev-parse", "refs/heads/unit-1376-fresh"], clone), originTip);
+    assert.equal(readFileSync(join(wtPath, "file.txt"), "utf8"), "v2-from-origin\n");
+    const up = spawnSync("git", ["config", "--get", "branch.unit-1376-fresh.merge"], { cwd: clone, encoding: "utf8" });
+    assert.notEqual(up.status, 0, "new unit branch must not track origin/master as upstream");
+
+    // Main checkout's local master and dirty working tree are untouched.
+    assert.equal(runGit(["rev-parse", "refs/heads/master"], clone), baseSha);
+    assert.equal(readFileSync(join(clone, "file.txt"), "utf8"), "local-dirty-edit\n");
+    assert.equal(readFileSync(join(clone, "untracked.tmp"), "utf8"), "keep-untracked\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-1376: createManagedWorktree also honors non-master default branch (origin/main) when local main lags", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-main-"));
+  const env = { VIBESQUAD_WORKTREES_DIR: join(root, "sanctuary") };
+  try {
+    const { pusher, clone, baseSha } = initOriginAndClone(root, { branch: "main" });
+    writeFileSync(join(pusher, "main.txt"), "ahead\n");
+    runGit(["add", "main.txt"], pusher);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "main-c2"], pusher);
+    runGit(["push", "-q", "origin", "main"], pusher);
+    const originTip = runGit(["rev-parse", "HEAD"], pusher);
+
+    const warnings = [];
+    const wt = createManagedWorktree(clone, "unit-1376-main", { env, warn: (m) => warnings.push(m) });
+    assert.deepEqual(warnings, []);
+    assert.equal(runGit(["rev-parse", "HEAD"], wt.path), originTip);
+    assert.equal(runGit(["rev-parse", "refs/heads/main"], clone), baseSha);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-1376: fetch failure falls back to local default branch and prints a one-line warning naming both shas", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-offline-"));
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const { pusher, clone, baseSha } = initOriginAndClone(root, { branch: "master" });
+
+    // Give cached origin/master a distinct sha from local master, then advance origin again and take it offline.
+    writeFileSync(join(pusher, "file.txt"), "v2-cached\n");
+    runGit(["add", "file.txt"], pusher);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c2-cached"], pusher);
+    runGit(["push", "-q", "origin", "master"], pusher);
+    const cachedOriginSha = runGit(["rev-parse", "HEAD"], pusher);
+    runGit(["fetch", "-q", "origin"], clone);
+    assert.equal(runGit(["rev-parse", "refs/heads/master"], clone), baseSha);
+    assert.equal(runGit(["rev-parse", "refs/remotes/origin/master"], clone), cachedOriginSha);
+
+    writeFileSync(join(pusher, "file.txt"), "v3-unreachable\n");
+    runGit(["add", "file.txt"], pusher);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c3-offline"], pusher);
+    runGit(["push", "-q", "origin", "master"], pusher);
+
+    runGit(["remote", "set-url", "origin", join(root, "missing-origin.git")], clone);
+
+    const r = spawnSync(process.execPath, [VS_CLI, "worktree", "create", "unit-1376-offline"], {
+      cwd: clone,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const wtPath = r.stdout.trim();
+    assert.equal(wtPath, resolve(wtDir, "clone", "unit-1376-offline"));
+    assert.equal(runGit(["rev-parse", "HEAD"], wtPath), baseSha);
+
+    const errLines = r.stderr.trim().split(/\r?\n/);
+    assert.equal(errLines.length, 1, `expected a one-line warning, got: ${JSON.stringify(r.stderr)}`);
+    assert.match(errLines[0], /^Warning: git fetch origin failed /);
+    assert.ok(errLines[0].includes(baseSha.slice(0, 8)), `warning missing local sha ${baseSha.slice(0, 8)}: ${errLines[0]}`);
+    assert.ok(
+      errLines[0].includes(cachedOriginSha.slice(0, 8)),
+      `warning missing cached origin sha ${cachedOriginSha.slice(0, 8)}: ${errLines[0]}`,
+    );
+
+    // Also verify bounded timeout + GIT_TERMINAL_PROMPT=0 on the git seam when fetch times out.
+    const fetchCalls = [];
+    const warnings = [];
+    const timedOutGit = (args, cwd, opts) => {
+      if (args[0] === "fetch") {
+        fetchCalls.push({ args, opts });
+        throw Object.assign(
+          new Error("spawnSync git ETIMEDOUT"),
+          { code: "ETIMEDOUT", stderr: "fatal: unable to access 'https://tok:ghp_secret123@example.com/r.git/': timed out\nsecond line" },
+        );
+      }
+      return defaultGit(args, cwd, opts);
+    };
+    const base = resolveWorktreeBase(clone, { git: timedOutGit, warn: (m) => warnings.push(m), fetchTimeoutMs: 4321 });
+    assert.equal(base.baseRef, "master");
+    assert.equal(base.fetched, false);
+    assert.equal(fetchCalls.length, 1);
+    assert.deepEqual(fetchCalls[0].args, ["fetch", "--quiet", "--no-tags", "origin"]);
+    assert.equal(fetchCalls[0].opts?.timeoutMs, 4321);
+    assert.equal(fetchCalls[0].opts?.env?.GIT_TERMINAL_PROMPT, "0");
+    assert.equal(WORKTREE_CREATE_FETCH_TIMEOUT_MS, 30_000);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].includes("\n"), false);
+    assert.equal(warnings[0].includes("ghp_secret123"), false, "embedded URL credentials must be redacted");
+    assert.ok(warnings[0].includes("https://<redacted>@example.com/r.git/"));
+    assert.ok(warnings[0].includes(baseSha.slice(0, 8)));
+    assert.ok(warnings[0].includes(cachedOriginSha.slice(0, 8)));
+
+    // Option-injection guards on branch and baseRef.
+    assert.throws(() => createManagedWorktree(clone, "-bad", { env }), /invalid worktree branch/);
+    assert.throws(() => createManagedWorktree(clone, "unit-1376-opt", { env, baseRef: "--detach" }), /invalid worktree baseRef/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idea-1376: an existing branch is untouched (never reset to origin/<default>)", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-wt-existing-"));
+  const wtDir = join(root, "sanctuary");
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: wtDir };
+  try {
+    const { pusher, clone, baseSha } = initOriginAndClone(root, { branch: "master" });
+
+    // Create an existing local unit branch with its own commit (worktree not yet in sanctuary).
+    const tmpWt = join(root, "seed-wt");
+    runGit(["worktree", "add", "-q", "-b", "unit-1376-existing", tmpWt, "master"], clone);
+    writeFileSync(join(tmpWt, "unit.txt"), "mine\n");
+    runGit(["add", "unit.txt"], tmpWt);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "unit work"], tmpWt);
+    const existingSha = runGit(["rev-parse", "HEAD"], tmpWt);
+    runGit(["worktree", "remove", tmpWt], clone);
+
+    // Advance origin/master past both baseSha and existingSha.
+    writeFileSync(join(pusher, "file.txt"), "origin-ahead\n");
+    runGit(["add", "file.txt"], pusher);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "origin-c2"], pusher);
+    runGit(["push", "-q", "origin", "master"], pusher);
+    const originTip = runGit(["rev-parse", "HEAD"], pusher);
+    assert.notEqual(existingSha, originTip);
+    assert.notEqual(existingSha, baseSha);
+
+    // 1. Checking out the existing branch into the sanctuary preserves its commit (does not reset to origin/master).
+    const r1 = spawnSync(process.execPath, [VS_CLI, "worktree", "create", "unit-1376-existing"], {
+      cwd: clone,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    const wtPath = r1.stdout.trim();
+    assert.equal(runGit(["rev-parse", "HEAD"], wtPath), existingSha);
+    assert.equal(runGit(["rev-parse", "refs/heads/unit-1376-existing"], clone), existingSha);
+    assert.equal(readFileSync(join(wtPath, "unit.txt"), "utf8"), "mine\n");
+
+    // 2. Re-running `vs worktree create` when the worktree folder already exists also leaves the branch and dirty tree untouched.
+    writeFileSync(join(wtPath, "unit.txt"), "mine-dirty\n");
+    const r2 = spawnSync(process.execPath, [VS_CLI, "worktree", "create", "unit-1376-existing"], {
+      cwd: clone,
+      env,
+      encoding: "utf8",
+    });
+    assert.notEqual(r2.status, 0);
+    assert.equal(runGit(["rev-parse", "HEAD"], wtPath), existingSha);
+    assert.equal(runGit(["rev-parse", "refs/heads/unit-1376-existing"], clone), existingSha);
+    assert.equal(readFileSync(join(wtPath, "unit.txt"), "utf8"), "mine-dirty\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
