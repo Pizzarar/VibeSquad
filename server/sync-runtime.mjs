@@ -237,6 +237,7 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
 
   // The live server serves runtime/dist-desktop/VibeSquad.apk. Ship the staged build only as a verified pair
   // (sidecar present and equal to the apk's hash), via temp file + rename, apk first and sidecar last.
+  // Note: the APK is always copied from repoRoot/dist-desktop (not the --tip worktree), as APKs are built out-of-band.
   try {
     const dist = join(repoRoot, "dist-desktop");
     const apk = join(dist, "VibeSquad.apk");
