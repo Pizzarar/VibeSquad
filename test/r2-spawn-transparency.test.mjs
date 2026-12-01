@@ -139,10 +139,10 @@ test(
       assert.equal(a.spawned, "Implement · claude-sonnet-5-5-medium · arm");
       assertNoLabelDrift(a, last(creates), "arm sonnet");
       const b = await go({ profile: "Implement", stakes: "normal" });
-      assert.equal(b.spawned, "Implement · gemini-4-neon · arm");
-      assertNoLabelDrift(b, last(creates), "arm neon");
-      assert.equal(b.ab.model, "gemini-4-neon");
-      assert.match(b.route, /model=gemini-4-neon/);
+      assert.equal(b.spawned, "Implement · gemini-4-carbon · arm"); // E1: neon weight 0
+      assertNoLabelDrift(b, last(creates), "arm carbon");
+      assert.equal(b.ab.model, "gemini-4-carbon");
+      assert.match(b.route, /model=gemini-4-carbon/);
       assert.deepEqual(logs.map((l) => l.refs), [[a.id], [b.id]], "idea-962: the arm metric refs the new agent");
     } finally {
       stop?.();
@@ -190,16 +190,16 @@ test(
 );
 
 test(
-  "failover: the arm picked Neon but the hook found Gemini capped -> the result names the Claude model that runs, reason failover",
+  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the Claude model that runs, reason failover",
   withEnv(async () => {
-    // One Sonnet already in the lane: the alternation picks Neon (arm caps read {}), the hook then hops off capped Gemini.
+    // One Sonnet already in the lane: the alternation picks Carbon (E1; arm caps read {}), the hook then hops off capped Gemini.
     const agents = [{ createdAt: "2026-11-25T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }];
     const { go, creates, stop } = rig({ hookCaps: { "antigravity-cli": { capped: true } }, agents });
     try {
       const res = await go({ profile: "Implement", stakes: "normal" });
       const c = last(creates);
-      assert.equal(res.ab.arm, "neon", "the pick did not know about the cap");
-      assert.equal(c.pre.labels["vs.model"], "gemini-4-neon", "spawn_worker's pre-hook pick");
+      assert.equal(res.ab.arm, "carbon", "the pick did not know about the cap");
+      assert.equal(c.pre.labels["vs.model"], "gemini-4-carbon", "spawn_worker's pre-hook pick");
       assert.equal(c.out.config.provider, "antigravity-cli");
       assert.equal(c.out.config.model, "claude-sonnet-5-5-medium");
       assert.equal(res.spawned, `Implement · ${c.out.config.model} · failover`);
