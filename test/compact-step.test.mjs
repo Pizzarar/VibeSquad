@@ -523,8 +523,11 @@ test("K2a C2: queued /compact -> a turn end before its turn starts (park) is ign
   const res = await c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(res.outcome, "ok");
   assert.equal(res.attempts, 1);
+  assert.equal(res.c2Ignored, 1);
+  assert.equal(res.retries, undefined);
   assert.equal(sends.length, 1);
-  assert.match(lines[0], /outcome=ok .* attempts=1$/);
+  assert.match(lines[0], /outcome=ok .* attempts=1 c2Ignored=1$/);
+  assert.doesNotMatch(lines[0], /retries=/);
 });
 
 test("K2a C2: a queued /compact that never starts -> timeout reason=queue (bounded, no hang)", async () => {
@@ -533,7 +536,8 @@ test("K2a C2: a queued /compact that never starts -> timeout reason=queue (bound
   const res = await c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(res.outcome, "timeout");
   assert.equal(res.reason, "queue");
-  assert.match(lines[0], /outcome=timeout .* reason=queue attempts=1 -> falling through to handoff/);
+  assert.equal(res.c2Ignored, 1);
+  assert.match(lines[0], /outcome=timeout .* reason=queue attempts=1 c2Ignored=1 -> falling through to handoff/);
 });
 
 test("K2a C3/C4: first attempt ends without a boundary -> re-sent alone once idle -> ok, attempts=2, one label write", async () => {
@@ -545,9 +549,12 @@ test("K2a C3/C4: first attempt ends without a boundary -> re-sent alone once idl
   const res = await c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(res.outcome, "ok");
   assert.equal(res.attempts, 2);
+  assert.deepEqual(res.retries, ["C3/4"]);
+  assert.equal(res.c2Ignored, undefined);
   assert.deepEqual(sends.map((s) => s.text), ["/compact x", "/compact x"]);
   assert.equal(labelWrites.length, 1);
-  assert.match(lines[0], /outcome=ok before=150000 after=\S+ cap=200000 ms=\d+ attempts=2$/);
+  assert.match(lines[0], /outcome=ok before=150000 after=\S+ cap=200000 ms=\d+ attempts=2 retries=C3\/4$/);
+  assert.doesNotMatch(lines[0], /c2Ignored=/);
 });
 
 test("K2a: every attempt ends without a boundary -> failed reason=no-boundary after maxAttempts sends (no hang)", async () => {
@@ -557,8 +564,9 @@ test("K2a: every attempt ends without a boundary -> failed reason=no-boundary af
   assert.equal(res.outcome, "failed");
   assert.equal(res.reason, "no-boundary");
   assert.equal(res.attempts, 3);
+  assert.deepEqual(res.retries, ["C3/4", "C3/4"]);
   assert.equal(sends.length, 3);
-  assert.match(lines[0], /outcome=failed .* reason=no-boundary attempts=3 -> falling through to handoff/);
+  assert.match(lines[0], /outcome=failed .* reason=no-boundary attempts=3 retries=C3\/4,C3\/4 -> falling through to handoff/);
   assert.equal((await c.run(a, { focus: "x" })).reason, "already-compacted"); // one run per crossing
   assert.equal(sends.length, 3);
 });
@@ -601,11 +609,13 @@ test("K2a: a wake turn that ran between attempts is not read as the retry's turn
 
 test("K2a C1 late boundary: a /compact steered into a live turn waits for the CLI's own /compact turn (no second send)", async () => {
   const a = K("rn-late");
-  const { c, sends } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; }, events: STEERED_LOG, opts: { lateBoundaryMs: 1_000 } });
+  const { c, sends, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; }, events: STEERED_LOG, opts: { lateBoundaryMs: 1_000 } });
   const res = await c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(res.outcome, "ok");
   assert.equal(res.attempts, 1);
+  assert.equal(res.retries, undefined);
   assert.equal(sends.length, 1);
+  assert.doesNotMatch(lines[0], /retries=|c2Ignored=/);
 });
 
 test("K2a C1 late boundary: none within the window -> re-sent; a park after the steer stops the wait early", async () => {
@@ -614,6 +624,8 @@ test("K2a C1 late boundary: none within the window -> re-sent; a park after the 
   const r1 = await s1.c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(r1.outcome, "ok");
   assert.equal(r1.attempts, 2);
+  assert.deepEqual(r1.retries, ["C1"]);
+  assert.match(s1.lines[0], /outcome=ok .* attempts=2 retries=C1$/);
   assert.ok(s1.sends[1].at - s1.sends[0].at >= 60, "the re-send waited for the late window");
 
   const b = K("rn-late3");
@@ -624,6 +636,66 @@ test("K2a C1 late boundary: none within the window -> re-sent; a park after the 
   assert.equal(r2.outcome, "ok");
   assert.equal(r2.attempts, 2);
   assert.ok(Date.now() - t0 < 2_000, "parked: no 5s late wait");
+});
+
+test("usa-77: first-try ok omits retries/c2Ignored; multi-retry preserves ordered causes (C1,C3/4) and c2Ignored count", async () => {
+  // First-try clean compaction: neither retries= nor c2Ignored=.
+  const first = K("rn-usa77-first");
+  const s0 = scripted(first, { onSend: () => { setImmediate(() => s0.emit(COMPACTED)); return { ok: true, queued: false }; }, events: DIRECT_LOG });
+  const r0 = await s0.c.run(first, { focus: "x", cap: 200_000, kind: "lead" });
+  assert.equal(r0.outcome, "ok");
+  assert.equal(r0.attempts, 1);
+  assert.equal(r0.retries, undefined);
+  assert.equal(r0.c2Ignored, undefined);
+  assert.match(s0.lines[0], /^compact-step lead agent=rn-usa77-first outcome=ok before=150000 after=150000 cap=200000 ms=\d+ attempts=1$/);
+
+  // Attempt 1: steered (C1), late window expires -> re-send #1.
+  // Attempt 2: queued with 2 C2 park turn-ends before STARTED, then ends without boundary (coalesced/merged -> C3/4) -> re-send #2.
+  // Attempt 3: compacts -> ok, attempts=3, retries=C1,C3/4, c2Ignored=2.
+  // Append fake runner-log events inside onSend (after runOnce captures sentAt = Date.now()) and sequence signals via setImmediate
+  // so neither clock jitter before run() nor timer lag under suite load can drop attempt 1's steered landing or reorder signals.
+  const multi = K("rn-usa77-multi");
+  const fakeLog = [];
+  let lastTs = 0;
+  const emitSeq = (...evs) => {
+    const step = (i) => { if (i < evs.length) setImmediate(() => { sm.emit(evs[i]); step(i + 1); }); };
+    step(0);
+  };
+  const sm = scripted(multi, {
+    onSend: (n) => {
+      const now = Math.max(Date.now(), lastTs + 2);
+      if (n === 1) {
+        fakeLog.push(
+          ev("status", { ts: now - 5, status: "running" }),
+          ev("input", { ts: now, text: "/compact x" }),
+          ev("status", { ts: now + 1, status: "running" }),
+        );
+        lastTs = now + 1;
+        emitSeq(ENDED);
+        return { ok: true, queued: false };
+      }
+      if (n === 2) {
+        fakeLog.push(
+          ev("status", { ts: now, status: "idle" }),
+          ev("input", { ts: now + 1, text: "wake\n\n/compact x" }),
+          ev("status", { ts: now + 2, status: "running" }),
+        );
+        lastTs = now + 2;
+        emitSeq(ENDED, ENDED, STARTED, ENDED);
+        return { ok: true, queued: true };
+      }
+      emitSeq(COMPACTED);
+      return { ok: true, queued: false };
+    },
+    events: () => fakeLog,
+    opts: { lateBoundaryMs: 30, maxAttempts: 3, timeoutMs: 2_000, queueTimeoutMs: 2_000 },
+  });
+  const rm = await sm.c.run(multi, { focus: "x", cap: 200_000, kind: "lead" });
+  assert.equal(rm.outcome, "ok");
+  assert.equal(rm.attempts, 3);
+  assert.deepEqual(rm.retries, ["C1", "C3/4"]);
+  assert.equal(rm.c2Ignored, 2);
+  assert.match(sm.lines[0], /^compact-step lead agent=rn-usa77-multi outcome=ok before=150000 after=150000 cap=200000 ms=\d+ attempts=3 retries=C1,C3\/4 c2Ignored=2$/);
 });
 
 test("K2a compactLanding: steered / direct / gone from the runner log", () => {
@@ -714,7 +786,7 @@ test("F1 C4 regression: steered turn -> idle -> session -> /compact -> turn_done
     ev("turn_done", { costUsd: 0.02 }),
     ev("status", { status: "idle" }),
   ];
-  const { c, sends } = scripted(a, {
+  const { c, sends, lines } = scripted(a, {
     onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; },
     events: c4LogWithSession,
     opts: { lateBoundaryMs: 1_000 },
@@ -722,7 +794,9 @@ test("F1 C4 regression: steered turn -> idle -> session -> /compact -> turn_done
   const res = await c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(res.outcome, "ok");
   assert.equal(res.attempts, 1);
+  assert.equal(res.retries, undefined);
   assert.equal(sends.length, 1);
+  assert.doesNotMatch(lines[0], /retries=|c2Ignored=/);
 
   // Same C4 race when `session` was not yet logged before `/compact` arrived.
   const b = K("rn-c4-nosession");
@@ -745,7 +819,71 @@ test("F1 C4 regression: steered turn -> idle -> session -> /compact -> turn_done
   const res2 = await s2.c.run(b, { focus: "x", cap: 200_000 });
   assert.equal(res2.outcome, "ok");
   assert.equal(res2.attempts, 1);
+  assert.equal(res2.retries, undefined);
   assert.equal(s2.sends.length, 1);
+  assert.doesNotMatch(s2.lines[0], /retries=|c2Ignored=/);
+
+  // When C4's late window expires without a boundary and `/compact` is actually re-sent, the retry cause records C4 (not C1 or C3/4).
+  const c4Retry = K("rn-c4-retry");
+  const c4RetryLog = [];
+  const s3 = scripted(c4Retry, {
+    onSend: (n) => {
+      const now = Date.now();
+      if (n === 1) {
+        c4RetryLog.push(
+          ev("input", { ts: now - 10, text: "turn 1" }),
+          ev("status", { ts: now - 9, status: "running" }),
+          ev("input", { ts: now - 5, text: "steered message for turn 2" }),
+          ev("turn_done", { ts: now - 2, costUsd: 0.01 }),
+          ev("status", { ts: now - 1, status: "idle" }),
+          ev("input", { ts: now, text: "/compact x" }),
+          ev("status", { ts: now + 1, status: "running" }),
+        );
+        setImmediate(() => s3.emit(ENDED));
+      } else {
+        setImmediate(() => s3.emit(COMPACTED));
+      }
+      return { ok: true, queued: false };
+    },
+    events: () => c4RetryLog,
+    opts: { lateBoundaryMs: 25, timeoutMs: 2_000 },
+  });
+  const res3 = await s3.c.run(c4Retry, { focus: "x", cap: 200_000 });
+  assert.equal(res3.outcome, "ok");
+  assert.equal(res3.attempts, 2);
+  assert.deepEqual(res3.retries, ["C4"]);
+  assert.equal(s3.sends.length, 2);
+  assert.match(s3.lines[0], /outcome=ok .* attempts=2 retries=C4$/);
+
+  // Same C4 retry classification for the `session`-after-idle branch (C4a).
+  const c4SessRetry = K("rn-c4-sess-retry");
+  const c4SessLog = [];
+  const s4 = scripted(c4SessRetry, {
+    onSend: (n) => {
+      const now = Date.now();
+      if (n === 1) {
+        c4SessLog.push(
+          ev("input", { ts: now - 10, text: "turn 1" }),
+          ev("status", { ts: now - 9, status: "running" }),
+          ev("turn_done", { ts: now - 3, costUsd: 0.01 }),
+          ev("status", { ts: now - 2, status: "idle" }),
+          ev("session", { ts: now - 1, sessionId: "sess-c4a" }),
+          ev("input", { ts: now, text: "/compact x" }),
+          ev("status", { ts: now + 1, status: "running" }),
+        );
+        setImmediate(() => s4.emit(ENDED));
+      } else {
+        setImmediate(() => s4.emit(COMPACTED));
+      }
+      return { ok: true, queued: false };
+    },
+    events: () => c4SessLog,
+    opts: { lateBoundaryMs: 25, timeoutMs: 2_000 },
+  });
+  const res4 = await s4.c.run(c4SessRetry, { focus: "x", cap: 200_000 });
+  assert.equal(res4.outcome, "ok");
+  assert.equal(res4.attempts, 2);
+  assert.deepEqual(res4.retries, ["C4"]);
 });
 
 test("K2a: a failed send -> failed reason=send, label written once, no retry", async () => {
