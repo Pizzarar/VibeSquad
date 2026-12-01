@@ -833,7 +833,7 @@ export async function answerDecisions(answers, deps) {
     const claimed = sources.filter((m) => m.id === ans.id || (!closedHere.has(m.id) && !inFlight.has(m.id)));
     claimed.forEach((m) => inFlight.add(m.id));
     try {
-      const shown = { ask: item.ask, decides: item.decides, lean: item.lean, alts: item.alts, kind: item.kind, inferred: Boolean(item.inferred), groupSize: claimed.length };
+      const shown = { ask: item.ask, decides: item.decides, lean: item.lean, alts: item.alts, kind: item.kind, inferred: Boolean(item.inferred), groupSize: Math.max(sources.length, claimed.length) };
       const per = [];
       for (const m of claimed) per.push({ id: m.id, ...(await deliverOne({ ...m, ...shown, rawText: m.rawText }, ans, dctx)) });
       if (sources.length <= 1) {

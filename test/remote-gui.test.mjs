@@ -1,7 +1,7 @@
 // idea-1395 B4: `vs remote <host> --gui` CLI flow (cli/remote-gui.mjs) with a fake ssh/scp and a fake approval client.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -10,6 +10,7 @@ import {
   EXIT_GUI_CLEANUP,
   EXIT_GUI_NO_SESSION,
   EXIT_GUI_NOT_APPROVED,
+  GUI_TASK_START_DATE,
   buildGuiSpec,
   encodedPs,
   guiScripts,
@@ -287,6 +288,32 @@ describe("remote --gui flow", () => {
     assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
   });
 
+  test("signal while the finally-path cleanup ssh is in flight: exit waits for the same delete", async () => {
+    const order = [];
+    let h;
+    let fired = false;
+    h = harness({
+      onStep: (s) => {
+        if (s === "cleanup" && !fired) {
+          fired = true;
+          h.signal("SIGTERM"); // lands while this cleanup ssh is still pending
+        }
+      },
+    });
+    const spawn = h.deps.spawnFn;
+    h.deps.spawnFn = (bin, args, opts) => {
+      const c = spawn(bin, args, opts);
+      if (bin !== "scp" && decodeStep(args).step === "cleanup") c.on("close", () => order.push("deleted"));
+      return c;
+    };
+    h.deps.guiDeps.exitFn = (c) => { order.push(`exit ${c}`); h.exits.push(c); };
+    const code = await runRemote(gui("--", "notepad.exe"), h.deps);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(code, 0);
+    assert.deepEqual(order, ["deleted", "exit 143"]);
+    assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
+  });
+
   test("signal while waiting for the owner: the card is cancelled, exit 130, nothing run", async () => {
     let h;
     let n = 0;
@@ -337,5 +364,33 @@ describe("remote --gui flow", () => {
     assert.doesNotMatch(h.steps[3].script, /\/run \/tn/);
     assert.match(h.stdout.text, /dry run: created VS-remote-gui-/);
     assert.match(h.metrics[0], /mode=gui-dry exit=0/);
+  });
+
+  test("--gui-dry-run never stages argv: only the wrapper is copied, no spec.json, past start date", async () => {
+    const h = harness();
+    const code = await runRemote(gui("--gui-dry-run", "--", "notepad.exe", "--token=dryrunsecret42"), h.deps);
+    assert.equal(code, 0, h.stderr.text);
+    assert.equal(h.scps.length, 1);
+    const up = h.scps[0];
+    const dd = up.indexOf("--");
+    assert.ok(dd > 0, "scp gets -- before the paths");
+    assert.equal(up.length - dd - 1, 2, "wrapper + remote dir only");
+    assert.ok(!up.some((a) => /spec\.json/.test(a)));
+    const dir = path.join(h.home, "scratch", "remote-gui", "rn-test1");
+    const files = existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String) : [];
+    assert.ok(!files.some((f) => f.endsWith("spec.json")), files.join(","));
+    for (const s of h.steps) assert.doesNotMatch(s.script, /dryrunsecret42/);
+    const launch = h.steps.find((s) => s.step === "launch").script;
+    assert.ok(launch.includes(`/sc ONCE /sd ${GUI_TASK_START_DATE} /st 00:00`), launch);
+  });
+
+  test("a real run passes -- to scp before the paths", async () => {
+    const h = harness();
+    assert.equal(await runRemote(gui("--screenshot", "1", "--", "notepad.exe"), h.deps), 0, h.stderr.text);
+    for (const a of h.scps) {
+      const dd = a.indexOf("--");
+      assert.ok(dd > 0);
+      assert.ok(a.slice(0, dd).every((x) => !/spec\.json|gui-wrapper|shot\.png/.test(x)));
+    }
   });
 });

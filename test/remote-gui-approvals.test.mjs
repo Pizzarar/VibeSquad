@@ -220,3 +220,25 @@ test("listener guard: a grouped, inferred or other-asker Yes is a no", () => {
   store.onAnswer({ ...yes, id: ok.id });
   assert.equal(ok.status, "approved");
 });
+
+test("a grouped answer never approves a gui card, even when the other source was already answered in the same batch", async () => {
+  const r1 = await request("tok-w1");
+  const r2 = await request("tok-w2");
+  // A fake Assistant that groups the two cards under r1's id (the D3 head shape). The real one only groups inferred items.
+  dec.setDecisionAssistantForTest({
+    enrich: async (items) => items,
+    applyCached: (items) => {
+      if (!items.some((i) => i.id === r1.id) || !items.some((i) => i.id === r2.id)) return items;
+      return items.filter((i) => i.id !== r2.id).map((i) => (i.id === r1.id ? { ...i, sourceIds: [r1.id, r2.id] } : i));
+    },
+    reset() {},
+  });
+  try {
+    // r2 first (closes it), then the group head: only r1 is still claimable, but the group is still 2.
+    const a = await call(OWNER, "POST", "/__vibesquad/decisions/answer", { answers: [{ id: r2.id, choice: "alt:0" }, { id: r1.id, choice: "alt:0" }] });
+    assert.equal(a.status, 200, JSON.stringify(a.body));
+    assert.equal(await status(r1.rid, "tok-w1"), "denied");
+  } finally {
+    dec.setDecisionAssistantForTest();
+  }
+});

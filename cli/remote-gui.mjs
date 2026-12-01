@@ -44,6 +44,8 @@ export const DEFAULT_APPROVE_WAIT_SEC = 15 * 60;
 export const MAX_APPROVE_WAIT_SEC = 30 * 60; // the server's approval TTL: waiting longer cannot succeed
 export const DEFAULT_GUI_LOCK_WAIT_SEC = 300;
 export const GUI_WAIT_GRACE_SEC = 20;
+/** The one-shot trigger date is in the past, so the task only ever starts via an explicit `/run` (never at 00:00). */
+export const GUI_TASK_START_DATE = "01/01/2000";
 export const GUI_WRAPPER_PATH = fileURLToPath(new URL("../scripts/remote/gui-wrapper.ps1", import.meta.url));
 const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
 const CLOSED = new Set(["denied", "expired", "cancelled", "voided", "consumed"]);
@@ -90,7 +92,7 @@ export const guiScripts = {
       runDirExpr(rel),
       "if (-not (Test-Path -LiteralPath (Join-Path $d 'gui-wrapper.ps1'))) { Write-Output 'VSGUI_NO_WRAPPER'; exit 21 }",
       `$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \\"' + $d + '\\gui-wrapper.ps1\\"'`,
-      `$c = Invoke-Native 'schtasks.exe' ('/create /tn ${safeName(task)} /tr "' + $tr + '" /sc ONCE /st 00:00 /it /rl LIMITED /f')`,
+      `$c = Invoke-Native 'schtasks.exe' ('/create /tn ${safeName(task)} /tr "' + $tr + '" /sc ONCE /sd ${GUI_TASK_START_DATE} /st 00:00 /it /rl LIMITED /f')`,
       "Write-Output \"VSGUI_CREATE $($c.code)\"",
       "if ($c.code -ne 0) { Write-Output $c.out; exit 22 }",
       ...(dryRun
@@ -169,7 +171,7 @@ function runScp(args, { spawnFn, env, timeoutMs = 60_000 }) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawnFn("scp", ["-q", ...SSH_BASE_ARGS, ...args], { stdio: ["ignore", "ignore", "pipe"], env: cleanSshEnv(env) });
+      child = spawnFn("scp", ["-q", ...SSH_BASE_ARGS, "--", ...args], { stdio: ["ignore", "ignore", "pipe"], env: cleanSshEnv(env) });
     } catch (e) {
       resolve({ exitCode: 255, stderr: String(e?.message ?? e) });
       return;
@@ -270,7 +272,7 @@ export async function runRemoteGui(
   };
 
   const startedAt = now();
-  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, taskMaybeCreated: false, cleaned: false, aborted: false };
+  const state = { rid: null, consumed: false, slot: null, leaveQueue: () => {}, taskMaybeCreated: false, aborted: false };
   const localId = randomBytes(8).toString("hex");
   let runId = localId;
   const scratchAgent = sanitizeScratchAgent(agentId);
@@ -289,17 +291,24 @@ export async function runRemoteGui(
     state.slot = null;
     state.leaveQueue = () => {};
   };
-  /** ALWAYS-run task removal: up to 3 tries until /query confirms the task is gone. Returns true when confirmed. */
-  const cleanupTask = async () => {
-    if (!state.taskMaybeCreated || state.cleaned) return true;
-    state.cleaned = true;
-    for (let i = 0; i < 3; i++) {
-      const r = await sshPs(guiScripts.cleanup(rel(), task()), 60_000);
-      if (/^VSGUI_TASK_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
-      if (i < 2) await sleep(1500);
-    }
-    say(`WARNING: could not confirm ${task()} was deleted on ${hostCfg.name}; remove it with: vs remote ${hostCfg.name} -- 'schtasks /delete /tn ${task()} /f'`);
-    return false;
+  /**
+   * ALWAYS-run task removal: up to 3 tries until /query confirms the task is gone. Resolves true when confirmed.
+   * Memoized: the `finally` path and the signal handler await the SAME in-flight promise, so a signal that lands
+   * mid-cleanup never exits before `schtasks /delete` has finished.
+   */
+  let cleanupPromise = null;
+  const cleanupTask = () => {
+    if (!state.taskMaybeCreated) return Promise.resolve(true);
+    cleanupPromise ??= (async () => {
+      for (let i = 0; i < 3; i++) {
+        const r = await sshPs(guiScripts.cleanup(rel(), task()), 60_000);
+        if (/^VSGUI_TASK_GONE\s*$/m.test(String(r.stdout ?? ""))) return true;
+        if (i < 2) await sleep(1500);
+      }
+      say(`WARNING: could not confirm ${task()} was deleted on ${hostCfg.name}; remove it with: vs remote ${hostCfg.name} -- 'schtasks /delete /tn ${task()} /f'`);
+      return false;
+    })();
+    return cleanupPromise;
   };
 
   const disposeSignals = registerSignals((sig) => {
@@ -416,14 +425,15 @@ export async function runRemoteGui(
       // 5. stage wrapper + spec, create the one-shot /it task, run it, wait for done.json.
       const localDir = path.join(vsHome(env), "scratch", "remote-gui", scratchAgent, `gui-${runId}`);
       mkdirSync(localDir, { recursive: true });
-      writeFileSync(path.join(localDir, "spec.json"), JSON.stringify(buildGuiSpec({ argv, timeoutSec, screenshotSec })), { mode: 0o600 });
+      // Dry run stages only the wrapper: no spec.json, so the caller's argv never leaves forge without an approval.
+      if (!dryRun) writeFileSync(path.join(localDir, "spec.json"), JSON.stringify(buildGuiSpec({ argv, timeoutSec, screenshotSec })), { mode: 0o600 });
       const setup = await sshPs(guiScripts.setup(rel()), 30_000);
       if (!/^VSGUI_DIR_OK\s*$/m.test(String(setup.stdout ?? ""))) {
         say(`could not create the run folder on ${hostCfg.name} (ssh exit ${setup.exitCode})`);
         return 1;
       }
       const remoteDir = `${hostCfg.sshHost}:${rel().replace(/\\/g, "/")}/`;
-      const up = await runScp([wrapperPath, path.join(localDir, "spec.json"), remoteDir], { spawnFn, env });
+      const up = await runScp([wrapperPath, ...(dryRun ? [] : [path.join(localDir, "spec.json")]), remoteDir], { spawnFn, env });
       if (up.exitCode !== 0) {
         say(`could not copy the wrapper to ${hostCfg.name} (scp exit ${up.exitCode})`);
         return 1;
