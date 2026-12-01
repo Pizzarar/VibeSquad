@@ -1083,6 +1083,7 @@ export class RunnerBackend {
         let out;
         try {
           out = await host.before("agent.create", { request }).catch((err) => {
+            if (err?.spawnRefused) throw err;
             hookFailed = true;
             console.warn(`[vibesquad] runner spawn hook failed: ${err}`);
             return undefined;

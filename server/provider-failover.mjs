@@ -226,7 +226,16 @@ export function normalizeProviderFamily(providerId) {
   if (raw === "antigravity-cli/claude-gpt" || raw === AGY_CLAUDE_FAMILY || AGY_CLAUDE_SUFFIXED_RE.test(raw)) return AGY_CLAUDE_FAMILY;
   raw = raw.split("/")[0].trim();
   if (!raw) return "";
-  if (raw === "claude" || raw === "anthropic" || raw.startsWith("claude-")) return "claude";
+  if (
+    raw === "claude" ||
+    raw === "anthropic" ||
+    raw.startsWith("claude-") ||
+    raw === "sonnet" ||
+    raw === "opus" ||
+    raw === "haiku"
+  ) {
+    return "claude";
+  }
   if (raw === "antigravity-cli" || raw === "antigravity" || raw === "gemini" || raw.startsWith("gemini-")) {
     return "antigravity-cli";
   }

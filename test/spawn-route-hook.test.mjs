@@ -420,25 +420,25 @@ test(
 );
 
 test(
-  "H1 override: a capped caller provider still hops along the role's list, logged as override+failover",
+  "H1 override: a capped caller provider on a non-review role still hops along the role's list, logged as override+failover",
   withEnv(async () => {
-    const h = harness({ cappedProviders: { claude: { capped: true } } });
+    const h = harness({ cappedProviders: capMap([C, AGY]) });
     try {
       const out = await h.spawn(
         { provider: "claude", model: "claude-sonnet-5-5" },
-        { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) },
+        { labels: LABELS("Implement", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) },
       );
       assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], [A, "gemini-4-neon", "high"]);
-      assert.match(out.labels[ROUTE_LABEL], /reason=override\+failover tier=top role=review explicit-capped=dropped why=failover$/);
+      assert.match(out.labels[ROUTE_LABEL], /reason=override\+failover tier=top role=implement explicit-capped=dropped why=failover$/);
     } finally {
       h.stop?.();
     }
     // Every provider capped (R10: agy-claude too, else the hop lands there): the caller's provider is kept, still reason=override.
     const all = harness({ cappedProviders: capMap([C, A, O, AGY]) });
     try {
-      const out = await all.spawn({ provider: "claude" }, { labels: LABELS("Review", OV("claude")) });
+      const out = await all.spawn({ provider: "claude" }, { labels: LABELS("Implement", OV("claude")) });
       assert.equal(out.config.provider, C);
-      assert.match(out.labels[ROUTE_LABEL], /reason=override tier=mid role=review why=override$/);
+      assert.match(out.labels[ROUTE_LABEL], /reason=override tier=mid role=implement why=override$/);
     } finally {
       all.stop?.();
     }
