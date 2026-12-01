@@ -1,7 +1,14 @@
 extends VSPlaytestAdapter
 ## Minimal adapter for the sample project: one piece of state, a seed, one cheat.
 
-var coins: int = 0
+signal coins_changed(coins: int)
+
+var coins: int = 0:
+	set(value):
+		if coins == value:
+			return
+		coins = value
+		coins_changed.emit(coins)
 
 
 func get_info() -> Dictionary:
