@@ -88,6 +88,13 @@ Each feature is its own team with its own Buddy and Lead, so you can run them si
 
 A Lead that is stuck on a decision only you can make sets the `needs-you` flag on itself. In VibeSquad its card moves up. Answer it in the Lead's chat, or click the item in the [Needs you](../Concepts/Needs-You.md) list at the top of the sidebar.
 
+## Interrupting a running agent
+
+If a Lead or worker goes off track mid-turn in Normal mode, you can stop the turn cleanly without killing or removing the agent:
+
+- Click **Interrupt** in the agent's header to stop the current turn while keeping the agent alive.
+- Type your correction in the composer bar and click **⚡ Interrupt & send** to stop the current turn and send your message immediately.
+
 ## Watch the Lead's context
 
 A Lead that runs long gets slow and costly. When it is heavy, it should write a handoff and a fresh Lead takes over. Once the Lead passes about 150k tokens VibeSquad puts a **NEEDS YOU** bar on it (with **Clear** and **Snooze** choices) telling it to wrap up and hand off. To start the handoff yourself, open the **⋯** (More actions) menu on the Lead and pick **Spawn successor**, or in FULL view press **Initiate Handoff / Spawn Successor**. See [Handoff](../Concepts/Handoff.md).
