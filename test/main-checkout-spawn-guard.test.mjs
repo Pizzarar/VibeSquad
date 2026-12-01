@@ -229,7 +229,7 @@ test("idea-1331: spawn_worker / create_agent / vs spawn refuse writers in main c
       /vs worktree create <unit>/,
     );
     await assert.rejects(
-      runAgentVerb("spawn", parseArgs(["--title", "CLI", "--profile", "Implement", "--prompt", "go"]).flags, ctx),
+      runAgentVerb("spawn", parseArgs(["--title", "CLI", "--profile", "Implement", "--prompt", "go"]), ctx),
       /vs worktree create <unit>/,
     );
     assert.equal(creates.length, 0);
