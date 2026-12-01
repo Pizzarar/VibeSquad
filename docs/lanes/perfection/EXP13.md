@@ -43,3 +43,18 @@ Close with `vs log decision "@per EXP13 verdict keep|change|ruled-out: <n per ar
 - **keep** (Carbon stays an arm at 1:1:1): Carbon within 10 pts of Neon on first-try and fam no worse.
 - **change** (weights or Carbon replaces Neon): Carbon better by >=10 pts on first-try with fam no worse.
 - **ruled-out** (remove `carbon` from IMPLEMENTER_ARMS, Neon back to weight 2): Carbon trails by >10 pts or fam is worse.
+
+## Read 1 (2026-12-01 22:40Z) · verdict **change**
+Source: usage-export `merged.units`, stakes=normal, mergedAt >= 2026-11-27 (X2 live), first-try = reviewRounds <= 1. Plan: docs/PLAN_PER_EXP13_CARBON_1201.md.
+
+| Arm | n | first-try | fix-after-merge | $/unit | median LOC / files |
+|---|---|---|---|---|---|
+| carbon (gemini-4-carbon) | 29 | 0.79 | 0 | 1.87 | 397 / 6 |
+| neon (gemini-4-neon) | 50 | 0.60 | 2 | 1.79 | 125 / 1 |
+| sonnet (claude-sonnet-5-5) | 32 | 0.44 | 4 | 0.86 | 163 / 4 |
+
+Same-reviewer check: Claude-reviewed carbon 0.83 (n24) vs neon 0.71 (n42). Carbon spans 11 lanes, so this is not one lane's effect.
+
+- Carbon beats Neon by 19 pts first-try (12 same-reviewer) with fewer fix-after-merge at equal $: **change**.
+- E1: ARM_WEIGHTS sonnet 1 / neon 0 / carbon 2 (`server/exp6-arm.mjs`). The Gemini:Claude family split stays 2:1, so Gemini pool draw does not grow. Neon stays on the ladder (top tier, reviews, tierA fallback).
+- Sonnet's 0.44 is not acted on here: family reweighting is a separate call (EXP10 re-read >= 12-09).
