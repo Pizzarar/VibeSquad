@@ -76,6 +76,7 @@ import {
 } from "../server/lane-spec.mjs";
 import {
   createManagedWorktree,
+  resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
   throttledHoldCwds,
@@ -3370,19 +3371,8 @@ function commandCap(flags) {
   throw new Error(`unknown cap subcommand "${sub}". Use: vs cap list | add | clear (off)`);
 }
 
-export function defaultBaseRef(repoRoot) {
-  const git = (args) => spawnSync("git", args, { cwd: repoRoot, encoding: "utf8", windowsHide: true });
-  const hasBranch = (ref) => git(["rev-parse", "--verify", "--quiet", `refs/heads/${ref}`]).status === 0;
-  // idea-332: a repo with no dev branch must branch from its real default, not an unrelated empty master/main.
-  // Order: origin/HEAD target, the main checkout's current branch, master/main, HEAD.
-  const o = git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-  const originDefault = o.status === 0 ? String(o.stdout).trim().replace(/^origin\//, "") : "";
-  if (originDefault && hasBranch(originDefault)) return originDefault;
-  const cur = git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  const curBranch = cur.status === 0 ? String(cur.stdout).trim() : "";
-  if (curBranch && hasBranch(curBranch)) return curBranch;
-  for (const ref of ["master", "main"]) if (hasBranch(ref)) return ref;
-  return "HEAD";
+export function defaultBaseRef(repoRoot, opts) {
+  return resolveWorktreeBase(repoRoot, opts).baseRef;
 }
 
 function commandWorktree(flags) {
@@ -3398,9 +3388,12 @@ function commandWorktree(flags) {
   if (sub === "create" || sub === "add") {
     const branch = String(flags._[1] ?? flags.branch ?? "").trim();
     if (!branch) throw new Error("worktree create needs a branch: vs worktree create <branch>");
-    // Base on master (or explicit --base), never the caller's HEAD.
-    const baseRef = String(flags.base ?? "").trim() || defaultBaseRef(repoRoot);
-    const res = createManagedWorktree(repoRoot, branch, { baseRef });
+    // idea-1376: base new units on origin/<default> after a bounded fetch (or explicit --base), never the caller's HEAD.
+    const explicitBase = String(flags.base ?? "").trim();
+    const res = createManagedWorktree(repoRoot, branch, {
+      ...(explicitBase ? { baseRef: explicitBase } : {}),
+      warn: (line) => process.stderr.write(`${String(line).replace(/[\r\n]+/g, " ").trim()}\n`),
+    });
     if (flags.json) {
       process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     } else {
