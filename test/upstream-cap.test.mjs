@@ -6,6 +6,8 @@ import path from 'node:path';
 import { capProviderOnUpstreamExit, UPSTREAM_CAP_TTL_MS, toTimeline } from '../server/backend/runner-backend.mjs';
 import { lastAssistantText } from '../server/mcp/tools.mjs';
 import { UPSTREAM_FAILURE_RE } from '../runner/adapters/acp.mjs';
+import { TRANSIENT_ERROR } from '../server/hooks/agent-duties.ts';
+import { isTransientErrorText } from '../src/transientBlip.ts';
 import { readCappedProviders, setProviderCapped, isProviderOverQuota } from '../server/provider-failover.mjs';
 
 const tmpDirs = [];
@@ -52,6 +54,35 @@ test('a replayed (catch-up) exit older than the TTL caps nothing; a recent one g
 test('status regex: HTTP codes next to punctuation match, other numbers do not', () => {
   for (const m of ['HTTP 503', 'status: 502', '(429)', 'Internal error: Internal service failure']) assert.match(m, UPSTREAM_FAILURE_RE, m);
   for (const m of ['bad tool schema', 'line 15003 of file', 'code 5000']) assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, m);
+});
+
+test('TLS/cert transient errors stay in parity across UPSTREAM_FAILURE_RE, TRANSIENT_ERROR, and transientBlip (idea-1410)', () => {
+  const tlsCases = [
+    'API Error: SSL certificate has expired',
+    'SSL certificate expired',
+    'request failed: certificate has expired',
+    'fetch failed (CERT_HAS_EXPIRED)',
+    'write EPROTO 140234:error:14094410:SSL routines',
+    'Post https://api.example.com: net/http: TLS handshake timeout',
+  ];
+  const nonTransient = [
+    'curl: (60) SSL certificate problem: self signed certificate',
+    'unable to get local issuer certificate',
+    'unable to verify the first certificate',
+    'bad tool schema',
+    'syntax error in EPROTOCOL parser',
+    'invalid api key',
+  ];
+  for (const m of tlsCases) {
+    assert.match(m, UPSTREAM_FAILURE_RE, `UPSTREAM_FAILURE_RE: ${m}`);
+    assert.match(m, TRANSIENT_ERROR, `TRANSIENT_ERROR: ${m}`);
+    assert.equal(isTransientErrorText(m), true, `isTransientErrorText: ${m}`);
+  }
+  for (const m of nonTransient) {
+    assert.doesNotMatch(m, UPSTREAM_FAILURE_RE, `UPSTREAM_FAILURE_RE non-match: ${m}`);
+    assert.doesNotMatch(m, TRANSIENT_ERROR, `TRANSIENT_ERROR non-match: ${m}`);
+    assert.equal(isTransientErrorText(m), false, `isTransientErrorText non-match: ${m}`);
+  }
 });
 
 test('exit.error reaches lastMessage (vs status / digest) instead of an empty string', () => {

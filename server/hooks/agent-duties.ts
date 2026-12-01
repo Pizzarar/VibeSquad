@@ -424,7 +424,11 @@ export const DIGEST_ORPHAN_VERDICT_MAX_MS = 2 * 60 * 60_000;
 /** Label before(agent.create) stamps with the stakes route, so agent.created can log it with the new agent's id (idea-87). */
 export const ROUTE_LABEL = "vs.route";
 const WAKE_TYPES = new Set(["done", "blocker", "decision", "needs-you", "you", LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE]);
-const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable/i;
+// idea-1410 TLS/cert transient tokens (bounded by MAX_RETRIES = 2, no unbounded loop; parity-tested with acp.mjs & antigravity.ts):
+// - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
+// - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded)
+// - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
+export const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
 const MAX_RETRIES = 2;
 /** How long a digest waiter gives a transient failure's A4 retry to be scheduled (its turn_ended hook may trail the wait). */
 const DIGEST_RETRY_GRACE_MS = 5000;

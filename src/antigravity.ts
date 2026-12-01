@@ -138,9 +138,15 @@ export function detectHungToolCall(
 
 // ---- A4: transient error classifier ----
 
-export type TransientKind = "eof" | "dns" | "reset" | "quota" | "other";
+export type TransientKind = "eof" | "dns" | "reset" | "tls" | "quota" | "other";
 
 export const TRANSIENT_RETRY_PROMPT = "Transient network/API error encountered; please resume from where you left off.";
+
+// idea-1410 TLS/cert transient tokens (parity-tested with runner/adapters/acp.mjs UPSTREAM_FAILURE_RE and server/hooks/agent-duties.ts TRANSIENT_ERROR):
+// - certificate has expired / CERT_HAS_EXPIRED / SSL certificate (has )?expired: OpenSSL/Node/Go expired edge/upstream cert errors
+// - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded)
+// - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
+const TLS_TRANSIENT_RE = /certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
 
 export function classifyTransientError(agent: PaseoAgent): {
   retryable: boolean;
@@ -161,6 +167,7 @@ export function classifyTransientError(agent: PaseoAgent): {
   if (/quota|rate.?limit|resource.?exhausted|\b429\b/i.test(raw)) return make("quota", false);
   if (/no such host/i.test(raw)) return make("dns", true);
   if (/ECONNRESET|ETIMEDOUT|socket hang up/i.test(raw)) return make("reset", true);
+  if (TLS_TRANSIENT_RE.test(raw)) return make("tls", true);
   if (/\bEOF\b|googleapis/i.test(raw)) return make("eof", true);
   return make("other", false);
 }
