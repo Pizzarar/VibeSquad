@@ -2438,7 +2438,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             };
             roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
             if (roleRoute?.override?.refused) {
-              const fam = roleRoute.route?.provider || routeOverride?.provider || "unknown";
+              const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
               throw Object.assign(
                 new Error(
                   `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (review pins never failover across provider families; wait for ${fam} quota or unpin)`,
@@ -2518,7 +2518,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const legacyReviewPinned =
             wasExplicit &&
             isReviewRole(matchedProfile.name) &&
-            Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV] || rawCallerModel);
+            Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.

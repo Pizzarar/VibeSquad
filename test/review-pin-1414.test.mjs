@@ -175,15 +175,33 @@ test(
       assert.equal(byEnv.config.provider, "claude");
       assert.equal(byEnv.labels.profile, "Review - Sonnet");
 
-      // Pin via explicit caller model (not profile-derived)
-      const byModel = await h.spawn(
+      // Pin via vs.provider-pin with explicit model (from spawn_worker model=sonnet)
+      const byModelPin = await h.spawn(
         { provider: "claude", model: "sonnet" },
-        { labels: LABELS("Review - Sonnet", { "vs.profile-derived": "thinking" }) },
+        { labels: LABELS("Review - Sonnet", { "vs.profile-derived": "thinking", [PROVIDER_PIN_LABEL]: "1" }) },
       );
-      assert.equal(byModel.config.provider, "claude");
-      assert.equal(byModel.labels.profile, "Review - Sonnet");
+      assert.equal(byModelPin.config.provider, "claude");
+      assert.equal(byModelPin.labels.profile, "Review - Sonnet");
     } finally {
       h.stop?.();
+    }
+  }),
+);
+
+test(
+  "UI / create_agent-style Review - Sonnet with model filled but NO pin marker still fails over when hard-capped",
+  withEnv(async () => {
+    const hCap = harness({ cappedProviders: { claude: { capped: true } } });
+    try {
+      // No vs.profile-derived, no vs.provider-pin / VS_PROVIDER_PIN: must fail over instead of refusing.
+      const out = await hCap.spawn(
+        { provider: "claude", model: "claude-sonnet-5-5", thinkingOptionId: "medium" },
+        { labels: LABELS("Review - Sonnet") },
+      );
+      assert.equal(out.config.provider, "antigravity-cli");
+      assert.equal(out.labels.profile, "Review - Gemini");
+    } finally {
+      hCap.stop?.();
     }
   }),
 );
