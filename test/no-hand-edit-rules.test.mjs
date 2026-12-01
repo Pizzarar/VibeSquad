@@ -156,3 +156,26 @@ test("vs handoff: --judgment-file and --judgment - land in the packet; over-40 a
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("vs handoff: warns on stderr that it does not start a successor and points to vs lead handoff, while stdout stays only the path", () => {
+  const home = mkdtempSync(join(tmpdir(), "vs-handoff-hint-"));
+  try {
+    const jf = join(home, "j.md");
+    writeFileSync(jf, "### Decisions\n- chose A\n", "utf8");
+    const out1 = join(home, "p1.md");
+    const r1 = run(["--judgment-file", jf, "--out", out1], { home });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(r1.stdout, `${out1}\n`, "stdout is only the packet path");
+    assert.match(r1.stderr, /does NOT start a successor/);
+    assert.match(r1.stderr, /vs lead handoff/);
+
+    const out2 = join(home, "p2.md");
+    const r2 = run(["--out", out2], { home });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(r2.stdout, `${out2}\n`, "stdout is only the packet path");
+    assert.match(r2.stderr, /Judgment not filled/);
+    assert.match(r2.stderr, /vs lead handoff/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
