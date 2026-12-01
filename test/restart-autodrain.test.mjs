@@ -1,6 +1,7 @@
 // idea-402: restart request auto-drain (a lead whose lane the runner holds no work for is drained by the server, never
-// prompted, and not woken by the close notice). idea-604: a lane whose only holders have no shell listed yet (held until
-// their first probe) does not prompt its lead at once. Temp VIBESQUAD_HOME only; fire() and every vs call are fakes.
+// prompted during drain). idea-1407: after the restart finishes (or aborts/fails), every live drained lead — including
+// auto-drained leads — gets the wake/close notice so lanes do not sit idle. idea-604: a lane whose only holders have no
+// shell listed yet (held until their first probe) does not prompt its lead at once. Temp VIBESQUAD_HOME only; fire() and every vs call are fakes.
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -63,7 +64,7 @@ function world(home, { agents = [OVE, BUG, UI], held = null, heldList = null, li
 }
 const request = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, ...extra }); // idea-674: the immediate path (non-urgent queues for a window)
 
-test("idea-402: leads whose lanes hold nothing are auto-drained, never prompted, and not woken by restart-done", async () => {
+test("idea-402 / idea-1407: leads whose lanes hold nothing are auto-drained without a prompt, and woken by restart-done when alive after restart", async () => {
   const home = tmp();
   const w = world(home, { held: NO_HELD() });
   const { id } = request(home);
@@ -78,11 +79,12 @@ test("idea-402: leads whose lanes hold nothing are auto-drained, never prompted,
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
-  assert.equal(w.sends().length, 0, "restart-done is logged, not sent, to never-prompted leads");
-  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [2 auto-drained lead(s) not woken]`), w.logs().join("\n"));
+  assert.deepEqual(w.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "idea-1407: live auto-drained leads are woken by restart-done");
+  assert.match(w.sends()[0][2], /^restart-done: /);
+  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 0]`), w.logs().join("\n"));
 });
 
-test("idea-402: an aborted request wakes only the prompted leads", async () => {
+test("idea-402 / idea-1407: an aborted request wakes all live leads (prompted and auto-drained)", async () => {
   const home = tmp();
   const w = world(home, { agents: [OVE, BUG, UI, W1], held: { ids: ["rn-w1"], work: SUITE } });
   request(home);
@@ -92,8 +94,8 @@ test("idea-402: an aborted request wakes only the prompted leads", async () => {
   assert.match(w.sends()[0][2], /rn-w1 \(pid 4242: bash tools\/run_suite\.sh --full\)/, "the ask names the held work");
   abortRestartRequest(home, { by: "rn-ove", reason: "superseded", now: T0 + MIN });
   await loop.tick();
-  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ui", "rn-ui"], "the abort notice goes to rn-ui only");
-  assert.ok(w.logs().some((t) => /aborted \[1 auto-drained lead\(s\) not woken\]: aborted by rn-ove/.test(t)), w.logs().join("\n"));
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "the abort notice wakes both live leads");
+  assert.ok(w.logs().some((t) => /aborted: aborted by rn-ove.*\[woken 2, skipped 0\]/.test(t)), w.logs().join("\n"));
 });
 
 test("idea-402 fail safe: an unreadable held list auto-drains nobody (every lead asked)", async () => {
@@ -165,7 +167,7 @@ test("idea-402: a prompted lead whose work finishes is auto-drained without a tu
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   await loop.tick();
-  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ui", "rn-ui"], "ask + restart-done (it was asked to hold suites)");
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "restart-done wakes both rn-ui and auto-drained rn-bug");
   assert.match(w.sends()[1][2], /^restart-done: /);
 });
 
@@ -264,7 +266,7 @@ test("idea-604: a lane whose only holder has no shell listed yet is not asked at
   writeResult(home3, w3.now, { ok: true });
   w3.now += MIN;
   await l3.tick();
-  assert.deepEqual(w3.sends().map((c) => c[1]), ["rn-ui"], "restart-done only, no ask");
+  assert.deepEqual(w3.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "restart-done wakes both live leads, no ask");
 });
 
 // Bug36 M1: a held shell whose owner is in no agent list (spawned since the list, or the archived list failed) is of unknown

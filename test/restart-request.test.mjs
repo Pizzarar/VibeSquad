@@ -109,7 +109,7 @@ test("all leads drain -> fires exactly once -> restart-done logged and sent", as
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
-  assert.ok(w.logs().some((t) => t === `restart-done ${TIP} (restart-request ${req.id})`));
+  assert.ok(w.logs().some((t) => t === `restart-done ${TIP} (restart-request ${req.id}) [woken 2, skipped 0]`));
   const done = w.sends().slice(2);
   assert.deepEqual(done.map((c) => c[1]).sort(), ["rn-bug", "rn-ui"]);
   assert.match(done[0][2], /^restart-done: /);
@@ -223,7 +223,8 @@ test("dead leads count as drained; a new lead is asked; held background work blo
   await loop.tick();
   req = readRestartRequest(home);
   assert.equal(req.state, "done");
-  assert.deepEqual(w.sends().slice(1).map((c) => c[1]), ["rn-ui"], "done goes to the prompted lead only: not the dead lead, not the auto-drained successor");
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-bug2", "rn-ui"], "done wakes every live lead (prompted and auto-drained successor), not the dead lead");
+  assert.ok(w.logs().some((t) => /restart-done .* \[woken 2, skipped 1: 1 gone\]/.test(t)), w.logs().join("\n"));
 });
 
 test("a refused launch or a deferred restart aborts the request; it is never fired again", async () => {
