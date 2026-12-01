@@ -488,8 +488,8 @@ function initOriginAndClone(root, { branch = "master" } = {}) {
   const pusher = join(root, "pusher");
   const clone = join(root, "clone");
   execFileSync("git", ["init", "-q", "--bare", `-b`, branch, origin], { windowsHide: true });
-  execFileSync("git", ["clone", "-q", origin, pusher], { windowsHide: true });
-  runGit(["checkout", "-q", "-B", branch], pusher);
+  execFileSync("git", ["init", "-q", `-b`, branch, pusher], { windowsHide: true });
+  runGit(["remote", "add", "origin", origin], pusher);
   writeFileSync(join(pusher, "file.txt"), "v1\n");
   runGit(["add", "file.txt"], pusher);
   runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c1"], pusher);
@@ -612,7 +612,10 @@ test("idea-1376: fetch failure falls back to local default branch and prints a o
     const timedOutGit = (args, cwd, opts) => {
       if (args[0] === "fetch") {
         fetchCalls.push({ args, opts });
-        throw Object.assign(new Error("spawnSync git ETIMEDOUT\nsecond line"), { code: "ETIMEDOUT" });
+        throw Object.assign(
+          new Error("spawnSync git ETIMEDOUT"),
+          { code: "ETIMEDOUT", stderr: "fatal: unable to access 'https://tok:ghp_secret123@example.com/r.git/': timed out\nsecond line" },
+        );
       }
       return defaultGit(args, cwd, opts);
     };
@@ -626,8 +629,14 @@ test("idea-1376: fetch failure falls back to local default branch and prints a o
     assert.equal(WORKTREE_CREATE_FETCH_TIMEOUT_MS, 30_000);
     assert.equal(warnings.length, 1);
     assert.equal(warnings[0].includes("\n"), false);
+    assert.equal(warnings[0].includes("ghp_secret123"), false, "embedded URL credentials must be redacted");
+    assert.ok(warnings[0].includes("https://<redacted>@example.com/r.git/"));
     assert.ok(warnings[0].includes(baseSha.slice(0, 8)));
     assert.ok(warnings[0].includes(cachedOriginSha.slice(0, 8)));
+
+    // Option-injection guards on branch and baseRef.
+    assert.throws(() => createManagedWorktree(clone, "-bad", { env }), /invalid worktree branch/);
+    assert.throws(() => createManagedWorktree(clone, "unit-1376-opt", { env, baseRef: "--detach" }), /invalid worktree baseRef/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

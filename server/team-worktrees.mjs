@@ -428,12 +428,14 @@ export function resolveWorktreeBase(
   const localSha = defaultBranch ? commitOf(`refs/heads/${defaultBranch}`) : commitOf("HEAD");
   const originSha = defaultBranch ? commitOf(`refs/remotes/origin/${defaultBranch}`) : null;
 
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
+
   if (hasOrigin && fetchErr) {
     const firstErr = String(fetchErr?.stderr ?? fetchErr?.message ?? "offline")
       .split(/\r?\n/)
       .map((s) => s.trim())
       .find(Boolean);
-    const why = firstErr ? firstErr.replace(QUOTED_HOST_PATH, "'<path>'") : "offline";
+    const why = firstErr ? firstErr.replace(URL_USERINFO, "$1<redacted>@").replace(QUOTED_HOST_PATH, "'<path>'") : "offline";
     const localLabel = defaultBranch || "HEAD";
     const originLabel = defaultBranch ? `origin/${defaultBranch}` : "origin/HEAD";
     const line = `Warning: git fetch origin failed (${why}); falling back to local ${localLabel} (${shortCommit(localSha)}; ${originLabel} is ${shortCommit(originSha)})`
@@ -477,6 +479,9 @@ export function createManagedWorktree(
     git(["worktree", "add", dest, cleanBranch], repoRoot);
   } else {
     const explicitBase = typeof baseRef === "string" && baseRef.trim() ? baseRef.trim() : null;
+    if (explicitBase && explicitBase.startsWith("-")) {
+      throw new Error(`invalid worktree baseRef: ${JSON.stringify(baseRef)}`);
+    }
     const resolvedBase = explicitBase || resolveWorktreeBase(repoRoot, { git, warn, fetchTimeoutMs }).baseRef;
     git(["worktree", "add", "--no-track", "-b", cleanBranch, dest, resolvedBase], repoRoot);
   }
