@@ -19,6 +19,7 @@ import {
   roleSpawnProfile,
 } from "../server/spawn-route.mjs";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
+import { parseArgs, runAgentVerb } from "../cli/vs.mjs";
 
 const CWD = "/projects/VibeSquad/.worktrees/review-pin-test";
 
@@ -328,5 +329,50 @@ test(
     await callTool(ctx, "spawn_worker", { title: "R3", profile: "Review - Sonnet", labels: { [PROVIDER_PIN_LABEL]: "1" }, prompt: "check" });
     assert.equal(creates[2].labels[PROVIDER_PIN_LABEL], undefined);
     assert.equal(creates[2].env[PROVIDER_PIN_ENV], undefined);
+  }),
+);
+
+test(
+  "idea-1414 (b): vs spawn --provider / --model parse as valued flags and reach the same pin path as MCP spawn_worker",
+  withEnv(async () => {
+    const parsed = parseArgs(["--title", "RevCLI", "--profile", "Review", "--provider", "claude", "--model", "sonnet", "--prompt", "check"]);
+    assert.equal(parsed.provider, "claude");
+    assert.equal(parsed.model, "sonnet");
+    assert.deepEqual(parsed._, []);
+
+    const creates = [];
+    const ctx = createContext({
+      env: {},
+      identity: { agentId: "rn-lead1", token: "tok", role: "lead", team: "vibesquad", lane: "vibesquad" },
+      cwd: CWD,
+      loadProfiles: async () => DEFAULT_PACK_PROFILES,
+      withBackend: async (_opts, fn) =>
+        fn({
+          verifyAgent: async () => ({ id: "rn-lead1", role: "lead", team: "vibesquad", lane: "vibesquad" }),
+          createAgent: async (req) => {
+            creates.push(req);
+            return { agent: { id: `rn-cli${creates.length}`, title: req.config.title, provider: req.config.provider, model: req.config.model, labels: req.labels } };
+          },
+        }),
+    });
+
+    // Role spawn with --provider claude --model sonnet
+    await runAgentVerb("spawn", parsed, ctx);
+    assert.equal(creates[0].config.provider, "claude");
+    assert.equal(creates[0].config.model, "sonnet");
+    assert.equal(creates[0].labels[ROUTE_OVERRIDE_LABEL], "provider=claude model=sonnet");
+
+    // Role spawn with --provider claude only
+    const provOnly = parseArgs(["--title", "RevCLI2", "--profile", "Review", "--provider", "claude", "--prompt", "check"]);
+    await runAgentVerb("spawn", provOnly, ctx);
+    assert.equal(creates[1].config.provider, "claude");
+    assert.equal(creates[1].labels[ROUTE_OVERRIDE_LABEL], "provider=claude");
+
+    // Legacy Review - Sonnet with --provider claude
+    const legacy = parseArgs(["--title", "RevCLI3", "--profile", "Review - Sonnet", "--provider", "claude", "--prompt", "check"]);
+    await runAgentVerb("spawn", legacy, ctx);
+    assert.equal(creates[2].config.provider, "claude");
+    assert.equal(creates[2].labels[PROVIDER_PIN_LABEL], "1");
+    assert.equal(creates[2].env[PROVIDER_PIN_ENV], "1");
   }),
 );
