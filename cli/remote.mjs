@@ -13,7 +13,8 @@ import { ensureTestLockDir, testLockDir } from "./fifo-queue.mjs";
 import * as slotPool from "./slot-pool.mjs";
 
 export const REMOTE_USAGE =
-  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--max-bytes <n>] [--json] -- <cmd>";
+  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
+  "       vs remote <host> --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]";
 
 export const DEFAULT_HOSTS = Object.freeze({
   mediapp: Object.freeze({ sshHost: "devpc", max: 1 }),
@@ -27,7 +28,6 @@ export const MAX_WIN_CMD_LEN = 8100;
 export const SCRATCH_PRUNE_MAX_ENTRIES = 10_000;
 export const SCRATCH_PRUNE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 export const SCRATCH_PRUNE_TIMEOUT_MS = 60_000;
-export const EXIT_GUI_HELD = 64;
 export const EXIT_BUSY = 75;
 export const EXIT_TIMEOUT = 124;
 
@@ -210,6 +210,9 @@ export function parseRemoteArgs(argv) {
     scratch: false,
     status: false,
     gui: false,
+    guiDryRun: false,
+    approveWaitSec: undefined,
+    screenshotSec: 0,
     json: false,
     cmd: "",
   };
@@ -263,6 +266,20 @@ export function parseRemoteArgs(argv) {
       out.status = true;
     } else if (key === "gui" && !hasInlineVal) {
       out.gui = true;
+    } else if (key === "gui-dry-run" && !hasInlineVal) {
+      out.gui = true;
+      out.guiDryRun = true;
+    } else if (key === "approve-wait") {
+      const raw = takeVal();
+      const m = /^\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\s*$/i.exec(String(raw));
+      const n = m ? Number(m[1]) * { s: 1, m: 60, h: 3600 }[(m[2] || "s").toLowerCase()] : NaN;
+      if (!(n > 0)) throw new Error(`--approve-wait must be a duration like 90s or 15m (got "${raw}")`);
+      out.approveWaitSec = n;
+    } else if (key === "screenshot") {
+      const raw = takeVal();
+      const n = Number(raw);
+      if (!String(raw).trim() || !Number.isFinite(n) || n <= 0) throw new Error(`--screenshot must be seconds > 0 (got "${raw}")`);
+      out.screenshotSec = n;
     } else if (key === "json" && !hasInlineVal) {
       out.json = true;
     } else if (key === "timeout") {
@@ -299,9 +316,14 @@ export function parseRemoteArgs(argv) {
   }
   const rest = argv.slice(i);
   if (out.gui) {
+    if (out.status) throw new Error(`--gui cannot be combined with --status. ${REMOTE_USAGE}`);
+    if (out.modeExplicit || out.scratch) throw new Error(`--gui runs a program in the owner's session; --ps, --sh and --scratch do not apply. ${REMOTE_USAGE}`);
+    if (rest.length === 0) throw new Error(`missing <program> after --. ${REMOTE_USAGE}`);
+    out.argv = rest;
     out.cmd = rest.join(" ");
     return out;
   }
+  if (out.approveWaitSec !== undefined || out.screenshotSec) throw new Error(`--approve-wait and --screenshot need --gui. ${REMOTE_USAGE}`);
   if (out.status) {
     if (rest.length > 0 || seenDashDash) {
       throw new Error(`--status does not take a command. ${REMOTE_USAGE}`);
@@ -849,6 +871,7 @@ export async function runRemote(
     retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
     logMetric,
     now = () => Date.now(),
+    guiDeps = {},
   } = {},
 ) {
   if (opts.help) {
@@ -856,8 +879,9 @@ export async function runRemote(
     return 0;
   }
   if (opts.gui) {
-    stderr.write("not available yet (idea-1395 block 4)\n");
-    return EXIT_GUI_HELD;
+    // idea-1395 B4: owner-approved GUI launch (cli/remote-gui.mjs). Loaded lazily: it imports this module.
+    const { runRemoteGui } = await import("./remote-gui.mjs");
+    return runRemoteGui(opts, { spawnFn, env, stdout, stderr, configPath, lockDir, pollMs, logMetric, now, ...guiDeps });
   }
 
   const hostCfg = resolveHost(opts.host, { env, configPath });

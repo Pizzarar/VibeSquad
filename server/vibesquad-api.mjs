@@ -2838,7 +2838,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/remote-gui/poll":
       case "/__vibesquad/remote-gui/consume":
       case "/__vibesquad/remote-gui/cancel":
-        return handleRemoteGui(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 16 * 1024)), appendLog: appendVsLogEntry });
+        return handleRemoteGui(req, res, { caller, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 32 * 1024)), appendLog: appendVsLogEntry });
       case "/__vibesquad/brainstorm-restart":
         return handleBrainstormRestart(req, res, rootDir);
       case "/__vibesquad/lead-handoff":

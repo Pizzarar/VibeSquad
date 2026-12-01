@@ -21,14 +21,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { maskedCmdHead } from "../cli/remote.mjs";
+import { MAX_WIN_CMD_LEN, maskedCmdHead } from "../cli/remote.mjs";
 import { addDecisionAnswerListener, logItemId } from "./decisions.mjs";
 
 export const GUI_APPROVAL_TTL_MS = 30 * 60_000;
 export const GUI_MAX_OPEN_TOTAL = 10;
 export const GUI_MAX_ARGV = 32;
-export const GUI_MAX_ARG_CHARS = 1024;
-export const GUI_MAX_ARGV_CHARS = 4000;
+export const GUI_MAX_ARG_CHARS = MAX_WIN_CMD_LEN;
+export const GUI_MAX_ARGV_CHARS = MAX_WIN_CMD_LEN; // the CLI's 8100 cap on the program line
 export const GUI_MAX_TIMEOUT_SEC = 3600;
 export const GUI_YES = "Yes: launch it once now";
 export const GUI_NO = "No: don't launch";

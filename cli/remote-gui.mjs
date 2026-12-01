@@ -48,15 +48,6 @@ export const GUI_WRAPPER_PATH = fileURLToPath(new URL("../scripts/remote/gui-wra
 const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
 const CLOSED = new Set(["denied", "expired", "cancelled", "voided", "consumed"]);
 
-/** Parses an --approve-wait duration: "90", "90s", "15m", "1h". Returns seconds, or throws. */
-export function parseDurationSec(raw) {
-  const m = /^\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\s*$/i.exec(String(raw ?? ""));
-  if (!m) throw new Error(`--approve-wait must be a duration like 90s, 15m (got "${raw}")`);
-  const n = Number(m[1]) * ({ s: 1, m: 60, h: 3600 }[(m[2] || "s").toLowerCase()]);
-  if (!(n > 0)) throw new Error(`--approve-wait must be > 0 (got "${raw}")`);
-  return n;
-}
-
 /** Quotes one argument for a Windows command line (CommandLineToArgvW rules). */
 export function quoteWinArg(a) {
   const s = String(a ?? "");
