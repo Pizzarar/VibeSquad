@@ -459,3 +459,41 @@ test("G2 r1 M1: at claude >=95% live quota a plain Implement spawn picks the Neo
   const under = await spawnOnce(94);
   assert.deepEqual([under.res.ab.arm, under.res.ab.reason, under.c.config.provider], ["sonnet", "alternation", "antigravity-cli"]);
 });
+
+test("idea-1330 / idea-1439: usageFromLimits treats epoch-0 resetsAt as unknown (bounded by 5h age) and liveQuotaUsage expires cached rows as now advances", () => {
+  const epochRow = {
+    provider: "claude",
+    window: "5h",
+    usedPct: 98,
+    resetsAt: "1970-01-01T00:00:00.000Z",
+    source: "provider",
+    at: iso(NOW - 10 * MIN),
+    checkedAt: iso(NOW - 10 * MIN),
+  };
+  const fresh = usageFromLimits([epochRow], { now: NOW });
+  assert.equal(fresh.length, 1, "epoch-0 is treated as unknown, not immediately expired");
+  assert.equal(fresh[0].windows[0].resetsAt, null, "1970-01-01T00:00:00.000Z never leaks out");
+  assert.equal(isProviderOverQuota("claude", fresh).overQuota, true);
+  assert.deepEqual(usageFromLimits([epochRow], { now: NOW + QUOTA_READING_MAX_AGE_MS }), [], "epoch-0 row expires after 5h max age");
+
+  // Warm rowsCache: file does not change between calls, but advancing `now` past `resetsAt` must expire the window.
+  const home = mkdtempSync(join(tmpdir(), "vs-g2-cache-expire-"));
+  try {
+    mkdirSync(join(home, "runner"), { recursive: true });
+    const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+    const resetAt = t0 + 2 * 3600_000;
+    writeFileSync(
+      join(home, "runner", "limits.jsonl"),
+      JSON.stringify({ at: iso(t0), provider: "claude", window: "5h", usedPct: 100, resetsAt: iso(resetAt), source: "provider" }) + "\n",
+    );
+    const before = liveQuotaUsage({ home, now: t0 + 30 * MIN });
+    assert.equal(before.length, 1);
+    assert.equal(isProviderOverQuota("claude", before).overQuota, true);
+    const after = liveQuotaUsage({ home, now: resetAt + 1000 });
+    assert.deepEqual(after, [], "expired when now advances past resetsAt even with warm rowsCache");
+    // Re-querying an earlier `now` on the same warm cache still sees the row (cache wasn't frozen at a later now).
+    assert.equal(liveQuotaUsage({ home, now: t0 + 60 * MIN }).length, 1);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

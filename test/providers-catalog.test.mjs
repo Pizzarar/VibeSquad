@@ -371,7 +371,7 @@ test('usage: limits from limits.jsonl with burn rate and ETA', () => {
     line({ at: new Date(t0 + 3600_000).toISOString(), usedPct: 30 }) +
     JSON.stringify({ at: t0 + 3600_000, provider: 'claude', window: 'weekly', usedPct: 50, resetsAt: reset, source: 'estimate' }) + '\n' +
     JSON.stringify({ at: t0 + 7200_000, provider: 'claude', window: 'weekly', usedPct: 51, resetsAt: reset, source: 'estimate' }) + '\n');
-  const lim = getUsage({ home, git: () => '' }).limits;
+  const lim = getUsage({ home, git: () => '', now: () => t0 + 3 * 3600_000 }).limits;
   const g = lim.find((l) => l.provider === 'antigravity-cli');
   assert.equal(g.usedPct, 30);
   assert.equal(g.burnPctPerHour, 10);
@@ -382,7 +382,7 @@ test('usage: limits from limits.jsonl with burn rate and ETA', () => {
   assert.equal(c.etaToCap, null);
   // faster burn -> ETA before reset
   fs.appendFileSync(path.join(dir, 'limits.jsonl'), line({ at: t0 + 2 * 3600_000, usedPct: 70 }));
-  const g2 = getUsage({ home, git: () => '' }).limits.find((l) => l.provider === 'antigravity-cli');
+  const g2 = getUsage({ home, git: () => '', now: () => t0 + 3 * 3600_000 }).limits.find((l) => l.provider === 'antigravity-cli');
   assert.equal(g2.burnPctPerHour, 25);
   assert.equal(g2.etaToCap, new Date(t0 + 2 * 3600_000 + 1.2 * 3600_000).toISOString());
 });

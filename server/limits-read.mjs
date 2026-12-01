@@ -22,10 +22,15 @@ const tsMs = (v) => {
   const n = toMs(v);
   return n !== null && !Number.isNaN(new Date(n).getTime()) ? n : null;
 };
+/** Reset ts -> ms, rejecting non-finite, invalid date, or <= 0 (epoch 0 / negative). */
+const resetToMs = (v) => {
+  const n = tsMs(v);
+  return n !== null && n > 0 ? n : null;
+};
 const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
 
 /** Latest sample per provider/window + burn rate (%/h over the last 2h of the current window) + ETA-to-cap. Missing file -> []. */
-export function readLimits(home) {
+export function readLimits(home, { now = Date.now(), includeExpired = false } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return [];
   let text = "";
@@ -42,12 +47,13 @@ export function readLimits(home) {
     const at = toMs(r?.at);
     const used = Number(r?.usedPct);
     if (!r?.provider || !r?.window || at === null || !Number.isFinite(used)) continue;
-    getOrSet(groups, `${r.provider}|${r.window}`, () => []).push({ ...r, atMs: at, used, resetMs: toMs(r.resetsAt) });
+    getOrSet(groups, `${r.provider}|${r.window}`, () => []).push({ ...r, atMs: at, used, resetMs: resetToMs(r.resetsAt) });
   }
   const out = [];
   for (const pts of groups.values()) {
     pts.sort((x, y) => x.atMs - y.atMs);
     const last = pts[pts.length - 1];
+    if (!includeExpired && last.resetMs !== null && last.resetMs <= now) continue;
     // Current window starts after the last usedPct drop or the last change of a known resetsAt (both mean the window rolled over).
     let start = 0;
     for (let i = 1; i < pts.length; i++) {
@@ -116,12 +122,12 @@ export function usageFromLimits(rows, { now = Date.now(), maxAgeMs = QUOTA_READI
     const used = Number(r?.usedPct);
     if (r?.usedPct === null || r?.usedPct === undefined || !Number.isFinite(used)) continue;
     const seenMs = Math.max(tsMs(r.checkedAt) ?? -Infinity, tsMs(r.at) ?? -Infinity);
-    const resetMs = tsMs(r.resetsAt);
+    const resetMs = resetToMs(r.resetsAt);
     if (resetMs !== null && resetMs <= now) continue;
     const windowMs = QUOTA_WINDOW_MS[String(r.window ?? "")] ?? 0;
     const heldToReset = resetMs !== null && windowMs > QUOTA_READING_MAX_AGE_MS && resetMs - now <= windowMs;
     if (!Number.isFinite(seenMs) || now - seenMs > (heldToReset ? Math.max(maxAgeMs, windowMs) : maxAgeMs)) continue;
-    getOrSet(byProvider, provider, () => []).push({ window: String(r.window ?? ""), usedPct: used, resetsAt: r.resetsAt ?? null });
+    getOrSet(byProvider, provider, () => []).push({ window: String(r.window ?? ""), usedPct: used, resetsAt: resetMs === null ? null : new Date(resetMs).toISOString() });
   }
   return [...byProvider].map(([id, windows]) => ({ id, source: "limits.jsonl", windows }));
 }
@@ -150,7 +156,7 @@ export function liveQuotaUsage({ home, now = Date.now(), maxAgeMs = QUOTA_READIN
     else {
       const dir = home || vibesquadHome();
       const key = `${dir}|${fileSig(join(dir, "runner", "limits.jsonl"))}|${fileSig(join(dir, "runner", "limits-checked.json"))}`;
-      if (rowsCache?.key !== key) rowsCache = { key, rows: readLimits(dir) };
+      if (rowsCache?.key !== key) rowsCache = { key, rows: readLimits(dir, { includeExpired: true }) };
       rows = rowsCache.rows;
     }
     return usageFromLimits(rows, { now, maxAgeMs });
