@@ -38,6 +38,27 @@ A `needs-you` flag means an agent is stuck on something only you can decide. Ans
 
 In Normal mode, the **Decision Desk** gives a cross-Squad view of open `needs-you` flags. Project filter pills across the top let you filter by project (projects in asleep folders default off, and your overrides save in local storage). Each card attaches asker context and option definitions extracted from the agent's message so you can decide with full context directly from the feed.
 
+### Project Overview (Normal mode)
+
+Clicking a project's name in the sidebar opens its **Overview** screen (clicking only the chevron beside the name expands or collapses the sidebar list). From any sub-tab, clicking the project name in the top breadcrumb returns to **Overview**.
+
+Across the top of the screen sit three tabs and a **`+ New lane`** button on the right (the same action as **`+ lane`** next to the active project in the sidebar):
+
+- **Overview:** a single lane table for the Squad. **Desk** (RiffBot and Overlord) and **Bugs** sit at the top, followed by feature lanes sorted by urgency (rows waiting on you first, then running lanes, then most recently active).
+- **Idea Inbox (`N`):** parked ideas that you can add to, filter by Squad or lane, or send to a lane.
+- **Standup Feed (`N`):** the Squad's shared log entries, with a box to post a note.
+
+The **Overview** table shows these columns:
+
+- **Lane:** status dot, lane name, `@code` handle for feature lanes, a Crunch override mark (`Crunch on` or `Crunch off`) when a lane differs from the Squad setting, and a **`Needs you · N`** badge whenever an agent in the row is waiting on you (see [Needs You](Needs-You.md)).
+- **Brainstorm:** status of the lane's Buddy (or RiffBot on **Desk**; on **Bugs** this cell shows the Bugs status). Empty roles show `—`.
+- **Lead:** status of the lane's Lead (or Overlord on **Desk**; `—` when none is running).
+- **Workers:** count of active and idle workers (such as `2 live` or `1 live · 3 idle`, or `—` when none are attached).
+- **Last event:** appears automatically when at least one lane has a recent log entry.
+- **Age:** how long ago the row last had activity.
+
+Click **Lane** or **Brainstorm** to open that lane's Buddy (or RiffBot on **Desk**, or **Bugs**), **Lead** to open its Lead (or Overlord on **Desk**), or **Workers** to open the lane's most urgent member (or an active Desk worker).
+
 ## Crunch mode
 
 When you want a Squad to move fast without stopping to ask questions on every step, turn on **Crunch mode**.
