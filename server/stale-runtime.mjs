@@ -38,6 +38,40 @@ export function readBuildStamp(rootDir) {
 }
 
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+/**
+ * Compare a runtime build-stamp against a requested tip (commit sha or branch/ref name).
+ * Returns `{ checked, match, stampCommit, tipCommit }`:
+ * - `checked: false` when there is no stamp commit or `tip` is a ref that cannot be resolved in `stamp.repo`.
+ * - `checked: true, match: false` when the stamped commit differs from the requested tip.
+ */
+export function checkStampAgainstTip(stamp, tip, { git = defaultGit, exists = existsSync } = {}) {
+  const stampCommit = typeof stamp?.commit === "string" && stamp.commit.trim() ? stamp.commit.trim().toLowerCase() : null;
+  const t = String(tip ?? "").trim();
+  if (!stampCommit || !t) return { checked: false, match: true, stampCommit, tipCommit: null };
+  const shasMatch = (a, b) => {
+    const x = a.toLowerCase();
+    const y = b.toLowerCase();
+    if (x === y) return true;
+    return Math.min(x.length, y.length) >= 7 && (x.startsWith(y) || y.startsWith(x));
+  };
+  if (SHORT_OR_FULL_SHA_RE.test(t)) {
+    const tipCommit = t.toLowerCase();
+    return { checked: true, match: shasMatch(tipCommit, stampCommit), stampCommit, tipCommit };
+  }
+  const repo = typeof stamp?.repo === "string" ? stamp.repo : null;
+  if (!repo || !exists(repo)) return { checked: false, match: true, stampCommit, tipCommit: null };
+  let resolved = readRefSha(repo, `refs/heads/${t}`) || readRefSha(repo, `refs/remotes/${t}`) || readRefSha(repo, t);
+  if (!resolved) {
+    try {
+      const out = git(repo, ["rev-parse", "--verify", `${t}^{commit}`]);
+      if (SHORT_OR_FULL_SHA_RE.test(out)) resolved = out.toLowerCase();
+    } catch {}
+  }
+  if (!resolved) return { checked: false, match: true, stampCommit, tipCommit: null };
+  return { checked: true, match: shasMatch(resolved, stampCommit), stampCommit, tipCommit: resolved };
+}
 
 /**
  * Resolve `{gitDir, commonDir}` for a checkout root or a git dir, following a linked worktree's `gitdir:` file and

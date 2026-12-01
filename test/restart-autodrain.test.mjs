@@ -1,6 +1,7 @@
 // idea-402: restart request auto-drain (a lead whose lane the runner holds no work for is drained by the server, never
 // prompted, and not woken by the close notice). idea-604: a lane whose only holders have no shell listed yet (held until
 // their first probe) does not prompt its lead at once. Temp VIBESQUAD_HOME only; fire() and every vs call are fakes.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";

@@ -2,11 +2,11 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { guardIgnoresDirt, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
+import { guardIgnoresDirt, parseSyncArgv, removeTempWorktree, runSync, syncRuntimeDir, syncSkipReason, trackedRuntimeFiles } from "../server/sync-runtime.mjs";
 import { guardHandler } from "../server/safe-handler.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -326,4 +326,272 @@ test("idea-404: a failure while removing stale files rolls back the new files an
   assert.equal(read(runtime, "server/gone2.mjs"), "g2");
   assert.ok(!existsSync(join(runtime, "cli/vs.mjs")), "newly placed files are taken out again");
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base);
+});
+
+test("idea-1406 (Hub4 #2): runSync --tip builds ONLY in a clean worktree under ~/.cache and never touches main checkout HEAD or dirty files", () => {
+  const dir = trackedRepo();
+  put(dir, "docs/note.md", "doc-v1");
+  const oldHead = commitAll(dir, "add doc");
+  // Create a newer commit on origin/master while main checkout stays behind AND dirty.
+  git(dir, "checkout", "-qb", "ahead");
+  put(dir, "server/a.mjs", "a-at-tip");
+  put(dir, "src/app.ts", "export const v = 2;");
+  const tipSha = commitAll(dir, "tip commit");
+  git(dir, "update-ref", "refs/remotes/origin/master", tipSha);
+  git(dir, "checkout", "-q", "master");
+  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead);
+
+  // Leave dirty docs AND dirty server code in the shared main checkout.
+  put(dir, "docs/note.md", "other-lane-dirty-doc");
+  put(dir, "server/a.mjs", "other-lane-dirty-code");
+
+  const { runtime, env } = fakeInstall();
+  const cacheHome = tmp();
+  const envWithCache = { ...env, XDG_CACHE_HOME: cacheHome };
+  const lines = [];
+  let builtDir = null;
+  let builtAt = null;
+  const res = runSync({
+    repoRoot: dir,
+    env: envWithCache,
+    tip: tipSha.slice(0, 8),
+    build: (r) => {
+      builtDir = r;
+      builtAt = git(r, "rev-parse", "HEAD");
+      put(r, "dist/index.html", "built-tip");
+      return { ok: true };
+    },
+    log: (l) => lines.push(l),
+  });
+  assert.equal(res.synced, true, lines.join("\n"));
+  assert.equal(res.commit, tipSha);
+  assert.ok(builtDir && builtDir.startsWith(join(cacheHome, "vibesquad-sync-worktrees")), `expected build under ~/.cache worktree, got ${builtDir}`);
+  assert.notEqual(builtDir, dir, "never builds inside the shared main checkout");
+  assert.equal(builtAt, tipSha, "build ran at the requested tip");
+  assert.ok(!existsSync(builtDir), "temporary worktree under ~/.cache is cleaned up");
+  // Shared main checkout was NEVER checked out, reset, or fast-forwarded, and all dirty files are untouched.
+  assert.equal(git(dir, "rev-parse", "HEAD"), oldHead, "main checkout HEAD never moved");
+  assert.equal(read(dir, "docs/note.md"), "other-lane-dirty-doc", "dirty docs in main checkout untouched");
+  assert.equal(read(dir, "server/a.mjs"), "other-lane-dirty-code", "dirty code in main checkout untouched");
+  // Live runtime received the requested tip's tracked files and built dist.
+  assert.equal(read(runtime, "server/a.mjs"), "a-at-tip");
+  assert.equal(read(runtime, "dist/index.html"), "built-tip");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, tipSha);
+});
+
+test("idea-1406 (Hub4 #3): folded requests build newest tip when earlier tips are ancestors, and refuse when an earlier tip is not an ancestor", () => {
+  const dir = trackedRepo();
+  const base = git(dir, "rev-parse", "HEAD");
+  git(dir, "checkout", "-qb", "linear");
+  put(dir, "server/a.mjs", "a-mid");
+  const mid = commitAll(dir, "mid");
+  put(dir, "server/a.mjs", "a-newest");
+  const newest = commitAll(dir, "newest");
+  git(dir, "update-ref", "refs/remotes/origin/master", newest);
+
+  // A diverged branch off base (not an ancestor of newest).
+  git(dir, "checkout", "-qb", "diverged", base);
+  put(dir, "server/a.mjs", "a-diverged");
+  const diverged = commitAll(dir, "diverged");
+  git(dir, "checkout", "-q", "master");
+
+  const { runtime, env } = fakeInstall();
+  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+  writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: base }));
+
+  // 1) Diverged folded tip `diverged` has no common descendant with `newest` -> refuse loudly, runtime untouched.
+  const refused = runSync({ repoRoot: dir, env: envWithCache, tip: newest, ancestors: [mid, diverged], build: okBuild, log: () => {} });
+  assert.equal(refused.synced, false);
+  assert.match(refused.refused ?? "", /folded tips diverge/);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "old runtime stamp preserved on refusal");
+
+  // 2) Folded tips [base, mid, newest] with newest last -> builds `newest` cleanly.
+  const ok = runSync({ repoRoot: dir, env: envWithCache, tip: newest, ancestors: [base, mid], build: okBuild, log: () => {} });
+  assert.equal(ok.synced, true, ok.refused);
+  assert.equal(ok.commit, newest);
+  assert.equal(read(runtime, "server/a.mjs"), "a-newest");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, newest);
+  assert.equal(git(dir, "rev-parse", "HEAD"), base, "main checkout HEAD still untouched");
+
+  // 3) M2: reverse order (descendant `newest` requested first, ancestor `mid` folded second -> tip=mid, ancestors=[newest]) -> still picks `newest`!
+  const okReverse = runSync({ repoRoot: dir, env: envWithCache, tip: mid, ancestors: [newest, base], build: okBuild, log: () => {} });
+  assert.equal(okReverse.synced, true, okReverse.refused);
+  assert.equal(okReverse.commit, newest, "picks descendant tip regardless of request order");
+  assert.equal(read(runtime, "server/a.mjs"), "a-newest");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, newest);
+});
+
+test("idea-1406: runSync with --tip refuses unknown tip and parseSyncArgv parses --tip and --require-ancestor", () => {
+  const dir = trackedRepo();
+  const { runtime, env } = fakeInstall();
+  const unknown = runSync({ repoRoot: dir, env, tip: "deadbeef1234", build: okBuild, log: () => {} });
+  assert.equal(unknown.synced, false);
+  assert.match(unknown.refused ?? "", /not a known commit/);
+  assert.ok(!existsSync(join(runtime, "build-stamp.json")));
+
+  const parsed = parseSyncArgv(["--tip", "42c0e32d", "--require-ancestor", "1111111", "--require-ancestor=2222222"]);
+  assert.equal(parsed.tip, "42c0e32d");
+  assert.deepEqual(parsed.ancestors, ["1111111", "2222222"]);
+  assert.equal(parseSyncArgv(["--tip=42c0e32d", "--dry-run"]).tip, "42c0e32d");
+  assert.match(parseSyncArgv(["--tip"]).error ?? "", /--tip requires/);
+  assert.match(parseSyncArgv(["--require-ancestor"]).error ?? "", /--require-ancestor requires/);
+  assert.match(parseSyncArgv(["--bogus"]).error ?? "", /unknown flag/);
+});
+
+test("idea-1406 H1: removeTempWorktree detaches node_modules link before removal and skips remove on detach failure", () => {
+  const dir = trackedRepo();
+  const fakeModules = join(dir, "node_modules");
+  mkdirSync(fakeModules, { recursive: true });
+  const sentinel = join(fakeModules, "sentinel.txt");
+  writeFileSync(sentinel, "keep-me");
+  const head = git(dir, "rev-parse", "HEAD");
+
+  // 1) Full runSync --tip links node_modules into the temp worktree; cleanup detaches it and preserves the target.
+  const { env } = fakeInstall();
+  const cacheHome = tmp();
+  const envWithCache = { ...env, XDG_CACHE_HOME: cacheHome };
+  let linkedInWt = false;
+  let builtDir = null;
+  const res = runSync({
+    repoRoot: dir,
+    env: envWithCache,
+    tip: head,
+    build: (r) => {
+      builtDir = r;
+      linkedInWt = lstatSync(join(r, "node_modules")).isSymbolicLink();
+      put(r, "dist/index.html", "built");
+      return { ok: true };
+    },
+    log: () => {},
+  });
+  assert.equal(res.synced, true, res.refused);
+  assert.equal(linkedInWt, true, "temp worktree had a node_modules symlink/junction");
+  assert.ok(!existsSync(builtDir), "temp worktree removed after detaching link");
+  assert.ok(existsSync(sentinel), "main checkout node_modules sentinel still exists after cleanup");
+  assert.equal(readFileSync(sentinel, "utf8"), "keep-me");
+
+  // 2) If detaching fails, removeTempWorktree warns loudly and skips both git worktree remove and rmSync.
+  const wt = join(tmp(), "wt-fail-detach");
+  mkdirSync(wt, { recursive: true });
+  symlinkSync(fakeModules, join(wt, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const warnings = [];
+  let gitCalled = false;
+  const removed = removeTempWorktree(dir, wt, () => { gitCalled = true; }, {
+    log: (l) => warnings.push(l),
+    detach: () => { throw Object.assign(new Error("link still attached"), { code: "ELINK" }); },
+  });
+  assert.equal(removed, false);
+  assert.equal(gitCalled, false, "git worktree remove must be skipped when detach fails");
+  assert.ok(existsSync(wt), "worktree dir must not be rmSync'd when detach fails");
+  assert.ok(warnings.some((w) => /WARNING.*detach/i.test(w)), `expected loud warning, got: ${warnings.join(" | ")}`);
+  assert.equal(readFileSync(sentinel, "utf8"), "keep-me");
+  // Clean up our synthetic symlink before test.after runs rmSync on tmpDirs.
+  rmSync(join(wt, "node_modules"), { force: true });
+});
+
+test("idea-1406 M1: runSync --tip refuses unmerged branch tips and accepts commits on master or origin/master", () => {
+  const dir = trackedRepo();
+  const base = git(dir, "rev-parse", "HEAD");
+  git(dir, "checkout", "-qb", "feature/unmerged");
+  put(dir, "server/a.mjs", "unmerged-code");
+  const unmergedSha = commitAll(dir, "unmerged feature");
+  git(dir, "checkout", "-q", "master");
+
+  const { runtime, env } = fakeInstall();
+  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+  writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: base }));
+
+  // 1) Unmerged branch name and unmerged sha are both refused.
+  const refByName = runSync({ repoRoot: dir, env: envWithCache, tip: "feature/unmerged", build: okBuild, log: () => {} });
+  assert.equal(refByName.synced, false);
+  assert.match(refByName.refused ?? "", /not an ancestor of refs\/remotes\/origin\/master or refs\/heads\/master/);
+  const refBySha = runSync({ repoRoot: dir, env: envWithCache, tip: unmergedSha, build: okBuild, log: () => {} });
+  assert.equal(refBySha.synced, false);
+  assert.match(refBySha.refused ?? "", /not an ancestor of refs\/remotes\/origin\/master or refs\/heads\/master/);
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "runtime untouched on refusal");
+
+  // 2) Once merged to master (or reachable from refs/remotes/origin/master), the sha is accepted.
+  git(dir, "merge", "--ff-only", "feature/unmerged");
+  const okMaster = runSync({ repoRoot: dir, env: envWithCache, tip: unmergedSha, build: okBuild, log: () => {} });
+  assert.equal(okMaster.synced, true, okMaster.refused);
+  assert.equal(okMaster.commit, unmergedSha);
+  assert.equal(read(runtime, "server/a.mjs"), "unmerged-code");
+
+  // 3) Commit on refs/remotes/origin/master while local master lags is also accepted.
+  git(dir, "checkout", "-qb", "ahead-remote");
+  put(dir, "server/a.mjs", "origin-master-code");
+  const originTip = commitAll(dir, "origin master tip");
+  git(dir, "update-ref", "refs/remotes/origin/master", originTip);
+  git(dir, "checkout", "-q", "master");
+  const okOrigin = runSync({ repoRoot: dir, env: envWithCache, tip: originTip, build: okBuild, log: () => {} });
+  assert.equal(okOrigin.synced, true, okOrigin.refused);
+  assert.equal(okOrigin.commit, originTip);
+  assert.equal(read(runtime, "server/a.mjs"), "origin-master-code");
+});
+
+test("idea-1406 L1: tip sync prunes stale tip-* worktrees after detaching links and runs git worktree prune", () => {
+  const dir = trackedRepo();
+  const fakeModules = join(dir, "node_modules");
+  mkdirSync(fakeModules, { recursive: true });
+  const sentinel = join(fakeModules, "sentinel.txt");
+  writeFileSync(sentinel, "keep-me-l1");
+  const head = git(dir, "rev-parse", "HEAD");
+
+  const { env } = fakeInstall();
+  const cacheHome = tmp();
+  const cacheBase = join(cacheHome, "vibesquad-sync-worktrees");
+  mkdirSync(cacheBase, { recursive: true });
+
+  // Simulate a leaked worktree from a SIGKILLed previous sync, complete with a node_modules link.
+  const staleWt = join(cacheBase, "tip-deadbee-99999-leaked");
+  git(dir, "worktree", "add", "--detach", "--force", staleWt, head);
+  symlinkSync(fakeModules, join(staleWt, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const unrelated = join(cacheBase, "keep-unrelated");
+  mkdirSync(unrelated, { recursive: true });
+
+  const res = runSync({
+    repoRoot: dir,
+    env: { ...env, XDG_CACHE_HOME: cacheHome },
+    tip: head,
+    build: okBuild,
+    log: () => {},
+  });
+  assert.equal(res.synced, true, res.refused);
+  assert.ok(!existsSync(staleWt), "stale tip-* worktree was pruned at start of tip sync");
+  assert.ok(existsSync(sentinel), "linked node_modules target preserved when pruning stale worktree");
+  assert.equal(readFileSync(sentinel, "utf8"), "keep-me-l1");
+  assert.ok(existsSync(unrelated), "non-tip-* directory under cacheBase is untouched");
+  const wtList = git(dir, "worktree", "list", "--porcelain");
+  assert.ok(!wtList.includes("tip-deadbee-99999-leaked"), "git worktree metadata pruned");
+});
+
+test("idea-1406 L2: tip sync warns loudly when tip package-lock.json differs from main checkout without refusing", () => {
+  const dir = trackedRepo();
+  put(dir, "package-lock.json", JSON.stringify({ name: "vibesquad", lockfileVersion: 3, packages: { "": { version: "1.0.0" } } }));
+  const base = commitAll(dir, "add lockfile v1");
+
+  git(dir, "checkout", "-qb", "ahead-lock");
+  put(dir, "package-lock.json", JSON.stringify({ name: "vibesquad", lockfileVersion: 3, packages: { "": { version: "2.0.0" } } }));
+  const tipSha = commitAll(dir, "bump lockfile v2");
+  git(dir, "update-ref", "refs/remotes/origin/master", tipSha);
+  git(dir, "checkout", "-q", "master");
+
+  const { env } = fakeInstall();
+  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+
+  // 1) Matching package-lock.json (tip == base) -> no warning.
+  const logsMatch = [];
+  const resMatch = runSync({ repoRoot: dir, env: envWithCache, tip: base, build: okBuild, log: (l) => logsMatch.push(l) });
+  assert.equal(resMatch.synced, true, resMatch.refused);
+  assert.equal(resMatch.warnings, undefined);
+  assert.ok(!logsMatch.some((l) => /package-lock\.json/.test(l)));
+
+  // 2) Different package-lock.json (tip == tipSha, main == base) -> succeeds with loud warning in logs and result.
+  const logsDiff = [];
+  const resDiff = runSync({ repoRoot: dir, env: envWithCache, tip: tipSha, build: okBuild, log: (l) => logsDiff.push(l) });
+  assert.equal(resDiff.synced, true, resDiff.refused);
+  assert.equal(resDiff.commit, tipSha);
+  assert.ok(Array.isArray(resDiff.warnings) && resDiff.warnings.length === 1);
+  assert.match(resDiff.warnings[0], /package-lock\.json .* differs from main checkout/);
+  assert.ok(logsDiff.some((l) => /WARNING:.*package-lock\.json .* differs from main checkout/.test(l)), `expected lockfile warning in logs, got: ${logsDiff.join(" | ")}`);
 });
