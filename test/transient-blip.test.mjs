@@ -10,7 +10,19 @@ test("classifier reuse: transient texts yes, quota/other/empty no", () => {
   assert.equal(isTransientErrorText(EOF_ERR), true);
   assert.equal(isTransientErrorText("dial tcp: no such host"), true);
   assert.equal(isTransientErrorText("read ECONNRESET"), true);
+  for (const m of [
+    "API Error: SSL certificate has expired",
+    "request failed: certificate has expired",
+    "fetch failed (CERT_HAS_EXPIRED)",
+    "curl: (60) SSL certificate problem: self-signed",
+    "Error: unable to verify the first certificate",
+    "write EPROTO 140234:error:14094410:SSL routines",
+    "Post https://api.example.com: net/http: TLS handshake timeout",
+  ]) {
+    assert.equal(isTransientErrorText(m), true, m);
+  }
   assert.equal(isTransientErrorText("429 rate limit"), false);
+  assert.equal(isTransientErrorText("syntax error in EPROTOCOL parser"), false);
   assert.equal(isTransientErrorText("boom"), false);
   assert.equal(isTransientErrorText(""), false);
 });

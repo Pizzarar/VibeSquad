@@ -126,7 +126,13 @@ export function pickModel(want, available = []) {
 }
 
 // A model-API failure relayed by the agent (not our bug, not the task's): worth a short provider cap so failover routes around it.
-export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service unavailable|overloaded|rate.?limit|\b(429|500|502|503|504)\b/i;
+// idea-1410 TLS/cert transient tokens (bounded by existing 10m cap + one-time respawn, no retry loop):
+// - certificate has expired / CERT_HAS_EXPIRED: OpenSSL/Node/Go expired edge/upstream cert errors
+// - SSL certificate: curl/OpenSSL/API client SSL certificate failure prefix
+// - unable to verify the first certificate: Node/OpenSSL incomplete upstream cert chain during rotation
+// - \bEPROTO\b: Node/libuv POSIX TLS/SSL protocol record error (word-bounded to avoid substring hits)
+// - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
+export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service unavailable|overloaded|rate.?limit|\b(429|500|502|503|504)\b|certificate has expired|CERT_HAS_EXPIRED|SSL certificate|unable to verify the first certificate|\bEPROTO\b|TLS handshake/i;
 
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved } = {}) {
   const def = ACP_PROVIDERS[PROVIDER_ALIASES[provider] ?? provider];
