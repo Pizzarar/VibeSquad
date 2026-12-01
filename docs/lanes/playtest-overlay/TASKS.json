@@ -1,13 +1,20 @@
 {
   "laneId": "playtest-overlay",
-  "updatedAt": "2026-11-22T00:34:13.386Z",
+  "updatedAt": "2026-11-25T06:51:13.776Z",
   "units": [
     {
       "id": "pto-owner-playtest-role",
       "goal": "Least-privilege owner-playtest device role (report/thread only) replacing the full-owner token held by the Godot addon (PLAN_V1 accepted risk)",
-      "files": [],
+      "files": [
+        "server/auth.mjs",
+        "server/vibesquad-api.mjs",
+        "src/PairDeviceModal.tsx",
+        "godot/addons/vs_playtest/"
+      ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "branch": "pto-v11-integ",
+      "commit": "ea0aba82"
     },
     {
       "id": "pto-b2b-lows",
@@ -18,7 +25,52 @@
         "docs/lanes/playtest-overlay/README.md"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "branch": "pto-v11-integ",
+      "commit": "ea0aba82"
+    },
+    {
+      "id": "pto-runner-godot-extra",
+      "goal": "Runner godot-runtime MCP extra (runner/adapters/claude.mjs knows only playwright; agents run --strict-mcp-config so they can't see godot-runtime). Use RUNBOOK idea-688 SSH command.",
+      "files": [
+        "runner/adapters/claude.mjs"
+      ],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "pto-gx-runner-godot",
+      "commit": "bd6a0e3c"
+    },
+    {
+      "id": "pto-r1u-modal-test-gap",
+      "goal": "",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "pto-u-modal-gap",
+      "commit": "09b0c65d"
+    },
+    {
+      "id": "pto-t-lows",
+      "goal": "T review L1 (rn-b4d883e5fad2): tester SSE timeline event metadata (seq/type) side-channel reveals intake activity (runner-api.mjs createTesterEventFilter); drop raw timeline events for testers, emit per-device tick on appendTesterThreadLine. L2 fixed 4f52a7ec.",
+      "files": [
+        "server/runner-api.mjs"
+      ],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "pto-t-l1-sse",
+      "commit": "ed30eb61"
+    },
+    {
+      "id": "pto-tester-sse-cap",
+      "goal": "L1 review low (rn-630d32bc8390): cap onTesterThreadLine listeners per deviceId and concurrent tester SSE streams per device (server/tester-thread.mjs, runner-api.mjs streamEvents)",
+      "files": [
+        "server/tester-thread.mjs",
+        "server/runner-api.mjs"
+      ],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "pto-sse-cap",
+      "commit": "7c634b27"
     }
   ]
 }
