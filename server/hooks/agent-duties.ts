@@ -55,14 +55,19 @@ import { normalizeStakes, resolveStakesRoute } from "../stakes-ladder.mjs";
 import { AGY_CLAUDE_FAMILY, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
+  ALLOW_MAIN_CHECKOUT_ENV,
+  ALLOW_MAIN_CHECKOUT_LABEL,
   PROVIDER_PIN_ENV,
   PROVIDER_PIN_LABEL,
   ROUTE_OVERRIDE_ENV,
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
   cappedFamilies,
+  formatMainCheckoutWriterRefusal,
+  hasMainCheckoutOptOut,
   isForeignModel,
   isReviewRole,
+  isWriterRole,
   legacyDeepSeekReroute,
   legacyRouteMeta,
   legacyShadowMismatch,
@@ -89,7 +94,7 @@ import {
   readJsonFileWithBom,
 } from "../user-settings.mjs";
 import { LESSONS_BEGIN, LESSONS_END, readLessons } from "../lessons.mjs";
-import { gitDirsFs, readHeadFs, resolveRefsFs } from "../git-refs-fs.mjs";
+import { gitCheckoutKind, gitDirsFs, readHeadFs, resolveRefsFs } from "../git-refs-fs.mjs";
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 /** idea-419: stands in for forwarded text when the host-path redactor throws (never forward raw). */
@@ -2572,6 +2577,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         const role = explicitRole || matchedProfile?.role || titleRole || "worker";
+
+        // idea-1331: refuse writer worker spawns whose cwd resolves to a git main checkout (gitDir == commonDir),
+        // before the worker spends a full turn only to have runner/git-guard.mjs block its commit.
+        const writerTarget = requestedProfileName || (matchedProfile as any)?.roleKey || matchedProfile?.name || "";
+        if (
+          explicitRole !== "lead" &&
+          explicitRole !== "brainstorm" &&
+          titleRole !== "lead" &&
+          titleRole !== "brainstorm" &&
+          !isDigestAgent(reqLabels) &&
+          !hasMainCheckoutOptOut(reqLabels, env) &&
+          writerTarget &&
+          isWriterRole(writerTarget, { roles: liveRoles(loadStoredProfiles()) })
+        ) {
+          const ck = await gitCheckoutKind(cwd, {
+            git: (dir, gitArgs) =>
+              gitExecOffLoop(dir, gitArgs, deps.gitSpawnTimeoutMs ?? 4000).then(
+                (r) => (r.ok ? String(r.out ?? "") : null),
+                () => null,
+              ),
+          });
+          if (ck.kind === "main-checkout") {
+            throw Object.assign(
+              new Error(formatMainCheckoutWriterRefusal(requestedProfileName || matchedProfile?.name || writerTarget, ck.repoRoot)),
+              { spawnRefused: true, code: "MAIN_CHECKOUT_WRITER", status: 400 },
+            );
+          }
+        }
 
         if (!matchedProfile && (reqLabels.team || reqLabels.lane || reqLabels.role)) {
           log(

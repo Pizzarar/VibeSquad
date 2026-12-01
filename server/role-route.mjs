@@ -310,6 +310,39 @@ export function isReviewRole(nameOrKey, opts) {
   return REVIEW_ROLES.has(k);
 }
 
+/** idea-1331: worker roles that commit code/assets and must run in a linked worktree, never a repo's shared main checkout. */
+export const WRITER_ROLES = Object.freeze(new Set(["implement", "work-order", "art-painter"]));
+export const ALLOW_MAIN_CHECKOUT_LABEL = "vs.allow-main-checkout";
+export const ALLOW_MAIN_CHECKOUT_ENV = "VS_ALLOW_MAIN_CHECKOUT";
+
+export function isWriterRole(nameOrKey, opts) {
+  const k = lookupRole(nameOrKey, opts)?.key ?? roleKey(nameOrKey);
+  if (WRITER_ROLES.has(k)) return true;
+  const prefix = String(nameOrKey ?? "").split(/\s+-\s+/, 1)[0];
+  return Boolean(prefix && prefix !== nameOrKey && WRITER_ROLES.has(roleKey(prefix)));
+}
+
+export function hasMainCheckoutOptOut(labels, env) {
+  const v = String(
+    labels?.[ALLOW_MAIN_CHECKOUT_LABEL] ??
+      labels?.["allow-main-checkout"] ??
+      env?.[ALLOW_MAIN_CHECKOUT_ENV] ??
+      "",
+  )
+    .trim()
+    .toLowerCase();
+  return v === "1" || v === "true";
+}
+
+export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
+  const who = String(roleLabel || "writer").trim();
+  return (
+    `refused ${who} spawn in main checkout (${repoRoot}): writer workers cannot commit in a repo's shared main checkout ` +
+    `(git-guard blocks git writes there, R17). Run \`vs worktree create <unit>\` and pass that linked worktree path as \`cwd\` ` +
+    `(or set label \`${ALLOW_MAIN_CHECKOUT_LABEL}=1\` only if this worker will not run git writes).`
+  );
+}
+
 const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**

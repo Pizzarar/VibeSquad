@@ -97,6 +97,92 @@ export async function gitDirsFs(cwd) {
   }
 }
 
+async function sameResolvedPath(a, b) {
+  const norm = (p) => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
+  if (norm(a) === norm(b)) return true;
+  try {
+    const [ra, rb] = await Promise.all([fsp.realpath(a), fsp.realpath(b)]);
+    return norm(ra) === norm(rb);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * idea-1331: classify `cwd` as a git main checkout (`gitDir == commonDir`), a linked worktree (`gitDir != commonDir`),
+ * or non-git. Walks ancestors via async fs first (zero child processes for standard checkouts, linked worktrees, and
+ * non-git folders) and falls back to `opts.git(dir, ["rev-parse", "--git-dir", "--git-common-dir"])` when a `.git`
+ * entry exists on disk that could not be parsed directly.
+ */
+export async function gitCheckoutKind(cwd, { git } = {}) {
+  const raw = typeof cwd === "string" ? cwd.trim() : "";
+  if (!raw) return { kind: "non-git" };
+  let dir = path.resolve(raw);
+  let foundAt = null;
+  for (let i = 0; i < 64; i++) {
+    const dotGit = path.join(dir, ".git");
+    let st = null;
+    try {
+      st = await fsp.stat(dotGit);
+    } catch (e) {
+      if (!MISSING.has(e?.code)) {
+        foundAt = dir;
+        break;
+      }
+    }
+    if (st) {
+      foundAt = dir;
+      const parsed = await unsureToNull(async () => {
+        let gitDir = null;
+        if (st.isDirectory()) {
+          gitDir = dotGit;
+        } else if (st.isFile()) {
+          const m = /^gitdir:\s*(.+?)\s*$/m.exec((await readIfPresent(dotGit)) ?? "");
+          if (m) gitDir = path.resolve(dir, m[1]);
+        }
+        if (!gitDir) return null;
+        if (!(await present(path.join(gitDir, "HEAD")))) return null;
+        const commonRaw = await readIfPresent(path.join(gitDir, "commondir"));
+        const commonTrim = commonRaw?.trim();
+        if (commonRaw !== undefined && !commonTrim) return null;
+        const commonDir = commonTrim ? path.resolve(gitDir, commonTrim) : gitDir;
+        const isMain = await sameResolvedPath(gitDir, commonDir);
+        const repoRoot = isMain
+          ? dir
+          : path.basename(commonDir).toLowerCase() === ".git"
+            ? path.dirname(commonDir)
+            : commonDir;
+        return isMain
+          ? { kind: "main-checkout", repoRoot, gitDir, commonDir }
+          : { kind: "worktree", repoRoot, worktreeRoot: dir, gitDir, commonDir };
+      });
+      if (parsed) return parsed;
+      break;
+    }
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  if (foundAt && typeof git === "function") {
+    try {
+      const out = await git(foundAt, ["rev-parse", "--git-dir", "--git-common-dir"]);
+      const lines = typeof out === "string" ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+      if (lines.length >= 2) {
+        const gitDir = path.resolve(foundAt, lines[0]);
+        const commonDir = path.resolve(foundAt, lines[1]);
+        const isMain = await sameResolvedPath(gitDir, commonDir);
+        const repoRoot = path.basename(commonDir).toLowerCase() === ".git" ? path.dirname(commonDir) : commonDir;
+        return isMain
+          ? { kind: "main-checkout", repoRoot, gitDir, commonDir }
+          : { kind: "worktree", repoRoot, worktreeRoot: foundAt, gitDir, commonDir };
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  return { kind: "non-git" };
+}
+
 /** HEAD of a worktree: { branch } (short name) when symbolic, { sha } when detached, or null when unsure. */
 export async function readHeadFs(dirs) {
   if (!dirs) return null;

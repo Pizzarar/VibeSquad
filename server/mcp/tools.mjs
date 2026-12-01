@@ -18,7 +18,8 @@ import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
-import { isReviewRole, lookupRole } from "../role-route.mjs";
+import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
+import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS } from "../art-duet.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
@@ -580,12 +581,38 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // R2: every spawn names its model (not only arm picks); the spawn hook re-syncs it to the final model after failover /
   // the stakes ladder, or drops it when the provider's own default runs.
   if (model) labels[MODEL_LABEL] = model;
+  const spawnCwd = clean(args.cwd) || ctx.cwd;
+  const allowMainCheckout = hasMainCheckoutOptOut(labels, ctx.env);
+  const writerTarget = profileName || profile?.roleKey || profile?.name || labels.profile || "";
+  if (!asLead && !allowMainCheckout && writerTarget && isWriterRole(writerTarget)) {
+    const ck = await gitCheckoutKind(spawnCwd, {
+      git: async (dir, gitArgs) => {
+        const { gitExecOffLoop } = await import("../git-spawn.mjs");
+        const r = await gitExecOffLoop(dir, gitArgs, 4000);
+        return r.ok ? r.out : null;
+      },
+    });
+    if (ck.kind === "main-checkout") {
+      throw Object.assign(
+        new Error(formatMainCheckoutWriterRefusal(profile?.name || profileName || writerTarget, ck.repoRoot)),
+        { spawnRefused: true, code: "MAIN_CHECKOUT_WRITER", status: 400 },
+      );
+    }
+  }
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
-  const env = { VS_ROLE: role, ...(labels.profile ? { VS_PROFILE: labels.profile } : {}), ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}), ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}), ...(labels.lane ? { VS_LANE: labels.lane } : {}), ...(labels.team ? { VS_TEAM: labels.team } : {}) };
+  const env = {
+    VS_ROLE: role,
+    ...(labels.profile ? { VS_PROFILE: labels.profile } : {}),
+    ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}),
+    ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}),
+    ...(allowMainCheckout ? { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } : {}),
+    ...(labels.lane ? { VS_LANE: labels.lane } : {}),
+    ...(labels.team ? { VS_TEAM: labels.team } : {}),
+  };
   const created = await ctx.withBackend({ lane: labels.lane, requireRunner: true }, (b) =>
     b.createAgent({
       config: {
-        provider, model, cwd: clean(args.cwd) || ctx.cwd, title,
+        provider, model, cwd: spawnCwd, title,
         ...(modeId ? { modeId } : {}),
         ...(thinkingOptionId ? { thinkingOptionId } : {}),
         ...(spawn.systemPrompt ? { systemPrompt: spawn.systemPrompt } : {}),

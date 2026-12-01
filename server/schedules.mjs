@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { findAuditLane, isTeamAsleep, readTeamsConfig } from "./identity.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
+import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL } from "./role-route.mjs";
 import crypto from "node:crypto";
 
 export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
@@ -211,14 +212,17 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       // Same identity the Paseo agent.created hook derives: team/lane from the cwd, role worker.
       let where = null;
       try { where = (await resolveIdentity?.(tg.config.cwd)) ?? null; } catch {}
+      const isSeededAudit = String(s.seed ?? "").startsWith("audit:");
       const agent = await backend.createAgent({
         config: { ...tg.config },
         initialPrompt: s.prompt,
+        ...(isSeededAudit ? { env: { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } } : {}),
         labels: {
           schedule: s.id,
           ...(s.name ? { scheduleName: s.name } : {}),
           role: "worker",
           ...(s.profile ? { profile: s.profile } : {}),
+          ...(isSeededAudit ? { [ALLOW_MAIN_CHECKOUT_LABEL]: "1" } : {}),
           ...((s.team ?? where?.team) ? { team: s.team ?? where.team } : {}),
           ...((s.lane ?? where?.lane) ? { lane: s.lane ?? where.lane } : {}),
         },
