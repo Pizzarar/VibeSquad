@@ -186,7 +186,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           switch (u.sessionUpdate) {
             case 'agent_message_chunk': if (u.content?.type === 'text') emit('output', { text: u.content.text }); break;
             case 'agent_thought_chunk': if (u.content?.type === 'text') emit('thought', { text: u.content.text }); break;
-            case 'tool_call': emit('tool', { phase: 'call', id: u.toolCallId, name: u.title, kind: u.kind }); break;
+            case 'tool_call': {
+              const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
+              const command = typeof rawCmd === 'string' && rawCmd.trim() ? rawCmd.slice(0, 512) : undefined;
+              emit('tool', { phase: 'call', id: u.toolCallId, name: u.title, kind: u.kind, ...(command ? { command } : {}) });
+              break;
+            }
             case 'usage_update':
               // K2b: during a /compact turn the reading is the summarizer call (agy: above the pre-compact size), never the new context.
               if (Number.isFinite(u.used) && compacting) compactHeld = u;

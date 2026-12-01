@@ -3,15 +3,18 @@
 // the direct child; (2) before held is reported or used it is checked against reality (a held entry whose shells are all
 // dead is dropped at once, not after the next poll); (3) the restart drain guard cross-checks a lead's 'drained restart'
 // self-report against the runner's held list instead of taking it as truth.
+import "./setup/hermetic.mjs";
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Runner } from '../runner/runner.mjs';
+import { Runner, isCriticalDrainCommand, criticalToolCommand } from '../runner/runner.mjs';
 import { killPidTree } from '../runner/spawn.mjs';
-import { createServer as createRunnerServer } from '../runner/server.mjs';
+import { createServer as createRunnerServer, writeDiscovery } from '../runner/server.mjs';
 import { drainGuard, drainGuardMessage } from '../server/restart-coord.mjs';
+import { restartRuntime } from '../scripts/restart-runtime.mjs';
 
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -284,4 +287,146 @@ test('vs restart passes the runner held list to the drain guard', async () => {
     assert.equal(await run(async () => ({ ids: [], work: {} })), 0, 'nothing held: proceeds');
     assert.equal(await run(async () => null), 0, 'runner unreachable: the old self-report rule (both drained)');
   } finally { process.stdout.write = orig; }
+});
+
+// ---- idea-1408: in-flight git push / PR create / merge / pre-push gate defers at wait deadline -----------------------
+
+test('idea-1408: isCriticalDrainCommand / criticalToolCommand match push, PR, merge and pre-push gates, not normal tools', () => {
+  for (const cmd of [
+    'git push origin bug-1408',
+    'git -C /repo push -u origin feat',
+    'cd /repo && git push --force-with-lease',
+    'git merge --no-ff feat',
+    'gh pr create --title "fix" --body "ok"',
+    'gh -R org/repo pr merge 42 --squash',
+    'npm test -- --queue',
+    'pnpm run test',
+    'npx tsc --noEmit -p tsconfig.server.json',
+    'env FOO=1 node --test test/drain-held-truth.test.mjs',
+    'pytest tests/',
+    'cargo test',
+    'go test ./...',
+  ]) {
+    assert.equal(isCriticalDrainCommand(cmd), true, `should match: ${cmd}`);
+    assert.ok(criticalToolCommand({ phase: 'call', name: 'Bash', input: { command: cmd } }), `Bash should match: ${cmd}`);
+  }
+  for (const cmd of [
+    '',
+    'git status',
+    'git diff --stat',
+    'git log --grep="git push"',
+    'echo "git push origin main"',
+    'grep -n "npm test" README.md',
+    'ls -la',
+  ]) {
+    assert.equal(isCriticalDrainCommand(cmd), false, `should NOT match: ${cmd}`);
+    assert.equal(criticalToolCommand({ phase: 'call', name: 'Bash', input: { command: cmd } }), null, `Bash should NOT match: ${cmd}`);
+  }
+  // Non-shell tools (Edit/Write) whose body mentions "git push" must never trigger a hold.
+  assert.equal(criticalToolCommand({ phase: 'call', name: 'Edit', input: { file_path: 'a.md', new_string: 'git push origin main' } }), null);
+  // ACP execute tool: both explicit `command` (from rawInput) and `name` (title) work.
+  assert.equal(criticalToolCommand({ phase: 'call', kind: 'execute', name: 'Push branch', command: 'git push origin feat' }), 'git push origin feat');
+  assert.equal(criticalToolCommand({ phase: 'call', kind: 'execute', name: 'git push origin feat' }), 'git push origin feat');
+  assert.equal(criticalToolCommand({ phase: 'call', kind: 'edit', name: 'git push origin feat' }), null);
+});
+
+async function startRealRunnerForRestart(opts = {}) {
+  const home = tmp();
+  const h = harness({ dir: path.join(home, 'agents'), ...opts });
+  const token = 'drain-push-tok';
+  let shutdowns = 0;
+  const srv = createRunnerServer(h.runner, { token, hash: 'h1408', onShutdown: () => { shutdowns += 1; } });
+  const port = await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+  writeDiscovery(home, { port, pid: process.pid, token, startedAt: Date.now() });
+  const serverStub = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true })); });
+  const serverPort = await new Promise((r) => serverStub.listen(0, '127.0.0.1', () => r(serverStub.address().port)));
+  const configDir = tmp();
+  const outDir = tmp();
+  const runtimeDir = tmp();
+  let t = Date.now();
+  const runRestart = (extra = {}) => restartRuntime(
+    { home, configDir, outDir, runtimeDir, port: serverPort, wait: true, waitTimeoutSec: 0.05, stopTimeoutSec: 1, bootTimeoutSec: 1, resume: false, force: false, ...extra },
+    {
+      now: () => t,
+      sleep: async (ms) => { t += Math.max(ms, 60); },
+      pidAlive: () => true,
+      procInfo: (pid) => ({ pid, ppid: 1, cmd: pid === 99999 ? 'node server/serve.mjs' : 'node runner/server.mjs' }),
+      listenerPid: () => 99999,
+      killTree: () => {},
+      spawnDetached: () => 88888,
+      coord: () => import('../server/restart-coord.mjs'),
+    },
+    { VIBESQUAD_HOME: outDir },
+    () => {},
+  );
+  const cleanup = async () => {
+    h.runner.shutdown();
+    await new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+    await new Promise((r) => { serverStub.closeAllConnections?.(); serverStub.close(() => r()); });
+  };
+  return { h, getShutdowns: () => shutdowns, runRestart, cleanup };
+}
+
+test('idea-1408: a mid-push turn at the wait deadline defers rather than cuts; clearing the tool releases the hold', async () => {
+  const env = await startRealRunnerForRestart();
+  try {
+    const id = env.h.create();
+    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-push', name: 'Bash', input: { command: 'git push origin bug-1408' } });
+    assert.deepEqual(env.h.runner.heldIds(), [id]);
+    const hw = env.h.runner.heldWork();
+    assert.equal(hw[id].length, 1);
+    assert.match(hw[id][0].cmd, /git push origin bug-1408/);
+
+    const r = await env.runRestart();
+    assert.equal(r.ok, false);
+    assert.ok(r.deferred, 'mid-push turn must defer at the wait deadline');
+    assert.deepEqual(r.deferred.heldAgents, [id]);
+    assert.match(r.deferred.heldWork[id][0].cmd, /git push origin bug-1408/);
+    assert.deepEqual(r.cutAgents, [], 'mid-push turn must never be cut');
+    assert.equal(env.getShutdowns(), 0, 'runner /shutdown must not be called on deferral');
+
+    // Once the push tool finishes, the hold clears even while the turn is still running.
+    env.h.ems.get(id)('tool', { phase: 'result', id: 'tc-push' });
+    assert.deepEqual(env.h.runner.heldIds(), []);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('idea-1408: a normal running turn is still cut at the wait deadline as before', async () => {
+  const env = await startRealRunnerForRestart();
+  try {
+    const id = env.h.create();
+    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-stat', name: 'Bash', input: { command: 'git status' } });
+    assert.deepEqual(env.h.runner.heldIds(), []);
+
+    const r = await env.runRestart();
+    assert.equal(r.deferred, undefined, 'normal running turn must not defer');
+    assert.equal(r.cutAgents.length, 1, 'normal running turn is recorded in cutAgents');
+    assert.equal(r.cutAgents[0].id, id);
+    assert.equal(env.getShutdowns(), 1, 'runner /shutdown is called to cut the normal turn');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('idea-1408: the critical-tool defer is bounded (criticalToolHoldMaxMs expires a hung tool; --kill-background overrides)', async () => {
+  const env = await startRealRunnerForRestart({ criticalToolHoldMaxMs: 40 });
+  try {
+    const id = env.h.create();
+    env.h.ems.get(id)('tool', { phase: 'call', id: 'tc-hung', name: 'Bash', input: { command: 'gh pr create --title "x"' } });
+    assert.deepEqual(env.h.runner.heldIds(), [id]);
+
+    // Before expiry: --kill-background still overrides the hold as for background work.
+    const forced = await env.runRestart({ killBackground: true });
+    assert.equal(forced.deferred, undefined);
+    assert.deepEqual(forced.killedBackground, [id]);
+    assert.equal(env.getShutdowns(), 1);
+
+    // After criticalToolHoldMaxMs elapses, the hung tool call is no longer held (no infinite hold).
+    await tick(60);
+    assert.deepEqual(env.h.runner.heldIds(), [], 'expired critical tool call no longer holds restarts');
+  } finally {
+    await env.cleanup();
+  }
 });
