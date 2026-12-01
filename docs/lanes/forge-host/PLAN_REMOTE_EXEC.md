@@ -28,13 +28,12 @@ One forge-side command that agents call instead of hand-rolled `ssh devpc` + `po
   - Never print resolved configs (lesson from the PAT leak).
 - idea-761: closed 11-30 (3472aa78). Archived by Buddy.
 
-## Open (owner)
-- G gate. Should a `--gui` launch (a window on the owner's screen):
-  - (1) always run,
-  - (2) ask first with a needs-you yes/no card (Buddy lean), or
-  - (3) run only when the owner is idle or locked?
+## G gate (decided 12-01, crunch auto on Buddy lean)
+A `--gui` launch asks first with a yes/no card.
 
-  Block 4 waits on this answer. Blocks 1-3 do not need it.
+- **Normal path:** `vs remote --gui` posts a needs-you yes/no card ("launch <exe> on your screen for <timeout>s? from <agent>"). It waits up to `--approve-wait` (default 15 min) for a yes and exits 77 "not approved" on no or on timeout.
+- **Wait primitive:** if the card answer cannot be read or awaited today, For3 picks the smallest root-cause primitive. Otherwise the workaround is an owner-run `vs remote mediapp --gui-allow <dur>` time window. Name the follow-up task that replaces it.
+- **Who can post the card:** workers cannot log needs-you (a schedule worker can). Route the card through the server, not the caller's role.
 
 ## Plan
 | Block | Touches | Clashes with | Kind |

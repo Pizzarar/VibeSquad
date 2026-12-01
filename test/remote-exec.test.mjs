@@ -6,7 +6,6 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import {
   EXIT_BUSY,
-  EXIT_GUI_HELD,
   EXIT_TIMEOUT,
   MAX_WIN_CMD_LEN,
   SCRATCH_PRUNE_INTERVAL_MS,
@@ -283,11 +282,18 @@ describe("output cap and secret masking", () => {
 });
 
 describe("runRemote (Block 1)", () => {
-  test("--gui prints held message and exits 64", async () => {
+  test("--gui without an agent identity refuses before any ssh or card (B4; full flow in test/remote-gui.test.mjs)", async () => {
     const stderr = makeWriter();
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--gui", "--", "notepad.exe"]), { stderr });
-    assert.equal(code, EXIT_GUI_HELD);
-    assert.match(stderr.text, /not available yet \(idea-1395 block 4\)/);
+    let spawned = 0;
+    const code = await runRemote(parseRemoteArgs(["mediapp", "--gui", "--", "notepad.exe"]), {
+      stderr,
+      env: { PATH: process.env.PATH },
+      spawnFn: () => { spawned++; return makeFakeChild(); },
+      guiDeps: { guiApi: { post: async () => { throw new Error("must not post"); } } },
+    });
+    assert.equal(code, 1);
+    assert.equal(spawned, 0);
+    assert.match(stderr.text, /needs an agent identity/);
   });
 
   test("PS mode encodes command, strips CLIXML/PQ warnings, propagates exit code, and logs metric", async () => {

@@ -697,6 +697,120 @@ test("K2a compactLanding: steered / direct / gone from the runner log", () => {
   assert.equal(compactLanding([]), "direct");
 });
 
+test("F1 C4 compactLanding: detects buffered Turn 2 behind idle (with or without session) and keeps normal/finished turns direct", () => {
+  // Normal idle turn: input(A) -> status(running) -> turn_done(A) -> status(idle) -> input(/compact)
+  const normalIdle = [
+    ev("input", { text: "turn A" }),
+    ev("status", { status: "running" }),
+    ev("usage", { inputTokens: 1000, outputTokens: 200 }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("input", { text: "/compact x" }),
+    ev("status", { status: "running" }),
+  ];
+  assert.equal(compactLanding(normalIdle), "direct");
+
+  // C4 race without session: input(A) -> status(running) -> input(B) -> turn_done(A) -> status(idle) -> input(/compact)
+  const c4NoSession = [
+    ev("input", { text: "turn A" }),
+    ev("status", { status: "running" }),
+    ev("input", { text: "steered turn B" }),
+    ev("usage", { inputTokens: 1000, outputTokens: 200 }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("input", { text: "/compact x" }),
+    ev("status", { status: "running" }),
+  ];
+  assert.equal(compactLanding(c4NoSession), "steered");
+
+  // C4 race without session, steered input right before status(idle) (and with running after steered input)
+  const c4SteerAfterRunning = [
+    ev("input", { text: "turn A" }),
+    ev("status", { status: "running" }),
+    ev("input", { text: "steered turn B" }),
+    ev("status", { status: "running" }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("input", { text: "/compact x" }),
+  ];
+  assert.equal(compactLanding(c4SteerAfterRunning), "steered");
+
+  // C4 race with session: ... -> status(idle) -> session -> input(/compact)
+  const c4WithSession = [
+    ev("input", { text: "turn A" }),
+    ev("status", { status: "running" }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("session", { sessionId: "s1" }),
+    ev("input", { text: "/compact x" }),
+    ev("status", { status: "running" }),
+  ];
+  assert.equal(compactLanding(c4WithSession), "steered");
+
+  // Buffered Turn 2 already finished before /compact: ... -> turn_done(A) -> status(idle) -> session -> turn_done(B) -> status(idle) -> input(/compact)
+  const turn2Finished = [
+    ev("input", { text: "turn A" }),
+    ev("status", { status: "running" }),
+    ev("input", { text: "steered turn B" }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("session", { sessionId: "s1" }),
+    ev("turn_done", { costUsd: 0.02 }),
+    ev("status", { status: "idle" }),
+    ev("input", { text: "/compact x" }),
+    ev("status", { status: "running" }),
+  ];
+  assert.equal(compactLanding(turn2Finished), "direct");
+});
+
+test("F1 C4 regression: steered turn -> idle -> session -> /compact -> turn_done(no-boundary) waits in awaitLate and does not double-compact", async () => {
+  const a = K("rn-c4-session");
+  const c4LogWithSession = () => [
+    ev("input", { text: "turn 1" }),
+    ev("status", { status: "running" }),
+    ev("input", { text: "steered message for turn 2" }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("session", { sessionId: "sess-1" }),
+    ev("input", { text: "/compact x" }),
+    ev("status", { status: "running" }),
+    ev("turn_done", { costUsd: 0.02 }),
+    ev("status", { status: "idle" }),
+  ];
+  const { c, sends } = scripted(a, {
+    onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; },
+    events: c4LogWithSession,
+    opts: { lateBoundaryMs: 1_000 },
+  });
+  const res = await c.run(a, { focus: "x", cap: 200_000 });
+  assert.equal(res.outcome, "ok");
+  assert.equal(res.attempts, 1);
+  assert.equal(sends.length, 1);
+
+  // Same C4 race when `session` was not yet logged before `/compact` arrived.
+  const b = K("rn-c4-nosession");
+  const c4LogNoSession = () => [
+    ev("input", { text: "turn 1" }),
+    ev("status", { status: "running" }),
+    ev("input", { text: "steered message for turn 2" }),
+    ev("turn_done", { costUsd: 0.01 }),
+    ev("status", { status: "idle" }),
+    ev("input", { text: "/compact x" }),
+    ev("status", { status: "running" }),
+    ev("turn_done", { costUsd: 0.02 }),
+    ev("status", { status: "idle" }),
+  ];
+  const s2 = scripted(b, {
+    onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; },
+    events: c4LogNoSession,
+    opts: { lateBoundaryMs: 1_000 },
+  });
+  const res2 = await s2.c.run(b, { focus: "x", cap: 200_000 });
+  assert.equal(res2.outcome, "ok");
+  assert.equal(res2.attempts, 1);
+  assert.equal(s2.sends.length, 1);
+});
+
 test("K2a: a failed send -> failed reason=send, label written once, no retry", async () => {
   const a = K("rn-send");
   const listeners = new Set();

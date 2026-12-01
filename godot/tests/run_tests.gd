@@ -116,6 +116,7 @@ func _initialize() -> void:
 	_test_pinned_state_single_read()
 	await _test_role_warning()
 	await _test_hotkeys()
+	await _test_sample_coins_label()
 	print("---- vs_playtest tests: %d passed, %d failed" % [_pass, _fail])
 	quit(_fail)
 
@@ -1439,3 +1440,39 @@ func _test_hotkeys() -> void:
 	ov.queue_free()
 	ProjectSettings.set_setting("vs_playtest/hotkey_dock", saved_dock)
 	ProjectSettings.set_setting("vs_playtest/hotkey_bug", saved_bug)
+
+
+func _test_sample_coins_label() -> void:
+	var scene: PackedScene = load("res://sample/main.tscn")
+	# (1) addon disabled / absent: label still shows Coins: 0
+	var disabled_main: Control = scene.instantiate()
+	root.add_child(disabled_main)
+	await process_frame
+	check(disabled_main.get_node("Coins").text == "Coins: 0", "sample coins: disabled addon shows Coins: 0")
+	disabled_main.queue_free()
+	await process_frame
+	# (2) addon enabled: add_coins cheat updates the Coins label
+	var existing_vsp: Node = root.get_node_or_null("VSPlaytest")
+	if existing_vsp != null:
+		existing_vsp.name = "_VSPlaytest_saved"
+	var vsp: Node = AutoloadScript.new()
+	vsp.name = "VSPlaytest"
+	vsp.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	root.add_child(vsp)
+	await process_frame
+	var main: Control = scene.instantiate()
+	root.add_child(main)
+	await process_frame
+	var label: Label = main.get_node("Coins")
+	check(label.text == "Coins: 0", "sample coins: initial label is Coins: 0")
+	var r1: Variant = vsp.cheat("add_coins", [10])
+	check(r1 is Dictionary and r1.get("coins") == 10, "sample coins: add_coins([10]) returns {coins: 10}")
+	check(label.text == "Coins: 10", "sample coins: label updates to Coins: 10 after add_coins([10])")
+	var r2: Variant = vsp.cheat("add_coins", [25])
+	check(r2 is Dictionary and r2.get("coins") == 35, "sample coins: add_coins([25]) returns {coins: 35}")
+	check(label.text == "Coins: 35", "sample coins: label updates to Coins: 35 after second add_coins")
+	main.queue_free()
+	vsp.queue_free()
+	await process_frame
+	if existing_vsp != null:
+		existing_vsp.name = "VSPlaytest"

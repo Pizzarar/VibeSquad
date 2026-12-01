@@ -679,6 +679,37 @@ const pruneClosed = (now) => {
   for (const [id, at] of closedHere) if (now - at > DECISIONS_LOOKBACK_MS) closedHere.delete(id);
 };
 
+// idea-1395 B4: in-process listeners told after an answer to a source item is delivered (or dismissed) and closed. A
+// listener sees the owner's choice and the card's own fields; it cannot change delivery. remote-gui-approvals.mjs uses it
+// so only an owner Decision Desk answer can approve a `vs remote --gui` card. A throwing listener is logged and ignored.
+const answerListeners = new Set();
+/** Registers `fn({ id, choice, altIndex, alts, lean, inferred, groupSize, askerId, squad, lane })`; returns an unsubscribe. */
+export function addDecisionAnswerListener(fn) {
+  answerListeners.add(fn);
+  return () => answerListeners.delete(fn);
+}
+function notifyAnswered(item, ans) {
+  const ev = Object.freeze({
+    id: item.id,
+    choice: ans.choice,
+    altIndex: ans.altIndex,
+    alts: Object.freeze([...(item.alts ?? [])]),
+    lean: item.lean ?? "",
+    inferred: Boolean(item.inferred),
+    groupSize: item.groupSize ?? 1,
+    askerId: item.askerId,
+    squad: item.squad,
+    lane: item.lane,
+  });
+  for (const fn of answerListeners) {
+    try {
+      fn(ev);
+    } catch (e) {
+      console.warn(`[vibesquad] decisions: answer listener failed for ${item.id}: ${e?.message ?? e}`);
+    }
+  }
+}
+
 // D3: the process-wide Assistant (in-memory cache by entry id). Tests swap it with setDecisionAssistantForTest.
 let decisionAssistant = createDecisionAssistant();
 // C1: the process-wide asker-context source (in-memory cache by item id). Tests swap it with setDecisionContextForTest.
@@ -738,6 +769,7 @@ async function deliverOne(item, ans, { agents, teams, backend, appendLog, ownerN
       via = target.via;
     }
     closedHere.set(item.id, Date.now());
+    notifyAnswered(item, ans);
     const summary = choiceLabel(item, ans);
     const text = deliveryLogSummary(item, ans, { deliveredTo, via });
     let logged = true;
@@ -801,7 +833,7 @@ export async function answerDecisions(answers, deps) {
     const claimed = sources.filter((m) => m.id === ans.id || (!closedHere.has(m.id) && !inFlight.has(m.id)));
     claimed.forEach((m) => inFlight.add(m.id));
     try {
-      const shown = { ask: item.ask, decides: item.decides, lean: item.lean, alts: item.alts, kind: item.kind, inferred: Boolean(item.inferred), groupSize: claimed.length };
+      const shown = { ask: item.ask, decides: item.decides, lean: item.lean, alts: item.alts, kind: item.kind, inferred: Boolean(item.inferred), groupSize: Math.max(sources.length, claimed.length) };
       const per = [];
       for (const m of claimed) per.push({ id: m.id, ...(await deliverOne({ ...m, ...shown, rawText: m.rawText }, ans, dctx)) });
       if (sources.length <= 1) {

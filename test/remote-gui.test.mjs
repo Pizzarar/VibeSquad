@@ -1,0 +1,396 @@
+// idea-1395 B4: `vs remote <host> --gui` CLI flow (cli/remote-gui.mjs) with a fake ssh/scp and a fake approval client.
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { EXIT_BUSY, EXIT_TIMEOUT, MAX_WIN_CMD_LEN, parseRemoteArgs, runRemote } from "../cli/remote.mjs";
+import {
+  EXIT_GUI_CLEANUP,
+  EXIT_GUI_NO_SESSION,
+  EXIT_GUI_NOT_APPROVED,
+  GUI_TASK_START_DATE,
+  buildGuiSpec,
+  encodedPs,
+  guiScripts,
+  parseGuiResult,
+  parseQueryUser,
+  quoteWinArg,
+} from "../cli/remote-gui.mjs";
+
+const tmpRoot = mkdtempSync(path.join(tmpdir(), "vs-remote-gui-test-"));
+after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+let seq = 0;
+
+const writer = () => {
+  let buf = "";
+  return { write: (c) => { buf += String(c); }, get text() { return buf; } };
+};
+
+function fakeChild({ stdout = "", code = 0 }) {
+  const c = new EventEmitter();
+  c.stdout = new EventEmitter();
+  c.stderr = new EventEmitter();
+  c.kill = () => {};
+  setTimeout(() => {
+    if (stdout) c.stdout.emit("data", Buffer.from(stdout));
+    c.emit("close", code, null);
+  }, 2);
+  return c;
+}
+
+const decodeStep = (args) => {
+  const cmd = String(args[args.length - 1]);
+  const b64 = cmd.split("-EncodedCommand ")[1] ?? "";
+  const script = Buffer.from(b64, "base64").toString("utf16le");
+  return { step: /# vsgui:(\w+)/.exec(script)?.[1] ?? "?", script, cmd };
+};
+
+const resultLine = (done, out = "", err = "") =>
+  `VSGUI_RESULT ${Buffer.from(JSON.stringify({ done: done ? JSON.stringify(done) : null, stdout: out, stderr: err })).toString("base64")}\n`;
+
+const QUERY_ACTIVE = "VSGUI_USER winuser\n USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\n winuser                 rdp-tcp#0           1  Active         11  12/1/2026 5:34 PM\n";
+
+/** A scenario harness. `answers` overrides per-step ssh output; `api` overrides approval statuses. */
+function harness({ answers = {}, pollStatuses = ["approved"], requestError, consumeError, onStep } = {}) {
+  const steps = [];
+  const scps = [];
+  const posts = [];
+  const sshEnvs = [];
+  let t = 1_000_000;
+  const spawnFn = (bin, args, opts) => {
+    if (bin === "scp") {
+      scps.push(args);
+      return fakeChild({ code: answers.scp ?? 0 });
+    }
+    sshEnvs.push(opts.env);
+    const { step, script, cmd } = decodeStep(args);
+    steps.push({ step, script, cmd });
+    onStep?.(step);
+    const a = answers[step];
+    const def = {
+      query: { stdout: QUERY_ACTIVE },
+      setup: { stdout: "VSGUI_DIR_OK\n" },
+      launch: { stdout: /\/query \/tn/.test(script) && !/\/run \/tn/.test(script) ? "VSGUI_CREATE 0\nVSGUI_QUERY 0\n\"\\VS-remote-gui-x\",\"N/A\",\"Ready\"\n" : "VSGUI_CREATE 0\nVSGUI_RUN 0\n" },
+      wait: { stdout: resultLine({ exitCode: 0, timedOut: false, secs: 1, shot: "shot.png", killed: 0, error: null }, "hello\n") },
+      cleanup: { stdout: "VSGUI_TASK_GONE\n" },
+    }[step];
+    const r = typeof a === "function" ? a(steps.filter((s) => s.step === step).length) : a;
+    return fakeChild(r ?? def ?? { code: 1 });
+  };
+  let polls = 0;
+  const guiApi = {
+    post: async (action, body) => {
+      posts.push({ action, body });
+      if (action === "request") {
+        if (requestError) throw requestError;
+        return { ok: true, rid: "gui-0123456789abcdef", id: "ny-abc", expiresAt: "x" };
+      }
+      if (action === "poll") return { ok: true, status: pollStatuses[Math.min(polls++, pollStatuses.length - 1)] };
+      if (action === "consume") {
+        if (consumeError) throw consumeError;
+        return { ok: true };
+      }
+      return { ok: true, status: "cancelled" };
+    },
+  };
+  const home = path.join(tmpRoot, `home-${++seq}`);
+  const env = { PATH: process.env.PATH, VS_AGENT_ID: "rn-test1", VIBESQUAD_HOME: home, GH_TOKEN: "ghp_shouldnotpass000000000000000000000" };
+  const metrics = [];
+  const stdout = writer();
+  const stderr = writer();
+  const exits = [];
+  let sigHandler = null;
+  const deps = {
+    spawnFn,
+    env,
+    stdout,
+    stderr,
+    lockDir: path.join(tmpRoot, `locks-${seq}`),
+    pollMs: 5,
+    now: () => t,
+    logMetric: (m) => metrics.push(m),
+    guiDeps: {
+      guiApi,
+      approvePollMs: 5000,
+      sleep: async (ms) => { t += ms; },
+      registerSignals: (h) => { sigHandler = h; return () => { sigHandler = null; }; },
+      exitFn: (c) => exits.push(c),
+    },
+  };
+  return { deps, steps, scps, posts, sshEnvs, metrics, stdout, stderr, exits, home, signal: (s) => sigHandler?.(s), names: () => steps.map((s) => s.step) };
+}
+
+const gui = (...rest) => parseRemoteArgs(["mediapp", "--gui", ...rest]);
+
+describe("remote --gui helpers", () => {
+  test("quoteWinArg follows CommandLineToArgvW rules", () => {
+    assert.equal(quoteWinArg("plain"), "plain");
+    assert.equal(quoteWinArg("two words"), '"two words"');
+    assert.equal(quoteWinArg('a"b'), '"a\\"b"');
+    assert.equal(quoteWinArg("C:\\dir with space\\"), '"C:\\dir with space\\\\"');
+    assert.equal(quoteWinArg(""), '""');
+  });
+
+  test("spec carries only program, quoted args and times", () => {
+    const s = buildGuiSpec({ argv: ["game.exe", "--level", "one two"], timeoutSec: 30, screenshotSec: 10 });
+    assert.deepEqual(Object.keys(s).sort(), ["args", "exe", "screenshotSec", "timeoutSec"]);
+    assert.equal(s.args, '--level "one two"');
+  });
+
+  test("parseQueryUser needs the user's session Active (rdp or console), not Disc", () => {
+    assert.equal(parseQueryUser(QUERY_ACTIVE.replace(/^VSGUI_USER.*\n/, ""), "winuser").active, true);
+    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n>winuser     console      1  Active  none  x\n", "WinUser").active, true);
+    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n winuser                  2  Disc  none  x\n", "winuser").active, false);
+    assert.equal(parseQueryUser(" USERNAME  SESSIONNAME  ID  STATE\n other     console      1  Active  none  x\n", "winuser").active, false);
+    assert.equal(parseQueryUser("No User exists for *\n", "winuser").active, false);
+  });
+
+  test("every remote step fits the 8100 cap", () => {
+    const rel = `vs-scratch\\${"a".repeat(64)}\\gui-0123456789abcdef`;
+    for (const s of [guiScripts.query(), guiScripts.setup(rel), guiScripts.launch(rel, "VS-remote-gui-0123456789abcdef"), guiScripts.launch(rel, "t", { dryRun: true }), guiScripts.wait(rel, 3620), guiScripts.cleanup(rel, "VS-remote-gui-0123456789abcdef")]) {
+      assert.ok(encodedPs(s).length <= MAX_WIN_CMD_LEN, `${s.split("\n")[0]} is ${encodedPs(s).length}`);
+    }
+    assert.match(guiScripts.launch(rel, "T"), /\/it \/rl LIMITED/);
+    assert.match(guiScripts.cleanup(rel, "T"), /\/delete \/tn T \/f/);
+  });
+
+  test("parseGuiResult decodes done.json (with a BOM) and output tails", () => {
+    const r = parseGuiResult(`noise\n${resultLine({ exitCode: 3 }, "o", "e").replace(/\n$/, "")}\r\n`);
+    assert.equal(r.done.exitCode, 3);
+    assert.equal(r.stdout, "o");
+    assert.equal(parseGuiResult(resultLine(null)).done, null);
+    assert.equal(parseGuiResult("garbage"), null);
+  });
+
+  test("parse: --gui keeps argv; --approve-wait/--screenshot need --gui; no --sh/--scratch", () => {
+    const o = gui("--timeout", "30", "--screenshot", "10", "--approve-wait", "2m", "--", "notepad.exe", "a b");
+    assert.deepEqual(o.argv, ["notepad.exe", "a b"]);
+    assert.equal(o.approveWaitSec, 120);
+    assert.equal(o.screenshotSec, 10);
+    assert.equal(gui("--gui-dry-run", "--", "x.exe").guiDryRun, true);
+    assert.throws(() => parseRemoteArgs(["mediapp", "--screenshot", "5", "--", "x"]), /need --gui/);
+    assert.throws(() => gui("--sh", "--", "x"), /do not apply/);
+    assert.throws(() => gui("--approve-wait", "soon", "--", "x"), /duration/);
+    assert.throws(() => gui("--"), /missing <program>/);
+  });
+});
+
+describe("remote --gui flow", () => {
+  test("owner says no: exit 77, nothing launched, no task created", async () => {
+    const h = harness({ pollStatuses: ["pending", "denied"] });
+    const code = await runRemote(gui("--", "notepad.exe"), h.deps);
+    assert.equal(code, EXIT_GUI_NOT_APPROVED);
+    assert.deepEqual(h.names(), ["query"]);
+    assert.equal(h.scps.length, 0);
+    assert.ok(!h.posts.some((p) => p.action === "consume"));
+    assert.match(h.stderr.text, /not approved \(denied\)/);
+  });
+
+  test("no answer within --approve-wait: exit 77 and the card is cancelled", async () => {
+    const h = harness({ pollStatuses: ["pending"] });
+    const code = await runRemote(gui("--approve-wait", "30s", "--", "notepad.exe"), h.deps);
+    assert.equal(code, EXIT_GUI_NOT_APPROVED);
+    assert.deepEqual(h.posts.map((p) => p.action).filter((a) => a !== "poll"), ["request", "cancel"]);
+    assert.ok(h.posts.filter((p) => p.action === "poll").length <= 6);
+    assert.match(h.stderr.text, /no answer within 30s/);
+    assert.deepEqual(h.names(), ["query"]);
+  });
+
+  test("card cannot be posted (429 / server down): exit 77, nothing run", async () => {
+    const h = harness({ requestError: Object.assign(new Error("429: this agent already has an open gui approval card"), { status: 429 }) });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NOT_APPROVED);
+    assert.deepEqual(h.names(), ["query"]);
+  });
+
+  test("owner not logged in: exit 78 before any card", async () => {
+    const h = harness({ answers: { query: { stdout: "VSGUI_USER winuser\nNo User exists for *\n" } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
+    assert.equal(h.posts.length, 0);
+    assert.match(h.stderr.text, /owner not logged in/);
+  });
+
+  test("owner left between approval and run: exit 78 after consume, no task", async () => {
+    const h = harness({ answers: { query: (n) => ({ stdout: n === 1 ? QUERY_ACTIVE : "VSGUI_USER winuser\n winuser   2  Disc  none x\n" }) } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NO_SESSION);
+    assert.deepEqual(h.names(), ["query", "query"]);
+  });
+
+  test("consume refused (409 binding/expiry): exit 77, nothing launched", async () => {
+    const h = harness({ consumeError: Object.assign(new Error("409: gui approval is expired"), { status: 409 }) });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_NOT_APPROVED);
+    assert.deepEqual(h.names(), ["query"]);
+  });
+
+  test("approved: consume with the same binding, /it task runs, screenshot back, task deleted, masked metric", async () => {
+    const h = harness();
+    const code = await runRemote(gui("--timeout", "30", "--screenshot", "10", "--", "notepad.exe", "--token=supersecretvalue123"), h.deps);
+    assert.equal(code, 0, h.stderr.text);
+    assert.deepEqual(h.names(), ["query", "query", "setup", "launch", "wait", "cleanup"]);
+    const req = h.posts.find((p) => p.action === "request").body;
+    const con = h.posts.find((p) => p.action === "consume").body;
+    assert.deepEqual({ ...con, id: undefined }, { ...req, id: undefined });
+    assert.equal(con.id, "gui-0123456789abcdef");
+    assert.deepEqual(req.argv, ["notepad.exe", "--token=supersecretvalue123"]);
+    // ordering: the card is requested before the run steps; the run uses the card's id for task + folder
+    assert.match(h.steps[3].script, /VS-remote-gui-0123456789abcdef/);
+    assert.match(h.steps[3].script, /\/run \/tn VS-remote-gui-0123456789abcdef/);
+    assert.equal(h.scps.length, 2);
+    const png = path.join(h.home, "scratch", "remote-gui", "rn-test1", "gui-0123456789abcdef", "shot.png");
+    assert.equal(h.scps[1][h.scps[1].length - 1], png);
+    assert.match(h.stdout.text, new RegExp(`screenshot: ${png.replace(/[.\\]/g, "\\$&")}`));
+    assert.match(h.stdout.text, /hello/);
+    const spec = JSON.parse(readFileSync(path.join(path.dirname(png), "spec.json"), "utf8"));
+    assert.deepEqual(Object.keys(spec).sort(), ["args", "exe", "screenshotSec", "timeoutSec"]);
+    for (const e of h.sshEnvs) assert.equal(e.GH_TOKEN, undefined); // no env passthrough
+    assert.equal(h.metrics.length, 1);
+    assert.match(h.metrics[0], /mode=gui exit=0/);
+    assert.doesNotMatch(h.metrics[0], /supersecretvalue123/);
+    assert.ok(!h.posts.some((p) => p.action === "cancel"), "a consumed approval is not cancelled");
+  });
+
+  test("timeout kill: exit 124 and the task is still deleted", async () => {
+    const h = harness({ answers: { wait: { stdout: resultLine({ exitCode: null, timedOut: true, killed: 1, secs: 30 }) } } });
+    assert.equal(await runRemote(gui("--timeout", "30", "--", "notepad.exe"), h.deps), EXIT_TIMEOUT);
+    assert.equal(h.names().at(-1), "cleanup");
+  });
+
+  test("create fails / wait gets nothing / scp fails: cleanup runs whenever a task may exist", async () => {
+    const h1 = harness({ answers: { launch: { stdout: "VSGUI_CREATE 1\nERROR: access denied\n", code: 22 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h1.deps), 1);
+    assert.equal(h1.names().at(-1), "cleanup");
+    const h2 = harness({ answers: { wait: { stdout: "", code: 255 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h2.deps), 1);
+    assert.equal(h2.names().at(-1), "cleanup");
+    const h3 = harness({ answers: { launch: { stdout: "", code: 255 } } }); // ssh died mid-create: unknown, so clean up
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h3.deps), 1);
+    assert.equal(h3.names().at(-1), "cleanup");
+    const h4 = harness({ answers: { scp: 1 } }); // never reached schtasks: nothing to delete
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h4.deps), 1);
+    assert.ok(!h4.names().includes("launch"));
+  });
+
+  test("task delete not confirmed after 3 tries: exit 79 with the manual command", async () => {
+    const h = harness({ answers: { cleanup: { stdout: "VSGUI_TASK_LEFT\n", code: 30 } } });
+    assert.equal(await runRemote(gui("--", "notepad.exe"), h.deps), EXIT_GUI_CLEANUP);
+    assert.equal(h.names().filter((s) => s === "cleanup").length, 3);
+    assert.match(h.stderr.text, /schtasks \/delete \/tn VS-remote-gui-0123456789abcdef \/f/);
+    assert.match(h.metrics[0], /exit=79/);
+  });
+
+  test("signal while the window is up: the handler deletes the task once and exits 143", async () => {
+    let h;
+    h = harness({ onStep: (s) => { if (s === "wait") h.signal("SIGTERM"); } });
+    await runRemote(gui("--", "notepad.exe"), h.deps);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(h.exits, [143]);
+    assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
+  });
+
+  test("signal while the finally-path cleanup ssh is in flight: exit waits for the same delete", async () => {
+    const order = [];
+    let h;
+    let fired = false;
+    h = harness({
+      onStep: (s) => {
+        if (s === "cleanup" && !fired) {
+          fired = true;
+          h.signal("SIGTERM"); // lands while this cleanup ssh is still pending
+        }
+      },
+    });
+    const spawn = h.deps.spawnFn;
+    h.deps.spawnFn = (bin, args, opts) => {
+      const c = spawn(bin, args, opts);
+      if (bin !== "scp" && decodeStep(args).step === "cleanup") c.on("close", () => order.push("deleted"));
+      return c;
+    };
+    h.deps.guiDeps.exitFn = (c) => { order.push(`exit ${c}`); h.exits.push(c); };
+    const code = await runRemote(gui("--", "notepad.exe"), h.deps);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(code, 0);
+    assert.deepEqual(order, ["deleted", "exit 143"]);
+    assert.equal(h.names().filter((s) => s === "cleanup").length, 1);
+  });
+
+  test("signal while waiting for the owner: the card is cancelled, exit 130, nothing run", async () => {
+    let h;
+    let n = 0;
+    h = harness({ pollStatuses: ["pending"] });
+    const post = h.deps.guiDeps.guiApi.post;
+    h.deps.guiDeps.guiApi.post = async (a, b) => {
+      if (a === "poll" && ++n === 2) h.signal("SIGINT");
+      return post(a, b);
+    };
+    await runRemote(gui("--", "notepad.exe"), h.deps);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(h.exits, [130]);
+    assert.equal(h.posts.filter((p) => p.action === "cancel").length, 1);
+    assert.deepEqual(h.names(), ["query"]);
+  });
+
+  test("8100 cap: an oversized program line is refused before ssh or a card", async () => {
+    const h = harness();
+    const code = await runRemote(gui("--", "app.exe", "x".repeat(MAX_WIN_CMD_LEN)), h.deps);
+    assert.equal(code, 1);
+    assert.equal(h.steps.length + h.posts.length, 0);
+    assert.match(h.stderr.text, /exceeds the 8100-char limit/);
+  });
+
+  test("approval comes before the host lock; a busy host after approval cancels the approval (exit 75)", async () => {
+    const slotPool = await import("../cli/slot-pool.mjs");
+    const { ensureTestLockDir } = await import("../cli/fifo-queue.mjs");
+    const h = harness();
+    const paths = slotPool.poolPaths("remote-mediapp", ensureTestLockDir(h.deps.lockDir));
+    const held = slotPool.tryAcquirePoolSlot(paths, { max: 1, agentId: "other", cmd: "x" });
+    assert.ok(held);
+    try {
+      const code = await runRemote(gui("--wait", "0.05", "--", "notepad.exe"), h.deps);
+      assert.equal(code, EXIT_BUSY);
+      assert.deepEqual(h.posts.map((p) => p.action).filter((a) => a !== "poll"), ["request", "cancel"]);
+      assert.deepEqual(h.names(), ["query"]);
+    } finally {
+      slotPool.releasePoolSlot(held);
+    }
+  });
+
+  test("--gui-dry-run: no card, create + /query + delete, never /run", async () => {
+    const h = harness();
+    const code = await runRemote(gui("--gui-dry-run", "--", "notepad.exe"), h.deps);
+    assert.equal(code, 0, h.stderr.text);
+    assert.equal(h.posts.length, 0);
+    assert.deepEqual(h.names(), ["query", "query", "setup", "launch", "cleanup"]);
+    assert.doesNotMatch(h.steps[3].script, /\/run \/tn/);
+    assert.match(h.stdout.text, /dry run: created VS-remote-gui-/);
+    assert.match(h.metrics[0], /mode=gui-dry exit=0/);
+  });
+
+  test("--gui-dry-run never stages argv: only the wrapper is copied, no spec.json, past start date", async () => {
+    const h = harness();
+    const code = await runRemote(gui("--gui-dry-run", "--", "notepad.exe", "--token=dryrunsecret42"), h.deps);
+    assert.equal(code, 0, h.stderr.text);
+    assert.equal(h.scps.length, 1);
+    const up = h.scps[0];
+    const dd = up.indexOf("--");
+    assert.ok(dd > 0, "scp gets -- before the paths");
+    assert.equal(up.length - dd - 1, 2, "wrapper + remote dir only");
+    assert.ok(!up.some((a) => /spec\.json/.test(a)));
+    const dir = path.join(h.home, "scratch", "remote-gui", "rn-test1");
+    const files = existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String) : [];
+    assert.ok(!files.some((f) => f.endsWith("spec.json")), files.join(","));
+    for (const s of h.steps) assert.doesNotMatch(s.script, /dryrunsecret42/);
+    const launch = h.steps.find((s) => s.step === "launch").script;
+    assert.ok(launch.includes(`/sc ONCE /sd ${GUI_TASK_START_DATE} /st 00:00`), launch);
+  });
+
+  test("a real run passes -- to scp before the paths", async () => {
+    const h = harness();
+    assert.equal(await runRemote(gui("--screenshot", "1", "--", "notepad.exe"), h.deps), 0, h.stderr.text);
+    for (const a of h.scps) {
+      const dd = a.indexOf("--");
+      assert.ok(dd > 0);
+      assert.ok(a.slice(0, dd).every((x) => !/spec\.json|gui-wrapper|shot\.png/.test(x)));
+    }
+  });
+});

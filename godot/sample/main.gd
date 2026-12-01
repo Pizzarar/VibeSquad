@@ -4,15 +4,25 @@ extends Control
 # load() lazily: a release export drops the addon and vs_playtest/adapter_dir (the adapter extends its class), so no preload.
 const ADAPTER_PATH := "res://vs_playtest_adapter/sample_adapter.gd"
 
+@onready var _coins_label: Label = $Coins
+
 
 func _ready() -> void:
+	_set_coins_label(0)
 	var vsp := get_node_or_null("/root/VSPlaytest")
 	if vsp == null or not vsp.enabled:
 		return
-	vsp.register_adapter(load(ADAPTER_PATH).new())
+	var adapter: Object = load(ADAPTER_PATH).new()
+	adapter.connect("coins_changed", _set_coins_label)
+	_set_coins_label(int(adapter.get("coins")))
+	vsp.register_adapter(adapter)
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--vs-shot="):
 			_shot(vsp, a.trim_prefix("--vs-shot="))
+
+
+func _set_coins_label(value: int) -> void:
+	_coins_label.text = "Coins: %d" % value
 
 
 func _shot(vsp: Node, path: String) -> void:
