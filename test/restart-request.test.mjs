@@ -1129,3 +1129,76 @@ test("idea-1406 (Hub4 #6): back-compat with already-queued on-disk request file 
   assert.equal((await loop.tick()).state, "done");
   assert.equal(readRestartRequest(home).result.ok, true);
 });
+
+test("idea-1406 L3: branch-name tip compares build-stamp against req.sync.commit instead of re-resolving local refs at done", async () => {
+  const repo = tmp();
+  const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git("init", "-q", "-b", "master");
+  git("config", "user.email", "t@t");
+  git("config", "user.name", "t");
+  git("config", "commit.gpgsign", "false");
+  writeFileSync(path.join(repo, "a.txt"), "v1");
+  git("add", ".");
+  git("commit", "-qm", "c1");
+  const c1 = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/master", c1);
+
+  writeFileSync(path.join(repo, "a.txt"), "v2");
+  git("add", ".");
+  git("commit", "-qm", "c2");
+  const c2 = git("rev-parse", "HEAD");
+
+  // 1) Sync resolved origin/master -> c1, then origin/master moved to c2 before done -> still done/ok (no false FAILED).
+  const home1 = tmp();
+  let t1 = T0;
+  const stamp1 = { commit: c1, repo: path.join(repo, ".git") };
+  const loop1 = createRestartRequestLoop({
+    home: home1,
+    listAgents: async () => [BUG],
+    teams: () => TEAMS,
+    runVs: async () => ({ ok: true }),
+    fire: async () => ({ ok: true, out: "launched" }),
+    sync: async () => ({ ok: true, commit: c1, built: true }),
+    stampOf: () => stamp1,
+    now: () => t1,
+  });
+  createRestartRequest(home1, { tip: "origin/master", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build", urgent: true, now: T0 });
+  await loop1.tick();
+  t1 = T0 + MIN;
+  logLine(home1, "rn-bug", "drained restart origin/master", t1);
+  await loop1.tick(); // syncs to c1 and fires
+  assert.equal(readRestartRequest(home1).sync.commit, c1);
+
+  // Move origin/master to c2 before restart completes.
+  git("update-ref", "refs/remotes/origin/master", c2);
+  t1 = T0 + 3 * MIN;
+  writeResult(home1, T0 + 2 * MIN, { ok: true });
+  assert.equal((await loop1.tick()).state, "done", "moved origin/master ref must not cause false FAILED");
+  assert.equal(readRestartRequest(home1).result.ok, true);
+
+  // 2) If runtime stamp is c2 (matching moved ref) while req.sync.commit was c1 -> FAILED because stamp != req.sync.commit.
+  const home2 = tmp();
+  let t2 = T0;
+  const loop2 = createRestartRequestLoop({
+    home: home2,
+    listAgents: async () => [BUG],
+    teams: () => TEAMS,
+    runVs: async () => ({ ok: true }),
+    fire: async () => ({ ok: true, out: "launched" }),
+    sync: async () => ({ ok: true, commit: c1, built: true }),
+    stampOf: () => ({ commit: c2, repo: path.join(repo, ".git") }),
+    now: () => t2,
+  });
+  createRestartRequest(home2, { tip: "origin/master", requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build", urgent: true, now: T0 });
+  await loop2.tick();
+  t2 = T0 + MIN;
+  logLine(home2, "rn-bug", "drained restart origin/master", t2);
+  await loop2.tick();
+  t2 = T0 + 3 * MIN;
+  writeResult(home2, T0 + 2 * MIN, { ok: true });
+  assert.equal((await loop2.tick()).state, "aborted");
+  const failed = readRestartRequest(home2);
+  assert.equal(failed.result.ok, false);
+  assert.match(failed.abortReason, /FAILED \(build-stamp mismatch/);
+  assert.equal(failed.result.expectedTip, c1);
+});

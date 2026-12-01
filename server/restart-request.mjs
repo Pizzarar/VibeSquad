@@ -775,17 +775,22 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       const fired = Date.parse(req.firedAt ?? "") || now;
       const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
       if (r?.ok) {
-        // idea-1406: compare the runtime build-stamp commit against the requested tip before reporting done/ok.
-        const stampCheck = checkStampAgainstTip(stamp, req.tip);
+        // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
+        // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
+        // to the synced sha instead of re-resolving local refs at done time.
+        const expectedTip = (req.sync?.ok && typeof req.sync.commit === "string" && req.sync.commit.trim())
+          ? req.sync.commit.trim()
+          : req.tip;
+        const stampCheck = checkStampAgainstTip(stamp, expectedTip);
         if (stampCheck.checked && !stampCheck.match) {
           const got = stampCheck.stampCommit.slice(0, 7);
-          const want = (stampCheck.tipCommit ?? req.tip).slice(0, 7);
+          const want = (stampCheck.tipCommit ?? expectedTip).slice(0, 7);
           req.result = {
             file: r.file ?? null,
             ok: false,
             degraded: true,
             stampCommit: stampCheck.stampCommit,
-            expectedTip: stampCheck.tipCommit ?? req.tip,
+            expectedTip: stampCheck.tipCommit ?? expectedTip,
             finishedAt: r.finishedAt ?? null,
           };
           abort(req, at, `${DONE_TEXT} FAILED (build-stamp mismatch; runtime ${got} != tip ${want})`);
