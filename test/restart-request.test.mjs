@@ -12,6 +12,7 @@ import {
   abortRestartRequest,
   createRestartRequest,
   createRestartRequestLoop,
+  foldedAncestors,
   formatRequestStatus,
   readRestartRequest,
   needsBuild,
@@ -1016,10 +1017,10 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
   writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: oldSha, repo: path.join(repo, ".git") }));
 
-  // 1) Folded request with non-ancestor earlier tip -> refused loudly, old runtime stamp preserved.
+  // 1) Folded request with diverged earlier tip -> refused loudly, old runtime stamp preserved.
   const badFold = await runSyncAsync({ env, tip: tipSha.slice(0, 8), ancestors: [divergedSha.slice(0, 8)] });
   assert.equal(badFold.ok, false);
-  assert.match(badFold.reason, /earlier folded tip .* is not an ancestor of newest tip/);
+  assert.match(badFold.reason, /folded tips diverge/);
   assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), "utf8")).commit, oldSha);
 
   // 2) Valid folded request [oldSha -> tipSha] with dirty main checkout -> builds in clean ~/.cache worktree, main checkout untouched!
@@ -1030,6 +1031,16 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   assert.equal(readFileSync(path.join(repo, "server", "marker.txt"), "utf8"), "dirty-main-checkout", "main checkout dirty file untouched");
   assert.equal(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "server", "marker.txt"), "utf8"), "new-at-tip");
   assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), "utf8")).commit, tipSha);
+
+  // 3) M2: Reverse fold order (descendant tipSha requested first, ancestor oldSha folded second) -> picks descendant tipSha!
+  const homeRev = tmp();
+  createRestartRequest(homeRev, { tip: tipSha.slice(0, 8), requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build", now: T0 });
+  const foldedRev = createRestartRequest(homeRev, { tip: oldSha.slice(0, 8), requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", now: T0 + MIN });
+  assert.equal(foldedRev.tip, oldSha.slice(0, 8));
+  assert.deepEqual(foldedAncestors(foldedRev), [tipSha.slice(0, 8)]);
+  const okRev = await runSyncAsync({ env, tip: foldedRev.tip, ancestors: foldedAncestors(foldedRev) });
+  assert.equal(okRev.ok, true, okRev.reason);
+  assert.equal(okRev.commit, tipSha, "reverse-order fold still builds the descendant tip");
 });
 
 test("idea-1406 (Hub4 #5): explicit --needs build works unchanged; auto-add only adds and never removes needs", async () => {

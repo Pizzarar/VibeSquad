@@ -958,8 +958,10 @@ export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), 
       let res = null;
       try { res = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (res?.synced) {
-        if (wantTip && /^[0-9a-f]{7,40}$/i.test(wantTip) && (!res.commit || !tipMatches(wantTip, res.commit))) {
-          return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip ${wantTip}` });
+        const allRequested = [wantTip, ...reqAncestors].filter(Boolean);
+        const allHex = allRequested.length > 0 && allRequested.every((t) => /^[0-9a-f]{7,40}$/i.test(t));
+        if (allHex && (!res.commit || !allRequested.some((t) => tipMatches(t, res.commit)))) {
+          return done({ ok: false, reason: `synced commit ${String(res.commit ?? "?").slice(0, 7)} does not match requested tip(s) ${allRequested.join(", ")}` });
         }
         return done({ ok: true, commit: res.commit ?? null, built: Boolean(res.built) });
       }
@@ -1188,14 +1190,17 @@ export function createRestartRequestLoop({
         try { preStamp = stampOf(); } catch { preStamp = null; }
         let autoBuild = false;
         if (!needsBuild(req.needs)) {
-          const preCheck = checkStampAgainstTip(preStamp, req.tip);
-          if (preCheck.checked && !preCheck.match) {
+          const tipsToCheck = Array.isArray(req.tips) && req.tips.length ? req.tips : [req.tip];
+          const mismatch = tipsToCheck
+            .map((t) => ({ tip: t, check: checkStampAgainstTip(preStamp, t) }))
+            .find((x) => x.check.checked && !x.check.match);
+          if (mismatch) {
             autoBuild = true;
             req.needs = mergeNeeds(req.needs, "build");
             await mutateAsync(home, (doc) => {
               if (doc.current?.id !== req.id) return;
               doc.current.needs = mergeNeeds(doc.current.needs, "build");
-              event(doc.current, iso(now()), `auto-added build to needs before fire (runtime build-stamp ${preCheck.stampCommit.slice(0, 7)} != tip ${req.tip})`);
+              event(doc.current, iso(now()), `auto-added build to needs before fire (runtime build-stamp ${mismatch.check.stampCommit.slice(0, 7)} != tip ${mismatch.tip})`);
             });
           }
         }

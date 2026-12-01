@@ -626,11 +626,38 @@ export function runSync({
   // - For folded requests (`ancestors`), refuse if any earlier folded tip is not an ancestor of `tip`.
   let tipSha = null;
   if (wantTip) {
-    try {
-      tipSha = git(repoRoot, "rev-parse", "--verify", `${wantTip}^{commit}`);
-    } catch (err) {
-      return refuse(`requested tip ${wantTip} is not a known commit (${firstLine(err)})`);
+    const allRefs = [wantTip, ...(Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [])];
+    const resolved = [];
+    const seen = new Set();
+    for (let i = 0; i < allRefs.length; i++) {
+      const ref = allRefs[i];
+      let sha;
+      try {
+        sha = git(repoRoot, "rev-parse", "--verify", `${ref}^{commit}`);
+      } catch (err) {
+        return refuse(`${i === 0 ? "requested tip" : "earlier folded tip"} ${ref} is not a known commit (${firstLine(err)})`);
+      }
+      if (!seen.has(sha)) {
+        seen.add(sha);
+        resolved.push({ ref, sha });
+      }
     }
+    const isAncestor = (a, b) => {
+      if (a === b) return true;
+      try {
+        git(repoRoot, "merge-base", "--is-ancestor", a, b);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // M2: pick the single folded tip that descends from all others (regardless of request order);
+    // refuse only on real divergence where no tip contains all folded work.
+    const descendant = resolved.find((cand) => resolved.every((other) => isAncestor(other.sha, cand.sha)));
+    if (!descendant) {
+      return refuse(`folded tips diverge (${resolved.map((r) => short(r.sha)).join(", ")}); no single tip is a descendant of all folded tips`);
+    }
+    tipSha = descendant.sha;
     const isOnMaster = (sha) => {
       for (const ref of ["refs/remotes/origin/master", "refs/heads/master"]) {
         try {
@@ -641,22 +668,7 @@ export function runSync({
       return false;
     };
     if (!isOnMaster(tipSha)) {
-      return refuse(`requested tip ${wantTip} (${short(tipSha)}) is not an ancestor of refs/remotes/origin/master or refs/heads/master`);
-    }
-    const reqAncestors = Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
-    for (const anc of reqAncestors) {
-      let ancSha;
-      try {
-        ancSha = git(repoRoot, "rev-parse", "--verify", `${anc}^{commit}`);
-      } catch (err) {
-        return refuse(`earlier folded tip ${anc} is not a known commit (${firstLine(err)})`);
-      }
-      if (ancSha === tipSha) continue;
-      try {
-        git(repoRoot, "merge-base", "--is-ancestor", ancSha, tipSha);
-      } catch {
-        return refuse(`earlier folded tip ${short(ancSha)} is not an ancestor of newest tip ${short(tipSha)}; refusing to drop folded work`);
-      }
+      return refuse(`requested tip ${descendant.ref} (${short(tipSha)}) is not an ancestor of refs/remotes/origin/master or refs/heads/master`);
     }
   } else {
     const skip = syncSkipReason(repoRoot, { force, git });

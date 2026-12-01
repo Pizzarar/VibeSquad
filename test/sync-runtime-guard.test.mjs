@@ -399,19 +399,26 @@ test("idea-1406 (Hub4 #3): folded requests build newest tip when earlier tips ar
   const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
   writeFileSync(join(runtime, "build-stamp.json"), JSON.stringify({ commit: base }));
 
-  // 1) Earlier folded tip `diverged` is NOT an ancestor of `newest` -> refuse loudly, runtime untouched.
+  // 1) Diverged folded tip `diverged` has no common descendant with `newest` -> refuse loudly, runtime untouched.
   const refused = runSync({ repoRoot: dir, env: envWithCache, tip: newest, ancestors: [mid, diverged], build: okBuild, log: () => {} });
   assert.equal(refused.synced, false);
-  assert.match(refused.refused ?? "", /earlier folded tip .* is not an ancestor of newest tip/);
+  assert.match(refused.refused ?? "", /folded tips diverge/);
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, base, "old runtime stamp preserved on refusal");
 
-  // 2) Earlier folded tips [base, mid] ARE ancestors of `newest` -> builds `newest` cleanly.
+  // 2) Folded tips [base, mid, newest] with newest last -> builds `newest` cleanly.
   const ok = runSync({ repoRoot: dir, env: envWithCache, tip: newest, ancestors: [base, mid], build: okBuild, log: () => {} });
   assert.equal(ok.synced, true, ok.refused);
   assert.equal(ok.commit, newest);
   assert.equal(read(runtime, "server/a.mjs"), "a-newest");
   assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, newest);
   assert.equal(git(dir, "rev-parse", "HEAD"), base, "main checkout HEAD still untouched");
+
+  // 3) M2: reverse order (descendant `newest` requested first, ancestor `mid` folded second -> tip=mid, ancestors=[newest]) -> still picks `newest`!
+  const okReverse = runSync({ repoRoot: dir, env: envWithCache, tip: mid, ancestors: [newest, base], build: okBuild, log: () => {} });
+  assert.equal(okReverse.synced, true, okReverse.refused);
+  assert.equal(okReverse.commit, newest, "picks descendant tip regardless of request order");
+  assert.equal(read(runtime, "server/a.mjs"), "a-newest");
+  assert.equal(JSON.parse(read(runtime, "build-stamp.json")).commit, newest);
 });
 
 test("idea-1406: runSync with --tip refuses unknown tip and parseSyncArgv parses --tip and --require-ancestor", () => {
