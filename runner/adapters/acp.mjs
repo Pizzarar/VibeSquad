@@ -190,7 +190,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'tool_call': {
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
               const command = typeof rawCmd === 'string' && rawCmd.trim() ? maskCommandSecrets(rawCmd).slice(0, 512) : undefined;
-              emit('tool', { phase: 'call', id: u.toolCallId, name: u.title, kind: u.kind, ...(command ? { command } : {}) });
+              const name = u.kind === 'execute' && typeof u.title === 'string' ? maskCommandSecrets(u.title) : u.title;
+              emit('tool', { phase: 'call', id: u.toolCallId, name, kind: u.kind, ...(command ? { command } : {}) });
               break;
             }
             case 'usage_update':
@@ -215,7 +216,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (m.method === 'session/request_permission') {
             // Logged as request + resolved so pendingPermissions (derived from the log) is accurate for any future non-auto policy.
             const permId = String(m.params?.toolCall?.toolCallId ?? m.id);
-            emit('permission', { phase: 'request', id: permId, toolName: m.params?.toolCall?.title });
+            const rawTitle = m.params?.toolCall?.title;
+            const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
+            emit('permission', { phase: 'request', id: permId, toolName });
             result = permissionOutcome(m.params, meta.permissionMode);
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
           }
