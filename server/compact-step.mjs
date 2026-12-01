@@ -71,43 +71,58 @@ export function compactSpendFromLog(events) {
  * since (ms): anchors on THIS send -- an input logged before it (an earlier attempt's) is never read as this one; an event
  * without a ts is not filtered. A coalesced input ("<wake>\n\n/compact") counts as the send's input.
  */
-export function compactLanding(events, { since } = {}) {
+function classifyLanding(events, { since } = {}) {
   let j = -1;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (since != null && Number.isFinite(Number(e?.ts)) && Number(e.ts) < since) break; // older than this send
     if (e?.type === "input" && COMPACT_LINE_RE.test(String(e.text ?? ""))) { j = i; break; }
   }
-  if (j < 0) return "direct";
-  for (let i = j + 1; i < events.length; i++) if (events[i]?.type === "parked" || events[i]?.type === "exit") return "gone";
+  if (j < 0) return { state: "direct", cause: "C3/4" };
+  let gone = false;
+  for (let i = j + 1; i < events.length; i++) {
+    if (events[i]?.type === "parked" || events[i]?.type === "exit") { gone = true; break; }
+  }
   let s = -1;
   for (let i = j - 1; i >= 0; i--) if (events[i]?.type === "status") { s = i; break; }
-  if (s < 0) return "direct";
-  if (events[s].status === "running") return "steered";
-  if (events[s].status !== "idle") return "direct";
-  // C4 (a): CLI already opened the buffered turn (`session` emitted) after idle and before `/compact`.
-  for (let i = s + 1; i < j; i++) if (events[i]?.type === "session") return "steered";
-  // C4 (b): a non-compact input was steered into the running turn that just ended at s (CLI still has it buffered as Turn 2).
-  let sawTurnDone = false;
-  let sawRunning = false;
-  let sawSteeredInput = false;
-  for (let i = s - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e?.type === "parked" || e?.type === "exit") break;
-    if (e?.type === "status") {
-      if (e.status === "idle") break;
-      if (e.status === "running") {
-        if (sawSteeredInput) return "steered";
-        sawRunning = true;
+  let steerCause = null;
+  if (s >= 0) {
+    if (events[s].status === "running") {
+      steerCause = "C1";
+    } else if (events[s].status === "idle") {
+      // C4 (a): CLI already opened the buffered turn (`session` emitted) after idle and before `/compact`.
+      for (let i = s + 1; i < j; i++) if (events[i]?.type === "session") { steerCause = "C4"; break; }
+      // C4 (b): a non-compact input was steered into the running turn that just ended at s (CLI still has it buffered as Turn 2).
+      if (!steerCause) {
+        let sawTurnDone = false;
+        let sawRunning = false;
+        let sawSteeredInput = false;
+        for (let i = s - 1; i >= 0; i--) {
+          const e = events[i];
+          if (e?.type === "parked" || e?.type === "exit") break;
+          if (e?.type === "status") {
+            if (e.status === "idle") break;
+            if (e.status === "running") {
+              if (sawSteeredInput) { steerCause = "C4"; break; }
+              sawRunning = true;
+            }
+          } else if (e?.type === "turn_done") {
+            if (sawTurnDone || sawRunning) break;
+            sawTurnDone = true;
+          } else if (e?.type === "input" && !COMPACT_LINE_RE.test(String(e.text ?? ""))) {
+            sawSteeredInput = true;
+          }
+        }
       }
-    } else if (e?.type === "turn_done") {
-      if (sawTurnDone || sawRunning) break;
-      sawTurnDone = true;
-    } else if (e?.type === "input" && !COMPACT_LINE_RE.test(String(e.text ?? ""))) {
-      sawSteeredInput = true;
     }
   }
-  return "direct";
+  if (gone) return { state: "gone", cause: steerCause ?? "C3/4" };
+  if (steerCause) return { state: "steered", cause: steerCause };
+  return { state: "direct", cause: "C3/4" };
+}
+
+export function compactLanding(events, { since } = {}) {
+  return classifyLanding(events, { since }).state;
 }
 
 function parseJsonlLines(text, dropFirst = false) {
@@ -417,14 +432,14 @@ export function createCompactor({
     }
   }
 
-  const landing = async (id, since, read = readEvents) => {
-    try { return compactLanding(await read(id), { since }); } catch { return "direct"; } // unreadable log: re-send as before
+  const landingDetail = async (id, since, read = readEvents) => {
+    try { return classifyLanding(await read(id), { since }); } catch { return { state: "direct", cause: "C3/4" }; } // unreadable log: re-send as before
   };
 
   /**
-   * C1 late boundary: a /compact steered into a live turn is usually run by the CLI as its own turn after that turn's result,
-   * while the runner shows idle. Re-sending at once would compact twice (and skew the adapter's turn count), so wait for that
-   * boundary first: "compacted", or "none" at the deadline / once the process is parked or exits (the held /compact died).
+   * C1/C4 late boundary: a /compact steered into a live or CLI-buffered turn is usually run by the CLI as its own turn after
+   * that turn's result, while the runner shows idle. Re-sending at once would compact twice (and skew the adapter's turn count),
+   * so wait for that boundary first: "compacted", or "none" at the deadline / once the process is parked or exits (the held /compact died).
    */
   async function awaitLate(w, id, since, hardCap, read) {
     const deadline = Date.now() + lateBoundaryMs;
@@ -435,7 +450,7 @@ export function createCompactor({
       if (s === "compacted") return "compacted";
       if (s === "cancelled") return "none";
       if (s !== "tick") continue;
-      if ((await landing(id, since, read)) === "gone") return "none";
+      if ((await landingDetail(id, since, read)).state === "gone") return "none";
       if (Number.isFinite(hardCap)) {
         const now = await freshAgent(id);
         if (overCap(now, hardCap)) return capStop(now);
@@ -565,10 +580,10 @@ export function createCompactor({
         got = await awaitAttempt(w, sent?.queued === true, id, hardCap, onC2Ignore);
         if (capped(got)) break;
         if (got !== "no-boundary") break;
-        // C1/C3/C4: the /compact rode along with another message. A steered one first gets its late boundary window (C1), also
-        // on the last attempt: the CLI can still run the held /compact, and the caller's handoff must not overlap it.
+        // C1/C3/C4: the /compact rode along with another message. A steered one (C1 live turn or C4 CLI-buffered turn) first gets
+        // its late boundary window, also on the last attempt: the CLI can still run the held /compact, and the caller's handoff must not overlap it.
         const readForLate = readEvents === readAgentLogTail ? createAgentLogTailReader(id) : readEvents;
-        const landed = await landing(id, sentAt, readForLate);
+        const { state: landed, cause: retryCause } = await landingDetail(id, sentAt, readForLate);
         if (landed === "steered") {
           const late = await awaitLate(w, id, sentAt, hardCap, readForLate);
           if (late === "compacted") { got = "compacted"; break; }
@@ -580,10 +595,9 @@ export function createCompactor({
         if (idle === "compacted") { got = "compacted"; break; }
         if (capped(idle)) break;
         if (idle !== "idle") { got = "no-boundary"; break; }
-        // C3 vs C4 cannot be separated reliably from existing signals: runner.send logs only the bare `/compact` input before
-        // joining in-memory queued.text (and idea-869 prevents slash coalescing while acp.mjs merges steerOnly in memory), and
-        // sent.queued marks any family-queued /compact that later hits a CLI-pending steer (C4) or non-end_turn stop.
-        pendingRetry = landed === "steered" ? "C1" : "C3/4";
+        // Runner-log steered landings separate C1 (running before /compact) from C4 (CLI-buffered turn behind idle, idea-1444).
+        // Direct no-boundary turns (coalesced wake C3, ACP in-memory steerOnly merge, or other non-end_turn stop) share C3/4.
+        pendingRetry = retryCause;
       }
     } finally {
       w.off();
