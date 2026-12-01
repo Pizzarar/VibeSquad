@@ -15,13 +15,35 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROLE_TABLE, REVIEW_ROLES, isReviewRole, lookupRole, resolveRoute, routeProviderFamily } from "./role-route.mjs";
+import {
+  ALLOW_MAIN_CHECKOUT_ENV,
+  ALLOW_MAIN_CHECKOUT_LABEL,
+  REVIEW_ROLES,
+  ROLE_TABLE,
+  WRITER_ROLES,
+  formatMainCheckoutWriterRefusal,
+  hasMainCheckoutOptOut,
+  isReviewRole,
+  isWriterRole,
+  lookupRole,
+  resolveRoute,
+  routeProviderFamily,
+} from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
-export { REVIEW_ROLES, isReviewRole };
+export {
+  ALLOW_MAIN_CHECKOUT_ENV,
+  ALLOW_MAIN_CHECKOUT_LABEL,
+  REVIEW_ROLES,
+  WRITER_ROLES,
+  formatMainCheckoutWriterRefusal,
+  hasMainCheckoutOptOut,
+  isReviewRole,
+  isWriterRole,
+};
 
 /** Labels every routed spawn is stamped with (plus `profile` = the role or old profile name, and `wf`). */
 export const ROUTE_STAMP_LABELS = Object.freeze(["provider", "model", "tier", "stakes"]);
