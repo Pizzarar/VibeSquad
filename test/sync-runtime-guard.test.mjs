@@ -528,3 +528,39 @@ test("idea-1406 M1: runSync --tip refuses unmerged branch tips and accepts commi
   assert.equal(okOrigin.commit, originTip);
   assert.equal(read(runtime, "server/a.mjs"), "origin-master-code");
 });
+
+test("idea-1406 L1: tip sync prunes stale tip-* worktrees after detaching links and runs git worktree prune", () => {
+  const dir = trackedRepo();
+  const fakeModules = join(dir, "node_modules");
+  mkdirSync(fakeModules, { recursive: true });
+  const sentinel = join(fakeModules, "sentinel.txt");
+  writeFileSync(sentinel, "keep-me-l1");
+  const head = git(dir, "rev-parse", "HEAD");
+
+  const { env } = fakeInstall();
+  const cacheHome = tmp();
+  const cacheBase = join(cacheHome, "vibesquad-sync-worktrees");
+  mkdirSync(cacheBase, { recursive: true });
+
+  // Simulate a leaked worktree from a SIGKILLed previous sync, complete with a node_modules link.
+  const staleWt = join(cacheBase, "tip-deadbee-99999-leaked");
+  git(dir, "worktree", "add", "--detach", "--force", staleWt, head);
+  symlinkSync(fakeModules, join(staleWt, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const unrelated = join(cacheBase, "keep-unrelated");
+  mkdirSync(unrelated, { recursive: true });
+
+  const res = runSync({
+    repoRoot: dir,
+    env: { ...env, XDG_CACHE_HOME: cacheHome },
+    tip: head,
+    build: okBuild,
+    log: () => {},
+  });
+  assert.equal(res.synced, true, res.refused);
+  assert.ok(!existsSync(staleWt), "stale tip-* worktree was pruned at start of tip sync");
+  assert.ok(existsSync(sentinel), "linked node_modules target preserved when pruning stale worktree");
+  assert.equal(readFileSync(sentinel, "utf8"), "keep-me-l1");
+  assert.ok(existsSync(unrelated), "non-tip-* directory under cacheBase is untouched");
+  const wtList = git(dir, "worktree", "list", "--porcelain");
+  assert.ok(!wtList.includes("tip-deadbee-99999-leaked"), "git worktree metadata pruned");
+});

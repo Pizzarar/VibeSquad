@@ -599,6 +599,19 @@ export function removeTempWorktree(repoRoot, wtDir, git = defaultGit, { log = (l
   return true;
 }
 
+export function pruneStaleTipWorktrees(repoRoot, cacheBase, git = defaultGit, { log = (line) => console.warn(line), detach = detachDependencyLinks } = {}) {
+  const removed = [];
+  let entries = [];
+  try { entries = readdirSync(cacheBase, { withFileTypes: true }); } catch { return removed; }
+  for (const e of entries) {
+    if (!e.isDirectory() || !e.name.startsWith("tip-")) continue;
+    const staleDir = join(cacheBase, e.name);
+    if (removeTempWorktree(repoRoot, staleDir, git, { log, detach })) removed.push(e.name);
+  }
+  try { git(repoRoot, "worktree", "prune"); } catch {}
+  return removed;
+}
+
 export function runSync({
   repoRoot = rootDir, env = process.env, force = false, noBuild = false, dryRun = false, lockTimeoutMs = 5000,
   git = defaultGit, build = viteBuild, log = (line) => console.log(line), now = Date.now, ignoreDrain = false, logVs = null,
@@ -714,6 +727,8 @@ export function runSync({
     if (tipSha) {
       const cacheBase = cacheWorktreesDir(env);
       mkdirSync(cacheBase, { recursive: true });
+      // L1: clean up any leaked tip-* worktrees left behind by an earlier SIGTERM/SIGKILL before adding a new one.
+      pruneStaleTipWorktrees(repoRoot, cacheBase, git, { log });
       const wtDir = join(cacheBase, `tip-${short(tipSha)}-${process.pid}-${randomBytes(4).toString("hex")}`);
       try {
         git(repoRoot, "worktree", "add", "--detach", "--force", wtDir, tipSha);
