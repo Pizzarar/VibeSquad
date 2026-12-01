@@ -780,7 +780,8 @@ export class Runner {
       let since = Infinity;
       for (const [id, tok] of this.tokensById) { agents.set(sha256(tok), id); since = Math.min(since, this._tokenAt.get(id) ?? 0); }
       if (!agents.size) return { why, found: [], refused: [], skipped: [] };
-      const found = await this.detachedProbe.scan({ agents, cliPids: this._liveCliPids(), protectedPids: [process.pid, process.ppid], selfPid: process.pid, since: Number.isFinite(since) ? since : 0 });
+      const rawFound = await this.detachedProbe.scan({ agents, cliPids: this._liveCliPids(), protectedPids: [process.pid, process.ppid], selfPid: process.pid, since: Number.isFinite(since) ? since : 0 });
+      const found = Array.isArray(rawFound) ? rawFound.map((w) => (w && typeof w.cmd === 'string' ? { ...w, cmd: maskCommandSecrets(w.cmd) } : w)) : [];
       const d = why === 'drain' && !this._shutDown ? this.drainState() : null;
       const late = d ? found.filter((w) => Number.isFinite(w.createdMs) && w.createdMs >= d.since + 1000) : [];
       let refused = [];
@@ -803,7 +804,7 @@ export class Runner {
   // A refused detached launch: the log keeps it (the parked path's notice reads park-drain-refused from the fold), and a live
   // agent carries the notice on its entry for its next input (as bgStopNotice), the same way a stopped hold is told.
   _noticeDetachedRefused(e, d) {
-    const work = [{ pid: e.root, name: 'detached', cmd: e.cmd, createdMs: e.createdMs }];
+    const work = [{ pid: e.root, name: 'detached', cmd: typeof e.cmd === 'string' ? maskCommandSecrets(e.cmd) : e.cmd, createdMs: e.createdMs }];
     const drain = { ...d, detached: true };
     try { this.store.append(e.agentId, 'park-drain-refused', { work, drain }); } catch { /* log gone */ }
     const live = this.live.get(e.agentId);
@@ -1085,7 +1086,7 @@ export class Runner {
     let p = null;
     const settle = (work) => { if (e.probing === p) e.probing = null; if (e.turnGen !== gen) return null; e.work = work; return work; };
     p = Promise.resolve().then(() => this.bgProbe(e.handle.pid, e.lastActive)).then( // lastActive = the turn end: no snapshot from before it
-      (work) => settle(Array.isArray(work) ? work : []),
+      (work) => settle(Array.isArray(work) ? work.map((w) => (w && typeof w.cmd === 'string' ? { ...w, cmd: maskCommandSecrets(w.cmd) } : w)) : []),
       (err) => { try { this.store.append(id, 'park-probe-error', { message: String(err?.message ?? err) }); } catch { /* log gone */ } return settle([]); },
     );
     e.probing = p;
@@ -1956,7 +1957,7 @@ export class Runner {
     const out = {};
     for (const id of this.heldIds()) {
       const work = Array.isArray(this.live.get(id)?.heldNow) ? this.live.get(id).heldNow : [];
-      out[id] = work.filter((w) => !this.pidAlive || this.pidAlive(w.pid)).map((w) => ({ pid: w.pid, name: w.name, cmd: shellCmdTail(w.cmd, 160), ...(Number.isFinite(w.createdMs) ? { createdMs: w.createdMs } : {}) })); // idea-475: createdMs dates each shell in a deferral
+      out[id] = work.filter((w) => !this.pidAlive || this.pidAlive(w.pid)).map((w) => ({ pid: w.pid, name: w.name, cmd: shellCmdTail(maskCommandSecrets(w.cmd), 160), ...(Number.isFinite(w.createdMs) ? { createdMs: w.createdMs } : {}) })); // idea-475: createdMs dates each shell in a deferral
     }
     return out;
   }

@@ -9,7 +9,19 @@ import { killTree, spawnNoShell, spawnErrorMessage } from '../spawn.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { parseClaudeRateLimit } from '../limits.mjs';
+import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { readFileSync, readdirSync } from 'node:fs';
+
+const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'execute']);
+function maskToolInput(name, input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  if (!SHELL_TOOLS.has(String(name ?? '').toLowerCase())) return input;
+  const out = { ...input };
+  if (typeof out.command === 'string') out.command = maskCommandSecrets(out.command);
+  if (typeof out.cmd === 'string') out.cmd = maskCommandSecrets(out.cmd);
+  if (typeof out.CommandLine === 'string') out.CommandLine = maskCommandSecrets(out.CommandLine);
+  return out;
+}
 
 export const DEFAULT_PERMISSION_MODE = 'auto';
 export const CLAUDE_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'];
@@ -166,7 +178,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
           }
           for (const b of m.message?.content ?? []) {
             if (b.type === 'text' && b.text) emit('output', { text: b.text });
-            else if (b.type === 'tool_use') emit('tool', { phase: 'call', id: b.id, name: b.name, input: b.input });
+            else if (b.type === 'tool_use') emit('tool', { phase: 'call', id: b.id, name: b.name, input: maskToolInput(b.name, b.input) });
           }
         } else if (m.type === 'user') {
           for (const b of m.message?.content ?? []) {

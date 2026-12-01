@@ -11,6 +11,7 @@ import { linesFromEndSync } from "./log-tail.mjs";
 import { loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { localTokenPath, readLocalToken } from "./local-token.mjs";
 import { shellCmdTail } from "../runner/background.mjs";
+import { maskCommandSecrets } from "../runner/mask-cmd.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 
 export const DRAIN_WINDOW_MS = 30 * 60000; // D2: a rerun this soon after a deferral needs every named lead's drain
@@ -96,7 +97,7 @@ const ageText = (ms) => {
  * text, before any character filter (which drops backslashes and would hide a drive path) or cut (which could half-keep one).
  */
 export function heldCmdRedacted(cmd) {
-  return redactHostPathTokens(shellCmdTail(cmd, Infinity));
+  return redactHostPathTokens(maskCommandSecrets(shellCmdTail(cmd, Infinity)));
 }
 /** The last `max` chars of `t` with a cut-into first word dropped, so no fragment of a word or path heads the text. */
 const tailWords = (t, max) => (t.length > max ? t.slice(-max).replace(/^\S*\s*/, "") : t);
@@ -392,7 +393,7 @@ export function drainGuardMessage({ pending, skipped = [], deferral }, now = Dat
 }
 
 function stillHeldLine(l) {
-  const work = (id) => (l.heldWork?.[id] ?? []).map((w) => `pid ${w.pid}: ${String(w.cmd ?? w.name ?? "").trim().slice(-80)}`).join(", ");
+  const work = (id) => (l.heldWork?.[id] ?? []).map((w) => `pid ${w.pid}: ${cmdText(w)}`).join(", ");
   const ids = l.stillHeld.map((id) => (work(id) ? `${id} (${work(id)})` : id)).join(", ");
   return `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""} ${l.drainedButHeld ? `logged '${DRAINED_TEXT}' but the runner still holds` : "has not drained; the runner still holds"} ${ids}`;
 }
