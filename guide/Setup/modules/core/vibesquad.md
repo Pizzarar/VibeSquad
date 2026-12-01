@@ -95,7 +95,7 @@ Skip it, or run `%APPDATA%\npm\vs.cmd --help`.
    **Squad name**, leave **Start a Buddy** ticked and pick **BRAINSTORM - CLAUDE** or **BRAINSTORM - GEMINI**, then
    click **Create**.
 
-   ![The New Squad window with Folder path, Squad name, Start a Buddy and the two Brainstorm chips](../../../assets/screenshots/02-new-squad-modal.png)
+   ![The New Squad dialog in Normal mode with Local folder and From GitHub tabs, Folder path, Squad name, Start a Buddy with Brainstorm - Claude and Brainstorm - Gemini chips, and Cancel and Create buttons](../../../assets/screenshots/02-new-squad-modal.png)
 
    If your provider is not Claude Code or Gemini, also set up a profile for it under **AGENT PROFILES** in
    **⚙ SETTINGS** (the provider page says how; see [Settings](../../../Reference/Settings.md)).
