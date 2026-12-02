@@ -698,6 +698,41 @@ test("usa-77: first-try ok omits retries/c2Ignored; multi-retry preserves ordere
   assert.match(sm.lines[0], /^compact-step lead agent=rn-usa77-multi outcome=ok before=150000 after=150000 cap=200000 ms=\d+ attempts=3 retries=C1,C3\/4 c2Ignored=2$/);
 });
 
+test("usa-78: park/exit after /compact records retries=gone (not C1/C4); control flow unchanged", async () => {
+  const id = K("rn-usa78-gone");
+  const fakeLog = [];
+  let lastTs = 0;
+  const emitSeq = (...evs) => {
+    const step = (i) => { if (i < evs.length) setImmediate(() => { sm.emit(evs[i]); step(i + 1); }); };
+    step(0);
+  };
+  const sm = scripted(id, {
+    onSend: (n) => {
+      const now = Math.max(Date.now(), lastTs + 2);
+      if (n === 1) {
+        // /compact steered into a running turn (would read C1), then the process exits: the held /compact is gone.
+        fakeLog.push(
+          ev("status", { ts: now - 5, status: "running" }),
+          ev("input", { ts: now, text: "/compact x" }),
+          ev("exit", { ts: now + 1, code: 0 }),
+        );
+        lastTs = now + 1;
+        emitSeq(ENDED);
+        return { ok: true, queued: false };
+      }
+      emitSeq(COMPACTED);
+      return { ok: true, queued: false };
+    },
+    events: () => fakeLog,
+    opts: { lateBoundaryMs: 30, maxAttempts: 3, timeoutMs: 2_000, queueTimeoutMs: 2_000 },
+  });
+  const r = await sm.c.run(id, { focus: "x", cap: 200_000, kind: "lead" });
+  assert.equal(r.outcome, "ok");
+  assert.equal(r.attempts, 2);
+  assert.deepEqual(r.retries, ["gone"]);
+  assert.match(sm.lines[0], /attempts=2 retries=gone$/);
+});
+
 test("K2a compactLanding: steered / direct / gone from the runner log", () => {
   assert.equal(compactLanding(STEERED_LOG()), "steered");
   assert.equal(compactLanding(DIRECT_LOG()), "direct");
