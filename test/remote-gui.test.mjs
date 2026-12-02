@@ -10,7 +10,7 @@ import {
   EXIT_GUI_CLEANUP,
   EXIT_GUI_NO_SESSION,
   EXIT_GUI_NOT_APPROVED,
-  GUI_TASK_START_DATE,
+  GUI_START_DATE_PS,
   buildGuiSpec,
   encodedPs,
   guiScripts,
@@ -152,7 +152,8 @@ describe("remote --gui helpers", () => {
     for (const s of [guiScripts.query(), guiScripts.setup(rel), guiScripts.launch(rel, "VS-remote-gui-0123456789abcdef"), guiScripts.launch(rel, "t", { dryRun: true }), guiScripts.wait(rel, 3620), guiScripts.cleanup(rel, "VS-remote-gui-0123456789abcdef")]) {
       assert.ok(encodedPs(s).length <= MAX_WIN_CMD_LEN, `${s.split("\n")[0]} is ${encodedPs(s).length}`);
     }
-    assert.match(guiScripts.launch(rel, "T"), /\/it \/rl LIMITED/);
+    assert.match(guiScripts.launch(rel, "T"), /\/sc ONCE \/sd ' \+ \$sd \+ ' \/st 00:00 \/it \/rl LIMITED \/f/);
+    assert.doesNotMatch(guiScripts.launch(rel, "T"), /01\/01\/2000/);
     assert.match(guiScripts.cleanup(rel, "T"), /\/delete \/tn T \/f/);
   });
 
@@ -381,7 +382,9 @@ describe("remote --gui flow", () => {
     assert.ok(!files.some((f) => f.endsWith("spec.json")), files.join(","));
     for (const s of h.steps) assert.doesNotMatch(s.script, /dryrunsecret42/);
     const launch = h.steps.find((s) => s.step === "launch").script;
-    assert.ok(launch.includes(`/sc ONCE /sd ${GUI_TASK_START_DATE} /st 00:00`), launch);
+    assert.ok(launch.includes(GUI_START_DATE_PS), launch);
+    assert.ok(launch.includes("/sc ONCE /sd ' + $sd + ' /st 00:00"), launch);
+    assert.doesNotMatch(launch, /01\/01\/2000/);
   });
 
   test("a real run passes -- to scp before the paths", async () => {

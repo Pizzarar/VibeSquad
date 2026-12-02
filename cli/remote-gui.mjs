@@ -44,8 +44,18 @@ export const DEFAULT_APPROVE_WAIT_SEC = 15 * 60;
 export const MAX_APPROVE_WAIT_SEC = 30 * 60; // the server's approval TTL: waiting longer cannot succeed
 export const DEFAULT_GUI_LOCK_WAIT_SEC = 300;
 export const GUI_WAIT_GRACE_SEC = 20;
-/** The one-shot trigger date is in the past, so the task only ever starts via an explicit `/run` (never at 00:00). */
-export const GUI_TASK_START_DATE = "01/01/2000";
+/**
+ * Computes a past `/sd` date (`2000-01-01`, so the ONCE trigger only ever starts via explicit `/run`, never at 00:00)
+ * in the Windows host's short-date order and separator, normalized to the 2+2+4 Gregorian digits `schtasks /sd` requires
+ * (`M/d/yyyy` -> `MM/dd/yyyy`, `dd.MM.yy` -> `dd.MM.yyyy`, spaces/eras/trailing dots stripped, `InvariantCulture` calendar).
+ */
+export const GUI_START_DATE_PS = [
+  "$p = [Globalization.CultureInfo]::CurrentCulture.DateTimeFormat.ShortDatePattern -replace \"'[^']*'\", ''",
+  "$sep = if ($p -match '[./-]') { $Matches[0] } else { '/' }",
+  "$tok = @([regex]::Matches($p, 'y+|M+|(?<!d)d{1,2}(?!d)') | ForEach-Object { switch -CaseSensitive ($_.Value[0]) { 'y' { 'yyyy' } 'M' { 'MM' } 'd' { 'dd' } } })",
+  "$fmt = if (($tok | Select-Object -Unique).Count -eq 3 -and $tok.Count -eq 3) { $tok -join $sep } else { 'MM/dd/yyyy' }",
+  "$sd = [datetime]::new(2000, 1, 1).ToString($fmt, [Globalization.CultureInfo]::InvariantCulture)",
+].join("\n");
 export const GUI_WRAPPER_PATH = fileURLToPath(new URL("../scripts/remote/gui-wrapper.ps1", import.meta.url));
 const SSH_BASE_ARGS = Object.freeze(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
 const CLOSED = new Set(["denied", "expired", "cancelled", "voided", "consumed"]);
@@ -91,8 +101,9 @@ export const guiScripts = {
       INVOKE_NATIVE,
       runDirExpr(rel),
       "if (-not (Test-Path -LiteralPath (Join-Path $d 'gui-wrapper.ps1'))) { Write-Output 'VSGUI_NO_WRAPPER'; exit 21 }",
+      GUI_START_DATE_PS,
       `$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \\"' + $d + '\\gui-wrapper.ps1\\"'`,
-      `$c = Invoke-Native 'schtasks.exe' ('/create /tn ${safeName(task)} /tr "' + $tr + '" /sc ONCE /sd ${GUI_TASK_START_DATE} /st 00:00 /it /rl LIMITED /f')`,
+      `$c = Invoke-Native 'schtasks.exe' ('/create /tn ${safeName(task)} /tr "' + $tr + '" /sc ONCE /sd ' + $sd + ' /st 00:00 /it /rl LIMITED /f')`,
       "Write-Output \"VSGUI_CREATE $($c.code)\"",
       "if ($c.code -ne 0) { Write-Output $c.out; exit 22 }",
       ...(dryRun
