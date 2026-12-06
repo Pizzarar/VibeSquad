@@ -1,5 +1,5 @@
-// Mask inline credentials in shell commands before storing or exposing them in /health, logs or tool events (idea-1408 M2, idea-1431).
-const URL_USERINFO_RE = /(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@\s/]+)@/g;
+// Mask inline credentials in shell commands before storing or exposing them in /health, logs or tool events (idea-1408 M2, idea-1431). idea-1433: the second lookbehind arm lets a URL glued to a short flag (curl -xhttp://u:pw@h, pip -ihttps://...) mask too.
+const URL_USERINFO_RE = /(?:(?<![a-zA-Z0-9+.-])|(?<=(?:^|[\s;|&(])-[a-zA-Z]))([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@\s/]+)@/g;
 const AUTH_HEADER_RE = /\b(Authorization\s*:\s*(?:Bearer|token|Basic)\s+)[^\s"']+/gi;
 const ENV_SECRET_RE = /(^|[\s;|&(])([A-Za-z_]\w*(?:TOKEN|KEY|SECRET|PASSWORD|PASS)\w*)=(?:"[^"]*"|'[^']*'|\S+)/gi;
 const FLAG_SECRET_EQ_RE = /(^|[\s;|&(])(--(?:password|token|api-key|secret))=(?:"[^"]*"|'[^']*'|\S+)/gi;

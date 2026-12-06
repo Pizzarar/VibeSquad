@@ -14,6 +14,7 @@ import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '.
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
 const CLAUDE_WINDOWS = { five_hour: '5h', seven_day: 'weekly' };
 
+// Numeric input is epoch MILLISECONDS (callers holding seconds multiply by 1000); strings go through Date.parse.
 function normalizeResetsAt(v) {
   if (v === null || v === undefined || v === '') return null;
   const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
@@ -22,7 +23,7 @@ function normalizeResetsAt(v) {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-// rate_limit_event -> [{ window, usedPct, resetsAt }]. utilization is a 0-1 fraction, resetsAt epoch seconds.
+// rate_limit_event -> [{ window, usedPct, resetsAt }]. utilization is a 0-1 fraction, resetsAt epoch seconds (values <= 1e9, e.g. a stray 1/true, are not real timestamps and read as null).
 // Windows other than 5h/weekly (e.g. seven_day_opus) are ignored.
 export function parseClaudeRateLimit(m) {
   const info = m?.rate_limit_info;
@@ -36,7 +37,7 @@ export function parseClaudeRateLimit(m) {
     if (!window || !Number.isFinite(w?.utilization)) continue;
     const rawReset = w.resetsAt ?? info.resetsAt;
     const resets = rawReset === null || rawReset === undefined || rawReset === '' ? NaN : Number(rawReset);
-    out.push({ window, usedPct: round1(w.utilization * 100), resetsAt: Number.isFinite(resets) && resets > 0 ? normalizeResetsAt(resets * 1000) : null });
+    out.push({ window, usedPct: round1(w.utilization * 100), resetsAt: Number.isFinite(resets) && resets > 1e9 ? normalizeResetsAt(resets * 1000) : null });
   }
   return out;
 }

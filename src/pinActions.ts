@@ -18,6 +18,8 @@ import {
   patchLane,
   resolvePin,
   runSpinOffOnce,
+  beginSpinOffStart,
+  endSpinOffStart,
   slugLaneId,
   uniqueLaneId,
   type Pin,
@@ -763,8 +765,6 @@ const SPIN_OFF_KEY = "vibesquad.spinOffDismissed";
 export const isSpinOffDismissed = (messageId: string): boolean => isDismissed(SPIN_OFF_KEY, messageId);
 export const dismissSpinOff = (messageId: string): void => dismiss(SPIN_OFF_KEY, messageId);
 
-const spinOffStartFlight = new Set<string>();
-
 /**
  * Create every Team of a confirmed spin-off block as a pin in the squad (no overlap refusal: the user confirmed the
  * list; exact ids still dedupe inside createPin) and immediately quick-start each new lane's Brainstorm Buddy in
@@ -776,8 +776,7 @@ export const createSpinOffPins = async (
   teams: { name: string; brief: string }[],
   deps: CreatePinDeps = {},
 ) => {
-  if (spinOffStartFlight.has(key)) return null;
-  spinOffStartFlight.add(key);
+  if (!beginSpinOffStart(key)) return null;
   try {
     const startPromises: Promise<unknown>[] = [];
     const results = await runSpinOffOnce(
@@ -800,6 +799,6 @@ export const createSpinOffPins = async (
     await Promise.allSettled(startPromises);
     return results;
   } finally {
-    spinOffStartFlight.delete(key);
+    endSpinOffStart(key);
   }
 };

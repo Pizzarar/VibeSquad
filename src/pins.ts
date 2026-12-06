@@ -405,7 +405,18 @@ export const subscribeSpinOff = (l: () => void): (() => void) => {
   return () => spinListeners.delete(l);
 };
 export const spinOffVersion = (): number => spinVersion;
-export const isSpinOffRunning = (key: string): boolean => spinFlight.has(key);
+const spinStartFlight = new Set<string>();
+/** idea-1599: the awaited Buddy-start phase of createSpinOffPins also counts as running, so the card stays busy. Returns false when already in flight. */
+export const beginSpinOffStart = (key: string): boolean => {
+  if (spinStartFlight.has(key)) return false;
+  spinStartFlight.add(key);
+  spinChanged();
+  return true;
+};
+export const endSpinOffStart = (key: string): void => {
+  if (spinStartFlight.delete(key)) spinChanged();
+};
+export const isSpinOffRunning = (key: string): boolean => spinFlight.has(key) || spinStartFlight.has(key);
 /** The rows of an offer that have not been created yet. */
 export const spinOffRemaining = <T,>(key: string, teams: T[]): T[] => teams.filter((_, i) => !spinDone.get(key)?.has(i));
 
