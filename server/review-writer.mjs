@@ -17,8 +17,11 @@ import { isReviewerAgent } from "./verdict.mjs";
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
 export const WRITER_FAMILY_LABEL = "vs.writer-family";
 export const WRITER_FAMILY_ENV = "VS_WRITER_FAMILY";
+/** Where the stamped writer family came from (label | branch), for the route metric. */
+export const WRITER_SOURCE_LABEL = "vs.writer-source";
+export const WRITER_SOURCE_ENV = "VS_WRITER_SOURCE";
 /** Caller labels that name the writer explicitly (source a). */
-export const WRITER_LABEL_KEYS = Object.freeze(["writerFamily", "writer-family", "writer"]);
+export const WRITER_LABEL_KEYS = Object.freeze(["writerFamily", "writer-family", "writer", "vs.writer-family"]);
 
 /** The review families: who can review whom. Claude direct and Claude on agy are one family (same models). */
 export const REVIEW_FAMILIES = Object.freeze(["claude", "gemini", "opencode"]);
@@ -128,6 +131,8 @@ export function writerFamiliesFromAgents(branch, agents) {
 /**
  * The writer families of a Review spawn: { families, source: "label" | "branch" | "unknown", branch }.
  * `agents` may be a list or a () => list|Promise<list> (only called when no explicit label names the writer).
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>)}} [opts]
+ * @returns {Promise<{families: string[], source: string, branch: string}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
@@ -144,7 +149,11 @@ export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
   return fromBranch.length ? { families: fromBranch, source: "branch", branch } : { families: [], source: "unknown", branch };
 }
 
-/** Latest reset (ISO) among a route family's cap entry and its usage rows; "" when none is known. */
+/**
+ * Latest reset (ISO) among a route family's cap entry and its usage rows; "" when none is known.
+ * @param {string} routeFamily
+ * @param {{usageList?: any[], capMap?: Record<string, any>}} [opts]
+ */
 export function familyResetIso(routeFamily, { usageList = [], capMap = {} } = {}) {
   const toMs = (raw) => {
     if (raw === undefined || raw === null || raw === "") return NaN;
@@ -169,7 +178,10 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {} } = {}
   return Number.isFinite(best) ? new Date(best).toISOString() : "";
 }
 
-/** The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required). */
+/**
+ * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
+ * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string}} [opts]
+ */
 export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "" } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   const rule = `the same family can't review its own work (writer=${w}; profiles.mjs Review rule)`;

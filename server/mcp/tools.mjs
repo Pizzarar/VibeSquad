@@ -18,6 +18,7 @@ import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
+import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, resolveWriterFamilies } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
 import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
@@ -599,6 +600,24 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       );
     }
   }
+  // idea-1517 (@per V1): a Review spawn carries its writer's family, so the spawn hook drops it from the Review chain.
+  // Explicit writer label first, else branch (labels.branch/unit or the worktree cwd) -> implementer runs (archived too).
+  // The hook re-resolves when no stamp arrives (other spawn paths); unknown = today's chain + a review-writer=unknown metric.
+  delete labels[WRITER_SOURCE_LABEL];
+  if (!asLead && isReviewRole(profile?.roleKey || profile?.name || profileName)) {
+    const w = await resolveWriterFamilies({
+      labels,
+      cwd: spawnCwd,
+      agents: async () => entriesOf(await ctx.withBackend({ lane: labels.lane }, (b) => (b.fetchAgents ?? b.listAgents).call(b, { filter: { includeArchived: true } }))).map((e) => e?.agent ?? e),
+    });
+    delete labels[WRITER_FAMILY_LABEL];
+    if (w.families.length) {
+      labels[WRITER_FAMILY_LABEL] = w.families.join("+");
+      labels[WRITER_SOURCE_LABEL] = w.source;
+    }
+  } else {
+    delete labels[WRITER_FAMILY_LABEL];
+  }
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   const env = {
     VS_ROLE: role,
@@ -606,6 +625,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}),
     ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}),
     ...(allowMainCheckout ? { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } : {}),
+    ...(labels[WRITER_FAMILY_LABEL] ? { [WRITER_FAMILY_ENV]: labels[WRITER_FAMILY_LABEL], [WRITER_SOURCE_ENV]: labels[WRITER_SOURCE_LABEL] || "label" } : {}),
     ...(labels.lane ? { VS_LANE: labels.lane } : {}),
     ...(labels.team ? { VS_TEAM: labels.team } : {}),
   };

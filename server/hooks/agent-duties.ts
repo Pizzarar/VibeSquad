@@ -82,6 +82,18 @@ import {
   unknownQuotaFamilies,
 } from "../spawn-route.mjs";
 import { armRouteFor } from "../exp6-arm.mjs";
+import {
+  WRITER_FAMILY_ENV,
+  WRITER_FAMILY_LABEL,
+  WRITER_SOURCE_ENV,
+  WRITER_SOURCE_LABEL,
+  familyResetIso,
+  formatReviewWaits,
+  parseWriterFamilies,
+  resolveWriterFamilies,
+  reviewFamilyOf,
+  routeFamiliesOf,
+} from "../review-writer.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -2430,10 +2442,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!exModel && !exEffort) return hit;
           return ((roleSpawnProfile(name, { ...args, directClaude: true }) as T) ?? hit);
         };
+        // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer source: spawn_worker's
+        // stamp (vs.writer-family / VS_WRITER_FAMILY: an explicit writer label, else branch -> implementer runs), else an
+        // explicit writer label here, else the branch (label or worktree cwd) -> implementer runs in the live agent list.
+        // Unknown: today's chain, and the route metric says review-writer=unknown.
+        let reviewWriter: { families: string[]; source: string } | null = null;
+        if (requestedProfileName && isReviewRole(requestedProfileName)) {
+          const stamped = parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || env?.[WRITER_FAMILY_ENV] || "");
+          if (stamped.length) {
+            reviewWriter = { families: stamped, source: String(reqLabels[WRITER_SOURCE_LABEL] || env?.[WRITER_SOURCE_ENV] || "label") };
+          } else {
+            const got = await resolveWriterFamilies({
+              labels: reqLabels,
+              cwd,
+              agents: async () => {
+                if (!paseoApi) return [];
+                const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, page: { limit: 500 } } as any);
+                return ((res?.entries ?? []) as any[]).map((e) => ({ ...e.agent, labels: e.agent?.labels ?? {} }));
+              },
+            });
+            reviewWriter = { families: got.families, source: got.source };
+          }
+        }
         if (requestedProfileName && !profileMatch?.explicit) {
           const roles = liveRoles(loadStoredProfiles());
           if (roleNameHit(requestedProfileName, roles)) {
             const args = {
+              writerFamilies: reviewWriter?.families ?? [],
               stakes: stakesRaw,
               kind: kindRaw,
               caps: cappedFamilies(usageList, [provider]),
@@ -2446,6 +2481,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
             roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
+            const waits = (roleRoute as any)?.reviewWaits;
+            if (waits) {
+              const capMap = readCappedProviderMap();
+              const resets: Record<string, string> = {};
+              for (const f of waits.waitingOn ?? []) resets[f] = familyResetIso(f, { usageList, capMap });
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned });
+              logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
+              throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
               throw Object.assign(
@@ -2573,6 +2617,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               reqLabels.profile = fo.profile.name;
               log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             }
+          }
+        }
+
+        // idea-1517: an old review name (Review - Gemini / Review - Sonnet) that is, or failed over into, the writer's family.
+        if (!roleRoute && matchedProfile && reviewWriter?.families.length && isReviewRole(matchedProfile.name)) {
+          const landed = reviewFamilyOf(matchedProfile.provider, matchedProfile.model);
+          if (landed && reviewWriter.families.includes(landed)) {
+            const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
+            const waitingOn = failoverProfileName
+              ? cappedFamilies(usageList, [provider]).filter((f) => f !== "agy-claude" && !writerRoute.has(f))
+              : [];
+            const capMap = readCappedProviderMap();
+            const resets: Record<string, string> = {};
+            for (const f of waitingOn) resets[f] = familyResetIso(f, { usageList, capMap });
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: failoverProfileName ? "" : matchedProfile.name });
+            logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name}`, []);
+            throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
         }
 
@@ -2933,6 +2994,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   ? "claude"
                   : "",
             softReason: roleRoute?.route?.softReason || softFailoverReason || "",
+            writerSkip: roleRoute?.route?.writerSkip || "",
+            reviewWriter: reviewWriter
+              ? reviewWriter.families.length
+                ? `${reviewWriter.source}:${reviewWriter.families.join("+")}`
+                : "unknown"
+              : "",
           });
           logProfileMetric(reqLabels, cwd, `route: ${routeText}`, reqAgentId ? [reqAgentId] : []);
           // R2 (PLAN_PER_ROLES_LADDER_1125): the reason the spawn SHOWS (`Role · model · reason`: drawer header, spawn_worker
