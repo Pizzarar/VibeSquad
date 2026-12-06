@@ -601,8 +601,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     }
   }
   // idea-1517 (@per V1): a Review spawn carries its writer's family, so the spawn hook drops it from the Review chain.
-  // Explicit writer label first, else branch (labels.branch/unit or the worktree cwd) -> implementer runs (archived too).
-  // The hook re-resolves when no stamp arrives (other spawn paths); unknown = today's chain + a review-writer=unknown metric.
+  // Families = explicit writer label UNION branch record (labels.branch/unit and the worktree cwd -> implementer runs,
+  // archived too): a label can add a family, never hide the real writer's. The hook re-resolves and unions again (the stamp
+  // is only an extra input there); unknown = today's chain + a review-writer=unknown metric.
   delete labels[WRITER_SOURCE_LABEL];
   if (!asLead && isReviewRole(profile?.roleKey || profile?.name || profileName)) {
     const w = await resolveWriterFamilies({

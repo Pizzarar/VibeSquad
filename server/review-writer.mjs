@@ -4,11 +4,13 @@
 // a wasted run: the Review chain drops the writer's family, and when every other family is capped the spawn refuses with
 // "review waits: <family> capped until <reset>".
 //
-// Pure helpers (no file or network reads). Writer family source, in order:
+// Pure helpers (no file or network reads). Writer family sources (UNION, never either/or):
 //   (a) an explicit label on the Review spawn: `writerFamily` / `writer-family` / `writer` (a family, provider or model id);
-//   (b) the branch (`branch` / `unit` label, else the worktree basename of the spawn cwd) -> the implementer runs that
-//       worked in that worktree (agent list), judged with the verdict gate's own reviewer test (verdict.mjs isReviewerAgent,
-//       read only).
+//   (b) every branch the spawn points at (`branch` / `unit` label AND the worktree basename of the spawn cwd) -> the
+//       implementer runs that worked there (agent list), judged with the verdict gate's own reviewer test (verdict.mjs
+//       isReviewerAgent, read only).
+// Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
+// "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
@@ -17,7 +19,7 @@ import { isReviewerAgent } from "./verdict.mjs";
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
 export const WRITER_FAMILY_LABEL = "vs.writer-family";
 export const WRITER_FAMILY_ENV = "VS_WRITER_FAMILY";
-/** Where the stamped writer family came from (label | branch), for the route metric. */
+/** Where the stamped writer family came from (label | branch | label+branch), for the route metric only (never trusted). */
 export const WRITER_SOURCE_LABEL = "vs.writer-source";
 export const WRITER_SOURCE_ENV = "VS_WRITER_SOURCE";
 /** Caller labels that name the writer explicitly (source a). */
@@ -43,8 +45,10 @@ export function reviewFamilyOf(provider, model = "") {
   const fam = spawnFamily(p, m) || normalizeProviderFamily(p);
   if (fam === "claude" || fam === AGY_CLAUDE_FAMILY) return "claude";
   if (fam === "antigravity-cli") {
+    // agy serving a Claude model is agy-claude: the claude review family (an Implement run on agy-claude wrote Claude work).
+    if (m.startsWith("claude") || ["sonnet", "opus", "haiku", "fable"].includes(m)) return "claude";
     // agy serving a non-Claude, non-Gemini model (the claude-gpt pool's GPT ids) is neither family we route reviews to.
-    if (m && !m.startsWith("gemini") && !m.startsWith("claude")) return "";
+    if (m && !m.startsWith("gemini")) return "";
     return "gemini";
   }
   if (fam === "opencode") return "opencode";
@@ -71,13 +75,13 @@ export function parseWriterFamilies(raw) {
   return out;
 }
 
-/** Source (a): the writer family an explicit spawn label names, [] when none. */
+/** Source (a): the writer families every explicit spawn label names (union across WRITER_LABEL_KEYS), [] when none. */
 export function explicitWriterFamilies(labels) {
+  const out = [];
   for (const k of WRITER_LABEL_KEYS) {
-    const v = clean(labels?.[k]);
-    if (v) return parseWriterFamilies(v);
+    for (const f of parseWriterFamilies(clean(labels?.[k]))) if (!out.includes(f)) out.push(f);
   }
-  return [];
+  return out;
 }
 
 /** Last path segment of a cwd, lowercased ("" for a main checkout with no /worktrees/ segment). */
@@ -89,9 +93,20 @@ export function worktreeNameOfCwd(cwd) {
 
 /** The unit branch a Review spawn is about: `branch` / `unit` label, else the worktree it runs in. "" when unknown. */
 export function reviewBranchOf(labels, cwd) {
-  const b = clean(labels?.branch) || clean(labels?.unit);
-  if (b) return b.replace(/^origin\//, "").toLowerCase();
-  return worktreeNameOfCwd(cwd);
+  return reviewBranchesOf(labels, cwd)[0] ?? "";
+}
+
+/**
+ * Every branch name a Review spawn points at: `branch` label, `unit` label and the spawn cwd's worktree basename (deduped,
+ * that order). All are looked up, so a `branch` label naming some other unit cannot hide the worktree's real writer.
+ */
+export function reviewBranchesOf(labels, cwd) {
+  const out = [];
+  for (const raw of [clean(labels?.branch), clean(labels?.unit), worktreeNameOfCwd(cwd)]) {
+    const b = raw.replace(/^origin\//, "").toLowerCase();
+    if (b && !out.includes(b)) out.push(b);
+  }
+  return out;
 }
 
 /** True when an agent record is an implementer-side run for writer-family purposes (a worker that is not a reviewer). */
@@ -129,24 +144,33 @@ export function writerFamiliesFromAgents(branch, agents) {
 }
 
 /**
- * The writer families of a Review spawn: { families, source: "label" | "branch" | "unknown", branch }.
- * `agents` may be a list or a () => list|Promise<list> (only called when no explicit label names the writer).
+ * The writer families of a Review spawn: { families, source: "label" | "branch" | "label+branch" | "unknown", branch }.
+ * Families = explicit label families UNION the branch record's (all branches from reviewBranchesOf). The branch record is
+ * always read when a branch is known, so a caller label can add families but never drop the real implementer's.
+ * `agents` may be a list or a () => list|Promise<list>.
  * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>)}} [opts]
  * @returns {Promise<{families: string[], source: string, branch: string}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
-  const branch = reviewBranchOf(labels, cwd);
-  if (fromLabel.length) return { families: fromLabel, source: "label", branch };
-  if (!branch) return { families: [], source: "unknown", branch: "" };
-  let list = [];
-  try {
-    list = typeof agents === "function" ? await agents() : agents;
-  } catch {
-    list = [];
+  const branches = reviewBranchesOf(labels, cwd);
+  const branch = branches[0] ?? "";
+  let fromBranch = [];
+  if (branches.length) {
+    let list = [];
+    try {
+      list = typeof agents === "function" ? await agents() : agents;
+    } catch {
+      list = [];
+    }
+    for (const b of branches) {
+      for (const f of writerFamiliesFromAgents(b, Array.isArray(list) ? list : [])) if (!fromBranch.includes(f)) fromBranch.push(f);
+    }
   }
-  const fromBranch = writerFamiliesFromAgents(branch, Array.isArray(list) ? list : []);
-  return fromBranch.length ? { families: fromBranch, source: "branch", branch } : { families: [], source: "unknown", branch };
+  const families = [...fromBranch];
+  for (const f of fromLabel) if (!families.includes(f)) families.push(f);
+  const source = fromLabel.length && fromBranch.length ? "label+branch" : fromBranch.length ? "branch" : fromLabel.length ? "label" : "unknown";
+  return { families, source, branch };
 }
 
 /**

@@ -85,8 +85,6 @@ import { armRouteFor } from "../exp6-arm.mjs";
 import {
   WRITER_FAMILY_ENV,
   WRITER_FAMILY_LABEL,
-  WRITER_SOURCE_ENV,
-  WRITER_SOURCE_LABEL,
   familyResetIso,
   formatReviewWaits,
   parseWriterFamilies,
@@ -2446,23 +2444,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // stamp (vs.writer-family / VS_WRITER_FAMILY: an explicit writer label, else branch -> implementer runs), else an
         // explicit writer label here, else the branch (label or worktree cwd) -> implementer runs in the live agent list.
         // Unknown: today's chain, and the route metric says review-writer=unknown.
+        // Security (tierA): the stamp (label or env twin) is caller-reachable on other spawn paths, so it is never trusted
+        // alone: it only ADDS families to the branch record, which is always re-read here (resolveWriterFamilies unions).
         let reviewWriter: { families: string[]; source: string } | null = null;
         if (requestedProfileName && isReviewRole(requestedProfileName)) {
-          const stamped = parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || env?.[WRITER_FAMILY_ENV] || "");
-          if (stamped.length) {
-            reviewWriter = { families: stamped, source: String(reqLabels[WRITER_SOURCE_LABEL] || env?.[WRITER_SOURCE_ENV] || "label") };
-          } else {
-            const got = await resolveWriterFamilies({
-              labels: reqLabels,
-              cwd,
-              agents: async () => {
-                if (!paseoApi) return [];
-                const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, page: { limit: 500 } } as any);
-                return ((res?.entries ?? []) as any[]).map((e) => ({ ...e.agent, labels: e.agent?.labels ?? {} }));
-              },
-            });
-            reviewWriter = { families: got.families, source: got.source };
-          }
+          const stamped = [
+            ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
+            ...parseWriterFamilies(env?.[WRITER_FAMILY_ENV] || ""),
+          ];
+          const got = await resolveWriterFamilies({
+            labels: stamped.length ? { ...reqLabels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : reqLabels,
+            cwd,
+            agents: async () => {
+              if (!paseoApi) return [];
+              const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, page: { limit: 500 } } as any);
+              return ((res?.entries ?? []) as any[]).map((e) => ({ ...e.agent, labels: e.agent?.labels ?? {} }));
+            },
+          });
+          reviewWriter = { families: got.families, source: got.source };
         }
         if (requestedProfileName && !profileMatch?.explicit) {
           const roles = liveRoles(loadStoredProfiles());
