@@ -5,7 +5,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,10 +14,13 @@ import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import {
+  CLAUDE_CROSS_LABEL,
   WRITER_FAMILY_ENV,
   WRITER_FAMILY_LABEL,
   WRITER_SOURCE_ENV,
   WRITER_SOURCE_LABEL,
+  claudeCrossVerdict,
+  claudeModelKeyOf,
   explicitWriterFamilies,
   familyResetIso,
   formatReviewWaits,
@@ -52,6 +55,9 @@ const reviewRun = (provider, model) => ({
   title: "Review · unit",
   labels: { role: "worker", profile: "Review", team: "vibesquad", lane: "perfection" },
 });
+
+/** resolveWriterFamilies' family fields only (idea-1798 adds writerModels / writerModelsKnown / tips, asserted separately). */
+const core = ({ writerModels, writerModelsKnown, tips, ...rest }) => rest;
 
 // ---- pure helpers
 
@@ -165,17 +171,17 @@ test("writerFamiliesFromAgents: implementer runs only (reviewers, leads, pre-che
 
 test("resolveWriterFamilies: branch record from cwd; unknown when nothing matches; agents() not needed without a branch", async () => {
   const agents = [implRun("claude", "claude-opus-5-5")];
-  assert.deepEqual(await resolveWriterFamilies({ labels: {}, cwd: CWD, agents }), { families: ["claude"], source: "branch", branch: UNIT });
-  assert.deepEqual(await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [] }), { families: [], source: "unknown", branch: UNIT });
+  assert.deepEqual(core(await resolveWriterFamilies({ labels: {}, cwd: CWD, agents })), { families: ["claude"], source: "branch", branch: UNIT });
+  assert.deepEqual(core(await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [] })), { families: [], source: "unknown", branch: UNIT });
   let called = 0;
   const r = await resolveWriterFamilies({ labels: {}, cwd: "/home/u/projects/VibeSquad", agents: () => (called++, agents) });
-  assert.deepEqual(r, { families: [], source: "unknown", branch: "" });
+  assert.deepEqual(core(r), { families: [], source: "unknown", branch: "" });
   assert.equal(called, 0);
   // A throwing agent list degrades to unknown, never throws.
   const bad = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: async () => { throw new Error("down"); } });
   assert.equal(bad.source, "unknown");
   // Explicit label alone (no branch known).
-  assert.deepEqual(await resolveWriterFamilies({ labels: { writer: "gemini" }, cwd: "", agents: [] }), { families: ["gemini"], source: "label", branch: "" });
+  assert.deepEqual(core(await resolveWriterFamilies({ labels: { writer: "gemini" }, cwd: "", agents: [] })), { families: ["gemini"], source: "label", branch: "" });
 });
 
 test("security: a caller writer label cannot hide the branch's real implementer (label + branch record are unioned)", async () => {
@@ -318,7 +324,7 @@ function withEnv(fn) {
   };
 }
 
-function harness({ usage = [], cappedProviders = {} } = {}) {
+function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
   const before = new Map();
   const on = new Map();
   const server = {
@@ -331,7 +337,8 @@ function harness({ usage = [], cappedProviders = {} } = {}) {
       return () => on.delete(name);
     },
   };
-  const stop = createPlugin({ usageProviders: () => usage, cappedProviders, log: () => {} })(server);
+  const stop = createPlugin({ usageProviders: () => usage, cappedProviders, log: () => {}, ...(queueInboxCard ? { queueInboxCard } : {}) })(server);
+  let paseoClient = null;
   const spawn = async (config, extra = {}) => {
     const req = { config: { title: "Rev", cwd: CWD, ...config }, prompt: "review this diff", ...extra };
     return (await before.get("agent.create")({ request: req })) ?? req;
@@ -346,13 +353,16 @@ function harness({ usage = [], cappedProviders = {} } = {}) {
         setLabels: async () => {},
       },
     };
+    paseoClient = paseo;
     try {
       await on.get("agent.created")?.({ agent: { id: "rn-attach", labels: {}, cwd: "/tmp/none" } }, { paseo });
     } catch {
       // The attach agent itself is irrelevant; only the stored client matters.
     }
   };
-  return { spawn, stop, attachPaseo, hook: (req) => before.get("agent.create")({ request: req }) };
+  /** idea-1798: fire agent.created for a spawned agent (the reviewer now has an id). */
+  const created = (agent) => on.get("agent.created")?.({ agent }, { paseo: paseoClient });
+  return { spawn, stop, attachPaseo, created, hook: (req) => before.get("agent.create")({ request: req }) };
 }
 
 const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });
@@ -409,17 +419,24 @@ test(
 );
 
 test(
-  "hook: branch record via agent list (Claude implementer in the cwd worktree) + agy capped -> refused, never claude",
+  "hook: branch record via agent list (Opus+Sonnet or unknown-model Claude implementers) + agy capped -> refused, never claude",
   withEnv(async () => {
-    const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
-    try {
-      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5"), reviewRun("antigravity-cli", "gemini-4-neon")]);
-      await assert.rejects(
-        () => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") }),
-        (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=claude/.test(e.message),
-      );
-    } finally {
-      h.stop?.();
+    // idea-1798: one Claude writer line would now get claude-cross; mixed lines or an unknown model still wait.
+    for (const writers of [
+      [implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")],
+      [implRun("claude", "claude-sonnet-5-5"), { ...implRun("claude", ""), id: "rn-claude-nomodel" }],
+    ]) {
+      const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+      try {
+        await h.attachPaseo([...writers, reviewRun("antigravity-cli", "gemini-4-neon")]);
+        await assert.rejects(
+          () => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") }),
+          (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=claude/.test(e.message),
+          writers.map((w) => w.model || "?").join("+"),
+        );
+      } finally {
+        h.stop?.();
+      }
     }
   }),
 );
@@ -427,25 +444,34 @@ test(
 test(
   "hook security: a forged writer label (gemini) on a Claude-written branch cannot route the review to claude",
   withEnv(async () => {
-    const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
-    try {
-      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
-      for (const extra of [
-        { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "gemini", "vs.writer-source": "branch" }) },
-        { labels: LABELS("Review", { writer: "gemini", branch: "some-other-unit" }) },
-        { labels: LABELS("Review"), env: { [WRITER_FAMILY_ENV]: "gemini" } },
-      ]) {
-        let out = null;
-        try {
-          out = await h.spawn({ provider: "antigravity-cli" }, extra);
-        } catch (e) {
-          assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
-          continue;
+    // idea-1798: a Sonnet-written branch may get an Opus claude-cross reviewer, never a Sonnet one; an Opus+Sonnet-written
+    // branch gets no Claude reviewer at all. The forged gemini label changes neither.
+    for (const [writers, never] of [
+      [[implRun("claude", "claude-sonnet-5-5")], /sonnet/],
+      [[implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")], /./],
+    ]) {
+      const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+      try {
+        await h.attachPaseo(writers);
+        for (const extra of [
+          { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "gemini", "vs.writer-source": "branch" }) },
+          { labels: LABELS("Review", { writer: "gemini", branch: "some-other-unit" }) },
+          { labels: LABELS("Review"), env: { [WRITER_FAMILY_ENV]: "gemini" } },
+        ]) {
+          let out = null;
+          try {
+            out = await h.spawn({ provider: "antigravity-cli" }, extra);
+          } catch (e) {
+            assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
+            continue;
+          }
+          const fam = reviewFamilyOf(out.config.provider, out.config.model);
+          assert.ok(fam !== "claude" || !never.test(String(out.config.model)), `routed to ${out.config.provider}/${out.config.model}`);
+          if (fam === "claude") assert.ok(out.labels["vs.claude-cross"], "a Claude reviewer here is only ever a claude-cross grant");
         }
-        assert.ok(!["claude", "agy-claude"].includes(out.config.provider) && !/^claude/.test(String(out.config.model)), `routed to ${out.config.provider}/${out.config.model}`);
+      } finally {
+        h.stop?.();
       }
-    } finally {
-      h.stop?.();
     }
   }),
 );
@@ -562,15 +588,22 @@ test(
   "M3: legacy Review - Gemini on a Claude-written branch, agy hard-capped + opencode capped -> waits naming antigravity-cli (never Review - Sonnet)",
   withEnv(async () => {
     const usage = [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "opencode", status: "exhausted", usedPct: 100 }, row("claude", 10)];
-    const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, opencode: { capped: true } } });
-    try {
-      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
-      await assert.rejects(
-        () => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") }),
-        (e) => REFUSED(e) && /review waits: [^;]*antigravity-cli capped/.test(e.message) && !/pinned provider/.test(e.message),
-      );
-    } finally {
-      h.stop?.();
+    // idea-1798: mixed Claude writer lines (or an unknown model) leave no claude-cross reviewer, so it still waits.
+    for (const writers of [
+      [implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")],
+      [implRun("claude", "claude-sonnet-5-5"), { ...implRun("claude", ""), id: "rn-claude-nomodel" }],
+    ]) {
+      const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, opencode: { capped: true } } });
+      try {
+        await h.attachPaseo(writers);
+        await assert.rejects(
+          () => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") }),
+          (e) => REFUSED(e) && /review waits: [^;]*antigravity-cli capped/.test(e.message) && !/pinned provider/.test(e.message),
+          writers.map((w) => w.model || "?").join("+"),
+        );
+      } finally {
+        h.stop?.();
+      }
     }
   }),
 );
@@ -809,5 +842,211 @@ test(
     } finally {
       h.stop?.();
     }
+  }),
+);
+
+// ---- idea-1798 (@bug, owner go 12-06 11:00 AM ET): claude-cross. A Claude reviewer on Claude-written work only on a model
+// line no Claude writer used, only while gemini AND opencode are both capped; metric + Gemini spot-check card when used.
+
+const BOTH = ["antigravity-cli", "opencode"];
+const crossV = (writerModels, reviewerModel, { caps = BOTH, known = true, writers = ["claude"] } = {}) =>
+  claudeCrossVerdict({ writers, writerModels, writerModelsKnown: known, caps, reviewerModel });
+
+test("1798 claudeModelKeyOf: Claude model lines; non-Claude and unknown ids are ''", () => {
+  for (const [id, k] of [["claude-opus-5-5", "opus"], ["opus-5-5", "opus"], ["claude-sonnet-5-5", "sonnet"], ["sonnet-5-5-medium", "sonnet"], ["claude-haiku-5-5", "haiku"], ["claude-fable-5-2", "fable"], ["fable", "fable"]]) {
+    assert.equal(claudeModelKeyOf(id), k, id);
+  }
+  for (const id of ["", "claude", "gemini-4-neon", "deepseek-v4", "opusx", "claude-next"]) assert.equal(claudeModelKeyOf(id), "", id);
+});
+
+test("1798 claudeCrossVerdict: Opus on Sonnet-written ok when both capped; refused uncapped, same model, mixed, unknown", () => {
+  assert.deepEqual(crossV(["sonnet"], "claude-opus-5-5"), { ok: true, reason: "", reviewer: "opus" });
+  assert.equal(crossV(["opus"], "claude-sonnet-5-5").ok, true);
+  // deepseek ids count as the opencode family; a Set or a cap map works too.
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: new Set(["antigravity-cli", "deepseek-v4-flash"]) }).ok, true);
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: { "antigravity-cli": true, opencode: true } }).ok, true);
+  // Either family uncapped -> refused.
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: ["antigravity-cli"] }).reason, "uncapped:opencode");
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: [] }).reason, "uncapped:antigravity-cli+opencode");
+  // Same model line.
+  assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet");
+  assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet");
+  // Mixed writers: neither Opus nor Sonnet qualifies.
+  for (const r of ["claude-opus-5-5", "claude-sonnet-5-5"]) assert.equal(crossV(["opus", "sonnet"], r).ok, false, r);
+  // Unknown writer model (fail closed), unknown reviewer model, no Claude writer.
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { known: false }).reason, "writer-model-unknown");
+  assert.equal(crossV([], "claude-opus-5-5").reason, "writer-model-unknown");
+  assert.equal(crossV(["sonnet", "claude"], "claude-opus-5-5").reason, "writer-model-unknown");
+  assert.equal(crossV(["sonnet"], "claude").reason, "reviewer-model-unknown");
+  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { writers: ["gemini"] }).reason, "writer-not-claude");
+});
+
+test("1798 resolveWriterFamilies: writer models from the branch record; labels only add; unknown model or label-only = not known", async () => {
+  const runs = (...models) => models.map((m, i) => ({ ...implRun("claude", m), id: `rn-c${i}` }));
+  const sonnet = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: runs("claude-sonnet-5-5") });
+  assert.deepEqual([sonnet.writerModels, sonnet.writerModelsKnown], [["sonnet"], true]);
+  // A label naming another Claude model ADDS that line (it can never remove sonnet).
+  const added = await resolveWriterFamilies({ labels: { writer: "claude-opus-5-5" }, cwd: CWD, agents: runs("claude-sonnet-5-5") });
+  assert.deepEqual([added.writerModels, added.writerModelsKnown], [["sonnet", "opus"], true]);
+  assert.equal(crossV(added.writerModels, "claude-opus-5-5", { known: added.writerModelsKnown }).ok, false);
+  // A Gemini label cannot remove the Sonnet line either.
+  const gem = await resolveWriterFamilies({ labels: { writer: "gemini" }, cwd: CWD, agents: runs("claude-sonnet-5-5") });
+  assert.deepEqual([gem.families, gem.writerModels], [["claude", "gemini"], ["sonnet"]]);
+  // A Claude run with no model on record: not known (fail closed).
+  const unk = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [...runs("claude-sonnet-5-5"), { ...implRun("claude", ""), id: "rn-nomodel" }] });
+  assert.equal(unk.writerModelsKnown, false);
+  // Security: a forged label naming a Claude model on a branch with no recorded Claude writer unlocks nothing.
+  const forged = await resolveWriterFamilies({ labels: { writer: "claude-sonnet-5-5" }, cwd: CWD, agents: [] });
+  assert.deepEqual([forged.families, forged.writerModels, forged.writerModelsKnown], [["claude"], ["sonnet"], false]);
+  assert.equal(crossV(forged.writerModels, "claude-opus-5-5", { known: forged.writerModelsKnown }).reason, "writer-model-unknown");
+});
+
+test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other Claude line; refusals keep waiting", () => {
+  const route = (models, opts = {}) => roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models, modelsKnown: opts.known ?? true }, caps: opts.caps ?? BOTH, ...(opts.override ? { override: opts.override } : {}), ...(opts.stakes ? { stakes: opts.stakes } : {}) });
+  const s = route(["sonnet"]);
+  assert.equal(s.route.provider, "claude");
+  assert.equal(s.profile.model, "claude-opus-5-5");
+  assert.deepEqual(s.route.claudeCross, { reviewer: "opus", model: "claude-opus-5-5", writers: ["sonnet"] });
+  assert.equal(s.reviewWaits, undefined);
+  assert.equal(route(["sonnet"], { stakes: "tierA-security" }).profile.model, "claude-opus-5-5");
+  assert.equal(route(["opus"]).profile.model, "claude-sonnet-5-5");
+  // Mixed writers, unknown model, claude capped too -> waits; gemini uncapped -> Gemini (no claude-cross).
+  for (const [why, r] of [["mixed", route(["opus", "sonnet"])], ["unknown", route(["sonnet"], { known: false })], ["claude capped", route(["sonnet"], { caps: [...BOTH, "claude"] })]]) {
+    assert.equal(r.reviewWaits?.kind, "capped", why);
+    assert.ok(!isClaudeRoute(r), why);
+  }
+  const g = route(["sonnet"], { caps: ["opencode"] });
+  assert.equal(g.route.provider, "antigravity-cli");
+  assert.equal(g.route.claudeCross, undefined);
+  // Pins: a Sonnet pin on Sonnet-written work still waits (pinned); an Opus pin is a claude-cross reviewer.
+  assert.equal(route(["sonnet"], { override: { provider: "claude", model: "claude-sonnet-5-5" } }).reviewWaits?.kind, "pinned");
+  assert.equal(route(["sonnet"], { override: { provider: "claude", model: "claude-opus-5-5" } }).route.claudeCross?.reviewer, "opus");
+  // No claudeCross argument (callers before idea-1798) = never.
+  assert.equal(roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: BOTH }).reviewWaits?.kind, "capped");
+});
+
+const metricLines = (vsHome) => {
+  const file = join(vsHome, "teams", "vibesquad", "log.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric").map((e) => e.text);
+};
+
+test(
+  "1798 hook: Sonnet-written + gemini & opencode capped -> Opus reviewer, metric line, hook-only label, one Gemini spot-check card",
+  withEnv(async (env) => {
+    const { repo, agents } = evFixture(env); // Gemini only read the branch: Claude Sonnet is the sole writer.
+    const tip = evGit(repo, ["rev-parse", "HEAD"]);
+    const cards = [];
+    const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) });
+    try {
+      await h.attachPaseo(agents);
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      assert.equal(out.config.provider, "claude");
+      assert.equal(out.config.model, "claude-opus-5-5");
+      const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
+      assert.match(stamp, new RegExp(`^reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=${EV_UNIT} tip=${tip}$`));
+      const metric = metricLines(env.vsHome).find((t) => t.startsWith("review-writer: claude-cross "));
+      assert.ok(metric, metricLines(env.vsHome).join("\n"));
+      assert.match(metric, new RegExp(`reviewer=opus\\(claude-opus-5-5\\) writers=sonnet scope=branch caps=gemini,opencode branch=${EV_UNIT} tip=${tip}$`));
+      // The reviewer is created: one card naming branch, tip and reviewer id; a second agent.created does not queue again.
+      const reviewer = { id: "rn-rev-cross", provider: "claude", model: "claude-opus-5-5", cwd: repo, title: "Rev", labels: out.labels };
+      await h.created(reviewer);
+      await h.created(reviewer);
+      assert.equal(cards.length, 1, JSON.stringify(cards));
+      const [{ body, scope }] = cards;
+      assert.match(body.ideas[0], new RegExp(`branch ${EV_UNIT} tip ${tip} was reviewed by rn-rev-cross \\(Claude opus\\) on sonnet-written work`));
+      assert.equal(scope.source, "claude-cross");
+      assert.deepEqual(scope.meta.claudeCross, { branch: EV_UNIT, tip, reviewerId: "rn-rev-cross", reviewer: "opus", writers: ["sonnet"] });
+      assert.ok(metricLines(env.vsHome).some((t) => t === `review-writer: claude-cross spot-check queued reviewer=rn-rev-cross branch=${EV_UNIT} tip=${tip}`));
+      // A non-Claude agent carrying the label queues nothing.
+      await h.created({ ...reviewer, id: "rn-rev-gem", provider: "antigravity-cli", model: "gemini-4-neon" });
+      assert.equal(cards.length, 1);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "1798 hook refusals: gemini uncapped -> Gemini; Sonnet pin on Sonnet work; Opus+Sonnet writers; no label grant, no card",
+  withEnv(async (env) => {
+    const { repo, agents } = evFixture(env);
+    const cards = [];
+    const queueInboxCard = async (body, scope) => (cards.push({ body, scope }), { ok: true });
+    // gemini uncapped (only opencode capped): the Review goes to Gemini, never claude-cross.
+    const h1 = harness({ ...OPENCODE_CAPPED, queueInboxCard });
+    try {
+      await h1.attachPaseo(agents);
+      const out = await h1.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini");
+      assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined);
+      // Even an explicit Opus pin is refused while gemini is uncapped.
+      await assert.rejects(
+        () => h1.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) }),
+        REFUSED,
+      );
+    } finally {
+      h1.stop?.();
+    }
+    const h2 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard });
+    try {
+      await h2.attachPaseo(agents);
+      // Sonnet reviewing Sonnet-written work: refused on every path (profile-override, old name, role pin).
+      for (const [config, extra] of [
+        [{ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) }],
+        [{ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review - Sonnet") }],
+        [{ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review", { [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-sonnet-5-5" }) }],
+      ]) {
+        await assert.rejects(() => h2.spawn(config, extra), REFUSED, JSON.stringify(extra));
+      }
+      // The Opus pin is allowed (and stamped) under the same caps.
+      const ok = await h2.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) });
+      assert.equal(ok.config.model, "claude-opus-5-5");
+      assert.match(String(ok.labels[CLAUDE_CROSS_LABEL]), /^reviewer=opus /);
+    } finally {
+      h2.stop?.();
+    }
+    // Opus+Sonnet writers: no Claude line left -> waits.
+    const h3 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard });
+    try {
+      await h3.attachPaseo([...agents, { ...implRun("claude", "claude-opus-5-5"), id: "rn-ev-opus", cwd: repo, status: "running" }]);
+      for (const config of [{ provider: "antigravity-cli", cwd: repo }, { provider: "claude", model: "claude-opus-5-5", cwd: repo }]) {
+        await assert.rejects(() => h3.spawn(config, { labels: LABELS("Review", { "profile-override": "1" }) }), REFUSED, JSON.stringify(config));
+      }
+    } finally {
+      h3.stop?.();
+    }
+    assert.equal(cards.length, 0);
+  }),
+);
+
+test(
+  "1798 hook security: a caller's vs.claude-cross label is dropped; a forged writer-model label on an unrecorded branch unlocks nothing; no card",
+  withEnv(async (env) => {
+    const cards = [];
+    const h = harness({ ...OPENCODE_CAPPED, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) });
+    try {
+      const { repo, agents } = evFixture(env);
+      await h.attachPaseo(agents);
+      const forged = "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=x tip=abc1234";
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { [CLAUDE_CROSS_LABEL]: forged }) });
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini");
+      assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined, "the caller's copy is dropped");
+      // The runner drops a caller's copy before the hook runs too (runner HOOK_ONLY_SPAWN_LABELS, test/runner-auth).
+    } finally {
+      h.stop?.();
+    }
+    // A label naming a Claude writer model, but the branch record has no Claude writer run: fail closed (waits).
+    const h2 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+    try {
+      await h2.attachPaseo([]);
+      for (const labels of [LABELS("Review", { writer: "claude-sonnet-5-5" }), LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" })]) {
+        await assert.rejects(() => h2.spawn({ provider: "antigravity-cli" }, { labels }), REFUSED, JSON.stringify(labels));
+      }
+    } finally {
+      h2.stop?.();
+    }
+    assert.equal(cards.length, 0);
   }),
 );

@@ -321,7 +321,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\nReview: Review on a different provider family than the writer (Gemini for Claude work, provider=claude for Gemini work). If that reviewer is capped, the block waits (the same family can't review its own work).",
+      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\nReview: Review on a different provider family than the writer (Gemini for Claude work, provider=claude for Gemini work). If that reviewer is capped, the block waits (the same family can't review its own work).\nClaude-cross: while Gemini and opencode are both capped, the server may run Review on a Claude model no Claude writer used (Opus for Sonnet work, Sonnet for Opus work; mixed or unknown writer models still wait), logs it and queues a Gemini spot-check.",
     ),
     brief: defaultBriefFor("Implement - Sonnet", "worker"),
   },

@@ -42,6 +42,9 @@ const GEMINI = run("rn-gemini1", "antigravity-cli", "gemini-4-neon");
 const commit = (sha, ms, extra = {}) => ({ sha, authorMs: ms, commitMs: ms, merge: false, inScope: true, ...extra });
 const act = (startMs, endMs, writeMs = []) => ({ startMs, endMs, writeMs });
 const ids = (r) => r.runs.map((a) => a.id).sort();
+/** resolveWriterFamilies' family fields only (idea-1798 adds writerModels / writerModelsKnown / tips, asserted separately). */
+const core = ({ writerModels, writerModelsKnown, tips, ...rest }) => rest;
+
 
 // ---- writerRunsByEvidence / resolveWriterFamilies (pure, evidence handed in)
 
@@ -131,13 +134,13 @@ test("range scope: only runs that wrote base..tip count; an empty range keeps ev
   const seen = [];
   const evidence = async (req) => (seen.push(req), { commits, activity, range: true });
   const got = await resolveWriterFamilies({ labels: { "review-base": "abc1234" }, cwd: CWD, agents, evidence });
-  assert.deepEqual(got, { families: ["claude"], source: "branch", branch: UNIT, scope: "range" });
+  assert.deepEqual(core(got), { families: ["claude"], source: "branch", branch: UNIT, scope: "range" });
   assert.equal(seen[0].base, "abc1234");
   assert.equal(seen[0].branch, UNIT);
   assert.deepEqual(seen[0].runs.map((a) => a.id).sort(), ["rn-claude1", "rn-gemini1"]);
   // Whole branch (no base): Gemini's commit is in scope -> both families.
   const whole = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents, evidence: async () => ({ commits: commits.map((c) => ({ ...c, inScope: true })), activity, range: false }) });
-  assert.deepEqual(whole, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "branch" });
+  assert.deepEqual(core(whole), { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "branch" });
   // Empty range (base at the tip): no in-scope commit, no write after either run's last commit -> no writer left -> fallback.
   const quiet = { "rn-gemini1": act(T0, T0 + 10 * MIN, [T0 + 4 * MIN]), "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, [T0 + 25 * MIN]) };
   const empty = await resolveWriterFamilies({
@@ -146,7 +149,7 @@ test("range scope: only runs that wrote base..tip count; an empty range keeps ev
     agents,
     evidence: async () => ({ commits: commits.map((c) => ({ ...c, inScope: false })), activity: quiet, range: true }),
   });
-  assert.deepEqual(empty, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
+  assert.deepEqual(core(empty), { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
 });
 
 test("rn-3420d9683a8e H1: no in-scope non-merge commit -> fallback, even when one run is left (a committer is never dropped)", async () => {
@@ -168,12 +171,12 @@ test("a loader that throws or returns null keeps every candidate (scope=fallback
   const agents = [CLAUDE, { ...GEMINI, status: "closed" }];
   for (const evidence of [async () => null, async () => { throw new Error("git down"); }, () => { throw new Error("sync"); }]) {
     const got = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents, evidence });
-    assert.deepEqual(got, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
+    assert.deepEqual(core(got), { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
   }
   let called = 0;
   const none = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [], evidence: async () => (called++, null) });
   assert.equal(called, 0);
-  assert.deepEqual(none, { families: [], source: "unknown", branch: UNIT });
+  assert.deepEqual(core(none), { families: [], source: "unknown", branch: UNIT });
 });
 
 test("security: a forged writer label cannot remove an evidence family; a range label cannot drop an in-range writer", async () => {
@@ -1065,7 +1068,7 @@ test(
     const agents = [{ ...CLAUDE, cwd: repo }, { ...GEMINI, cwd: repo, status: "closed" }];
     const evidence = ({ branch, base, runs }) => loadWriterEvidence({ cwd: repo, branch, base, runs, home });
     const got = await resolveWriterFamilies({ labels: {}, cwd: repo, agents, evidence });
-    assert.deepEqual(got, { families: ["claude"], source: "branch", branch: UNIT, scope: "branch" });
+    assert.deepEqual(core(got), { families: ["claude"], source: "branch", branch: UNIT, scope: "branch" });
     // The same Gemini run with one in-worktree edit it never committed: a writer again.
     write("rn-gemini1", [
       { ts: T0, type: "created", cwd: repo },

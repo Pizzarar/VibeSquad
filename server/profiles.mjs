@@ -135,6 +135,7 @@ const NOTE_BODIES = {
   "Implement - Sonnet": [
     "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.",
     "Review: Review on a different provider family than the writer (Gemini for Claude work, provider=claude for Gemini work). If that reviewer is capped, the block waits (the same family can't review its own work).",
+    "Claude-cross: while Gemini and opencode are both capped, the server may run Review on a Claude model no Claude writer used (Opus for Sonnet work, Sonnet for Opus work; mixed or unknown writer models still wait), logs it and queues a Gemini spot-check.",
   ].join("\n"),
   "Implement - Opus": [
     "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.",

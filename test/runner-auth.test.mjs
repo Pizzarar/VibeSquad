@@ -298,7 +298,8 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
     const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
     const patches = [{ role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead - Claude" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
       { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
-      { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }]; // idea-1205, idea-1381
+      { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }, // idea-1205, idea-1381
+      { labels: { "vs.claude-cross": "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234" } }]; // idea-1798
     for (const patch of patches) {
       const r = await s.call(s.as(ids.overlord), "POST", `/agents/${child}/meta`, patch);
       assert.equal(r.status, 403, `${JSON.stringify(patch)} → ${r.status}`);
@@ -312,6 +313,7 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
     assert.deepEqual(protectedMetaIn({ labels: { "vs.route": "role=implement", job: "x" } }), ["labels.vs.route"]); // idea-1205
     assert.deepEqual(protectedMetaIn({ labels: { "vs.spawn-configured": "1", job: "x" } }), ["labels.vs.spawn-configured"]); // idea-1381
     assert.deepEqual(protectedMetaIn({ labels: { "vs.spawn-configured": "" } }), ["labels.vs.spawn-configured"], "clearing it is a write too");
+    assert.deepEqual(protectedMetaIn({ labels: { "vs.claude-cross": "reviewer=opus branch=b", job: "x" } }), ["labels.vs.claude-cross"]); // idea-1798
   } finally { await s.stop(); }
 });
 
@@ -1149,6 +1151,17 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const fw = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "fw" }, labels: { job: "k", "vs.spawn-configured": "1" }, caller: worker });
     assert.equal(s.runner.status(fw.id).meta.labels["vs.spawn-configured"], undefined);
     assert.equal(s.runner.status(fw.id).meta.labels["vs.parent"], s.ids.worker);
+    // idea-1798: vs.claude-cross (the hook's claude-cross grant) is hook-only too: a caller's copy never reaches the hook or
+    // the agent; the hook's own stamp is kept.
+    const cross = "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234";
+    const offX = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "offx" }, labels: { ...forged, "vs.claude-cross": cross } });
+    assert.equal(s.runner.status(offX.id).meta.labels["vs.claude-cross"], undefined);
+    const ranX = await mk(passThrough).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "rx" }, labels: { ...forged, "vs.claude-cross": cross } });
+    assert.equal(seen.at(-1)["vs.claude-cross"], undefined, "the hook never sees the caller's claude-cross");
+    assert.equal(s.runner.status(ranX.id).meta.labels["vs.claude-cross"], undefined);
+    const stamping = { before: async (_n, { request }) => ({ ...request, labels: { ...(request.labels ?? {}), "vs.claude-cross": cross } }) };
+    const granted = await mk(stamping).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "gx" }, labels: { job: "g" } });
+    assert.equal(s.runner.status(granted.id).meta.labels["vs.claude-cross"], cross, "the hook's own stamp is kept");
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
 });
 

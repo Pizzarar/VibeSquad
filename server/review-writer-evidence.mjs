@@ -78,7 +78,7 @@ async function sameRepoAsRuns(cwd, runs, git) {
 }
 
 /**
- * Evidence for one branch: { commits, activity, range } or null.
+ * Evidence for one branch: { commits, activity, range, tip } or null (tip = the branch tip sha, idea-1798 spot-check).
  *   commits: the branch's own line fork-point..tip (--first-parent) as { sha, authorMs, commitMs, merge, inScope }; inScope =
  *            in base..tip when `base` is an ancestor of the tip (range = true), else every commit (range = false). The range
  *            end is always the tip. Commits a merge brings in (a back-merged mainline, another unit) are left out: their
@@ -165,5 +165,5 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     const id = String(a?.id ?? "");
     if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
   }
-  return { commits, activity, range };
+  return { commits, activity, range, tip };
 }
