@@ -1194,6 +1194,18 @@ test(
     assert.ok(!has(await load("commit: gemini.txt", `${parent} ${parent}`)), "a two-parent commit never is");
   }),
 );
+test(
+  "rn-24ee81d973c6 L2: a file named HEAD (or refs/heads/<branch>) in the worktree does not make the reflog reads ambiguous",
+  withUnitWorktree(async (ctx) => {
+    const { wt, home } = ctx;
+    const { w1, agents } = hubB4b3(ctx);
+    writeFileSync(join(wt, "HEAD"), "x\n");
+    mkdirSync(join(wt, "refs", "heads"), { recursive: true });
+    writeFileSync(join(wt, "refs", "heads", UNIT), "x\n");
+    const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home });
+    assert.ok(ev.commits.some((c) => c.sha === w1 && !c.inScope), "w1 still comes back from both reflogs");
+  }),
+);
 function runLogAfter({ wt, runLog }, ts) {
   runLog("rn-gemini1", wt, T0 + MIN, T0 + 10 * MIN, [T0 + 2 * MIN, T0 + 5 * MIN, ts]);
 }

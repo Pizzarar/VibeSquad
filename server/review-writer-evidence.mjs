@@ -90,7 +90,7 @@ const REFLOG_COMMIT_SKEW_MS = 60 * 1000;
 
 /** Own-commit entries of a reflog (`git log -g`, newest first, capped): sha -> { commitMs, merge }. null when unreadable. */
 async function readOwnReflog(cwd, ref, git) {
-  const out = await git(cwd, ["log", "-g", "--date=unix", "--format=%H%x1f%gd%x1f%ct%x1f%P%x1f%gs", `--max-count=${MAX_BRANCH_COMMITS}`, ref]);
+  const out = await git(cwd, ["log", "-g", "--date=unix", "--format=%H%x1f%gd%x1f%ct%x1f%P%x1f%gs", `--max-count=${MAX_BRANCH_COMMITS}`, ref, "--"]); // rn-24ee81d973c6 L2: `--` = a file named HEAD is no ambiguity
   if (out === null) return null;
   const own = new Map();
   for (const line of out.split("\n").slice(0, MAX_BRANCH_COMMITS)) {
