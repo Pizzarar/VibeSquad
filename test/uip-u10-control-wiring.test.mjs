@@ -300,7 +300,7 @@ test("snap-back source guards: optimistic helpers, staged map, offered models, p
   assert.match(drawerSrc, /applyConfigOptimistically\(agent, \{ model: modelId \}/);
   assert.match(drawerSrc, /applyConfigOptimistically\(agent, \{ currentModeId: modeId \}/);
   assert.match(drawerSrc, /applyConfigOptimistically\(agent, \{ thinkingOptionId: optionId \}/);
-  assert.match(drawerSrc, /"antigravity-cli": \[GEMINI_TOP_MODEL, "gemini-3\.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"\]/);
+  assert.match(drawerSrc, /"antigravity-cli": \[GEMINI_TOP_MODEL, "gemini-3\.8-flash"\]/);
   assert.match(drawerSrc, /if \(modelBusy\) return;/);
   assert.match(drawerSrc, /\{effectiveProv\.symbol\} \{effectiveProv\.name\}/);
   assert.doesNotMatch(drawerSrc, /\{prov\.symbol\} \{prov\.name\}/);
