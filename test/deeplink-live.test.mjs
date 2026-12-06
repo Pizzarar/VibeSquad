@@ -122,12 +122,15 @@ test("R5-1/R6-1: a deep link to an agent that sorts last in a 50-agent snapshot 
   assert.equal(p.leftActiveId, "rn-deep", "landed on the deep-linked agent");
   assert.deepEqual(p.leftTabs, ["rn-deep"], "the gone restored tab was pruned, the linked one kept");
 
-  // Incremental deltas still work: one changed agent → one update; a removal archives it.
+  // Incremental deltas still work: one changed agent → one update; a removal archives it. E2 (bug-1206e): deltas publish
+  // once per frame (a burst is one update), so wait a frame.
   notifies.length = 0;
   streams[0].msg({ kind: "agent", agent: agent("rn-a000", { status: "running" }) });
+  await frame();
   assert.equal(paseo.getPaseoState().agents.get("rn-a000").status, "running", "a delta upserts its agent");
   assert.equal(notifies.length, 1, "one notify per delta");
   streams[0].msg({ kind: "remove", agentId: "rn-a001" });
+  await frame();
   const after = paseo.getPaseoState();
   assert.equal(after.agents.has("rn-a001"), false, "a remove drops it from the live map");
   assert.equal(after.archivedAgents.get("rn-a001")?.status, "closed", "and archives it");

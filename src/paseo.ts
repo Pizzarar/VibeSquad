@@ -150,7 +150,8 @@ function applyRoster(list: PaseoAgent[], archivedIds: string[], snapshot: boolea
   listeners.forEach((l) => l());
 }
 
-const sameAgent = (a: PaseoAgent | undefined, b: PaseoAgent) => !!a && JSON.stringify(a) === JSON.stringify(b);
+// E2 (bug-1206e): the bridge hands back the same object for an unchanged agent, so identity skips the stringify for ~all of a big roster.
+const sameAgent = (a: PaseoAgent | undefined, b: PaseoAgent) => a === b || (!!a && JSON.stringify(a) === JSON.stringify(b));
 
 export async function stopAgent(agentId: string): Promise<void> {
   if (DEMO) return;

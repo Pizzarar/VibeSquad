@@ -502,11 +502,7 @@ export function teamForAgent(a: PaseoAgent): { team: TeamDef; laneId: string } {
  */
 export function resolve(agents: Map<string, PaseoAgent>): Member[] {
   return [...agents.values()].map((agent) => {
-    const resolved = resolveAgentIdentity(agent as any, {
-      teams: TEAMS,
-      cwd: agent.cwd ?? "",
-      agentsById: agents as any,
-    });
+    const resolved = cachedIdentity(agent, agents);
     const team = resolved.isOrphan
       ? UNASSIGNED
       : (TEAMS.find((t) => t.id === resolved.teamId) ?? UNASSIGNED);
@@ -561,6 +557,36 @@ export async function assignAgentToLane(
 }
 
 const memberCache = new WeakMap<PaseoAgent, Member>();
+
+/**
+ * E2 (bug-1206e): resolveAgentIdentity per agent object, reused while its inputs are unchanged. An agent's identity depends on
+ * the agent object itself (labels, cwd, status), the registry (TEAMS, replaced on every edit, never mutated) and, for the
+ * parent-chain fallback, the parent objects it looked up; each of those lookups is recorded and must still return the same
+ * object. Before this, every roster event re-resolved all ~1175 agents (25-30 ms per event, see docs/lanes/bug-chaser/perf-1206e.md).
+ */
+type IdentityEntry = { teams: TeamDef[]; resolved: ReturnType<typeof resolveAgentIdentity>; parents: Array<[string, PaseoAgent | undefined]> };
+const identityCache = new WeakMap<PaseoAgent, IdentityEntry>();
+export const identityStats = { hits: 0, misses: 0 };
+function cachedIdentity(agent: PaseoAgent, agents: Map<string, PaseoAgent>): IdentityEntry["resolved"] {
+  const hit = identityCache.get(agent);
+  if (hit && hit.teams === TEAMS && hit.parents.every(([id, p]) => agents.get(id) === p)) {
+    identityStats.hits++;
+    return hit.resolved;
+  }
+  identityStats.misses++;
+  const parents: IdentityEntry["parents"] = [];
+  const resolved = resolveAgentIdentity(agent as any, {
+    teams: TEAMS,
+    cwd: agent.cwd ?? "",
+    getParent: (id: string) => {
+      const p = agents.get(id);
+      parents.push([id, p]);
+      return p as any;
+    },
+  });
+  identityCache.set(agent, { teams: TEAMS, resolved, parents });
+  return resolved;
+}
 const sameAttention = (a: Attention, b: Attention) => a === b || (!!a && !!b && a.tone === b.tone && a.reason === b.reason);
 
 const newest = (a: Member, b: Member) => (b.agent.updatedAt ?? "").localeCompare(a.agent.updatedAt ?? "");

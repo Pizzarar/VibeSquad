@@ -843,7 +843,11 @@ export function CommandPaletteHost(props: {
 
   const storybookProbeRev = useStorybookProbes(props.views.map((v) => v.team.id), mode === "palette");
 
+  const paletteOpen = mode === "palette";
   const items = useMemo<PaletteItem[]>(() => {
+    // E2 (bug-1206e): only the open palette lists items; building them for ~1200 agents on every roster event while closed cost
+    // 40-80 ms/s of main thread (docs/lanes/bug-chaser/perf-1206e.md).
+    if (!paletteOpen) return [];
     const act = (id: string, label: string): PaletteItem => {
       const keys = bindingLabel(bindings, id);
       return { id: `action:${id}`, kind: "action", label: keys ? `${label} (${keys})` : label, hint: "" };
@@ -911,7 +915,7 @@ export function CommandPaletteHost(props: {
       // Last so an empty query still lists agents first; typing "settings" or a setting name finds them.
       ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings" })),
     ];
-  }, [all, props.members, props.views, bindings, mode, q, storybookProbeRev]);
+  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev]);
 
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {

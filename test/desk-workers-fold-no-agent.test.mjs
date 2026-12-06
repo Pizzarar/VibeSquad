@@ -28,10 +28,9 @@ stub("BoringAde", `export const boringStateGlyph = (s) => (s === "running" ? "ru
 stub("demo", "export const demoLog = () => [];");
 stub("demoFlag", "export const DEMO = true;");
 stub("panes", "export const openAgent = () => {};");
-stub("paseo", "export const usePaseo = () => ({ agents: new Map() });");
-stub("teams", "export const resolve = () => globalThis.__members;");
+stub("teams", "");
 stub("Timeline", "export const findPinnedTodo = () => null;");
-stub("ui", "export const Ago = () => null;");
+stub("ui", "export const Ago = () => null; export const useLaneMembers = (lane) => globalThis.__members.filter((m) => (m.laneId ?? '').toLowerCase() === lane.toLowerCase());");
 stub("condenseReason", "export const condenseReason = (s) => s;");
 stub("pins", "export const isLive = () => true;");
 stub("RightDock", "");
