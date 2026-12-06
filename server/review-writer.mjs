@@ -586,7 +586,8 @@ function safeRedirectTarget(t) {
 
 /** True when a shell command may change files: true unless every segment is provably read-only (see the allowlist above). */
 export function shellMayWrite(command) {
-  if (typeof command !== "string" || !command.trim()) return true; // an empty call (M3 adds toolCallMayWrite)
+  // rn-80f82116e662 M3: a missing or blank command is a shell call whose text was lost: cannot tell.
+  if (typeof command !== "string" || !command.trim()) return true;
   const toks = shellWords(command);
   if (!toks) return true;
   let words = [];
@@ -622,6 +623,8 @@ const ACP_READ_ONLY_KINDS = new Set(["read", "search", "fetch", "think", "switch
 // ACTION_KILL in the agy binary): Claude's BashOutput / KillShell. The command it polls was judged when it started.
 const ACP_READ_ONLY_OTHER_RE = /^Run (?:mcp_vibesquad_\w+|update_steps|task_boundary|notify_user|manage_task)$/;
 const PLAYWRIGHT_WRITE_RE = /screenshot|file_upload|run_code|pdf/i;
+/** runner/adapters/acp.mjs keeps the first 512 chars of an execute command. */
+const ACP_COMMAND_MAX_CHARS = 512;
 
 const CLAUDE_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
@@ -650,7 +653,8 @@ export function toolCallMayWrite(e, cwd = "") {
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
     if (ACP_READ_ONLY_KINDS.has(kind)) return false;
-    if (kind === "execute") return shellMayWrite(typeof e.command === "string" ? e.command : name);
+    // rn-80f82116e662 M3: the title is not the command; no command, or one at the adapter's cap (its tail cut), may write.
+    if (kind === "execute") return typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command);
     if (kind === "other") return !ACP_READ_ONLY_OTHER_RE.test(name);
     // agy titles a file edit "File <path>" (relative to the run's cwd).
     if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return false;
@@ -658,7 +662,7 @@ export function toolCallMayWrite(e, cwd = "") {
   }
   if (CLAUDE_READ_ONLY_TOOLS.has(name)) return false;
   if (CLAUDE_FILE_TOOLS.has(name)) return !pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd);
-  if (name === "Bash" || name === "bash" || name === "PowerShell") return shellMayWrite(e.input?.command);
+  if (name === "Bash" || name === "bash" || name === "PowerShell") return shellMayWrite(e.input?.command); // missing/blank: true
   if (name.startsWith("mcp__vibesquad__")) return false;
   if (name.startsWith("mcp__playwright__")) return PLAYWRIGHT_WRITE_RE.test(name);
   return true; // Edit, Write, MultiEdit, NotebookEdit, Agent/Task (subagents), anything unknown

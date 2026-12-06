@@ -489,6 +489,25 @@ test("rn-80f82116e662 M2: awk `>` in a string, git -c / --config-env / difftool,
   }
 });
 
+test("rn-80f82116e662 M3: a shell call with a missing, empty or truncated command may write", () => {
+  const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
+  for (const v of ["", "   ", "\n", undefined, null, 42]) assert.equal(shellMayWrite(v), true, JSON.stringify(v));
+  const claude = (name, input) => ({ type: "tool", phase: "call", name, ...(input === undefined ? {} : { input }) });
+  for (const name of ["Bash", "bash", "PowerShell"]) {
+    assert.equal(toolCallMayWrite(claude(name), cwd), true, `${name} no input`);
+    assert.equal(toolCallMayWrite(claude(name, {}), cwd), true, `${name} no command`);
+    assert.equal(toolCallMayWrite(claude(name, { command: "" }), cwd), true, `${name} empty`);
+    assert.equal(toolCallMayWrite(claude(name, { command: "  " }), cwd), true, `${name} blank`);
+  }
+  const acp = (extra) => ({ type: "tool", phase: "call", kind: "execute", name: "git log", ...extra });
+  assert.equal(toolCallMayWrite(acp({}), cwd), true, "execute with no command (the title is not the command)");
+  assert.equal(toolCallMayWrite(acp({ command: "" }), cwd), true);
+  assert.equal(toolCallMayWrite(acp({ command: " " }), cwd), true);
+  // The ACP adapter keeps the first 512 chars (runner/adapters/acp.mjs): a command at the cap may hide its tail.
+  assert.equal(toolCallMayWrite(acp({ command: `git log ${"a".repeat(504)}` }), cwd), true);
+  assert.equal(toolCallMayWrite(acp({ command: "git log --oneline" }), cwd), false);
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
