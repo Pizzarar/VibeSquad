@@ -6520,7 +6520,9 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-pair-qr { display: flex; justify-content: center; background: #fff; border-radius: 8px; padding: 6px; }
 .phone-pair-qr svg { width: min(220px, 60vw); height: auto; }
 .phone-pair-link-row { display: flex; align-items: center; gap: 6px; }
-.phone-pair-link { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.phone-pair-link { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; user-select: all; -webkit-user-select: all; }
+.phone-pair-link-label { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.phone-pair-copy-fail { color: var(--coral-t); font-size: 11px; }
 .phone-pair-pending { display: flex; flex-direction: column; gap: 6px; }
 .phone-pair-pending-item {
   display: flex;
@@ -6583,9 +6585,29 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .pair-relay-state.off { color: var(--muted); }
 .pair-relay-link { color: var(--cyan-t); word-break: break-all; font-size: 11px; user-select: all; }
 .remote-pair-relay { display: flex; flex-direction: column; gap: 8px; }
-.remote-pair-relay b { word-break: break-all; }
+.remote-pair-relay b { overflow-wrap: anywhere; }
 .remote-pair-relay-drop { align-self: flex-start; }
-.remote-pair-relay-done { color: var(--cyan-t); border: 1px solid var(--line); border-radius: 4px; padding: var(--sp-2) 10px; }
+.remote-pair-relay-done { display: flex; flex-direction: column; gap: 8px; color: var(--cyan-t); border: 1px solid var(--line); border-radius: 4px; padding: var(--sp-2) 10px; line-height: 1.4; }
+/* UX R1 #2: the short relay pair screen's "Use a network address instead" reads as a link, not a second action. */
+.remote-pair-alt { align-self: center; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
+
+/* UX R1 #1 / #10: the relay session pill sits IN the app chrome (sidebar footer, or the phone top bar), never over it. */
+.relay-pill-slot { position: relative; display: flex; min-width: 0; flex: none; }
+.relay-pill-slot[data-place="float"] { position: fixed; left: 8px; bottom: calc(8px + env(safe-area-inset-bottom, 0px)); z-index: 50; }
+.relay-pill { position: relative; display: flex; align-items: center; min-width: 0; max-width: 100%; font-size: 12px; }
+.relay-pill-toggle { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; border: 1px solid var(--line); }
+.relay-pill.down .relay-pill-toggle { border-color: var(--coral); }
+.relay-pill-dot { color: var(--cyan-t); flex: none; }
+.relay-pill.down .relay-pill-dot { color: var(--coral-t); }
+.relay-pill-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relay-pill-slot[data-place="top"] .relay-pill-label { max-width: 96px; }
+.relay-pill-menu { position: absolute; left: 0; bottom: calc(100% + 4px); z-index: 60; display: flex; flex-direction: column; gap: 4px; padding: 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); white-space: nowrap; }
+.relay-pill-slot[data-place="top"] .relay-pill-menu { left: auto; right: 0; bottom: auto; top: calc(100% + 4px); }
+/* In a sidebar footer the open menu is IN the flow above the pill (the footer grows), so it never covers Settings. */
+.relay-pill-slot[data-place="bottom"] .relay-pill { flex-direction: column-reverse; align-items: flex-start; gap: 4px; }
+.relay-pill-slot[data-place="bottom"] .relay-pill-menu { position: static; flex-direction: row; box-shadow: none; }
+.relay-pill-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.sidebar.collapsed .relay-pill-label { display: none; }
 
 /* usa-25: Squad switcher + Autonomy scorecard. Plain chrome, reuses cohort tile / table styles. */
 .usage-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3, 12px); }

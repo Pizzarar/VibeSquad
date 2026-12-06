@@ -46,7 +46,7 @@ export function PhonePairSheet() {
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"" | "link" | "browser">("");
+  const [copied, setCopied] = useState<"" | "link" | "browser" | "!link" | "!browser">("");
   const [now, setNow] = useState(() => Date.now());
   // E6c: DEVICE ACCESS ROLE. Switching role or toggling a Squad clears the shown code, so an owner code is never handed out as a tester invite.
   const [role, setRole] = useState<DeviceRole>("owner");
@@ -187,9 +187,14 @@ export function PhonePairSheet() {
       setCopied(what);
       setTimeout(() => setCopied(""), 1500);
     } catch {
-      /* no clipboard */
+      // UX R1 #9: no silent failure. The link text is user-select: all, so a long-press selects all of it.
+      setCopied(`!${what}`);
+      setTimeout(() => setCopied(""), 4000);
     }
   };
+  // UX R1 #9: getting the computer link to a work PC usually means messaging it to yourself.
+  const canShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
+  const share = (url: string) => void navigator.share({ title: "VibeSquad pairing link", url }).catch(() => {});
 
   const expired = pair ? secondsLeft(pair.expiresAt, now) === 0 : false;
   const { link, qr } = phonePairLinkAndQr(pair); // idea-69: Meshnet IP first, then pairUrl, then Home LAN
@@ -234,24 +239,35 @@ export function PhonePairSheet() {
                 Expires in {secondsLeft(pair.expiresAt, now)} s. Scan or open the link on the new device, then tap <b>Approve</b> here when it appears.
               </div>
               {qr && <div className="phone-pair-qr" data-testid="phone-pair-qr" dangerouslySetInnerHTML={{ __html: qr }} />}
-              <div className="phone-pair-link-row">
-                <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
-                <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
-                  {copied === "link" ? "Copied" : "Copy"}
-                </button>
-              </div>
+              {/* UX R1 #4: the computer link comes first with the primary Copy; both links are labeled by what they are for. */}
               {pair.relay?.browserLink && (
                 <div data-testid="phone-pair-browser">
                   <div className="field-label">OPEN ON A COMPUTER</div>
                   <div className="muted small">Same code, any browser, no app. Send this link to the computer and open it there.</div>
                   <div className="phone-pair-link-row">
                     <code className="phone-pair-link" data-testid="phone-pair-browser-link">{pair.relay.browserLink}</code>
-                    <button type="button" className="btn ghost small" data-testid="phone-pair-browser-copy" onClick={() => void copy(pair.relay!.browserLink!, "browser")}>
-                      {copied === "browser" ? "Copied" : "Copy"}
+                    <button type="button" className="btn ok small" data-testid="phone-pair-browser-copy" onClick={() => void copy(pair.relay!.browserLink!, "browser")}>
+                      {copied === "browser" ? "Copied" : "Copy computer link"}
                     </button>
+                    {canShare && (
+                      <button type="button" className="btn ghost small" data-testid="phone-pair-browser-share" onClick={() => share(pair.relay!.browserLink!)}>
+                        Share…
+                      </button>
+                    )}
                   </div>
+                  {copied === "!browser" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
                 </div>
               )}
+              <div className="phone-pair-link-label" data-testid="phone-pair-link-label">
+                Same network / phone app
+              </div>
+              <div className="phone-pair-link-row">
+                <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
+                <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
+                  {copied === "link" ? "Copied" : "Copy"}
+                </button>
+              </div>
+              {copied === "!link" && <div className="phone-pair-copy-fail">Couldn&apos;t copy. Long-press the link to select it.</div>}
             </div>
           )}
           {pair && expired && (

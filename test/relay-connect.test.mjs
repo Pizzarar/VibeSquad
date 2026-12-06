@@ -133,7 +133,8 @@ describe("resolveRelayPin: stored pin wins, mismatch is an error, endpoint moves
       RelayPinMismatchError,
     );
     assert.equal(asked, 0, "no endpoint question for a key mismatch");
-    assert.match(relayConnectErrorMessage(new RelayPinMismatchError(ID_A)), /already trusts a different key/);
+    assert.match(relayConnectErrorMessage(new RelayPinMismatchError(ID_A)), /^This device already knows that PC by a different security key, so the link was ignored\. If you reset the PC, press Forget below/);
+    assert.match(relayConnectErrorMessage(new RelayPinMismatchError(ID_A), "Home PC"), /already knows Home PC by a different security key.*press Forget Home PC below/);
   });
 
   test("known host, same key, same endpoint: the stored pin (with its token) is used as is", async () => {

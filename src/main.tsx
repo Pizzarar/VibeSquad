@@ -3,7 +3,8 @@
 // It depends on nothing but @noble/curves. Keep it above every other import.
 import { pairingFragment } from "./remoteRelayTransport";
 import { diagStep } from "./diagOverlay"; // installs the Android error overlay before any other app module can throw
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { RootErrorBoundary } from "./RootErrorBoundary";
@@ -15,6 +16,7 @@ import { activeHost, activeMeshnetHost, isRemote, readSession, relayPinFor } fro
 import { RemotePairScreen } from "./RemotePairScreen";
 import { installRelayFetchShim, relaySessionErrorMessage, resumeRelaySession, type RelayShim, type RelayShimState } from "./relayFetchShim";
 import type { RelayConnectResult } from "./remoteRelayConnect";
+import { RelayPendingError } from "./remoteRelayTransport";
 import { FiveLeads, SpriteSheet } from "./demo";
 import "./styles.css";
 import "./boring.css";
@@ -38,6 +40,18 @@ if (!cast && !five && !remote) {
 const LAST_RELAY_KEY = "vs.remote.relay.last"; // localStorage: the relay host this device last ran a session with
 const NO_RESUME_KEY = "vs.remote.relay.off"; // sessionStorage: Disconnect / Switch PC in this tab, so a reload shows the pair screen
 const NOTICE_KEY = "vs.remote.relay.notice"; // sessionStorage: why the last session ended, shown once on the pair screen
+
+type Notice = { text: string; tone: "info" | "error" };
+/** The stored notice: JSON {text, tone}; a plain string (older tab) reads as an error. */
+function readNotice(): Notice {
+  const raw = ss((s) => s.getItem(NOTICE_KEY)) ?? "";
+  try {
+    const n = JSON.parse(raw) as Partial<Notice>;
+    if (n && typeof n.text === "string") return { text: n.text, tone: n.tone === "info" ? "info" : "error" };
+  } catch {}
+  return { text: raw, tone: "error" };
+}
+const relayLabel = (relayId: string): string => readSession()?.hosts.find((h) => h.relay?.hostId === relayId)?.label || "";
 
 const ss = (fn: (s: Storage) => string | null | void): string | null => {
   try {
@@ -65,11 +79,11 @@ let storeStarted = false;
 let liveShim: RelayShim | null = null;
 
 /** Leave a live session: the store keeps no state across, so the tab reloads into the pair screen. */
-function leaveSession(notice: string) {
+function leaveSession(notice: string, tone: Notice["tone"] = "error") {
   liveShim?.uninstall();
   liveShim = null;
   ss((s) => s.setItem(NO_RESUME_KEY, "1"));
-  if (notice) ss((s) => s.setItem(NOTICE_KEY, notice));
+  if (notice) ss((s) => s.setItem(NOTICE_KEY, JSON.stringify({ text: notice, tone })));
   location.reload();
 }
 
@@ -77,7 +91,7 @@ function RemoteRoot() {
   const [resumeId] = useState(autoResumeRelayId);
   const [live, setLive] = useState<{ label: string } | null>(null);
   const [resuming, setResuming] = useState<string | null>(resumeId);
-  const [notice, setNotice] = useState<string>(() => ss((s) => s.getItem(NOTICE_KEY)) ?? "");
+  const [notice, setNotice] = useState<Notice>(readNotice);
   const [link, setLink] = useState<RelayShimState>("live");
   const once = useRef(false);
 
@@ -87,7 +101,8 @@ function RemoteRoot() {
       client: r.client,
       // Re-handshake against the STORED pin and re-authenticate with the stored token (never a link, never another key).
       reconnect: async () => (await resumeRelaySession(r.relayId)).client,
-      onFatal: (e) => leaveSession(relaySessionErrorMessage(e)),
+      // A rejected token was already cleared by resumeRelaySession (UX R1 #8): no dead Connect button comes back.
+      onFatal: (e) => leaveSession(relaySessionErrorMessage(e, relayLabel(r.relayId))),
       onState: setLink,
     });
     try {
@@ -109,10 +124,11 @@ function RemoteRoot() {
 
   const connect = (relayId: string) => {
     setResuming(relayId);
-    setNotice("");
+    setNotice({ text: "", tone: "error" });
     resumeRelaySession(relayId).then(begin, (e) => {
       setResuming(null);
-      setNotice(relaySessionErrorMessage(e));
+      // UX R1 #7: still waiting for the phone's Approve is a normal step, not an error.
+      setNotice({ text: relaySessionErrorMessage(e, relayLabel(relayId)), tone: e instanceof RelayPendingError ? "info" : "error" });
     });
   };
 
@@ -152,50 +168,144 @@ function RemoteRoot() {
       </div>
     );
   }
-  return <RemotePairScreen key={notice} onRelaySession={begin} onRelayConnect={connect} relayNotice={notice} />;
+  return <RemotePairScreen key={notice.text} onRelaySession={begin} onRelayConnect={connect} relayNotice={notice.text} relayNoticeTone={notice.tone} />;
+}
+
+// UX R1 #1: the pill never floats over app controls. It lives IN the app's own chrome, in the first slot that is on
+// screen: the boring sidebar footer (next to Settings), the classic sidebar footer row, or the phone top bar (before
+// the More button). One container node is moved between slots, so the React portal inside it stays mounted. Only
+// while no slot exists yet (the app is still loading) does it float at the bottom-left, over nothing interactive.
+const RELAY_PILL_SLOTS: ReadonlyArray<{ sel: string; place: "top" | "bottom"; before?: string }> = [
+  { sel: '[data-testid="boring-sidebar-footer"]', place: "bottom" },
+  { sel: ".sidebar-footer-row", place: "bottom" },
+  { sel: ".phone-bar", place: "top", before: ".phone-more" },
+];
+
+const shown = (el: Element): boolean => el.isConnected && el.getClientRects().length > 0;
+
+/** The container node, parked in the first visible slot (re-checked on DOM changes and resize). */
+function useRelayPillSlot(): HTMLElement {
+  const [node] = useState(() => {
+    const n = document.createElement("div");
+    n.className = "relay-pill-slot";
+    n.dataset.testid = "relay-pill-slot";
+    return n;
+  });
+  useLayoutEffect(() => {
+    let raf = 0;
+    const place = () => {
+      raf = 0;
+      for (const s of RELAY_PILL_SLOTS) {
+        const parent = [...document.querySelectorAll(s.sel)].find(shown);
+        if (!parent) continue;
+        const before = s.before ? parent.querySelector(`:scope > ${s.before}`) : null;
+        if (node.parentElement !== parent || (before && node.nextElementSibling !== before)) parent.insertBefore(node, before);
+        node.dataset.place = s.place;
+        return;
+      }
+      if (node.parentElement !== document.body) document.body.appendChild(node);
+      node.dataset.place = "float";
+    };
+    const soon = () => {
+      if (!raf) raf = requestAnimationFrame(place);
+    };
+    place();
+    const mo = new MutationObserver((recs) => {
+      // Our own moves and the pill's re-renders are not layout news.
+      if (recs.every((r) => node.contains(r.target) || [...r.addedNodes, ...r.removedNodes].every((n) => n === node))) return;
+      soon();
+    });
+    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    addEventListener("resize", soon);
+    return () => {
+      mo.disconnect();
+      removeEventListener("resize", soon);
+      cancelAnimationFrame(raf);
+      node.remove();
+    };
+  }, [node]);
+  return node;
 }
 
 /** The relay session's only chrome over <App />: state, Switch PC, Disconnect. Collapsed to a small pill by default. */
 function RelaySessionPill({ label, state }: { label: string; state: RelayShimState }) {
+  const slot = useRelayPillSlot();
   const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
   const up = state === "live";
-  return (
-    <div
-      data-testid="relay-session-pill"
-      role="status"
-      style={{
-        position: "fixed",
-        left: 8,
-        bottom: "calc(8px + env(safe-area-inset-bottom, 0px))",
-        zIndex: 2147483000,
-        display: "flex",
-        alignItems: "center",
-        gap: 6,
-        padding: "3px 6px",
-        background: "var(--panel)",
-        color: "var(--text)",
-        border: `1px solid ${up ? "var(--line)" : "var(--coral)"}`,
-        borderRadius: 6,
-        fontSize: 12,
-        boxShadow: "0 2px 8px rgba(0,0,0,.25)",
-      }}
-    >
-      <button type="button" className="btn ghost small" aria-expanded={open} title={`End-to-end encrypted relay session with ${label}`} onClick={() => setOpen((v) => !v)}>
-        <span style={{ color: up ? "var(--cyan-t)" : "var(--coral-t)" }}>{up ? "●" : "○"}</span> {up ? `Relay · ${label}` : "Reconnecting…"}
+  const text = up ? `Relay · ${label}` : `Reconnecting to ${label}…`;
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        root.current?.querySelector<HTMLButtonElement>(".relay-pill-toggle")?.focus();
+      }
+    };
+    const onDown = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onDown, true);
+    };
+  }, [open]);
+  return createPortal(
+    <div ref={root} className={`relay-pill${up ? "" : " down"}`} data-testid="relay-session-pill">
+      {/* UX R1 #10: only the state text is announced, politely, not the whole pill with its buttons. */}
+      <span className="relay-pill-sr" role="status" aria-live="polite">
+        {up ? `Connected to ${label} over the encrypted relay` : `Reconnecting to ${label}`}
+      </span>
+      <button
+        type="button"
+        className="btn ghost small relay-pill-toggle"
+        aria-expanded={open}
+        aria-haspopup="true"
+        title={`End-to-end encrypted relay session with ${label}`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="relay-pill-dot" aria-hidden="true">
+          {up ? "●" : "○"}
+        </span>
+        <span className="relay-pill-label">{text}</span>
       </button>
       {open && (
-        <>
+        <div className="relay-pill-menu" data-testid="relay-pill-menu">
           <button type="button" className="btn ghost small" data-testid="relay-switch" onClick={() => leaveSession("")}>
             Switch PC
           </button>
-          <button type="button" className="btn ghost small" data-testid="relay-disconnect" onClick={() => leaveSession(`Disconnected from ${label}.`)}>
+          <button type="button" className="btn ghost small" data-testid="relay-disconnect" onClick={() => leaveSession(`Disconnected from ${label}.`, "info")}>
             Disconnect
           </button>
-        </>
+        </div>
       )}
-    </div>
+    </div>,
+    slot,
   );
 }
 
+// Dev-only layout check (vite dev server, `?demo&relay-pill-preview`): the demo app with the pill in its slot, so the
+// pill's box can be compared against .boring-footer-btn / .phone-tab in a real browser. Stripped from builds.
+const pillPreview = import.meta.env.DEV && q.has("relay-pill-preview");
+
 diagStep(remote ? "render RemoteRoot" : "render App");
-createRoot(document.getElementById("root")!).render(<RootErrorBoundary>{remote ? <RemoteRoot /> : five ? <FiveLeads /> : cast ? <SpriteSheet /> : <App />}</RootErrorBoundary>);
+createRoot(document.getElementById("root")!).render(
+  <RootErrorBoundary>
+    {pillPreview ? (
+      <>
+        <App />
+        <RelaySessionPill label={q.get("relay-pill-preview") || "Home PC"} state={q.has("down") ? "reconnecting" : "live"} />
+      </>
+    ) : remote ? (
+      <RemoteRoot />
+    ) : five ? (
+      <FiveLeads />
+    ) : cast ? (
+      <SpriteSheet />
+    ) : (
+      <App />
+    )}
+  </RootErrorBoundary>,
+);

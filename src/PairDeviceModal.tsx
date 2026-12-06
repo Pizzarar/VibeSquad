@@ -417,7 +417,11 @@ export function PairDeviceModal({
       await navigator.clipboard.writeText(text);
       setCopied(label);
       setTimeout(() => setCopied((c) => (c === label ? null : c)), 1800);
-    } catch {}
+    } catch {
+      // UX R1 #9: say so instead of failing silently (the link text above is selectable as a whole).
+      setCopied(`!${label}`);
+      setTimeout(() => setCopied((c) => (c === `!${label}` ? null : c)), 4000);
+    }
   };
 
   const {
@@ -731,10 +735,15 @@ export function PairDeviceModal({
               <div className="preview pair-relay-card" data-testid="relay-pair-card">
                 <div className="field-label">RELAY PAIRING LINK (AWAY FROM LAN &amp; MESHNET · END-TO-END ENCRYPTED)</div>
                 <div className="muted small pair-relay-help">
-                  Same one-time code, carried in the link&apos;s #fragment so no server ever logs it. The phone pins this PC&apos;s relay key on first use and keeps it.
+                  For the VibeSquad app on your phone, away from home Wi-Fi and Meshnet. Same one-time code; it never reaches a server log.
                 </div>
                 <div className="pair-relay-row">
-                  <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
+                    <div className="pair-relay-qr" dangerouslySetInnerHTML={{ __html: pair.relay.qrSvg }} />
+                    <span className="muted small" data-testid="relay-qr-caption">
+                      Scan with the VibeSquad app
+                    </span>
+                  </div>
                   <div className="pair-relay-body">
                     <span className={`pair-relay-state${pair.relay.connected ? "" : " off"}`} data-testid="relay-pair-state">
                       {pair.relay.connected ? "● relay connected" : "○ relay not connected yet (link works once it is)"}
@@ -744,20 +753,20 @@ export function PairDeviceModal({
                       {pair.relay.link}
                     </code>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button className="btn ok small" onClick={() => copyText("relay", pair.relay!.link)}>
-                        {copied === "relay" ? "✓ Copied Relay Link" : "Copy Relay Link"}
+                      <button className="btn ghost small" data-testid="relay-app-copy" onClick={() => copyText("relay", pair.relay!.link)}>
+                        {copied === "relay" ? "✓ Copied App Link" : copied === "!relay" ? "Couldn't copy: select the link above" : "Copy App Link (phone)"}
                       </button>
                     </div>
                     {pair.relay.browserLink && (
                       <div data-testid="relay-browser-card" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                        <span className="field-label">OPEN ON A COMPUTER (ANY BROWSER, NO APP)</span>
-                        <span className="muted small">Same code. Open this link in the computer&apos;s browser; it pairs that browser over the relay.</span>
+                        <span className="field-label">OPEN ON ANOTHER COMPUTER (ANY BROWSER, NO APP)</span>
+                        <span className="muted small">Open on another computer: paste into any browser, no app needed. Same one-time code.</span>
                         <code className="small pair-relay-link" data-testid="relay-browser-link">
                           {pair.relay.browserLink}
                         </code>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button className="btn ok small" data-testid="relay-browser-copy" onClick={() => copyText("relay-browser", pair.relay!.browserLink!)}>
-                            {copied === "relay-browser" ? "✓ Copied Computer Link" : "Copy Computer Link"}
+                            {copied === "relay-browser" ? "✓ Copied Computer Link" : copied === "!relay-browser" ? "Couldn't copy: select the link above" : "Copy Computer Link"}
                           </button>
                         </div>
                       </div>

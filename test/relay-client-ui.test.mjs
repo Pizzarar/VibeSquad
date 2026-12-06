@@ -146,8 +146,9 @@ describe("createSseParser: WHATWG event-stream interpretation", () => {
 // ---- the shim over a real host + real client --------------------------------------------------------------------------
 
 /** createRelayHost over the fake relay, answering through the same in-process dispatcher / stream bridge as the wiring. */
-function startHost(relay, { key = keyA, id = ID_A } = {}) {
+function startHost(relay, { key = keyA, id = ID_A, pending = false } = {}) {
   const tokens = new Map(); // token -> deviceId
+  const waiting = new Map(); // E4b: device-minted ticket -> deviceId, until approve()
   const revoked = new Set(); // revoked device ids
   const seen = { http: [], streams: [], redeem: 0, authenticate: [] };
   const clock = { t: Date.now() };
@@ -200,11 +201,16 @@ function startHost(relay, { key = keyA, id = ID_A } = {}) {
       if (code !== "123456") return null;
       const deviceId = `dev-${label.replace(/\W/g, "")}`;
       const token = `tok-${deviceId}-${seen.redeem}`;
+      if (pending) {
+        waiting.set(token, deviceId);
+        return { pending: true, deviceId, token };
+      }
       tokens.set(token, deviceId);
       return { deviceId, token };
     },
     authenticate: async (t) => {
       seen.authenticate.push(t);
+      if (waiting.has(t)) return { pending: true };
       const d = tokens.get(t);
       return d && !revoked.has(d) ? { deviceId: d } : null;
     },
@@ -213,7 +219,12 @@ function startHost(relay, { key = keyA, id = ID_A } = {}) {
     openWs: tunnel.createInProcessStreamBridge(listener),
   });
   host.start();
-  return { host, seen, clock, revoke: (d) => (revoked.add(d), host.revoke(d)) };
+  const approve = (t) => {
+    tokens.set(t, waiting.get(t));
+    waiting.delete(t);
+  };
+  const decline = (t) => waiting.delete(t);
+  return { host, seen, clock, approve, decline, waiting, revoke: (d) => (revoked.add(d), host.revoke(d)) };
 }
 
 /** Pairs a fresh browser store with host A through the real link path; returns the open session and the pieces to resume. */
@@ -434,8 +445,25 @@ describe("installRelayFetchShim over the fake relay (real connectRelay + createR
     assert.equal(attempts, 1, "a rejected token is not retried");
     assert.ok(fatal[0] instanceof transport.RelayAuthError);
     assert.ok(isFatalRelayError(fatal[0]));
-    assert.match(relaySessionErrorMessage(fatal[0]), /no longer accepts this browser/);
+    assert.equal(
+      relaySessionErrorMessage(fatal[0]),
+      "Your PC didn't accept this browser. If you removed it on the PC, press Forget and pair again; otherwise try Connect again in a minute.",
+    );
+    assert.equal(
+      relaySessionErrorMessage(fatal[0], "Home PC"),
+      "Your PC didn't accept this browser. If you removed it on the PC, press Forget Home PC and pair again; otherwise try Connect again in a minute.",
+    );
     assert.equal(win.fetch, nativeFetch, "the shim is gone when onFatal runs");
+    // UX R1 #8 (lead decision, security over UX): the relay answers "rejected" for a revoked token AND for its host-wide
+    // auth throttle, so a rejection never clears the token (a bad-token flood must not force a valid browser to re-pair).
+    const pin = relayPinFor(ID_A, store);
+    assert.ok(pin, "the pin stays");
+    assert.equal(pin.pubKey, keyA.pubB64);
+    assert.ok(pin.token, "the rejected token is KEPT (Connect stays; Forget is the explicit way out)");
+    const kept = pin.token;
+    // A second Connect press (resumeRelaySession directly) is refused the same way and still keeps it.
+    await assert.rejects(resumeRelaySession(ID_A, { store, connect }), (e) => e instanceof transport.RelayAuthError);
+    assert.equal(relayPinFor(ID_A, store).token, kept, "still kept after a second rejection");
     h.host.stop();
   });
 
@@ -521,6 +549,230 @@ describe("installRelayFetchShim over the fake relay (real connectRelay + createR
   });
 });
 
+// ---- E4b approval wait (UX R1 #3) --------------------------------------------------------------------------------------
+
+describe("awaitRelayApproval: the browser checks for the phone's Approve by itself, bounded by the ticket TTL", () => {
+  const { awaitRelayApproval, RelayApprovalTimeoutError, PENDING_APPROVAL_TTL_MS, APPROVAL_RECONNECT_MIN_MS } = shimMod;
+  const ticketStore = () => {
+    const s = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, s, new Date(), "Home PC", { pendingToken: "ticket-1" });
+    return s;
+  };
+  /** A fake pending client: authenticate answers pending (or what `answer` says), close() fires onclose like the real one. */
+  const fakeClient = (log, answer = () => Promise.reject(new transport.RelayPendingError())) => {
+    const c = {
+      onclose: null,
+      closed: false,
+      authenticate: (t) => (log.push({ t: "auth", token: t, client: c }), c.closed ? Promise.reject(new Error("relay session closed")) : answer(t, c)),
+      fetch: async () => new Response("{}", { status: 404 }),
+      close() {
+        if (c.closed) return;
+        c.closed = true;
+        c.onclose?.(new Error("closed"));
+      },
+    };
+    return c;
+  };
+  /** A virtual clock: sleep advances it, so a 60 s wait runs in microseconds and every timing is exact. */
+  const virtualTime = (t0 = 1_000_000) => {
+    const v = { now: t0, sleeps: [] };
+    v.clock = () => v.now;
+    v.sleep = async (ms) => {
+      v.sleeps.push(ms);
+      v.now += ms;
+      await tick();
+    };
+    return v;
+  };
+
+  test("approval on the SAME open pending client hands over an authenticated session; the ticket becomes the token; no second connection", async () => {
+    const relay = makeRelay();
+    const h = startHost(relay, { pending: true });
+    for (let i = 0; i < 20; i++) await tick();
+    const store = fakeStore();
+    const connects = [];
+    const connect = (o) => (connects.push(o.hostPubKey), transport.connectRelay({ ...o, WebSocketImpl: relay.Sock, timeoutMs: 400 }));
+    const f = parseRelayPairingLink(link.buildBrowserRelayPairingLink({ hostId: ID_A, pub: keyA.pubB64, relay: RELAY, code: "123456" }));
+    const first = await connectWithRelayLink(f, { store, connect, deviceName: "VibeSquad Browser" });
+    assert.equal(first.pending, true);
+    const ticket = relayPinFor(ID_A, store).pendingToken;
+    assert.ok(ticket);
+    let polls = 0;
+    const r = await awaitRelayApproval(first, {
+      store,
+      connect,
+      pollMs: 5,
+      sleep: async (ms) => {
+        await sleep(ms);
+        if (++polls === 3) h.approve(ticket); // the owner taps Approve on the phone after a few checks
+      },
+    });
+    assert.equal(r.pending, false);
+    assert.equal(r.client, first.client, "the open pending client is reused and handed over");
+    assert.equal(connects.length, 1, "no new relay connection while the pending session is open");
+    assert.equal(h.seen.authenticate.filter((t) => t === ticket).length, 3, "re-sent authenticate on the open client until approved");
+    const pin = relayPinFor(ID_A, store);
+    assert.equal(pin.token, ticket, "the approved ticket is the working token now");
+    assert.equal(pin.pendingToken, undefined);
+    const { win } = makeWin();
+    const shim = installRelayFetchShim({ client: r.client, reconnect: async () => (await resumeRelaySession(ID_A, { store, connect })).client, win });
+    const echo = await (await win.fetch("/api/echo")).json();
+    assert.equal(echo.deviceId, "dev-VibeSquadBrowser", "the handed-over session runs requests as the approved device");
+    shim.uninstall();
+    h.host.stop();
+  });
+
+  test("a closed pending session reconnects through the STORED pin no more often than every 10 s; polls keep their interval; stops at the TTL", async () => {
+    const v = virtualTime();
+    const store = ticketStore();
+    const log = [];
+    const connects = [];
+    // The host's 30 s auth timer: every pending client closes 30 s after it opened.
+    const opened = new Map();
+    const answer = (t, c) => {
+      if (v.now - opened.get(c) >= 30_000) {
+        c.close();
+        return Promise.reject(new Error("relay session closed"));
+      }
+      return Promise.reject(new transport.RelayPendingError());
+    };
+    const first = fakeClient(log, answer);
+    opened.set(first, v.now);
+    const connect = async (o) => {
+      connects.push({ at: v.now, endpoint: o.endpoint, hostPubKey: o.hostPubKey, hostId: o.hostId });
+      const c = fakeClient(log, answer);
+      opened.set(c, v.now);
+      return c;
+    };
+    const started = v.now;
+    await assert.rejects(
+      awaitRelayApproval({ client: first, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, { store, connect, clock: v.clock, sleep: v.sleep, startedAt: started }),
+      (e) => e instanceof RelayApprovalTimeoutError && /stopped checking/.test(e.message) && /this browser/.test(e.message),
+    );
+    assert.ok(v.now <= started + PENDING_APPROVAL_TTL_MS, "never checks past the ticket TTL");
+    assert.ok(v.now >= started + PENDING_APPROVAL_TTL_MS - 3_000, "keeps checking until close to the TTL");
+    assert.ok(connects.length >= 1 && connects.length <= 2, `new relay connections in one TTL: ${connects.length}`);
+    const times = [started, ...connects.map((c) => c.at)];
+    for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= APPROVAL_RECONNECT_MIN_MS, `reconnect ${i} after ${times[i] - times[i - 1]} ms`);
+    for (const c of connects) assert.deepEqual([c.endpoint, c.hostPubKey, c.hostId], [RELAY, keyA.pubB64, ID_A], "every reconnect is pinned to the stored key + endpoint");
+    assert.ok(v.sleeps.every((ms) => ms >= 3_000), `no check sooner than the poll interval: ${v.sleeps}`);
+    assert.ok(log.every((a) => a.token === "ticket-1"), "only the stored ticket is ever sent");
+    assert.ok(first.closed && log.every((a) => a.client.closed), "every pending client is closed at the end");
+    assert.equal(relayPinFor(ID_A, store).pendingToken, "ticket-1", "a timeout keeps the ticket (a late Approve still lets Connect work)");
+  });
+
+  test("reconnect after a transport error waits the full 10 s, and an Approve seen by a reconnect hands over that session", async () => {
+    const v = virtualTime();
+    const store = ticketStore();
+    const log = [];
+    const connects = [];
+    const first = fakeClient(log);
+    let n = 0;
+    const connect = async () => {
+      connects.push(v.now);
+      if (++n === 1) throw new Error("relay connect timed out");
+      // Approved meanwhile: the reconnect authenticates with the ticket and gets a live session.
+      return fakeClient(log, async () => ({ deviceId: "dev-b" }));
+    };
+    const started = v.now;
+    first.close(); // the pending session drops at once
+    const r = await awaitRelayApproval({ client: first, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, { store, connect, clock: v.clock, sleep: v.sleep, startedAt: started });
+    assert.equal(r.pending, false);
+    assert.equal(connects.length, 2);
+    assert.ok(connects[0] - started >= APPROVAL_RECONNECT_MIN_MS && connects[1] - connects[0] >= APPROVAL_RECONNECT_MIN_MS, `connects at ${connects.map((t) => t - started)}`);
+    assert.equal(relayPinFor(ID_A, store).token, "ticket-1");
+    assert.equal(relayPinFor(ID_A, store).pendingToken, undefined);
+  });
+
+  test("attacker: the stored key changes under the wait -> it stops before any further authenticate or connect (never another pin)", async () => {
+    const v = virtualTime();
+    const store = ticketStore();
+    const log = [];
+    const connects = [];
+    const first = fakeClient(log);
+    const connect = async (o) => (connects.push(o.hostPubKey), fakeClient(log));
+    let k = 0;
+    const sleep2 = async (ms) => {
+      await v.sleep(ms);
+      if (++k === 2) {
+        // Something rewrites this relay id's pin to another key (a second tab, a tampered store).
+        const sess = JSON.parse(store.getItem(session.REMOTE_SESSION_KEY));
+        sess.hosts[0].relay.pubKey = keyB.pubB64;
+        store.setItem(session.REMOTE_SESSION_KEY, JSON.stringify(sess));
+      }
+    };
+    await assert.rejects(
+      awaitRelayApproval({ client: first, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, { store, connect, clock: v.clock, sleep: sleep2 }),
+      RelayPinMismatchError,
+    );
+    assert.equal(log.length, 1, "one check before the change, none after");
+    assert.deepEqual(connects, [], "no connection to any key");
+    assert.ok(first.closed);
+    // Forget in another tab: the pin is gone -> the wait ends, nothing is sent.
+    const store2 = ticketStore();
+    const log2 = [];
+    const c2 = fakeClient(log2);
+    await assert.rejects(
+      awaitRelayApproval({ client: c2, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, {
+        store: store2,
+        connect,
+        clock: v.clock,
+        sleep: async (ms) => (await v.sleep(ms), session.forgetHost(ID_A, store2)),
+      }),
+      RelaySessionEndedError,
+    );
+    assert.equal(log2.length, 0);
+  });
+
+  test("the PC turns the ticket down -> the ticket is cleared, a plain message, no retry; a held working token is kept and used", async () => {
+    const v = virtualTime();
+    const store = ticketStore();
+    const log = [];
+    const first = fakeClient(log, () => Promise.reject(new transport.RelayAuthError("token rejected")));
+    await assert.rejects(
+      awaitRelayApproval({ client: first, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, { store, clock: v.clock, sleep: v.sleep }),
+      (e) => e instanceof RelaySessionEndedError && /turned down this browser/.test(e.message),
+    );
+    assert.equal(log.length, 1);
+    assert.ok(relayPinFor(ID_A, store), "the pin stays");
+    assert.equal(relayPinFor(ID_A, store).pendingToken, undefined, "the refused ticket is cleared");
+    // Already paired (working token) and a new device-minted code was declined: resume with the working token instead.
+    const s2 = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, s2, new Date(), "Home PC", { token: "good", pendingToken: "ticket-2" });
+    const log2 = [];
+    const first2 = fakeClient(log2, () => Promise.reject(new transport.RelayAuthError("token rejected")));
+    const resumed = [];
+    const connect = async (o) => (resumed.push(o.hostPubKey), fakeClient(log2, async (t) => (t === "good" ? { deviceId: "dev-ok" } : Promise.reject(new transport.RelayAuthError("token rejected")))));
+    const r = await awaitRelayApproval({ client: first2, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, { store: s2, connect, clock: v.clock, sleep: v.sleep });
+    assert.equal(r.pending, false);
+    assert.deepEqual(resumed, [keyA.pubB64]);
+    assert.equal(relayPinFor(ID_A, s2).token, "good", "the working token is never dropped for a refused ticket (X1 R1 L1)");
+    assert.equal(relayPinFor(ID_A, s2).pendingToken, undefined);
+    r.client.close();
+  });
+
+  test("abort (Stop waiting / leaving the screen) ends the wait and closes the pending client", async () => {
+    const store = ticketStore();
+    const log = [];
+    const first = fakeClient(log);
+    const ctl = new AbortController();
+    const p = awaitRelayApproval({ client: first, relayId: ID_A, hostId: "", deviceId: "d", pending: true, label: "Home PC", repointed: false }, { store, pollMs: 5, signal: ctl.signal });
+    await sleep(12);
+    ctl.abort();
+    await assert.rejects(p);
+    assert.ok(first.closed);
+  });
+
+  test("source: the pair screen runs the wait for a pending code, says 'this browser' (never 'this phone'), and tells the user what happens next", () => {
+    const s = src("src/RemotePairScreen.tsx");
+    assert.match(s, /if \(r\.pending && hand\) \{[\s\S]*?awaitRelayApproval\(r, \{ signal: ctl\.signal \}\)[\s\S]*?hand\(live\);/);
+    assert.match(s, /opens \$\{knownPc \|\| "your PC"\} by itself once you approve/);
+    assert.doesNotMatch(s, /Approve this phone/);
+    assert.doesNotMatch(src("src/relayFetchShim.ts").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""), /this phone"|on this phone|This phone/);
+    assert.doesNotMatch(src("src/remoteRelayConnect.ts"), /This phone already/);
+  });
+});
+
 // ---- RemotePairScreen: the hand-over props (SSR render of the real component) ----------------------------------------
 
 describe("RemotePairScreen: relay session props", () => {
@@ -535,6 +787,7 @@ describe("RemotePairScreen: relay session props", () => {
     .replace('"react"', JSON.stringify(reactUrl))
     .replace('"./remoteRelayTransport"', srcUrl("remoteRelayTransport.ts"))
     .replace('"./remoteRelayConnect"', srcUrl("remoteRelayConnect.ts"))
+    .replace('"./relayFetchShim"', srcUrl("relayFetchShim.ts"))
     .replace('"./remoteSession"', srcUrl("remoteSession.ts"))
     .replace('"./diagOverlay"', '"./diagOverlay.mjs"')
     .replace('"./vsTrust"', '"./vsTrust.mjs"');
@@ -564,6 +817,56 @@ describe("RemotePairScreen: relay session props", () => {
     const empty = fakeStore();
     saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, empty, new Date(), "Home PC");
     assert.doesNotMatch(await render({ onRelayConnect() {} }, empty), /relay-connect-pc/);
+  });
+
+  test("UX R1 #7: an info notice (Disconnect, waiting for approval) is a neutral note, not the red alert", async () => {
+    const store = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, store, new Date(), "Home PC", { token: "tok" });
+    const html = await render({ onRelayConnect() {}, onRelaySession() {}, relayNotice: "Disconnected from Home PC.", relayNoticeTone: "info" }, store);
+    assert.match(html, /data-testid="relay-done"[^>]*>Disconnected from Home PC\./);
+    assert.doesNotMatch(html, /pair-error/);
+    // Empty form + saved relay PC: Connect is the primary action, Pair and Scan step back to ghost.
+    assert.match(html, /class="btn ok remote-pair-go" data-testid="relay-connect-pc"/);
+    assert.match(html, /class="btn ghost remote-pair-go"[^>]*data-testid="pair-go"/);
+    assert.ok(html.indexOf("relay-connect-pc") < html.indexOf("scan-qr"), "Connect comes before Scan");
+  });
+
+  test("UX R1 #8 (lead decision): after 'didn't accept' the token is kept, so Connect AND Forget both stay on screen", async () => {
+    const store = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, store, new Date(), "Home PC", { token: "tok" });
+    const notice = relaySessionErrorMessage(new transport.RelayAuthError("token rejected"), "Home PC");
+    const html = await render({ onRelayConnect() {}, onRelaySession() {}, relayNotice: notice }, store);
+    assert.match(html, /data-testid="pair-error"[^>]*>Your PC didn(&#x27;|')t accept this browser\. If you removed it on the PC, press Forget Home PC and pair again; otherwise try Connect again in a minute\./);
+    assert.match(html, /data-testid="relay-connect-pc"[^>]*>Connect to Home PC over relay</, "Connect stays");
+    assert.match(html, /data-testid="forget-relay-pc"[^>]*>Forget Home PC \(relay\)</, "Forget stays");
+    // A pin with no token and no ticket (never paired, or Forget on another PC entry) has no Connect but keeps Forget.
+    const bare = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, bare, new Date(), "Home PC");
+    const h2 = await render({ onRelayConnect() {}, onRelaySession() {} }, bare);
+    assert.doesNotMatch(h2, /relay-connect-pc/);
+    assert.match(h2, /data-testid="forget-relay-pc"/);
+  });
+
+  test("source: no automatic token clearing on rejection anywhere in the client", () => {
+    const shim = src("src/relayFetchShim.ts");
+    assert.doesNotMatch(shim, /clearRejectedRelayToken/);
+    assert.doesNotMatch(shim, /token:\s*null/, "nothing in the shim writes the working token away");
+  });
+});
+
+describe("relay session pill: placement (UX R1 #1)", () => {
+  test("source: the pill sits in app chrome slots, never position:fixed over the app", () => {
+    const main = src("src/main.tsx");
+    const pill = main.slice(main.indexOf("function RelaySessionPill"), main.indexOf("// Dev-only layout check"));
+    assert.ok(pill.length > 200, "RelaySessionPill found");
+    assert.doesNotMatch(pill, /position:\s*["']fixed["']/);
+    assert.doesNotMatch(pill, /zIndex/);
+    const slots = main.slice(main.indexOf("const RELAY_PILL_SLOTS"), main.indexOf("const shown ="));
+    assert.match(slots, /boring-sidebar-footer/);
+    assert.match(slots, /\.phone-bar/);
+    assert.ok(slots.indexOf("boring-sidebar-footer") < slots.indexOf(".phone-bar"), "desktop slot is tried first");
+    const css = src("src/styles.css");
+    assert.match(css, /\.relay-pill-slot\[data-place="float"\] \{ position: fixed;[^}]*z-index: 50;/, "float only as the loading fallback, low z-index");
   });
 
   test("source: a live pairing is handed over open (not closed); browser-only device name; LAN path unchanged", () => {

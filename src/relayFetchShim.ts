@@ -13,8 +13,8 @@
 // Reversible: uninstall() puts the original fetch / EventSource back and closes the client.
 // Kept type-erasable (no enums / parameter properties) so node tests can import it directly.
 import { RelayAuthError, RelayPendingError, RelayRekeyError, type RelayClient, type RelayWebSocket } from "./remoteRelayTransport.ts";
-import { connectWithRelayLink, relayConnectErrorMessage, type ConnectWithRelayLinkOptions, type RelayConnectResult } from "./remoteRelayConnect.ts";
-import { relayPinFor, RelayPinMismatchError } from "./remoteSession.ts";
+import { connectWithRelayLink, foldOverChannel, relayConnectErrorMessage, type ConnectWithRelayLinkOptions, type RelayConnectResult } from "./remoteRelayConnect.ts";
+import { relayPinFor, RelayPinMismatchError, sameRelayKey, saveRelayPin } from "./remoteSession.ts";
 
 /** Path prefixes that exist only on the PC: the relay forwards exactly these (server/relay-tunnel.mjs RELAY_ALLOWED_ROOTS). */
 export const RELAYED_PREFIXES = ["/api/", "/__vibesquad/"];
@@ -106,15 +106,25 @@ export function isFatalRelayError(e: unknown): boolean {
   return false;
 }
 
-/** Plain words for a session that ended; the pair screen shows this. */
-export function relaySessionErrorMessage(e: unknown): string {
+/** The browser says "this browser"; the APK WebView says "this device" (never "this phone" in a browser, UX R1 #3). */
+export const thisDevice = (): string => ((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ ? "this device" : "this browser");
+
+/** True for the PC's plain refusal of a stored token or ticket (revoked, forgotten, an approval that ran out). */
+export const isTokenRejected = (e: unknown): boolean => e instanceof RelayAuthError && !(e instanceof RelayPendingError) && /token rejected/i.test(String(e.message));
+
+/** Plain words for a session that ended; the pair screen shows this. `pcLabel` names the PC when the caller knows it. */
+export function relaySessionErrorMessage(e: unknown, pcLabel = ""): string {
+  const pc = pcLabel || "your PC";
   if (e instanceof RelaySessionEndedError) return e.message;
-  if (e instanceof RelayPendingError) return "This browser is still waiting for approval on the phone that made the code. Approve it there, then press Connect again.";
-  if (e instanceof RelayAuthError && /token rejected/i.test(String(e.message))) {
-    return "Your PC no longer accepts this browser (it was revoked or forgotten). Pair again with a new link from the PC or your phone.";
-  }
-  return relayConnectErrorMessage(e);
+  if (e instanceof RelayPendingError) return `${cap(thisDevice())} is still waiting for approval on the phone that made the code. Approve it there, then press Connect to ${pc} again.`;
+  // UX R1 #8 (lead decision): "rejected" is also what the relay's auth throttle answers, so the token is kept and the
+  // user gets both ways out: Forget (it really was removed) or Connect again (a busy relay).
+  if (isTokenRejected(e))
+    return `Your PC didn't accept ${thisDevice()}. If you removed it on the PC, press Forget${pcLabel ? ` ${pcLabel}` : ""} and pair again; otherwise try Connect again in a minute.`;
+  return relayConnectErrorMessage(e, pcLabel);
 }
+
+const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
 export type ResumeOptions = Pick<ConnectWithRelayLinkOptions, "connect" | "store" | "now">;
 
@@ -130,12 +140,186 @@ export async function resumeRelaySession(relayId: string, opts: ResumeOptions = 
   if (!pin.token && !pin.pendingToken) throw new RelaySessionEndedError("This browser is not paired with that PC yet. Pair with a new link.");
   // A code-less fragment built from the stored pin: connectWithRelayLink then runs the same checks a link gets (self-
   // certifying id, stored key wins) and authenticates with the stored token only after the pinned handshake.
-  const r = await connectWithRelayLink({ hostId: pin.hostId, pub: pin.pubKey, relay: pin.endpoint, code: null }, { ...opts, store });
+  let r: RelayConnectResult;
+  try {
+    r = await connectWithRelayLink({ hostId: pin.hostId, pub: pin.pubKey, relay: pin.endpoint, code: null }, { ...opts, store });
+  } catch (e) {
+    // Lead decision (UX R1 #8, security over UX): a rejection NEVER clears the stored token. The relay answers ok:false
+    // both for a revoked token and for its host-wide auth throttle (server/relay-tunnel.mjs), so clearing here would let
+    // anyone flooding bad tokens force a valid device to re-pair. The pair screen keeps Connect and Forget instead.
+    // Only a ticket was ever held: the approval was declined or ran out, the PC never accepted this device.
+    if (isTokenRejected(e) && !pin.token) throw new RelaySessionEndedError(`The approval for ${thisDevice()} ran out or was declined. Make a new code on your phone and open the new link.`);
+    throw e;
+  }
   if (r.pending) {
     r.client.close();
     throw new RelayPendingError();
   }
   return r;
+}
+
+// ---- E4b approval wait (UX R1 #3, lead decision 2026-12-06) ---------------------------------------------------------------
+
+/** server/auth.mjs PENDING_TTL_MS: how long a device-minted ticket waits for the minting phone's Approve. */
+export const PENDING_APPROVAL_TTL_MS = 60_000;
+/** Re-send `authenticate` with the ticket on the open, still-unauthenticated client this often (costs no new connection). */
+export const APPROVAL_POLL_MS = 3_000;
+/**
+ * Never open a new relay connection more often than this while waiting. The relay allows 30 new connections per IP per
+ * minute; a 60 s wait opens at most ~3 (the pairing one, then one each time the host's 30 s auth timer closes a session).
+ */
+export const APPROVAL_RECONNECT_MIN_MS = 10_000;
+
+/** The approval window ran out with no Approve; the ticket is left as stored (a late Approve still lets Connect work). */
+export class RelayApprovalTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RelayApprovalTimeoutError";
+  }
+}
+
+export type AwaitApprovalOptions = ResumeOptions & {
+  /** When the ticket was minted (default: now). The wait ends at startedAt + ttlMs. */
+  startedAt?: number;
+  ttlMs?: number;
+  pollMs?: number;
+  reconnectMinMs?: number;
+  signal?: AbortSignal;
+  /** Test seams. */
+  clock?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+};
+
+const defaultSleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const t = setTimeout(done, Math.max(0, ms));
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+
+/**
+ * Waits for the minting phone's Approve of a pending relay pairing and resolves with an AUTHENTICATED session (the
+ * caller owns it), or throws: RelayApprovalTimeoutError at the ticket TTL, RelaySessionEndedError when the PC refused
+ * the ticket / the pin is gone, RelayPinMismatchError when the stored key changed under it, the abort reason on abort.
+ * The pending client from the pairing is reused first: `authenticate(ticket)` every `pollMs` inside the host's 30 s
+ * unauthenticated-session window (a pending answer costs the session no attempt). When that session closes, it
+ * reconnects at most every `reconnectMinMs`, and ONLY through the STORED pin, and only while the stored key is still the
+ * key the pending session was proven against (E5_THREAT_MODEL.md §7 pin-store rule): the ticket never crosses a
+ * handshake pinned to anything else.
+ */
+export async function awaitRelayApproval(first: RelayConnectResult, opts: AwaitApprovalOptions = {}): Promise<RelayConnectResult> {
+  const store = opts.store === undefined ? ((globalThis as { localStorage?: Storage }).localStorage ?? null) : opts.store;
+  const clock = opts.clock ?? Date.now;
+  const sleep = opts.sleep ?? defaultSleep;
+  const pollMs = opts.pollMs ?? APPROVAL_POLL_MS;
+  const reconnectMinMs = opts.reconnectMinMs ?? APPROVAL_RECONNECT_MIN_MS;
+  const started = opts.startedAt ?? clock();
+  const deadline = started + (opts.ttlMs ?? PENDING_APPROVAL_TTL_MS);
+  const relayId = first.relayId;
+  const signal = opts.signal;
+  // The key the pending session was proven against: the stored pin as it is now (connectWithRelayLink wrote it).
+  const proven = relayPinFor(relayId, store);
+  let client: RelayClient | null = first.client;
+  let closed = false;
+  const watchClose = (c: RelayClient) => {
+    c.onclose = () => {
+      if (client === c) closed = true;
+    };
+  };
+  const drop = () => {
+    const c = client;
+    client = null;
+    if (c) {
+      c.onclose = null;
+      c.close();
+    }
+  };
+  if (!proven?.pendingToken) {
+    drop();
+    throw new RelaySessionEndedError(`${cap(thisDevice())} has no approval waiting for that PC. Pair with a new link.`);
+  }
+  watchClose(first.client);
+  let lastConnect = started;
+  const stillPinned = () => {
+    // Re-read every round: Forget in another tab, or any change of the stored key, ends the wait before a token is sent.
+    const pin = relayPinFor(relayId, store);
+    if (!pin) throw new RelaySessionEndedError(`${cap(thisDevice())} no longer has a saved pairing for that PC. Pair with a new link.`);
+    if (!sameRelayKey(pin.pubKey, proven.pubKey)) throw new RelayPinMismatchError(relayId);
+    return pin;
+  };
+  try {
+    for (;;) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+      const open = client !== null && !closed;
+      if (!open) drop();
+      const at = open ? clock() + pollMs : Math.max(clock() + pollMs, lastConnect + reconnectMinMs);
+      if (at > deadline) throw new RelayApprovalTimeoutError(`No approval arrived within ${Math.round((deadline - started) / 1000)} s, so ${thisDevice()} stopped checking.`);
+      await sleep(at - clock(), signal);
+      if (signal?.aborted) continue;
+      const pin = stillPinned();
+      const ticket = pin.pendingToken;
+      if (!ticket) {
+        // Something else (another tab, a Connect press) already turned the ticket into the token: resume with it.
+        if (pin.token) {
+          drop();
+          lastConnect = clock();
+          return await resumeRelaySession(relayId, opts);
+        }
+        throw new RelaySessionEndedError(`${cap(thisDevice())} has no approval waiting for that PC. Pair with a new link.`);
+      }
+      if (client && !closed) {
+        const c = client;
+        try {
+          const { deviceId } = await c.authenticate(ticket);
+          // Approved: the ticket is now the working token (X1 R1 L1), then the same fold a fresh pairing gets.
+          saveRelayPin(relayId, { endpoint: pin.endpoint, pubKey: pin.pubKey }, store!, new Date(), "", { token: ticket, pendingToken: null });
+          const hostId = await foldOverChannel(c, relayId, pin.pubKey, store!);
+          c.onclose = null;
+          client = null; // handed over: `finally` must not close it
+          return { ...first, client: c, hostId, deviceId, pending: false };
+        } catch (e) {
+          if (e instanceof RelayPendingError) continue;
+          if (isTokenRejected(e) && !closed) {
+            // Only the TICKET was refused. A working token this device already held stays (X1 R1 L1) and is used instead.
+            saveRelayPin(relayId, { endpoint: pin.endpoint, pubKey: pin.pubKey }, store!, new Date(), "", { pendingToken: null });
+            if (pin.token) {
+              drop();
+              return await resumeRelaySession(relayId, opts);
+            }
+            throw new RelaySessionEndedError(`The PC turned down ${thisDevice()}, or the approval ran out. Make a new code on your phone and open the new link.`);
+          }
+          closed = true; // the host's auth timer (or the network) closed the pending session: reconnect below
+          continue;
+        }
+      }
+      // Reconnect: a code-less fragment from the STORED pin (same checks a link gets, stored key wins).
+      lastConnect = clock();
+      try {
+        const r = await connectWithRelayLink({ hostId: pin.hostId, pub: pin.pubKey, relay: pin.endpoint, code: null }, { connect: opts.connect, store, now: opts.now });
+        if (!r.pending) return r; // approved meanwhile: connectWithRelayLink already promoted the ticket and folded
+        if (signal?.aborted) {
+          r.client.close();
+          continue;
+        }
+        client = r.client;
+        closed = false;
+        watchClose(r.client);
+      } catch (e) {
+        if (isTokenRejected(e)) {
+          // A reconnect here only ever offers the stored token / ticket; a refusal keeps both (see resumeRelaySession).
+          throw new RelaySessionEndedError(`The PC turned down ${thisDevice()}, or the approval ran out. Make a new code on your phone and open the new link.`);
+        }
+        if (isFatalRelayError(e) && !(e instanceof RelayPendingError)) throw e;
+        // transport trouble: try again no sooner than reconnectMinMs after this attempt
+      }
+    }
+  } finally {
+    drop();
+  }
 }
 
 // ---- the shim ------------------------------------------------------------------------------------------------------------
