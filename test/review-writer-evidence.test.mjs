@@ -377,6 +377,48 @@ test("rn-80f82116e662 H1: wrapper flags cannot smuggle a command past the classi
   }
 });
 
+test("rn-80f82116e662 H2: a scratch redirect target must be fully literal; any expansion or assignment may write", () => {
+  for (const cmd of [
+    "X=..; echo evil > /tmp/$X/home/u/.vibesquad/worktrees/VibeSquad/unit/file.js",
+    "X=../..; echo evil > ~/.cache/$X/projects/VibeSquad/file.js",
+    "HOME=/home/u/.vibesquad/worktrees/VibeSquad/unit; echo evil > $HOME/.cache/foo",
+    "export HOME=/w/unit; echo evil > ~/.cache/foo",
+    "echo evil > /tmp/${X}/file.js",
+    "echo evil > ~/.cache/${X}/file.js",
+    "echo evil > $HOME/.cache/foo",
+    "echo evil > ${HOME}/.cache/foo",
+    "echo evil > \"~/.cache/x\"", // quoted ~ is a literal dir named ~ in the cwd
+    "echo evil > '~/.cache/x'",
+    "echo evil > /tmp/*/file.js",
+    "echo evil > /tmp/a?/file.js",
+    "echo evil > /tmp/{a,b}",
+    "echo evil >&file.js", // >&word with a non-number word writes stdout+stderr to the file
+    "echo evil >&/w/unit/file.js",
+    "echo $X",
+    "echo \"$X\"",
+    "echo $'a'",
+    "cat *.ts",
+    "cat a?.ts",
+    "cat [ab].ts",
+    "cat {a,b}.ts",
+    "cat !(x)",
+    "cat +(x)",
+    "for f in *.ts; do grep -c x \"$f\"; done",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "echo probe > /tmp/sb-x/out.txt",
+    "echo probe > ~/.cache/sb-x/out.txt",
+    "echo probe >> /home/u/.cache/sb-x/out.txt",
+    "echo '$X *.ts {a,b}' > /tmp/out.txt",
+    "echo \"a * b\" 2>&1 >&2",
+    "ls 2>&- 1>&2",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
