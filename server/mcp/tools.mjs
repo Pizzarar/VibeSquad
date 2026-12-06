@@ -19,6 +19,7 @@ import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, read
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
+import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, explicitWriterFamilies } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
 import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
@@ -615,6 +616,17 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       );
     }
   }
+  // idea-1517 (@per V1): a Review spawn forwards only the caller's explicit writer label(s) (writer / writer-family /
+  // writerFamily / vs.writer-family) as the vs.writer-family stamp + env twin. The spawn hook always re-reads the branch
+  // record itself (labels.branch/unit and the worktree cwd -> implementer runs, archived too) and unions it, so no roster
+  // fetch here (L4 rn-946125579299). A label can add a family, never hide the real writer's; non-Review spawns drop it.
+  const writerStamp = !asLead && isReviewRole(profile?.roleKey || profile?.name || profileName) ? explicitWriterFamilies(labels) : [];
+  delete labels[WRITER_FAMILY_LABEL];
+  delete labels[WRITER_SOURCE_LABEL];
+  if (writerStamp.length) {
+    labels[WRITER_FAMILY_LABEL] = writerStamp.join("+");
+    labels[WRITER_SOURCE_LABEL] = "label";
+  }
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   const env = {
     VS_ROLE: role,
@@ -622,6 +634,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}),
     ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}),
     ...(allowMainCheckout ? { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } : {}),
+    ...(labels[WRITER_FAMILY_LABEL] ? { [WRITER_FAMILY_ENV]: labels[WRITER_FAMILY_LABEL], [WRITER_SOURCE_ENV]: labels[WRITER_SOURCE_LABEL] || "label" } : {}),
     ...(labels.lane ? { VS_LANE: labels.lane } : {}),
     ...(labels.team ? { VS_TEAM: labels.team } : {}),
   };

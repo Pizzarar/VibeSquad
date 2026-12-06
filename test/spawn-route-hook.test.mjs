@@ -280,7 +280,7 @@ test(
       assert.deepEqual(landed(out), { provider: C, model: "claude-sonnet-5-5", effort: "high", modeId: "auto" });
       assert.equal(out.labels.profile, "Review");
       assert.deepEqual([out.labels.provider, out.labels.model, out.labels.tier], [C, "claude-sonnet-5-5", "top"]);
-      assert.match(out.labels[ROUTE_LABEL], /^stakes=tierA-invariant model=claude-sonnet-5-5 effort=high reason=override tier=top role=review why=override$/);
+      assert.match(out.labels[ROUTE_LABEL], /^stakes=tierA-invariant model=claude-sonnet-5-5 effort=high reason=override tier=top role=review review-writer=unknown why=override$/);
     } finally {
       h.stop?.();
     }
@@ -312,7 +312,7 @@ test(
           { labels: LABELS("Review", { stakes: s, "vs.profile-derived": "thinking", ...OV("claude", "claude-sonnet-5-5") }) },
         );
         assert.deepEqual(landed(both), { provider: C, model: "claude-sonnet-5-5", effort, modeId: "auto" }, `provider+model ${s}`);
-        assert.match(both.labels[ROUTE_LABEL], /reason=override tier=\S+ role=review why=override$/, `provider+model ${s}`);
+        assert.match(both.labels[ROUTE_LABEL], /reason=override tier=\S+ role=review review-writer=unknown why=override$/, `provider+model ${s}`);
 
         // Model only: the model's family is the provider.
         const m = await h.spawn({ provider: A, model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { stakes: s, ...OV("", "claude-sonnet-5-5") }) });
@@ -375,7 +375,7 @@ test(
         // The caller's model rides in the config too (not profile-derived): it must not come back as an explicit model.
         const out = await h.spawn({ provider: prov, model }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV(prov, model) }) });
         assert.deepEqual(landed(out), { provider: fam, model: top(fam).model, effort: top(fam).effort, modeId: mode }, at);
-        assert.match(out.labels[ROUTE_LABEL], /reason=override tier=top role=review model-dropped=family why=override$/, at);
+        assert.match(out.labels[ROUTE_LABEL], /reason=override tier=top role=review model-dropped=family review-writer=unknown why=override$/, at);
       }
       // Same family, and opencode's own vendor/model ids, are kept (no model-dropped).
       const same = await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) });
