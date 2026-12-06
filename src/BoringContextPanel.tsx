@@ -7,10 +7,9 @@ import { boringStateGlyph, boringWorkerIsLive } from "./BoringAde";
 import { demoLog, type FeedEntry } from "./demo";
 import { DEMO } from "./demoFlag";
 import { openAgent } from "./panes";
-import { usePaseo } from "./paseo";
-import { resolve, type Member } from "./teams";
+import type { Member } from "./teams";
 import { findPinnedTodo, type Entry } from "./Timeline";
-import { Ago } from "./ui";
+import { Ago, useLaneMembers } from "./ui";
 import { condenseReason } from "./condenseReason";
 import { glyphStatusOf } from "./attentionItems";
 import { useNowTick } from "./useNowTick";
@@ -57,12 +56,9 @@ export function useContextPanel(): [boolean, () => void] {
 const TAB_FOR_DOCK: Partial<Record<string, ContextTab>> = { Changes: "Changes", Files: "Files", Terminal: "Terminal" };
 
 function WorkersTab({ agent, laneId }: { agent?: PaseoAgent; laneId: string }) {
-  const { agents } = usePaseo();
+  const laneMembers = useLaneMembers(laneId);
   const now = useNowTick();
-  const laneWorkers = useMemo(
-    () => resolve(agents).filter((m) => m.kind === "worker" && isLive(m) && (m.laneId ?? "").toLowerCase() === laneId.toLowerCase()),
-    [agents, laneId],
-  );
+  const laneWorkers = useMemo(() => laneMembers.filter((m) => m.kind === "worker" && isLive(m)), [laneMembers]);
   const openIsLiveWorker = laneWorkers.some((m) => m.agent.id === agent?.id && boringWorkerIsLive(m));
   const members = laneWorkers.filter((m) => m.agent.id !== agent?.id); // the open agent is the center header, not a sibling
   const [showIdle, setShowIdle] = useState(false);
@@ -193,19 +189,19 @@ export function BoringContextPanel({ agent, entries, teamId, laneId, noAgentActi
     return () => { window.removeEventListener("vs:open-right-dock", onOpen); window.removeEventListener("vs:open-context-tab", onTab); };
   }, []);
 
-  const { agents } = usePaseo();
+  const laneMembers = useLaneMembers(laneId);
   const badge = useMemo(() => {
     if (open) return null; // badge only renders on the collapsed rail
     let err = 0, attn = 0;
-    for (const m of resolve(agents)) {
-      if (m.kind !== "worker" || !isLive(m) || m.agent.id === agent?.id || (m.laneId ?? "").toLowerCase() !== laneId.toLowerCase()) continue;
+    for (const m of laneMembers) {
+      if (m.kind !== "worker" || !isLive(m) || m.agent.id === agent?.id) continue;
       const g = boringStateGlyph(m.agent.status, m.attention?.tone);
       if (g === "err") err++;
       else if (g === "attn") attn++;
     }
     const n = err + attn;
     return n > 0 ? { tone: err > 0 ? "err" : "attn", n } : null;
-  }, [agents, laneId, open, agent?.id]);
+  }, [laneMembers, open, agent?.id]);
 
   if (!open)
     return (

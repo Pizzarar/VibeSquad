@@ -270,6 +270,15 @@ export function derived(): Derived {
   return dc;
 }
 
+/**
+ * E2 (bug-1206e): one lane's members from the shared derived() result. Re-renders only when that lane's member list changes,
+ * not on every roster event (WorkersTab used to subscribe to the whole roster and re-resolve all ~1175 agents per event).
+ */
+export function useLaneMembers(laneId: string): Member[] {
+  const want = laneId.toLowerCase();
+  return useSelect(subscribeTree, () => derived().members.filter((m) => (m.laneId ?? "").toLowerCase() === want), sameList);
+}
+
 /** useSyncExternalStore with a custom equality, so a selector may build a fresh array each call. */
 export function useSelect<T>(subscribe: (l: () => void) => () => void, read: () => T, eq: (a: T, b: T) => boolean): T {
   const last = useRef<{ v: T } | null>(null);
