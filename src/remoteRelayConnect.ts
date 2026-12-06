@@ -184,27 +184,7 @@ export async function connectWithRelayLink(f: PairingFragment, opts: ConnectWith
       token: token || null,
       pendingToken: pendingToken || null,
     });
-    let hostId = "";
-    if (!pending) {
-      try {
-        const st = (await (await client.fetch("/api/auth/status")).json()) as {
-          hostId?: unknown;
-          caFingerprint?: { full?: unknown } | null;
-          relay?: { hostId?: unknown; pub?: unknown } | null;
-        } | null;
-        const e4a = normalizeHostId(st?.hostId);
-        const caFp = normalizeFp(typeof st?.caFingerprint?.full === "string" ? st.caFingerprint.full : "") ?? "";
-        const self = st?.relay;
-        // Only the PC behind this pinned, authenticated channel can say which E4a identity it has; it must also claim this
-        // very pin. The fold itself needs id AND CA fingerprint to match a LAN entry (samePc), never the public id alone.
-        if (e4a && self && self.hostId === f.hostId && typeof self.pub === "string" && sameRelayKey(self.pub, d.pin.pubKey)) {
-          foldRelayHost(f.hostId, e4a, store, caFp);
-          hostId = e4a;
-        }
-      } catch {
-        /* the fold is a convenience; the pairing stands */
-      }
-    }
+    const hostId = pending ? "" : await foldOverChannel(client, f.hostId, d.pin.pubKey, store);
     return { client, relayId: f.hostId, hostId, deviceId, pending, label: d.label, repointed: d.repointed };
   } catch (e) {
     client.close();
@@ -212,12 +192,45 @@ export async function connectWithRelayLink(f: PairingFragment, opts: ConnectWith
   }
 }
 
+/**
+ * Rule 5 (fold): reads the PC's E4a host id + CA fingerprint over an AUTHENTICATED channel pinned to `pubKey` and folds
+ * relay id `relayId` into the LAN entry of the same PC. Returns the E4a id, or "" (old server, a mismatching self-report,
+ * or the call failed: the fold is a convenience, the pairing stands). Never call it on a pending (unauthenticated) client.
+ */
+export async function foldOverChannel(client: RelayClient, relayId: string, pubKey: string, store: Store): Promise<string> {
+  try {
+    const st = (await (await client.fetch("/api/auth/status")).json()) as {
+      hostId?: unknown;
+      caFingerprint?: { full?: unknown } | null;
+      relay?: { hostId?: unknown; pub?: unknown } | null;
+    } | null;
+    const e4a = normalizeHostId(st?.hostId);
+    const caFp = normalizeFp(typeof st?.caFingerprint?.full === "string" ? st.caFingerprint.full : "") ?? "";
+    const self = st?.relay;
+    // Only the PC behind this pinned, authenticated channel can say which E4a identity it has; it must also claim this
+    // very pin. The fold itself needs id AND CA fingerprint to match a LAN entry (samePc), never the public id alone.
+    if (e4a && self && self.hostId === relayId && typeof self.pub === "string" && sameRelayKey(self.pub, pubKey)) {
+      foldRelayHost(relayId, e4a, store, caFp);
+      return e4a;
+    }
+  } catch {
+    /* the fold is a convenience; the pairing stands */
+  }
+  return "";
+}
+
 /** Plain words for whatever the relay path threw. */
-export function relayConnectErrorMessage(err: unknown): string {
-  if (err instanceof RelayPinMismatchError) return `This phone already trusts a different key for that PC, so the link was ignored. If the PC really changed its relay key, forget the PC here first, then use a new link.`;
+export function relayConnectErrorMessage(err: unknown, pcLabel = "", relayHost = ""): string {
+  if (err instanceof RelayPinMismatchError) {
+    // UX R1 #6: the browser shows this too, so "this device", and the PC by its saved name when there is one.
+    const pc = pcLabel || "that PC";
+    const forget = pcLabel ? `Forget ${pcLabel}` : "Forget";
+    return `This device already knows ${pc} by a different security key, so the link was ignored. If you reset the PC, press ${forget} below, then open a new link.`;
+  }
   if (err instanceof RelayPendingError) return "The PC is waiting for the device that made this code to approve it.";
   const msg = String((err as { message?: unknown })?.message ?? err ?? "");
   if (err instanceof RelayAuthError) return /code/i.test(msg) ? `The PC refused this pairing code (${msg}). Make a new code on the PC and try again.` : `The relay pairing was refused: ${msg}.`;
   if (/timed? ?out/i.test(msg)) return "Timed out waiting for the relay. Check your connection and that the PC is online, then try again.";
-  return msg ? `Couldn't connect through the relay (${msg}).` : "Couldn't connect through the relay.";
+  const host = relayHost ? ` ${relayHost}` : " the relay";
+  return `Couldn't reach${host}${msg ? ` (${msg})` : ""}. Check that your PC is on and VibeSquad is running, then press Pair again.`;
 }

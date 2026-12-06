@@ -28,7 +28,14 @@ describe("R2-3 static remote build and Pages workflow", () => {
     assert.match(cfg, /process\.env\.VITE_BASE_PATH \|\| "\.\/"/);
     assert.match(cfg, /"import\.meta\.env\.VITE_VS_REMOTE":\s*JSON\.stringify\("1"\)/);
     assert.match(cfg, /outDir:\s*isRemoteBuild \? "dist-remote" : "dist"/);
-    assert.match(cfg, /plugins:\s*isRemoteBuild \? \[react\(\)\] : \[react\(\), vibesquadApi\(\)\]/);
+    // E5-R2: the remote plugin list gains the build-only SRI plugin; the dev API middleware stays desktop/dev only.
+    const plugins = /plugins:\s*isRemoteBuild \? \[([^\]]*)\] : \[react\(\), vibesquadApi\(\)\]/.exec(cfg);
+    assert.ok(plugins, "plugins: isRemoteBuild ? [...] : [react(), vibesquadApi()]");
+    assert.equal(plugins[1].replace(/\s+/g, ""), "react(),remoteSriPlugin()", "remote build plugins are exactly react + SRI");
+    assert.doesNotMatch(plugins[1], /vibesquadApi/, "no dev middleware in the remote build");
+    const sri = cfg.slice(cfg.indexOf("export function remoteSriPlugin"), cfg.indexOf("export default defineConfig"));
+    assert.match(sri, /apply:\s*"build"/, "the SRI plugin only runs at build time");
+    assert.doesNotMatch(sri, /configureServer|createVibesquadMiddleware|getLocalToken/, "the SRI plugin mounts no server middleware");
   });
 
   test("npm run build:remote produces dist-remote bundle with pairing UI and no host secrets or paths", () => {
@@ -40,6 +47,7 @@ describe("R2-3 static remote build and Pages workflow", () => {
     const html = readFileSync(indexPath, "utf8");
     assert.match(html, /src="\.\/assets\/index-[^"]+\.js"/, "index.html uses relative ./assets/ script path");
     assert.match(html, /href="\.\/assets\/index-[^"]+\.css"/, "index.html uses relative ./assets/ stylesheet path");
+    assert.doesNotMatch(html, /\s(src|href)="\/(?!\/)/, "no root-absolute asset paths survive the SRI rewrite");
 
     const assetsDir = join(DIST_REMOTE, "assets");
     const jsFiles = readdirSync(assetsDir).filter((f) => f.endsWith(".js"));

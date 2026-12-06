@@ -2,11 +2,17 @@
 // or a vibesquad://pair deep link. All of them end in the same step the paired-PC browser takes: open
 // https://<host>/pair?code=… so the server sets the vs_device cookie and serves its own UI.
 // E5 §7 item 8: a RELAY link (`vibesquad://pair#hostId=&pub=&relay=&code=`) instead pairs inside the E2EE relay channel
-// (remoteRelayConnect.ts): pinned host key, stored token, one hosts[] entry per PC. The relay session UI itself is not
-// built yet (E5 §7 item 6), so this screen only pairs and reports; LAN/Meshnet still opens the PC's own UI.
+// (remoteRelayConnect.ts): pinned host key, stored token, one hosts[] entry per PC. E5-R2 (idea-1460): when the caller
+// passes `onRelaySession` (src/main.tsx RemoteRoot), a live relay pairing hands the open session over and <App /> runs
+// over the E2EE channel; saved relay pins get a "Connect … over relay" button (`onRelayConnect`, stored pin + token only).
+// Without those props the screen only pairs and reports. LAN/Meshnet still opens the PC's own UI, unchanged.
+// UX R1 (idea-1460): a relay link opens a short "Pair this browser with your PC" screen (the network form stays one
+// ghost link away); a device-minted (pending) code waits for the phone's Approve by itself (awaitRelayApproval, bounded
+// by the ticket TTL) and then hands the session over; "waiting" and "disconnected" notes are neutral, not red errors.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pairingFragment, type PairingFragment } from "./remoteRelayTransport"; // first: strips a #fragment from the URL before anything else runs
-import { connectWithRelayLink, parseRelayPairingLink, relayConnectErrorMessage } from "./remoteRelayConnect";
+import { connectWithRelayLink, parseRelayPairingLink, type RelayConnectResult } from "./remoteRelayConnect";
+import { awaitRelayApproval, RelayApprovalTimeoutError, relaySessionErrorMessage, thisDevice } from "./relayFetchShim";
 import {
   activeHost,
   activeMeshnetHost,
@@ -19,6 +25,7 @@ import {
   pairRedeemUrl,
   parsePairInput,
   readSession,
+  relayHostFor,
   remoteError,
   saveSession,
   serverUrl,
@@ -78,7 +85,23 @@ function openServer(host: string): void {
   location.href = serverUrl(host, location.origin);
 }
 
-export function RemotePairScreen() {
+export type RemotePairScreenProps = {
+  /** E5-R2: a live (non-pending) relay pairing is handed over open instead of closed; the caller runs the session. */
+  onRelaySession?: (r: RelayConnectResult) => void;
+  /** E5-R2: reconnect to a saved relay PC by its relay id (the caller resumes from the stored pin + token). */
+  onRelayConnect?: (relayId: string) => void;
+  /** E5-R2: why the last relay session ended (shown once). */
+  relayNotice?: string;
+  /** UX R1 #7: "info" (Disconnected, waiting for approval) shows as a neutral note; "error" (default) as the red alert. */
+  relayNoticeTone?: "info" | "error";
+};
+
+// A browser tab served by the relay host names itself so the PC's device list tells it apart from the APK.
+const relayDeviceName = (): string | undefined => ((globalThis as any).__TAURI_INTERNALS__ ? undefined : "VibeSquad Browser");
+
+const cap = (t: string): string => t.charAt(0).toUpperCase() + t.slice(1);
+
+export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, relayNoticeTone = "error" }: RemotePairScreenProps = {}) {
   // v:3 session (E4a): one active host out of hosts[]; the screen only ever shows the active one, and no switcher
   // chrome exists while hosts.length <= 1 (the switcher rule in remoteSession.ts says no). A second host arrives with E5.
   const session = readSession();
@@ -90,13 +113,24 @@ export function RemotePairScreen() {
   const [code, setCode] = useState("");
   const [fp, setFp] = useState("");
   const [link, setLink] = useState("");
-  const [error, setError] = useState<RemoteError | null>(null);
+  const [error, setError] = useState<RemoteError | null>(() => (relayNotice && relayNoticeTone !== "info" ? remoteError("unknown", relayNotice) : null));
   const [fromLink, setFromLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   // A relay link waiting for the user's Pair press (a web client gets it from the URL fragment, captured at load).
   const [relayLink, setRelayLink] = useState<PairingFragment | null>(() => pairingFragment);
-  const [relayDone, setRelayDone] = useState("");
+  const [relayDone, setRelayDone] = useState(() => (relayNotice && relayNoticeTone === "info" ? relayNotice : ""));
+  // A pending (device-minted) code: the browser checks for the phone's Approve by itself until the ticket TTL.
+  const [waiting, setWaiting] = useState("");
+  // UX R2 #3: the folded network form (below). Every hook sits above the early returns (reopening, relay link): a hook
+  // after a conditional return changes the hook count between renders and React throws (Tier A R1 High).
+  const [showNet, setShowNet] = useState(false);
+  const approvalRef = useRef<AbortController | null>(null);
+  useEffect(() => () => approvalRef.current?.abort(), []);
+  const onRelaySessionRef = useRef(onRelaySession);
+  onRelaySessionRef.current = onRelaySession;
+  // Saved PCs this device can reach over the relay with what it stored (a token, or a ticket awaiting approval).
+  const relayHosts = onRelayConnect ? (session?.hosts ?? []).filter((h) => h.relay && (h.relay.token || h.relay.pendingToken)) : [];
   // A saved server reopens on launch unless the user came here to re-pair.
   const [reopening, setReopening] = useState(() => {
     let cameBack = false;
@@ -160,23 +194,60 @@ export function RemotePairScreen() {
     setBusy(true);
     setError(null);
     setRelayDone("");
+    const knownPc = relayHostFor(f.hostId)?.label ?? "";
     try {
       const r = await connectWithRelayLink(f, {
+        deviceName: relayDeviceName(),
         confirmRepoint: ({ label, from, to }) =>
           window.confirm(
             `This link moves ${label} to a different relay:\n${to}\n\nIt is currently reached through:\n${from}\n\nSwitch to the new relay? Only answer OK if you set up ${safeRelayHost(to)} yourself. Cancel keeps the current one.`,
           ),
       });
-      r.client.close(); // nothing drives the session yet (E5 §7 item 6); the pin and token are stored for it
+      const hand = onRelaySessionRef.current;
+      if (!r.pending && hand) {
+        hand(r); // E5-R2: the caller owns the open, authenticated session from here
+        return;
+      }
+      // The name the "Connect to …" button below uses for this PC (the stored label, set by the pairing just now).
+      const button = relayHostFor(f.hostId)?.label || knownPc || "your PC";
+      if (r.pending && hand) {
+        // UX R1 #3 (lead decision): keep the pending client and check for the Approve by itself, bounded by the ticket TTL.
+        const ctl = new AbortController();
+        approvalRef.current = ctl;
+        setWaiting(
+          `Code accepted. Now approve ${thisDevice()} on your phone (the one that made the code). ${cap(thisDevice())} checks every few seconds and opens ${knownPc || "your PC"} by itself once you approve. It waits up to a minute.`,
+        );
+        try {
+          const live = await awaitRelayApproval(r, { signal: ctl.signal });
+          if (!ctl.signal.aborted) {
+            hand(live);
+            return;
+          }
+          live.client.close();
+          setRelayDone(`Stopped waiting. If you approve ${thisDevice()} on your phone within the minute, press Connect to ${button} below.`);
+        } catch (e) {
+          if (ctl.signal.aborted) setRelayDone(`Stopped waiting. If you approve ${thisDevice()} on your phone within the minute, press Connect to ${button} below.`);
+          else if (e instanceof RelayApprovalTimeoutError)
+            setRelayDone(`${e.message} If you approved it on your phone, press Connect to ${button} below; otherwise make a new code on your phone and open the new link.`);
+          else setError(remoteError("unknown", relaySessionErrorMessage(e, knownPc, f.relay)));
+        } finally {
+          if (approvalRef.current === ctl) approvalRef.current = null;
+          setWaiting("");
+        }
+        setRelayLink(null);
+        setFromLink(false);
+        return;
+      }
+      r.client.close(); // no session runner (pairs and reports): the pin and token are stored
       setRelayDone(
         r.pending
-          ? `Code accepted. Approve this phone on the device that made the code; ${r.label} is then paired over the relay.`
-          : `Paired over the relay with ${r.label}${r.repointed ? " (relay endpoint updated)" : ""}. The relay session opens in a later build; LAN or Meshnet still opens the PC's UI.`,
+          ? `Code accepted. Approve ${thisDevice()} on the phone that made the code, then press Connect to ${button}.`
+          : `Paired over the relay with ${button}${r.repointed ? " (relay endpoint updated)" : ""}.`,
       );
       setRelayLink(null);
       setFromLink(false);
     } catch (e) {
-      setError(remoteError("unknown", relayConnectErrorMessage(e)));
+      setError(remoteError("unknown", relaySessionErrorMessage(e, knownPc, f.relay)));
     } finally {
       setBusy(false);
     }
@@ -291,6 +362,120 @@ export function RemotePairScreen() {
     );
   }
 
+  // UX R1 #2: a relay link (always the case on the https computer link) gets a short screen with one action; the
+  // network form (QR, address, code, CA fingerprint) is one ghost link away.
+  if (relayLink) {
+    const knownPc = relayHostFor(relayLink.hostId)?.label ?? "";
+    const digits = relayLink.code && /^\d{6}$/.test(relayLink.code) ? `${relayLink.code.slice(0, 3)} ${relayLink.code.slice(3)}` : "";
+    return (
+      <div className="remote-pair" data-testid="remote-pair">
+        <form
+          className="remote-pair-card"
+          data-testid="relay-pair-short"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy) void pairRelay(relayLink);
+          }}
+        >
+          <h1 className="remote-pair-title">Pair {thisDevice()} with your PC</h1>
+          <p className="remote-pair-help remote-pair-relay" data-testid="relay-confirm">
+            <span>
+              {digits ? (
+                <>
+                  Code <b>{digits}</b>
+                </>
+              ) : (
+                <>A pairing link</>
+              )}
+              {knownPc ? (
+                <>
+                  {" "}
+                  for <b>{knownPc}</b>
+                </>
+              ) : null}
+              , via <b>{safeRelayHost(relayLink.relay)}</b>. Only continue if you made this code yourself just now.
+            </span>
+          </p>
+          {waiting && (
+            <div className="remote-pair-help remote-pair-relay-done" role="status" data-testid="relay-waiting">
+              <span>{waiting}</span>
+              <button type="button" className="btn ghost small remote-pair-relay-drop" data-testid="relay-waiting-cancel" onClick={() => approvalRef.current?.abort()}>
+                Stop waiting
+              </button>
+            </div>
+          )}
+          {relayDone && (
+            <div className="remote-pair-help remote-pair-relay-done" role="status" data-testid="relay-done">
+              {relayDone}
+            </div>
+          )}
+          {error && (
+            <div className="remote-pair-error" role="alert" data-testid="pair-error">
+              {error.message}
+            </div>
+          )}
+          {!waiting && (
+            <button type="submit" className="btn ok remote-pair-go" disabled={busy} data-testid="pair-go">
+              {busy ? "Connecting…" : `Pair ${thisDevice()}`}
+            </button>
+          )}
+          {!waiting && (
+            <button
+              type="button"
+              className="btn ghost small remote-pair-alt"
+              data-testid="relay-use-network"
+              disabled={busy}
+              onClick={() => {
+                setRelayLink(null);
+                setError(null);
+              }}
+            >
+              Use a network address instead
+            </button>
+          )}
+        </form>
+      </div>
+    );
+  }
+
+  // UX R1 #7: with saved relay PCs and an empty form, Connect is the primary action and Pair steps back to ghost.
+  const formEmpty = !host.trim() && !code.trim() && !fp.trim() && !link.trim();
+  const connectFirst = relayHosts.length > 0 && formEmpty;
+  // Each saved relay PC gets its own Connect + Forget (UX R2 #2): Forget only ever removes the PC it sits beside.
+  const connectButtons = relayHosts.map((h) => (
+    <div key={h.relay!.hostId} className="remote-pair-pc">
+      <button type="button" className="btn ok remote-pair-go" data-testid="relay-connect-pc" disabled={busy} onClick={() => onRelayConnect!(h.relay!.hostId)}>
+        Connect to {h.label} over relay
+      </button>
+      <button
+        type="button"
+        className="btn ghost remote-pair-forget"
+        data-testid="forget-relay-pc"
+        onClick={() => {
+          forgetHost(h.relay!.hostId || h.hostId);
+          location.reload();
+        }}
+      >
+        Forget {h.label} (relay)
+      </button>
+    </div>
+  ));
+  const messages = (
+    <>
+      {relayDone && (
+        <div className="remote-pair-help remote-pair-relay-done" role="status" data-testid="relay-done">
+          {relayDone}
+        </div>
+      )}
+      {error && (
+        <div className="remote-pair-error" role="alert" data-testid="pair-error">
+          {error.message}
+        </div>
+      )}
+    </>
+  );
+  // UX R2 #3: a returning browser sees Connect, the message and Forget first; the network form is folded away.
+  const folded = connectFirst && !showNet;
   return (
     <div className="remote-pair" data-testid="remote-pair">
       <form
@@ -298,7 +483,6 @@ export function RemotePairScreen() {
         onSubmit={(e) => {
           e.preventDefault();
           if (link.trim()) apply(link);
-          else if (relayLink) void pairRelay(relayLink);
           else void pairWith(host, code, fp);
         }}
       >
@@ -307,7 +491,15 @@ export function RemotePairScreen() {
           On the PC open <b>Pair a device</b>, then scan its QR code, or enter the address and 6-digit code. Works on the same Wi-Fi or over
           NordVPN Meshnet.
         </p>
-        <button type="button" className="btn ok remote-pair-go" data-testid="scan-qr" onClick={() => setScanning(true)}>
+        {connectFirst && connectButtons}
+        {connectFirst && messages}
+        {folded && (
+          <button type="button" className="btn ghost small remote-pair-alt" data-testid="relay-show-network" onClick={() => setShowNet(true)}>
+            Use a network address instead
+          </button>
+        )}
+        <div className="remote-pair-net" hidden={folded}>
+        <button type="button" className={`btn ${connectFirst ? "ghost" : "ok"} remote-pair-go`} data-testid="scan-qr" onClick={() => setScanning(true)}>
           Scan QR code
         </button>
         {scanning && (
@@ -375,34 +567,17 @@ export function RemotePairScreen() {
             spellCheck={false}
           />
         </label>
-        {relayLink ? (
-          <div className="remote-pair-help remote-pair-relay" data-testid="relay-confirm">
-            A relay link for PC <b>{relayLink.hostId.slice(0, 12)}…</b> via <b>{safeRelayHost(relayLink.relay)}</b>. Only press Pair over relay if that is your PC.
-            <button type="button" className="btn ghost small remote-pair-relay-drop" onClick={() => setRelayLink(null)}>
-              Discard link
-            </button>
-          </div>
-        ) : (
-          fromLink &&
-          host && (
-            <div className="remote-pair-help" data-testid="pair-confirm">
-              A link filled in <b>{host}</b>. Only press Pair if that is your PC.
-            </div>
-          )
-        )}
-        {relayDone && (
-          <div className="remote-pair-help remote-pair-relay-done" data-testid="relay-done">
-            {relayDone}
+        {fromLink && host && (
+          <div className="remote-pair-help" data-testid="pair-confirm">
+            A link filled in <b>{host}</b>. Only press Pair if that is your PC.
           </div>
         )}
-        {error && (
-          <div className="remote-pair-error" role="alert" data-testid="pair-error">
-            {error.message}
-          </div>
-        )}
-        <button type="submit" className="btn ok remote-pair-go" disabled={busy} data-testid="pair-go">
-          {busy ? "Connecting…" : relayLink ? "Pair over relay" : "Pair"}
+        {!connectFirst && messages}
+        <button type="submit" className={`btn ${connectFirst ? "ghost" : "ok"} remote-pair-go`} disabled={busy} data-testid="pair-go">
+          {busy ? "Connecting…" : "Pair"}
         </button>
+        </div>
+        {!connectFirst && connectButtons}
         {saved && (
           <button type="button" className="btn ok remote-pair-go" data-testid="reconnect-pc" disabled={busy} onClick={() => reconnect(saved.host)}>
             Reconnect to {saved.host}
@@ -421,7 +596,7 @@ export function RemotePairScreen() {
             Forget {saved.host}
           </button>
         )}
-        {relayOnly && (
+        {relayOnly && !relayHosts.some((h) => h.hostId === relayOnly.hostId) && (
           <button
             type="button"
             className="btn ghost remote-pair-forget"

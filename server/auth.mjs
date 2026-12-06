@@ -9,7 +9,7 @@ import { getHostId } from "./host-id.mjs";
 import { ensureLocalToken, LOCAL_TOKEN_FILE, LOCAL_TOKEN_HEADER, localTokenPath } from "./local-token.mjs";
 import { qrSvg } from "./qr.mjs";
 import { readRestartRequest, TERMINAL as RESTART_TERMINAL } from "./restart-request.mjs";
-import { buildRelayPairingLink, publicRelayEndpoint } from "./relay-link.mjs";
+import { buildBrowserRelayPairingLink, buildRelayPairingLink, publicRelayEndpoint } from "./relay-link.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { downloadArtifactSha256s, downloadArtifactSha256sAsync, resolveAndroidApkPath } from "./vibesquad-api.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
@@ -1406,7 +1406,10 @@ export function relayPairingFor(code) {
   if (!st || st.running !== true || typeof st.endpoint !== "string" || !/^wss:\/\//i.test(st.endpoint)) return null;
   const link = buildRelayPairingLink({ hostId: st.hostId, pub: st.pub, relay: st.endpoint, code });
   if (!link) return null;
-  return { endpoint: publicRelayEndpoint(st.endpoint), hostId: String(st.hostId), connected: st.connected === true, link };
+  // E5-R2: a relay at wss://<host>/ws also serves the browser client at https://<host>/pair, so a work-PC browser can
+  // pair with the same code ("Open on a computer"). Only present when that shape holds; never a guessed URL.
+  const browserLink = buildBrowserRelayPairingLink({ hostId: st.hostId, pub: st.pub, relay: st.endpoint, code });
+  return { endpoint: publicRelayEndpoint(st.endpoint), hostId: String(st.hostId), connected: st.connected === true, link, ...(browserLink ? { browserLink } : {}) };
 }
 
 const pairCodeMintedListeners = new Set(); // E5: relayHost.noteFreshMint() lifts the host-wide redeem lock (threat model T8)

@@ -245,8 +245,19 @@ describe("relay pairing is gone", () => {
 
   test("the remote build boots the pair screen, not the local client, and the deep link is configured", () => {
     const main = read("src/main.tsx");
-    assert.match(main, /remote \? <RemotePairScreen \/>/);
+    // E5-R2 (PLAN_E5_RELAY_FINISH_1460 block 4): the remote build renders <RemoteRoot />, which is the pair screen until
+    // a relay session is live; the LAN/Meshnet APK path still ends at RemotePairScreen opening the PC's own UI.
+    assert.match(main, /\)\s*:\s*remote \?\s*\(?\s*<RemoteRoot \/>/);
     assert.match(main, /!remote\) \{\s*start\(\)/);
+    const root = main.slice(main.indexOf("function RemoteRoot()"), main.indexOf("const RELAY_PILL_SLOTS"));
+    assert.ok(root.length > 0, "RemoteRoot is defined in main.tsx");
+    assert.match(root, /\n  return <RemotePairScreen /, "RemoteRoot falls back to the pair screen");
+    assert.match(root, /if \(live\) \{\s*return \(\s*<>\s*<App \/>/, "<App /> renders only once a relay session is live");
+    // The local client starts in exactly two places: non-remote boot, and inside begin() after the relay shim is installed.
+    assert.equal((main.match(/\bstart\(\);/g) || []).length, 2, "start() is called only at non-remote boot and in begin()");
+    const begin = root.slice(root.indexOf("const begin ="), root.indexOf("const connect ="));
+    assert.ok(begin.indexOf("installRelayFetchShim(") > 0, "begin() installs the relay fetch shim");
+    assert.ok(begin.indexOf("start();") > begin.indexOf("installRelayFetchShim("), "the store starts only after the relay shim is in place");
     const conf = JSON.parse(read("src-tauri/tauri.android.conf.json"));
     assert.deepEqual(conf.plugins["deep-link"].mobile[0].scheme, ["vibesquad"]);
   });

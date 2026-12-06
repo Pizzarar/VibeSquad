@@ -215,7 +215,9 @@ export const PushNotificationControls = memo(function PushNotificationControls()
 
   const ensureSwRegistration = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
     if (regRef.current) return regRef.current;
-    if (typeof window === "undefined" || !("serviceWorker" in navigator)) return null;
+    // E5-R2: never in the remote build (APK / relay browser session). The relay does not serve /sw.js, and a service
+    // worker would sit outside the SRI-checked bundle and outlive updates.
+    if (isRemote() || typeof window === "undefined" || !("serviceWorker" in navigator)) return null;
     try {
       const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
       await navigator.serviceWorker.ready.catch(() => {});

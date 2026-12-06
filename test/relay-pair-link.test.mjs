@@ -85,6 +85,25 @@ describe("buildRelayPairingLink: everything in the fragment, relay endpoint publ
     assert.equal(link.buildRelayPairingLink({ ...ok, code: "123-456" }), null);
     assert.equal(link.buildRelayPairingLink({ ...ok, base: "vibesquad://pair#x" }), null);
   });
+
+  test("E5-R2 browser link: a relay at exactly wss://<host>/ws gives https://<host>/pair#<same fragment>; any other shape gives null", () => {
+    const ok = { hostId: HOST_ID, pub: PUB_B64, relay: "wss://relay.example/ws", code: "123456" };
+    const frag = `#hostId=${HOST_ID}&pub=${PUB_URL}&relay=${encodeURIComponent("wss://relay.example/ws")}&code=123456`;
+    assert.equal(link.browserPairingBaseFor("wss://relay.example/ws"), "https://relay.example/pair");
+    assert.equal(link.buildBrowserRelayPairingLink(ok), `https://relay.example/pair${frag}`);
+    assert.equal(link.buildBrowserRelayPairingLink(ok).slice("https://relay.example/pair".length), link.buildRelayPairingLink(ok).slice("vibesquad://pair".length), "same fragment as the APK link");
+    // Port kept; dial-URL userinfo / query never reach the page URL or the fragment.
+    assert.equal(link.browserPairingBaseFor("wss://relay.example:8443/ws"), "https://relay.example:8443/pair");
+    const secret = link.buildBrowserRelayPairingLink({ ...ok, relay: "wss://u:s3cret@relay.example/ws?token=RELAYSECRET" });
+    assert.equal(secret, `https://relay.example/pair${frag}`);
+    // Only the exact /ws shape: never a guessed URL.
+    for (const r of ["wss://relay.example/other", "wss://relay.example/", "wss://relay.example", "wss://relay.example/ws/", "wss://relay.example/x/ws", "ws://relay.example/ws", "https://relay.example/ws", "", "not a url", null, undefined]) {
+      assert.equal(link.browserPairingBaseFor(r), null, `no browser page for ${r}`);
+      assert.equal(link.buildBrowserRelayPairingLink({ ...ok, relay: r }), null, `no browser link for ${r}`);
+    }
+    assert.equal(link.buildBrowserRelayPairingLink({ ...ok, code: "12345" }), null, "the APK link's own checks still apply");
+    assert.equal(link.buildBrowserRelayPairingLink({ ...ok, hostId: "short" }), null);
+  });
 });
 
 describe("relayPairingFor / pair/start: a relay offer only while the wiring reports running on wss://", () => {
@@ -108,8 +127,16 @@ describe("relayPairingFor / pair/start: a relay offer only while the wiring repo
   test("running on wss://: the offer carries the public endpoint, relay id, connected flag and the link; never the dial URL's secrets", () => {
     auth.setRelayStatusProvider(() => ({ endpoint: "wss://u:s3cret@relay.example/ws?token=RELAYSECRET", hostId: HOST_ID, pub: PUB_B64, fingerprint: "ab:cd", running: true, connected: false, sessions: 0 }));
     const o = auth.relayPairingFor("654321");
-    assert.deepEqual(o, { endpoint: "wss://relay.example/ws", hostId: HOST_ID, connected: false, link: `vibesquad://pair#hostId=${HOST_ID}&pub=${PUB_URL}&relay=${encodeURIComponent("wss://relay.example/ws")}&code=654321` });
+    const frag = `#hostId=${HOST_ID}&pub=${PUB_URL}&relay=${encodeURIComponent("wss://relay.example/ws")}&code=654321`;
+    assert.deepEqual(o, { endpoint: "wss://relay.example/ws", hostId: HOST_ID, connected: false, link: `vibesquad://pair${frag}`, browserLink: `https://relay.example/pair${frag}` });
     assert.ok(!JSON.stringify(o).includes("s3cret") && !JSON.stringify(o).includes("RELAYSECRET"));
+  });
+
+  test("E5-R2: a relay on another path still gets the APK link but no browserLink field at all", () => {
+    auth.setRelayStatusProvider(() => ({ endpoint: "wss://relay.example/other", hostId: HOST_ID, pub: PUB_B64, running: true, connected: true }));
+    const o = auth.relayPairingFor("654321");
+    assert.deepEqual(o, { endpoint: "wss://relay.example/other", hostId: HOST_ID, connected: true, link: `vibesquad://pair#hostId=${HOST_ID}&pub=${PUB_URL}&relay=${encodeURIComponent("wss://relay.example/other")}&code=654321` });
+    assert.equal("browserLink" in o, false);
   });
 
   test("POST /__vibesquad/pair/start as the PC owner: relay null by default; with a running relay the minted code's link + QR are in the response", async () => {
@@ -189,6 +216,21 @@ describe("PairDeviceModal: the relay card renders only with a relay offer, every
     assert.doesNotMatch(none, /relay-pair-card|Copy Relay Link/);
     const missing = await render(undefined);
     assert.doesNotMatch(missing, /relay-pair-card/);
+    assert.doesNotMatch(html, /relay-browser-link|Copy Computer Link/, "no browser block without a browserLink");
+  });
+
+  test("E5-R2: with a browserLink the card also shows the computer link and its Copy button", async () => {
+    const RELAY_LINK = `vibesquad://pair#hostId=${HOST_ID}&pub=${PUB_URL}&relay=wss%3A%2F%2Frelay.example%2Fws&code=123456`;
+    const BROWSER_LINK = `https://relay.example/pair#hostId=${HOST_ID}&pub=${PUB_URL}&relay=wss%3A%2F%2Frelay.example%2Fws&code=123456`;
+    const html = await render({ endpoint: "wss://relay.example/ws", hostId: HOST_ID, connected: true, link: RELAY_LINK, browserLink: BROWSER_LINK, qrSvg: "<svg/>" });
+    assert.match(html, /data-testid="relay-browser-card"/);
+    assert.match(html, /data-testid="relay-browser-link"/);
+    assert.ok(html.includes(BROWSER_LINK.replace(/&/g, "&amp;")), "the computer link text is shown for copying");
+    assert.match(html, /data-testid="relay-browser-copy"[^>]*>Copy Computer Link/);
+    // The phone sheet carries the same link (source check: it is a stateful component with its own fetches).
+    const sheet = src("src/PhonePairSheet.tsx");
+    assert.match(sheet, /pair\.relay\?\.browserLink &&/);
+    assert.match(sheet, /data-testid="phone-pair-browser-link"/);
   });
 
   test("every new className in the modal card and the phone relay confirm has a CSS rule; no owner name in the code", () => {
