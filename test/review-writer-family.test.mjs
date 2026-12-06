@@ -131,6 +131,22 @@ test("familyResetIso: no window over the line -> the earliest future reset", () 
   assert.equal(iso, "2026-12-06T13:32:05.000Z");
 });
 
+test("familyResetIso: agy-claude line is 85 -> 88% weekly binds over a 40% 5h", () => {
+  const iso = familyResetIso("agy-claude", {
+    now: NOW,
+    usageList: [{ id: "agy-claude", windows: [{ ...fiveH, usedPct: 40 }, { ...weekly, usedPct: 88 }] }],
+  });
+  assert.equal(iso, "2026-12-12T22:32:05.000Z");
+});
+
+test("familyResetIso: report.windows-shaped entry is read", () => {
+  const iso = familyResetIso("antigravity-cli", {
+    now: NOW,
+    usageList: [{ id: "antigravity-cli", report: { windows: [weekly, fiveH] } }],
+  });
+  assert.equal(iso, "2026-12-06T13:32:05.000Z");
+});
+
 test("writerFamiliesFromAgents: implementer runs only (reviewers, leads, pre-checks skipped); several families = all", () => {
   const agents = [
     implRun("claude", "claude-sonnet-5-5"),

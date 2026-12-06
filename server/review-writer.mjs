@@ -13,7 +13,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { normalizeProviderFamily, QUOTA_FAILOVER_THRESHOLD, spawnFamily } from "./provider-failover.mjs";
+import { normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
@@ -180,7 +180,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
 
 /**
  * Reset (ISO) of what actually binds a route family; "" when none is known. Binding = explicit cap entries' own resetsAt
- * plus every usage window at/over the routing hard line (QUOTA_FAILOVER_THRESHOLD, same test as isProviderOverQuota);
+ * plus every usage window at/over the routing hard line (QUOTA_FAILOVER_THRESHOLD, shared helpers with isProviderOverQuota: threshold incl. agy-claude, report.* shape);
  * several -> the latest (all must clear). Nothing identifiable as capped -> the earliest future reset (never the
  * latest: an uncapped weekly window must not push the hint days out), else the latest past one.
  * @param {string} routeFamily
@@ -192,13 +192,9 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
     const n = typeof raw === "number" ? raw : /^\d+(\.\d+)?$/.test(String(raw).trim()) ? Number(raw) : NaN;
     return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(String(raw));
   };
-  const limit = QUOTA_FAILOVER_THRESHOLD;
+  const limit = quotaHardLine(routeFamily);
   const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
-  const over = (o) => {
-    const used = num(o?.usedPct);
-    const rem = num(o?.remainingPct);
-    return (used !== null && used >= limit) || (rem !== null && rem <= 100 - limit);
-  };
+  const over = (o) => usageOverLine(o, limit);
   const capped = [];
   const all = [];
   const collect = (list, raw, isCapped) => {
@@ -214,8 +210,8 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
     if (!ids.some((id) => id && normalizeProviderFamily(id) === routeFamily)) continue;
-    const windows = Array.isArray(e?.windows) ? e.windows : [];
-    const status = String(e?.status ?? "").trim().toLowerCase();
+    const windows = usageEntryWindows(e);
+    const status = usageEntryStatus(e);
     const rowCapped = status === "exhausted" || status === "unavailable" || status === "error";
     // A row-level reset binds only when the row is over the line and no window says which one.
     const rowBinds = rowCapped || (over(e) && !windows.some((w) => over(w)));
