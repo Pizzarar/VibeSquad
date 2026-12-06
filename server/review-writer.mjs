@@ -221,8 +221,9 @@ const VS_READ_ONLY = new Set([
   "who", "whoami", "status", "log", "inbox", "profiles", "verdict", "wait", "send", "watch", "help", "--help", "-h", "report",
   "cap", "usage", "lessons", "handoff-show", "version", "--version",
 ]);
-/** A `..` path segment: `/tmp/../<worktree>/f` climbs out of a scratch dir (rn-3420d9683a8e H3). */
-const DOTDOT_SEGMENT_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const SAFE_REDIRECT_RE = /^\/dev\/(?:null|stdout|stderr)$/;
+/** The word after `>&` that duplicates or closes an fd (`2`, `2-`, `-`) instead of naming a file. */
+const FD_DUP_RE = /^(?:\d+-?|-)(?=$|[ \t\n;|&()<>])/;
 
 /**
  * Split a shell command into words ({ w, tilde }) and operators ({ op: ";" | "<" }, { redir: true }), quotes stripped.
@@ -287,10 +288,10 @@ function shellWords(cmd) {
       if (/^\d+$/.test(cur) && !tilde) { cur = ""; has = false; } else push();
       if (cmd[i + 1] === ">") i++;
       if (cmd[i + 1] === "&") {
-        // >&2 / 2>&1 / >&-: fd duplication, no file. `>&file` (any other word) writes stdout+stderr to the file.
-        let j = i + 2;
-        while (j < cmd.length && /[\d-]/.test(cmd[j])) j++;
-        if (j > i + 2 && (j >= cmd.length || /[ \t\n;|&()<>]/.test(cmd[j]))) { i = j - 1; continue; }
+        // >&2 / 2>&1 / >&- / >&2-: fd duplication, no file. `>&file` (any other word, `>&1-2` too: rn-8226a3cc77fe L1)
+        // writes stdout+stderr to the file.
+        const fd = FD_DUP_RE.exec(cmd.slice(i + 2));
+        if (fd) { i += 1 + fd[0].length; continue; }
         i++;
       }
       toks.push({ redir: true });
@@ -474,14 +475,11 @@ function vsMayWrite(args) {
   return !VS_READ_ONLY.has(sub);
 }
 
-/** An output redirect target that is not a branch file: /dev/null|stdout|stderr or a literal scratch path (no `..`). */
-function safeRedirectTarget(t) {
-  const w = t.w;
-  if (DOTDOT_SEGMENT_RE.test(w)) return false;
-  if (/^\/dev\/(?:null|stdout|stderr)$/.test(w)) return true;
-  if (/^\/tmp\/[^/]/.test(w) || /^\/home\/[^/]+\/\.cache\/[^/]/.test(w)) return true;
-  return t.tilde && /^~\/\.cache\/[^/]/.test(w);
-}
+/**
+ * An output redirect target that is not a branch file: /dev/null|stdout|stderr only. rn-8226a3cc77fe M1: no scratch path
+ * (/tmp, ~/.cache): one may be a symlink into the worktree, and resolving it at judge time races its deletion.
+ */
+const safeRedirectTarget = (t) => SAFE_REDIRECT_RE.test(t.w);
 
 /** True when a shell command may change files: true unless every segment is provably read-only (see the allowlist above). */
 export function shellMayWrite(command) {
@@ -527,17 +525,23 @@ const ACP_COMMAND_MAX_CHARS = 512;
 
 const CLAUDE_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
+const SCRATCH_PATH_RE = /^\/(?:tmp|var\/tmp|dev\/shm)(?:\/|$)|\/\.cache(?:\/|$)/;
+
 /**
- * True when a file tool's target is provably outside the run's cwd (its worktree): a scratch file under ~/.cache or the
- * provider's own brain dir is never a branch edit. Only an absolute path, or a relative one that climbs out with "../",
- * is judged; anything else (no cwd, no path, a path inside) is not "outside".
+ * True when a file tool's target is provably outside the run's cwd (its worktree): the provider's own brain dir is never a
+ * branch edit. Only an absolute path, or a relative one that climbs out with "../", is judged; anything else (no cwd, no
+ * path, a path inside, a scratch path under /tmp or a .cache dir) is not "outside".
  */
 function pathOutsideCwd(target, cwd) {
   const t = clean(target);
   const c = clean(cwd);
   if (!t || !c || !path.isAbsolute(c)) return false;
   if (!path.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
-  const rel = path.relative(path.resolve(c), path.resolve(c, t));
+  const abs = path.resolve(c, t);
+  // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
+  // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
+  if (SCRATCH_PATH_RE.test(abs)) return false;
+  const rel = path.relative(path.resolve(c), abs);
   return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 }
 

@@ -214,7 +214,6 @@ test("shellMayWrite: read-only commands are not writes", () => {
     "git -C /w/unit show HEAD --stat",
     "git branch -a --contains abc",
     "vs who lead && vs log --since-me",
-    "echo probe > ~/.cache/sb-x/out.txt",
     "env git rev-parse HEAD",
     "command -v node",
     "[ -f a.txt ] && echo yes",
@@ -283,7 +282,7 @@ test("rn-3420d9683a8e H3: process substitution, `..` in a scratch redirect and a
   ]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
-  for (const cmd of ["echo x > /tmp/a..b.txt", "echo x > ~/.cache/sb-x/..x", "cat < in.txt | wc -l"]) {
+  for (const cmd of ["cat < in.txt | wc -l"]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
 });
@@ -403,10 +402,7 @@ test("rn-80f82116e662 H2: a scratch redirect target must be fully literal; any e
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
   for (const cmd of [
-    "echo probe > /tmp/sb-x/out.txt",
-    "echo probe > ~/.cache/sb-x/out.txt",
-    "echo probe >> /home/u/.cache/sb-x/out.txt",
-    "echo '$X *.ts {a,b}' > /tmp/out.txt",
+    "echo '$X *.ts {a,b}' > /dev/null",
     "echo \"a * b\" 2>&1 >&2",
     "ls 2>&- 1>&2",
   ]) {
@@ -546,6 +542,52 @@ test("rn-8226a3cc77fe M2: printf is never read-only (`printf -v PATH|HOME` mutat
   }
 });
 
+test("rn-8226a3cc77fe M1: only /dev/null|stdout|stderr are safe redirect targets; file tools under /tmp or ~/.cache may write", () => {
+  for (const cmd of [
+    "echo evil > /tmp/x/f.js", // /tmp/x -> <worktree>: a symlinked scratch dir
+    "echo probe > /tmp/sb-x/out.txt",
+    "echo probe > ~/.cache/sb-x/out.txt",
+    "echo probe >> /home/u/.cache/sb-x/out.txt",
+    "echo x > /tmp/a..b.txt",
+    "ls &> /tmp/listing.txt",
+    "echo x > /dev/fd/3",
+    "echo x > /dev/nullx",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of ["ls > /dev/null 2>&1", "cat a >/dev/stderr", "git status 2>/dev/null >/dev/stdout", "ls &>/dev/null"]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+  const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
+  const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
+  for (const p of [
+    "/tmp/x/f.js",
+    "/tmp",
+    "/var/tmp/x/f.js",
+    "/dev/shm/x/f.js",
+    "/home/u/.cache/sb-1/probe.mjs",
+    "/home/u/.cache",
+    "/root/.cache/x",
+    "/tmp/../tmp/x/f.js",
+    "../../../../../../tmp/x/f.js",
+  ]) {
+    assert.equal(toolCallMayWrite(claude("Write", { file_path: p }), cwd), true, p);
+    assert.equal(toolCallMayWrite({ type: "tool", phase: "call", kind: "edit", name: `File ${p}` }, cwd), true, `acp ${p}`);
+  }
+  for (const p of ["/home/u/.gemini/antigravity-cli/brain/x/scratch/probe.gd", "/home/u/tmp/x.md", "/home/u/.cachex/a"]) {
+    assert.equal(toolCallMayWrite(claude("Write", { file_path: p }), cwd), false, p);
+  }
+});
+
+test("rn-8226a3cc77fe L1: `>&` is an fd dup only before a plain fd number (`>&1-2` writes a file named 1-2)", () => {
+  for (const cmd of ["echo dash_evil >&1-2", "echo x >&1x", "echo x >&-1", "echo x >&12-3", "echo x 2>&1-a"]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of ["cat a >&2", "ls 2>&1", "ls 2>&-", "ls 1>&2-", "ls 2>&1 | head", "ls 2>&1;pwd", "ls >&2&&pwd"]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
@@ -553,7 +595,7 @@ test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the ru
   assert.equal(toolCallMayWrite(claude("Grep"), cwd), false);
   assert.equal(toolCallMayWrite(claude("Edit", { file_path: `${cwd}/a.ts` }), cwd), true);
   assert.equal(toolCallMayWrite(claude("Write", { file_path: "src/a.ts" }), cwd), true); // relative: inside
-  assert.equal(toolCallMayWrite(claude("Write", { file_path: "/home/u/.cache/sb-1/probe.mjs" }), cwd), false);
+  assert.equal(toolCallMayWrite(claude("Write", { file_path: "/home/u/.cache/sb-1/probe.mjs" }), cwd), true); // rn-8226a3cc77fe M1
   assert.equal(toolCallMayWrite(claude("Edit", { file_path: "../other-unit/a.ts" }), cwd), false);
   assert.equal(toolCallMayWrite(claude("Edit", { file_path: `${cwd}/a.ts` }), ""), true); // no cwd: cannot tell
   assert.equal(toolCallMayWrite(claude("Bash", { command: "git status" }), cwd), false);
