@@ -2497,6 +2497,43 @@ html[data-vibe="boring"] .boring-decision-banner-item { display: block; overflow
 html[data-vibe="boring"] .boring-decision-banner-lane { margin-right: 6px; }
 html[data-vibe="boring"] .boring-decision-banner-summary { margin-right: 6px; }
 
+/* @desk G3 (PLAN_DESK_DD_FRICTION): "asked by N lanes" chip + "Note to all" input beside Send */
+html[data-vibe="boring"] .boring-decision-asked-by {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  cursor: help;
+}
+html[data-vibe="boring"] .boring-decision-bar { flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-decision-bar-actions { flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-decision-note-input {
+  flex: 0 1 auto;
+  width: clamp(200px, 18vw, 320px);
+  min-width: 160px;
+  padding: 7px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-0);
+  color: var(--text-1);
+  font: 400 13px/18px var(--sans);
+}
+html[data-vibe="boring"] .boring-decision-note-input::placeholder { color: var(--text-3); }
+html[data-vibe="boring"] .boring-decision-note-input.has-note { border-color: var(--accent); }
+html[data-vibe="boring"] .boring-decision-note-input:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+html[data-vibe="boring"] .boring-decision-note-input:disabled {
+  color: var(--text-3);
+  cursor: default;
+}
+
 /* @desk F1 (PLAN_DESK_DD_FILTER): Decision Desk project filter pills */
 html[data-vibe="boring"] .boring-decision-pills { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding-top: 2px; }
 html[data-vibe="boring"] .boring-decision-pill-presets { display: inline-flex; align-items: center; gap: 4px; padding-right: 10px; border-right: 1px solid var(--border); }
