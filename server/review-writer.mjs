@@ -13,7 +13,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
+import { normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
@@ -179,30 +179,50 @@ export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
 }
 
 /**
- * Latest reset (ISO) among a route family's cap entry and its usage rows; "" when none is known.
+ * Reset (ISO) of what actually binds a route family; "" when none is known. Binding = explicit cap entries' own resetsAt
+ * plus every usage window at/over the routing hard line (QUOTA_FAILOVER_THRESHOLD, shared helpers with isProviderOverQuota: threshold incl. agy-claude, report.* shape);
+ * several -> the latest (all must clear). Nothing identifiable as capped -> the earliest future reset (never the
+ * latest: an uncapped weekly window must not push the hint days out), else the latest past one.
  * @param {string} routeFamily
- * @param {{usageList?: any[], capMap?: Record<string, any>}} [opts]
+ * @param {{usageList?: any[], capMap?: Record<string, any>, now?: number}} [opts]
  */
-export function familyResetIso(routeFamily, { usageList = [], capMap = {} } = {}) {
+export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now = Date.now() } = {}) {
   const toMs = (raw) => {
     if (raw === undefined || raw === null || raw === "") return NaN;
     const n = typeof raw === "number" ? raw : /^\d+(\.\d+)?$/.test(String(raw).trim()) ? Number(raw) : NaN;
     return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(String(raw));
   };
-  let best = NaN;
-  const take = (raw) => {
+  const limit = quotaHardLine(routeFamily);
+  const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+  const over = (o) => usageOverLine(o, limit);
+  const capped = [];
+  const all = [];
+  const collect = (list, raw, isCapped) => {
     const t = toMs(raw);
-    if (Number.isFinite(t) && !(t <= best)) best = t;
+    if (!Number.isFinite(t)) return;
+    all.push(t);
+    if (isCapped) list.push(t);
   };
   for (const [k, v] of Object.entries(capMap ?? {})) {
     if (normalizeProviderFamily(k) !== routeFamily && !(routeFamily === "opencode" && /^deepseek/i.test(k))) continue;
-    if (v && typeof v === "object") for (const key of ["resetsAt", "resetAt", "resetTime"]) take(v[key]);
+    if (v && typeof v === "object") for (const key of ["resetsAt", "resetAt", "resetTime"]) collect(capped, v[key], true);
   }
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
     if (!ids.some((id) => id && normalizeProviderFamily(id) === routeFamily)) continue;
-    for (const key of ["resetsAt", "resetAt"]) take(e[key]);
-    for (const w of Array.isArray(e?.windows) ? e.windows : []) take(w?.resetsAt);
+    const windows = usageEntryWindows(e);
+    const status = usageEntryStatus(e);
+    const rowCapped = status === "exhausted" || status === "unavailable" || status === "error";
+    // A row-level reset binds only when the row is over the line and no window says which one.
+    const rowBinds = rowCapped || (over(e) && !windows.some((w) => over(w)));
+    for (const key of ["resetsAt", "resetAt"]) collect(capped, e[key], rowBinds);
+    for (const w of windows) collect(capped, w?.resetsAt, over(w) || (rowCapped && num(w?.usedPct) === null && num(w?.remainingPct) === null));
+  }
+  let best = NaN;
+  if (capped.length) best = Math.max(...capped);
+  else if (all.length) {
+    const future = all.filter((t) => t > now);
+    best = future.length ? Math.min(...future) : Math.max(...all);
   }
   return Number.isFinite(best) ? new Date(best).toISOString() : "";
 }

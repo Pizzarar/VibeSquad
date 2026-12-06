@@ -535,6 +535,28 @@ export function setProviderCapped(providerId, capped = true, { reason = "manual 
   return next.capped;
 }
 
+/** Hard quota line for a family (agy-claude trips earlier). The one place routing and the review-waits hint read it. */
+export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD) {
+  let line = typeof threshold === "number" && Number.isFinite(threshold) ? threshold : QUOTA_FAILOVER_THRESHOLD;
+  if (targetFamily === AGY_CLAUDE_FAMILY) line = Math.min(line, AGY_CLAUDE_FAILOVER_THRESHOLD);
+  return line;
+}
+
+/** Is one usage object (row or window) at/over `limit`: usedPct >= limit or remainingPct <= 100 - limit. */
+export function usageOverLine(o, limit) {
+  const used = typeof o?.usedPct === "number" && Number.isFinite(o.usedPct) ? o.usedPct : null;
+  const rem = typeof o?.remainingPct === "number" && Number.isFinite(o.remainingPct) ? o.remainingPct : null;
+  return (used !== null && used >= limit) || (rem !== null && rem <= 100 - limit);
+}
+
+/** A usage entry's windows (flat or report.*) and lowercase status. */
+export function usageEntryWindows(entry) {
+  return Array.isArray(entry?.windows) ? entry.windows : Array.isArray(entry?.report?.windows) ? entry.report.windows : [];
+}
+export function usageEntryStatus(entry) {
+  return String(entry?.status ?? entry?.report?.status ?? "").trim().toLowerCase();
+}
+
 /**
  * Quota verdict for one family: { overQuota, reason, usedPct } (hard line) + { softOverQuota, softThreshold, softReason }
  * (the soft line; never set for interruptible work, opts.stakes/kind/role) + hasRow: false when no usage row or cap
@@ -568,17 +590,10 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
 
-  let limitThreshold = typeof threshold === "number" && Number.isFinite(threshold) ? threshold : QUOTA_FAILOVER_THRESHOLD;
-  if (targetFamily === AGY_CLAUDE_FAMILY) limitThreshold = Math.min(limitThreshold, AGY_CLAUDE_FAILOVER_THRESHOLD);
+  const limitThreshold = quotaHardLine(targetFamily, threshold);
   const softLimit = resolveSoftQuotaThreshold(targetFamily, opts);
-  const status = String(entry.status ?? entry?.report?.status ?? "")
-    .trim()
-    .toLowerCase();
-  const windows = Array.isArray(entry.windows)
-    ? entry.windows
-    : Array.isArray(entry?.report?.windows)
-      ? entry.report.windows
-      : [];
+  const status = usageEntryStatus(entry);
+  const windows = usageEntryWindows(entry);
 
   const topUsed = typeof entry.usedPct === "number" && Number.isFinite(entry.usedPct) ? entry.usedPct : null;
   const topRemaining = typeof entry.remainingPct === "number" && Number.isFinite(entry.remainingPct) ? entry.remainingPct : null;
@@ -618,13 +633,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     };
   }
 
-  const remainingTrigger = 100 - limitThreshold;
-  const overByTopUsed = topUsed !== null && topUsed >= limitThreshold;
-  const overByTopRemaining = topRemaining !== null && topRemaining <= remainingTrigger;
-  const overByWinUsed = maxWinUsed !== null && maxWinUsed >= limitThreshold;
-  const overByWinRemaining = minWinRemaining !== null && minWinRemaining <= remainingTrigger;
-
-  if (overByTopUsed || overByTopRemaining || overByWinUsed || overByWinRemaining) {
+  if (usageOverLine(entry, limitThreshold) || windows.some((w) => usageOverLine(w, limitThreshold))) {
     const reportedPct = effectiveUsedPct ?? limitThreshold;
     return {
       overQuota: true,
