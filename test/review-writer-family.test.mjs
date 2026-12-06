@@ -31,6 +31,7 @@ import {
   routeFamiliesOf,
   worktreeNameOfCwd,
   writerFamiliesFromAgents,
+  writerRunsByEvidence,
 } from "../server/review-writer.mjs";
 import { ROUTE_OVERRIDE_LABEL, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
@@ -882,8 +883,17 @@ test("1798 claudeCrossVerdict: Opus on Sonnet-written ok when both capped; refus
   assert.equal(crossV(["sonnet"], "claude-opus-5-5", { writers: ["gemini"] }).reason, "writer-not-claude");
 });
 
+/** rn-e943b4657995 M1: an evidence loader whose one commit falls inside every candidate run's lifetime (the scope is explained). */
+const resolveWriterFamiliesRaw = resolveWriterFamilies;
+const EXPLAINED = async ({ runs }) => {
+  const t = Date.parse("2026-12-06T12:00:00Z");
+  const activity = Object.fromEntries(runs.map((a) => [a.id, { startMs: t, endMs: t + 600000, writeMs: [] }]));
+  return { commits: [{ sha: "c1", authorMs: t + 300000, commitMs: t + 300000, merge: false, inScope: true }], activity, range: false };
+};
+
 test("1798 resolveWriterFamilies: writer models from the branch record; labels only add; unknown model or label-only = not known", async () => {
   const runs = (...models) => models.map((m, i) => ({ ...implRun("claude", m), id: `rn-c${i}` }));
+  const resolveWriterFamilies = (opts) => resolveWriterFamiliesRaw({ evidence: EXPLAINED, ...opts });
   const sonnet = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: runs("claude-sonnet-5-5") });
   assert.deepEqual([sonnet.writerModels, sonnet.writerModelsKnown], [["sonnet"], true]);
   // A label naming another Claude model ADDS that line (it can never remove sonnet).
@@ -903,6 +913,7 @@ test("1798 resolveWriterFamilies: writer models from the branch record; labels o
 });
 
 test("1798 rn-3420d9683a8e M5: a label naming another branch cannot lend its Claude writer models; the spot-check targets the worktree", async () => {
+  const resolveWriterFamilies = (opts) => resolveWriterFamiliesRaw({ evidence: EXPLAINED, ...opts });
   const OTHER = "some-sonnet-branch";
   const borrowed = { ...implRun("claude", "claude-sonnet-5-5", { unit: OTHER }), id: "rn-borrow", cwd: `/home/u/.vibesquad/worktrees/VibeSquad/${OTHER}` };
   // The worktree under review has no recorded run at all; a branch label points at a Sonnet-written branch.
@@ -920,6 +931,56 @@ test("1798 rn-3420d9683a8e M5: a label naming another branch cannot lend its Cla
   // No worktree cwd: the first branch label is the tip branch.
   const main = await resolveWriterFamilies({ labels: { branch: OTHER }, cwd: "/home/u/projects/VibeSquad", agents: [borrowed] });
   assert.deepEqual([main.writerModelsKnown, main.tipBranch], [true, OTHER]);
+});
+
+test("1798 rn-e943b4657995 M1: an unexplained in-scope commit (or any evidence fallback) leaves the writer models unknown", async () => {
+  const T = Date.parse("2026-12-06T12:00:00Z");
+  const M = 60 * 1000;
+  const sonnet = { ...implRun("claude", "claude-sonnet-5-5"), id: "rn-sonnet", status: "idle" };
+  const commit = (sha, ms, extra = {}) => ({ sha, authorMs: ms, commitMs: ms, merge: false, inScope: true, ...extra });
+  const activity = { "rn-sonnet": { startMs: T, endMs: T + 10 * M, writeMs: [T + 4 * M] } };
+  const resolve = (evidence) => resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [sonnet], evidence });
+  // Control: the Sonnet worker's own commit C1 explains the branch -> Sonnet known, an Opus claude-cross reviewer is allowed.
+  const ok = await resolve(async () => ({ commits: [commit("c1", T + 5 * M)], activity, range: false }));
+  assert.deepEqual([ok.writerModels, ok.writerModelsKnown, ok.scope], [["sonnet"], true, "branch"]);
+  assert.equal(crossV(ok.writerModels, "claude-opus-5-5", { known: ok.writerModelsKnown }).ok, true);
+  // The reviewer's scenario: a later commit C2 (an Opus lead's fix, a cherry-pick, a run past the agents.list cap) falls in no
+  // recorded run's lifetime. Its model is unknown, so no Claude line may review: Opus must not be unlocked.
+  const leadFix = async () => ({ commits: [commit("c2", T + 3 * 60 * M), commit("c1", T + 5 * M)], activity, range: false });
+  assert.deepEqual(writerRunsByEvidence([sonnet], await leadFix()), { runs: [sonnet], fallback: true, unexplained: true });
+  const lead = await resolve(leadFix);
+  assert.deepEqual([lead.families, lead.writerModels, lead.writerModelsKnown, lead.scope], [["claude"], ["sonnet"], false, "fallback"]);
+  assert.equal(crossV(lead.writerModels, "claude-opus-5-5", { known: lead.writerModelsKnown }).reason, "writer-model-unknown");
+  // Every other fallback is unknown too: no evidence (loader null / throws: unreadable, truncated, another repo), no commit
+  // list, a scope with only merges (nothing to explain), and no evidence loader at all.
+  const fallbacks = {
+    null: async () => null,
+    throws: async () => {
+      throw new Error("git failed");
+    },
+    "no commit list": async () => ({ activity, range: false }),
+    "only merges": async () => ({ commits: [commit("m1", T + 5 * M, { merge: true })], activity, range: false }),
+    "nothing in scope": async () => ({ commits: [commit("c1", T + 5 * M, { inScope: false })], activity, range: true }),
+  };
+  for (const [why, ev] of Object.entries(fallbacks)) {
+    const got = await resolve(ev);
+    assert.equal(got.writerModelsKnown, false, why);
+    assert.equal(got.scope, "fallback", why);
+    assert.equal(crossV(got.writerModels, "claude-opus-5-5", { known: got.writerModelsKnown }).reason, "writer-model-unknown", why);
+  }
+  const noLoader = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [sonnet] });
+  assert.deepEqual([noLoader.families, noLoader.writerModels, noLoader.writerModelsKnown], [["claude"], ["sonnet"], false]);
+  // Two branches: one explained, one with an unexplained commit -> not known.
+  const OTHER = "m1-other-branch";
+  const other = { ...implRun("claude", "claude-sonnet-5-5", { unit: OTHER }), id: "rn-sonnet2", status: "idle", cwd: `/home/u/.vibesquad/worktrees/VibeSquad/${OTHER}` };
+  const act2 = { ...activity, "rn-sonnet2": activity["rn-sonnet"] };
+  const two = await resolveWriterFamilies({
+    labels: { branch: OTHER },
+    cwd: CWD,
+    agents: [sonnet, other],
+    evidence: async ({ branch }) => ({ commits: branch === OTHER ? [commit("c9", T + 9 * 60 * M)] : [commit("c1", T + 5 * M)], activity: act2, range: false }),
+  });
+  assert.equal(two.writerModelsKnown, false);
 });
 
 test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other Claude line; refusals keep waiting", () => {

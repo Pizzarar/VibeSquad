@@ -533,7 +533,9 @@ const isoMs = (v) => {
  * Which candidate runs wrote the scope, per the rule above. `evidence` = { commits, activity }:
  *   commits:  [{ sha, authorMs, commitMs, merge, inScope }] for the whole branch (fork point..tip), newest first or any order;
  *   activity: { [runId]: { startMs, endMs, writeMs } | null } from runActivityFromLog.
- * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts).
+ * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts), plus
+ * `unexplained: true` when an in-scope commit falls in no candidate's lifetime (a lead's commit, a cherry-pick, a run past
+ * the agent list cap): someone unrecorded wrote it (rn-e943b4657995 M1).
  */
 export function writerRunsByEvidence(runs, evidence) {
   const list = Array.isArray(runs) ? runs : [];
@@ -558,7 +560,7 @@ export function writerRunsByEvidence(runs, evidence) {
   if (!commits.some((c) => c.inScope && !c.merge)) return { runs: list, fallback: true };
   for (const c of commits) {
     if (!c.inScope || c.merge) continue;
-    if (!list.some((_, i) => hits(c, i).length)) return { runs: list, fallback: true }; // an unexplained in-scope commit
+    if (!list.some((_, i) => hits(c, i).length)) return { runs: list, fallback: true, unexplained: true }; // an unrecorded writer
   }
   const out = [];
   list.forEach((a, i) => {
@@ -759,6 +761,8 @@ export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "
  * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function}} [opts]
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
  * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
+ * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or
+ * returns null, or any writerRunsByEvidence fallback (an unexplained commit above all) = a writer whose model nobody knows.
  * `tipBranch`: the spawn cwd's worktree branch, else `branch` (the claude-cross spot-check target).
  * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], writerModelsKnown: boolean, tips: Record<string, string>}>}
  */
@@ -776,6 +780,8 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   // or Gemini runs only while a label says Claude wrote) has an unrecorded Claude writer whose model line nobody knows; a
   // `branch` / `unit` label naming some other branch must not lend that branch's models to it.
   let everyBranchHasClaude = branches.length > 0;
+  // rn-e943b4657995 M1: every branch's scope must be explained by git evidence, else some writer (and its model) is unknown.
+  let everyBranchExplained = branches.length > 0 && typeof evidence === "function";
   const tips = {};
   if (branches.length) {
     let list = [];
@@ -799,8 +805,11 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
         if (!judged.fallback && judged.runs.length) {
           runs = judged.runs;
           scopes.push(ev.range ? "range" : "branch");
-        } else scopes.push("fallback");
-      }
+        } else {
+          scopes.push("fallback");
+          everyBranchExplained = false;
+        }
+      } else everyBranchExplained = false;
       for (const a of runs) {
         const f = familyOfRun(a);
         if (f && !fromBranch.includes(f)) fromBranch.push(f);
@@ -817,7 +826,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   // Labels only ADD model lines; known = the branch record itself has Claude writer runs, every one with a known model.
   const writerModels = [...branchModels];
   for (const m of explicitWriterModels(labels)) if (!writerModels.includes(m)) writerModels.push(m);
-  const writerModelsKnown = everyBranchHasClaude && unknownModels === 0;
+  const writerModelsKnown = everyBranchHasClaude && everyBranchExplained && unknownModels === 0;
   // The branch the Review actually reads (its worktree), else the first branch label: the spot-check card's target.
   const tipBranch = worktreeNameOfCwd(cwd) || branch;
   const out = { families, source, branch, tipBranch, writerModels, writerModelsKnown, tips };
