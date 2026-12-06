@@ -100,7 +100,7 @@ export function useSpinOff(agentId: string | null): SpinOffOffer | null {
   );
 }
 
-/** "Spin up 3 Teams: A, B, C · Not yet". One click pins them all in this Squad; no Buddies start. */
+/** "Spin up 3 Teams: A, B, C · Not yet". One click pins them all in this Squad and starts each lane's Brainstorm Buddy. */
 export function SpinOffCard({ pin, offer, variant = "tile" }: { pin: Pin; offer: SpinOffOffer; variant?: "tile" | "bar" }) {
   const [hidden, setHidden] = useState(() => isSpinOffDismissed(offer.id));
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion);

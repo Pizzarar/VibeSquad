@@ -138,6 +138,7 @@ registerHooks({
 
 const { NewSquadModal, buildNewSquadCreation } = await import("../src/NewSquadModal.tsx");
 const { handleNewSquadCreated } = await import("../src/App.tsx");
+const { createSpinOffPins, resetPinStartFailLog } = await import("../src/pinActions.ts");
 
 describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wiring (idea-1592)", () => {
   test("local mode with startBuddy=true passes non-null pin with selectedProfile on pin.lane.lastProfile", () => {
@@ -308,5 +309,156 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
     } finally {
       nextSpinUpError = null;
     }
+  });
+});
+
+function deferred() {
+  let resolveFn;
+  let rejectFn;
+  const promise = new Promise((res, rej) => {
+    resolveFn = res;
+    rejectFn = rej;
+  });
+  return { promise, resolve: resolveFn, reject: rejectFn };
+}
+
+describe("A3: createSpinOffPins awaits openPin settlement + SpinOffCard doc comment (idea-1592)", () => {
+  test("launches openPin in parallel and does not resolve until all openPin calls settle", async () => {
+    resetPinStartFailLog();
+    let registry = [{ id: "squad-spin", name: "Squad Spin", paths: [], lanes: [] }];
+    const restarts = new Map();
+    const restartOrder = [];
+
+    const doFetch = async (url, init) => {
+      if (url === "/__vibesquad/brainstorm-summary") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, revision: "rev-1" }) };
+      }
+      if (url === "/__vibesquad/brainstorm-restart") {
+        const body = JSON.parse(init.body);
+        restartOrder.push(body.laneId);
+        const d = deferred();
+        restarts.set(body.laneId, d);
+        return d.promise;
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    let settled = false;
+    const runPromise = createSpinOffPins(
+      "spin-1592-parallel",
+      "squad-spin",
+      [
+        { name: "Alpha", brief: "alpha brief" },
+        { name: "Beta", brief: "beta brief" },
+        { name: "Gamma", brief: "gamma brief" },
+      ],
+      {
+        fetch: doFetch,
+        logFetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+        getTeams: () => registry,
+        saveTeams: async (updater) => {
+          registry = typeof updater === "function" ? updater(registry) : updater;
+        },
+        agents: new Map(),
+        onSpawned: () => {},
+      },
+    ).then((res) => {
+      settled = true;
+      return res;
+    });
+
+    // Wait for createPin loop to finish launching all 3 openPin calls in parallel
+    for (let i = 0; i < 20 && restarts.size < 3; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.deepEqual(restartOrder, ["alpha", "beta", "gamma"], "all 3 openPin calls launched in parallel before any settled");
+    assert.equal(settled, false, "createSpinOffPins must not resolve before openPin calls settle");
+
+    // Concurrent call with same key while Buddy starts are still settling returns null
+    const duplicate = await createSpinOffPins("spin-1592-parallel", "squad-spin", [{ name: "Alpha", brief: "alpha brief" }], {
+      getTeams: () => registry,
+    });
+    assert.equal(duplicate, null);
+
+    // Resolve first two openPin calls: batch must STILL remain pending
+    restarts.get("alpha").resolve({ ok: true, status: 200, json: async () => ({ ok: true, newAgentId: "bs-alpha" }) });
+    restarts.get("beta").resolve({ ok: true, status: 200, json: async () => ({ ok: true, newAgentId: "bs-beta" }) });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(settled, false, "createSpinOffPins must still wait for the 3rd openPin call");
+
+    // Resolve final openPin call: now createSpinOffPins settles
+    restarts.get("gamma").resolve({ ok: true, status: 200, json: async () => ({ ok: true, newAgentId: "bs-gamma" }) });
+    const results = await runPromise;
+    assert.equal(settled, true);
+    assert.equal(results?.length, 3);
+    assert.ok(results?.every((r) => r.pin));
+  });
+
+  test("a rejected openPin invokes onBuddyStartFailed before resolving and does not reject createSpinOffPins", async () => {
+    resetPinStartFailLog();
+    let registry = [{ id: "squad-spin-err", name: "Squad Err", paths: [], lanes: [] }];
+    const restarts = new Map();
+    const failed = [];
+    const loggedErrors = [];
+
+    const origConsoleError = console.error;
+    console.error = (...args) => loggedErrors.push(args.map(String).join(" "));
+    try {
+      const runPromise = createSpinOffPins(
+        "spin-1592-partial-reject",
+        "squad-spin-err",
+        [
+          { name: "Good Lane", brief: "works" },
+          { name: "Capped Lane", brief: "capped" },
+        ],
+        {
+          fetch: async (url, init) => {
+            if (url === "/__vibesquad/brainstorm-summary") {
+              return { ok: true, status: 200, json: async () => ({ ok: true, revision: "rev-1" }) };
+            }
+            if (url === "/__vibesquad/brainstorm-restart") {
+              const body = JSON.parse(init.body);
+              const d = deferred();
+              restarts.set(body.laneId, d);
+              return d.promise;
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+          },
+          logFetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+          getTeams: () => registry,
+          saveTeams: async (updater) => {
+            registry = typeof updater === "function" ? updater(registry) : updater;
+          },
+          agents: new Map(),
+          onSpawned: () => {},
+          onBuddyStartFailed: (pin, err) => {
+            failed.push([pin.lane.id, err instanceof Error ? err.message : String(err)]);
+          },
+        },
+      );
+
+      for (let i = 0; i < 20 && restarts.size < 2; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(restarts.size, 2);
+
+      restarts.get("good-lane").resolve({ ok: true, status: 200, json: async () => ({ ok: true, newAgentId: "bs-good" }) });
+      restarts.get("capped-lane").resolve({ ok: false, status: 429, json: async () => ({ ok: false, error: "buddy cap reached" }) });
+
+      const results = await runPromise;
+      // Immediately upon resolution (no extra sleep), onBuddyStartFailed has already run and both pins succeeded
+      assert.equal(results?.length, 2);
+      assert.ok(results?.every((r) => r.pin));
+      assert.deepEqual(failed, [["capped-lane", "buddy cap reached"]]);
+      assert.ok(loggedErrors.some((line) => line.includes("spin-off: capped-lane pinned but its Buddy did not start")));
+    } finally {
+      console.error = origConsoleError;
+    }
+  });
+
+  test("PinIdeas.tsx SpinOffCard doc comment reflects starting each lane's Brainstorm Buddy", () => {
+    const pinIdeasSrc = fs.readFileSync(resolve(ROOT_DIR, "src/PinIdeas.tsx"), "utf8");
+    assert.doesNotMatch(pinIdeasSrc, /no Buddies start/i);
+    assert.match(pinIdeasSrc, /starts each lane's Brainstorm Buddy[\s\S]{0,40}export function SpinOffCard/);
   });
 });
