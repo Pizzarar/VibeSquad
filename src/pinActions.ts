@@ -763,23 +763,43 @@ const SPIN_OFF_KEY = "vibesquad.spinOffDismissed";
 export const isSpinOffDismissed = (messageId: string): boolean => isDismissed(SPIN_OFF_KEY, messageId);
 export const dismissSpinOff = (messageId: string): void => dismiss(SPIN_OFF_KEY, messageId);
 
+const spinOffStartFlight = new Set<string>();
+
 /**
  * Create every Team of a confirmed spin-off block as a pin in the squad (no overlap refusal: the user confirmed the
  * list; exact ids still dedupe inside createPin) and immediately quick-start each new lane's Brainstorm Buddy in
- * parallel (unless `deps.startBuddies === false`).
+ * parallel (unless `deps.startBuddies === false`), awaiting Buddy start settlement before resolving.
  */
-export const createSpinOffPins = (key: string, squadId: string, teams: { name: string; brief: string }[], deps: CreatePinDeps = {}) =>
-  runSpinOffOnce(
-    key,
-    async (name, brief) => {
-      const pin = await createPin(squadId, name, brief, deps);
-      if (deps.startBuddies !== false) {
-        void openPin(pin, deps).catch((err) => {
-          console.error(`spin-off: ${pin.lane.id} pinned but its Buddy did not start`, err);
-          deps.onBuddyStartFailed?.(pin, err);
-        });
-      }
-      return pin;
-    },
-    teams,
-  );
+export const createSpinOffPins = async (
+  key: string,
+  squadId: string,
+  teams: { name: string; brief: string }[],
+  deps: CreatePinDeps = {},
+) => {
+  if (spinOffStartFlight.has(key)) return null;
+  spinOffStartFlight.add(key);
+  try {
+    const startPromises: Promise<unknown>[] = [];
+    const results = await runSpinOffOnce(
+      key,
+      async (name, brief) => {
+        const pin = await createPin(squadId, name, brief, deps);
+        if (deps.startBuddies !== false) {
+          startPromises.push(
+            openPin(pin, deps).catch((err) => {
+              console.error(`spin-off: ${pin.lane.id} pinned but its Buddy did not start`, err);
+              deps.onBuddyStartFailed?.(pin, err);
+            }),
+          );
+        }
+        return pin;
+      },
+      teams,
+    );
+    if (!results) return null;
+    await Promise.allSettled(startPromises);
+    return results;
+  } finally {
+    spinOffStartFlight.delete(key);
+  }
+};

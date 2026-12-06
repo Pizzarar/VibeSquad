@@ -57,7 +57,10 @@ describe("R2-4 remote UI & module-load guards", () => {
     assert.match(newSquad, /lastProfile: !remote && startBuddy \? selectedProfile : undefined/);
     assert.match(newSquad, /const \{ paths: _paths, path: _path, \.\.\.restTeam \} = builtTeam/);
     assert.match(newSquad, /paths: _lp, path: _lpath, lastProfile: _lastProfile, \.\.\.restLane/);
-    assert.match(newSquad, /onCreated\(newTeam\.id, remote \? null : pin\)/);
-    assert.match(newSquad, /\{!remote && \(\s*<>\s*<label[^>]*>\s*<input\s+type="checkbox"\s+data-testid="new-squad-start-buddy"/);
+    // idea-1592: remote sessions may also start a Buddy via brainstorm-restart (profileName); stripped fields stay out of saved newTeam, while in-memory pin.lane gets selectedProfile.
+    assert.match(newSquad, /const lane: PinLane = \{ \.\.\.\(newTeam\.lanes\[0\] as PinLane\), lastProfile: selectedProfile \}/);
+    assert.match(newSquad, /onCreated\(newTeam\.id, pin\)/);
+    assert.doesNotMatch(newSquad, /\{!remote && \(\s*<>\s*<label[^>]*>\s*<input\s+type="checkbox"\s+data-testid="new-squad-start-buddy"/);
+    assert.match(newSquad, /data-testid="new-squad-start-buddy"/);
   });
 });

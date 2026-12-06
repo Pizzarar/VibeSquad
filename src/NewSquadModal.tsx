@@ -73,6 +73,55 @@ const cloneGhRepo = (repo: string) =>
     ghJson<{ ok: true; path: string; reused: boolean }>(r),
   );
 
+export function buildNewSquadCreation(opts: {
+  teamId: string;
+  squadName: string;
+  finalPath: string;
+  existingTeams: TeamDef[];
+  remote: boolean;
+  github: boolean;
+  startBuddy: boolean;
+  selectedProfile: string;
+}): { newTeam: TeamDef; pin: Pin | null } {
+  const { teamId, squadName, finalPath, existingTeams, remote, github, startBuddy, selectedProfile } = opts;
+  const builtTeam = buildNewSquadTeamDef({
+    id: teamId,
+    name: squadName.trim() || "New Squad",
+    folderPath: finalPath,
+    existingTeams,
+    lastProfile: !remote && startBuddy ? selectedProfile : undefined,
+  });
+  let newTeam: TeamDef = builtTeam;
+  // Remote Local folder: no typed host path is sent. A remote clone keeps its path: the host chose it (gh-clone safe dest).
+  if (remote && !github) {
+    const { paths: _paths, path: _path, ...restTeam } = builtTeam as TeamDef & { path?: unknown };
+    newTeam = {
+      ...restTeam,
+      lanes: builtTeam.lanes.map(
+        ({ paths: _lp, path: _lpath, lastProfile: _lastProfile, ...restLane }: any) => restLane,
+      ),
+    } as unknown as TeamDef;
+  }
+  let pin: Pin | null = null;
+  if (startBuddy && newTeam.lanes[0]) {
+    const lane: PinLane = { ...(newTeam.lanes[0] as PinLane), lastProfile: selectedProfile };
+    pin = {
+      squad: newTeam,
+      lane,
+      state: "pinned",
+      order: 0,
+      brainstorm: null,
+      lead: null,
+      workers: [],
+      needsYou: 0,
+      running: 0,
+      contextUsed: 0,
+      topicBrainstorms: [],
+    };
+  }
+  return { newTeam, pin };
+}
+
 export function NewSquadModal({
   onClose,
   onCreated,
@@ -169,44 +218,18 @@ export function NewSquadModal({
       let n = 2;
       while (taken.has(teamId)) teamId = `${base}-${n++}`;
 
-      const builtTeam = buildNewSquadTeamDef({
-        id: teamId,
-        name: squadName.trim() || "New Squad",
-        folderPath: finalPath,
+      const { newTeam, pin } = buildNewSquadCreation({
+        teamId,
+        squadName,
+        finalPath,
         existingTeams: teams,
-        lastProfile: !remote && startBuddy ? selectedProfile : undefined,
+        remote,
+        github,
+        startBuddy,
+        selectedProfile,
       });
-      let newTeam: TeamDef = builtTeam;
-      // Remote Local folder: no typed host path is sent. A remote clone keeps its path: the host chose it (gh-clone safe dest).
-      if (remote && !github) {
-        const { paths: _paths, path: _path, ...restTeam } = builtTeam as TeamDef & { path?: unknown };
-        newTeam = {
-          ...restTeam,
-          lanes: builtTeam.lanes.map(
-            ({ paths: _lp, path: _lpath, lastProfile: _lastProfile, ...restLane }: any) => restLane,
-          ),
-        } as unknown as TeamDef;
-      }
       await saveTeams([...teams, newTeam]);
-
-      let pin: Pin | null = null;
-      if (!remote && startBuddy && newTeam.lanes[0]) {
-        const lane = newTeam.lanes[0] as PinLane;
-        pin = {
-          squad: newTeam,
-          lane,
-          state: "pinned",
-          order: 0,
-          brainstorm: null,
-          lead: null,
-          workers: [],
-          needsYou: 0,
-          running: 0,
-          contextUsed: 0,
-          topicBrainstorms: [],
-        };
-      }
-      onCreated(newTeam.id, remote ? null : pin);
+      onCreated(newTeam.id, pin);
     } catch (e) {
       setErr(String((e as Error)?.message ?? e));
     } finally {
@@ -363,34 +386,30 @@ export function NewSquadModal({
           }}
         />
       </div>
-      {!remote && (
-        <>
-          <label style={{ display: "flex", alignItems: "center", gap: 8, margin: "10px 0 6px", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              data-testid="new-squad-start-buddy"
-              checked={startBuddy}
-              onChange={(e) => setStartBuddy(e.target.checked)}
-            />
-            <span>Start a Buddy</span>
-          </label>
-          {startBuddy && (
-            <div className="pin-profile-chips" data-testid="new-squad-profile-chips">
-              {bsProfiles.map((p) => (
-                <button
-                  key={p.name}
-                  type="button"
-                  data-testid={`new-squad-profile-${p.name}`}
-                  className={`tchip ${selectedProfile === p.name ? "on" : ""}`}
-                  aria-pressed={selectedProfile === p.name}
-                  onClick={() => setSelectedProfile(p.name)}
-                >
-                  {p.name}
-                </button>
-              ))}
-            </div>
-          )}
-        </>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, margin: "10px 0 6px", cursor: "pointer" }}>
+        <input
+          type="checkbox"
+          data-testid="new-squad-start-buddy"
+          checked={startBuddy}
+          onChange={(e) => setStartBuddy(e.target.checked)}
+        />
+        <span>Start a Buddy</span>
+      </label>
+      {startBuddy && (
+        <div className="pin-profile-chips" data-testid="new-squad-profile-chips">
+          {bsProfiles.map((p) => (
+            <button
+              key={p.name}
+              type="button"
+              data-testid={`new-squad-profile-${p.name}`}
+              className={`tchip ${selectedProfile === p.name ? "on" : ""}`}
+              aria-pressed={selectedProfile === p.name}
+              onClick={() => setSelectedProfile(p.name)}
+            >
+              {p.name}
+            </button>
+          ))}
+        </div>
       )}
       {errSlots.submit && <div className="stat-alert small" style={{ marginTop: 8 }}>{errSlots.submit}</div>}
     </Modal>
