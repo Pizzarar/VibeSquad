@@ -218,7 +218,7 @@ test(
           assert.equal(err.spawnRefused, true);
           assert.equal(err.code, "PINNED_REVIEW_CAPPED");
           assert.match(err.message, /refused Review spawn.*claude.*hard-capped/i);
-          assert.match(err.message, /hard-capped \(claude (status is exhausted|is marked capped)[^;]*; review pins/);
+          assert.match(err.message, /hard-capped \(claude is marked capped \(manual cap, not a quota window; see vs cap list\); review pins/);
           return true;
         },
       );

@@ -2524,7 +2524,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
               // idea-1660: say why (quota window vs manual cap vs cli cap), not just "hard-capped".
-              const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true });
+              const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true, cappedProviders: readCappedProviderMap() });
               const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}${(capQ as any).capDetail ? ` (${(capQ as any).capDetail})` : ""}; ` : "";
               throw Object.assign(
                 new Error(
@@ -2615,6 +2615,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
+              cappedProviders: readCappedProviderMap(),
             });
             if (q.overQuota) {
               const fam = normalizeProviderFamily(matchedProfile.provider) || matchedProfile.provider;
