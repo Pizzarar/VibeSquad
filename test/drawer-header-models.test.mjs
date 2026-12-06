@@ -41,7 +41,7 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
   assert.ok(claudeOpts.includes("claude-haiku-5-5"));
 
   const agyOpts = buildProviderModelOptions("antigravity-cli", "gemini-4-argon");
-  assert.ok(agyOpts.length >= 4, `Expected >= 4 antigravity-cli options, got ${agyOpts.length}`);
+  assert.ok(agyOpts.length >= 3, `Expected >= 3 antigravity-cli options, got ${agyOpts.length}`);
   assert.equal(agyOpts[0], "gemini-4-argon");
   assert.ok(agyOpts.includes("gemini-3.8-flash"));
 

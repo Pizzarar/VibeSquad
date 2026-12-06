@@ -293,7 +293,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const activeModeObj = modes.find((m) => m.id === stagedModeId) ?? modes[0];
   const activeModeLabel = activeModeObj ? ((activeModeObj as any).label || (activeModeObj as any).name || activeModeObj.id) : (stagedModeId || "default");
   const stagedThinking = staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "";
-  const thinkingLevels = thinkingLevelsFor(agent as any, DEMO || !!staged, effectiveProvider);
+  const thinkingLevels = thinkingLevelsFor(agent as any, DEMO || !!staged, DEMO ? undefined : effectiveProvider);
   const thinkingSelect = !thinkingLevels.length ? null : (
             <select
               data-testid="drawer-thinking-select"
