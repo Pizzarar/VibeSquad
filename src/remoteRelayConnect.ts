@@ -220,7 +220,7 @@ export async function foldOverChannel(client: RelayClient, relayId: string, pubK
 }
 
 /** Plain words for whatever the relay path threw. */
-export function relayConnectErrorMessage(err: unknown, pcLabel = ""): string {
+export function relayConnectErrorMessage(err: unknown, pcLabel = "", relayHost = ""): string {
   if (err instanceof RelayPinMismatchError) {
     // UX R1 #6: the browser shows this too, so "this device", and the PC by its saved name when there is one.
     const pc = pcLabel || "that PC";
@@ -231,5 +231,6 @@ export function relayConnectErrorMessage(err: unknown, pcLabel = ""): string {
   const msg = String((err as { message?: unknown })?.message ?? err ?? "");
   if (err instanceof RelayAuthError) return /code/i.test(msg) ? `The PC refused this pairing code (${msg}). Make a new code on the PC and try again.` : `The relay pairing was refused: ${msg}.`;
   if (/timed? ?out/i.test(msg)) return "Timed out waiting for the relay. Check your connection and that the PC is online, then try again.";
-  return msg ? `Couldn't connect through the relay (${msg}).` : "Couldn't connect through the relay.";
+  const host = relayHost ? ` ${relayHost}` : " the relay";
+  return `Couldn't reach${host}${msg ? ` (${msg})` : ""}. Check that your PC is on and VibeSquad is running, then press Pair again.`;
 }

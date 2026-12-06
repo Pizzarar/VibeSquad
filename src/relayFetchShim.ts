@@ -113,16 +113,25 @@ export const thisDevice = (): string => ((globalThis as { __TAURI_INTERNALS__?: 
 export const isTokenRejected = (e: unknown): boolean => e instanceof RelayAuthError && !(e instanceof RelayPendingError) && /token rejected/i.test(String(e.message));
 
 /** Plain words for a session that ended; the pair screen shows this. `pcLabel` names the PC when the caller knows it. */
-export function relaySessionErrorMessage(e: unknown, pcLabel = ""): string {
+export function relaySessionErrorMessage(e: unknown, pcLabel = "", relayEndpoint = ""): string {
   const pc = pcLabel || "your PC";
   if (e instanceof RelaySessionEndedError) return e.message;
   if (e instanceof RelayPendingError) return `${cap(thisDevice())} is still waiting for approval on the phone that made the code. Approve it there, then press Connect to ${pc} again.`;
   // UX R1 #8 (lead decision): "rejected" is also what the relay's auth throttle answers, so the token is kept and the
   // user gets both ways out: Forget (it really was removed) or Connect again (a busy relay).
   if (isTokenRejected(e))
-    return `Your PC didn't accept ${thisDevice()}. If you removed it on the PC, press Forget${pcLabel ? ` ${pcLabel}` : ""} and pair again; otherwise try Connect again in a minute.`;
-  return relayConnectErrorMessage(e, pcLabel);
+    return `${pcLabel || "Your PC"} didn't accept ${thisDevice()}. If you removed it there, press Forget${pcLabel ? ` ${pcLabel}` : ""}, then make a new code on your phone and open its link. Otherwise press Connect again in a minute.`;
+  return relayConnectErrorMessage(e, pcLabel, relayHostOf(relayEndpoint));
 }
+
+/** The host part of a relay endpoint for plain-words errors ("" when it is not a URL). */
+const relayHostOf = (endpoint: string): string => {
+  try {
+    return endpoint ? new URL(endpoint).host : "";
+  } catch {
+    return "";
+  }
+};
 
 const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 

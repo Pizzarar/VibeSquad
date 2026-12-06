@@ -337,3 +337,9 @@ describe("connectWithRelayLink: pinned connect, persist after success, one hosts
     host.stop();
   });
 });
+
+test("UX R2 #5: an unreachable relay names the relay host and the next step", () => {
+  const m = relayConnectErrorMessage(new Error("relay unreachable"), "Home PC", "relay.example.com");
+  assert.match(m, /^Couldn't reach relay\.example\.com \(relay unreachable\)\. Check that your PC is on and VibeSquad is running, then press Pair again\.$/);
+  assert.match(relayConnectErrorMessage(new Error("x")), /^Couldn't reach the relay \(x\)\./);
+});

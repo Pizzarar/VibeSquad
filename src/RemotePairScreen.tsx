@@ -226,7 +226,7 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
           if (ctl.signal.aborted) setRelayDone(`Stopped waiting. If you approve ${thisDevice()} on your phone within the minute, press Connect to ${button} below.`);
           else if (e instanceof RelayApprovalTimeoutError)
             setRelayDone(`${e.message} If you approved it on your phone, press Connect to ${button} below; otherwise make a new code on your phone and open the new link.`);
-          else setError(remoteError("unknown", relaySessionErrorMessage(e, knownPc)));
+          else setError(remoteError("unknown", relaySessionErrorMessage(e, knownPc, f.relay)));
         } finally {
           if (approvalRef.current === ctl) approvalRef.current = null;
           setWaiting("");
@@ -244,7 +244,7 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
       setRelayLink(null);
       setFromLink(false);
     } catch (e) {
-      setError(remoteError("unknown", relaySessionErrorMessage(e, knownPc)));
+      setError(remoteError("unknown", relaySessionErrorMessage(e, knownPc, f.relay)));
     } finally {
       setBusy(false);
     }
@@ -379,10 +379,10 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
             <span>
               {digits ? (
                 <>
-                  Code <b>{digits}</b> from your phone
+                  Code <b>{digits}</b>
                 </>
               ) : (
-                <>A link from your phone</>
+                <>A pairing link</>
               )}
               {knownPc ? (
                 <>
@@ -438,18 +438,42 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
   // UX R1 #7: with saved relay PCs and an empty form, Connect is the primary action and Pair steps back to ghost.
   const formEmpty = !host.trim() && !code.trim() && !fp.trim() && !link.trim();
   const connectFirst = relayHosts.length > 0 && formEmpty;
+  // Each saved relay PC gets its own Connect + Forget (UX R2 #2): Forget only ever removes the PC it sits beside.
   const connectButtons = relayHosts.map((h) => (
-    <button
-      key={h.relay!.hostId}
-      type="button"
-      className="btn ok remote-pair-go"
-      data-testid="relay-connect-pc"
-      disabled={busy}
-      onClick={() => onRelayConnect!(h.relay!.hostId)}
-    >
-      Connect to {h.label} over relay
-    </button>
+    <div key={h.relay!.hostId} className="remote-pair-pc">
+      <button type="button" className="btn ok remote-pair-go" data-testid="relay-connect-pc" disabled={busy} onClick={() => onRelayConnect!(h.relay!.hostId)}>
+        Connect to {h.label} over relay
+      </button>
+      <button
+        type="button"
+        className="btn ghost remote-pair-forget"
+        data-testid="forget-relay-pc"
+        onClick={() => {
+          forgetHost(h.relay!.hostId || h.hostId);
+          location.reload();
+        }}
+      >
+        Forget {h.label} (relay)
+      </button>
+    </div>
   ));
+  const messages = (
+    <>
+      {relayDone && (
+        <div className="remote-pair-help remote-pair-relay-done" role="status" data-testid="relay-done">
+          {relayDone}
+        </div>
+      )}
+      {error && (
+        <div className="remote-pair-error" role="alert" data-testid="pair-error">
+          {error.message}
+        </div>
+      )}
+    </>
+  );
+  // UX R2 #3: a returning browser sees Connect, the message and Forget first; the network form is folded away.
+  const [showNet, setShowNet] = useState(false);
+  const folded = connectFirst && !showNet;
   return (
     <div className="remote-pair" data-testid="remote-pair">
       <form
@@ -466,6 +490,13 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
           NordVPN Meshnet.
         </p>
         {connectFirst && connectButtons}
+        {connectFirst && messages}
+        {folded && (
+          <button type="button" className="btn ghost small remote-pair-alt" data-testid="relay-show-network" onClick={() => setShowNet(true)}>
+            Use a network address instead
+          </button>
+        )}
+        <div className="remote-pair-net" hidden={folded}>
         <button type="button" className={`btn ${connectFirst ? "ghost" : "ok"} remote-pair-go`} data-testid="scan-qr" onClick={() => setScanning(true)}>
           Scan QR code
         </button>
@@ -539,19 +570,11 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
             A link filled in <b>{host}</b>. Only press Pair if that is your PC.
           </div>
         )}
-        {relayDone && (
-          <div className="remote-pair-help remote-pair-relay-done" role="status" data-testid="relay-done">
-            {relayDone}
-          </div>
-        )}
-        {error && (
-          <div className="remote-pair-error" role="alert" data-testid="pair-error">
-            {error.message}
-          </div>
-        )}
+        {!connectFirst && messages}
         <button type="submit" className={`btn ${connectFirst ? "ghost" : "ok"} remote-pair-go`} disabled={busy} data-testid="pair-go">
           {busy ? "Connecting…" : "Pair"}
         </button>
+        </div>
         {!connectFirst && connectButtons}
         {saved && (
           <button type="button" className="btn ok remote-pair-go" data-testid="reconnect-pc" disabled={busy} onClick={() => reconnect(saved.host)}>
@@ -571,7 +594,7 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
             Forget {saved.host}
           </button>
         )}
-        {relayOnly && (
+        {relayOnly && !relayHosts.some((h) => h.hostId === relayOnly.hostId) && (
           <button
             type="button"
             className="btn ghost remote-pair-forget"

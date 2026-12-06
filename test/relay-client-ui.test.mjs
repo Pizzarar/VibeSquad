@@ -33,7 +33,7 @@ const { connectWithRelayLink, parseRelayPairingLink } = await import("../src/rem
 const session = await import("../src/remoteSession.ts");
 const transport = await import("../src/remoteRelayTransport.ts");
 const { relayPathFor, createSseParser, installRelayFetchShim, resumeRelaySession, isFatalRelayError, relaySessionErrorMessage, RelaySessionEndedError } = shimMod;
-const { relayPinFor, saveRelayPin, RelayPinMismatchError } = session;
+const { relayPinFor, saveRelayPin, forgetHost, RelayPinMismatchError } = session;
 
 const src = (f) => readFileSync(join(rootDir, f), "utf8");
 const tick = () => new Promise((r) => setImmediate(r));
@@ -53,6 +53,7 @@ const fakeStore = (init = {}) => {
 const keyA = tunnel.loadOrCreateHostKeypair(join(home, "host-a.json"));
 const keyB = tunnel.loadOrCreateHostKeypair(join(home, "host-b.json")); // attacker / rotated key
 const ID_A = tunnel.selfCertifyingHostId(keyA.publicRaw);
+const ID_B = tunnel.selfCertifyingHostId(keyB.publicRaw);
 const RELAY = "wss://relay.example/ws";
 const PAGE = "https://relay.example/pair";
 
@@ -447,11 +448,11 @@ describe("installRelayFetchShim over the fake relay (real connectRelay + createR
     assert.ok(isFatalRelayError(fatal[0]));
     assert.equal(
       relaySessionErrorMessage(fatal[0]),
-      "Your PC didn't accept this browser. If you removed it on the PC, press Forget and pair again; otherwise try Connect again in a minute.",
+      "Your PC didn't accept this browser. If you removed it there, press Forget, then make a new code on your phone and open its link. Otherwise press Connect again in a minute.",
     );
     assert.equal(
       relaySessionErrorMessage(fatal[0], "Home PC"),
-      "Your PC didn't accept this browser. If you removed it on the PC, press Forget Home PC and pair again; otherwise try Connect again in a minute.",
+      "Home PC didn't accept this browser. If you removed it there, press Forget Home PC, then make a new code on your phone and open its link. Otherwise press Connect again in a minute.",
     );
     assert.equal(win.fetch, nativeFetch, "the shim is gone when onFatal runs");
     // UX R1 #8 (lead decision, security over UX): the relay answers "rejected" for a revoked token AND for its host-wide
@@ -836,7 +837,7 @@ describe("RemotePairScreen: relay session props", () => {
     saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, store, new Date(), "Home PC", { token: "tok" });
     const notice = relaySessionErrorMessage(new transport.RelayAuthError("token rejected"), "Home PC");
     const html = await render({ onRelayConnect() {}, onRelaySession() {}, relayNotice: notice }, store);
-    assert.match(html, /data-testid="pair-error"[^>]*>Your PC didn(&#x27;|')t accept this browser\. If you removed it on the PC, press Forget Home PC and pair again; otherwise try Connect again in a minute\./);
+    assert.match(html, /data-testid="pair-error"[^>]*>Home PC didn(&#x27;|')t accept this browser\. If you removed it there, press Forget Home PC, then make a new code on your phone and open its link\. Otherwise press Connect again in a minute\./);
     assert.match(html, /data-testid="relay-connect-pc"[^>]*>Connect to Home PC over relay</, "Connect stays");
     assert.match(html, /data-testid="forget-relay-pc"[^>]*>Forget Home PC \(relay\)</, "Forget stays");
     // A pin with no token and no ticket (never paired, or Forget on another PC entry) has no Connect but keeps Forget.
@@ -845,6 +846,26 @@ describe("RemotePairScreen: relay session props", () => {
     const h2 = await render({ onRelayConnect() {}, onRelaySession() {} }, bare);
     assert.doesNotMatch(h2, /relay-connect-pc/);
     assert.match(h2, /data-testid="forget-relay-pc"/);
+  });
+
+  test("UX R2 #2/#3: each saved relay PC has its own Forget; Forget removes only that PC; the message sits above the folded network form", async () => {
+    const store = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, store, new Date(), "Home PC", { token: "tok-a" });
+    saveRelayPin(ID_B, { endpoint: RELAY, pubKey: keyB.pubB64 }, store, new Date(), "Work PC", { token: "tok-b" });
+    const html = await render({ onRelayConnect() {}, onRelaySession() {}, relayNotice: "Work PC didn't accept this browser." }, store);
+    assert.match(html, /data-testid="forget-relay-pc"[^>]*>Forget Home PC \(relay\)</);
+    assert.match(html, /data-testid="forget-relay-pc"[^>]*>Forget Work PC \(relay\)</);
+    assert.equal((html.match(/data-testid="forget-relay-pc"/g) || []).length, 2, "one Forget per PC, none extra");
+    assert.ok(html.indexOf("pair-error") < html.indexOf("scan-qr"), "message before the network form");
+    assert.ok(html.indexOf("forget-relay-pc") < html.indexOf("scan-qr"), "Forget before the network form");
+    assert.match(html, /relay-show-network[^>]*>Use a network address instead</);
+    assert.match(html, /class="remote-pair-net" hidden=""/);
+    // Source: each Forget removes only the id of the PC it sits beside.
+    const screen = readFileSync(new URL("../src/RemotePairScreen.tsx", import.meta.url), "utf8");
+    assert.match(screen, /forgetHost\(h\.relay!\.hostId \|\| h\.hostId\)/);
+    forgetHost(ID_A, store);
+    assert.equal(relayPinFor(ID_A, store), null);
+    assert.ok(relayPinFor(ID_B, store)?.token, "the other PC is untouched");
   });
 
   test("source: no automatic token clearing on rejection anywhere in the client", () => {

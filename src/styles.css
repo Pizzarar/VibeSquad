@@ -6600,7 +6600,11 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .relay-pill-dot { color: var(--cyan-t); flex: none; }
 .relay-pill.down .relay-pill-dot { color: var(--coral-t); }
 .relay-pill-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.relay-pill-slot[data-place="top"] .relay-pill-label { max-width: 96px; }
+.relay-pill-slot[data-place="top"] .relay-pill-label { display: none; }
+.relay-pill-menu-head { padding: 2px 6px; font-size: 11px; opacity: 0.8; }
+.remote-pair-net { display: contents; }
+.remote-pair-net[hidden] { display: none; }
+.remote-pair-pc { display: flex; flex-direction: column; gap: 6px; }
 .relay-pill-menu { position: absolute; left: 0; bottom: calc(100% + 4px); z-index: 60; display: flex; flex-direction: column; gap: 4px; padding: 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); white-space: nowrap; }
 .relay-pill-slot[data-place="top"] .relay-pill-menu { left: auto; right: 0; bottom: auto; top: calc(100% + 4px); }
 /* In a sidebar footer the open menu is IN the flow above the pill (the footer grows), so it never covers Settings. */

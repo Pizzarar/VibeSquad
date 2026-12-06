@@ -101,8 +101,8 @@ function RemoteRoot() {
       client: r.client,
       // Re-handshake against the STORED pin and re-authenticate with the stored token (never a link, never another key).
       reconnect: async () => (await resumeRelaySession(r.relayId)).client,
-      // A rejected token was already cleared by resumeRelaySession (UX R1 #8): no dead Connect button comes back.
-      onFatal: (e) => leaveSession(relaySessionErrorMessage(e, relayLabel(r.relayId))),
+      // A rejected token is KEPT (UX R1 #8, lead decision): Connect and the PC's own Forget both stay on the pair screen.
+      onFatal: (e) => leaveSession(relaySessionErrorMessage(e, relayLabel(r.relayId), relayPinFor(r.relayId)?.endpoint)),
       onState: setLink,
     });
     try {
@@ -128,7 +128,7 @@ function RemoteRoot() {
     resumeRelaySession(relayId).then(begin, (e) => {
       setResuming(null);
       // UX R1 #7: still waiting for the phone's Approve is a normal step, not an error.
-      setNotice({ text: relaySessionErrorMessage(e, relayLabel(relayId)), tone: e instanceof RelayPendingError ? "info" : "error" });
+      setNotice({ text: relaySessionErrorMessage(e, relayLabel(relayId), relayPinFor(relayId)?.endpoint), tone: e instanceof RelayPendingError ? "info" : "error" });
     });
   };
 
@@ -263,6 +263,7 @@ function RelaySessionPill({ label, state }: { label: string; state: RelayShimSta
         className="btn ghost small relay-pill-toggle"
         aria-expanded={open}
         aria-haspopup="true"
+        aria-label={text}
         title={`End-to-end encrypted relay session with ${label}`}
         onClick={() => setOpen((v) => !v)}
       >
@@ -273,6 +274,7 @@ function RelaySessionPill({ label, state }: { label: string; state: RelayShimSta
       </button>
       {open && (
         <div className="relay-pill-menu" data-testid="relay-pill-menu">
+          <div className="relay-pill-menu-head">{up ? `Connected to ${label}` : `Reconnecting to ${label}…`}</div>
           <button type="button" className="btn ghost small" data-testid="relay-switch" onClick={() => leaveSession("")}>
             Switch PC
           </button>
