@@ -180,7 +180,7 @@ function spawnCtx({ over = {}, failList = false } = {}) {
   const backend = {
     createAgent: async (req) => { creates.push(req); agents.push({ id: `rn-${agents.length}`, model: req.config.model, labels: req.labels }); return { id: `rn-${agents.length - 1}`, title: req.config.title }; },
     sendAgentPrompt: async () => {},
-    fetchAgents: async () => { if (failList) throw new Error("runner down"); return { entries: agents.map((agent) => ({ agent })) }; },
+    fetchAgents: async (q) => { if (failList && q?.filter?.includeArchived) throw new Error("runner down"); return { entries: agents.map((agent) => ({ agent })) }; },
   };
   const ctx = createContext({
     env: { VIBESQUAD_HOME: mk("exp14-sp-") },
