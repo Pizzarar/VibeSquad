@@ -11,19 +11,27 @@ import { digestAlternateConfig, digestSpawnConfig, DIGEST_ROLE } from "../server
 
 const pick = (r) => ({ provider: r.provider, model: r.model, effort: r.effort, modeId: r.modeId, role: r.role });
 
+const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "claude"]];
+
 // Digests spawn at normal stakes only. At tierA with Gemini capped the role walk lands on agy-claude where the old name lands on
 // direct claude (R10), so the conversion is limited to normal/mechanical (no digest spawn carries tierA).
 test("Pre-check - Flash == pre-check at normal + mechanical stakes, under every cap set", () => {
   for (const stakes of ["normal", "mechanical"])
-    for (const caps of [[], ["antigravity-cli"], ["claude"]])
+    for (const caps of CAP_SETS)
       assert.deepEqual(pick(resolveRoute({ role: "pre-check", stakes, caps })), pick(resolveRoute({ role: "Pre-check - Flash", stakes, caps })), `${stakes} ${caps}`);
 });
 
-test("Check - Haiku == pre-check + provider/model override (normal, mechanical)", () => {
+test("Check - Haiku == pre-check + provider/model override (normal + mechanical stakes, under every cap set)", () => {
   for (const stakes of ["normal", "mechanical"]) {
-    const old = resolveRoute({ role: "Check - Haiku", stakes });
-    const hit = roleSpawnProfile("pre-check", { stakes, override: { provider: "claude", model: "claude-haiku-5-5" } });
-    assert.deepEqual({ provider: hit.profile.provider, model: hit.profile.model, effort: hit.profile.thinkingOptionId, modeId: hit.profile.modeId }, { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId });
+    for (const caps of CAP_SETS) {
+      const old = resolveRoute({ role: "Check - Haiku", stakes, caps });
+      const hit = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
+      assert.deepEqual(
+        { provider: hit.profile.provider, model: hit.profile.model, effort: hit.profile.thinkingOptionId, modeId: hit.profile.modeId },
+        { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId },
+        `${stakes} ${caps}`,
+      );
+    }
   }
 });
 
