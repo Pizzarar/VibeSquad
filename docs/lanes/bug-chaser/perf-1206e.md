@@ -49,3 +49,30 @@ Not yet attributed: one `/__vibesquad/providers/usage` response is 5.2MB (1.25-3
 Target remains the plan's: keystroke-to-paint p95 < 50ms and no longtask >200ms under the same load.
 
 Raw runs: ~/.cache/bug-1206e-work/full1 and full2 (perf.json, summary.json, cpu-*.cpuprofile).
+
+## E2 fix (2026-12-06): before / after
+Same harness, live server, same drawer and typing driver. Each run below was built from its commit and run back to back. Load differs between runs (SSE `agent` events per 30s shown), so compare at similar load: base vs s3 is the fair pair.
+
+| run (commit) | phase | agent ev | longtask n / max / total | >200 / >100 | key-to-paint p50 / p95 / max | event-timing max | commits n / total / max |
+|---|---|---|---|---|---|---|---|
+| base (75581222) | idle | 214 | 29 / 2325 / 12385ms | 6 / 11 | n/a | n/a | 283 / 5808 / 94ms |
+| base | typing | 156 | 20 / 4599 / 8836ms | 3 / 7 | 15.3 / 25.1 / 4625ms | 4544ms | 636 / 4488 / 43ms |
+| s1 coalesce (011221c4) | idle | 71 | 43 / 164 / 3122ms | 0 / 3 | n/a | n/a | 104 / 1770 / 131ms |
+| s1 | typing | 34 | 44 / 133 / 3693ms | 0 / 6 | 20.6 / 31.8 / 161ms | 136ms | 612 / 2546 / 68ms |
+| s2 identity cache (ff574735) | idle | 71 | 4 / 68 / 220ms | 0 / 0 | n/a | n/a | 65 / 694 / 39ms |
+| s2 | typing | 23 | 2 / 51 / 101ms | 0 / 0 | 15.1 / 21.8 / 48.7ms | 72ms | 615 / 1079 / 26ms |
+| **s3 palette closed (0ec9669d)** | idle | 129 | **0 / 0 / 0ms** | 0 / 0 | n/a | n/a | 97 / 564 / 12ms |
+| **s3** | typing | 85 | **6 / 74 / 341ms** | **0 / 0** | **19.8 / 30.1 / 98ms** | 80ms | 626 / 1525 / 20ms |
+
+Target (key p95 < 50ms, no longtask > 200ms) met at s3; step 4 (Timeline re-render per keystroke) was not needed and not touched.
+
+Render self time per component (profiling hook, idle phase): WorkersTab 2446ms -> 3.3ms, CommandPaletteHost 1805ms -> 5.6ms, BoringApp 807ms -> 298ms. Per-keystroke Timeline rows (MarkdownRenderer, Stamp) still re-render (step 4, about 1ms/key, left as is).
+
+What changed:
+1. src/runnerBridge.ts: roster events reduce in arrival order into the bridge's own map (in place, no 1175-entry copy per event) and publish once per animation frame (100ms timer fallback for hidden windows). Snapshots, connected/disconnected, and re-adding an agent a pending remove archives flush first, so the end state matches one-by-one. src/paseo.ts sameAgent checks identity before JSON.stringify.
+2. src/teams.ts resolve(): resolveAgentIdentity cached per agent object; reused only while TEAMS is the same array and every parent the parent-chain fallback looked up is still the same object.
+3. src/CommandPalette.tsx builds no items while the palette is closed; src/BoringContextPanel.tsx (WorkersTab + rail badge) reads one lane through `useLaneMembers` (src/ui.tsx) on the shared derived() result instead of usePaseo + its own resolve.
+
+## Roster census (live snapshot, 2026-12-06)
+First SSE `roster` snapshot: 1197 agents, 2.0MB. status idle 1151 / initializing 24 / running 12 / closed 10. archivedAt set: 0. role former-lead: 128. Not running and not updated for >1 day: 658, >7 days: 356, >30 days: 0.
+All of them sit in state.agents and reach every hot path (derived() resolve + buildTeamViews, palette `all`, applyRoster scans). After E2 an unchanged one costs a cache lookup per publish, not a resolve, but the 2MB snapshot, the map scans and the per-lane filters still scale with them. Server-side trimming (former-lead / idle >7d out of the live roster) is a separate card; not done here.
