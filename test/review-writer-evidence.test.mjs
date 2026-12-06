@@ -1,0 +1,460 @@
+// idea-1782 / idea-1785 (@bug): the cross-family review guard counts as writers only the runs that wrote the branch (or the
+// reviewed range from a review-base / review-range label), judged from git commits + each run's runner log. Fail closed:
+// a missing log, a live run, an unexplained commit, an empty scope or a throwing loader = every candidate run counts, and a
+// label can only ADD families. Temp homes and temp git repos only: never reads the host's ~/.vibesquad.
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import {
+  COMMIT_SLACK_AFTER_MS,
+  resolveWriterFamilies,
+  reviewRangeBaseOf,
+  runActivityFromLog,
+  shellMayWrite,
+  toolCallMayWrite,
+  writerFamiliesFromAgents,
+  writerRunsByEvidence,
+} from "../server/review-writer.mjs";
+
+const UNIT = "unit-ev-test";
+const CWD = `/home/u/.vibesquad/worktrees/VibeSquad/${UNIT}`;
+const T0 = Date.parse("2026-12-06T12:00:00Z");
+const MIN = 60 * 1000;
+
+const run = (id, provider, model, extra = {}) => ({
+  id,
+  provider,
+  model,
+  cwd: CWD,
+  status: "idle",
+  title: "Bug · unit",
+  labels: { role: "worker", profile: "Implement", team: "vibesquad", lane: "bug-chaser" },
+  ...extra,
+});
+const CLAUDE = run("rn-claude1", "claude", "claude-opus-5-5");
+const GEMINI = run("rn-gemini1", "antigravity-cli", "gemini-4-neon");
+const commit = (sha, ms, extra = {}) => ({ sha, authorMs: ms, commitMs: ms, merge: false, inScope: true, ...extra });
+const act = (startMs, endMs, writeMs = []) => ({ startMs, endMs, writeMs });
+const ids = (r) => r.runs.map((a) => a.id).sort();
+
+// ---- writerRunsByEvidence / resolveWriterFamilies (pure, evidence handed in)
+
+test("a cancelled run with no commits and only read-only calls is not a writer; the committing run is", () => {
+  const ev = {
+    commits: [commit("c1", T0 + 5 * MIN)],
+    activity: { "rn-claude1": act(T0, T0 + 10 * MIN, [T0 + 4 * MIN]), "rn-gemini1": act(T0 + 20 * MIN, T0 + 25 * MIN, []) },
+  };
+  const cancelled = { ...GEMINI, status: "closed" };
+  const r = writerRunsByEvidence([CLAUDE, cancelled], ev);
+  assert.equal(r.fallback, false);
+  assert.deepEqual(ids(r), ["rn-claude1"]);
+  assert.deepEqual(writerFamiliesFromAgents(UNIT, [CLAUDE, cancelled], ev), ["claude"]);
+  // Without evidence: every candidate (pre-1782).
+  assert.deepEqual(writerFamiliesFromAgents(UNIT, [CLAUDE, cancelled]), ["claude", "gemini"]);
+});
+
+test("a run that committed is a writer even with no may-write call logged after its commit", () => {
+  const ev = { commits: [commit("c1", T0 + 20 * MIN + 30 * 1000)], activity: { "rn-claude1": act(T0, T0 + 10 * MIN, []), "rn-gemini1": act(T0 + 20 * MIN, T0 + 25 * MIN, []) } };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, GEMINI], ev)), ["rn-gemini1"]);
+  // A commit a few seconds after the run's last logged event is still its own (slack), and its author OR committer time counts.
+  const late = { commits: [commit("c1", T0 + 25 * MIN + COMMIT_SLACK_AFTER_MS - 1000, { authorMs: 0 })], activity: ev.activity };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, GEMINI], late)), ["rn-gemini1"]);
+});
+
+test("a run with may-write calls after its last own commit (or with none) counts: edits left for someone else", () => {
+  // Gemini never committed but edited; Claude committed its work later.
+  const ev = {
+    commits: [commit("c1", T0 + 30 * MIN)],
+    activity: { "rn-gemini1": act(T0, T0 + 10 * MIN, [T0 + 5 * MIN]), "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, [T0 + 25 * MIN]) },
+  };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, GEMINI], ev)), ["rn-claude1", "rn-gemini1"]);
+  // Gemini committed at +5 min then edited again at +8 min without committing: still a writer.
+  const after = {
+    commits: [commit("c0", T0 + 5 * MIN), commit("c1", T0 + 30 * MIN)],
+    activity: { ...ev.activity, "rn-gemini1": act(T0, T0 + 10 * MIN, [T0 + 4 * MIN, T0 + 8 * MIN]) },
+  };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, GEMINI], after)), ["rn-claude1", "rn-gemini1"]);
+  // A may-write call in the same second as its own commit (the `git commit` call itself) is not "after" it.
+  const same = {
+    commits: [commit("c1", T0 + 30 * MIN)],
+    activity: { "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, [T0 + 30 * MIN + 900]), "rn-gemini1": act(T0, T0 + 10 * MIN, []) },
+  };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, { ...GEMINI, status: "error" }], same)), ["rn-claude1"]);
+});
+
+test("a run with no runner log, a live run, or a run with no known lifetime counts (cannot tell)", () => {
+  const commits = [commit("c1", T0 + 30 * MIN)];
+  const claudeAct = act(T0 + 20 * MIN, T0 + 35 * MIN, []);
+  // No log: activity null; lifetime from createdAt/updatedAt so the commit check can still run.
+  const noLog = { ...GEMINI, createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 10 * MIN).toISOString() };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, noLog], { commits, activity: { "rn-claude1": claudeAct, "rn-gemini1": null } })), ["rn-claude1", "rn-gemini1"]);
+  // Live (running, or no status at all): may still write.
+  for (const status of ["running", "initializing", "", undefined]) {
+    const live = { ...GEMINI, status };
+    const ev = { commits, activity: { "rn-claude1": claudeAct, "rn-gemini1": act(T0, T0 + 10 * MIN, []) } };
+    assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, live], ev)), ["rn-claude1", "rn-gemini1"], `status=${status}`);
+  }
+  // No lifetime at all (no log, no timestamps): the commit cannot be placed -> unexplained -> fallback to every run.
+  const blind = writerRunsByEvidence([{ ...CLAUDE, createdAt: undefined }, GEMINI], { commits, activity: {} });
+  assert.equal(blind.fallback, true);
+  assert.deepEqual(ids(blind), ["rn-claude1", "rn-gemini1"]);
+});
+
+test("an in-scope non-merge commit no candidate run explains -> every candidate counts (fallback); merges are skipped", () => {
+  const activity = { "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, []), "rn-gemini1": act(T0, T0 + 10 * MIN, []) };
+  const lead = writerRunsByEvidence([CLAUDE, GEMINI], { commits: [commit("c1", T0 + 30 * MIN), commit("lead", T0 + 60 * MIN)], activity });
+  assert.equal(lead.fallback, true);
+  assert.deepEqual(ids(lead), ["rn-claude1", "rn-gemini1"]);
+  // A merge commit outside every lifetime (a lead's back-merge) does not force the fallback.
+  const merged = writerRunsByEvidence([CLAUDE, GEMINI], { commits: [commit("c1", T0 + 30 * MIN), commit("m", T0 + 60 * MIN, { merge: true })], activity });
+  assert.equal(merged.fallback, false);
+  assert.deepEqual(ids(merged), ["rn-claude1"]);
+  // An out-of-scope unexplained commit does not force it either (range mode).
+  const outOfScope = writerRunsByEvidence([CLAUDE, GEMINI], { commits: [commit("c1", T0 + 30 * MIN), commit("old", T0 - 60 * MIN, { inScope: false })], activity });
+  assert.equal(outOfScope.fallback, false);
+  // No commits array at all: fallback.
+  assert.equal(writerRunsByEvidence([CLAUDE, GEMINI], { activity }).fallback, true);
+  assert.equal(writerRunsByEvidence([CLAUDE, GEMINI], null).fallback, true);
+});
+
+test("range scope: only runs that wrote base..tip count; an empty range keeps every candidate", async () => {
+  // Gemini wrote the first commit (now below the review base), Claude the delta.
+  const commits = [commit("g1", T0 + 5 * MIN, { inScope: false }), commit("c1", T0 + 30 * MIN)];
+  const activity = { "rn-gemini1": act(T0, T0 + 10 * MIN, [T0 + 4 * MIN]), "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, [T0 + 25 * MIN]) };
+  const agents = [CLAUDE, GEMINI];
+  const seen = [];
+  const evidence = async (req) => (seen.push(req), { commits, activity, range: true });
+  const got = await resolveWriterFamilies({ labels: { "review-base": "abc1234" }, cwd: CWD, agents, evidence });
+  assert.deepEqual(got, { families: ["claude"], source: "branch", branch: UNIT, scope: "range" });
+  assert.equal(seen[0].base, "abc1234");
+  assert.equal(seen[0].branch, UNIT);
+  assert.deepEqual(seen[0].runs.map((a) => a.id).sort(), ["rn-claude1", "rn-gemini1"]);
+  // Whole branch (no base): Gemini's commit is in scope -> both families.
+  const whole = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents, evidence: async () => ({ commits: commits.map((c) => ({ ...c, inScope: true })), activity, range: false }) });
+  assert.deepEqual(whole, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "branch" });
+  // Empty range (base at the tip): no in-scope commit, no write after either run's last commit -> no writer left -> fallback.
+  const quiet = { "rn-gemini1": act(T0, T0 + 10 * MIN, [T0 + 4 * MIN]), "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, [T0 + 25 * MIN]) };
+  const empty = await resolveWriterFamilies({
+    labels: { "review-base": "HEAD" },
+    cwd: CWD,
+    agents,
+    evidence: async () => ({ commits: commits.map((c) => ({ ...c, inScope: false })), activity: quiet, range: true }),
+  });
+  assert.deepEqual(empty, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
+});
+
+test("a loader that throws or returns null keeps every candidate (scope=fallback); no candidates = loader not called", async () => {
+  const agents = [CLAUDE, { ...GEMINI, status: "closed" }];
+  for (const evidence of [async () => null, async () => { throw new Error("git down"); }, () => { throw new Error("sync"); }]) {
+    const got = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents, evidence });
+    assert.deepEqual(got, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
+  }
+  let called = 0;
+  const none = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [], evidence: async () => (called++, null) });
+  assert.equal(called, 0);
+  assert.deepEqual(none, { families: [], source: "unknown", branch: UNIT });
+});
+
+test("security: a forged writer label cannot remove an evidence family; a range label cannot drop an in-range writer", async () => {
+  const activity = { "rn-gemini1": act(T0, T0 + 10 * MIN, []), "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, []) };
+  const evidence = async () => ({ commits: [commit("c1", T0 + 30 * MIN)], activity, range: false });
+  for (const key of ["writer", "writer-family", "writerFamily", "vs.writer-family"]) {
+    const got = await resolveWriterFamilies({ labels: { [key]: "gemini" }, cwd: CWD, agents: [CLAUDE, GEMINI], evidence });
+    assert.deepEqual(got.families, ["claude", "gemini"], key); // claude stays; the label only adds gemini
+    assert.equal(got.source, "label+branch");
+  }
+  // A range label whose range still holds Claude's commit keeps Claude, whatever base the caller names.
+  const ranged = await resolveWriterFamilies({ labels: { "review-range": "deadbeef..ffff" }, cwd: CWD, agents: [CLAUDE, GEMINI], evidence: async () => ({ commits: [commit("c1", T0 + 30 * MIN)], activity, range: true }) });
+  assert.deepEqual(ranged.families, ["claude"]);
+});
+
+test("reviewRangeBaseOf: base of a review-base / review-range label; unsafe revisions rejected", () => {
+  assert.equal(reviewRangeBaseOf({ "review-base": "c0b6c2a" }), "c0b6c2a");
+  assert.equal(reviewRangeBaseOf({ reviewBase: "origin/master~2" }), "origin/master~2");
+  assert.equal(reviewRangeBaseOf({ "review-range": "abc123..def456" }), "abc123");
+  assert.equal(reviewRangeBaseOf({ reviewRange: " v1.2.3 .. HEAD" }), "v1.2.3");
+  for (const bad of ["--output=/x", "-x", "a b", "$(rm -rf x)", "a;b", "", "..tip"]) assert.equal(reviewRangeBaseOf({ "review-base": bad }), "", bad);
+  assert.equal(reviewRangeBaseOf({}), "");
+  assert.equal(reviewRangeBaseOf(undefined), "");
+});
+
+// ---- shell + tool-call classifiers
+
+test("shellMayWrite: read-only commands are not writes", () => {
+  for (const cmd of [
+    "git status --short",
+    "cd /w/unit || exit 1\npwd\ngit log --oneline -5 | head -20",
+    "grep -rn foo src 2>/dev/null | head -50",
+    "rg -n 'x > y' server | wc -l",
+    "ls -la > /dev/null 2>&1",
+    "cat a.txt >&2",
+    "for f in *.ts; do grep -c x \"$f\"; done",
+    "timeout 30 git diff HEAD~1 --stat",
+    "python3 -c 'print(1+1)'",
+    "find . -name '*.mjs' -type f",
+    "sed -n 1,40p server/x.mjs",
+    "git -C /w/unit show HEAD --stat",
+    "git branch -a --contains abc",
+    "vs who lead && vs log --since-me",
+    "echo probe > ~/.cache/sb-x/out.txt",
+    "env FOO=1 git rev-parse HEAD",
+    "jq '.a' < data.json",
+    "git stash list",
+    "git worktree list",
+    "awk '{print $1}' file.txt",
+    "",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
+test("shellMayWrite: writes, unknown programs, substitutions, heredocs and unbalanced quotes may write", () => {
+  for (const cmd of [
+    "echo x > file.txt",
+    "echo x >> src/a.ts",
+    "rm -rf build",
+    "git add -A && git commit -m wip",
+    "git checkout -- file",
+    "git stash push -m x",
+    "git branch newbranch",
+    "sed -i 's/a/b/' file",
+    "cat <<'EOF' > f.txt\nhi\nEOF",
+    "echo $(touch x)",
+    "echo `touch x`",
+    "echo \"$(rm x)\"",
+    "npm test",
+    "pnpm -r test",
+    "godot-4.7.2 --headless --script t.gd",
+    "find . -name '*.tmp' -delete",
+    "find . -exec rm {} ;",
+    "python3 script.py",
+    "python3 -c 'open(\"f\",\"w\").write(\"x\")'",
+    "awk '{print > \"out\"}' x",
+    "sort -o out.txt in.txt",
+    "tee out.txt",
+    "cp a b",
+    "vs worktree sweep --apply",
+    "vs slot run -- npm test",
+    "do rm x",
+    "echo 'unterminated",
+    "ls &> listing.txt",
+    "git log --output=log.txt",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+});
+
+test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
+  const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
+  const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
+  assert.equal(toolCallMayWrite(claude("Read", { file_path: `${cwd}/a.ts` }), cwd), false);
+  assert.equal(toolCallMayWrite(claude("Grep"), cwd), false);
+  assert.equal(toolCallMayWrite(claude("Edit", { file_path: `${cwd}/a.ts` }), cwd), true);
+  assert.equal(toolCallMayWrite(claude("Write", { file_path: "src/a.ts" }), cwd), true); // relative: inside
+  assert.equal(toolCallMayWrite(claude("Write", { file_path: "/home/u/.cache/sb-1/probe.mjs" }), cwd), false);
+  assert.equal(toolCallMayWrite(claude("Edit", { file_path: "../other-unit/a.ts" }), cwd), false);
+  assert.equal(toolCallMayWrite(claude("Edit", { file_path: `${cwd}/a.ts` }), ""), true); // no cwd: cannot tell
+  assert.equal(toolCallMayWrite(claude("Bash", { command: "git status" }), cwd), false);
+  assert.equal(toolCallMayWrite(claude("Bash", { command: "git commit -m x" }), cwd), true);
+  assert.equal(toolCallMayWrite(claude("Agent", { prompt: "do it" }), cwd), true);
+  assert.equal(toolCallMayWrite(claude("SomeNewTool"), cwd), true);
+  assert.equal(toolCallMayWrite(claude("mcp__vibesquad__send"), cwd), false);
+  assert.equal(toolCallMayWrite(claude("mcp__playwright__browser_snapshot"), cwd), false);
+  assert.equal(toolCallMayWrite(claude("mcp__playwright__browser_take_screenshot"), cwd), true);
+  const acp = (kind, name, command) => ({ type: "tool", phase: "call", kind, name, ...(command ? { command } : {}) });
+  assert.equal(toolCallMayWrite(acp("read", "File a.ts"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("search", "grep x"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("execute", "git log", "git log --oneline"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("execute", "npm test", "npm test"), cwd), true);
+  assert.equal(toolCallMayWrite(acp("edit", "File src/a.ts"), cwd), true);
+  assert.equal(toolCallMayWrite(acp("edit", "File /home/u/.gemini/antigravity-cli/brain/x/scratch/probe.gd"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("delete", "File a.ts"), cwd), true);
+  assert.equal(toolCallMayWrite(acp("other", "Run manage_task"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("other", "Run update_steps"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("other", "Run mcp_vibesquad_status"), cwd), false);
+  assert.equal(toolCallMayWrite(acp("other", "Run schedule"), cwd), true);
+  assert.equal(toolCallMayWrite(null, cwd), true);
+});
+
+test("runActivityFromLog: lifetime from created .. last progress event; may-write call times; no created event = null", () => {
+  const cwd = "/w/unit-x";
+  const lines = [
+    { seq: 1, ts: T0, type: "created", cwd, provider: "claude" },
+    { seq: 2, ts: T0 + 1000, type: "status", status: "running" },
+    { seq: 3, ts: T0 + 2000, type: "tool", phase: "call", name: "Read", input: { file_path: `${cwd}/a` } },
+    { seq: 4, ts: T0 + 3000, type: "tool", phase: "call", name: "Edit", input: { file_path: `${cwd}/a` } },
+    { seq: 5, ts: T0 + 3500, type: "tool", phase: "update", status: "completed" },
+    { seq: 6, ts: T0 + 4000, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -m x" } },
+    { seq: 7, ts: T0 + 5000, type: "turn_done" },
+    { seq: 8, ts: T0 + 9 * MIN, type: "archived" }, // bookkeeping: does not extend the lifetime
+    { seq: 9, ts: "bad", type: "tool", phase: "call", name: "Edit" },
+  ];
+  const text = `${lines.map((l) => JSON.stringify(l)).join("\n")}\nnot json\n`;
+  assert.deepEqual(runActivityFromLog(text), { startMs: T0, endMs: T0 + 5000, writeMs: [T0 + 3000, T0 + 4000] });
+  assert.equal(runActivityFromLog(lines.slice(1).map((l) => JSON.stringify(l)).join("\n")), null);
+  assert.equal(runActivityFromLog(""), null);
+  assert.deepEqual(runActivityFromLog(JSON.stringify(lines[0])), { startMs: T0, endMs: T0, writeMs: [] });
+});
+
+// ---- loadWriterEvidence on temp git repos + runner logs
+
+const GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+function git(cwd, args, ms) {
+  const env = { ...process.env, ...GIT_ENV };
+  if (ms !== undefined) env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = `@${Math.floor(ms / 1000)} +0000`;
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=master", ...args], { cwd, env, encoding: "utf8" }).trim();
+}
+function commitFile(cwd, name, ms) {
+  writeFileSync(join(cwd, name), `${name} ${ms}\n`);
+  git(cwd, ["add", name]);
+  git(cwd, ["commit", "-q", "-m", name], ms);
+  return git(cwd, ["rev-parse", "HEAD"]);
+}
+function withRepo(fn) {
+  return async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vs-rw-ev-"));
+    const repo = join(dir, "worktrees", UNIT); // a worktree-shaped path: its basename is the branch (worktreeNameOfCwd)
+    mkdirSync(repo, { recursive: true });
+    try {
+      git(repo, ["init", "-q"]);
+      const root = commitFile(repo, "root.txt", T0 - 60 * MIN);
+      await fn({ dir, repo, root });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
+
+test(
+  "loadWriterEvidence: first-parent branch commits fork..tip; back-merged mainline commits left out; merges flagged",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    const a = commitFile(repo, "a.txt", T0 + 5 * MIN);
+    git(repo, ["checkout", "-q", "master"]);
+    const m = commitFile(repo, "main.txt", T0 + 10 * MIN);
+    git(repo, ["checkout", "-q", UNIT]);
+    git(repo, ["merge", "-q", "--no-edit", "master"], T0 + 15 * MIN);
+    const merge = git(repo, ["rev-parse", "HEAD"]);
+    const b = commitFile(repo, "b.txt", T0 + 20 * MIN);
+    const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [] });
+    assert.ok(ev);
+    assert.equal(ev.range, false);
+    assert.deepEqual(ev.commits.map((c) => c.sha), [b, merge, a]);
+    assert.ok(!ev.commits.some((c) => c.sha === m), "a back-merged mainline commit is not a branch commit");
+    assert.deepEqual(ev.commits.map((c) => c.merge), [false, true, false]);
+    assert.deepEqual(ev.commits.map((c) => c.inScope), [true, true, true]);
+    assert.equal(ev.commits[0].authorMs, Math.floor((T0 + 20 * MIN) / 1000) * 1000);
+    assert.equal(ev.commits[0].commitMs, ev.commits[0].authorMs);
+  }),
+);
+
+test(
+  "loadWriterEvidence: a review base that is an ancestor scopes to base..tip; anything else = whole branch",
+  withRepo(async ({ repo, root }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    const a = commitFile(repo, "a.txt", T0 + 5 * MIN);
+    const b = commitFile(repo, "b.txt", T0 + 20 * MIN);
+    const c = commitFile(repo, "c.txt", T0 + 30 * MIN);
+    const scoped = await loadWriterEvidence({ cwd: repo, branch: UNIT, base: a.slice(0, 7), runs: [] });
+    assert.equal(scoped.range, true);
+    assert.deepEqual(scoped.commits.map((x) => [x.sha, x.inScope]), [[c, true], [b, true], [a, false]]);
+    // Base below the fork point (the root): every branch commit in scope, mainline history never added.
+    const low = await loadWriterEvidence({ cwd: repo, branch: UNIT, base: root, runs: [] });
+    assert.equal(low.range, true);
+    assert.deepEqual(low.commits.map((x) => x.inScope), [true, true, true]);
+    // Base at the tip: an empty range (resolveWriterFamilies then keeps every candidate).
+    const atTip = await loadWriterEvidence({ cwd: repo, branch: UNIT, base: c, runs: [] });
+    assert.deepEqual(atTip.commits.map((x) => x.inScope), [false, false, false]);
+    // Not an ancestor (another branch's commit), unknown, or unsafe: whole branch, range=false.
+    git(repo, ["checkout", "-q", "-b", "side", "master"]);
+    const side = commitFile(repo, "side.txt", T0 + 40 * MIN);
+    for (const base of [side, "nope-no-such-ref", "--all", "a..b"]) {
+      const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, base, runs: [] });
+      assert.equal(ev.range, false, base);
+      assert.deepEqual(ev.commits.map((x) => x.inScope), [true, true, true], base);
+    }
+  }),
+);
+
+test(
+  "loadWriterEvidence: null when it cannot tell (no repo, no branch, no mainline, every mainline holds the tip, too many commits)",
+  withRepo(async ({ dir, repo }) => {
+    assert.equal(await loadWriterEvidence({ cwd: join(dir, "missing"), branch: UNIT, runs: [] }), null);
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: "no-such-branch", runs: [] }), null);
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: "-bad", runs: [] }), null);
+    assert.equal(await loadWriterEvidence({ cwd: "", branch: UNIT, runs: [] }), null);
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "a.txt", T0 + 5 * MIN);
+    // The mainline already holds the tip (merged / fast-forwarded): no fork point from it -> null, never "0 commits".
+    git(repo, ["checkout", "-q", "master"]);
+    git(repo, ["merge", "-q", "--ff-only", UNIT]);
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [] }), null);
+    // No mainline ref at all.
+    git(repo, ["checkout", "-q", UNIT]);
+    git(repo, ["branch", "-q", "-D", "master"]);
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [] }), null);
+    // A git that fails every call.
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [], git: async () => null }), null);
+  }),
+);
+
+test(
+  "loadWriterEvidence: run activity from runner logs (agents, then agents-archive); missing or bad ids -> null",
+  withRepo(async ({ dir, repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "a.txt", T0 + 5 * MIN);
+    const home = join(dir, "runner");
+    mkdirSync(join(home, "agents"), { recursive: true });
+    mkdirSync(join(home, "agents-archive"), { recursive: true });
+    const log = (cwd, ts) => [{ ts, type: "created", cwd }, { ts: ts + 1000, type: "tool", phase: "call", name: "Edit", input: { file_path: `${cwd}/a.txt` } }, { ts: ts + 2000, type: "turn_done" }].map((l) => JSON.stringify(l)).join("\n");
+    writeFileSync(join(home, "agents", "rn-live1.jsonl"), log(repo, T0));
+    writeFileSync(join(home, "agents-archive", "rn-old1.jsonl"), log(repo, T0 + MIN));
+    const runs = [{ id: "rn-live1" }, { id: "rn-old1" }, { id: "rn-gone1" }, { id: "../etc/passwd" }, { id: "rn-live1" }];
+    const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home });
+    assert.deepEqual(ev.activity["rn-live1"], { startMs: T0, endMs: T0 + 2000, writeMs: [T0 + 1000] });
+    assert.deepEqual(ev.activity["rn-old1"], { startMs: T0 + MIN, endMs: T0 + MIN + 2000, writeMs: [T0 + MIN + 1000] });
+    assert.equal(ev.activity["rn-gone1"], null);
+    assert.equal(ev.activity["../etc/passwd"], null);
+    assert.equal(await readRunActivity("rn-gone1", { home }), null);
+  }),
+);
+
+test(
+  "end to end: a Gemini run that only read the branch drops out; Claude's commit keeps Claude (temp repo + runner logs)",
+  withRepo(async ({ dir, repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "claude.txt", T0 + 30 * MIN);
+    const home = join(dir, "runner");
+    mkdirSync(join(home, "agents"), { recursive: true });
+    const write = (id, lines) => writeFileSync(join(home, "agents", `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n"));
+    write("rn-gemini1", [
+      { ts: T0, type: "created", cwd: repo },
+      { ts: T0 + MIN, type: "tool", phase: "call", kind: "execute", name: "git log", command: "git log --oneline" },
+      { ts: T0 + 2 * MIN, type: "tool", phase: "call", kind: "edit", name: "File /home/u/.gemini/antigravity-cli/brain/x/scratch/p.gd" },
+      { ts: T0 + 3 * MIN, type: "turn_done" },
+    ]);
+    write("rn-claude1", [
+      { ts: T0 + 20 * MIN, type: "created", cwd: repo },
+      { ts: T0 + 25 * MIN, type: "tool", phase: "call", name: "Edit", input: { file_path: `${repo}/claude.txt` } },
+      { ts: T0 + 30 * MIN, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -am x" } },
+      { ts: T0 + 31 * MIN, type: "turn_done" },
+    ]);
+    const agents = [{ ...CLAUDE, cwd: repo }, { ...GEMINI, cwd: repo, status: "closed" }];
+    const evidence = ({ branch, base, runs }) => loadWriterEvidence({ cwd: repo, branch, base, runs, home });
+    const got = await resolveWriterFamilies({ labels: {}, cwd: repo, agents, evidence });
+    assert.deepEqual(got, { families: ["claude"], source: "branch", branch: UNIT, scope: "branch" });
+    // The same Gemini run with one in-worktree edit it never committed: a writer again.
+    write("rn-gemini1", [
+      { ts: T0, type: "created", cwd: repo },
+      { ts: T0 + MIN, type: "tool", phase: "call", kind: "edit", name: "File claude.txt" },
+      { ts: T0 + 3 * MIN, type: "turn_done" },
+    ]);
+    const again = await resolveWriterFamilies({ labels: {}, cwd: repo, agents, evidence });
+    assert.deepEqual(again.families, ["claude", "gemini"]);
+  }),
+);
