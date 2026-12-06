@@ -69,7 +69,7 @@ function harness(replies, opts = {}) {
     async fetchAgent(id) { return { agent: agentNow(id) }; },
   };
   const lines = [];
-  const c = createCompactor({ runner: shim, timeoutMs: 400, settleMs: 60, idlePollMs: 10, lateBoundaryMs: 80, maxAttempts: 2, readEvents: (id) => runner.timeline(id), log: (e) => lines.push(e.text), ...opts });
+  const c = createCompactor({ runner: shim, timeoutMs: 400, settleMs: 60, idlePollMs: 10, readEvents: (id) => runner.timeline(id), log: (e) => lines.push(e.text), ...opts });
   return { runner, agy, c, lines, labels, agentNow };
 }
 
@@ -91,7 +91,7 @@ test("K2b e2e: agy lead at 150k -> bare /compact, synthesized boundary, ok with 
   h.runner.shutdown();
 });
 
-test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, failed after maxAttempts (the caller's handoff runs, no hang)", async () => {
+test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, failed after its one send (the caller's handoff runs, no hang, no re-send)", async () => {
   const h = harness([
     (push, m) => { usageUpd(push, 150_000); push({ id: m.id, result: { stopReason: "end_turn" } }); },
     (push, m) => push({ id: m.id, result: { stopReason: "max_tokens" } }),
@@ -103,8 +103,8 @@ test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, faile
   const res = await h.c.run(h.agentNow(id), { cap: 150_000, armed: true, labels: {} });
   assert.equal(res.outcome, "failed");
   assert.equal(res.reason, "no-boundary");
-  assert.equal(res.attempts, 2);
-  assert.deepEqual(h.agy.prompts.slice(1), ["/compact", "/compact"]);
+  assert.equal(res.attempts, 1);
+  assert.deepEqual(h.agy.prompts.slice(1), ["/compact"]);
   assert.ok(Date.now() - t0 < 2_000);
   h.runner.shutdown();
 });

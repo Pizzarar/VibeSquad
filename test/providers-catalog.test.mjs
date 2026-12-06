@@ -2929,6 +2929,28 @@ test('K2a: compact-step lines carrying reason=/attempts= after tokens= still par
   assert.equal(cp.failedCostUsd, 0.1);
 });
 
+test('K2a cleanup: pre-cleanup lines (retries= / c2Ignored=) and post-cleanup lines (no such fields) parse alike', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 11, 6, 12);
+  const step = (at, agent, text) => writeLog(home, 'logs/usage--compaction.jsonl', L_ENTRY(T0 + at, agent, 'usage', 'metric', text));
+  // usa-77 / usa-78 format (before the K2a cleanup)
+  step(1, 'rn-a', 'compact-step lead agent=rn-a outcome=ok before=150000 after=15000 cap=150000 ms=56000 costUsd=0.20 tokens=12000 attempts=3 retries=C1,C3/4 c2Ignored=2');
+  step(2, 'rn-b', 'compact-step lead agent=rn-b outcome=failed before=158000 after=? cap=150000 ms=2500 costUsd=0.10 tokens=2000 reason=no-boundary attempts=3 retries=C3/4,gone -> falling through to handoff');
+  step(3, 'rn-c', 'compact-step buddy agent=rn-c outcome=timeout before=152000 after=? cap=150000 ms=600000 reason=queue attempts=1 c2Ignored=1 -> falling through to handoff');
+  // post-cleanup format: one send, C2/C3/C4 landings fail closed with their own reason
+  step(4, 'rn-d', 'compact-step lead agent=rn-d outcome=ok before=100000 after=20000 cap=150000 ms=60000 costUsd=0.30 tokens=10000 attempts=1');
+  step(5, 'rn-e', 'compact-step lead agent=rn-e outcome=failed before=152000 after=? cap=150000 ms=40 reason=ended-before-start attempts=1 -> falling through to handoff');
+  const cp = getUsage({ home, git: noGit }).compaction;
+  assert.equal(cp.attempts, 5);
+  assert.deepEqual([cp.okCount, cp.failedCount, cp.timeoutCount, cp.stillOverCount], [2, 2, 1, 0]);
+  assert.equal(cp.okRate, 0.4);
+  assert.equal(cp.medianBeforeTokens, 100000); // nearest-rank pctile over [100000, 150000]
+  assert.equal(cp.medianAfterTokens, 15000);
+  assert.equal(cp.meanOkCostUsd, 0.25);
+  assert.equal(cp.failedCostUsd, 0.1);
+});
+
 test('usa-38: compact-step lines landing in both logs/*.jsonl and teams/<t>/log.jsonl are deduped', () => {
   const home = tmp();
   clearUsageCache();

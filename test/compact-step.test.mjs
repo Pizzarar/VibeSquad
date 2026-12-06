@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
-import { createCompactor, compactLanding, compactSpendFromLog, createAgentLogTailReader, readAgentLogTail, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
+import { createCompactor, compactSpendFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
 import { compactNotAttempted } from "../server/compact-crossing.mjs";
 import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 
@@ -459,7 +459,7 @@ test("compactSpendFromLog does not match /compact mentioned mid-sentence", () =>
   assert.equal(compactSpendFromLog(events), null);
 });
 
-// ---- K2a (docs/lanes/perfection/K2A.md): per-cause guards ----
+// ---- K2a (docs/lanes/perfection/K2A.md): per-cause guards; one send per run since the K2a cleanup (C2/C3/C4 fail closed) ----
 
 /**
  * Scripted runner for one agent. onSend(n, emit) runs on the n-th send and returns the runner's answer ({ queued }); emit pushes a
@@ -480,7 +480,7 @@ function scripted(agent, { onSend = () => ({ ok: true, queued: false }), fresh, 
   };
   const lines = [];
   const c = createCompactor({
-    runner, timeoutMs: 150, queueTimeoutMs: 600, settleMs: 20, idlePollMs: 10, lateBoundaryMs: 150,
+    runner, timeoutMs: 150, queueTimeoutMs: 600, settleMs: 20, idlePollMs: 10,
     log: (e) => lines.push(e.text), readEvents: () => events(), ...opts,
   });
   return { c, sends, labelWrites, lines, emit };
@@ -492,7 +492,7 @@ const COMPACTED = { kind: "timeline", type: "compacted" };
 const DIRECT_LOG = () => [ev("status", { status: "idle" }), ev("input", { text: "/compact x" }), ev("status", { status: "running" })];
 const STEERED_LOG = () => [ev("status", { status: "idle" }), ev("input", { text: "New team log event" }), ev("status", { status: "running" }), ev("input", { text: "/compact x" }), ev("status", { status: "running" })];
 
-test("K2a defaults: 240s per-attempt timeout", () => {
+test("K2a defaults: 240s /compact turn timeout", () => {
   assert.equal(COMPACT_TIMEOUT_MS, 240_000);
 });
 
@@ -514,64 +514,56 @@ test("K2a C1: snapshot idle but the runner says running (or queued) -> skipped b
   }
 });
 
-test("K2a C2: queued /compact -> a turn end before its turn starts (park) is ignored; the later start + boundary is ok", async () => {
+test("K2a cleanup: a C2-shaped landing (turn end before the queued /compact's turn starts) fails closed to handoff, no wait, no re-send", async () => {
   const a = K("rn-c2");
-  const { c, sends, lines } = scripted(a, {
+  // Pre-cleanup this park was waited through (c2Ignored=1) and the later start + boundary read as ok.
+  const { c, sends, labelWrites, lines } = scripted(a, {
     onSend: (_n, later) => { later(10, ENDED); later(40, STARTED); later(70, COMPACTED); return { ok: true, queued: true, ahead: 2 }; },
     events: DIRECT_LOG,
   });
+  const t0 = Date.now();
   const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "ok");
+  assert.equal(res.outcome, "failed");
+  assert.equal(res.reason, "ended-before-start");
   assert.equal(res.attempts, 1);
-  assert.equal(res.c2Ignored, 1);
+  assert.equal(res.c2Ignored, undefined);
   assert.equal(res.retries, undefined);
   assert.equal(sends.length, 1);
-  assert.match(lines[0], /outcome=ok .* attempts=1 c2Ignored=1$/);
-  assert.doesNotMatch(lines[0], /retries=/);
+  assert.equal(labelWrites.length, 1);
+  assert.ok(Date.now() - t0 < 60, `returned at the turn end, not after the later boundary: ${Date.now() - t0}ms`);
+  assert.match(lines[0], /outcome=failed .* reason=ended-before-start attempts=1 -> falling through to handoff$/);
+  assert.doesNotMatch(lines[0], /retries=|c2Ignored=/);
 });
 
 test("K2a C2: a queued /compact that never starts -> timeout reason=queue (bounded, no hang)", async () => {
   const a = K("rn-c2q");
-  const { c, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); return { ok: true, queued: true }; }, events: DIRECT_LOG, opts: { queueTimeoutMs: 120 } });
+  const { c, lines } = scripted(a, { onSend: () => ({ ok: true, queued: true }), events: DIRECT_LOG, opts: { queueTimeoutMs: 120 } });
   const res = await c.run(a, { focus: "x", cap: 200_000 });
   assert.equal(res.outcome, "timeout");
   assert.equal(res.reason, "queue");
-  assert.equal(res.c2Ignored, 1);
-  assert.match(lines[0], /outcome=timeout .* reason=queue attempts=1 c2Ignored=1 -> falling through to handoff/);
+  assert.match(lines[0], /outcome=timeout .* reason=queue attempts=1 -> falling through to handoff$/);
 });
 
-test("K2a C3/C4: first attempt ends without a boundary -> re-sent alone once idle -> ok, attempts=2, one label write", async () => {
-  const a = K("rn-c3");
-  const { c, sends, labelWrites, lines } = scripted(a, {
-    onSend: (n, later) => { later(10, n === 1 ? ENDED : COMPACTED); return { ok: true, queued: false }; },
-    events: DIRECT_LOG,
-  });
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "ok");
-  assert.equal(res.attempts, 2);
-  assert.deepEqual(res.retries, ["C3/4"]);
-  assert.equal(res.c2Ignored, undefined);
-  assert.deepEqual(sends.map((s) => s.text), ["/compact x", "/compact x"]);
-  assert.equal(labelWrites.length, 1);
-  assert.match(lines[0], /outcome=ok before=150000 after=\S+ cap=200000 ms=\d+ attempts=2 retries=C3\/4$/);
-  assert.doesNotMatch(lines[0], /c2Ignored=/);
+test("K2a cleanup: a merged (C3 coalesced) or steered (C1/C4) landing ends without a boundary -> failed reason=no-boundary, one send, no late wait", async () => {
+  for (const [label, events] of [["merged", () => [ev("status", { status: "idle" }), ev("input", { text: "New team log event\n\n/compact x" }), ev("status", { status: "running" })]], ["steered", STEERED_LOG]]) {
+    const a = K(`rn-nb-${label}`);
+    // Pre-cleanup: a steered one waited for this late boundary, a merged one was re-sent alone once idle (up to 3 sends).
+    const { c, sends, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); later(300, COMPACTED); return { ok: true, queued: false }; }, events });
+    const t0 = Date.now();
+    const res = await c.run(a, { focus: "x", cap: 200_000 });
+    assert.equal(res.outcome, "failed", label);
+    assert.equal(res.reason, "no-boundary", label);
+    assert.equal(res.attempts, 1, label);
+    assert.equal(res.retries, undefined, label);
+    assert.equal(sends.length, 1, label);
+    assert.ok(Date.now() - t0 < 200, `${label}: fell through at the turn end: ${Date.now() - t0}ms`);
+    assert.match(lines[0], /outcome=failed .* reason=no-boundary attempts=1 -> falling through to handoff$/, label);
+    assert.equal((await c.run(a, { focus: "x" })).reason, "already-compacted", label); // one run per crossing
+    assert.equal(sends.length, 1, label);
+  }
 });
 
-test("K2a: every attempt ends without a boundary -> failed reason=no-boundary after maxAttempts sends (no hang)", async () => {
-  const a = K("rn-nb");
-  const { c, sends, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); return { ok: true, queued: false }; }, events: DIRECT_LOG });
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "failed");
-  assert.equal(res.reason, "no-boundary");
-  assert.equal(res.attempts, 3);
-  assert.deepEqual(res.retries, ["C3/4", "C3/4"]);
-  assert.equal(sends.length, 3);
-  assert.match(lines[0], /outcome=failed .* reason=no-boundary attempts=3 retries=C3\/4,C3\/4 -> falling through to handoff/);
-  assert.equal((await c.run(a, { focus: "x" })).reason, "already-compacted"); // one run per crossing
-  assert.equal(sends.length, 3);
-});
-
-test("K2a C5: the per-attempt clock starts at turn start, not at send", async () => {
+test("K2a C5: the turn clock starts at turn start, not at send", async () => {
   const a = K("rn-c5");
   // Queued 120ms, then a 100ms compaction: 220ms after the send, past the 150ms budget only if it counted from the send.
   const { c } = scripted(a, { onSend: (_n, later) => { later(120, STARTED); later(220, COMPACTED); return { ok: true, queued: true }; }, events: DIRECT_LOG });
@@ -586,60 +578,7 @@ test("K2a C5: the per-attempt clock starts at turn start, not at send", async ()
   assert.match(s2.lines[0], /reason=turn attempts=1/);
 });
 
-test("K2a: a wake turn that ran between attempts is not read as the retry's turn", async () => {
-  const a = K("rn-wake");
-  let sentCount = 0;
-  const { c, sends } = scripted(a, {
-    onSend: (n, later) => { sentCount = n; if (n === 1) later(10, ENDED); else later(40, COMPACTED); return { ok: true, queued: false }; },
-    // fetch 1 = the gate (idle). After the no-boundary end: running twice (a wake turn), then idle -- the wake's start/end land
-    // right before the idle read, still unconsumed when the retry is sent.
-    fresh: (n, emit) => {
-      if (sentCount === 0 || n === 1) return { status: "idle" };
-      if (n < 4) return { status: "running" };
-      if (n === 4) { emit(STARTED); emit(ENDED); }
-      return { status: "idle" };
-    },
-    events: DIRECT_LOG,
-  });
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "ok");
-  assert.equal(res.attempts, 2);
-  assert.equal(sends.length, 2);
-});
-
-test("K2a C1 late boundary: a /compact steered into a live turn waits for the CLI's own /compact turn (no second send)", async () => {
-  const a = K("rn-late");
-  const { c, sends, lines } = scripted(a, { onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; }, events: STEERED_LOG, opts: { lateBoundaryMs: 1_000 } });
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "ok");
-  assert.equal(res.attempts, 1);
-  assert.equal(res.retries, undefined);
-  assert.equal(sends.length, 1);
-  assert.doesNotMatch(lines[0], /retries=|c2Ignored=/);
-});
-
-test("K2a C1 late boundary: none within the window -> re-sent; a park after the steer stops the wait early", async () => {
-  const a = K("rn-late2");
-  const s1 = scripted(a, { onSend: (n, later) => { later(10, n === 1 ? ENDED : COMPACTED); return { ok: true, queued: false }; }, events: STEERED_LOG, opts: { lateBoundaryMs: 60 } });
-  const r1 = await s1.c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(r1.outcome, "ok");
-  assert.equal(r1.attempts, 2);
-  assert.deepEqual(r1.retries, ["C1"]);
-  assert.match(s1.lines[0], /outcome=ok .* attempts=2 retries=C1$/);
-  assert.ok(s1.sends[1].at - s1.sends[0].at >= 60, "the re-send waited for the late window");
-
-  const b = K("rn-late3");
-  const parked = () => [...STEERED_LOG(), ev("turn_done", {}), ev("status", { status: "idle" }), ev("parked", {}), ev("status", { status: "parked" })];
-  const s2 = scripted(b, { onSend: (n, later) => { later(10, n === 1 ? ENDED : COMPACTED); return { ok: true, queued: false }; }, events: parked, opts: { lateBoundaryMs: 5_000 } });
-  const t0 = Date.now();
-  const r2 = await s2.c.run(b, { focus: "x", cap: 200_000 });
-  assert.equal(r2.outcome, "ok");
-  assert.equal(r2.attempts, 2);
-  assert.ok(Date.now() - t0 < 2_000, "parked: no 5s late wait");
-});
-
-test("usa-77: first-try ok omits retries/c2Ignored; multi-retry preserves ordered causes (C1,C3/4) and c2Ignored count", async () => {
-  // First-try clean compaction: neither retries= nor c2Ignored=.
+test("usa-77: a first-try ok line carries attempts=1 and no retries= / c2Ignored= (fields dropped in the K2a cleanup)", async () => {
   const first = K("rn-usa77-first");
   const s0 = scripted(first, { onSend: () => { setImmediate(() => s0.emit(COMPACTED)); return { ok: true, queued: false }; }, events: DIRECT_LOG });
   const r0 = await s0.c.run(first, { focus: "x", cap: 200_000, kind: "lead" });
@@ -648,277 +587,6 @@ test("usa-77: first-try ok omits retries/c2Ignored; multi-retry preserves ordere
   assert.equal(r0.retries, undefined);
   assert.equal(r0.c2Ignored, undefined);
   assert.match(s0.lines[0], /^compact-step lead agent=rn-usa77-first outcome=ok before=150000 after=150000 cap=200000 ms=\d+ attempts=1$/);
-
-  // Attempt 1: steered (C1), late window expires -> re-send #1.
-  // Attempt 2: queued with 2 C2 park turn-ends before STARTED, then ends without boundary (coalesced/merged -> C3/4) -> re-send #2.
-  // Attempt 3: compacts -> ok, attempts=3, retries=C1,C3/4, c2Ignored=2.
-  // Append fake runner-log events inside onSend (after runOnce captures sentAt = Date.now()) and sequence signals via setImmediate
-  // so neither clock jitter before run() nor timer lag under suite load can drop attempt 1's steered landing or reorder signals.
-  const multi = K("rn-usa77-multi");
-  const fakeLog = [];
-  let lastTs = 0;
-  const emitSeq = (...evs) => {
-    const step = (i) => { if (i < evs.length) setImmediate(() => { sm.emit(evs[i]); step(i + 1); }); };
-    step(0);
-  };
-  const sm = scripted(multi, {
-    onSend: (n) => {
-      const now = Math.max(Date.now(), lastTs + 2);
-      if (n === 1) {
-        fakeLog.push(
-          ev("status", { ts: now - 5, status: "running" }),
-          ev("input", { ts: now, text: "/compact x" }),
-          ev("status", { ts: now + 1, status: "running" }),
-        );
-        lastTs = now + 1;
-        emitSeq(ENDED);
-        return { ok: true, queued: false };
-      }
-      if (n === 2) {
-        fakeLog.push(
-          ev("status", { ts: now, status: "idle" }),
-          ev("input", { ts: now + 1, text: "wake\n\n/compact x" }),
-          ev("status", { ts: now + 2, status: "running" }),
-        );
-        lastTs = now + 2;
-        emitSeq(ENDED, ENDED, STARTED, ENDED);
-        return { ok: true, queued: true };
-      }
-      emitSeq(COMPACTED);
-      return { ok: true, queued: false };
-    },
-    events: () => fakeLog,
-    opts: { lateBoundaryMs: 30, maxAttempts: 3, timeoutMs: 2_000, queueTimeoutMs: 2_000 },
-  });
-  const rm = await sm.c.run(multi, { focus: "x", cap: 200_000, kind: "lead" });
-  assert.equal(rm.outcome, "ok");
-  assert.equal(rm.attempts, 3);
-  assert.deepEqual(rm.retries, ["C1", "C3/4"]);
-  assert.equal(rm.c2Ignored, 2);
-  assert.match(sm.lines[0], /^compact-step lead agent=rn-usa77-multi outcome=ok before=150000 after=150000 cap=200000 ms=\d+ attempts=3 retries=C1,C3\/4 c2Ignored=2$/);
-});
-
-test("usa-78: park/exit after /compact records retries=gone (not C1/C4); control flow unchanged", async () => {
-  const id = K("rn-usa78-gone");
-  const fakeLog = [];
-  let lastTs = 0;
-  const emitSeq = (...evs) => {
-    const step = (i) => { if (i < evs.length) setImmediate(() => { sm.emit(evs[i]); step(i + 1); }); };
-    step(0);
-  };
-  const sm = scripted(id, {
-    onSend: (n) => {
-      const now = Math.max(Date.now(), lastTs + 2);
-      if (n === 1) {
-        // /compact steered into a running turn (would read C1), then the process exits: the held /compact is gone.
-        fakeLog.push(
-          ev("status", { ts: now - 5, status: "running" }),
-          ev("input", { ts: now, text: "/compact x" }),
-          ev("exit", { ts: now + 1, code: 0 }),
-        );
-        lastTs = now + 1;
-        emitSeq(ENDED);
-        return { ok: true, queued: false };
-      }
-      emitSeq(COMPACTED);
-      return { ok: true, queued: false };
-    },
-    events: () => fakeLog,
-    opts: { lateBoundaryMs: 30, maxAttempts: 3, timeoutMs: 2_000, queueTimeoutMs: 2_000 },
-  });
-  const r = await sm.c.run(id, { focus: "x", cap: 200_000, kind: "lead" });
-  assert.equal(r.outcome, "ok");
-  assert.equal(r.attempts, 2);
-  assert.deepEqual(r.retries, ["gone"]);
-  assert.match(sm.lines[0], /attempts=2 retries=gone$/);
-});
-
-test("K2a compactLanding: steered / direct / gone from the runner log", () => {
-  assert.equal(compactLanding(STEERED_LOG()), "steered");
-  assert.equal(compactLanding(DIRECT_LOG()), "direct");
-  assert.equal(compactLanding([ev("status", { status: "idle" }), ev("input", { text: "/compact" }), ev("status", { status: "queued" })]), "direct");
-  assert.equal(compactLanding([...STEERED_LOG(), ev("exit", { code: 0 })]), "gone");
-  assert.equal(compactLanding([]), "direct");
-});
-
-test("F1 C4 compactLanding: detects buffered Turn 2 behind idle (with or without session) and keeps normal/finished turns direct", () => {
-  // Normal idle turn: input(A) -> status(running) -> turn_done(A) -> status(idle) -> input(/compact)
-  const normalIdle = [
-    ev("input", { text: "turn A" }),
-    ev("status", { status: "running" }),
-    ev("usage", { inputTokens: 1000, outputTokens: 200 }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("input", { text: "/compact x" }),
-    ev("status", { status: "running" }),
-  ];
-  assert.equal(compactLanding(normalIdle), "direct");
-
-  // C4 race without session: input(A) -> status(running) -> input(B) -> turn_done(A) -> status(idle) -> input(/compact)
-  const c4NoSession = [
-    ev("input", { text: "turn A" }),
-    ev("status", { status: "running" }),
-    ev("input", { text: "steered turn B" }),
-    ev("usage", { inputTokens: 1000, outputTokens: 200 }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("input", { text: "/compact x" }),
-    ev("status", { status: "running" }),
-  ];
-  assert.equal(compactLanding(c4NoSession), "steered");
-
-  // C4 race without session, steered input right before status(idle) (and with running after steered input)
-  const c4SteerAfterRunning = [
-    ev("input", { text: "turn A" }),
-    ev("status", { status: "running" }),
-    ev("input", { text: "steered turn B" }),
-    ev("status", { status: "running" }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("input", { text: "/compact x" }),
-  ];
-  assert.equal(compactLanding(c4SteerAfterRunning), "steered");
-
-  // C4 race with session: ... -> status(idle) -> session -> input(/compact)
-  const c4WithSession = [
-    ev("input", { text: "turn A" }),
-    ev("status", { status: "running" }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("session", { sessionId: "s1" }),
-    ev("input", { text: "/compact x" }),
-    ev("status", { status: "running" }),
-  ];
-  assert.equal(compactLanding(c4WithSession), "steered");
-
-  // Buffered Turn 2 already finished before /compact: ... -> turn_done(A) -> status(idle) -> session -> turn_done(B) -> status(idle) -> input(/compact)
-  const turn2Finished = [
-    ev("input", { text: "turn A" }),
-    ev("status", { status: "running" }),
-    ev("input", { text: "steered turn B" }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("session", { sessionId: "s1" }),
-    ev("turn_done", { costUsd: 0.02 }),
-    ev("status", { status: "idle" }),
-    ev("input", { text: "/compact x" }),
-    ev("status", { status: "running" }),
-  ];
-  assert.equal(compactLanding(turn2Finished), "direct");
-});
-
-test("F1 C4 regression: steered turn -> idle -> session -> /compact -> turn_done(no-boundary) waits in awaitLate and does not double-compact", async () => {
-  const a = K("rn-c4-session");
-  const c4LogWithSession = () => [
-    ev("input", { text: "turn 1" }),
-    ev("status", { status: "running" }),
-    ev("input", { text: "steered message for turn 2" }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("session", { sessionId: "sess-1" }),
-    ev("input", { text: "/compact x" }),
-    ev("status", { status: "running" }),
-    ev("turn_done", { costUsd: 0.02 }),
-    ev("status", { status: "idle" }),
-  ];
-  const { c, sends, lines } = scripted(a, {
-    onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; },
-    events: c4LogWithSession,
-    opts: { lateBoundaryMs: 1_000 },
-  });
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "ok");
-  assert.equal(res.attempts, 1);
-  assert.equal(res.retries, undefined);
-  assert.equal(sends.length, 1);
-  assert.doesNotMatch(lines[0], /retries=|c2Ignored=/);
-
-  // Same C4 race when `session` was not yet logged before `/compact` arrived.
-  const b = K("rn-c4-nosession");
-  const c4LogNoSession = () => [
-    ev("input", { text: "turn 1" }),
-    ev("status", { status: "running" }),
-    ev("input", { text: "steered message for turn 2" }),
-    ev("turn_done", { costUsd: 0.01 }),
-    ev("status", { status: "idle" }),
-    ev("input", { text: "/compact x" }),
-    ev("status", { status: "running" }),
-    ev("turn_done", { costUsd: 0.02 }),
-    ev("status", { status: "idle" }),
-  ];
-  const s2 = scripted(b, {
-    onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; },
-    events: c4LogNoSession,
-    opts: { lateBoundaryMs: 1_000 },
-  });
-  const res2 = await s2.c.run(b, { focus: "x", cap: 200_000 });
-  assert.equal(res2.outcome, "ok");
-  assert.equal(res2.attempts, 1);
-  assert.equal(res2.retries, undefined);
-  assert.equal(s2.sends.length, 1);
-  assert.doesNotMatch(s2.lines[0], /retries=|c2Ignored=/);
-
-  // When C4's late window expires without a boundary and `/compact` is actually re-sent, the retry cause records C4 (not C1 or C3/4).
-  const c4Retry = K("rn-c4-retry");
-  const c4RetryLog = [];
-  const s3 = scripted(c4Retry, {
-    onSend: (n) => {
-      const now = Date.now();
-      if (n === 1) {
-        c4RetryLog.push(
-          ev("input", { ts: now - 10, text: "turn 1" }),
-          ev("status", { ts: now - 9, status: "running" }),
-          ev("input", { ts: now - 5, text: "steered message for turn 2" }),
-          ev("turn_done", { ts: now - 2, costUsd: 0.01 }),
-          ev("status", { ts: now - 1, status: "idle" }),
-          ev("input", { ts: now, text: "/compact x" }),
-          ev("status", { ts: now + 1, status: "running" }),
-        );
-        setImmediate(() => s3.emit(ENDED));
-      } else {
-        setImmediate(() => s3.emit(COMPACTED));
-      }
-      return { ok: true, queued: false };
-    },
-    events: () => c4RetryLog,
-    opts: { lateBoundaryMs: 25, timeoutMs: 2_000 },
-  });
-  const res3 = await s3.c.run(c4Retry, { focus: "x", cap: 200_000 });
-  assert.equal(res3.outcome, "ok");
-  assert.equal(res3.attempts, 2);
-  assert.deepEqual(res3.retries, ["C4"]);
-  assert.equal(s3.sends.length, 2);
-  assert.match(s3.lines[0], /outcome=ok .* attempts=2 retries=C4$/);
-
-  // Same C4 retry classification for the `session`-after-idle branch (C4a).
-  const c4SessRetry = K("rn-c4-sess-retry");
-  const c4SessLog = [];
-  const s4 = scripted(c4SessRetry, {
-    onSend: (n) => {
-      const now = Date.now();
-      if (n === 1) {
-        c4SessLog.push(
-          ev("input", { ts: now - 10, text: "turn 1" }),
-          ev("status", { ts: now - 9, status: "running" }),
-          ev("turn_done", { ts: now - 3, costUsd: 0.01 }),
-          ev("status", { ts: now - 2, status: "idle" }),
-          ev("session", { ts: now - 1, sessionId: "sess-c4a" }),
-          ev("input", { ts: now, text: "/compact x" }),
-          ev("status", { ts: now + 1, status: "running" }),
-        );
-        setImmediate(() => s4.emit(ENDED));
-      } else {
-        setImmediate(() => s4.emit(COMPACTED));
-      }
-      return { ok: true, queued: false };
-    },
-    events: () => c4SessLog,
-    opts: { lateBoundaryMs: 25, timeoutMs: 2_000 },
-  });
-  const res4 = await s4.c.run(c4SessRetry, { focus: "x", cap: 200_000 });
-  assert.equal(res4.outcome, "ok");
-  assert.equal(res4.attempts, 2);
-  assert.deepEqual(res4.retries, ["C4"]);
 });
 
 test("K2a: a failed send -> failed reason=send, label written once, no retry", async () => {
@@ -942,74 +610,6 @@ test("K2a: a failed send -> failed reason=send, label written once, no retry", a
 });
 
 // ---- K2a+K2c fix round (Gemini K2a FAIL 0/2/1/1, Sonnet K2a/K2c minors) ----
-
-test("K2a fix: a steered /compact on the LAST attempt still gets its late boundary window (no handoff on top of the held /compact)", async () => {
-  const a = K("rn-lastlate");
-  const { c, sends } = scripted(a, {
-    onSend: (_n, later) => { later(10, ENDED); later(80, COMPACTED); return { ok: true, queued: false }; },
-    events: STEERED_LOG, opts: { maxAttempts: 1, lateBoundaryMs: 1_000 },
-  });
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.outcome, "ok");
-  assert.equal(res.attempts, 1);
-  assert.equal(sends.length, 1);
-  // Not steered on the last attempt: no late wait, it fails at once.
-  const b = K("rn-lastdirect");
-  const s2 = scripted(b, { onSend: (_n, later) => { later(10, ENDED); return { ok: true, queued: false }; }, events: DIRECT_LOG, opts: { maxAttempts: 1, lateBoundaryMs: 5_000 } });
-  const t0 = Date.now();
-  const r2 = await s2.c.run(b, { focus: "x", cap: 200_000 });
-  assert.equal(r2.reason, "no-boundary");
-  assert.ok(Date.now() - t0 < 2_000, "direct: no late wait");
-});
-
-test("K2a fix: compactLanding is anchored to the current send (an earlier attempt's steered input is not this one's)", () => {
-  const log = [
-    ev("status", { ts: 90, status: "running" }), ev("input", { ts: 100, text: "/compact x" }), ev("status", { ts: 101, status: "running" }),
-    ev("turn_done", { ts: 150 }), ev("status", { ts: 190, status: "idle" }),
-    ev("input", { ts: 200, text: "New team log event\n\n/compact x" }), ev("status", { ts: 201, status: "running" }), // C3 coalesced
-  ];
-  assert.equal(compactLanding(log.slice(0, 3)), "steered");
-  assert.equal(compactLanding(log, { since: 195 }), "direct"); // the coalesced input is this send's; idle before it
-  assert.equal(compactLanding(log.slice(0, 5), { since: 195 }), "direct"); // this send's input not logged: never attempt 1's
-  assert.equal(compactLanding(log.slice(0, 3), { since: 50 }), "steered");
-});
-
-test("K2a fix: attempt 2 coalesced after a steered attempt 1 -> no spurious late-boundary wait", async () => {
-  const a = K("rn-anch");
-  const t = Date.now();
-  // Attempt 1's steered input is logged before attempt 2's send; attempt 2's input (coalesced) is not steered.
-  const log = () => [
-    ev("status", { ts: t - 10, status: "running" }), ev("input", { ts: t, text: "/compact x" }), ev("status", { ts: t + 1, status: "running" }),
-    ...(a._sent2 ? [ev("status", { ts: a._sent2, status: "idle" }), ev("input", { ts: a._sent2 + 1, text: "wake\n\n/compact x" })] : []),
-  ];
-  const { c, sends } = scripted(a, {
-    onSend: (n, later) => { if (n === 2) a._sent2 = Date.now(); later(10, ENDED); return { ok: true, queued: false }; },
-    events: log, opts: { maxAttempts: 2, lateBoundaryMs: 100 },
-  });
-  const t0 = Date.now();
-  const res = await c.run(a, { focus: "x", cap: 200_000 });
-  assert.equal(res.reason, "no-boundary");
-  assert.equal(sends.length, 2);
-  const elapsed = Date.now() - t0;
-  assert.ok(elapsed < 190, `one late window (attempt 1), not two: ${elapsed}ms`);
-});
-
-test("K2c fix: hardCap -> the retry loop stops with reason=hard-cap once the fresh raw meter reaches it (no re-send)", async () => {
-  const a = K("rn-hc");
-  let sent = 0;
-  const { c, sends, lines } = scripted(a, {
-    onSend: (n, later) => { sent = n; later(10, ENDED); return { ok: true, queued: false }; },
-    // After the no-boundary end, a steered wake turn pushed the raw meter over the cap.
-    fresh: () => (sent ? { status: "running", usedTokens: 301_000 } : { status: "idle" }),
-    events: DIRECT_LOG,
-  });
-  const res = await c.run(a, { focus: "x", cap: 200_000, hardCap: 300_000 });
-  assert.equal(res.outcome, "failed");
-  assert.equal(res.reason, "hard-cap");
-  assert.equal(res.rawUsed, 301_000);
-  assert.equal(sends.length, 1);
-  assert.match(lines[0], /reason=hard-cap attempts=1 -> falling through to handoff/);
-});
 
 test("K2 tail A1: a started /compact turn that runs past the hard cap stops at once with reason=hard-cap (no wait for the turn timeout)", async () => {
   const a = K("rn-a1");
@@ -1051,22 +651,6 @@ test("K2 tail A1: a queued /compact is not meter-polled before its turn starts (
   assert.equal(res.reason, "hard-cap");
   assert.equal(res.rawUsed, 305_000);
   assert.equal(fetched, 2); // first poll after the turn started
-});
-
-test("K2 tail A2: a hard-cap stop from awaitIdle reports the raw value it saw, even when a later fetch would read lower", async () => {
-  const a = K("rn-a2");
-  let fetched = 0;
-  const { c, sends } = scripted(a, {
-    onSend: (_n, later) => { later(10, ENDED); return { ok: true, queued: false }; },
-    // 1: pre-send busy check; 2: awaitIdle sees the wake turn over the cap; later reads drop (meter reset / stale snapshot).
-    fresh: (n) => { fetched = n; return n === 1 ? { status: "idle" } : n === 2 ? { status: "running", usedTokens: 310_000 } : { status: "idle", usedTokens: 1_000 }; },
-    events: DIRECT_LOG,
-  });
-  const res = await c.run(a, { focus: "x", cap: 200_000, hardCap: 300_000 });
-  assert.equal(res.reason, "hard-cap");
-  assert.equal(res.rawUsed, 310_000);
-  assert.equal(fetched, 2);
-  assert.equal(sends.length, 1);
 });
 
 test("K2b compact-step: agy gets a bare /compact (focus dropped); codex / opencode skip no-compact (no label, no send, not an attempt)", async () => {
@@ -1157,164 +741,3 @@ test("K2a fix: a Buddy busy skip defers (no restart) and its turn_ended alone re
   w.stop();
 });
 
-test("M2b awaitLate: skips re-parsing when the agent log is unchanged and parses only appended delta bytes", async () => {
-  const prevHome = process.env.VIBESQUAD_HOME;
-  const dir = mkdtempSync(join(tmpdir(), "vs-compact-inc-")); tmpDirs.push(dir);
-  const agentsDir = join(dir, "runner", "agents");
-  mkdirSync(agentsDir, { recursive: true });
-  process.env.VIBESQUAD_HOME = dir;
-
-  const id = "rn-inc";
-  const logFile = join(agentsDir, `${id}.jsonl`);
-  const a = K(id);
-  const listeners = new Set();
-  const emit = (e) => { for (const l of listeners) l({ agentId: id, ...e }); };
-  const later = (ms, e) => setTimeout(() => emit(e), ms);
-  let sends = 0;
-  let parseCalls = 0;
-  let parsesAtRetry = -1;
-  const runner = {
-    subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
-    async updateAgent(_id, { labels }) { a.labels = { ...a.labels, ...labels }; },
-    async sendAgentPrompt() {
-      sends++;
-      if (sends === 1) {
-        const now = Date.now();
-        writeFileSync(logFile, [
-          ev("status", { ts: now - 5, status: "idle" }),
-          ev("input", { ts: now - 4, text: "wake" }),
-          ev("status", { ts: now - 3, status: "running" }),
-          ev("input", { ts: now, text: "/compact x" }),
-          ev("status", { ts: now + 1, status: "running" }),
-        ].map((x) => JSON.stringify(x)).join("\n") + "\n");
-        later(10, ENDED);
-      } else {
-        parsesAtRetry = parseCalls;
-        later(10, COMPACTED);
-      }
-      return { ok: true, queued: false };
-    },
-    async fetchAgent() { return { agent: a }; },
-  };
-
-  const origParse = JSON.parse;
-  JSON.parse = (...args) => { parseCalls++; return origParse(...args); };
-  try {
-    // Use default readEvents (readAgentLogTail) so awaitLate uses the incremental tail reader.
-    const c = createCompactor({ runner, timeoutMs: 200, settleMs: 20, idlePollMs: 10, lateBoundaryMs: 1_000 });
-    const runPromise = c.run(a, { focus: "x", cap: 200_000 });
-    await tick(70); // ~5 idlePollMs ticks inside awaitLate while log file is unchanged
-    assert.equal(parseCalls, 5, "initial 5 lines parsed once, 0 re-parses across unchanged ticks");
-    assert.equal(sends, 1, "still waiting in awaitLate");
-    appendFileSync(logFile, JSON.stringify(ev("parked", { ts: Date.now() })) + "\n");
-    const res = await runPromise;
-    assert.equal(res.outcome, "ok");
-    assert.equal(res.attempts, 2);
-    assert.equal(parsesAtRetry, 6, "awaitLate parsed only the 1 appended parked line (5 initial + 1 delta)");
-  } finally {
-    JSON.parse = origParse;
-    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
-  }
-});
-
-test("M2b createAgentLogTailReader: skips unchanged, reads delta on append, falls back to full tail on truncation or rotation", () => {
-  const prevHome = process.env.VIBESQUAD_HOME;
-  const dir = mkdtempSync(join(tmpdir(), "vs-compact-tail-")); tmpDirs.push(dir);
-  const agentsDir = join(dir, "runner", "agents");
-  mkdirSync(agentsDir, { recursive: true });
-  process.env.VIBESQUAD_HOME = dir;
-
-  const id = "rn-tail";
-  const logFile = join(agentsDir, `${id}.jsonl`);
-  writeFileSync(logFile, [ev("status", { status: "idle" }), ev("input", { text: "/compact" })].map((x) => JSON.stringify(x)).join("\n") + "\n");
-
-  const origParse = JSON.parse;
-  let parseCalls = 0;
-  JSON.parse = (...args) => { parseCalls++; return origParse(...args); };
-  try {
-    const read = createAgentLogTailReader(id);
-    assert.equal(read().length, 2);
-    assert.equal(parseCalls, 2);
-    // Unchanged: 0 parses
-    assert.equal(read().length, 2);
-    assert.equal(parseCalls, 2);
-    // Append 1 line: only 1 parse
-    appendFileSync(logFile, JSON.stringify(ev("parked")) + "\n");
-    const afterAppend = read();
-    assert.equal(afterAppend.length, 3);
-    assert.equal(afterAppend[2].type, "parked");
-    assert.equal(parseCalls, 3);
-    // Truncate to 1 shorter line: full re-read
-    writeFileSync(logFile, JSON.stringify(ev("status", { status: "idle" })) + "\n");
-    const afterTrunc = read();
-    assert.equal(afterTrunc.length, 1);
-    assert.equal(afterTrunc[0].type, "status");
-    // Rotate (new inode, larger file): full re-read
-    unlinkSync(logFile);
-    writeFileSync(logFile, [ev("status", { status: "running" }), ev("exit", { code: 0 })].map((x) => JSON.stringify(x)).join("\n") + "\n");
-    const afterRotate = read();
-    assert.equal(afterRotate.length, 2);
-    assert.equal(afterRotate[1].type, "exit");
-  } finally {
-    JSON.parse = origParse;
-    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
-  }
-});
-
-test("M2b createAgentLogTailReader: same-inode truncate + regrow past old size falls back to full tail read", () => {
-  const prevHome = process.env.VIBESQUAD_HOME;
-  const dir = mkdtempSync(join(tmpdir(), "vs-compact-regrow-")); tmpDirs.push(dir);
-  const agentsDir = join(dir, "runner", "agents");
-  mkdirSync(agentsDir, { recursive: true });
-  process.env.VIBESQUAD_HOME = dir;
-
-  const id = "rn-regrow";
-  const logFile = join(agentsDir, `${id}.jsonl`);
-  try {
-    writeFileSync(logFile, [
-      ev("status", { ts: 1, status: "idle" }),
-      ev("input", { ts: 2, text: "/compact old" }),
-    ].map((x) => JSON.stringify(x)).join("\n") + "\n");
-
-    const read = createAgentLogTailReader(id);
-    assert.deepEqual(read(), readAgentLogTail(id));
-
-    // Overwrite in place (same inode, truncated then regrown strictly past old size with misaligned line boundaries)
-    writeFileSync(logFile, [
-      ev("status", { ts: 10, status: "running", pad: "xxxxxxx" }),
-      ev("input", { ts: 11, text: "wake\n\n/compact new-longer-payload" }),
-      ev("parked", { ts: 12, reason: "slot-reclaim" }),
-    ].map((x) => JSON.stringify(x)).join("\n") + "\n");
-
-    assert.deepEqual(read(), readAgentLogTail(id));
-  } finally {
-    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
-  }
-});
-
-test("M2b createAgentLogTailReader: caps committedEvents to the maxBytes tail window across incremental appends", () => {
-  const prevHome = process.env.VIBESQUAD_HOME;
-  const dir = mkdtempSync(join(tmpdir(), "vs-compact-cap-")); tmpDirs.push(dir);
-  const agentsDir = join(dir, "runner", "agents");
-  mkdirSync(agentsDir, { recursive: true });
-  process.env.VIBESQUAD_HOME = dir;
-
-  const id = "rn-cap";
-  const logFile = join(agentsDir, `${id}.jsonl`);
-  const maxBytes = 200;
-  try {
-    writeFileSync(logFile, JSON.stringify(ev("status", { i: 0, pad: "01234567890123456789" })) + "\n");
-    const read = createAgentLogTailReader(id, maxBytes);
-    assert.deepEqual(read(), readAgentLogTail(id, maxBytes));
-
-    for (let i = 1; i <= 25; i++) {
-      appendFileSync(logFile, JSON.stringify(ev("status", { i, pad: "01234567890123456789" })) + "\n");
-      const got = read();
-      const fresh = readAgentLogTail(id, maxBytes);
-      assert.deepEqual(got, fresh, `step ${i}`);
-      assert.ok(got.length <= 5, `capped to ~maxBytes window at step ${i}, got ${got.length}`);
-    }
-  } finally {
-    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
-  }
-});
