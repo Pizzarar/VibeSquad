@@ -38,7 +38,7 @@ const SECURITY_HEADERS = {
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HOST_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
-const ASSET_NAME_RE = /^[A-Za-z0-9._-]{1,200}$/;
+const SEGMENT_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
 const MIME = {
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
@@ -48,6 +48,8 @@ const MIME = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".webmanifest": "application/manifest+json",
@@ -297,18 +299,43 @@ class WsConn {
 
 // ---- static client (dist-remote/) ------------------------------------------------------------------------------------
 
-// Directories served flat (one segment, strict containment) and their caching. assets/ names are content-hashed by vite;
-// fonts/ come from public/ unhashed, so they get a day, not a year.
+// Non-executable types the remote app loads by absolute path from public/ (icons, ui/ and office/ art, fonts, manifest).
+// Never .js/.html/.json/.txt outside assets/: sw.js, how-it-works.html and every other public/ file stay 404.
+const PUBLIC_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".woff", ".woff2", ".webmanifest"]);
+const DAY = "public, max-age=86400";
+// Served directories: caching, how many path segments below the dir, and the extension allowlist (null = any).
+// assets/ names are content-hashed by vite (immutable); the rest come from public/ unhashed, so they get a day.
 const STATIC_DIRS = {
-  assets: "public, max-age=31536000, immutable",
-  fonts: "public, max-age=86400",
+  assets: { cache: "public, max-age=31536000, immutable", depth: 1, exts: null },
+  fonts: { cache: DAY, depth: 1, exts: PUBLIC_EXTS },
+  office: { cache: DAY, depth: 1, exts: PUBLIC_EXTS },
+  ui: { cache: DAY, depth: 2, exts: PUBLIC_EXTS }, // ui/*.png plus ui/u3/*.png and ui/busts/*.png
 };
-// The only top-level files besides index.html. Never sw.js (lead decision, E5-R1): a service worker sits outside SRI and
-// survives updates, so it would outlive any fix to the pinned client. Every other top-level path is 404.
-const ROOT_FILES = {
-  "/vibesquad.ico": "public, max-age=86400",
-  "/manifest.webmanifest": "no-store",
-};
+// Top-level files besides index.html: one segment with a PUBLIC_EXTS extension (vibesquad.ico, vibesquad-192/512.png,
+// vibesquad-mark-*.png, cast.png, manifest.webmanifest). Never sw.js (lead decision, E5-R1): a service worker sits outside
+// SRI and survives updates, so it would outlive any fix to the pinned client.
+const ROOT_CACHE = { "manifest.webmanifest": "no-store" };
+
+/** Splits `rest` into at most `depth` percent-decoded plain segments, or returns a status. */
+function staticSegments(rest, depth) {
+  if (rest.includes("\\") || rest.includes("\0")) return { status: 400 };
+  const raw = rest.split("/");
+  if (raw.length > depth) return { status: 404 };
+  const names = [];
+  for (const seg of raw) {
+    let name;
+    try {
+      name = decodeURIComponent(seg);
+    } catch {
+      return { status: 400 };
+    }
+    if (name.includes("\0") || name.includes("\\")) return { status: 400 };
+    // Plain characters, no leading dot: rules out "", ".", "..", "%2e%2e", "%2f", "%5c", "%00" and dotfiles at once.
+    if (!SEGMENT_RE.test(name)) return { status: 404 };
+    names.push(name);
+  }
+  return { names };
+}
 
 /** Maps a raw request target to a file under staticDir, or a status. Never follows `..`, encoded or not, or symlinks out. */
 export function resolveStaticTarget(rawUrl, staticDir) {
@@ -316,24 +343,17 @@ export function resolveStaticTarget(rawUrl, staticDir) {
   if (!raw.startsWith("/") || raw.startsWith("//")) return { status: 400 };
   const path = raw.split(/[?#]/, 1)[0];
   if (path === "/" || path === "/pair") return { file: join(staticDir, "index.html"), html: true };
-  if (Object.hasOwn(ROOT_FILES, path)) return { file: join(staticDir, path.slice(1)), root: staticDir, cache: ROOT_FILES[path] };
   const dir = /^\/([a-z]+)\//.exec(path)?.[1];
-  if (!dir || !Object.hasOwn(STATIC_DIRS, dir)) return { status: 404 };
-  const rest = path.slice(dir.length + 2);
-  if (rest.includes("\\") || rest.includes("\0")) return { status: 400 };
-  let name;
-  try {
-    name = decodeURIComponent(rest);
-  } catch {
-    return { status: 400 };
-  }
-  if (name.includes("\0") || name.includes("\\")) return { status: 400 };
-  // One flat segment of plain characters only: rules out "..", "%2e%2e", "%2f", "%5c", "%00" and nested paths at once.
-  if (!ASSET_NAME_RE.test(name) || name === "." || name === "..") return { status: 404 };
-  const root = resolve(staticDir, dir);
-  const file = resolve(root, name);
+  const cfg = dir === undefined ? { cache: DAY, depth: 1, exts: PUBLIC_EXTS } : Object.hasOwn(STATIC_DIRS, dir) ? STATIC_DIRS[dir] : null;
+  if (!cfg) return { status: 404 };
+  const seg = staticSegments(dir === undefined ? path.slice(1) : path.slice(dir.length + 2), cfg.depth);
+  if (seg.status) return seg;
+  const last = seg.names[seg.names.length - 1];
+  if (cfg.exts && !cfg.exts.has(extname(last))) return { status: 404 }; // case-sensitive: public/ is all lowercase
+  const root = dir === undefined ? resolve(staticDir) : resolve(staticDir, dir);
+  const file = resolve(root, ...seg.names);
   if (!file.startsWith(root + sep)) return { status: 404 };
-  return { file, root, cache: STATIC_DIRS[dir] };
+  return { file, root, cache: dir === undefined ? (Object.hasOwn(ROOT_CACHE, last) ? ROOT_CACHE[last] : DAY) : cfg.cache };
 }
 
 function readContained(file, root) {

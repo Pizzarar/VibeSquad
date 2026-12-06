@@ -46,11 +46,26 @@ writeFileSync(join(STATIC, "vibesquad.ico"), "ICO");
 writeFileSync(join(STATIC, "manifest.webmanifest"), '{"name":"VibeSquad"}');
 writeFileSync(join(STATIC, "sw.js"), "self.addEventListener('fetch', () => {})");
 writeFileSync(join(STATIC, "how-it-works.html"), "<p>public page</p>");
+// public/ images the remote app loads by absolute path: root icons, ui/ (nested u3/, busts/) and office/ art
+writeFileSync(join(STATIC, "vibesquad-192.png"), "PNG-192");
+writeFileSync(join(STATIC, "vibesquad-512.png"), "PNG-512");
+mkdirSync(join(STATIC, "ui", "u3"), { recursive: true });
+mkdirSync(join(STATIC, "office"), { recursive: true });
+writeFileSync(join(STATIC, "ui", "bayer-dark.png"), "PNG-bayer");
+writeFileSync(join(STATIC, "ui", "u3", "panel-frame-dark.png"), "PNG-u3");
+writeFileSync(join(STATIC, "ui", "u3", "icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>");
+writeFileSync(join(STATIC, "ui", "u3", "evil.js"), "alert('ui-js')");
+writeFileSync(join(STATIC, "ui", "u3", "kit.json"), '{"kit":1}');
+writeFileSync(join(STATIC, "ui", "page.html"), "<p>ui page</p>");
+writeFileSync(join(STATIC, "ui", ".hidden.png"), "PNG-hidden");
+writeFileSync(join(STATIC, "office", "floor-dark.png"), "PNG-floor");
+writeFileSync(join(STATIC, "office", "evil.js"), "alert('office-js')");
 writeFileSync(join(tmp, "secret.txt"), "TOPSECRET-outside");
 let symlinked = true;
 try {
   symlinkSync(join(tmp, "secret.txt"), join(STATIC, "assets", "link.js"));
   symlinkSync(join(tmp, "secret.txt"), join(STATIC, "fonts", "link.woff2"));
+  symlinkSync(join(tmp, "secret.txt"), join(STATIC, "ui", "u3", "link.png"));
 } catch {
   symlinked = false; // Windows without symlink rights
 }
@@ -678,11 +693,81 @@ describe("static client (dist-remote/)", () => {
 
   test("/sw.js and every other top-level path are 404 (a service worker would sit outside SRI and survive updates)", async () => {
     const { port } = await startRelay();
-    for (const p of ["/sw.js", "/sw.js?v=2", "/%73w.js", "/assets/sw.js", "/fonts/sw.js", "/how-it-works.html", "/index.html", "/secret.txt", "/vibesquad-192.png", "/VIBESQUAD.ICO", "/vibesquad.ico/x", "/manifest.webmanifest/"]) {
+    for (const p of ["/sw.js", "/sw.js?v=2", "/%73w.js", "/assets/sw.js", "/fonts/sw.js", "/how-it-works.html", "/index.html", "/secret.txt", "/VIBESQUAD.ICO", "/VIBESQUAD-192.PNG", "/vibesquad.ico/x", "/manifest.webmanifest/"]) {
       const r = await http(port, "GET", p);
       assert.equal(r.status, 404, p);
       assert.ok(!/addEventListener|public page|TOPSECRET/.test(r.body), `${p} leaked a file`);
       SEC(r.headers);
     }
+  });
+
+  test("root icons, ui/ (nested) and office/ images are served: image types only, a day of cache, same headers", async () => {
+    const { port } = await startRelay();
+    const ok = [
+      ["/vibesquad-192.png", "PNG-192", "image/png"],
+      ["/vibesquad-512.png", "PNG-512", "image/png"],
+      ["/ui/bayer-dark.png", "PNG-bayer", "image/png"],
+      ["/ui/u3/panel-frame-dark.png", "PNG-u3", "image/png"],
+      ["/ui/u3/panel-frame-dark.png?v=3", "PNG-u3", "image/png"],
+      ["/office/floor-dark.png", "PNG-floor", "image/png"],
+      ["/ui/u3/icon.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>", "image/svg+xml"],
+    ];
+    for (const [p, body, type] of ok) {
+      const r = await http(port, "GET", p);
+      assert.equal(r.status, 200, p);
+      assert.equal(r.body, body, p);
+      assert.equal(r.headers["content-type"], type, p);
+      assert.equal(r.headers["cache-control"], "public, max-age=86400", p);
+      SEC(r.headers); // svg keeps nosniff and the CSP
+    }
+    assert.equal((await http(port, "HEAD", "/vibesquad-512.png")).status, 200);
+    assert.equal((await http(port, "GET", "/ui/u3/missing.png")).status, 404);
+    assert.equal((await http(port, "POST", "/ui/bayer-dark.png")).status, 405);
+    assert.equal(resolveStaticTarget("/vibesquad-192.png", STATIC).root, STATIC);
+    assert.ok(resolveStaticTarget("/ui/u3/x.png", STATIC).file.startsWith(join(STATIC, "ui", "u3")));
+  });
+
+  test("allowed image dirs never serve scripts, pages, data, dotfiles or deeper paths, and never escape", async () => {
+    const { port } = await startRelay();
+    const paths = [
+      "/sw.js",
+      "/how-it-works.html",
+      "/ui/u3/evil.js",
+      "/office/evil.js",
+      "/ui/u3/evil.js?x.png",
+      "/ui/u3/evil.js%00.png",
+      "/ui/u3/kit.json",
+      "/ui/page.html",
+      "/ui/.hidden.png",
+      "/ui/%2ehidden.png",
+      "/ui/u3/deeper/panel-frame-dark.png",
+      "/office/sub/floor-dark.png",
+      "/ui/u3/",
+      "/ui/u3//panel-frame-dark.png",
+      "/ui/../secret.txt",
+      "/ui/../vibesquad-192.png",
+      "/ui/u3/../../secret.txt",
+      "/ui/u3/%2e%2e/%2e%2e/secret.txt",
+      "/ui/%2e%2e%2fsecret.txt",
+      "/ui/u3%2fpanel-frame-dark.png",
+      "/ui/u3/..%5c..%5csecret.txt",
+      "/office/..\\secret.txt",
+      "/office/%2e%2e/ui/bayer-dark.png",
+      "/office/%252e%252e/secret.txt",
+      "/ui/U3/panel-frame-dark.PNG",
+      "/vibesquad-192.png/x",
+      "/%2e%2e/secret.png",
+      ...(symlinked ? ["/ui/u3/link.png"] : []),
+    ];
+    for (const p of paths) {
+      const r = await http(port, "GET", p);
+      assert.ok(r.status === 400 || r.status === 404, `${p} -> ${r.status}`);
+      assert.ok(!/TOPSECRET|alert\(|addEventListener|page<|"kit"|PNG-/.test(r.body), `${p} leaked`);
+      SEC(r.headers);
+    }
+    assert.equal(resolveStaticTarget("/ui/u3/%2e%2e/x.png", STATIC).status, 404);
+    assert.equal(resolveStaticTarget("/ui/a%00b.png", STATIC).status, 400);
+    assert.equal(resolveStaticTarget("/ui/a/b/c.png", STATIC).status, 404);
+    assert.equal(resolveStaticTarget("/office/x.svg.js", STATIC).status, 404);
   });
 });
