@@ -200,7 +200,7 @@ export function reviewRangeBaseOf(labels) {
 // (made earlier, e.g. `ln -s <worktree> /tmp/x`) is not resolved; the `ln` call itself counts as a write at its own time.
 // Programs with no option that writes a file or runs a command: any option and operand is fine.
 const PLAIN_READ_ONLY_PROGRAMS = new Set([
-  "cd", "pushd", "popd", "pwd", "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "echo", "printf", "true", "false",
+  "cd", "pushd", "popd", "pwd", "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "echo", "true", "false",
   ":", "test", "[", "[[", "cut", "tr", "jq", "diff", "cmp", "stat", "which", "type", "date", "sleep", "basename", "dirname",
   "realpath", "readlink", "du", "df", "nl", "column", "comm", "od", "hexdump", "sha1sum", "sha256sum", "md5sum", "id", "whoami",
   "uname", "printenv", "nproc", "free", "uptime", "ps", "pgrep", "exit", "return", "break", "continue", "set",
@@ -341,7 +341,6 @@ function segmentMayWrite(words) {
   if (prog === "vs") return vsMayWrite(args);
   if (prog === "find") return findMayWrite(args);
   if (prog === "sort") return sortMayWrite(args);
-  if (prog === "uniq") return args.filter((a) => !a.startsWith("-")).length > 1; // `uniq in out` writes out
   if (prog === "awk" || prog === "gawk" || prog === "mawk") return awkMayWrite(args);
   // rg runs a command for --pre and --hostname-bin.
   if (prog === "rg") return args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));

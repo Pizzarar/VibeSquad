@@ -220,7 +220,6 @@ test("shellMayWrite: read-only commands are not writes", () => {
     "[ -f a.txt ] && echo yes",
     "git --no-pager log --format='%h %s' -n 5 -- 'src/*.ts'",
     "git fetch origin && git fetch --prune origin master",
-    "sort -rn f | uniq -c",
     "tree -L 2 src",
     "rg -n --pre-glob '*.gz' foo src",
     "jq '.a' < data.json",
@@ -526,6 +525,22 @@ test("rn-8226a3cc77fe H1: sed is never read-only (a bracket expression desynced 
     "echo \"evil#\" | sed 's/[#/]/;b /w evil.txt'",
     "sed -n 1,40p server/x.mjs",
     "git log | sed 's/^/  /' | head",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+});
+
+test("rn-8226a3cc77fe H2: uniq is never read-only (`uniq - out` writes out)", () => {
+  for (const cmd of ["echo evil | uniq - evil.txt", "uniq -- in out", "sort -rn f | uniq -c"]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+});
+
+test("rn-8226a3cc77fe M2: printf is never read-only (`printf -v PATH|HOME` mutates the env)", () => {
+  for (const cmd of [
+    "printf -v PATH /tmp/bin:/usr/bin:/bin; cat",
+    "printf -v HOME /path/to/worktree; echo evil > ~/.cache/f.js",
+    "printf '%s\\n' a",
   ]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
