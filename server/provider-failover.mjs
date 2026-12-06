@@ -558,6 +558,49 @@ export function usageEntryStatus(entry) {
 }
 
 /**
+ * The window(s) actually binding a hard cap (usedPct >= threshold, or remainingPct <= 100 - threshold), for messages only
+ * (idea-1660). Returns { binding: [{window, usedPct, resetsAt}], others: [{window, usedPct}], window, usedPct, resetsAt }
+ * where window/usedPct/resetsAt describe the binding window with the LATEST reset (the cap lifts when every binding
+ * window has reset); null when no window binds (top-level-only rows or status caps).
+ */
+export function bindingQuotaWindows(entry, threshold = QUOTA_FAILOVER_THRESHOLD) {
+  // Same capped test as routing and the review-waits reset (usageOverLine/usageEntryWindows), so the detail never disagrees.
+  const toMs = (raw) => {
+    if (raw === undefined || raw === null || raw === "") return NaN;
+    const n = typeof raw === "number" ? raw : /^\d+(\.\d+)?$/.test(String(raw).trim()) ? Number(raw) : NaN;
+    return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(String(raw));
+  };
+  const binding = [];
+  const others = [];
+  for (const w of usageEntryWindows(entry)) {
+    if (!w || typeof w !== "object") continue;
+    const used = typeof w.usedPct === "number" && Number.isFinite(w.usedPct) ? w.usedPct : typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? 100 - w.remainingPct : null;
+    if (used === null) continue;
+    const name = String(w.window ?? w.label ?? w.name ?? "").trim() || "quota";
+    const ms = toMs(w.resetsAt ?? w.resetAt);
+    if (usageOverLine(w, threshold)) binding.push({ window: name, usedPct: used, resetsAt: Number.isFinite(ms) ? new Date(ms).toISOString() : null, ms });
+    else others.push({ window: name, usedPct: used });
+  }
+  if (!binding.length) return null;
+  const pick = [...binding].sort((a, b) => (Number.isFinite(b.ms) ? b.ms : -Infinity) - (Number.isFinite(a.ms) ? a.ms : -Infinity))[0];
+  return {
+    binding: binding.map(({ window, usedPct, resetsAt }) => ({ window, usedPct, resetsAt })),
+    others,
+    window: pick.window,
+    usedPct: pick.usedPct,
+    resetsAt: pick.resetsAt,
+  };
+}
+
+/** "5h window 100% until <iso> (weekly 76%)" for a family's usage entry; "" when no window binds. */
+export function describeQuotaBinding(entry, threshold = QUOTA_FAILOVER_THRESHOLD) {
+  const b = bindingQuotaWindows(entry, threshold);
+  if (!b) return "";
+  const rest = [...b.binding.filter((x) => x.window !== b.window).map((x) => `${x.window} ${x.usedPct}%`), ...b.others.map((x) => `${x.window} ${x.usedPct}%`)];
+  return `${b.window} window ${b.usedPct}%${b.resetsAt ? ` until ${b.resetsAt}` : ""}${rest.length ? ` (${rest.join(", ")})` : ""}`;
+}
+
+/**
  * Quota verdict for one family: { overQuota, reason, usedPct } (hard line) + { softOverQuota, softThreshold, softReason }
  * (the soft line; never set for interruptible work, opts.stakes/kind/role) + hasRow: false when no usage row or cap
  * speaks for the family. Stale readings never get here (limits-read.mjs usageFromLimits drops rows older than
@@ -635,9 +678,10 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 
   if (usageOverLine(entry, limitThreshold) || windows.some((w) => usageOverLine(w, limitThreshold))) {
     const reportedPct = effectiveUsedPct ?? limitThreshold;
+    const bw = describeQuotaBinding(entry, limitThreshold);
     return {
       overQuota: true,
-      reason: `${targetFamily} usage ${reportedPct}% >= ${limitThreshold}%`,
+      reason: `${targetFamily} usage ${reportedPct}% >= ${limitThreshold}%${bw ? ` (quota window: ${bw})` : ""}`,
       usedPct: effectiveUsedPct,
       softOverQuota: false,
       softThreshold: softLimit,

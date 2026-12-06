@@ -13,7 +13,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
+import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
@@ -228,17 +228,40 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
 }
 
 /**
- * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
- * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string}} [opts]
+ * Why a family is capped, for the refusal text (idea-1660): "5h window 100% (weekly 76%)" for a quota window, or
+ * "manual cap (vs cap)"; "" when unknown.
+ * @param {string} routeFamily
+ * @param {{usageList?: any[], capMap?: Record<string, any>}} [opts]
  */
-export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "" } = {}) {
+export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {}) {
+  for (const e of Array.isArray(usageList) ? usageList : []) {
+    const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
+    if (!ids.some((id) => id && normalizeProviderFamily(id) === routeFamily)) continue;
+    const bw = bindingQuotaWindows(e, quotaHardLine(routeFamily));
+    if (!bw) continue;
+    const rest = [...bw.binding.filter((x) => x.window !== bw.window), ...bw.others].map((x) => `${x.window} ${x.usedPct}%`);
+    return `${bw.window} window ${bw.usedPct}%${rest.length ? `; ${rest.join(", ")}` : ""}`;
+  }
+  for (const [k, v] of Object.entries(capMap ?? {})) {
+    if (normalizeProviderFamily(k) !== routeFamily && !(routeFamily === "opencode" && /^deepseek/i.test(k))) continue;
+    const why = v && typeof v === "object" ? String(v.reason ?? "") : "";
+    return why === "cli cap" || !why ? "manual cap (vs cap)" : `manual cap: ${why}`;
+  }
+  return "";
+}
+
+/**
+ * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
+ * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>}} [opts]
+ */
+export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "", details = {} } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   const rule = `the same family can't review its own work (writer=${w}; profiles.mjs Review rule)`;
   if (pinned) {
     return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. Unpin, or pin another family.`;
   }
   const parts = waitingOn.length
-    ? waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}`)
+    ? waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`)
     : ["no other review family in the Review chain"];
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
   const hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
