@@ -60,6 +60,11 @@ export const DECISION_UNDO_MS = 5000;
 
 export type DecisionKind = "yesno" | "answer" | "offscreen" | "";
 
+export type DecisionAskedBy = {
+  squad: string;
+  lane: string;
+};
+
 export type DecisionItem = {
   id: string;
   source?: "log" | "label";
@@ -79,6 +84,8 @@ export type DecisionItem = {
   /** D3 Assistant pass may group near-duplicate asks under one card; optional. */
   sourceIds?: string[];
   groupSize?: number;
+  /** G1: distinct { squad, lane } pairs contributing to this card. */
+  askedBy?: DecisionAskedBy[];
   rawText?: string;
   /** C1: plain-text excerpt of the asker's defining message (max 1500 chars, \n kept). Render as plain text ONLY. */
   context?: string;
@@ -198,6 +205,45 @@ export function decisionOptionCount(item: Pick<DecisionItem, "lean" | "alts">): 
 /** The "not" button label: "None of these" with 2+ options, else "Not that". */
 export function notChoiceLabel(item: Pick<DecisionItem, "lean" | "alts">): string {
   return decisionOptionCount(item) >= 2 ? "None of these" : "Not that";
+}
+
+/** G3: "asked by N lanes" chip when G1 `askedBy` spans 2+ distinct (squad, lane) pairs, with the lane list in `title`. */
+export function formatAskedByChip(item: Pick<DecisionItem, "squad" | "askedBy">): { label: string; title: string; count: number } | null {
+  if (!Array.isArray(item.askedBy) || item.askedBy.length < 2) return null;
+  const unique: DecisionAskedBy[] = [];
+  const seen = new Set<string>();
+  for (const entry of item.askedBy) {
+    if (!entry || typeof entry !== "object") continue;
+    const squad = String(entry.squad ?? "").trim();
+    const normLane = String(entry.lane ?? "").trim().replace(/^@/, "");
+    const key = `${squad.toLowerCase()}\u0000${normLane.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ squad, lane: normLane });
+  }
+  if (unique.length < 2) return null;
+  const multiSquad = new Set(unique.map((u) => u.squad.toLowerCase()).filter(Boolean)).size > 1;
+  const fmtLane = (lane: string, squad: string) => {
+    const label = !lane || (squad && lane.toLowerCase() === squad.toLowerCase()) || lane.toLowerCase() === "hub" ? "Desk" : `@${lane}`;
+    return multiSquad && squad ? `${squad} › ${label}` : label;
+  };
+  return {
+    count: unique.length,
+    label: `asked by ${unique.length} lanes`,
+    title: unique.map((u) => fmtLane(u.lane, u.squad)).join(", "),
+  };
+}
+
+/** G3: Send button label ("Send 12 answers + note" when `note` is non-empty after trim). */
+export function formatSendButtonLabel(count: number, note = "", hiddenSuffix = ""): string {
+  const hasNote = note.trim().length > 0;
+  return `Send ${count} ${count === 1 ? "answer" : "answers"}${hasNote ? " + note" : ""}${hiddenSuffix}`;
+}
+
+/** G3: POST /__vibesquad/decisions/answer request body; carries `note` on every E3 chunk when non-empty. */
+export function buildAnswerRequestBody(batch: readonly AnswerPayloadItem[], note = ""): { answers: AnswerPayloadItem[]; note?: string } {
+  const trimmed = note.trim();
+  return trimmed ? { answers: [...batch], note: trimmed } : { answers: [...batch] };
 }
 
 const normalizeSourceCompare = (s: string | undefined): string =>
@@ -528,7 +574,7 @@ export function demoDecisionItems(now = Date.now()): DecisionItem[] {
   const m = (mins: number) => now - mins * 60_000;
   return [
     { id: "ny-00000000000000000001", source: "log", squad: "vibesquad", squadName: "VibeSquad", lane: "desk", askerId: "demo-desk-ld", asker: { id: "demo-desk-ld", title: "Desk · Lead 2", live: true }, ask: "Make Decision Desk the default Normal landing page?", decides: "Sets whether opening the app lands on Decision Desk or Project Overview", lean: "Yes, default landing + sidebar entry", alts: ["Sidebar entry only"], kind: "yesno", structured: true, ts: m(95) },
-    { id: "ny-00000000000000000002", source: "log", squad: "vibesquad", squadName: "VibeSquad", lane: "ade", askerId: "demo-ade-ld", asker: { id: "demo-ade-ld", title: "ADE · Lead 1", live: true }, ask: "Merge URL history cleanup into master now?", decides: "Ships U1+U2 Back/Forward fixes ahead of the next beta cut", lean: "Merge after green suite", alts: ["Hold for D4 bundle"], kind: "yesno", structured: true, ts: m(82) },
+    { id: "ny-00000000000000000002", source: "log", squad: "vibesquad", squadName: "VibeSquad", lane: "ade", askerId: "demo-ade-ld", asker: { id: "demo-ade-ld", title: "ADE · Lead 1", live: true }, ask: "Merge URL history cleanup into master now?", decides: "Ships U1+U2 Back/Forward fixes ahead of the next beta cut", lean: "Merge after green suite", alts: ["Hold for D4 bundle"], kind: "yesno", structured: true, sourceIds: ["ny-00000000000000000002", "ny-00000000000000000022", "ny-00000000000000000023"], groupSize: 3, askedBy: [{ squad: "vibesquad", lane: "ade" }, { squad: "vibesquad", lane: "desk" }, { squad: "vibesquad", lane: "bug" }], ts: m(82) },
     { id: "ny-00000000000000000003", source: "log", squad: "vibesquad", squadName: "VibeSquad", lane: "bug", askerId: "demo-bug-ld", asker: { id: "demo-bug-ld", title: "Bugs · Lead 1", live: true }, ask: "Which default timeout (ms) should idle worker health checks use?", decides: "Controls when quiet workers flip to stalled in the sidebar", lean: "", alts: [], kind: "answer", structured: true, ts: m(74) },
     { id: "ny-00000000000000000004", source: "log", squad: "vibesquad", squadName: "VibeSquad", lane: "release-desk", askerId: "demo-rel-ld", asker: { id: "demo-rel-ld", title: "Release · Lead 1", live: true }, ask: "Sign and publish v1.14.2 beta to the desktop updater", decides: "Pushes the signed installer to beta testers", lean: "", alts: [], kind: "offscreen", structured: true, ts: m(66) },
     { id: "ny-00000000000000000005", source: "log", squad: "efi", squadName: "Main Game Project", lane: "quests", askerId: "demo-q-ld", asker: { id: "demo-q-ld", title: "Quests · Lead 3", live: true }, ask: "Keep daily bounty resets at 00:00 UTC or align to server midnight?", decides: "Changes quest rollover timing for all players", lean: "Keep 00:00 UTC", alts: ["Align to server local midnight", "Rolling 24h per player"], kind: "yesno", structured: true, ts: m(58) },
@@ -770,7 +816,7 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
-async function dispatchAnswerBatch(batch: AnswerPayloadItem[]): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
+async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
@@ -779,7 +825,7 @@ async function dispatchAnswerBatch(batch: AnswerPayloadItem[]): Promise<{ ok: bo
   const res = await fetch("/__vibesquad/decisions/answer", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ answers: batch }),
+    body: JSON.stringify(buildAnswerRequestBody(batch, note)),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) return { ok: false, results: [], error: body?.error || `Answer request failed (${res.status})` };
@@ -801,6 +847,7 @@ export function nextNeedLookId(ids: readonly string[], lastId: string | null): s
 
 type PendingSend = {
   batch: AnswerPayloadItem[];
+  note: string;
   deadline: number;
   remainingSec: number;
 };
@@ -823,6 +870,8 @@ export function BoringDecisionDesk({
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const overrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
+  const [note, setNote] = useState("");
+  const trimmedNote = note.trim();
   const [logsByTeam, setLogsByTeam] = useState<Record<string, FeedEntry[]>>({});
   const [logRev, setLogRev] = useState(0);
   const [pending, setPending] = useState<PendingSend | null>(null);
@@ -946,6 +995,13 @@ export function BoringDecisionDesk({
     setStaged((cur) => applyReplyText(cur, id, text));
   };
 
+  const updateNote = (text: string) => {
+    if (pending || sending) return;
+    setBanner(null);
+    setBannerOpen(false);
+    setNote(text);
+  };
+
   const stageAllLeans = () => {
     if (pending || sending || unstagedLeanIds.length === 0) return;
     setBanner(null);
@@ -960,9 +1016,10 @@ export function BoringDecisionDesk({
     });
   };
 
-  const executeBatch = (toSend: AnswerPayloadItem[]) => runExclusive(sendingRef, () => executeBatchInner(toSend));
+  const executeBatch = (toSend: AnswerPayloadItem[], noteToSend = "") =>
+    runExclusive(sendingRef, () => executeBatchInner(toSend, noteToSend));
 
-  const executeBatchInner = async (toSend: AnswerPayloadItem[]) => {
+  const executeBatchInner = async (toSend: AnswerPayloadItem[], noteToSend = "") => {
     cancelPending();
     setSending(true);
     setProgress(toSend.length > ANSWER_CHUNK_SIZE ? { sent: 0, total: toSend.length } : null);
@@ -972,7 +1029,7 @@ export function BoringDecisionDesk({
     const itemsById = new Map(store.items.map((i) => [i.id, i]));
     const payloadById = new Map(toSend.map((b) => [b.id, b]));
     try {
-      const res = await sendAnswersInChunks(toSend, dispatchAnswerBatch, (sent, total) => setProgress({ sent, total }));
+      const res = await sendAnswersInChunks(toSend, (chunk) => dispatchAnswerBatch(chunk, noteToSend), (sent, total) => setProgress({ sent, total }));
       if (res.error && res.results.length === 0) {
         setBanner({ tone: "err", text: res.error });
         return;
@@ -980,9 +1037,11 @@ export function BoringDecisionDesk({
       const nextErrs: Record<string, string> = {};
       const succeeded = new Set<string>();
       const sentDetails: SentAnswerSummary[] = [];
+      let deliveredCount = 0;
       for (const r of res.results) {
         if (r.status === "delivered" || r.status === "dismissed" || r.already) succeeded.add(r.id);
         else nextErrs[r.id] = r.error || "Delivery failed";
+        if (r.status === "delivered") deliveredCount++;
         if (r.status === "delivered" || r.status === "dismissed") {
           const it = itemsById.get(r.id);
           const pay = payloadById.get(r.id);
@@ -1007,7 +1066,10 @@ export function BoringDecisionDesk({
       if (res.error) {
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
       } else if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
-      else setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` });
+      else {
+        setNote("");
+        setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
+      }
       await refreshDecisions();
       setLogRev((n) => n + 1);
     } finally {
@@ -1019,15 +1081,16 @@ export function BoringDecisionDesk({
   const startSend = () => {
     if (batch.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
     const toSend = [...batch];
+    const noteSnapshot = trimmedNote;
     const deadline = Date.now() + undoMs;
     setBanner(null);
-    setPending({ batch: toSend, deadline, remainingSec: Math.max(1, Math.ceil(undoMs / 1000)) });
+    setPending({ batch: toSend, note: noteSnapshot, deadline, remainingSec: Math.max(1, Math.ceil(undoMs / 1000)) });
     tickRef.current = setInterval(() => {
       const left = Math.max(0, deadline - Date.now());
       setPending((p) => (p ? { ...p, remainingSec: Math.max(1, Math.ceil(left / 1000)) } : null));
     }, 250);
     timerRef.current = setTimeout(() => {
-      void executeBatch(toSend);
+      void executeBatch(toSend, noteSnapshot);
     }, undoMs);
   };
 
@@ -1242,6 +1305,7 @@ export function BoringDecisionDesk({
                 const age = formatAge(item.ts, now);
                 const askerLabel = item.asker?.title ? cleanTitle(item.asker.title) : item.askerId || "";
                 const groupCount = item.groupSize && item.groupSize > 1 ? item.groupSize : Array.isArray(item.sourceIds) && item.sourceIds.length > 1 ? item.sourceIds.length : 0;
+                const askedByChip = formatAskedByChip(item);
                 const leanAlt = resolveLeanAlt(item);
                 const leanStaged = sel?.choice === "lean" || (leanAlt >= 0 && sel?.choice === `alt:${leanAlt}`);
                 const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
@@ -1263,6 +1327,11 @@ export function BoringDecisionDesk({
                       {item.inferred && (
                         <span className="boring-decision-inferred" data-testid={`boring-decision-inferred-${item.id}`} title="Structured fields inferred from free-text needs-you">
                           inferred
+                        </span>
+                      )}
+                      {askedByChip && (
+                        <span className="boring-decision-asked-by" data-testid={`boring-decision-asked-by-${item.id}`} title={askedByChip.title}>
+                          {askedByChip.label}
                         </span>
                       )}
                       {groupCount > 0 && (
@@ -1384,6 +1453,7 @@ export function BoringDecisionDesk({
             {offscreenItems.map((item) => {
               const sel = staged[item.id];
               const age = formatAge(item.ts, now);
+              const askedByChip = formatAskedByChip(item);
               return (
                 <div
                   key={item.id}
@@ -1395,6 +1465,11 @@ export function BoringDecisionDesk({
                       <span className="boring-decision-offscreen-squad">{item.squadName || item.squad}</span>
                       <span className="boring-decision-lane-pill">{item.lane ? `@${item.lane.replace(/^@/, "")}` : "Desk"}</span>
                       {item.inferred && <span className="boring-decision-inferred">inferred</span>}
+                      {askedByChip && (
+                        <span className="boring-decision-asked-by" data-testid={`boring-decision-asked-by-${item.id}`} title={askedByChip.title}>
+                          {askedByChip.label}
+                        </span>
+                      )}
                       {age && <span className="boring-decision-age">{age}</span>}
                     </div>
                     <div className="boring-decision-ask">{item.ask}</div>
@@ -1518,7 +1593,7 @@ export function BoringDecisionDesk({
         <div className="boring-decision-bar-status" role="status" aria-live="polite">
           {pending ? (
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
-              {`Sending ${pending.batch.length} ${pending.batch.length === 1 ? "answer" : "answers"} in ${pending.remainingSec}s…`}
+              {`Sending ${pending.batch.length} ${pending.batch.length === 1 ? "answer" : "answers"}${pending.note ? " + note" : ""} in ${pending.remainingSec}s…`}
             </span>
           ) : sending ? (
             <span className="boring-decision-bar-hint" data-testid="boring-decision-sending-msg">
@@ -1578,7 +1653,7 @@ export function BoringDecisionDesk({
               <button type="button" className="boring-decision-undo-btn" data-testid="boring-decision-undo-btn" onClick={cancelPending}>
                 Undo
               </button>
-              <button type="button" className="boring-decision-send-btn" data-testid="boring-decision-send-now-btn" onClick={() => void executeBatch(pending.batch)}>
+              <button type="button" className="boring-decision-send-btn" data-testid="boring-decision-send-now-btn" onClick={() => void executeBatch(pending.batch, pending.note)}>
                 Send now
               </button>
             </>
@@ -1600,6 +1675,17 @@ export function BoringDecisionDesk({
                   {`Use all leans (${unstagedLeanIds.length})`}
                 </button>
               )}
+              <input
+                type="text"
+                className={`boring-decision-note-input${trimmedNote ? " has-note" : ""}`}
+                data-testid="boring-decision-note-input"
+                aria-label="Note to all"
+                placeholder="Note to all…"
+                maxLength={2000}
+                disabled={sending}
+                value={note}
+                onChange={(e) => updateNote(e.target.value)}
+              />
               <button
                 type="button"
                 className="boring-decision-send-btn"
@@ -1612,7 +1698,7 @@ export function BoringDecisionDesk({
                   ? progress && progress.total > ANSWER_CHUNK_SIZE
                     ? `Sending ${progress.sent}/${progress.total}…`
                     : "Sending…"
-                  : `Send ${batch.length} ${batch.length === 1 ? "answer" : "answers"}${hiddenStagedLabel.suffix}`}
+                  : formatSendButtonLabel(batch.length, trimmedNote, hiddenStagedLabel.suffix)}
               </button>
             </>
           )}

@@ -205,16 +205,18 @@ test("POST batch: live asker gets the prompt, dead asker falls back to the lead,
   assert.deepEqual([res[lbl.id].status, res[lbl.id].target, res[lbl.id].via], ["delivered", "rn-corebuddy", "asker"]);
   assert.equal(res[b1.id].status, "dismissed");
   assert.equal(res[b1.id].target, undefined);
-  // Exactly 4 sends (dismiss sends nothing), each an owner turn through sendAgentPrompt.
-  assert.deepEqual(sends.map((s) => s.id).sort(), ["rn-artbuddy", "rn-corebuddy", "rn-uilead", "rn-uilead"]);
+  // G3: 3 sends (dismiss sends nothing; a1 + a2 both resolve to rn-uilead and bundle into 1 prompt), each an owner turn.
+  assert.deepEqual(sends.map((s) => s.id).sort(), ["rn-artbuddy", "rn-corebuddy", "rn-uilead"]);
   assert.ok(sends.every((s) => s.opts?.owner === true));
-  const p1 = sends.find((s) => s.text.includes(a1.id)).text;
-  assert.match(p1, /^\[Decision Desk\] you \(the owner\) answered a needs-you\./);
-  assert.match(p1, /^Owner's answer: Go with your lean: "merge"\.$/m);
-  assert.match(p1, /^decides: "U2 ships today"$/m);
-  const p2 = sends.find((s) => s.text.includes(a2.id)).text;
-  assert.match(p2, /the asker is no longer live/);
-  assert.match(p2, /--- BEGIN owner reply \(you\) ---\nUse \.env\.staging\n--- END owner reply ---/);
+  const pUi = sends.find((s) => s.id === "rn-uilead").text;
+  assert.match(pUi, /^\[Decision Desk\] you \(the owner\) answered 2 needs-you\./);
+  assert.ok(pUi.includes(`Decision ${a1.id}`) && pUi.includes(`Decision ${a2.id}`), "bundled prompt lists both decision ids");
+  assert.match(pUi, /^Owner's answer: Go with your lean: "merge"\.$/m);
+  assert.match(pUi, /^decides: "U2 ships today"$/m);
+  assert.match(pUi, /the asker is no longer live/);
+  assert.match(pUi, /--- BEGIN owner reply \(you\) ---\nUse \.env\.staging\n--- END owner reply ---/);
+  const pArt = sends.find((s) => s.id === "rn-artbuddy").text;
+  assert.match(pArt, /^\[Decision Desk\] you \(the owner\) answered a needs-you\./);
   // The label is cleared on the asker.
   assert.deepEqual(labelWrites.map((w) => [w.id, w.patch.labels["needs-you"]]), [["rn-corebuddy", "cleared"]]);
   // One `you` entry per answer (dismiss included), each refs its decision, in the item's own Squad log.
