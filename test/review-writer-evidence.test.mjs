@@ -1079,3 +1079,181 @@ test(
     assert.deepEqual(again.families, ["claude", "gemini"]);
   }),
 );
+
+// ---- idea-1782 BRG hub-b4b3 (probe rn-2a10c572eb22 case 1): once main merged the branch, the fork point moved up to the review
+// base, so the branch's earlier own commits sit below it and were never loaded: their runs had no own commit and every may-write
+// call they ever made counted. The branch reflog (refs/heads/<b>) plus the run's worktree HEAD reflog give them back, ONLY as
+// own-commit times (inScope:false): they never scope a commit in, never count as unexplained.
+
+/** Temp repo: main checkout at dir/main, the unit branch in a linked worktree dir/wt/worktrees/UNIT (the runs' cwd). */
+function withUnitWorktree(fn) {
+  return async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vs-rw-rl-"));
+    const main = join(dir, "main");
+    const wt = join(dir, "wt", "worktrees", UNIT);
+    mkdirSync(main, { recursive: true });
+    try {
+      git(main, ["init", "-q"]);
+      commitFile(main, "root.txt", T0 - 60 * MIN);
+      git(main, ["worktree", "add", "-q", "-b", UNIT, wt, "master"], T0);
+      const home = join(dir, "runner");
+      mkdirSync(join(home, "agents"), { recursive: true });
+      const write = (id, lines) => writeFileSync(join(home, "agents", `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n"));
+      /** A finished run in `cwd`: created at start, an in-worktree Edit at each of `edits`, last event at end. */
+      const runLog = (id, cwd, start, end, edits = []) =>
+        write(id, [
+          { ts: start, type: "created", cwd },
+          ...edits.map((ts) => ({ ts, type: "tool", phase: "call", name: "Edit", input: { file_path: `${cwd}/x.txt` } })),
+          { ts: end, type: "turn_done" },
+        ]);
+      await fn({ dir, main, wt, home, runLog });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
+
+/** hub-b4b3 shape: Gemini commits w1 on the branch, main merges it, Claude commits c1 on top; review base = w1 (= fork point). */
+function hubB4b3({ main, wt, runLog }) {
+  runLog("rn-gemini1", wt, T0 + MIN, T0 + 10 * MIN, [T0 + 2 * MIN, T0 + 5 * MIN]); // edits, then commits them; nothing after
+  const w1 = commitFile(wt, "gemini.txt", T0 + 8 * MIN);
+  git(main, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 15 * MIN); // main merged the branch: fork point = w1
+  runLog("rn-claude1", wt, T0 + 20 * MIN, T0 + 30 * MIN, [T0 + 22 * MIN]);
+  const c1 = commitFile(wt, "claude.txt", T0 + 25 * MIN);
+  const agents = [{ ...CLAUDE, cwd: wt }, { ...GEMINI, cwd: wt, status: "closed" }];
+  return { w1, c1, agents };
+}
+
+test(
+  "idea-1782 hub-b4b3: a run whose own commit sits below the fork point (main merged the branch) is dropped when it made no may-write call after it",
+  withUnitWorktree(async (ctx) => {
+    const { wt, home } = ctx;
+    const { w1, c1, agents } = hubB4b3(ctx);
+    const labels = { reviewRange: w1 };
+    const evidence = ({ branch, base, runs }) => loadWriterEvidence({ cwd: wt, branch, base, runs, home });
+    const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home });
+    assert.equal(ev.range, true);
+    assert.deepEqual(ev.commits.filter((c) => c.inScope).map((c) => c.sha), [c1], "the scope is unchanged: c1 only");
+    const own = ev.commits.find((c) => c.sha === w1);
+    assert.ok(own, "w1 comes back from the branch reflog");
+    assert.equal(own.inScope, false);
+    assert.deepEqual(own.cwds, [wt]);
+    const got = await resolveWriterFamilies({ labels, cwd: wt, agents, evidence });
+    assert.deepEqual(core(got), { families: ["claude"], source: "branch", branch: UNIT, scope: "range" });
+    // The same Gemini run with one more edit after its own commit: edits left for Claude to commit, still a writer.
+    runLogAfter(ctx, T0 + 9 * MIN);
+    const again = await resolveWriterFamilies({ labels, cwd: wt, agents, evidence });
+    assert.deepEqual(again.families, ["claude", "gemini"]);
+  }),
+);
+function runLogAfter({ wt, runLog }, ts) {
+  runLog("rn-gemini1", wt, T0 + MIN, T0 + 10 * MIN, [T0 + 2 * MIN, T0 + 5 * MIN, ts]);
+}
+
+test(
+  "idea-1782 reflog: no branch reflog (or a git that cannot read it) = today's result; a truncated reflog read never fails",
+  withUnitWorktree(async (ctx) => {
+    const { main, wt, home } = ctx;
+    const { w1, c1, agents } = hubB4b3(ctx);
+    const labels = { reviewRange: w1 };
+    const realGit = async (cwd, args) => {
+      try { return git(cwd, args); } catch { return null; }
+    };
+    // Reflog reads fail (or are empty): only fork..tip, exactly as before the fix.
+    for (const reflog of [null, ""]) {
+      const stub = async (cwd, args) => (args.includes("-g") ? reflog : realGit(cwd, args));
+      const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home, git: stub });
+      assert.deepEqual(ev.commits.map((c) => [c.sha, c.inScope]), [[c1, true]], JSON.stringify(reflog));
+      const got = await resolveWriterFamilies({ labels, cwd: wt, agents, evidence: ({ branch, base, runs }) => loadWriterEvidence({ cwd: wt, branch, base, runs, home, git: stub }) });
+      assert.deepEqual(got.families, ["claude", "gemini"]);
+    }
+    // A reflog read returning more lines than the cap: the extras are ignored, the read still succeeds.
+    const junk = Array.from({ length: MAX_BRANCH_COMMITS + 5 }, (_, i) => `${(i + 1).toString(16).padStart(40, "0")}\x1fx@{1}\x1fcommit: j\x1f1\x1f1\x1f`).join("\n");
+    const flood = async (cwd, args) => (args.includes("-g") ? junk : realGit(cwd, args));
+    const flooded = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home, git: flood });
+    assert.deepEqual(flooded.commits.map((c) => [c.sha, c.inScope]), [[c1, true]]);
+    // The branch reflog really gone (expired): today's result.
+    git(main, ["reflog", "expire", "--expire=all", "--all"]);
+    git(wt, ["reflog", "expire", "--expire=all", "--all"]);
+    const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home });
+    assert.deepEqual(ev.commits.map((c) => [c.sha, c.inScope]), [[c1, true]]);
+    const got = await resolveWriterFamilies({ labels, cwd: wt, agents, evidence: ({ branch, base, runs }) => loadWriterEvidence({ cwd: wt, branch, base, runs, home }) });
+    assert.deepEqual(got.families, ["claude", "gemini"]);
+  }),
+);
+
+test(
+  "idea-1782 reflog: run A's reflog commit never gives run B a last own commit (outside B's lifetime, or B in another worktree)",
+  withUnitWorktree(async (ctx) => {
+    const { dir, main, wt, home, runLog } = ctx;
+    const { w1, agents } = hubB4b3(ctx);
+    // B1: same worktree, edits at +3 min, ended at +6 min (before w1 at +8): w1 is not its commit.
+    runLog("rn-gemini2", wt, T0 + 3 * MIN, T0 + 6 * MIN, [T0 + 3 * MIN]);
+    // B2: another worktree of the same repo, labelled with the branch, alive over w1 with an edit before it.
+    const other = join(dir, "wt", "worktrees", "other-unit");
+    git(main, ["worktree", "add", "-q", "-b", "other-unit", other, "master"], T0 - MIN);
+    runLog("rn-gemini3", other, T0 + 4 * MIN, T0 + 12 * MIN, [T0 + 4 * MIN]);
+    const b1 = { ...GEMINI, id: "rn-gemini2", cwd: wt, status: "closed" };
+    const b2 = { ...GEMINI, id: "rn-gemini3", cwd: other, status: "closed", labels: { ...GEMINI.labels, branch: UNIT } };
+    const all = [...agents, b1, b2];
+    const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: all, home });
+    assert.deepEqual(ev.commits.find((c) => c.sha === w1)?.cwds, [wt], "w1 was made in the unit worktree only");
+    assert.deepEqual(ids(writerRunsByEvidence(all, ev)), ["rn-claude1", "rn-gemini2", "rn-gemini3"]);
+  }),
+);
+
+test(
+  "idea-1782 reflog: mainline commits (made in another worktree, fast-forwarded or committed there on the branch) are never credited",
+  withUnitWorktree(async (ctx) => {
+    const { main, wt, home, runLog } = ctx;
+    const { w1, agents } = hubB4b3(ctx);
+    // A Gemini run in the unit worktree, alive while the lead commits m1 on master in the main checkout, with an edit before it.
+    runLog("rn-gemini4", wt, T0 + 31 * MIN, T0 + 40 * MIN, [T0 + 32 * MIN]);
+    const m1 = commitFile(main, "lead.txt", T0 + 34 * MIN);
+    // A commit made on the branch while it was checked out in the MAIN checkout (another worktree), during gemini4's lifetime.
+    git(wt, ["checkout", "-q", "--detach"]);
+    git(main, ["checkout", "-q", UNIT]);
+    const away = commitFile(main, "away.txt", T0 + 36 * MIN);
+    git(main, ["checkout", "-q", "master"]);
+    git(wt, ["checkout", "-q", UNIT]);
+    // The lead merges the branch on main; the unit worktree fast-forwards to it 1 s later (a move within the skew, not a commit).
+    git(main, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 38 * MIN);
+    const m2 = git(main, ["rev-parse", "HEAD"]);
+    git(wt, ["merge", "-q", "--ff-only", "master"], T0 + 38 * MIN + 1000);
+    const c2 = commitFile(wt, "claude2.txt", T0 + 50 * MIN);
+    runLog("rn-claude2", wt, T0 + 45 * MIN, T0 + 55 * MIN, [T0 + 46 * MIN]);
+    const g4 = { ...GEMINI, id: "rn-gemini4", cwd: wt, status: "closed" };
+    const c2run = { ...CLAUDE, id: "rn-claude2", cwd: wt };
+    const all = [...agents, g4, c2run];
+    const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: all, home });
+    assert.ok(ev);
+    assert.deepEqual(ev.commits.filter((c) => c.inScope).map((c) => c.sha), [c2], "m1, away and m2 are all below the fork point");
+    // Own-commit entries: w1 and c1 only (c1 is a pre-fork own commit too now); never m1 (mainline), m2 (a fast-forward) or
+    // away (made on the branch, but in the main checkout).
+    const own = ev.commits.filter((c) => !c.inScope);
+    for (const sha of [m1, m2, away]) assert.ok(!own.some((c) => c.sha === sha), sha);
+    assert.ok(own.some((c) => c.sha === w1));
+    const r = writerRunsByEvidence(all, ev);
+    assert.ok(ids(r).includes("rn-gemini4"), "gemini4's edit before m1 / away still counts");
+  }),
+);
+
+test("idea-1782 reflog: own-commit entries (inScope:false + cwds) only set a run's last own commit, in its own worktree", () => {
+  const WT2 = `/home/u/.vibesquad/worktrees/VibeSquad/other`;
+  const activity = { "rn-claude1": act(T0 + 20 * MIN, T0 + 35 * MIN, []), "rn-gemini1": act(T0, T0 + 10 * MIN, [T0 + 2 * MIN]) };
+  const own = commit("w1", T0 + 8 * MIN, { inScope: false, cwds: [CWD] });
+  const base = [commit("c1", T0 + 30 * MIN)];
+  const gem = { ...GEMINI, status: "closed" };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits: base, activity })), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits: [...base, own], activity })), ["rn-claude1"]);
+  // Made in another worktree: not this run's commit.
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits: [...base, { ...own, cwds: [WT2] }], activity })), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits: [...base, { ...own, cwds: [] }], activity })), ["rn-claude1", "rn-gemini1"]);
+  // Never scope: an own-commit entry alone is no in-scope commit (fallback), and one in no lifetime is not unexplained.
+  const alone = writerRunsByEvidence([CLAUDE, gem], { commits: [own], activity });
+  assert.equal(alone.fallback, true);
+  assert.equal(alone.unexplained, undefined);
+  const stray = writerRunsByEvidence([CLAUDE, gem], { commits: [...base, commit("x", T0 + 90 * MIN, { inScope: false, cwds: [CWD] })], activity });
+  assert.equal(stray.fallback, false);
+  assert.equal(stray.unexplained, undefined);
+});

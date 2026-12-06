@@ -532,6 +532,8 @@ const isoMs = (v) => {
 /**
  * Which candidate runs wrote the scope, per the rule above. `evidence` = { commits, activity }:
  *   commits:  [{ sha, authorMs, commitMs, merge, inScope }] for the whole branch (fork point..tip), newest first or any order;
+ *             plus (idea-1782) inScope:false entries with `cwds` (pre-fork own commits from the reflogs): they only set the last
+ *             own commit of a run whose cwd is listed, never scope a commit in and never count as unexplained;
  *   activity: { [runId]: { startMs, endMs, writeMs } | null } from runActivityFromLog.
  * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts), plus
  * `unexplained: true` when an in-scope commit falls in no candidate's lifetime (a lead's commit, a cherry-pick, a run past
@@ -553,6 +555,9 @@ export function writerRunsByEvidence(runs, evidence) {
   const hits = (c, i) => {
     const w = windows[i];
     if (!w) return [];
+    // idea-1782: a reflog own-commit entry (review-writer-evidence.mjs reflogOwnCommits) is only a run's own when it was made
+    // in that run's worktree: `cwds` lists the run cwds whose HEAD reflog made it.
+    if (Array.isArray(c.cwds) && !c.cwds.includes(clean(list[i]?.cwd))) return [];
     return [c.authorMs, c.commitMs].filter((t) => Number.isFinite(t) && t >= w[0] && t <= w[1]);
   };
   // rn-3420d9683a8e H1: a scope with no own commit (an empty range, only merges) explains no run's work; judging by

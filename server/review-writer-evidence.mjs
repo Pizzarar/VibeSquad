@@ -78,12 +78,81 @@ async function sameRepoAsRuns(cwd, runs, git) {
 }
 
 /**
- * Evidence for one branch: { commits, activity, range, tip } or null (tip = the branch tip sha, idea-1798 spot-check).
+ * Reflog subjects of a ref move that MADE a new commit on that ref, in the worktree that had it checked out. Fast-forwards,
+ * resets, `branch: Created from`, pulls and rebases only point the ref at an existing commit (maybe a mainline one): never.
+ */
+const OWN_COMMIT_SUBJECT_RE = /^(?:commit(?: \((?:amend|initial|merge)\))?: |cherry-pick: |revert: |merge [^:]*: Merge made by )/;
+/** A commit made at a ref move has (to the second) the move's time; more apart = not made there (or a rewritten date). */
+const REFLOG_COMMIT_SKEW_MS = 60 * 1000;
+
+/** Own-commit entries of a reflog (`git log -g`, newest first, capped): sha -> { commitMs, merge }. null when unreadable. */
+async function readOwnReflog(cwd, ref, git) {
+  const out = await git(cwd, ["log", "-g", "--date=unix", "--format=%H%x1f%gd%x1f%ct%x1f%P%x1f%gs", `--max-count=${MAX_BRANCH_COMMITS}`, ref]);
+  if (out === null) return null;
+  const own = new Map();
+  for (const line of out.split("\n").slice(0, MAX_BRANCH_COMMITS)) {
+    const [sha, gd = "", ct = "", parents = "", ...rest] = line.trim().split("\x1f");
+    if (!/^[0-9a-f]{40,64}$/.test(sha ?? "") || own.has(sha)) continue;
+    const moved = /@\{(\d+)\}$/.exec(gd);
+    const commitMs = /^\d+$/.test(ct) ? Number(ct) * 1000 : NaN;
+    if (!moved || !Number.isFinite(commitMs) || !OWN_COMMIT_SUBJECT_RE.test(rest.join("\x1f"))) continue;
+    if (Math.abs(Number(moved[1]) * 1000 - commitMs) > REFLOG_COMMIT_SKEW_MS) continue;
+    own.set(sha, { commitMs, merge: parents.trim().split(/\s+/).length > 1 });
+  }
+  return own;
+}
+
+/**
+ * idea-1782: the branch's own commits that `fork..tip` no longer reaches, as own-commit-time-only entries
+ * { sha, authorMs, commitMs, merge, inScope: false, cwds }. A commit is kept only when
+ *   - `refs/heads/<branch>`'s reflog shows it MADE on the branch (OWN_COMMIT_SUBJECT_RE, its commit time = the move's time),
+ *   - the HEAD reflog of a candidate run's worktree shows it made THERE (cwds = those runs' cwds, as given): a commit made on
+ *     the branch from another worktree, or a mainline commit, is credited to no run,
+ *   - it is an ancestor of the tip (among its MAX_BRANCH_COMMITS newest) and not already loaded.
+ * authorMs = commitMs: an author date survives amends and cherry-picks, so only the time the commit was made here counts.
+ * Anything unreadable or truncated drops entries, never fails: fewer own commits only make more may-write calls count.
+ */
+async function reflogOwnCommits({ cwd, branch, tip, runs, loaded, git }) {
+  const onBranch = await readOwnReflog(cwd, `refs/heads/${branch}`, git);
+  if (!onBranch?.size) return [];
+  const cand = new Map(); // sha -> { commitMs, merge, cwds }
+  const byDir = new Map(); // resolved run cwd -> raw run cwds (writerRunsByEvidence matches the run's own cwd string)
+  for (const a of runs) {
+    const raw = typeof a?.cwd === "string" ? a.cwd.trim() : "";
+    if (!raw) continue;
+    const dir = path.resolve(raw);
+    if (!byDir.has(dir)) byDir.set(dir, []);
+    if (!byDir.get(dir).includes(raw)) byDir.get(dir).push(raw);
+  }
+  for (const [dir, raws] of byDir) {
+    const here = await readOwnReflog(dir, "HEAD", git);
+    if (!here) continue;
+    for (const [sha, c] of onBranch) {
+      if (loaded.has(sha) || here.get(sha)?.commitMs !== c.commitMs) continue;
+      if (!cand.has(sha)) cand.set(sha, { ...c, cwds: [] });
+      for (const r of raws) if (!cand.get(sha).cwds.includes(r)) cand.get(sha).cwds.push(r);
+    }
+  }
+  if (!cand.size) return [];
+  const anc = await git(cwd, ["rev-list", `--max-count=${MAX_BRANCH_COMMITS}`, tip]);
+  if (anc === null) return [];
+  const ancestors = new Set(anc.split("\n").map((s) => s.trim()).filter(Boolean));
+  const out = [];
+  for (const [sha, c] of cand) {
+    if (ancestors.has(sha)) out.push({ sha, authorMs: c.commitMs, commitMs: c.commitMs, merge: c.merge, inScope: false, cwds: c.cwds });
+  }
+  return out;
+}
+
+/**
+ * Evidence for one branch:{ commits, activity, range, tip } or null (tip = the branch tip sha, idea-1798 spot-check).
  *   commits: the branch's own line fork-point..tip (--first-parent) as { sha, authorMs, commitMs, merge, inScope }; inScope =
  *            in base..tip when `base` is an ancestor of the tip (range = true), else every commit (range = false). The range
  *            end is always the tip. Commits a merge brings in (a back-merged mainline, another unit) are left out: their
  *            times overlap other worktrees' runs and would be mis-attributed. Leaving a commit out only lowers a run's last
  *            own commit time, so more of its may-write calls count (its own `git commit` call is one): never fewer writers.
+ *            idea-1782: plus reflogOwnCommits' entries (inScope:false, `cwds`): own commits the fork point no longer reaches
+ *            (main merged the branch), only ever a run's last own commit time.
  *   activity: runId -> runActivityFromLog(...) | null.
  * @param {{cwd: string, branch: string, base?: string, runs: any[], git?: (cwd: string, args: string[]) => Promise<string|null>, home?: string}} opts
  */
@@ -160,6 +229,11 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
       }
     }
   }
+  // idea-1782 (BRG hub-b4b3, probe rn-2a10c572eb22): once main has merged the branch, the fork point is the review base and
+  // the branch's earlier own commits sit below it. Their runs then had no own commit and every may-write call they ever made
+  // counted. Give those commits back from the reflogs, ONLY as own-commit times (inScope:false + cwds): never in scope, never
+  // unexplained, never a change to `range`. A missing / unreadable reflog adds nothing (the pre-fix result).
+  if (commits.length) commits.push(...(await reflogOwnCommits({ cwd, branch: b, tip, runs, loaded: new Set(commits.map((c) => c.sha)), git })));
   const activity = {};
   for (const a of runs) {
     const id = String(a?.id ?? "");
