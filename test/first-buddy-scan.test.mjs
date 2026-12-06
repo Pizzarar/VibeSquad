@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -38,12 +38,11 @@ test("fresh pin brief is detected; recorded decisions or hub/restart are not fir
   assert.equal(isFirstBuddyBoot({ summaryContent: fresh, isHub: true }), false);
 });
 
-test("scan includes request, SPEC/TASKS, inbox cards, paths and commits; missing files are ok", () => {
+test("scan includes request, SPEC/TASKS and inbox cards; missing files are ok", () => {
   const dir = repo();
   try {
     const bare = buildFirstBuddyScan({ summaryContent: fresh, laneId: "pay", cwd: dir, inboxCards: [] });
     assert.match(bare, /Rework payment flow/);
-    assert.match(bare, /server\/payment-flow\.mjs/);
     assert.doesNotMatch(bare, /SPEC\.md/);
     mkdirSync(join(dir, "docs", "lanes", "pay"), { recursive: true });
     writeFileSync(join(dir, "docs", "lanes", "pay", "SPEC.md"), "# Pay spec\n");
@@ -71,23 +70,39 @@ test("scan inbox filter uses real statuses and the Squad", () => {
     mk("b1", "archived"), mk("b2", "handed-off"), mk("b3", "rejected"),
     mk("c1", "parked", { teamId: "other-squad" }), mk("c2", "parked", { teamId: "mine" }),
   ];
-  const out = buildFirstBuddyScan({ summaryContent: fresh, laneId: "pay", teamId: "mine", cwd: ".", inboxCards: cards, runGit: () => "" });
+  const out = buildFirstBuddyScan({ summaryContent: fresh, laneId: "pay", teamId: "mine", cwd: ".", inboxCards: cards });
   for (const id of ["a1", "a2", "a3", "c2"]) assert.match(out, new RegExp(`- ${id}:`));
   for (const id of ["b1", "b2", "b3", "c1"]) assert.doesNotMatch(out, new RegExp(`- ${id}:`));
 });
 
 test("scan is empty when there is no idea and nothing else to ground on", () => {
   const empty = newPinBrief("pay", "Pay", "");
-  assert.equal(buildFirstBuddyScan({ summaryContent: empty, laneId: "pay", cwd: ".", inboxCards: [], runGit: () => "" }), "");
+  assert.equal(buildFirstBuddyScan({ summaryContent: empty, laneId: "pay", cwd: ".", inboxCards: [] }), "");
 });
 
-test("scan lists recent commits that match the request words (injected git runner)", () => {
-  const runGit = (_cwd, args) => (args[0] === "ls-files" ? "server/brainstorm.mjs\nREADME.md\n" : "abc1234 fix brainstorm restart\ndef5678 unrelated\n");
-  const out = buildFirstBuddyScan({ summaryContent: newPinBrief("b", "B", "brainstorm restart"), laneId: "b", cwd: ".", inboxCards: [], runGit });
-  assert.match(out, /Recent commits on the same words:\n- abc1234 fix brainstorm restart/);
-  assert.doesNotMatch(out, /def5678/);
-  assert.match(out, /- server\/brainstorm\.mjs/);
-  assert.doesNotMatch(out, /README/);
+test("scan has no paths or commits section and makes no git call", () => {
+  const dir = repo();
+  try {
+    const brief = newPinBrief("p", "P", "payment flow build stamp restart merge");
+    // A git shim first on PATH records any invocation.
+    const shim = join(dir, "shim");
+    mkdirSync(shim);
+    writeFileSync(join(shim, "git"), `#!/bin/sh\ntouch "${dir}/git-called"\n`);
+    chmodSync(join(shim, "git"), 0o755);
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${shim}:${oldPath}`;
+    let out;
+    try {
+      out = buildFirstBuddyScan({ summaryContent: brief, laneId: "p", cwd: dir, inboxCards: [] });
+    } finally {
+      process.env.PATH = oldPath;
+    }
+    assert.equal(existsSync(join(dir, "git-called")), false);
+    assert.match(out, /payment flow build stamp/);
+    assert.doesNotMatch(out, /Repo paths|Recent commits|git ls-files|payment-flow\.mjs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("scan is capped to the budget and defanged", () => {

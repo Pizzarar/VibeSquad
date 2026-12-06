@@ -1,15 +1,12 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BOOT_CONTEXT_BUDGET } from "./boot-roster.mjs";
 import { isOpenInboxCard, readInboxCards } from "./inbox.mjs";
-import { ideaWords, isFreshPinBrief, openIdeaOfBrief } from "./pin-ideas.mjs";
+import { isFreshPinBrief, openIdeaOfBrief } from "./pin-ideas.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 
 /** The scan may use at most this share of BOOT_CONTEXT_BUDGET beyond the brief itself. */
 export const FIRST_SCAN_BUDGET = BOOT_CONTEXT_BUDGET;
-const MAX_PATHS = 15;
-const MAX_COMMITS = 5;
 const MAX_CARDS = 8;
 const FILE_CAP = 1200;
 
@@ -19,14 +16,6 @@ function readIfPresent(path, cap) {
   try {
     if (!existsSync(path)) return "";
     return clip(readFileSync(path, "utf8").trim(), cap);
-  } catch {
-    return "";
-  }
-}
-
-function git(cwd, args) {
-  try {
-    return execFileSync("git", args, { cwd, encoding: "utf8", timeout: 4000, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
   } catch {
     return "";
   }
@@ -63,11 +52,10 @@ export function shouldFirstBuddyScan({ reason = "", agentId = "", liveForBoot = 
  * Bounded, read-only, no-network lane scan for a fresh lane's first Buddy. Returns "" when nothing useful is found.
  * `inboxCards` / `baseHome` let callers and tests inject the inbox. Never throws.
  */
-export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, teamId = "", creator = "", budget = FIRST_SCAN_BUDGET, inboxCards, baseHome, runGit = git } = {}) {
+export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, teamId = "", creator = "", budget = FIRST_SCAN_BUDGET, inboxCards, baseHome } = {}) {
   try {
     const idea = openIdeaOfBrief(summaryContent);
-    const words = [...new Set(ideaWords(idea))].filter((w) => w.length >= 3).slice(0, 8);
-    const root = cwd || rootDir || ".";
+        const root = cwd || rootDir || ".";
     const parts = [];
 
     parts.push(`Creating request${creator ? ` (from ${clip(creator, 60)})` : ""}, verbatim:\n${idea || "(none)"}`);
@@ -92,15 +80,6 @@ export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, team
       .slice(0, MAX_CARDS)
       .map((c) => `- ${c.id ?? "?"}: ${clip(c.title ?? c.text ?? "", 140)}`);
     if (open.length) parts.push(`Open inbox cards for this lane:\n${open.join("\n")}`);
-
-    if (words.length) {
-      const files = runGit(root, ["ls-files"]).split("\n").filter(Boolean);
-      const paths = files.filter((f) => words.some((w) => f.toLowerCase().includes(w))).slice(0, MAX_PATHS);
-      if (paths.length) parts.push(`Repo paths matching the request (git ls-files):\n${paths.map((p) => `- ${p}`).join("\n")}`);
-      const log = runGit(root, ["log", "-300", "--format=%h %s"]).split("\n").filter(Boolean);
-      const commits = log.filter((l) => words.some((w) => l.toLowerCase().includes(w))).slice(0, MAX_COMMITS);
-      if (commits.length) parts.push(`Recent commits on the same words:\n${commits.map((c) => `- ${clip(c, 140)}`).join("\n")}`);
-    }
 
     if (!idea && parts.length <= 1) return ""; // nothing to ground on: no scan, no 3-unit tail
     const head = "Lane scan (read-only, built at boot; no network):";
