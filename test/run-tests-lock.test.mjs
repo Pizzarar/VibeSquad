@@ -525,7 +525,7 @@ test("run-tests.mjs: runs .test.ts files with hermetic preload and summary repor
   const tsFail = path.join(dir, "fail.test.ts");
   writeFileSync(
     tsPass,
-    'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("ts ok", () => { const label: string = process.env.VS_AGENT_ID ?? "scrubbed"; assert.equal(label, "scrubbed"); });\n',
+    'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("ts ok", () => { const label: string = process.env["VS_" + "AGENT_ID"] ?? "scrubbed"; assert.equal(label, "scrubbed"); });\n',
   );
   writeFileSync(
     tsFail,
