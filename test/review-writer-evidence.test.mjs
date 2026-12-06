@@ -264,6 +264,27 @@ test("shellMayWrite: writes, unknown programs, substitutions, heredocs and unbal
   }
 });
 
+test("rn-3420d9683a8e H3: process substitution, `..` in a scratch redirect and a bare `<` may write", () => {
+  for (const cmd of [
+    "cat <(rm -rf src)",
+    "diff <(git show HEAD:a) <(touch b)",
+    "cat < <(rm x)",
+    "tee >(cat) < a",
+    "echo x >(rm y)",
+    "echo x > /tmp/../home/u/.vibesquad/worktrees/VibeSquad/unit/file.js",
+    "echo x > /tmp/..",
+    "echo x >> ~/.cache/../projects/x/a.ts",
+    "echo x > $HOME/.cache/sb/../../projects/a",
+    "echo x > /home/u/.cache/..",
+    "cat < ; rm x",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of ["echo x > /tmp/a..b.txt", "echo x > ~/.cache/sb-x/..x", "cat < in.txt | wc -l"]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });

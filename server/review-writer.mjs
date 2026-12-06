@@ -210,6 +210,8 @@ const VS_READ_ONLY = new Set([
   "cap", "usage", "lessons", "handoff-show", "version", "--version",
 ]);
 const SAFE_REDIRECT_RE = /^(?:\/dev\/(?:null|stdout|stderr)|&\d*-?|\/tmp\/\S*|~\/\.cache\/\S*|\$HOME\/\.cache\/\S*|\$\{HOME\}\/\.cache\/\S*|\/home\/[^/\s]+\/\.cache\/\S*)$/;
+/** A `..` path segment: `/tmp/../<worktree>/f` climbs out of a scratch dir (rn-3420d9683a8e H3). */
+const DOTDOT_SEGMENT_RE = /(?:^|\/)\.\.(?:\/|$)/;
 const PY_WRITE_RE = /\bopen\s*\(|\bwrite|\bos\b|shutil|subprocess|pathlib|\bPath\s*\(|\bexec\b|\beval\b|__import__|system|remove|unlink|rename|mkdir|rmdir|chmod|import\s+\*/;
 
 /** Split a shell command into words and operators, keeping quoted text (with its quotes stripped) as one word. */
@@ -243,6 +245,8 @@ function shellWords(cmd) {
     if (c === "`") return null;
     if (c === "$" && cmd[i + 1] === "(") return null; // $(...) / $((...)): fail closed
     if (c === "<" && cmd[i + 1] === "<") return null; // heredoc: its body is often a file write
+    // rn-3420d9683a8e H3: process substitution <(...) / >(...) runs a command the outer one would hide: fail closed.
+    if ((c === "<" || c === ">") && cmd[i + 1] === "(") return null;
     if (/\s/.test(c) && c !== "\n") { push(); continue; }
     if (c === "\n" || c === ";" || c === "(" || c === ")") { push(); toks.push({ op: ";" }); continue; }
     if (c === "&" && cmd[i + 1] === "&") { push(); toks.push({ op: ";" }); i++; continue; }
@@ -352,11 +356,15 @@ export function shellMayWrite(command) {
     const t = toks[k];
     if (t.redir) {
       const target = toks[k + 1]?.w;
-      if (target === undefined || !SAFE_REDIRECT_RE.test(target)) return true;
+      if (target === undefined || !SAFE_REDIRECT_RE.test(target) || DOTDOT_SEGMENT_RE.test(target)) return true;
       k++;
       continue;
     }
-    if (t.op === "<") { k++; continue; } // input redirect: its file operand is read
+    if (t.op === "<") {
+      if (toks[k + 1]?.w === undefined) return true; // `<` with no file operand: cannot tell
+      k++; // input redirect: its file operand is read
+      continue;
+    }
     if (t.op) {
       if (segmentMayWrite(words)) return true;
       words = [];
