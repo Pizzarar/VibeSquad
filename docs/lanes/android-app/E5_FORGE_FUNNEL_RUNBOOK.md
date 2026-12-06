@@ -110,7 +110,16 @@ tailscale funnel status
 Expect `https://<forge>.ts.net` listed with "Funnel on" proxying to `http://127.0.0.1:4185`. (Funnel only offers ports 443, 8443, 10000; the default 443 is what you want.)
 3. From any network (a phone on mobile data is fine): `curl -I https://<forge>.ts.net/` returns the same headers as step 5.
 
-**Check that Funnel sends `X-Forwarded-For`.** The relay limits each visitor address (default 8 concurrent connections and 30 new connections per minute per address). If Funnel did not pass the visitor address, every visitor would look like `127.0.0.1` and share one limit. Test: from a phone on mobile data, open `https://<forge>.ts.net/pair` a few times, then look at `journalctl --user -u vs-relay` and `ss -tn state established '( sport = :4185 )'`. A simpler test is to hit it 31 times from one outside address within a minute and from a second address once: the 31st should be refused (HTTP 429 on the WebSocket upgrade) while the second address still works. If a second address is refused too, Funnel is not sending the header. In that case: stop (step "Off" below), and tell the lane lead — do not raise the limits. The relay still works, but one noisy visitor can lock out everyone.
+**Check that Funnel sends `X-Forwarded-For`.** The relay limits each visitor address (default 8 concurrent connections and 30 new WebSocket upgrades per minute per address). Plain HTTP requests (`GET /`, `GET /pair`) are neither logged to `journalctl` nor counted toward the 30/min limit — only `/ws` WebSocket upgrades are. If Funnel did not pass the visitor address, every visitor would look like `127.0.0.1` and share one limit. Test from one outside network by running 31 `/ws` upgrade requests within a minute:
+```
+for i in $(seq 1 31); do
+  curl --http1.1 -s -m 1 -o /dev/null -w "%{http_code}\n" \
+    -H "Connection: Upgrade" -H "Upgrade: websocket" \
+    -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" \
+    "https://<forge>.ts.net/ws?hostId=<hostId>&role=client"
+done
+```
+Expect `101` on the first 30 and `429` on the 31st, and a matching `[relay] ws-rejected status=429 reason=ip-rate` line in `journalctl --user -u vs-relay -n 20 --no-pager`. Immediately run one upgrade request (or open a pairing link in a browser) from a second network (for example, a phone on mobile data): it should still succeed (`101` / browser connects) instead of getting `429`. If the second network is refused with `429` too, Funnel is not sending `X-Forwarded-For`. In that case: stop (step "Off" below), and tell the lane lead — do not raise the limits. The relay still works, but one noisy visitor can lock out everyone.
 
 **Turn Funnel off** (any time, takes effect immediately):
 ```
@@ -128,10 +137,10 @@ or remove everything: `sudo tailscale funnel reset` (and `sudo tailscale serve r
 ## 9. Troubleshooting
 | Symptom | Cause / fix |
 |---|---|
-| Journal: `host proof failed`, or the Host pill never connects | The relay challenges the host to prove it owns the key. `VS_RELAY_ALLOWED_HOST_ID` must equal the current `vs host-key show --json` id exactly, and the VibeSquad server must be running with the relay endpoint set. Fix the id, `systemctl --user restart vs-relay`. |
-| Browser or host gets `403` on `/ws` | The `hostId` in the link/host differs from `VS_RELAY_ALLOWED_HOST_ID`. Same fix as above (usually the key was rotated). |
-| WebSocket closes `1009` | A frame was over the ~1.4 MiB wire cap (records are 1 MiB). Uploads above 1 MiB are not supported yet; send a smaller file. |
-| `429` on `/ws` | Per-address limit hit (8 concurrent, 30 per minute). Wait a minute. If everyone hits it at once, see the `X-Forwarded-For` check in step 7. |
+| Journal: `[relay] host-auth-failed role=host` (WS close `1008` `host proof failed`), or the Host pill never connects | The relay challenges the host to prove it owns the key for `<hostId>`. Confirm `VS_RELAY_ALLOWED_HOST_ID` in `vs-relay.service` matches `vs host-key show --json` and that VibeSquad is running with the relay endpoint set. After editing `vs-relay.service`, run `systemctl --user daemon-reload && systemctl --user restart vs-relay`. |
+| `403` on `/ws` — journal: `[relay] ws-rejected role=host status=403 reason=host-not-allowed` (or `role=client`) | Allowlist mismatch: rejected before the challenge because the `hostId` from the host or link differs from `VS_RELAY_ALLOWED_HOST_ID` (usually after rotating the host key). Update `VS_RELAY_ALLOWED_HOST_ID` in `vs-relay.service`, run `systemctl --user daemon-reload && systemctl --user restart vs-relay`, and mint fresh pairing links if the key changed. |
+| WebSocket closes `1009` | A message exceeded the ~1.4 MiB wire cap (records are 1 MiB) or the per-message WebSocket fragment cap (over-fragmented frames). Uploads above 1 MiB are not supported yet; send a smaller file, or check for a client/proxy splitting messages into too many fragments. |
+| `429` on `/ws` — journal: `[relay] ws-rejected status=429 reason=ip-rate` or `[relay] ws-rejected role=client status=429 reason=ip-concurrent` | Per-address `/ws` upgrade limit hit (8 concurrent, 30 per minute). Wait a minute. If everyone hits it at once, see the `X-Forwarded-For` check in step 7. |
 | `404` for an image, font or `.js` | The relay serves only `/`, `/pair`, `/assets/*`, `fonts/`, `office/`, `ui/` and top-level image/icon/`manifest.webmanifest` files, never `sw.js`. Rebuild (step 3) so `dist-remote/` matches the code, then restart the relay. |
 | `503 Relay client is not built` | `dist-remote/index.html` missing: step 3, and check `VS_RELAY_STATIC_DIR`. |
 | Relay won't start: "binds loopback only" | `VS_RELAY_HOST` is not a loopback address. Remove it. |
