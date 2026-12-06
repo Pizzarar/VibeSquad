@@ -1661,7 +1661,7 @@ export function resolveLaneCode(codes, code, teams) {
 }
 
 /** lowercase lane code or id -> lane id, from <home>/teams.json lanes[]. */
-function readLaneCodes(home) {
+export function readLaneCodes(home) {
   const map = new Map();
   map.byTeam = new Map(); // usa-61: teamId -> Map(code|id -> lane id); the flat map above is last-Squad-wins, so scoped lookups use this
   try {
@@ -1675,6 +1675,14 @@ function readLaneCodes(home) {
         map.set(String(l.id).toLowerCase(), l.id);
         tm.set(String(l.id).toLowerCase(), l.id);
         if (l.code) { map.set(String(l.code).toLowerCase(), l.id); tm.set(String(l.code).toLowerCase(), l.id); }
+        // idea-1456: historical aliases (e.g. bugc -> bug-chaser) attribute to the canonical lane too; never override an existing own code/id.
+        const aliases = Array.isArray(l.aliases) ? l.aliases : typeof l.aliases === "string" ? l.aliases.split(",") : [];
+        for (const a of aliases) {
+          const k = String(a ?? "").trim().toLowerCase();
+          if (!k) continue;
+          if (!map.has(k)) map.set(k, l.id);
+          if (!tm.has(k)) tm.set(k, l.id);
+        }
       }
     }
   } catch { /* no teams.json */ }
