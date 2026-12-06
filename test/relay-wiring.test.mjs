@@ -198,6 +198,10 @@ describe("E5 wiring: revocation", () => {
     await assert.rejects(again.authenticate(ra.token), /token rejected/);
     await assert.rejects(again.authenticate(cc.token), /token rejected/);
     await assert.rejects(again.authenticate(b.token), /token rejected/);
+    // idea-1659: a revoked token is the host's definitive no, so the browser may drop it.
+    const fresh = await connect(relay, w);
+    await assert.rejects(fresh.authenticate(ra.token), (e) => e.reason === "invalid");
+    fresh.close();
     again.close();
     w.stop();
   });
@@ -207,12 +211,19 @@ describe("E5 wiring: revocation", () => {
     const w = startWiring(relay);
     await tick();
     const c = await connect(relay, w);
-    await c.redeem(auth.createPairCode(), "Phone");
+    const { token } = await c.redeem(auth.createPairCode(), "Phone");
     assert.equal((await c.fetch("/api/auth/status")).status, 200);
     const good = readFileSync(devicesFile, "utf8");
     writeFileSync(devicesFile, "{ not json");
     await assert.rejects(c.fetch("/api/auth/status"), "revoked-on-dispatch: unreadable list means inactive");
+    // idea-1659: an unreadable list is a transient host fault: "error" (keep the token), never "invalid" (drop it).
+    const during = await connect(relay, w);
+    await assert.rejects(during.authenticate(token), (e) => e.reason === "error" && /token rejected/.test(e.message));
+    during.close();
     writeFileSync(devicesFile, good);
+    const back = await connect(relay, w);
+    assert.ok((await back.authenticate(token)).deviceId, "the kept token works again once the list is readable");
+    back.close();
     assert.ok(auth.listDevices().length >= 1, "the list is back once readable");
     auth.revokeAllDevices();
     w.stop();

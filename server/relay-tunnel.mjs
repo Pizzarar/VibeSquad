@@ -568,7 +568,8 @@ const rawSize = (raw) => (typeof raw === "string" ? raw.length : (raw?.byteLengt
 /**
  * createRelayHost({ endpoint, hostId, hostKey, redeem, authenticate, handleHttp, openWs, ... })
  *   redeem({ code, label }) -> { deviceId, token } | null        (wiring calls auth.mjs; this module never writes devices.json)
- *   authenticate(token)     -> { deviceId } | null
+ *   authenticate(token)     -> { deviceId } | { pending: true } | null   (null = this token is definitively not valid: the
+ *                              client then drops it; THROW on any transient fault so the client hears "error" and keeps it)
  *   isRevoked(deviceId)     -> boolean | Promise<boolean>        (re-checked on EVERY post-auth dispatch; CLI revokes run out of process)
  *   handleHttp({ method, path, headers, body: Buffer, deviceId }) -> { status, headers?, body? }   path is canonical; see createInProcessDispatcher
  *   openWs({ path, deviceId, send(data, binary), close(code?) }) -> { message(data, binary), close() } | null
@@ -802,15 +803,21 @@ export function createRelayHost(opts) {
       return send(s, { t: "redeem-res", id, ok: true, deviceId: s.deviceId, token: r.token });
     }
     if (m.t === "auth") {
-      if (s.deviceId) return send(s, { t: "auth-res", id, ok: false });
+      // idea-1659: every refusal names its reason, inside the E2EE channel (the relay can neither forge nor alter it).
+      // The client drops a stored token ONLY on "invalid", the host's definitive no for that token: "throttled" (host-
+      // wide flood guard), "error" (authenticate threw: a transient host fault) and "already" keep it.
+      if (s.deviceId) return send(s, { t: "auth-res", id, ok: false, reason: "already" });
       if (++s.redeems > maxRedeemAttempts) return closeSession(s.cid);
-      if (authThrottled()) return send(s, { t: "auth-res", id, ok: false });
+      if (authThrottled()) return send(s, { t: "auth-res", id, ok: false, reason: "throttled" });
       const stamp = now();
       authFails.push(stamp); // counted before the await
       let r = null;
+      let faulted = false;
       try {
         if (validToken(m.token)) r = await authenticate(m.token);
-      } catch {}
+      } catch {
+        faulted = true;
+      }
       if (r?.deviceId || r?.pending) {
         const i = authFails.indexOf(stamp);
         if (i >= 0) authFails.splice(i, 1);
@@ -822,7 +829,7 @@ export function createRelayHost(opts) {
         s.redeems--;
         return send(s, { t: "auth-res", id, ok: false, pending: true });
       }
-      if (!r?.deviceId) return send(s, { t: "auth-res", id, ok: false });
+      if (!r?.deviceId) return send(s, { t: "auth-res", id, ok: false, reason: faulted ? "error" : "invalid" });
       s.deviceId = String(r.deviceId);
       if (s.authTimer) clearTimeoutFn(s.authTimer);
       try {

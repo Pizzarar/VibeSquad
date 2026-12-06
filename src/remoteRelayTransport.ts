@@ -16,7 +16,22 @@ export const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_WIRE_CHARS = Math.ceil(((MAX_RECORD_BYTES + 8 + TAG_LEN) * 4) / 3) + 512; // raw relay frame, before JSON/base64
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
-export class RelayAuthError extends Error {}
+/**
+ * idea-1659: why the PC refused an `auth` (server/relay-tunnel.mjs). The answer travels inside the E2EE channel, so only
+ * the PC holding the pinned key can say it. "invalid" is the PC's definitive no for that token; "throttled" (its
+ * host-wide flood guard), "error" (a transient host fault) and "already" are not. Older hosts send no reason.
+ */
+export type RelayAuthReason = "invalid" | "throttled" | "error" | "already";
+const AUTH_REASONS: readonly string[] = ["invalid", "throttled", "error", "already"];
+
+export class RelayAuthError extends Error {
+  /** Set only for an `auth` refusal from a host that names one; anything else (or an older host) leaves it undefined. */
+  reason?: RelayAuthReason;
+  constructor(message?: string, reason?: unknown) {
+    super(message);
+    if (typeof reason === "string" && AUTH_REASONS.includes(reason)) this.reason = reason as RelayAuthReason;
+  }
+}
 /** The token is waiting for the minting phone's approval (E4b two-step confirm): keep it, retry `authenticate` later. */
 export class RelayPendingError extends RelayAuthError {
   constructor() {
@@ -24,6 +39,11 @@ export class RelayPendingError extends RelayAuthError {
     this.name = "RelayPendingError";
   }
 }
+/**
+ * True only when the PC itself said this token is no longer valid (reason "invalid"): the one refusal that may drop a
+ * stored token or ticket. Throttled, a host fault, "already" or a missing reason (older host) are NOT invalid: keep it.
+ */
+export const isTokenInvalid = (e: unknown): boolean => e instanceof RelayAuthError && !(e instanceof RelayPendingError) && e.reason === "invalid";
 /** The host asked for a fresh handshake (24 h / 2^20 records). Reconnect and re-authenticate. */
 export class RelayRekeyError extends Error {
   constructor() {
@@ -432,7 +452,7 @@ export async function connectRelay(opts: RelayOptions): Promise<RelayClient> {
   };
   client.authenticate = async (token) => {
     const r = await rpc({ t: "auth", token }, "auth-res");
-    if (!r.ok) throw r.pending === true ? new RelayPendingError() : new RelayAuthError("token rejected");
+    if (!r.ok) throw r.pending === true ? new RelayPendingError() : new RelayAuthError("token rejected", r.reason);
     return { deviceId: String(r.deviceId) };
   };
   client.fetch = async (input, init = {}) => {

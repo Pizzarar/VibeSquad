@@ -12,9 +12,9 @@
 //    mismatch or a host-key failure ends the session (onFatal) instead of retrying.
 // Reversible: uninstall() puts the original fetch / EventSource back and closes the client.
 // Kept type-erasable (no enums / parameter properties) so node tests can import it directly.
-import { RelayAuthError, RelayPendingError, RelayRekeyError, type RelayClient, type RelayWebSocket } from "./remoteRelayTransport.ts";
-import { connectWithRelayLink, foldOverChannel, relayConnectErrorMessage, type ConnectWithRelayLinkOptions, type RelayConnectResult } from "./remoteRelayConnect.ts";
-import { relayPinFor, RelayPinMismatchError, sameRelayKey, saveRelayPin } from "./remoteSession.ts";
+import { isTokenInvalid, RelayAuthError, RelayPendingError, RelayRekeyError, type RelayClient, type RelayWebSocket } from "./remoteRelayTransport.ts";
+import { connectWithRelayLink, dropRefusedCredentials, foldOverChannel, relayConnectErrorMessage, type ConnectWithRelayLinkOptions, type RelayConnectResult } from "./remoteRelayConnect.ts";
+import { relayHostFor, relayPinFor, RelayPinMismatchError, sameRelayKey, saveRelayPin } from "./remoteSession.ts";
 
 /** Path prefixes that exist only on the PC: the relay forwards exactly these (server/relay-tunnel.mjs RELAY_ALLOWED_ROOTS). */
 export const RELAYED_PREFIXES = ["/api/", "/__vibesquad/"];
@@ -112,13 +112,17 @@ export const thisDevice = (): string => ((globalThis as { __TAURI_INTERNALS__?: 
 /** True for the PC's plain refusal of a stored token or ticket (revoked, forgotten, an approval that ran out). */
 export const isTokenRejected = (e: unknown): boolean => e instanceof RelayAuthError && !(e instanceof RelayPendingError) && /token rejected/i.test(String(e.message));
 
+/** idea-1659: the PC itself said the stored token is no longer valid; the token is gone, the pin stays. Back to pairing. */
+export const tokenInvalidMessage = (pcLabel = ""): string => `${pcLabel || "This PC"} no longer accepts ${thisDevice()}. Pair again with a new link.`;
+
 /** Plain words for a session that ended; the pair screen shows this. `pcLabel` names the PC when the caller knows it. */
 export function relaySessionErrorMessage(e: unknown, pcLabel = "", relayEndpoint = ""): string {
   const pc = pcLabel || "your PC";
   if (e instanceof RelaySessionEndedError) return e.message;
   if (e instanceof RelayPendingError) return `${cap(thisDevice())} is still waiting for approval on the phone that made the code. Approve it there, then press Connect to ${pc} again.`;
-  // UX R1 #8 (lead decision): "rejected" is also what the relay's auth throttle answers, so the token is kept and the
-  // user gets both ways out: Forget (it really was removed) or Connect again (a busy relay).
+  if (isTokenInvalid(e)) return tokenInvalidMessage(pcLabel);
+  // UX R1 #8 (lead decision): a refusal that is not the PC's definitive "invalid" (its auth throttle, a host fault, an
+  // older host with no reason) keeps the token, and the user gets both ways out: Forget or Connect again.
   if (isTokenRejected(e))
     return `${pcLabel || "Your PC"} didn't accept ${thisDevice()}. If you removed it there, press Forget${pcLabel ? ` ${pcLabel}` : ""}, then make a new code on your phone and open its link. Otherwise press Connect again in a minute.`;
   return relayConnectErrorMessage(e, pcLabel, relayHostOf(relayEndpoint));
@@ -153,9 +157,15 @@ export async function resumeRelaySession(relayId: string, opts: ResumeOptions = 
   try {
     r = await connectWithRelayLink({ hostId: pin.hostId, pub: pin.pubKey, relay: pin.endpoint, code: null }, { ...opts, store });
   } catch (e) {
-    // Lead decision (UX R1 #8, security over UX): a rejection NEVER clears the stored token. The relay answers ok:false
-    // both for a revoked token and for its host-wide auth throttle (server/relay-tunnel.mjs), so clearing here would let
-    // anyone flooding bad tokens force a valid device to re-pair. The pair screen keeps Connect and Forget instead.
+    // Lead decision (UX R1 #8, security over UX): a refusal clears the stored token ONLY when the PC said "invalid"
+    // (idea-1659; connectWithRelayLink already dropped it, the pin stays). The host's auth throttle, a host fault or an
+    // older host with no reason keep it, so anyone flooding bad tokens still cannot force a valid device to re-pair.
+    if (isTokenInvalid(e) && pin.token) {
+      // Re-read: "invalid" may be the TICKET's answer while the token itself was only throttled and is still stored.
+      // Say "no longer accepts" only when the token really went; otherwise it is a plain refusal (Connect again / Forget).
+      if (relayPinFor(relayId, store)?.token !== pin.token) throw new RelaySessionEndedError(tokenInvalidMessage(relayHostFor(relayId, store)?.label ?? ""));
+      throw new RelayAuthError("token rejected");
+    }
     // Only a ticket was ever held: the approval was declined or ran out, the PC never accepted this device.
     if (isTokenRejected(e) && !pin.token) throw new RelaySessionEndedError(`The approval for ${thisDevice()} ran out or was declined. Make a new code on your phone and open the new link.`);
     throw e;
@@ -294,8 +304,10 @@ export async function awaitRelayApproval(first: RelayConnectResult, opts: AwaitA
           if (e instanceof RelayPendingError) continue;
           if (isTokenRejected(e) && !closed) {
             // Only the TICKET was refused. A working token this device already held stays (X1 R1 L1) and is used instead.
-            // The ticket itself is KEPT too (lead decision, same as resumeRelaySession and the reconnect below): a refusal
-            // can be the host's auth throttle, so the user can still press Connect within the ticket's minute.
+            // The ticket is dropped only when the PC said "invalid" (idea-1659: declined, expired, unknown). Any other
+            // refusal KEEPS it (lead decision, same as resumeRelaySession and the reconnect below): it can be the host's
+            // auth throttle or a host fault, so the user can still press Connect within the ticket's minute.
+            if (isTokenInvalid(e)) dropRefusedCredentials(relayId, proven.pubKey, store, { ticket });
             if (pin.token) {
               drop();
               return await resumeRelaySession(relayId, opts);
@@ -320,7 +332,8 @@ export async function awaitRelayApproval(first: RelayConnectResult, opts: AwaitA
         watchClose(r.client);
       } catch (e) {
         if (isTokenRejected(e)) {
-          // A reconnect here only ever offers the stored token / ticket; a refusal keeps both (see resumeRelaySession).
+          // A reconnect here only ever offers the stored token / ticket; connectWithRelayLink dropped whichever the PC
+          // called "invalid" (idea-1659), any other refusal keeps both (see resumeRelaySession).
           throw new RelaySessionEndedError(`The PC turned down ${thisDevice()}, or the approval ran out. Make a new code on your phone and open the new link.`);
         }
         if (isFatalRelayError(e) && !(e instanceof RelayPendingError)) throw e;

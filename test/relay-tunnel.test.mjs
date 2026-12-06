@@ -852,6 +852,69 @@ describe("X1 H-1 guesses are counted when issued", () => {
   });
 });
 
+describe("idea-1659 auth-res reason (E2EE, read by the real TS client through the fake relay)", () => {
+  const reasonOf = async (p) => {
+    try {
+      await p;
+    } catch (e) {
+      assert.ok(e instanceof RelayAuthError && !(e instanceof RelayPendingError), String(e));
+      assert.match(e.message, /token rejected/, "message kept for isTokenRejected callers");
+      return e.reason;
+    }
+    assert.fail("auth unexpectedly succeeded");
+  };
+  test("one reason per branch: invalid (null and malformed token), error (authenticate throws), throttled, already", async () => {
+    const relay = makeRelay();
+    const { host } = makeHost(relay, {
+      authFailLimit: 3,
+      authenticate: async (t) => {
+        if (t === "tok-BOOM") throw new Error("devices.json unreadable");
+        return t === "tok-SECRET-1" ? { deviceId: "dev-1" } : null;
+      },
+    });
+    host.start();
+    await tick();
+    const c = await connect(relay);
+    assert.equal(await reasonOf(c.authenticate("tok-DEAD")), "invalid", "authenticate resolved null: definitive no");
+    assert.equal(await reasonOf(c.authenticate("x".repeat(129))), "invalid", "malformed token never reaches authenticate");
+    assert.equal(await reasonOf(c.authenticate("tok-BOOM")), "error", "a host fault never reads as invalid");
+    assert.equal(await reasonOf(c.authenticate("tok-SECRET-1")), "throttled", "a GOOD token during the flood guard is throttled, not invalid");
+    const c2 = await connect(relay);
+    assert.equal(await reasonOf(c2.authenticate("tok-DEAD")), "throttled", "throttle is host-wide: before authenticate, no lookup");
+    host.stop();
+    const relay2 = makeRelay();
+    const h2 = makeHost(relay2);
+    h2.host.start();
+    await tick();
+    const ok = await connect(relay2);
+    assert.deepEqual(await ok.authenticate("tok-SECRET-1"), { deviceId: "dev-1" });
+    assert.equal(await reasonOf(ok.authenticate("tok-SECRET-1")), "already");
+    h2.host.stop();
+  });
+
+  test("throttle accounting unchanged: a thrown authenticate still costs an attempt; pending still answers pending with no reason", async () => {
+    const relay = makeRelay();
+    const { host } = makeHost(relay, {
+      authFailLimit: 2,
+      authenticate: async (t) => {
+        if (t === "tok-BOOM") throw new Error("transient");
+        return t === "tok-PEND" ? { pending: true } : null;
+      },
+    });
+    host.start();
+    await tick();
+    const c = await connect(relay);
+    for (let i = 0; i < 4; i++) await assert.rejects(c.authenticate("tok-PEND"), RelayPendingError); // free
+    assert.equal(await reasonOf(c.authenticate("tok-BOOM")), "error");
+    assert.equal(await reasonOf(c.authenticate("tok-BOOM")), "error");
+    const c2 = await connect(relay);
+    assert.equal(await reasonOf(c2.authenticate("tok-BOOM")), "throttled", "two faults filled the host-wide window");
+    const frames = relay.frames.filter((f) => f.dir === "h2c").map((f) => f.raw);
+    for (const raw of frames) assert.ok(!/throttled|invalid|"reason"/.test(raw), "reason never visible to the relay in clear");
+    host.stop();
+  });
+});
+
 describe("X1 M-1 client send order", () => {
   test("a slow encrypt on ctr 0 cannot let ctr 1 overtake it", async () => {
     const relay = makeRelay();

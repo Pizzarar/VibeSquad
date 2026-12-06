@@ -782,9 +782,8 @@ export function parseCookies(header) {
 }
 
 /** The paired device whose token hash matches `tokenHash` (constant-time), or null (also when the list can't be read). */
-function deviceByTokenHash(tokenHash) {
+function deviceByTokenHash(tokenHash, list = loadDevices()) {
   const hash = Buffer.from(tokenHash, "hex");
-  const list = loadDevices();
   if (!list) return null; // devices.json unreadable: fail closed rather than trust a stale or empty list
   return (
     list.find((d) => {
@@ -797,11 +796,20 @@ function deviceByTokenHash(tokenHash) {
 /**
  * E5 relay `authenticate(token)` callback: the device behind a bearer token presented INSIDE the E2EE channel.
  * `{ deviceId }` for a paired device, `{ pending: true }` for a token still waiting for the minter's approval (E4b; it
- * opens nothing until then), null otherwise. Never a cookie, never a socket: the relay session carries the result.
+ * opens nothing until then), null when the token is definitively unknown, a throw when devices.json is unreadable
+ * (idea-1659: the relay client keeps its token on a throw). Never a cookie, never a socket: the relay session carries the result.
  */
 export function deviceForToken(token) {
   if (typeof token !== "string" || !token) return null;
-  const dev = deviceByTokenHash(sha256Hex(token));
+  // idea-1659: null tells the browser to DROP its token ("invalid"), so an unreadable devices.json (a transient fault:
+  // a half-done external edit, EACCES) must throw instead; the tunnel answers "error" and the browser keeps the token.
+  // Still fail closed: a throw authenticates nothing. A ticket lives in memory, so it is still answered as pending.
+  const list = loadDevices(); // read once: a second read could flip to unreadable and come back as "invalid"
+  if (!list) {
+    if (pendingForToken(token)) return { pending: true };
+    throw new Error("devices.json unreadable");
+  }
+  const dev = deviceByTokenHash(sha256Hex(token), list);
   if (dev) return { deviceId: dev.id };
   return pendingForToken(token) ? { pending: true } : null;
 }

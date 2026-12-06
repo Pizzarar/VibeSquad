@@ -18,6 +18,7 @@
 import {
   acceptPairingFragment,
   connectRelay,
+  isTokenInvalid,
   RelayAuthError,
   RelayPendingError,
   takePairingFragment,
@@ -153,25 +154,41 @@ export async function connectWithRelayLink(f: PairingFragment, opts: ConnectWith
       }
     } else if (token || pendingToken) {
       // No code in the link: reconnect with what this device already holds for that pin (rule 2: same key, same id).
-      // The working token first; a pending ticket only if there is no working token or it was revoked meanwhile.
-      let state: "ok" | "pending" | "revoked" = "revoked";
+      // The working token first; a pending ticket only if there is no working token or it was refused meanwhile.
+      // idea-1659: a refused token or ticket is dropped ONLY when the PC said "invalid" (isTokenInvalid). That answer
+      // came over this handshake, pinned to the STORED key, so only that PC can give it. Throttled / error / no reason
+      // keep both (lead decision UX R1 #8: a flood of bad tokens must never force a good device to re-pair).
+      let state: "ok" | "pending" | "refused" = "refused";
+      let tokenDead = false;
       if (token) {
         try {
           state = await auth(token);
         } catch (e) {
-          if (!(e instanceof RelayAuthError) || !pendingToken) throw e;
-          state = "revoked";
+          if (!(e instanceof RelayAuthError)) throw e;
+          tokenDead = isTokenInvalid(e);
+          if (!pendingToken) {
+            if (tokenDead) dropRefusedCredentials(f.hostId, d.pin.pubKey, store, { token });
+            throw e;
+          }
+          state = "refused";
         }
       }
       if (state === "pending") pending = true; // a stored token that is itself still a ticket (legacy store)
-      if (state === "revoked" && pendingToken) {
-        const r = await auth(pendingToken);
+      if (state === "refused" && pendingToken) {
+        let r: "ok" | "pending";
+        try {
+          r = await auth(pendingToken);
+        } catch (e) {
+          const ticketDead = isTokenInvalid(e);
+          if (tokenDead || ticketDead) dropRefusedCredentials(f.hostId, d.pin.pubKey, store, { token: tokenDead ? token : "", ticket: ticketDead ? pendingToken : "" });
+          throw e;
+        }
         if (r === "ok") {
           token = pendingToken; // approved since: the ticket becomes the token
           pendingToken = "";
         } else {
           pending = true;
-          if (state === "revoked") token = "";
+          if (tokenDead) token = ""; // the PC said the old token is invalid; a merely refused (throttled) one stays
         }
       }
     } else {
@@ -189,6 +206,28 @@ export async function connectWithRelayLink(f: PairingFragment, opts: ConnectWith
   } catch (e) {
     client.close();
     throw e;
+  }
+}
+
+/**
+ * idea-1659: forgets a stored token and / or ticket that the PC itself answered "invalid" for, over a handshake pinned
+ * to `pubKey`. Only the exact value that was refused goes (another tab may have stored a fresh one meanwhile) and only
+ * while the stored key is still `pubKey`. The pin itself (key + endpoint) stays, so a new link re-pairs the same PC.
+ */
+export function dropRefusedCredentials(relayId: string, pubKey: string, store: Store | null, refused: { token?: string; ticket?: string }): void {
+  if (!store) return;
+  try {
+    const pin = relayPinFor(relayId, store);
+    if (!pin || !sameRelayKey(pin.pubKey, pubKey)) return;
+    const token = Boolean(refused.token) && pin.token === refused.token;
+    const ticket = Boolean(refused.ticket) && pin.pendingToken === refused.ticket;
+    if (!token && !ticket) return;
+    saveRelayPin(relayId, { endpoint: pin.endpoint, pubKey: pin.pubKey }, store, new Date(), "", {
+      ...(token ? { token: null } : {}),
+      ...(ticket ? { pendingToken: null } : {}),
+    });
+  } catch {
+    /* best effort: the refusal itself is still reported */
   }
 }
 

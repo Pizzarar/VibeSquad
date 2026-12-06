@@ -285,6 +285,98 @@ describe("connectWithRelayLink: pinned connect, persist after success, one hosts
     assert.match(relayConnectErrorMessage(new transport.RelayPendingError("x")), /approve/i);
   });
 
+  test("idea-1659: a stored token / ticket is dropped ONLY on the PC's 'invalid'; throttled, error and a missing reason keep both; the pin always stays", async () => {
+    const rej = (reason) => async () => {
+      throw new transport.RelayAuthError("token rejected", reason);
+    };
+    const noCode = () => {
+      const f = parseRelayPairingLink(mkLink());
+      f.code = null;
+      return f;
+    };
+    const stored = (creds) => {
+      const store = fakeStore();
+      saveRelayPin(ID_A, { endpoint: RELAY_1, pubKey: PUB_A }, store, new Date(), "Home PC", creds);
+      return store;
+    };
+    // Token only.
+    for (const reason of ["throttled", "error", "already", undefined, "bogus"]) {
+      const store = stored({ token: "tok-1" });
+      const before = snapshot(store);
+      const c = fakeClient({ authenticate: rej(reason) });
+      await assert.rejects(connectWithRelayLink(noCode(), { store, connect: c.connect }), (e) => e instanceof transport.RelayAuthError && !transport.isTokenInvalid(e));
+      assert.equal(snapshot(store), before, `reason ${reason}: store byte-identical, token kept`);
+      assert.equal(c.calls.closed, 1);
+    }
+    {
+      const store = stored({ token: "tok-1" });
+      const c = fakeClient({ authenticate: rej("invalid") });
+      await assert.rejects(connectWithRelayLink(noCode(), { store, connect: c.connect }), (e) => transport.isTokenInvalid(e) && /token rejected/.test(e.message));
+      const pin = relayPinFor(ID_A, store);
+      assert.ok(pin, "the pin stays");
+      assert.equal(pin.pubKey, PUB_A);
+      assert.equal(pin.endpoint, RELAY_1);
+      assert.equal(pin.token, undefined, "the PC said invalid: the token is gone");
+      assert.equal(c.calls.closed, 1);
+    }
+    // Token + ticket: the token is refused, the ticket is still pending.
+    {
+      const store = stored({ token: "tok-1", pendingToken: "ticket-1" });
+      const c = fakeClient({ authenticate: async (t) => (t === "tok-1" ? rej("throttled")() : Promise.reject(new transport.RelayPendingError())) });
+      const r = await connectWithRelayLink(noCode(), { store, connect: c.connect });
+      assert.equal(r.pending, true);
+      assert.equal(relayPinFor(ID_A, store).token, "tok-1", "a throttled token is never dropped, even when the ticket is still pending");
+      assert.equal(relayPinFor(ID_A, store).pendingToken, "ticket-1");
+      r.client.close();
+    }
+    {
+      const store = stored({ token: "tok-1", pendingToken: "ticket-1" });
+      const c = fakeClient({ authenticate: async (t) => (t === "tok-1" ? rej("invalid")() : Promise.reject(new transport.RelayPendingError())) });
+      const r = await connectWithRelayLink(noCode(), { store, connect: c.connect });
+      assert.equal(r.pending, true);
+      assert.equal(relayPinFor(ID_A, store).token, undefined, "invalid token dropped");
+      assert.equal(relayPinFor(ID_A, store).pendingToken, "ticket-1", "the pending ticket stays");
+      r.client.close();
+    }
+    // Both refused: each goes only on its own "invalid".
+    for (const [tr, kr, tokenKept, ticketKept] of [
+      ["invalid", "invalid", false, false],
+      ["invalid", "throttled", false, true],
+      ["throttled", "invalid", true, false],
+      ["error", undefined, true, true],
+    ]) {
+      const store = stored({ token: "tok-1", pendingToken: "ticket-1" });
+      const c = fakeClient({ authenticate: async (t) => rej(t === "tok-1" ? tr : kr)() });
+      await assert.rejects(connectWithRelayLink(noCode(), { store, connect: c.connect }), transport.RelayAuthError);
+      const pin = relayPinFor(ID_A, store);
+      assert.ok(pin && pin.pubKey === PUB_A, "the pin stays");
+      assert.equal(pin.token, tokenKept ? "tok-1" : undefined, `token ${tr} / ticket ${kr}`);
+      assert.equal(pin.pendingToken, ticketKept ? "ticket-1" : undefined, `token ${tr} / ticket ${kr}`);
+    }
+    // Ticket only (pending pairing): an invalid ticket is cleared, a throttled one kept.
+    for (const [reason, kept] of [["invalid", false], ["throttled", true], [undefined, true]]) {
+      const store = stored({ pendingToken: "ticket-1" });
+      const c = fakeClient({ authenticate: rej(reason) });
+      await assert.rejects(connectWithRelayLink(noCode(), { store, connect: c.connect }), transport.RelayAuthError);
+      assert.equal(relayPinFor(ID_A, store).pendingToken, kept ? "ticket-1" : undefined, `ticket ${reason}`);
+    }
+  });
+
+  test("idea-1659: dropRefusedCredentials removes only the exact refused value, and never under a different stored key", () => {
+    const { dropRefusedCredentials } = connectMod;
+    const store = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY_1, pubKey: PUB_A }, store, new Date(), "Home PC", { token: "tok-NEW", pendingToken: "ticket-1" });
+    const before = snapshot(store);
+    dropRefusedCredentials(ID_A, PUB_A, store, { token: "tok-OLD" }); // another tab re-paired meanwhile
+    assert.equal(snapshot(store), before, "a fresh token stored meanwhile is not the refused one: kept");
+    dropRefusedCredentials(ID_A, PUB_B, store, { token: "tok-NEW", ticket: "ticket-1" }); // proven against another key
+    assert.equal(snapshot(store), before, "a verdict proven against a different key never touches this pin");
+    dropRefusedCredentials(ID_A, PUB_A, store, { ticket: "ticket-1" });
+    assert.equal(relayPinFor(ID_A, store).pendingToken, undefined);
+    assert.equal(relayPinFor(ID_A, store).token, "tok-NEW");
+    dropRefusedCredentials(ID_A, PUB_A, null, { token: "tok-NEW" }); // no store: no throw
+  });
+
   test("a bad link, a missing store or no code + no token: nothing connects or persists", async () => {
     const store = fakeStore();
     const c = fakeClient();

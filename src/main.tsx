@@ -101,7 +101,8 @@ function RemoteRoot() {
       client: r.client,
       // Re-handshake against the STORED pin and re-authenticate with the stored token (never a link, never another key).
       reconnect: async () => (await resumeRelaySession(r.relayId)).client,
-      // A rejected token is KEPT (UX R1 #8, lead decision): Connect and the PC's own Forget both stay on the pair screen.
+      // A rejected token is KEPT (UX R1 #8, lead decision) unless the PC said "invalid" (idea-1659: then it is dropped and
+      // the pair screen asks for a new link); Connect and Forget both stay on the pair screen.
       onFatal: (e) => leaveSession(relaySessionErrorMessage(e, relayLabel(r.relayId), relayPinFor(r.relayId)?.endpoint)),
       onState: setLink,
     });

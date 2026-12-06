@@ -289,19 +289,32 @@ describe("Gemini L3 / X1 L1 (P2): a pending device-minted code never replaces a 
     pin = relayPinFor(ID_A, store);
     assert.equal(pin.token, "PENDING-TICKET");
     assert.equal(pin.pendingToken, undefined);
-    // A still-pending ticket after a revoked token: no token at all, pending reported, nothing invented.
+    // A still-pending ticket after a refused token (idea-1659 reason contract). The ticket waits either way; the old
+    // token goes ONLY when the PC said "invalid". A refusal with no reason (older host, or a throttle) keeps it.
+    const pinOf = (extra) => ({ hostId: ID_A, endpoint: RELAY, pubKey: Buffer.from(PUB_A, "base64").toString("base64"), ...extra });
+    const refusedThenPending = (reason) =>
+      fakeClient({
+        status: honestA(),
+        authenticate: async (t) => {
+          if (t === "OLD") throw new transport.RelayAuthError("revoked", reason);
+          throw new transport.RelayPendingError("pending");
+        },
+      });
     const store2 = fakeStore();
     saveRelayPin(ID_A, { endpoint: RELAY, pubKey: PUB_A }, store2, new Date(), "Home PC", { token: "OLD", pendingToken: "WAIT" });
-    const both = fakeClient({
-      status: honestA(),
-      authenticate: async (t) => {
-        if (t === "OLD") throw new transport.RelayAuthError("revoked");
-        throw new transport.RelayPendingError("pending");
-      },
-    });
+    const both = refusedThenPending(undefined);
     const r4 = await connectWithRelayLink(f, { store: store2, connect: both.connect });
     assert.equal(r4.pending, true);
-    assert.deepEqual(relayPinFor(ID_A, store2), { hostId: ID_A, endpoint: RELAY, pubKey: Buffer.from(PUB_A, "base64").toString("base64"), pendingToken: "WAIT" });
+    assert.deepEqual(both.calls.authenticate, ["OLD", "WAIT"]);
+    assert.deepEqual(relayPinFor(ID_A, store2), pinOf({ token: "OLD", pendingToken: "WAIT" }), "no reason: the old token is KEPT beside the ticket");
+    // The same case with the PC's definitive "invalid": the old token is dropped, only the waiting ticket remains.
+    const store3 = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: PUB_A }, store3, new Date(), "Home PC", { token: "OLD", pendingToken: "WAIT" });
+    const dead = refusedThenPending("invalid");
+    const r5 = await connectWithRelayLink(f, { store: store3, connect: dead.connect });
+    assert.equal(r5.pending, true);
+    assert.deepEqual(dead.calls.authenticate, ["OLD", "WAIT"]);
+    assert.deepEqual(relayPinFor(ID_A, store3), pinOf({ pendingToken: "WAIT" }), "invalid: no token at all, pending reported, nothing invented");
   });
 
   test("a new host with a pending code stores the ticket as pendingToken only; a plain redeem replaces both", async () => {
