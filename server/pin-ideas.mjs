@@ -117,6 +117,28 @@ export function newPinBrief(laneId, name, idea, { hub = false } = {}) {
   ].join("\n");
 }
 
+/**
+ * True while a brief is still the `newPinBrief` template: Decided and In flight both "(none recorded yet)".
+ * The first Buddy of a fresh lane has this; any recorded decision or in-flight line makes it false.
+ */
+export function isFreshPinBrief(content) {
+  const text = String(content ?? "").replace(/\r\n/g, "\n");
+  const section = (name) => {
+    const m = new RegExp(`^## ${name}\\s*\\n([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, "m").exec(text);
+    return m ? m[1].trim() : null;
+  };
+  const none = "- (none recorded yet)";
+  return section("Decided") === none && section("In flight") === none;
+}
+
+/** The idea text of a fresh pin brief: the `## Open` lines, verbatim ("" when none). */
+export function openIdeaOfBrief(content) {
+  const text = String(content ?? "").replace(/\r\n/g, "\n");
+  const m = /^## Open\s*\n([\s\S]*?)(?=^## |$(?![\s\S]))/m.exec(text);
+  const body = (m ? m[1] : "").trim();
+  return /^- \(none recorded yet\)$/.test(body) ? "" : body;
+}
+
 /** The fenced line a Brainstorm posts under "That sounds like <Team>. Send it there?". */
 export const SEND_TO_MARKER = "vs:send-to";
 
