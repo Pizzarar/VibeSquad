@@ -9,10 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
+import { callTool, createContext } from "../server/mcp/tools.mjs";
+import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import {
   WRITER_FAMILY_ENV,
   WRITER_FAMILY_LABEL,
+  WRITER_SOURCE_ENV,
+  WRITER_SOURCE_LABEL,
   explicitWriterFamilies,
   familyResetIso,
   formatReviewWaits,
@@ -306,7 +310,7 @@ function harness({ usage = [], cappedProviders = {} } = {}) {
       // The attach agent itself is irrelevant; only the stored client matters.
     }
   };
-  return { spawn, stop, attachPaseo };
+  return { spawn, stop, attachPaseo, hook: (req) => before.get("agent.create")({ request: req }) };
 }
 
 const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });
@@ -417,6 +421,245 @@ test(
           ),
         (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /pinned provider "claude" is the writer's own family/.test(e.message),
       );
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+// ---- fix round rn-946125579299 (H1 final invariant, H2 title match, M3 legacy soft line, L4 stamp, L5 bare names)
+
+test("L5: bare Claude names (fable, opus-5-5, sonnet-5-5-medium) are the claude family; lookalikes are not", () => {
+  for (const id of ["fable", "fable-5", "opus-5-5", "sonnet-5-5-medium", "haiku"]) {
+    assert.equal(reviewFamilyOf(id), "claude", id);
+    assert.equal(reviewFamilyOf("", id), "claude", `model ${id}`);
+    assert.equal(reviewFamilyOf("antigravity-cli", id), "claude", `agy ${id}`);
+  }
+  assert.deepEqual(explicitWriterFamilies({ writer: "fable" }), ["claude"]);
+  for (const id of ["opusx", "fabled", "gemini-4-neon"]) assert.notEqual(reviewFamilyOf(id), "claude", id);
+});
+
+const REFUSED = (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=claude/.test(e.message);
+
+test(
+  "H1: profile-override / VS_PROFILE_OVERRIDE keeping a caller Claude provider on a Claude-written branch -> refused (final invariant)",
+  withEnv(async () => {
+    const h = harness();
+    try {
+      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      const cases = [
+        // spawn_worker legacy name + provider pin + profile-override label (what tools.mjs hands the hook).
+        [{ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review - Gemini", { "profile-override": "1", "vs.provider-pin": "claude" }) }],
+        // create_agent with the role name and a profile-override label.
+        [{ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { "profile-override": "1" }) }],
+        // Paseo direct: env only (VS_PROFILE + VS_PROFILE_OVERRIDE), no labels.
+        [{ provider: "claude", model: "claude-opus-5-5" }, { env: { VS_PROFILE: "Review", VS_PROFILE_OVERRIDE: "1" } }],
+        [{ provider: "claude", model: "claude-opus-5-5" }, { env: { VS_PROFILE: "Review - Gemini", VS_PROFILE_OVERRIDE: "1" } }],
+        // agy serving a Claude model is the claude family too.
+        [{ provider: "antigravity-cli", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { "profile-override": "1" }) }],
+      ];
+      for (const [config, extra] of cases) {
+        await assert.rejects(() => h.spawn(config, extra), REFUSED, JSON.stringify([config, extra]));
+      }
+      // Control: profile-override keeping a non-writer family (Gemini on agy) is allowed and kept.
+      const ok = await h.spawn({ provider: "antigravity-cli", model: "gemini-4-neon" }, { labels: LABELS("Review", { "profile-override": "1" }) });
+      assert.equal(reviewFamilyOf(ok.config.provider, ok.config.model), "gemini");
+    } finally {
+      h.stop?.();
+    }
+    // Gemini-written branch: the same Claude override is another family -> allowed.
+    const h2 = harness();
+    try {
+      await h2.attachPaseo([implRun("antigravity-cli", "gemini-4-neon")]);
+      const out = await h2.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { "profile-override": "1" }) });
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude");
+    } finally {
+      h2.stop?.();
+    }
+  }),
+);
+
+test(
+  "H2: a title fuzzy-matched old review name (no profile label/env) resolves the writer and refuses the writer's family",
+  withEnv(async () => {
+    const h = harness();
+    try {
+      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      for (const title of ["Review - Sonnet · unit-rw-test", "Review - Gemini · unit-rw-test"]) {
+        await assert.rejects(() => h.spawn({ title, provider: "claude", model: "claude-sonnet-5-5" }), REFUSED, title);
+      }
+      // A title match on a non-writer family still spawns.
+      const ok = await h.spawn({ title: "Review - Gemini · unit-rw-test", provider: "antigravity-cli", model: "gemini-4-neon" });
+      assert.equal(reviewFamilyOf(ok.config.provider, ok.config.model), "gemini");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
+
+test(
+  "M3: legacy Review - Gemini on a Claude-written branch, agy past soft only -> stays on agy (no failover to Review - Sonnet, no wait)",
+  withEnv(async () => {
+    const usage = [row("antigravity-cli", 77), { id: "opencode", status: "exhausted", usedPct: 100 }, row("claude", 10)];
+    const h = harness({ usage, cappedProviders: { opencode: { capped: true } } });
+    try {
+      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") });
+      assert.equal(out.config.provider, "antigravity-cli");
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini", String(out.config.model));
+      assert.notEqual(out.labels.profile, "Review - Sonnet");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "M3: legacy Review - Gemini on a Claude-written branch, agy hard-capped + opencode capped -> waits naming antigravity-cli (never Review - Sonnet)",
+  withEnv(async () => {
+    const usage = [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "opencode", status: "exhausted", usedPct: 100 }, row("claude", 10)];
+    const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, opencode: { capped: true } } });
+    try {
+      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      await assert.rejects(
+        () => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") }),
+        (e) => REFUSED(e) && /review waits: [^;]*antigravity-cli capped/.test(e.message) && !/pinned provider/.test(e.message),
+      );
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "M3: legacy Review - Sonnet: Claude-written + claude free -> refused (names the writer's family); claude hard-capped -> fails over to Gemini; Gemini-written -> Sonnet runs",
+  withEnv(async () => {
+    const h = harness();
+    try {
+      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      await assert.rejects(
+        () => h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review - Sonnet") }),
+        (e) => REFUSED(e) && /pinned provider "Review - Sonnet" is the writer's own family/.test(e.message),
+      );
+    } finally {
+      h.stop?.();
+    }
+    const usage = [{ id: "claude", status: "exhausted", usedPct: 100 }, row("antigravity-cli", 10), row("opencode", 10)];
+    const h2 = harness({ usage, cappedProviders: { claude: { capped: true } } });
+    try {
+      await h2.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      const out = await h2.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review - Sonnet") });
+      assert.notEqual(reviewFamilyOf(out.config.provider, out.config.model), "claude", `${out.config.provider}/${out.config.model}`);
+    } finally {
+      h2.stop?.();
+    }
+    const h3 = harness();
+    try {
+      await h3.attachPaseo([implRun("antigravity-cli", "gemini-4-neon")]);
+      const out = await h3.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review - Sonnet") });
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude");
+      await assert.rejects(
+        () => h3.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini") }),
+        (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=gemini/.test(e.message),
+      );
+    } finally {
+      h3.stop?.();
+    }
+  }),
+);
+
+// spawn_worker (server/mcp/tools.mjs) -> the real spawn hook, as live: the backend's createAgent runs before(agent.create).
+const SW_TEAMS = [{ id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"], lanes: [{ id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] }] }];
+function swCtx({ vsHome, hook = null }) {
+  const creates = [];
+  const fetches = [];
+  let n = 0;
+  const backend = {
+    createAgent: async (req) => {
+      const out = hook ? ((await hook(req)) ?? req) : req;
+      creates.push(out);
+      return { id: `rn-sw${++n}`, title: out.config.title };
+    },
+    sendAgentPrompt: async () => {},
+    fetchAgents: async (opts) => {
+      fetches.push(opts);
+      return { entries: [] };
+    },
+  };
+  const ctx = createContext({
+    env: { VIBESQUAD_HOME: vsHome },
+    ...verifiedIdentity({ agentId: "rn-lead1", team: "vibesquad", lane: "vibesquad", role: "lead" }, { backend, teams: SW_TEAMS }),
+    cwd: CWD,
+    teams: SW_TEAMS,
+    loadProfiles: async () => DEFAULT_PACK_PROFILES,
+    readCaps: async () => ({}),
+    withBackend: async (_o, fn) => fn(backend),
+    findLiveLeads: async () => [],
+    writeLog: async () => {},
+  });
+  return { ctx, creates, fetches };
+}
+
+test(
+  "spawn_worker: Review forwards only explicit writer labels (stamp + env), strips forged stamps, no archived-roster fetch (L4)",
+  withEnv(async ({ vsHome }) => {
+    // Explicit writer label -> stamped label + env twin, source=label.
+    {
+      const { ctx, creates, fetches } = swCtx({ vsHome });
+      await callTool(ctx, "spawn_worker", { title: "Rev a", profile: "Review", prompt: "review", cwd: CWD, labels: { writer: "fable" } });
+      const req = creates[0];
+      assert.equal(req.labels[WRITER_FAMILY_LABEL], "claude");
+      assert.equal(req.labels[WRITER_SOURCE_LABEL], "label");
+      assert.equal(req.env[WRITER_FAMILY_ENV], "claude");
+      assert.equal(req.env[WRITER_SOURCE_ENV], "label");
+      assert.ok(!fetches.some((f) => f?.filter?.includeArchived), `archived roster fetched: ${JSON.stringify(fetches)}`);
+    }
+    // No writer label: no stamp, and a forged vs.writer-source is stripped.
+    {
+      const { ctx, creates } = swCtx({ vsHome });
+      await callTool(ctx, "spawn_worker", { title: "Rev b", profile: "Review", prompt: "review", cwd: CWD, labels: { [WRITER_SOURCE_LABEL]: "branch" } });
+      assert.equal(creates[0].labels[WRITER_FAMILY_LABEL], undefined);
+      assert.equal(creates[0].labels[WRITER_SOURCE_LABEL], undefined);
+      assert.equal(creates[0].env[WRITER_FAMILY_ENV], undefined);
+    }
+    // Non-Review spawn: any writer stamp is stripped.
+    {
+      const { ctx, creates } = swCtx({ vsHome });
+      await callTool(ctx, "spawn_worker", { title: "Impl", profile: "Pre-check", prompt: "check", cwd: CWD, labels: { [WRITER_FAMILY_LABEL]: "claude", [WRITER_SOURCE_LABEL]: "label" } });
+      assert.equal(creates[0].labels[WRITER_FAMILY_LABEL], undefined);
+      assert.equal(creates[0].labels[WRITER_SOURCE_LABEL], undefined);
+      assert.equal(creates[0].env[WRITER_FAMILY_ENV], undefined);
+    }
+  }),
+);
+
+test(
+  "H1 end to end: spawn_worker legacy Review - Gemini + provider claude + profile-override on a Claude-written branch -> refused by the hook",
+  withEnv(async ({ vsHome }) => {
+    const h = harness();
+    try {
+      await h.attachPaseo([implRun("claude", "claude-sonnet-5-5")]);
+      const { ctx, creates } = swCtx({ vsHome, hook: h.hook });
+      await assert.rejects(
+        () =>
+          callTool(ctx, "spawn_worker", {
+            title: "Rev pin",
+            profile: "Review - Gemini",
+            provider: "claude",
+            model: "claude-sonnet-5-5",
+            prompt: "review",
+            cwd: CWD,
+            labels: { "profile-override": "1" },
+          }),
+        REFUSED,
+      );
+      await assert.rejects(
+        () => callTool(ctx, "spawn_worker", { title: "Rev role", profile: "Review", provider: "claude", model: "claude-sonnet-5-5", prompt: "review", cwd: CWD, labels: { "profile-override": "1" } }),
+        REFUSED,
+      );
+      assert.equal(creates.length, 0);
     } finally {
       h.stop?.();
     }
