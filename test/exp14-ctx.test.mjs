@@ -239,3 +239,22 @@ test("spawn_worker: other models, leads and a failed agent list get no vs.ctx; c
     assert.equal(res.ctx, undefined);
   }
 });
+
+test("spawn_worker: a hook failover off Opus/Sonnet (or a dropped vs.model) reports ctx=none reason=failover, never the pre-hook model", async () => {
+  for (const [landed, shown] of [[{ model: "gemini-4-neon", provider: "antigravity-cli", why: "failover" }, "gemini-4-neon"], [{ model: "", why: "failover" }, "?"]]) {
+    const { go, logs } = spawnCtx({
+      over: {
+        withBackend: async (_t, fn) => fn({
+          createAgent: async (req) => ({ id: "rn-fo", title: req.config.title, agent: { id: "rn-fo", title: req.config.title, model: landed.model, provider: landed.provider, labels: { ...req.labels, "vs.route": `route why=${landed.why}`, ...(landed.model ? { "vs.model": landed.model } : { "vs.model": undefined }) } } }),
+          sendAgentPrompt: async () => {},
+          fetchAgents: async () => ({ entries: [] }),
+        }),
+      },
+    });
+    const res = await go({ profile: "Implement - Opus" });
+    assert.deepEqual([res.ctx.arm, res.ctx.reason], [null, "failover"], shown);
+    const m = logs.find((e) => /^worker-ctx-arm:/.test(e.text));
+    assert.equal(m.text, `worker-ctx-arm: ctx=none reason=failover model=${shown} lane=feat counts=120:0,160:0`);
+    assert.deepEqual(m.refs, ["rn-fo"]);
+  }
+});

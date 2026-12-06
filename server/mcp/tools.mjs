@@ -16,7 +16,7 @@ import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.
 import { planPathInText } from "../plan-log.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
-import { CTX_LABEL, CTX_REASON_LABEL, decideCtx } from "../exp14-ctx.mjs";
+import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
@@ -688,9 +688,14 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : prompt,
     try { await ctx.writeLog({ type: "metric", text: metric, ...(result.id ? { refs: [result.id] } : {}) }); } catch { /* metrics are best effort: never fail the spawn */ }
   }
   if (ctxArm) {
-    result.ctx = { arm: ctxArm.ctx, reason: ctxArm.reason, counts: ctxArm.counts };
+    // The hook failed over off Opus/Sonnet (or dropped vs.model): the guard ignores vs.ctx there (ctxOfAgent), so report
+    // no arm (ctx=none reason=failover) and name only the model that runs, never the pre-hook pick.
+    const lost = Boolean(ctxArm.ctx) && !isCtxModel(actualModel);
+    const arm = lost ? null : ctxArm.ctx;
+    const why = lost ? "failover" : ctxArm.reason;
+    result.ctx = { arm, reason: why, counts: ctxArm.counts };
     const counts = ctxArm.counts ? ` counts=${Object.entries(ctxArm.counts).map(([k, v]) => `${k}:${v}`).join(",")}` : "";
-    const metric = `worker-ctx-arm: ctx=${ctxArm.ctx ?? "none"} reason=${ctxArm.reason} model=${actualModel || model || "?"} lane=${labels.lane ?? ""}${counts}`;
+    const metric = `worker-ctx-arm: ctx=${arm ?? "none"} reason=${why} model=${actualModel || "?"} lane=${labels.lane ?? ""}${counts}`;
     try { await ctx.writeLog({ type: "metric", text: metric, ...(result.id ? { refs: [result.id] } : {}) }); } catch { /* best effort: never fail the spawn */ }
   }
   if (asLead && clean(ctx.identity.role).toLowerCase() === "brainstorm") await logPlanHandoff(ctx, prompt, "spawn"); // a hub lead spawning another lane's lead is not a Buddy handoff
