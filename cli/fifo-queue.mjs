@@ -1,26 +1,80 @@
 // The append-only FIFO waiter line shared by the `npm test` slot (scripts/suite-lock.mjs) and the named slot pools
 // (cli/slot-pool.mjs, `vs slot run`). It lives under cli/ because the runtime ships cli/ but not scripts/.
 // One JSON line per event: {op:"join", id, pid, agentId, [squad,] at} | {op:"beat", id, at} | {op:"done", id}.
-import { appendFileSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pidAlive } from "../runner/lock.mjs";
+import { acquireStartLock, pidAlive, readLock } from "../runner/lock.mjs";
 
 const myUid = () => (typeof process.getuid === "function" ? process.getuid() : null);
 
 /**
  * The one machine-wide directory (per OS user) for the `npm test` slot (lock, queue, last-run record) and the `vs slot` pools.
- * It is NOT os.tmpdir(): TMPDIR differs by caller (runner shells, the forge systemd unit's ~/.cache/vibesquad-tmp, a plain shell's
+ * It is NOT os.tmpdir(): TMPDIR differs by caller (runner shells, the forge systemd unit's ~/.vibesquad/tmp, a plain shell's
  * /tmp), and a per-TMPDIR lock let two "exclusive" suites run at once and hid the last-run record from the server's watcher
- * (forge 11-23). POSIX: /tmp/vibesquad-test-lock-<uid> (per user, like Windows; checked by checkTestLockDir).
+ * (forge 11-23). It is not under /tmp either (idea-1644): a full /tmp tmpfs user quota (EDQUOT, 12-06) failed every
+ * `npm test` and `vs slot run` on the machine. POSIX: <passwd home>/.cache/vibesquad-test-lock. The home comes from the
+ * passwd entry (os.userInfo()), not $HOME or $XDG_CACHE_HOME, which some callers rewrite (runner/limits.mjs points HOME at a
+ * probe home), so every process of one OS user resolves the same dir. Checked by checkTestLockDir like before.
  * Windows: %LOCALAPPDATA%\vibesquad-test-lock. VIBESQUAD_TEST_LOCK_DIR overrides (tests point it at a temp dir so they never
  * touch the real slot).
  */
-export function testLockDir(env = process.env, { platform = process.platform, home = os.homedir(), uid = myUid() } = {}) {
+export function testLockDir(env = process.env, { platform = process.platform, home = accountHome(platform) } = {}) {
   const override = String(env.VIBESQUAD_TEST_LOCK_DIR ?? "").trim();
   if (override) return override;
   if (platform === "win32") return path.win32.join(env.LOCALAPPDATA || path.win32.join(home, "AppData", "Local"), "vibesquad-test-lock");
+  return path.posix.join(home, ".cache", "vibesquad-test-lock");
+}
+
+/** The OS account's home: the passwd entry on POSIX (ignores $HOME), os.homedir() on Windows or when there is no entry. */
+export function accountHome(platform = process.platform, { userInfo = os.userInfo, homedir = os.homedir } = {}) {
+  if (platform !== "win32") {
+    try {
+      const h = userInfo().homedir;
+      if (h) return h;
+    } catch {}
+  }
+  return homedir();
+}
+
+/**
+ * idea-1644 cutover: the pre-1644 lock dir, /tmp/vibesquad-test-lock-<uid>. Code from before the move (a worktree branched
+ * before it runs its own scripts/run-tests.mjs; a `vs slot run` started before the restart) still locks there, and does not
+ * see the new dir. So new code MIRRORS each lock it takes (mirrorLegacyLock): it also takes the same lock file in this dir,
+ * and gives its slot back when an old-code holder is live there. Exclusion then holds both ways. Null (no mirror) on Windows
+ * (its dir did not move), under VIBESQUAD_TEST_LOCK_DIR (tests), and with VIBESQUAD_LEGACY_TEST_LOCK=0. Remove once no
+ * pre-1644 worktree or runtime is left.
+ */
+export function legacyTestLockDir(env = process.env, { platform = process.platform, uid = myUid() } = {}) {
+  if (platform === "win32") return null;
+  if (String(env.VIBESQUAD_TEST_LOCK_DIR ?? "").trim()) return null;
+  if (String(env.VIBESQUAD_LEGACY_TEST_LOCK ?? "").trim() === "0") return null;
   return `/tmp/vibesquad-test-lock-${uid ?? "nouid"}`;
+}
+
+/**
+ * Take the cutover mirror `file` (a lock in legacyTestLockDir) for a lock the caller already holds in the new dir.
+ * "taken": ours, release it with the primary (releaseMirror). "held": a live old-code holder has it, so the caller must give
+ * its primary lock back. "skipped": the legacy dir or file is unusable (/tmp over quota, an unsafe dir): no old-code run can
+ * take it either (an existing old holder still reads "held": O_EXCL fails with EEXIST before any write), so the primary alone
+ * stands. A write that fails after the create (EDQUOT with free inodes) is "skipped" too and leaves no empty file behind
+ * (tryCreateLock removes it), so the next caller is not blocked by a ghost holder or steal guard. acquireStartLock's own rules apply (a dead or stale holder is taken over; onSteal sees it).
+ */
+export function mirrorLegacyLock(file, { pid = process.pid, alive = pidAlive, staleMs, body, onSteal, ensureDir = ensureTestLockDir, createOpts } = {}) {
+  if (!file) return "skipped";
+  try {
+    ensureDir(path.dirname(file));
+    return acquireStartLock(file, { pid, alive, ...(staleMs !== undefined ? { staleMs } : {}), body, onSteal, createOpts }) ? "taken" : "held";
+  } catch {
+    return "skipped";
+  }
+}
+
+/** Drop the mirror `file` if it is still this run's (same pid and startedAt); a no-op for a missing or replaced one. */
+export function releaseMirror(file, { pid, startedAt }) {
+  if (!file) return;
+  const cur = readLock(file);
+  if (cur?.pid === pid && cur?.startedAt === startedAt) rmSync(file, { force: true });
 }
 
 /**

@@ -16,7 +16,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureTestLockDir, testLockDir } from "./fifo-queue.mjs";
+import { ensureTestLockDir, legacyTestLockDir, testLockDir } from "./fifo-queue.mjs";
 import {
   capTail,
   cleanSshEnv,
@@ -391,7 +391,7 @@ export async function runRemoteGui(
     // 3. the per-host slot, with wait semantics (approval first: a human wait never holds the host).
     const pool = remotePoolName(hostCfg.name);
     const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
-    const paths = slotPool.poolPaths(pool, ensureTestLockDir(lockDir ?? testLockDir(env)));
+    const paths = slotPool.poolPaths(pool, ensureTestLockDir(lockDir ?? testLockDir(env)), { legacyDir: lockDir ? null : legacyTestLockDir(env) });
     const waitSec = Number(opts.waitSec) > 0 ? Number(opts.waitSec) : DEFAULT_GUI_LOCK_WAIT_SEC;
     state.slot = await slotPool.waitForPoolSlot(paths, {
       max,

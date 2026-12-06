@@ -114,7 +114,10 @@ export function finalsTextFor(set: WatchSet, skipRefs: string[]): string;
 
 export interface WatchEngineOptions {
   home?: string;
+  /** The suite lock dir; default testLockDir() plus the idea-1644 legacy dir. */
   tmpdir?: string;
+  /** idea-1644 cutover: the pre-1644 suite dir also read (newer record wins); default legacyTestLockDir() when tmpdir is unset. */
+  legacyTmpdir?: string | null;
   now?: () => number;
   alive?: (pid: number) => boolean;
   getAgent?: (id: string) => Promise<any>;

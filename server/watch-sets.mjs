@@ -6,7 +6,8 @@
 // report?}], firedAt?, cancelledAt?, pings:[]}]}`. Every write is a locked read-modify-write (the `vs watch` verb writes from
 // another process) and atomic; the server reloads it on start and on every change.
 // Inputs: runner events (onRunnerEvent, from RunnerBackend.subscribeEvents), team-log `done` / `blocker` entries (onLogEntry,
-// from the plugin's scanLogs), the suite result + lock files in testLockDir() (cli/fifo-queue.mjs), `restart-<ts>.json` records, and the stall clock (tick).
+// from the plugin's scanLogs), the suite result + lock files in testLockDir() (cli/fifo-queue.mjs; during the idea-1644 cutover also
+// the pre-1644 legacyTestLockDir(), newer record wins), `restart-<ts>.json` records, and the stall clock (tick).
 // Output: pings handed to `deliver`; the plugin routes them through its wake path (pendingWake -> flushWake -> send).
 //
 // Ping lifecycle, persisted per ping: fired (`at`, written BEFORE any send, so a set never fires twice, also across a restart) ->
@@ -17,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { pidAlive } from "../runner/lock.mjs";
-import { checkTestLockDir, testLockDir } from "../cli/fifo-queue.mjs";
+import { checkTestLockDir, legacyTestLockDir, testLockDir } from "../cli/fifo-queue.mjs";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { isDigestAgent, isRetiredRole } from "./identity.mjs";
@@ -70,6 +71,18 @@ export const watchesPath = ({ home } = {}) => path.join(vsHome(home), "watches.j
 
 const iso = (ms) => new Date(ms).toISOString();
 const timeOf = (v) => (typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) : NaN);
+
+/** idea-1644 cutover: per field, the record with the later startedAt (the primary dir on a tie or when neither has a time). */
+export function newerSuite(primary, legacy) {
+  const pick = (a, b) => {
+    if (!b) return a ?? null;
+    if (!a) return b;
+    const ta = timeOf(a.startedAt);
+    const tb = timeOf(b.startedAt);
+    return Number.isFinite(tb) && !(ta >= tb) ? b : a;
+  };
+  return { result: pick(primary.result, legacy.result), lock: pick(primary.lock, legacy.lock) };
+}
 const oneLine = (s, cap = REPORT_CAP) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
   return t.length > cap ? `${t.slice(0, cap - 1)}…` : t;
@@ -788,7 +801,10 @@ function escalateIdle(set, ctx, at) {
  */
 export function createWatchEngine({
   home,
-  tmpdir = testLockDir(), // the suite lock dir, not os.tmpdir(): the server and the suite may differ in TMPDIR
+  tmpdir, // the suite lock dir, default testLockDir() (not os.tmpdir(): the server and the suite may differ in TMPDIR)
+  // idea-1644 cutover: a suite on pre-1644 code (a worktree branched before the move) still writes its result and lock to
+  // the old /tmp dir; read both, newer wins. Only with the default dir: an explicit tmpdir (tests) reads just that dir.
+  legacyTmpdir = tmpdir === undefined ? legacyTestLockDir() : null,
   now = () => Date.now(),
   alive = pidAlive,
   getAgent,
@@ -1051,6 +1067,12 @@ export function createWatchEngine({
     }
   }
 
+  /** The suite result + lock in `dir`; an unsafe dir (checkTestLockDir) reads as neither. */
+  function readSuite(dir) {
+    if (checkTestLockDir(dir)) return {};
+    return { result: readJson(path.join(dir, SUITE_RESULT_FILE)), lock: readJson(path.join(dir, SUITE_LOCK_FILE)) };
+  }
+
   function readRestarts() {
     let names = [];
     try {
@@ -1120,7 +1142,7 @@ export function createWatchEngine({
       valid.set(ref, list);
     }
     const kinds = new Set(sets.flatMap((s) => s.items.map((i) => i.kind)));
-    const td = tmpdir;
+    const td = tmpdir ?? testLockDir();
     return {
       now: now(),
       startedAt,
@@ -1128,8 +1150,8 @@ export function createWatchEngine({
       reports: valid,
       alive,
       // An unsafe lock dir (symlink, another user's, group/other-writable: checkTestLockDir) reads as no result and no lock,
-      // so a forged last-run record never satisfies a suite item.
-      suite: kinds.has("suite") && !checkTestLockDir(td) ? { result: readJson(path.join(td, SUITE_RESULT_FILE)), lock: readJson(path.join(td, SUITE_LOCK_FILE)) } : {},
+      // so a forged last-run record never satisfies a suite item. Each dir (new, idea-1644 legacy) is checked on its own.
+      suite: kinds.has("suite") ? newerSuite(readSuite(td), legacyTmpdir ? readSuite(legacyTmpdir) : {}) : {},
       restarts: kinds.has("restart") ? readRestarts() : [],
       restartRequests: kinds.has("restart") ? readRestartRequests() : [],
     };

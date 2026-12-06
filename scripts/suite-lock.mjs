@@ -7,23 +7,45 @@
 //   <dir>/vibesquad-npm-test.queue      append-only JSON lines: join / beat / done, see readQueue
 // <dir> is testLockDir() (cli/fifo-queue.mjs): one fixed machine-wide dir independent of TMPDIR, or VIBESQUAD_TEST_LOCK_DIR
 // (tests point it at a temp dir so they never touch the real slot).
+// idea-1644 cutover: with the default dir, the lock is also mirrored into the pre-1644 /tmp dir (legacyTestLockDir in
+// cli/fifo-queue.mjs), so a suite on old code (a worktree branched before the move) and one on new code still exclude each other.
 import { randomBytes } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { acquireStartLock, pidAlive, readLock } from "../runner/lock.mjs";
-import { appendQueue, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, RETRY_CODES, sleepSync, testLockDir } from "../cli/fifo-queue.mjs";
+import { acquireStartLock, pidAlive, readLock, releaseLock } from "../runner/lock.mjs";
+import { appendQueue, checkTestLockDir, legacyTestLockDir, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, RETRY_CODES, sleepSync, testLockDir } from "../cli/fifo-queue.mjs";
 
 // The waiter line (join/beat/done fold) is shared with the named slot pools (cli/slot-pool.mjs) and lives in cli/fifo-queue.mjs.
 export { QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue };
 export const SUITE_STALE_MS = 2 * 60 * 60 * 1000; // a live holder older than this is stuck and gets taken over
 
-export function suitePaths(dir = testLockDir()) {
+const LOCK_NAME = "vibesquad-npm-test.lock";
+const LAST_NAME = "vibesquad-npm-test-last.json";
+
+/**
+ * The slot's files in `dir`. With no `dir` (the real slot), `legacyLock`/`legacyLast` name the idea-1644 cutover mirror in
+ * legacyTestLockDir(); an explicit dir (tests, VIBESQUAD_TEST_LOCK_DIR) gets no mirror unless `legacyDir` is passed.
+ */
+export function suitePaths(dir, { legacyDir = dir === undefined ? legacyTestLockDir() : null } = {}) {
+  dir ??= testLockDir();
   return {
     dir,
-    lock: path.join(dir, "vibesquad-npm-test.lock"),
-    last: path.join(dir, "vibesquad-npm-test-last.json"),
+    lock: path.join(dir, LOCK_NAME),
+    last: path.join(dir, LAST_NAME),
     queue: path.join(dir, "vibesquad-npm-test.queue"),
+    legacyLock: legacyDir ? path.join(legacyDir, LOCK_NAME) : null,
+    legacyLast: legacyDir ? path.join(legacyDir, LAST_NAME) : null,
   };
+}
+
+/**
+ * Who holds the slot: the lock in the new dir, else an old-code holder of the cutover mirror. null when neither exists.
+ * The legacy lock is read only from a dir that passes checkTestLockDir, like everywhere else.
+ */
+export function slotHolder(paths) {
+  const cur = readLock(paths.lock);
+  if (cur || !paths.legacyLock || checkTestLockDir(path.dirname(paths.legacyLock))) return cur;
+  return readLock(paths.legacyLock);
 }
 
 /** The agent running this suite: the runner exports VS_AGENT_ID (and PASEO_AGENT_ID) to every agent. null for a human. */
@@ -65,7 +87,12 @@ export function recordDied(paths, old, reason = "dead") {
   writeJsonAtomic(paths.last, rec);
 }
 
-/** One try for the slot. Returns the slot {pid, agentId, startedAt, full, files} or null while another live run holds it. */
+/**
+ * One try for the slot. Returns the slot {pid, agentId, startedAt, full, files[, legacyLock]} or null while another live run
+ * holds it. With paths.legacyLock (cutover), the lock taken here is mirrored there; a live old-code holder of the mirror makes
+ * this try fail and the new lock is given back at once (always new lock first, then the mirror, so two new-code callers
+ * contend on the new lock only and cannot deadlock).
+ */
 export function tryAcquireSlot(paths, { pid = process.pid, agentId = callerAgentId(), alive = pidAlive, staleMs = SUITE_STALE_MS, full = false, files = [] } = {}) {
   const startedAt = Date.now();
   const run = { full: full === true, files: [...files] };
@@ -76,7 +103,23 @@ export function tryAcquireSlot(paths, { pid = process.pid, agentId = callerAgent
     body: { agentId, startedAt, ...run },
     onSteal: (old, reason) => recordDied(paths, old, reason),
   });
-  return ok ? { pid, agentId, startedAt, ...run } : null;
+  if (!ok) return null;
+  const slot = { pid, agentId, startedAt, ...run };
+  if (paths.legacyLock) {
+    const m = mirrorLegacyLock(paths.legacyLock, {
+      pid,
+      alive,
+      staleMs,
+      body: { agentId, startedAt, ...run, mirrorOf: paths.lock },
+      onSteal: (old, reason) => recordDied({ last: paths.legacyLast }, old, reason),
+    });
+    if (m === "held") {
+      releaseLock(paths.lock, pid);
+      return null;
+    }
+    if (m === "taken") slot.legacyLock = paths.legacyLock;
+  }
+  return slot;
 }
 
 /**
@@ -102,6 +145,7 @@ export function finishSlot(paths, slot, { tests = null, pass = null, fail = null
     });
   }
   if (ours) rmSync(paths.lock, { force: true });
+  releaseMirror(slot.legacyLock, slot);
 }
 
 /**
@@ -166,7 +210,7 @@ export async function waitForSlot(
           return slot;
         }
       }
-      const holder = readLock(paths.lock);
+      const holder = slotHolder(paths);
       const key = `${idx + 1}|${holder?.pid}|${holder?.startedAt}`;
       if (key !== shown) {
         shown = key;

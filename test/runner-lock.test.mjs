@@ -4,10 +4,10 @@
 import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { tryCreateLock } from "../runner/lock.mjs";
+import { acquireStartLock, readLock, tryCreateLock } from "../runner/lock.mjs";
 
 function tmp(t) {
   const dir = mkdtempSync(path.join(tmpdir(), "vs-lock-retry-"));
@@ -41,4 +41,50 @@ test("tryCreateLock gives up near the ~100ms budget on a persistent EPERM instea
   assert.ok(elapsed >= 80, `gave up after ${elapsed}ms, expected ~100ms`);
   assert.ok(elapsed < 2000, `did not hang (${elapsed}ms)`);
   assert.equal(existsSync(file), false, "no lock file left behind");
+});
+
+// idea-1644 review H1: under a block quota (EDQUOT) or a full disk (ENOSPC) open(wx) succeeds and the write fails. The empty
+// file must not survive: it reads as a holder mid-create (1s) and, as a .steal guard, blocks every stealer for 10s.
+const EDQUOT = () => Object.assign(new Error("EDQUOT: disk quota exceeded"), { code: "EDQUOT" });
+
+test("tryCreateLock: a write that fails after O_EXCL removes the empty file and rethrows; the next create wins", (t) => {
+  const file = path.join(tmp(t), "x.lock");
+  assert.throws(() => tryCreateLock(file, 4242, { write: () => { throw EDQUOT(); } }), (e) => e.code === "EDQUOT");
+  assert.equal(existsSync(file), false, "no 0-byte lock left behind");
+  assert.equal(tryCreateLock(file, 4242), true);
+  assert.equal(readLock(file).pid, 4242);
+});
+
+test("tryCreateLock: a short write (quota hit mid-buffer) is a failure too, and leaves no half-written lock", (t) => {
+  const file = path.join(tmp(t), "x.lock");
+  assert.throws(() => tryCreateLock(file, 4242, { write: () => 3 }), (e) => e.code === "EIO" && /short write/.test(e.message));
+  assert.equal(existsSync(file), false);
+});
+
+test("tryCreateLock: the cleanup never removes a lock another process put under the name meanwhile", (t) => {
+  const file = path.join(tmp(t), "x.lock");
+  const write = (fd) => {
+    rmSync(file); // a stealer judged our empty file and replaced it before our cleanup ran
+    writeFileSync(file, JSON.stringify({ pid: 777, startedAt: 1 }));
+    throw EDQUOT();
+  };
+  assert.throws(() => tryCreateLock(file, 4242, { write }), (e) => e.code === "EDQUOT");
+  assert.equal(readLock(file)?.pid, 777, "the other process's lock is untouched");
+});
+
+test("acquireStartLock (runner start lock): a failed write throws and leaves neither the lock nor a .steal guard", (t) => {
+  const dir = tmp(t);
+  const file = path.join(dir, "starting.lock");
+  const createOpts = { write: () => { throw EDQUOT(); } };
+  assert.throws(() => acquireStartLock(file, { pid: 4242, createOpts }), (e) => e.code === "EDQUOT");
+  assert.equal(existsSync(file), false);
+  // A dead holder: the steal path creates the guard, whose write fails the same way.
+  writeFileSync(file, JSON.stringify({ pid: 2147483646, startedAt: 1 }));
+  assert.throws(() => acquireStartLock(file, { pid: 4242, alive: () => false, createOpts }), (e) => e.code === "EDQUOT");
+  assert.equal(existsSync(`${file}.steal`), false, "no 0-byte steal guard left behind");
+  assert.equal(readLock(file)?.pid, 2147483646, "the dead holder's lock is still there to steal");
+  // Unchanged behaviour once the write works: the dead holder is taken over at once, a live one refuses.
+  assert.equal(acquireStartLock(file, { pid: 4242, alive: (p) => p === 4242 }), true);
+  assert.equal(readLock(file).pid, 4242);
+  assert.equal(acquireStartLock(file, { pid: 5151, alive: (p) => p === 4242 }), false);
 });
