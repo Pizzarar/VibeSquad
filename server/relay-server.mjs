@@ -50,6 +50,7 @@ const MIME = {
   ".jpg": "image/jpeg",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
@@ -296,14 +297,29 @@ class WsConn {
 
 // ---- static client (dist-remote/) ------------------------------------------------------------------------------------
 
+// Directories served flat (one segment, strict containment) and their caching. assets/ names are content-hashed by vite;
+// fonts/ come from public/ unhashed, so they get a day, not a year.
+const STATIC_DIRS = {
+  assets: "public, max-age=31536000, immutable",
+  fonts: "public, max-age=86400",
+};
+// The only top-level files besides index.html. Never sw.js (lead decision, E5-R1): a service worker sits outside SRI and
+// survives updates, so it would outlive any fix to the pinned client. Every other top-level path is 404.
+const ROOT_FILES = {
+  "/vibesquad.ico": "public, max-age=86400",
+  "/manifest.webmanifest": "no-store",
+};
+
 /** Maps a raw request target to a file under staticDir, or a status. Never follows `..`, encoded or not, or symlinks out. */
 export function resolveStaticTarget(rawUrl, staticDir) {
   const raw = String(rawUrl ?? "");
   if (!raw.startsWith("/") || raw.startsWith("//")) return { status: 400 };
   const path = raw.split(/[?#]/, 1)[0];
   if (path === "/" || path === "/pair") return { file: join(staticDir, "index.html"), html: true };
-  if (!path.startsWith("/assets/")) return { status: 404 };
-  const rest = path.slice("/assets/".length);
+  if (Object.hasOwn(ROOT_FILES, path)) return { file: join(staticDir, path.slice(1)), root: staticDir, cache: ROOT_FILES[path] };
+  const dir = /^\/([a-z]+)\//.exec(path)?.[1];
+  if (!dir || !Object.hasOwn(STATIC_DIRS, dir)) return { status: 404 };
+  const rest = path.slice(dir.length + 2);
   if (rest.includes("\\") || rest.includes("\0")) return { status: 400 };
   let name;
   try {
@@ -314,10 +330,10 @@ export function resolveStaticTarget(rawUrl, staticDir) {
   if (name.includes("\0") || name.includes("\\")) return { status: 400 };
   // One flat segment of plain characters only: rules out "..", "%2e%2e", "%2f", "%5c", "%00" and nested paths at once.
   if (!ASSET_NAME_RE.test(name) || name === "." || name === "..") return { status: 404 };
-  const assets = resolve(staticDir, "assets");
-  const file = resolve(assets, name);
-  if (!file.startsWith(assets + sep)) return { status: 404 };
-  return { file, assets };
+  const root = resolve(staticDir, dir);
+  const file = resolve(root, name);
+  if (!file.startsWith(root + sep)) return { status: 404 };
+  return { file, root, cache: STATIC_DIRS[dir] };
 }
 
 function readContained(file, root) {
@@ -612,11 +628,11 @@ export function createRelayServer(opts = {}) {
       if (!body) return send(503, "Relay client is not built (npx vite build --mode remote)\n");
       return send(200, body, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
     }
-    const body = readContained(target.file, target.assets);
+    const body = readContained(target.file, target.root);
     if (!body) return send(404, "Not Found\n");
     send(200, body, {
       "Content-Type": MIME[extname(target.file).toLowerCase()] ?? "application/octet-stream",
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": target.cache,
     });
   }
 

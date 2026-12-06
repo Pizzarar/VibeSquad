@@ -39,10 +39,18 @@ mkdirSync(join(STATIC, "assets"), { recursive: true });
 writeFileSync(join(STATIC, "index.html"), "<!doctype html><title>VS relay</title>");
 writeFileSync(join(STATIC, "assets", "app-abc123.js"), "console.log('app')");
 writeFileSync(join(STATIC, "secret.txt"), "TOPSECRET-inside");
+// what vite copies from public/ into dist-remote/: fonts/, the icon, the manifest, sw.js and other top-level pages
+mkdirSync(join(STATIC, "fonts"), { recursive: true });
+writeFileSync(join(STATIC, "fonts", "ibm-plex-mono-400.woff2"), "wOF2-font");
+writeFileSync(join(STATIC, "vibesquad.ico"), "ICO");
+writeFileSync(join(STATIC, "manifest.webmanifest"), '{"name":"VibeSquad"}');
+writeFileSync(join(STATIC, "sw.js"), "self.addEventListener('fetch', () => {})");
+writeFileSync(join(STATIC, "how-it-works.html"), "<p>public page</p>");
 writeFileSync(join(tmp, "secret.txt"), "TOPSECRET-outside");
 let symlinked = true;
 try {
   symlinkSync(join(tmp, "secret.txt"), join(STATIC, "assets", "link.js"));
+  symlinkSync(join(tmp, "secret.txt"), join(STATIC, "fonts", "link.woff2"));
 } catch {
   symlinked = false; // Windows without symlink rights
 }
@@ -612,7 +620,16 @@ describe("static client (dist-remote/)", () => {
       "/secret.txt",
       "/index.html",
       "/assets/%E0%A4%A", // bad percent-encoding
-      ...(symlinked ? ["/assets/link.js"] : []),
+      "/fonts/../secret.txt",
+      "/fonts/%2e%2e/secret.txt",
+      "/fonts/..%2fsecret.txt",
+      "/fonts/..%5csecret.txt",
+      "/fonts/ibm-plex-mono-400.woff2%00",
+      "/fonts/%2e%2e/assets/app-abc123.js",
+      "/fonts/",
+      "/fonts/sub/ibm-plex-mono-400.woff2",
+      "/assets/../fonts/ibm-plex-mono-400.woff2",
+      ...(symlinked ? ["/assets/link.js", "/fonts/link.woff2"] : []),
     ];
     for (const p of paths) {
       const r = await http(port, "GET", p);
@@ -626,5 +643,46 @@ describe("static client (dist-remote/)", () => {
     assert.equal(resolveStaticTarget("//evil.example/assets/x", STATIC).status, 400);
     assert.equal(resolveStaticTarget("http://x/assets/app.js", STATIC).status, 400);
     assert.ok(resolveStaticTarget("/assets/app-abc123.js", STATIC).file.startsWith(join(STATIC, "assets")));
+    assert.ok(resolveStaticTarget("/fonts/x.woff2", STATIC).file.startsWith(join(STATIC, "fonts")));
+    assert.equal(resolveStaticTarget("/fonts/%2e%2e/x", STATIC).status, 404);
+    assert.equal(resolveStaticTarget("/Fonts/x.woff2", STATIC).status, 404);
+  });
+
+  test("/fonts/* is served with the same containment; unhashed, so cached a day, not immutable", async () => {
+    const { port } = await startRelay();
+    const r = await http(port, "GET", "/fonts/ibm-plex-mono-400.woff2");
+    assert.equal(r.status, 200);
+    assert.equal(r.body, "wOF2-font");
+    assert.equal(r.headers["content-type"], "font/woff2");
+    assert.equal(r.headers["cache-control"], "public, max-age=86400");
+    SEC(r.headers);
+    assert.equal((await http(port, "HEAD", "/fonts/ibm-plex-mono-400.woff2")).status, 200);
+    assert.equal((await http(port, "GET", "/fonts/missing.woff2")).status, 404);
+    assert.equal((await http(port, "POST", "/fonts/ibm-plex-mono-400.woff2")).status, 405);
+  });
+
+  test("/vibesquad.ico and /manifest.webmanifest are served", async () => {
+    const { port } = await startRelay();
+    const ico = await http(port, "GET", "/vibesquad.ico");
+    assert.equal(ico.status, 200);
+    assert.equal(ico.body, "ICO");
+    assert.equal(ico.headers["content-type"], "image/x-icon");
+    SEC(ico.headers);
+    const man = await http(port, "GET", "/manifest.webmanifest");
+    assert.equal(man.status, 200);
+    assert.equal(man.body, '{"name":"VibeSquad"}');
+    assert.equal(man.headers["content-type"], "application/manifest+json");
+    assert.equal(man.headers["cache-control"], "no-store");
+    SEC(man.headers);
+  });
+
+  test("/sw.js and every other top-level path are 404 (a service worker would sit outside SRI and survive updates)", async () => {
+    const { port } = await startRelay();
+    for (const p of ["/sw.js", "/sw.js?v=2", "/%73w.js", "/assets/sw.js", "/fonts/sw.js", "/how-it-works.html", "/index.html", "/secret.txt", "/vibesquad-192.png", "/VIBESQUAD.ICO", "/vibesquad.ico/x", "/manifest.webmanifest/"]) {
+      const r = await http(port, "GET", p);
+      assert.equal(r.status, 404, p);
+      assert.ok(!/addEventListener|public page|TOPSECRET/.test(r.body), `${p} leaked a file`);
+      SEC(r.headers);
+    }
   });
 });
