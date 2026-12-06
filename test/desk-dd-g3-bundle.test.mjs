@@ -413,3 +413,32 @@ test("G3 UI helpers: formatAskedByChip, formatSendButtonLabel, and buildAnswerRe
     note: "ship carefully",
   });
 });
+
+test("G3 CSS & dismiss-only note contracts: G3 block sits before F1, scoped to .boring-decision-*, and dismiss-only preserves unsent note", async () => {
+  const css = readFileSync(path.join(REPO_ROOT, "src", "boring.css"), "utf8");
+  const g3Start = css.indexOf("/* @desk G3 (PLAN_DESK_DD_FRICTION)");
+  const f1Start = css.indexOf("/* @desk F1 (PLAN_DESK_DD_FILTER)");
+  assert.ok(g3Start > 0 && f1Start > g3Start, "G3 CSS block sits before F1 block");
+  const g3Css = css.slice(g3Start, f1Start);
+  assert.doesNotMatch(g3Css, /@(media|container)\b/, "no @media/@container in G3 CSS");
+  for (const line of g3Css.split("\n").filter((l) => /\{/.test(l))) {
+    assert.match(line, /^html\[data-vibe="boring"\] \.boring-decision-/, `scoped to .boring-decision-*: ${line}`);
+  }
+
+  const ddSrc = readFileSync(path.join(REPO_ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
+  assert.match(ddSrc, /if \(deliveredCount > 0\) setNote\(""\);/, "unsent note is preserved when a batch only dismisses");
+
+  liveAgents = [mkAgent("rn-desklead", "alpha", "desk", "lead")];
+  const e = ny("rn-desklead", "desk", 10, "Dismiss-only ask");
+  writeLog("alpha", [e]);
+  const id = dec.logItemId("alpha", e);
+  const res = await call("POST", "/__vibesquad/decisions/answer", {
+    note: "Keep this note for next batch",
+    answers: [{ id, choice: "dismiss" }],
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.results[0].status, "dismissed");
+  assert.equal(sends.length, 0, "dismiss sends no prompt even when note is present");
+  assert.equal(readLog("alpha").filter((x) => x.type === "you").length, 1);
+});

@@ -1067,7 +1067,7 @@ export function BoringDecisionDesk({
         setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
       } else if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
       else {
-        setNote("");
+        if (deliveredCount > 0) setNote("");
         setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}${noteToSend && deliveredCount > 0 ? " + note" : ""}.` });
       }
       await refreshDecisions();
