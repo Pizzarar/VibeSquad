@@ -509,3 +509,37 @@ test("ensureTestLockDir creates a private dir and refuses a symlink, a file, an 
   assert.match(r.stderr, /npm test: refusing the test lock dir .*link: it is a symlink/);
   assert.deepEqual(readdirSync(target), [], "nothing written through the link");
 });
+
+// idea-1780: default suite globs include server/hooks/*.test.ts and run-tests.mjs executes .test.ts files with hermetic preload + summary reporting.
+test("run-tests.mjs: runs .test.ts files with hermetic preload and summary reporting, and defaults to DEFAULT_SUITE_GLOBS", { timeout: 60000 }, async (t) => {
+  const { DEFAULT_SUITE_GLOBS, resolveDefaultSuiteFiles } = await import("../scripts/suite-globs.mjs");
+  assert.deepEqual(DEFAULT_SUITE_GLOBS, ["test/*.test.mjs", "server/hooks/*.test.ts"]);
+  const resolved = resolveDefaultSuiteFiles(root);
+  assert.ok(resolved.includes("server/hooks/agent-duties-e2e.test.ts"), "agent-duties-e2e.test.ts in default suite");
+  assert.ok(resolved.includes("server/hooks/spawn-prompt-hygiene.test.ts"), "spawn-prompt-hygiene.test.ts in default suite");
+  const src = readFileSync(RUN_TESTS, "utf8");
+  assert.match(src, /\.\.\.\(files\.length \? files : DEFAULT_SUITE_GLOBS\)/);
+
+  const dir = tmp(t);
+  const tsPass = path.join(dir, "pass.test.ts");
+  const tsFail = path.join(dir, "fail.test.ts");
+  writeFileSync(
+    tsPass,
+    'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("ts ok", () => { const label: string = process.env["VS_" + "AGENT_ID"] ?? "scrubbed"; assert.equal(label, "scrubbed"); });\n',
+  );
+  writeFileSync(
+    tsFail,
+    'import test from "node:test";\ntest("ts bad", () => { const msg: string = "ts-boom"; throw new Error(msg); });\n',
+  );
+  const r = spawnSync(process.execPath, [RUN_TESTS, tsPass, tsFail], {
+    cwd: root,
+    env: cleanEnv({ VIBESQUAD_TEST_LOCK_DIR: dir, VS_AGENT_ID: "agent-ts" }),
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /✔ ts ok/);
+  assert.match(r.stdout, /✖ ts bad/);
+  const last = JSON.parse(readFileSync(path.join(dir, "vibesquad-npm-test-last.json"), "utf8"));
+  assert.deepEqual([last.tests, last.pass, last.fail], [2, 1, 1]);
+  assert.deepEqual(last.failingFiles, [path.relative(root, tsFail).split(path.sep).join("/")]);
+});

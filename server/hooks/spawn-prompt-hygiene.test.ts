@@ -30,7 +30,7 @@ const RULE_MARKERS = [
 ];
 
 // toPaseoSpawnConfig sets systemPrompt = the profile's notes, so the plugin sees the same notes twice.
-const notesMap = buildDefaultPackNotesMap();
+const notesMap: Record<string, string | undefined> = buildDefaultPackNotesMap();
 const CASES: Array<[string, string, string]> = [
   ["lead", "Lead - Claude", "Role: lead"],
   ["worker", "Implement - Sonnet", "Role: worker."],

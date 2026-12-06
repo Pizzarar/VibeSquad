@@ -785,7 +785,7 @@ test(
       cwd: CWD,
       status: "error",
       lastUsage: { contextWindowUsedTokens: 175_000 },
-      labels: { team: "vibesquad", lane: "feat-alpha", role: "lead", ord: "2" },
+      labels: { team: "vibesquad", lane: "feat-alpha", role: "lead", ord: "2" } as Record<string, string | undefined>,
     };
     const agents = new Map<string, any>([
       ["lead-under", leadUnder],
@@ -1411,7 +1411,20 @@ test(
   "idea-783: a digest done on the Art Director never archives it while its Painter is live (grace and turn_ended paths, repeated cycles); it closes once the Painter is gone",
   withEnv(async ({ vsHome, briefRoot }) => {
     const job = "CB4 · 18 enemy sprites · paint";
-    const mk = (id: string, profile: string, extra: any = {}) => ({
+    const mk = (
+      id: string,
+      profile: string,
+      extra: any = {},
+    ): {
+      id: string;
+      title: string;
+      cwd: string;
+      status: string;
+      provider: string;
+      model: string;
+      archivedAt?: string;
+      labels: Record<string, string | undefined>;
+    } => ({
       id, title: id, cwd: CWD, status: "idle", provider: "claude", model: "claude-opus-5-5",
       labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile, job, "vs.parent": "lead-1", ...extra },
     });
@@ -1456,7 +1469,20 @@ test(
 test(
   "idea-783: a closed Painter frees its Director, an unreadable roster keeps it, and a Painter's own done still closes the Painter",
   withEnv(async ({ vsHome, briefRoot }) => {
-    const mk = (id: string, profile: string, status = "idle") => ({
+    const mk = (
+      id: string,
+      profile: string,
+      status = "idle",
+    ): {
+      id: string;
+      title: string;
+      cwd: string;
+      status: string;
+      provider: string;
+      model: string;
+      archivedAt?: string;
+      labels: Record<string, string>;
+    } => ({
       id, title: id, cwd: CWD, status, provider: "claude", model: "claude-opus-5-5",
       labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile, job: "J" },
     });
@@ -1497,7 +1523,20 @@ test(
 test(
   "idea-783: the done sweep keeps an Art Director whose Painter is live (kept.duet-partner) and archives it once the Painter is gone",
   withEnv(async ({ vsHome, briefRoot }) => {
-    const mk = (id: string, profile: string) => ({
+    const mk = (
+      id: string,
+      profile: string,
+    ): {
+      id: string;
+      title: string;
+      cwd: string;
+      status: string;
+      provider: string;
+      model: string;
+      resumable: boolean;
+      archivedAt?: string;
+      labels: Record<string, string>;
+    } => ({
       id, title: id, cwd: CWD, status: "idle", provider: "claude", model: "claude-opus-5-5", resumable: true,
       labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile, job: "J" },
     });
