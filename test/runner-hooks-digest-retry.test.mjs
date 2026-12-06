@@ -189,9 +189,10 @@ test('idea-218: primary EOF through its retries -> respawned ONCE on the failove
   const ids = r.digestIds();
   assert.equal(ids.length, 2, 'primary + one alternate');
   const [primary, alt] = ids.map((id) => r.agents.get(id));
-  assert.equal(primary.labels.profile, 'Pre-check - Flash');
+  assert.equal(primary.labels.profile, 'pre-check', 'idea-1707: spawned by role');
   assert.equal(primary.provider, 'antigravity-cli');
-  assert.equal(alt.labels.profile, 'Check - Haiku', 'counterpart of the digest profile');
+  assert.equal(alt.labels.profile, 'pre-check', 'idea-1707: the role + a claude/haiku route override, not the old Check - Haiku name');
+  assert.equal(alt.labels['vs.route-override'], 'provider=claude model=claude-haiku-5-5');
   assert.equal(alt.provider, 'claude', 'a different provider');
   assert.equal(alt.labels.digestFor, 'rn-w-alt');
   assert.equal(r.sends.filter((s) => s.id === primary.id).length, 2, 'the primary got its MAX_RETRIES resends first');

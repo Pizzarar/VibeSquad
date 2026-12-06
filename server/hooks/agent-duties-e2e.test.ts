@@ -1965,8 +1965,8 @@ test(
       h.stop?.();
     }
     assert.equal(payloads.length, 2, "respawned exactly once");
-    assert.equal(payloads[0].labels.profile, "Pre-check - Flash");
-    assert.equal(payloads[1].labels.profile, "Check - Haiku");
+    assert.equal(payloads[0].labels.profile, "pre-check");
+    assert.equal(payloads[1].labels.profile, "pre-check");
     assert.match(payloads[1].config.provider, /^claude\//);
     assert.equal(payloads[1].labels.digestFor, "w-alt");
     assert.equal(payloads[1].labels.digestTurn, "t-A", "the alternate carries the turn label (a restart adopts it, idea-123)");
@@ -2041,7 +2041,7 @@ test(
       h.stop?.();
     }
     assert.equal(payloads.length, 2, "respawned exactly once");
-    assert.equal(payloads[1].labels.profile, "Check - Haiku");
+    assert.equal(payloads[1].labels.profile, "pre-check");
     assert.deepEqual(h.archivedIds, ["dig-t1", "dig-t2"], "each archived exactly once");
     const lines = logLines();
     assert.equal(lines.filter((l) => l.includes("UNVERIFIED")).length, 0);

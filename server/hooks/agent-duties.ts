@@ -133,7 +133,7 @@ export const DIGEST_PROFILE = "Pre-check - Flash";
 /**
  * idea-1707: the name a digest SPAWNS by (the profile label + VS_PROFILE hint). The role, not DIGEST_PROFILE: the role route at
  * normal stakes resolves to exactly what the old name did (Gemini Flash low, then Haiku low when Gemini is capped; proven in
- * server/legacy-spawn-names.test.ts). DIGEST_PROFILE stays only as the stored-profile lookup key (resolveStoredProfile).
+ * test/legacy-spawn-names.test.mjs). DIGEST_PROFILE stays only as the stored-profile lookup key (resolveStoredProfile).
  */
 export const DIGEST_ROLE = "pre-check";
 export const DIGEST_MODE_ID = "default";
