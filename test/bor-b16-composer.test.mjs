@@ -61,7 +61,7 @@ test("buttons call their handlers; running swaps Send for Queue and adds Stop + 
 const hookSrc = transformSync("useAgentConfig.tsx", read("src", "useAgentConfig.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code
   .replace(/^import type .*$/gm, "")
   .replace(/^import \{[^}]*\} from "react";$/m, 'const { useState, useRef, useEffect } = globalThis.__shim;')
-  .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { PROVIDER_OPTIONS, buildProviderModelOptions, effectiveStagedSwitch, configNote, modesFor, nextModeInCycle, normalizeProviderId, oppositeProviderTarget, providerModelsCache, resolveProviderSwitchTarget, setModeHelper, setModelHelper, setThinkingHelper, thinkingLevelsFor } = globalThis.__dh;")
+  .replace(/^import \{[^\n]*\} from "\.\/DrawerHeader";$/m, "const { PROVIDER_OPTIONS, buildProviderModelOptions, effectiveStagedSwitch, showProviderSwitchBtn, configNote, modesFor, nextModeInCycle, normalizeProviderId, oppositeProviderTarget, providerModelsCache, resolveProviderSwitchTarget, setModeHelper, setModelHelper, setThinkingHelper, thinkingLevelsFor } = globalThis.__dh;")
   .replace(/^import \{[^}]*\} from "\.\/(paseo|demoFlag|paseoProviders|runnerBridge|pixel|teams|panes|pinActions)";$/gm, (m, mod) => `const { ${m.match(/\{([^}]*)\}/)[1]} } = globalThis.__stubs.${mod};`);
 writeFileSync(join(dir, "Hook.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + hookSrc);
 const calls = { fetch: 0, listen: 0 };
@@ -73,7 +73,7 @@ globalThis.__stubs = {
 };
 globalThis.__dh = {
   PROVIDER_OPTIONS: [{ id: "claude", label: "Claude" }, { id: "gemini", label: "Gemini" }], buildProviderModelOptions: () => ["m1"], configNote: () => "",
-  effectiveStagedSwitch: (s) => s, modesFor: () => [{ id: "auto", label: "Auto" }], nextModeInCycle: () => "auto", normalizeProviderId: (x) => x, oppositeProviderTarget: () => ({ provider: "gemini", label: "⇄ Switch to Gemini" }),
+  effectiveStagedSwitch: (s) => s, showProviderSwitchBtn: () => true, modesFor: () => [{ id: "auto", label: "Auto" }], nextModeInCycle: () => "auto", normalizeProviderId: (x) => x, oppositeProviderTarget: () => ({ provider: "gemini", label: "⇄ Switch to Gemini" }),
   providerModelsCache: new Map(), resolveProviderSwitchTarget: () => null, setModeHelper() {}, setModelHelper() {}, setThinkingHelper() {}, thinkingLevelsFor: () => ["low", "high"],
 };
 globalThis.window = { addEventListener: () => { calls.listen++; }, removeEventListener() {} };

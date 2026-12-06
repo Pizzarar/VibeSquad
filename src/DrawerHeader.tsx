@@ -363,6 +363,14 @@ export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
   codewhale: ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.4"],
 };
 
+export function normalizeProviderId(provider: string): string {
+  const norm = String(provider ?? "").trim().toLowerCase().split("/")[0];
+  if (norm === "antigravity" || norm === "gemini" || norm === "antigravity-cli" || norm.startsWith("gemini-")) return "antigravity-cli";
+  if (norm === "claude" || norm === "anthropic" || norm.startsWith("claude-")) return "claude";
+  if (norm === "codex" || norm === "openai") return "codex";
+  return norm;
+}
+
 export function buildProviderModelOptions(
   provider: string,
   currentModel?: string | null,
@@ -373,8 +381,7 @@ export function buildProviderModelOptions(
   const out: string[] = [];
   // The Gemini runner (antigravity-cli) also serves Claude through the agy-claude pool, but that pool takes routed spawns only:
   // a Gemini picker lists Gemini ids. The agent's own current model is always kept, so an agy-claude agent still shows its pick.
-  const provFamily = String(provider ?? "").trim().toLowerCase().split("/")[0];
-  const geminiRunner = provFamily === "antigravity-cli" || provFamily === "antigravity" || provFamily === "gemini";
+  const geminiRunner = normalizeProviderId(provider) === "antigravity-cli";
   const current = typeof currentModel === "string" ? currentModel.trim() : "";
   const add = (val?: string | null) => {
     const trimmed = typeof val === "string" ? val.trim() : "";
@@ -477,18 +484,15 @@ export const PROVIDER_OPTIONS: ProviderOption[] = [
   { id: "codex", label: "● Codex", model: "gpt-5.4", modeId: "auto" },
 ];
 
-export function normalizeProviderId(provider: string): string {
-  const norm = String(provider ?? "").trim().toLowerCase().split("/")[0];
-  if (norm === "antigravity" || norm === "gemini" || norm === "antigravity-cli" || norm.startsWith("gemini-")) return "antigravity-cli";
-  if (norm === "claude" || norm === "anthropic" || norm.startsWith("claude-")) return "claude";
-  if (norm === "codex" || norm === "openai") return "codex";
-  return norm;
-}
-
 /** A staged switch to the provider the agent is already on is no switch at all (stale staging, alias mismatch). */
 export function effectiveStagedSwitch(staged: ProviderSwitchTarget | null | undefined, currentProvider: string): ProviderSwitchTarget | null {
   if (!staged) return null;
   return normalizeProviderId(staged.provider) === normalizeProviderId(currentProvider) ? null : staged;
+}
+
+/** The one-click ⇄ button: only with no switch staged, and only toward a provider other than the one the header now shows. */
+export function showProviderSwitchBtn(switchTarget: { provider: string } | null | undefined, staged: unknown, effectiveProvider: string, archived: boolean): boolean {
+  return !!switchTarget && !archived && !staged && normalizeProviderId(switchTarget.provider) !== normalizeProviderId(effectiveProvider);
 }
 
 export type ProviderSwitchTarget = { provider: string; model: string; modeId: string; profile?: string; thinkingOptionId?: string | null };

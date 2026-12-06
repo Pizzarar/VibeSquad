@@ -12,6 +12,7 @@ import {
   PROVIDER_OPTIONS,
   buildProviderModelOptions,
   effectiveStagedSwitch,
+  showProviderSwitchBtn,
   configNote,
   modesFor,
   nextModeInCycle,
@@ -182,7 +183,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       setSwitchBusy(false);
     }
   };
-  const providerSwitchBtn = switchTarget && !agent.archivedAt && normalizeProviderId(switchTarget.provider) !== normalizeProviderId(agent.provider) ? (
+  const providerSwitchBtn = showProviderSwitchBtn(switchTarget, staged, effectiveProvider, !!agent.archivedAt) && switchTarget ? (
     <button
       data-testid="drawer-switch-provider-btn"
       className="btn ghost small"
@@ -293,6 +294,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const activeModeObj = modes.find((m) => m.id === stagedModeId) ?? modes[0];
   const activeModeLabel = activeModeObj ? ((activeModeObj as any).label || (activeModeObj as any).name || activeModeObj.id) : (stagedModeId || "default");
   const stagedThinking = staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "";
+  // Demo keeps the full fallback list on every provider: B18b runs on the Gemini demo agent (demo-aud) and needs the Think row.
   const thinkingLevels = thinkingLevelsFor(agent as any, DEMO || !!staged, DEMO ? undefined : effectiveProvider);
   const thinkingSelect = !thinkingLevels.length ? null : (
             <select

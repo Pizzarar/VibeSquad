@@ -17,7 +17,7 @@ async function load() {
   const js = `const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
 ${stripTypeScriptTypes(slice("export function thinkingLevelsFor", "export function nextModeInCycle"))}
 ${stripTypeScriptTypes(slice("export const PROVIDER_MODEL_HINTS", "export const providerModelsCache"))}
-${stripTypeScriptTypes(slice("export function normalizeProviderId", "export function resolveProviderSwitchTarget").replace(/export type ProviderSwitchTarget[^\n]*\n/, ""))}`;
+${stripTypeScriptTypes(slice("export function effectiveStagedSwitch", "export function resolveProviderSwitchTarget").replace(/export type ProviderSwitchTarget[^\n]*\n/, ""))}`;
   return import(`data:text/javascript;charset=utf-8,${encodeURIComponent(js)}`);
 }
 
@@ -55,8 +55,20 @@ test("c. no staged switch when staged provider equals current (alias-normalized)
   assert.deepEqual(effectiveStagedSwitch(t("antigravity-cli"), "claude"), t("antigravity-cli"));
 });
 
-test("c. wiring: hook gates staged banner and ⇄ button on the normalized provider", () => {
-  const hook = readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8");
-  assert.match(hook, /effectiveStagedSwitch\(stagedSwitch !== undefined/);
-  assert.match(hook, /normalizeProviderId\(switchTarget\.provider\) !== normalizeProviderId\(agent\.provider\)/);
+test("a. gemini-cli / gemini-* provider ids also get the Gemini-only list", async () => {
+  const { buildProviderModelOptions } = await load();
+  const out = buildProviderModelOptions("gemini-cli", "gemini-4-neon-high", null, OFFERED);
+  assert.deepEqual(out.filter((m) => /^claude/i.test(m)), []);
+});
+
+test("c. ⇄ button hidden while a switch is staged, shown otherwise", async () => {
+  const { showProviderSwitchBtn } = await load();
+  const toGemini = { provider: "antigravity-cli" };
+  const staged = { provider: "antigravity-cli", model: "m", modeId: "x" };
+  // Claude agent, Gemini staged: header shows Gemini, so no "Switch to Gemini".
+  assert.equal(showProviderSwitchBtn(toGemini, staged, "antigravity-cli", false), false);
+  assert.equal(showProviderSwitchBtn(toGemini, null, "antigravity-cli", false), false, "even without staged object, target == shown provider");
+  assert.equal(showProviderSwitchBtn(toGemini, null, "claude", false), true, "plain Claude agent keeps the button");
+  assert.equal(showProviderSwitchBtn(toGemini, null, "claude", true), false, "archived");
+  assert.equal(showProviderSwitchBtn(null, null, "claude", false), false);
 });
