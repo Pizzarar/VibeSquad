@@ -23,6 +23,7 @@ import { refreshWhosHere } from "./whos-here.mjs";
 import { readAgentLogTail } from "./compact-step.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { effectiveCrunch } from "./crunch-pure.mjs";
+import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -342,13 +343,18 @@ export function unansweredOwnerMessages(events, { afterSeq = -1 } = {}) {
   return { text, lastSeq };
 }
 
-export function buildBrainstormInitialPrompt({ laneId, laneUpper, buddyName, summaryContent, latestPlan, pendingPrompt, inFlight, vibeMode = false, hubTeams = "", autoRetire = false, standing = false }) {
+const FIRST_BUDDY_TAIL = (laneId) =>
+  `Summary loaded from docs/brainstorm/${laneId}.md. This is a fresh lane and you are its first Buddy: do not just confirm you are ready. Using the brief and the lane scan above, open with 3 proposed units. For each give: goal · likely files (from the scan) · done-check · stakes (normal | tierA-security | tierA-invariant | mechanical). Mark your lean, then ask one question: which unit to start. Keep it short.`;
+
+export function buildBrainstormInitialPrompt({ laneId, laneUpper, buddyName, summaryContent, latestPlan, pendingPrompt, inFlight, vibeMode = false, hubTeams = "", autoRetire = false, standing = false, firstScan = "" }) {
   const tail =
     pendingPrompt && String(pendingPrompt).trim()
       ? `Pending message from the user to answer now:\n${defangPromptFences(String(pendingPrompt).trim())}`
       : autoRetire
         ? `Summary loaded from docs/brainstorm/${laneId}.md. Keep this first turn small: read the brief above, then wait for the user.`
-        : `Summary loaded from docs/brainstorm/${laneId}.md. Work the top Open item now: reply with your take or the next question on it, in a few short sentences. Ask the user only if you are blocked. Do not just confirm you are ready.`;
+        : firstScan
+          ? FIRST_BUDDY_TAIL(laneId)
+          : `Summary loaded from docs/brainstorm/${laneId}.md. Work the top Open item now: reply with your take or the next question on it, in a few short sentences. Ask the user only if you are blocked. Do not just confirm you are ready.`;
 
   return [
     `You are ${buddyName || `BRAINSTORM · ${laneUpper}`} (fresh start for lane \`${laneId}\`). Read the brief below before anything else.`,
@@ -374,6 +380,7 @@ export function buildBrainstormInitialPrompt({ laneId, laneUpper, buddyName, sum
     `--- END docs/brainstorm/${laneId}.md ---`,
     "",
     ...(inFlight ? [inFlight, ""] : []),
+    ...(firstScan ? [firstScan, ""] : []),
     ...(hubTeams ? [hubTeams, ""] : []),
     tail,
   ].join("\n");
@@ -979,7 +986,13 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         appendVsLogEntry({ teamId, laneId, agent: agentId, type: "metric", text: `buddy-carry: owner message carried to the successor chars=${carry.text.length}` });
       } catch {}
     }
+    // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
+    // briefs with any recorded decision keep the plain boot.
+    const firstScan = shouldFirstBuddyScan({ reason, agentId, liveForBoot, teamId, laneId, isHub: isBootHub, summaryContent: summary.content })
+      ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, teamId, cwd, rootDir, baseHome: body.vsHome })
+      : "";
     const initialPrompt = buildBrainstormInitialPrompt({
+      firstScan,
       hubTeams,
       inFlight: liveInFlightBlock({ agents: liveForBoot, laneId, teamId, budget: BOOT_CONTEXT_BUDGET - hubTeams.length }),
       laneId,
