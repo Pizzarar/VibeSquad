@@ -10,6 +10,9 @@
 //   - a `you` entry refs `decision:<id>` (what this API logs per answer / dismiss), or
 //   - its lane logs a newer owner `you` entry that is not a Decision Desk answer (the owner answered in chat), or
 //   - (label items) the label is cleared / snoozed, or the agent is no longer live.
+// G1 (docs/PLAN_DESK_DD_FRICTION.md): an item the Assistant groups with a newer one from the same Squad, lane and asker is
+// superseded: it leaves the feed (the GET lists it under `superseded`), and the answer to the newer one also refs it in
+// that `you` entry, so the log closes it for good.
 // Ids are content hashes (Squad, lane, ts, asker, text / agent, raised-at, reason), so an id names exactly what the owner saw.
 //
 // Answers go through the existing agent-prompt send path (RunnerBackend.sendAgentPrompt with { owner: true }, what the VS
@@ -24,7 +27,7 @@ import { isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
-import { createDecisionAssistant } from "./decision-assistant.mjs";
+import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
@@ -750,7 +753,7 @@ function applyAssistCached(assistant, items) {
  * Delivers one answer to one source item (the asker, else its lane's live lead / Buddy), then closes and logs it. The caller
  * has already claimed item.id in `inFlight`. Returns { status, error?, target?, via?, logged? }.
  */
-async function deliverOne(item, ans, { agents, teams, backend, appendLog, ownerName, pickLiveAgent }) {
+async function deliverOne(item, ans, { agents, teams, backend, appendLog, ownerName, pickLiveAgent }, alsoCloses = []) {
   try {
     let deliveredTo = null;
     let via = null;
@@ -769,12 +772,14 @@ async function deliverOne(item, ans, { agents, teams, backend, appendLog, ownerN
       via = target.via;
     }
     closedHere.set(item.id, Date.now());
+    for (const id of alsoCloses) closedHere.set(id, Date.now());
     notifyAnswered(item, ans);
     const summary = choiceLabel(item, ans);
     const text = deliveryLogSummary(item, ans, { deliveredTo, via });
     let logged = true;
     try {
-      appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [`${DECISION_REF_PREFIX}${item.id}`] });
+      // G1: superseded older asks of the same asker close with this entry (first ref stays the answered item).
+      appendLog({ teamId: item.squad, laneId: item.lane, agent: ownerName, type: "you", text, refs: [item.id, ...alsoCloses].map((id) => `${DECISION_REF_PREFIX}${id}`) });
     } catch (e) {
       logged = false;
       console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
@@ -799,6 +804,9 @@ async function deliverOne(item, ans, { agents, teams, backend, appendLog, ownerN
  * D3: an answer to an Assistant group (an item with `sourceIds`) goes to every source item, each to its own asker (or that
  * lane's fallback) with its own id, Squad, lane and asker from the log; the model's output never picks a recipient. Every
  * source id is claimed before the first send, so a concurrent POST for any of them cannot send twice.
+ * G1: sources may span lanes (and Squads, for a shared topic); each source is re-checked with mayGroup against the card
+ * and must still be open in the log. A source's superseded older asks (same Squad, lane and asker, still open) close with
+ * its `you` entry; they get no prompt of their own.
  */
 export async function answerDecisions(answers, deps) {
   const { backend, teams, appendLog, ownerName = "you", pickLiveAgent, now = Date.now(), assistant = decisionAssistant } = deps;
@@ -827,15 +835,27 @@ export async function answerDecisions(answers, deps) {
     if (ans.choice === "lean" && !item.lean) { results.push({ ...base, status: "rejected", error: "this item has no lean; use reply" }); continue; }
     if (ans.choice === "alt" && !(ans.altIndex < item.alts.length)) { results.push({ ...base, status: "rejected", error: `no option ${ans.altIndex} on this item (it has ${item.alts.length})` }); continue; }
     // Source items: routing fields from each original entry; the shown (possibly inferred) fields from the item answered.
+    const head = raw.get(item.id) ?? item;
     const sources = (Array.isArray(item.sourceIds) ? item.sourceIds : [item.id])
-      .map((id) => (id === item.id ? raw.get(id) ?? item : raw.get(id)))
-      .filter((m) => m && String(m.squad).toLowerCase() === String(item.squad).toLowerCase() && String(m.lane).toLowerCase() === String(item.lane).toLowerCase());
+      .map((id) => (id === item.id ? head : raw.get(id)))
+      .filter((m) => m && (m === head || mayGroup(m, head)));
     const claimed = sources.filter((m) => m.id === ans.id || (!closedHere.has(m.id) && !inFlight.has(m.id)));
     claimed.forEach((m) => inFlight.add(m.id));
+    // Superseded older asks per source: only open ones of the same Squad, lane and asker, claimed so no other POST sends them.
+    const supersedesOf = new Map((Array.isArray(item.sources) ? item.sources : [{ id: item.id, supersedes: item.supersedes }]).map((s) => [s?.id, Array.isArray(s?.supersedes) ? s.supersedes : []]));
+    const alsoCloses = new Map();
+    for (const m of claimed) {
+      const olds = (supersedesOf.get(m.id) ?? [])
+        .map((id) => raw.get(id))
+        .filter((o) => o && o.id !== m.id && String(o.squad).toLowerCase() === String(m.squad).toLowerCase() && String(o.lane).toLowerCase() === String(m.lane).toLowerCase() && o.askerId === m.askerId && !closedHere.has(o.id) && !inFlight.has(o.id))
+        .map((o) => o.id);
+      olds.forEach((id) => inFlight.add(id));
+      alsoCloses.set(m.id, olds);
+    }
     try {
       const shown = { ask: item.ask, decides: item.decides, lean: item.lean, alts: item.alts, kind: item.kind, inferred: Boolean(item.inferred), groupSize: Math.max(sources.length, claimed.length) };
       const per = [];
-      for (const m of claimed) per.push({ id: m.id, ...(await deliverOne({ ...m, ...shown, rawText: m.rawText }, ans, dctx)) });
+      for (const m of claimed) per.push({ id: m.id, ...(await deliverOne({ ...m, ...shown, rawText: m.rawText }, ans, dctx, alsoCloses.get(m.id))) });
       if (sources.length <= 1) {
         const { id: _id, ...one } = per[0];
         results.push({ ...base, ...one });
@@ -853,6 +873,7 @@ export async function answerDecisions(answers, deps) {
       });
     } finally {
       claimed.forEach((m) => inFlight.delete(m.id));
+      for (const olds of alsoCloses.values()) olds.forEach((id) => inFlight.delete(id));
     }
   }
   return results;
@@ -892,12 +913,16 @@ export async function handleDecisionsList(req, res, ctx) {
     }
     // D3: the Assistant pass. It never fails the feed: any error (or no key, a timeout, bad output) leaves the raw text.
     let items = withContext;
+    let superseded = [];
+    const assistant = ctx.assistant ?? decisionAssistant;
     try {
-      items = await (ctx.assistant ?? decisionAssistant).enrich(withContext, { hold });
+      items = await assistant.enrich(withContext, { hold });
+      // G1: items a newer same-asker ask replaced, for Done recently ("superseded", not answered). Pure over the cache.
+      if (typeof assistant.supersededOf === "function") superseded = assistant.supersededOf(withContext);
     } catch (e) {
       console.warn(`[vibesquad] decisions assistant failed: ${e?.message ?? e}`);
     }
-    return sendJson(res, 200, { ok: true, items, count: items.length, agentsOk, generatedAt: new Date(now).toISOString() });
+    return sendJson(res, 200, { ok: true, items, count: items.length, superseded, agentsOk, generatedAt: new Date(now).toISOString() });
   } catch (e) {
     console.warn(`[vibesquad] decisions list failed: ${e?.message ?? e}`);
     return sendJson(res, 500, { ok: false, error: "decisions list failed; see the server log" });

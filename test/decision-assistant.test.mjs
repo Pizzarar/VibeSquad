@@ -40,7 +40,7 @@ const ALPHA = [
   ny("rn-uilead", "ui", 6, "hey can I merge desk-u3? suite is green, I'd say yes"), // U1
   ny("rn-uilead", "ui", 5, "Merge U2?", { summary: "Merge U2?", decides: "U2 ships today", do: "merge", alt: ["wait"], kind: "yesno" }), // structured
   ny("rn-uibuddy", "ui", 4, "OK to merge desk-u3 now?"), // U2: near-duplicate of U1, same lane, other asker
-  ny("rn-artlead", "art", 3, "merge desk-u3 too?"), // U3: same words, other lane: never grouped
+  ny("rn-artlead", "art", 3, "merge desk-u3 too?"), // U3: same words, other lane of the same Squad: grouped (G1)
 ];
 const writeLog = (team, entries) => {
   const d = path.join(HOME, "teams", team);
@@ -51,6 +51,7 @@ const readLog = (team) => readFileSync(path.join(HOME, "teams", team, "log.jsonl
 const U1 = dec.logItemId("alpha", ALPHA[0]);
 const U2 = dec.logItemId("alpha", ALPHA[2]);
 const U3 = dec.logItemId("alpha", ALPHA[3]);
+const S1 = dec.logItemId("alpha", ALPHA[1]);
 
 const sends = [];
 const backend = {
@@ -119,9 +120,10 @@ test("1+2: an unstructured item gets inferred fields with exactly 1 model call; 
   useModel(m);
   const r = await get();
   assert.equal(r.status, 200, r.text);
-  assert.equal(m.calls, 1, "one call for all three unstructured items");
+  assert.equal(m.calls, 1, "one call for all four items");
   const sent = promptData(m.prompts[0].prompt);
-  assert.deepEqual(sent.items.map((i) => i.id).sort(), [U1, U2, U3].sort(), "only unstructured items go to the model");
+  assert.deepEqual(sent.items.map((i) => i.id).sort(), [U1, U2, U3, S1].sort(), "G1: the structured item rides the same call");
+  assert.deepEqual(sent.items.filter((i) => i.group_only).map((i) => i.id), [S1], "only the structured item is grouping-only");
   assert.equal(m.prompts[0].timeoutMs, asst.ASSIST_CALL_TIMEOUT_MS);
   const u1 = r.body.items.find((i) => i.id === U1);
   assert.equal(u1.inferred, true);
@@ -137,8 +139,9 @@ test("1+2: an unstructured item gets inferred fields with exactly 1 model call; 
   assert.equal(u1.squad, "alpha");
   assert.equal(u1.lane, "ui");
   const structured = r.body.items.find((i) => i.ask === "Merge U2?");
-  assert.equal(structured.inferred, undefined, "a structured item is never sent or marked");
+  assert.equal(structured.inferred, undefined, "a structured item is never rewritten or marked");
   assert.equal(structured.lean, "merge");
+  assert.equal(structured.kind, "yesno", "the model's kind for a group_only item is ignored");
 
   const again = await get();
   assert.equal(again.status, 200);
@@ -227,10 +230,17 @@ test("4: malformed / oversized / off-schema model output is rejected or clamped"
   assert.equal(asst.sanitizeInferred({ ask: "x", alts: [1, 2] }, "raw"), null);
   assert.equal(asst.sanitizeInferred(["x"], "raw"), null);
   assert.deepEqual(asst.sanitizeInferred({ lean: "do it", alts: ["do it", "skip"] }, "raw ask"), { ask: "raw ask", decides: "", lean: "do it", alts: ["skip"], kind: "" });
-  // dup_of across lanes, to itself, or to an unknown id is dropped.
-  const cross = asst.parseAssistOutput(JSON.stringify({ items: [{ id: "ny-a", ask: "a", dup_of: "ny-c" }, { id: "ny-b", ask: "b", dup_of: "ny-b" }] }), items, [{ id: "ny-c", squad: "alpha", lane: "art" }]);
+  // dup_of across Squads (not a shared topic), to itself, or to an unknown id is dropped; across lanes of one Squad it stays.
+  const cross = asst.parseAssistOutput(
+    JSON.stringify({ items: [{ id: "ny-a", ask: "a", dup_of: "ny-c" }, { id: "ny-b", ask: "b", dup_of: "ny-b" }] }),
+    items,
+    [{ id: "ny-c", squad: "beta", lane: "ui", rawText: "raw a" }],
+  );
   assert.equal(cross.get("ny-a").dupOf, null);
   assert.equal(cross.get("ny-b").dupOf, null);
+  const lanes = asst.parseAssistOutput(JSON.stringify({ items: [{ id: "ny-a", ask: "a", dup_of: "ny-c" }, { id: "ny-b", ask: "b", dup_of: "ny-zzz" }] }), items, [{ id: "ny-c", squad: "alpha", lane: "art" }]);
+  assert.equal(lanes.get("ny-a").dupOf, "ny-c");
+  assert.equal(lanes.get("ny-b").dupOf, null);
 });
 
 test("4 (HTTP): a malformed model output leaves the raw text on a 200", async () => {
@@ -250,42 +260,43 @@ test("model prompt: agent text rides only inside the JSON data document", () => 
   assert.equal(promptData(p).items[0].text, evil);
 });
 
-test("5: near-duplicates group into one item with both source ids; one answer reaches every source asker and closes both", async () => {
+test("5: near-duplicates group into one item with every source id; one answer reaches every source asker and closes all", async () => {
   const m = stubModel();
   useModel(m);
   const r = await get();
   const merged = r.body.items.filter((i) => /desk-u3/i.test(i.ask));
+  assert.equal(merged.length, 1);
   const group = merged.find((i) => i.id === U1);
-  assert.deepEqual(group.sourceIds, [U1, U2], "the oldest item heads the group");
-  assert.deepEqual(group.sources.map((s) => s.askerId), ["rn-uilead", "rn-uibuddy"]);
+  assert.deepEqual(group.sourceIds, [U1, U2, U3], "the oldest item heads the group");
+  assert.deepEqual(group.sources.map((s) => [s.askerId, s.lane]), [["rn-uilead", "ui"], ["rn-uibuddy", "ui"], ["rn-artlead", "art"]]);
+  assert.deepEqual(group.askedBy, [{ squad: "alpha", lane: "ui" }, { squad: "alpha", lane: "art" }], "G1: the same ask in another lane of the Squad joins");
   assert.equal(r.body.items.find((i) => i.id === U2), undefined, "the duplicate is folded into the group");
-  const art = r.body.items.find((i) => i.id === U3);
-  assert.ok(art, "the same ask in another lane stays its own item");
-  assert.equal(art.sourceIds, undefined);
+  assert.equal(r.body.items.find((i) => i.id === U3), undefined);
 
   const res = await call("POST", "/__vibesquad/decisions/answer", { answers: [{ id: U1, choice: "lean" }] });
   assert.equal(res.status, 200, res.text);
   assert.equal(res.body.ok, true);
   assert.equal(res.body.results[0].status, "delivered");
-  assert.deepEqual(res.body.results[0].members.map((x) => [x.id, x.target, x.via]), [[U1, "rn-uilead", "asker"], [U2, "rn-uibuddy", "asker"]]);
-  assert.deepEqual(sends.map((s) => s.id), ["rn-uilead", "rn-uibuddy"]);
+  assert.deepEqual(res.body.results[0].members.map((x) => [x.id, x.target, x.via]), [[U1, "rn-uilead", "asker"], [U2, "rn-uibuddy", "asker"], [U3, "rn-artlead", "asker"]]);
+  assert.deepEqual(sends.map((s) => s.id), ["rn-uilead", "rn-uibuddy", "rn-artlead"]);
   for (const s of sends) {
     assert.equal(s.opts.owner, true);
     assert.match(s.text, /Go with your lean: "merge"/);
-    assert.match(s.text, /2 matching needs-you at once/);
+    assert.match(s.text, /3 matching needs-you at once/);
     assert.match(s.text, /Decision Desk assistant/);
   }
   assert.match(sends[0].text, new RegExp(`Decision ${U1}`));
   assert.match(sends[1].text, new RegExp(`Decision ${U2}`));
   assert.match(sends[1].text, /raw: "OK to merge desk-u3 now\?"/);
-  const youRefs = readLog("alpha").filter((e) => e.type === "you").map((e) => e.refs[0]);
-  assert.deepEqual(youRefs, [`decision:${U1}`, `decision:${U2}`]);
+  assert.match(sends[2].text, /alpha › art/, "each source keeps its own lane");
+  const you = readLog("alpha").filter((e) => e.type === "you");
+  assert.deepEqual(you.map((e) => [e.lane, e.refs]), [["ui", [`decision:${U1}`]], ["ui", [`decision:${U2}`]], ["art", [`decision:${U3}`]]]);
   const after = await get();
-  assert.equal(after.body.items.find((i) => i.id === U1 || i.id === U2), undefined, "both sources closed");
+  assert.equal(after.body.items.find((i) => i.id === U1 || i.id === U2 || i.id === U3), undefined, "every source closed");
   // A stale client answering the folded source id directly cannot send it again.
   const again = await call("POST", "/__vibesquad/decisions/answer", { answers: [{ id: U2, choice: "lean" }] });
   assert.equal(again.body.results[0].status, "rejected");
-  assert.equal(sends.length, 2);
+  assert.equal(sends.length, 3);
 });
 
 // A backend whose sends block on a gate; `entered` resolves once the first send has started (all claims are made by then).
@@ -310,7 +321,7 @@ test("5: a group source already being answered is not sent twice (claim before s
   g.release();
   const firstRes = await first;
   assert.equal(firstRes[0].status, "delivered");
-  assert.deepEqual(second[0].members.map((x) => [x.id, x.status]), [[U1, "delivered"], [U2, "rejected"]]);
+  assert.deepEqual(second[0].members.map((x) => [x.id, x.status]), [[U1, "delivered"], [U3, "delivered"], [U2, "rejected"]]);
   assert.equal(second[0].status, "delivered", "the claimed part was delivered");
   assert.equal(sends.filter((s) => s.id === "rn-uibuddy").length, 1, "U2's asker got exactly one prompt");
 });
@@ -328,8 +339,8 @@ test("5: a group answer claims every source before its first send", async () => 
   assert.equal(sends.length, 0, "nothing sent while the group holds the claims");
   g.release();
   const res = await group;
-  assert.deepEqual(res[0].members.map((x) => [x.id, x.status]), [[U1, "delivered"], [U2, "delivered"]]);
-  assert.deepEqual(sends.map((s) => s.id), ["rn-uilead", "rn-uibuddy"]);
+  assert.deepEqual(res[0].members.map((x) => [x.id, x.status]), [[U1, "delivered"], [U2, "delivered"], [U3, "delivered"]]);
+  assert.deepEqual(sends.map((s) => s.id), ["rn-uilead", "rn-uibuddy", "rn-artlead"]);
 });
 
 test("L1: owner detection uses the owner's name and the roster, not the rn- shape", () => {
