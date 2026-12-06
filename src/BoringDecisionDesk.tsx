@@ -713,6 +713,63 @@ export function useDecisionCount(views: readonly TeamView[] = [], folders: reado
   return useMemo(() => countVisibleDecisions(views, folders, s.items, overrides), [views, folders, s.items, overrides]);
 }
 
+/** Server cap per answer request (mirrors DECISIONS_MAX_BATCH in server/decisions.mjs; a test pins them equal). */
+export const ANSWER_CHUNK_SIZE = 25;
+
+export type ChunkedSendResult = {
+  results: AnswerResultItem[];
+  /** Answers never accepted by the server (the failed chunk and everything after it); they stay staged. */
+  unsent: AnswerPayloadItem[];
+  /** Request-level error from the chunk that stopped the send, if any. */
+  error?: string;
+  requests: number;
+};
+
+/** Send a batch in chunks of <=ANSWER_CHUNK_SIZE in order. Stops at the first request-level failure (a server error usually repeats), leaving the rest unsent. */
+export async function sendAnswersInChunks(
+  batch: readonly AnswerPayloadItem[],
+  dispatch: (chunk: AnswerPayloadItem[]) => Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }>,
+  onProgress?: (sent: number, total: number) => void,
+): Promise<ChunkedSendResult> {
+  const results: AnswerResultItem[] = [];
+  let requests = 0;
+  for (let i = 0; i < batch.length; i += ANSWER_CHUNK_SIZE) {
+    const chunk = batch.slice(i, i + ANSWER_CHUNK_SIZE);
+    requests++;
+    let res: { ok: boolean; results: AnswerResultItem[]; error?: string };
+    try {
+      res = await dispatch(chunk);
+    } catch (e) {
+      res = { ok: false, results: [], error: e instanceof Error ? e.message : String(e) };
+    }
+    if (res.error) return { results, unsent: batch.slice(i), error: res.error, requests };
+    results.push(...res.results);
+    onProgress?.(Math.min(i + chunk.length, batch.length), batch.length);
+  }
+  return { results, unsent: [], requests };
+}
+
+/** Synchronous re-entrancy guard: a ref flips before any React state commits, so a double click or the undo timer can't run two sends. */
+export async function runExclusive<T>(flag: { current: boolean }, fn: () => Promise<T>): Promise<T | undefined> {
+  if (flag.current) return undefined;
+  flag.current = true;
+  try {
+    return await fn();
+  } finally {
+    flag.current = false;
+  }
+}
+
+/** Banner for a send that stopped at a request-level error. Counts delivered answers, and per-answer failures stay staged too. */
+export function partialFailureText(delivered: number, total: number, unsent: number, failed: number, error: string): string {
+  return `Sent ${delivered} of ${total}; ${unsent + failed} still staged${failed > 0 ? ` (${failed} failed)` : ""}: ${error}`;
+}
+
+/** Left bar status while a send is in flight. */
+export function sendingStatusText(progress: { sent: number; total: number } | null): string {
+  return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
+}
+
 async function dispatchAnswerBatch(batch: AnswerPayloadItem[]): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
@@ -770,6 +827,7 @@ export function BoringDecisionDesk({
   const [logRev, setLogRev] = useState(0);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
+  const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
@@ -780,6 +838,7 @@ export function BoringDecisionDesk({
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [flashCardId, setFlashCardId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sendingRef = useRef(false);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNeedLookRef = useRef<string | null>(null);
@@ -901,17 +960,20 @@ export function BoringDecisionDesk({
     });
   };
 
-  const executeBatch = async (toSend: AnswerPayloadItem[]) => {
+  const executeBatch = (toSend: AnswerPayloadItem[]) => runExclusive(sendingRef, () => executeBatchInner(toSend));
+
+  const executeBatchInner = async (toSend: AnswerPayloadItem[]) => {
     cancelPending();
     setSending(true);
+    setProgress(toSend.length > ANSWER_CHUNK_SIZE ? { sent: 0, total: toSend.length } : null);
     setBanner(null);
     setBannerOpen(false);
     setLastSent(null); // a send that errors must never expose the previous batch's details
     const itemsById = new Map(store.items.map((i) => [i.id, i]));
     const payloadById = new Map(toSend.map((b) => [b.id, b]));
     try {
-      const res = await dispatchAnswerBatch(toSend);
-      if (res.error) {
+      const res = await sendAnswersInChunks(toSend, dispatchAnswerBatch, (sent, total) => setProgress({ sent, total }));
+      if (res.error && res.results.length === 0) {
         setBanner({ tone: "err", text: res.error });
         return;
       }
@@ -942,17 +1004,20 @@ export function BoringDecisionDesk({
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
       setLastSent(okCount > 0 ? sentDetails : null);
-      if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
+      if (res.error) {
+        setBanner({ tone: "err", text: partialFailureText(okCount, toSend.length, res.unsent.length, failCount, res.error) });
+      } else if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
       else setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` });
       await refreshDecisions();
       setLogRev((n) => n + 1);
     } finally {
       setSending(false);
+      setProgress(null);
     }
   };
 
   const startSend = () => {
-    if (batch.length === 0 || sending || pending) return;
+    if (batch.length === 0 || sending || pending || sendingRef.current || timerRef.current) return;
     const toSend = [...batch];
     const deadline = Date.now() + undoMs;
     setBanner(null);
@@ -1455,6 +1520,10 @@ export function BoringDecisionDesk({
             <span className="boring-decision-undo-msg" data-testid="boring-decision-undo-msg">
               {`Sending ${pending.batch.length} ${pending.batch.length === 1 ? "answer" : "answers"} in ${pending.remainingSec}s…`}
             </span>
+          ) : sending ? (
+            <span className="boring-decision-bar-hint" data-testid="boring-decision-sending-msg">
+              {sendingStatusText(progress)}
+            </span>
           ) : (
             <div className="boring-decision-banner-wrap">
               <div className="boring-decision-banner-head">
@@ -1540,7 +1609,9 @@ export function BoringDecisionDesk({
                 onClick={startSend}
               >
                 {sending
-                  ? "Sending…"
+                  ? progress && progress.total > ANSWER_CHUNK_SIZE
+                    ? `Sending ${progress.sent}/${progress.total}…`
+                    : "Sending…"
                   : `Send ${batch.length} ${batch.length === 1 ? "answer" : "answers"}${hiddenStagedLabel.suffix}`}
               </button>
             </>

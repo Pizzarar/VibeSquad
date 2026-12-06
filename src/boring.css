@@ -2268,6 +2268,8 @@ html[data-vibe="boring"] .boring-decision-send-btn {
   background: var(--accent);
   color: var(--on-accent);
   font: 700 13px/18px var(--sans);
+  font-variant-numeric: tabular-nums;
+  min-width: 158px;
   cursor: pointer;
 }
 html[data-vibe="boring"] .boring-decision-send-btn:disabled {
