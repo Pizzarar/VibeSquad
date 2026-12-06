@@ -441,6 +441,54 @@ test("rn-80f82116e662 M1: python / python3 (and every other interpreter) may wri
   }
 });
 
+test("rn-80f82116e662 M2: awk `>` in a string, git -c / --config-env / difftool, xxd outfiles and other option writes", () => {
+  for (const cmd of [
+    "awk 'BEGIN { print \"}\" > \"evil.txt\" }'",
+    "awk 'BEGIN { print \";\" > \"evil.txt\" }'",
+    "awk 'BEGIN { printf \"x\" >> \"evil.txt\" }'",
+    "awk 'BEGIN { getline x < \"f\" }'",
+    "git -c core.fsmonitor=\"touch evil\" status",
+    "git -c diff.external=\"sh -c 'touch x'\" diff",
+    "git -c diff.tool=x -c difftool.x.cmd=\"touch y\" difftool -y",
+    "git difftool -y",
+    "git --config-env=core.pager=X log",
+    "git --exec-path=/tmp/x status",
+    "git grep -O'touch x' foo",
+    "git grep --open-files-in-pager=touch foo",
+    "git log --outp=x.txt",
+    "git log --output x.txt",
+    "git fetch --upload-pack='touch x' .",
+    "git fetch origin master:master",
+    "git config --get core.pager --add x y",
+    "echo 6869 | xxd -r -p - evil.txt",
+    "xxd a.bin",
+    "rg --pre ./evil.sh x",
+    "rg --pre=./evil.sh x",
+    "tree -o out.txt",
+    "tree -fo out.txt",
+    "file -C -m x",
+    "sort --compress-program=sh f",
+    "sort -o out f",
+    "sort -ro out f",
+    "uniq in out",
+    "find . -fprint out",
+    "find . -newerXY x",
+    "less -o log f",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "git config --get user.name",
+    "git config --list --show-origin",
+    "git grep -n foo -- src",
+    "git log -p --stat --since=2.weeks -- server",
+    "find . -name '*.mjs' -not -path './node_modules/*' -print",
+    "file a.png",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
