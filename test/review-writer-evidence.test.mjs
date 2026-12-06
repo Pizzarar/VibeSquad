@@ -1215,11 +1215,21 @@ test(
       const got = await resolveWriterFamilies({ labels, cwd: wt, agents, evidence: ({ branch, base, runs }) => loadWriterEvidence({ cwd: wt, branch, base, runs, home, git: stub }) });
       assert.deepEqual(got.families, ["claude", "gemini"]);
     }
-    // A reflog read returning more lines than the cap: the extras are ignored, the read still succeeds.
-    const junk = Array.from({ length: MAX_BRANCH_COMMITS + 5 }, (_, i) => `${(i + 1).toString(16).padStart(40, "0")}\x1fx@{1}\x1fcommit: j\x1f1\x1f1\x1f`).join("\n");
-    const flood = async (cwd, args) => (args.includes("-g") ? junk : realGit(cwd, args));
-    const flooded = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home, git: flood });
-    assert.deepEqual(flooded.commits.map((c) => [c.sha, c.inScope]), [[c1, true]]);
+    // rn-24ee81d973c6 L1: a reflog read returning more lines than the cap: lines past MAX_BRANCH_COMMITS are ignored, the read
+    // still succeeds. Valid-format filler own-commit lines (sha, %gd, %ct, one parent, `commit:` subject) come first; w1's real
+    // line sits at index `at`. At index MAX_BRANCH_COMMITS it is past the cap (not recovered); one earlier it is recovered.
+    const ct = Number(git(wt, ["log", "-1", "--format=%ct", w1]));
+    const parent = git(wt, ["rev-parse", `${w1}^`]);
+    const line = (sha) => [sha, `refs/heads/${UNIT}@{${ct}}`, String(ct), parent, "commit: filler"].join("\x1f");
+    const floodAt = (at) => {
+      const lines = Array.from({ length: at }, (_, i) => line((i + 1).toString(16).padStart(40, "0")));
+      lines.push(line(w1), ...Array.from({ length: 5 }, (_, i) => line((at + i + 2).toString(16).padStart(40, "0"))));
+      return async (cwd, args) => (args.includes("-g") ? lines.join("\n") : realGit(cwd, args));
+    };
+    const capped = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home, git: floodAt(MAX_BRANCH_COMMITS) });
+    assert.deepEqual(capped.commits.map((c) => [c.sha, c.inScope]), [[c1, true]], "w1 past the cap is not recovered");
+    const inCap = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home, git: floodAt(MAX_BRANCH_COMMITS - 1) });
+    assert.deepEqual(inCap.commits.map((c) => [c.sha, c.inScope]), [[c1, true], [w1, false]], "control: w1 inside the cap is");
     // The branch reflog really gone (expired): today's result.
     git(main, ["reflog", "expire", "--expire=all", "--all"]);
     git(wt, ["reflog", "expire", "--expire=all", "--all"]);
