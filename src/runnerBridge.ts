@@ -125,21 +125,90 @@ const WATCHDOG_MS = 40000;
 /** Pure reducer for the roster view of the stream. Returns the next roster, or null when the event does not change it. */
 export function reduceRunnerRoster(roster: Map<string, PaseoAgent>, ev: RunnerStreamEvent): Map<string, PaseoAgent> | null {
   if (ev.kind === "roster") return new Map(ev.agents.map((a) => [a.id, a]));
-  if (ev.kind === "agent") return new Map(roster).set(ev.agent.id, ev.agent);
+  if (!rosterEventChanges(roster, ev)) return null;
+  const next = new Map(roster);
+  applyRunnerEventInPlace(next, ev);
+  return next;
+}
+
+const rosterEventChanges = (roster: Map<string, PaseoAgent>, ev: RunnerStreamEvent) =>
+  ev.kind === "roster" || ev.kind === "agent" || ((ev.kind === "tools" || ev.kind === "remove") && roster.has(ev.agentId));
+
+/**
+ * E2 (bug-1206e): the same reduction as reduceRunnerRoster, but mutating `roster` (the bridge owns its map and never hands it
+ * out), so a burst of N events costs N small edits instead of N copies of a ~1175-entry map. Returns whether it changed.
+ */
+export function applyRunnerEventInPlace(roster: Map<string, PaseoAgent>, ev: RunnerStreamEvent): boolean {
+  if (ev.kind === "roster") {
+    roster.clear();
+    for (const a of ev.agents) roster.set(a.id, a);
+    return true;
+  }
+  if (ev.kind === "agent") return void roster.set(ev.agent.id, ev.agent), true;
   if (ev.kind === "tools") {
     const a = roster.get(ev.agentId);
-    if (!a) return null;
+    if (!a) return false;
     const next: PaseoAgent = { ...a, openToolSince: ev.openToolSince ?? null, openToolName: ev.openToolName ?? null, openToolTimeoutMs: ev.openToolTimeoutMs ?? null };
     // A tool event is activity: move updatedAt forward (never back, so a late delta can't undo a newer upsert).
     if (ev.updatedAt && !(Date.parse(ev.updatedAt) <= Date.parse(a.updatedAt ?? ""))) next.updatedAt = ev.updatedAt;
-    return new Map(roster).set(ev.agentId, next);
+    roster.set(ev.agentId, next);
+    return true;
   }
-  if (ev.kind === "remove" && roster.has(ev.agentId)) {
-    const next = new Map(roster);
-    next.delete(ev.agentId);
-    return next;
-  }
-  return null;
+  if (ev.kind === "remove") return roster.delete(ev.agentId);
+  return false;
+}
+
+/**
+ * E2 (bug-1206e): coalesce roster events into one store update per frame. The server sends bursts (40-380 events arriving in
+ * the same few ms); applying each one was its own full store update + synchronous React commit (25-50 ms each), so a burst
+ * froze the window for seconds. Events still reduce into the private roster in arrival order; only the publish is batched.
+ * `flush` publishes the final roster with every id a remove event dropped and whether any event was a snapshot: the same end
+ * state as applying the events one by one (callers flush first whenever batching would change that, see startRunnerBridge).
+ */
+export function createRosterBatcher(
+  publish: (removedIds: string[], snapshot: boolean) => void,
+  schedule: (flush: () => void) => () => void = scheduleFrame,
+) {
+  let pending: { removed: string[]; snapshot: boolean } | null = null;
+  let cancel: (() => void) | null = null;
+  const flush = () => {
+    cancel?.();
+    cancel = null;
+    if (!pending) return;
+    const { removed, snapshot } = pending;
+    pending = null;
+    publish(removed, snapshot);
+  };
+  return {
+    flush,
+    /** Has a pending remove for `id` (re-adding it in the same batch would skip the archive a one-by-one apply makes). */
+    removedPending: (id: string) => !!pending?.removed.includes(id),
+    hasPending: () => !!pending,
+    add(removedId: string | null, snapshot: boolean) {
+      pending ??= { removed: [], snapshot: false };
+      if (removedId) pending.removed.push(removedId);
+      if (snapshot) pending.snapshot = true;
+      cancel ??= schedule(flush);
+    },
+  };
+}
+
+/** Next animation frame, with a timer fallback: rAF does not run in a hidden window and must not hold roster changes forever. */
+function scheduleFrame(fn: () => void): () => void {
+  let done = false;
+  const run = () => {
+    if (done) return;
+    done = true;
+    fn();
+  };
+  const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run) : null;
+  const timer = setTimeout(run, raf === null ? 0 : 100);
+  (timer as { unref?: () => void }).unref?.();
+  return () => {
+    done = true;
+    if (raf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    clearTimeout(timer);
+  };
 }
 
 // Local-first overlay. The store applies optimistic edits (upsertLocalAgent / removeLocalAgent / config picks) instantly, but the
@@ -227,7 +296,7 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
     .then((s) => {
       resolveStatusLoaded();
       if (!s || !s.enabled || typeof EventSource === "undefined") return; // runner off: stay inert for this page load
-      let roster = new Map<string, PaseoAgent>();
+      const roster = new Map<string, PaseoAgent>();
       let es: EventSource | null = null;
       let backoff = RECONNECT_MIN_MS;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -298,18 +367,23 @@ export function startRunnerBridge(apply: (agents: PaseoAgent[], archivedIds: str
         if (ev.kind === "timeline") return notifyTimeline(ev.agentId);
         if (ev.kind === "tester-thread") return notifyTimeline();
         // Runner unreachable: the server says "disconnected" instead of an (empty) roster, so keep every agent we have.
+        if (ev.kind === "disconnected" || ev.kind === "connected") batch.flush();
         if (ev.kind === "disconnected") return onConnection?.(false);
         if (ev.kind === "connected") {
           onConnection?.(true);
           return notifyTimeline(undefined, true);
         }
-        const next = reduceRunnerRoster(roster, ev);
-        if (!next) return;
-        roster = next;
+        // Keep the one-by-one end state: a snapshot, or re-adding an agent a pending remove archives, publishes the batch first.
+        if (ev.kind === "roster" || (ev.kind === "agent" && batch.removedPending(ev.agent.id))) batch.flush();
+        if (!applyRunnerEventInPlace(roster, ev)) return;
         if (ev.kind === "remove") localAgents.delete(ev.agentId);
-        apply(overlayRoster([...roster.values()]), ev.kind === "remove" ? [ev.agentId] : [], ev.kind === "roster");
-        if (ev.kind === "roster") notifyTimeline(undefined, true);
+        batch.add(ev.kind === "remove" ? ev.agentId : null, ev.kind === "roster");
+        if (ev.kind === "roster") batch.flush(); // a snapshot (connect/reconnect, rare) lands at once: rosterLoaded + deep links key off it
       };
+      const batch = createRosterBatcher((removed, snapshot) => {
+        apply(overlayRoster([...roster.values()]), removed, snapshot);
+        if (snapshot) notifyTimeline(undefined, true);
+      });
       connect();
     })
     .catch(() => resolveStatusLoaded());
