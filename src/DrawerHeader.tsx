@@ -295,8 +295,11 @@ export function modesFor(agent: { availableModes?: ReadonlyArray<{ id: string }>
 }
 
 /** Thinking levels the agent's provider accepts (toAgent.thinkingOptions); empty = no thinking picker. */
-export function thinkingLevelsFor(agent: { thinkingOptions?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean): string[] {
-  return useFallback ? ["low", "medium", "high"] : (agent.thinkingOptions ?? []).map((o) => o.id);
+export function thinkingLevelsFor(agent: { thinkingOptions?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean, provider?: string): string[] {
+  // runner.setConfig takes a thinking level for claude only (configPatch); Gemini/others carry effort in the model id (-low/-high...),
+  // so the fallback list must not give them a second, rejected effort control.
+  if (useFallback) return provider === undefined || normalizeProviderId(provider) === "claude" ? ["low", "medium", "high"] : [];
+  return (agent.thinkingOptions ?? []).map((o) => o.id);
 }
 
 export function nextModeInCycle(modes: Array<{ id: string }>, currentId: string | null): string {
@@ -351,7 +354,7 @@ export async function setThinkingHelper(agent: PaseoAgent, optionId: string | nu
 
 export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
   claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5"],
-  "antigravity-cli": [GEMINI_TOP_MODEL, "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"],
+  "antigravity-cli": [GEMINI_TOP_MODEL, "gemini-3.8-flash"],
   antigravity: [GEMINI_TOP_MODEL, "gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash"],
   gemini: [GEMINI_TOP_MODEL, "gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash"],
   codex: ["gpt-5.4", "gpt-5.3-codex", "gpt-4o", "gpt-4o-mini"],
@@ -368,8 +371,14 @@ export function buildProviderModelOptions(
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
+  // The Gemini runner (antigravity-cli) also serves Claude through the agy-claude pool, but that pool takes routed spawns only:
+  // a Gemini picker lists Gemini ids. The agent's own current model is always kept, so an agy-claude agent still shows its pick.
+  const provFamily = String(provider ?? "").trim().toLowerCase().split("/")[0];
+  const geminiRunner = provFamily === "antigravity-cli" || provFamily === "antigravity" || provFamily === "gemini";
+  const current = typeof currentModel === "string" ? currentModel.trim() : "";
   const add = (val?: string | null) => {
     const trimmed = typeof val === "string" ? val.trim() : "";
+    if (geminiRunner && trimmed !== current && /^claude/i.test(trimmed)) return;
     if (trimmed && !seen.has(trimmed)) {
       seen.add(trimmed);
       out.push(trimmed);
@@ -474,6 +483,12 @@ export function normalizeProviderId(provider: string): string {
   if (norm === "claude" || norm === "anthropic" || norm.startsWith("claude-")) return "claude";
   if (norm === "codex" || norm === "openai") return "codex";
   return norm;
+}
+
+/** A staged switch to the provider the agent is already on is no switch at all (stale staging, alias mismatch). */
+export function effectiveStagedSwitch(staged: ProviderSwitchTarget | null | undefined, currentProvider: string): ProviderSwitchTarget | null {
+  if (!staged) return null;
+  return normalizeProviderId(staged.provider) === normalizeProviderId(currentProvider) ? null : staged;
 }
 
 export type ProviderSwitchTarget = { provider: string; model: string; modeId: string; profile?: string; thinkingOptionId?: string | null };

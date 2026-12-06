@@ -11,6 +11,7 @@ import { setLastBrainstormProfile } from "./pinActions";
 import {
   PROVIDER_OPTIONS,
   buildProviderModelOptions,
+  effectiveStagedSwitch,
   configNote,
   modesFor,
   nextModeInCycle,
@@ -54,7 +55,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const [reloadError, setReloadError] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [internalStagedSwitch, setInternalStagedSwitch] = useState<ProviderSwitchTarget | null>(null);
-  const staged = stagedSwitch !== undefined ? stagedSwitch : internalStagedSwitch;
+  const staged = effectiveStagedSwitch(stagedSwitch !== undefined ? stagedSwitch : internalStagedSwitch, agent.provider);
   const stageSwitch = (target: ProviderSwitchTarget | null) => {
     if (onStageSwitch) onStageSwitch(target);
     else setInternalStagedSwitch(target);
@@ -181,7 +182,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       setSwitchBusy(false);
     }
   };
-  const providerSwitchBtn = switchTarget && !agent.archivedAt ? (
+  const providerSwitchBtn = switchTarget && !agent.archivedAt && normalizeProviderId(switchTarget.provider) !== normalizeProviderId(agent.provider) ? (
     <button
       data-testid="drawer-switch-provider-btn"
       className="btn ghost small"
@@ -292,7 +293,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const activeModeObj = modes.find((m) => m.id === stagedModeId) ?? modes[0];
   const activeModeLabel = activeModeObj ? ((activeModeObj as any).label || (activeModeObj as any).name || activeModeObj.id) : (stagedModeId || "default");
   const stagedThinking = staged ? staged.thinkingOptionId ?? agent.thinkingOptionId ?? "" : agent.thinkingOptionId ?? "";
-  const thinkingLevels = thinkingLevelsFor(agent as any, DEMO || !!staged);
+  const thinkingLevels = thinkingLevelsFor(agent as any, DEMO || !!staged, effectiveProvider);
   const thinkingSelect = !thinkingLevels.length ? null : (
             <select
               data-testid="drawer-thinking-select"
