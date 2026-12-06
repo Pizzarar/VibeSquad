@@ -12,6 +12,7 @@
 // Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
+import path from "node:path";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
@@ -128,11 +129,8 @@ function isWriterRun(a) {
   return true;
 }
 
-/**
- * Source (b): writer families of a branch from the agent list. A run counts when its worktree basename (or its `unit` /
- * `branch` label) is the branch and it is a writer run. Several families wrote it -> all of them (none may review).
- */
-export function writerFamiliesFromAgents(branch, agents) {
+/** The candidate writer runs of a branch: writer runs whose worktree basename or `unit` / `branch` label is the branch. */
+export function branchWriterRuns(branch, agents) {
   const want = clean(branch).toLowerCase();
   if (!want || !Array.isArray(agents)) return [];
   const out = [];
@@ -141,8 +139,452 @@ export function writerFamiliesFromAgents(branch, agents) {
     if (!isWriterRun(a)) continue;
     const labels = a.labels ?? {};
     const names = [worktreeNameOfCwd(a.cwd), clean(labels.unit).toLowerCase(), clean(labels.branch).toLowerCase()];
-    if (!names.includes(want)) continue;
-    const f = reviewFamilyOf(a.provider, a.model || labels["vs.model"]);
+    if (names.includes(want)) out.push(a);
+  }
+  return out;
+}
+
+const familyOfRun = (a) => reviewFamilyOf(a.provider, a.model || a.labels?.["vs.model"]);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// idea-1782 / idea-1785 (@bug): who WROTE the branch (or the reviewed range), not who ran on it.
+// Two records the Review caller cannot forge are joined: the runner's own log of each candidate run (created/last event
+// time, and every tool call it made) and the branch's commits in git (author + committer time). A run is a writer when
+//   - it is still running (it may yet write), or
+//   - an in-scope commit's author or committer time falls inside its lifetime (commit attribution), or
+//   - its runner log is missing/unreadable or it has no known lifetime (cannot tell: fail closed), or
+//   - it made a may-write tool call after its own last commit on the branch (all of them when it never committed): edits it
+//     left for someone else to commit (fail closed: any edit tool, any shell command not provably read-only).
+// Fallback to every candidate run (the pre-1782 rule) when the evidence is missing or a non-merge in-scope commit belongs to
+// no candidate run's lifetime (a lead commit, a cherry-pick, a rewritten date): an unexplained commit never shrinks the set.
+// Scope = the reviewed range when the Review spawn names a base (reviewRangeBaseOf) that is an ancestor of the branch tip,
+// else the whole branch (fork point..tip). The range end is always the branch tip, never the caller's.
+// Known limit: a run that commits only part of its edits (`git add a; git commit`) and leaves the rest for the next run is
+// judged by its tool calls after its last commit; its edits made before that commit and left unstaged are not seen. A
+// background command is judged when it starts: one started before the run's last commit and still writing after it is not
+// seen. Branch names are matched lowercased; a mixed-case branch has no such ref, so its evidence is null (every run counts).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Labels on a Review spawn naming the reviewed range: `<base>` or `<base>..<tip>` (the tip part is ignored). */
+export const REVIEW_RANGE_LABEL_KEYS = Object.freeze(["reviewRange", "review-range", "reviewBase", "review-base"]);
+/**
+ * Clock slack around a run's lifetime when matching commit times. Same machine, one clock: a run's own commit happens inside
+ * a tool call whose result event is logged after it, so its time is <= the run's last event; git stores whole seconds
+ * (floored). Wider slack would hand the next run's first commits to a run cancelled just before it (idea-1782 tui-b7d).
+ */
+export const COMMIT_SLACK_BEFORE_MS = 2 * 1000;
+export const COMMIT_SLACK_AFTER_MS = 10 * 1000;
+/** git commit times are floored to the second: the `git commit` call itself can be logged up to 1 s after its commit time. */
+const COMMIT_TIME_FLOOR_MS = 1000;
+
+/** The base commit-ish a Review spawn's range label names ("" when none). Only revision-safe characters are accepted. */
+export function reviewRangeBaseOf(labels) {
+  for (const k of REVIEW_RANGE_LABEL_KEYS) {
+    const raw = clean(labels?.[k]);
+    if (!raw) continue;
+    const base = raw.split("..")[0].trim();
+    if (/^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/.test(base) && !base.includes("..")) return base;
+  }
+  return "";
+}
+
+// Shell read-only classifier. rn-8226a3cc77fe: a minimal allowlist, small enough to be obviously right (third round of
+// bypasses: the per-program parsers for sed, awk, find, sort, uniq, printf ... are gone). A shell call is read-only ONLY when
+//   - the text is one line of tab / printable ASCII with no `#`, no `\` and no quote right before `<` / `>`
+//     (rn-d9a4399c6247: the tokenizer models no comments or escapes; it does not learn more bash, the input fails closed);
+//   - every word is plain literal text: any unquoted `$` or backtick (in double quotes too), glob `*?[`, brace `{a,b}`,
+//     heredoc / here-string, subshell or process substitution `( )`, background `&` or `|&` makes it may-write;
+//   - its segments are joined only by `|`, `&&`, `||` or `;`;
+//   - every segment runs a program in READ_ONLY_PROGRAMS, named bare, whose arguments cannot write a file or run a command
+//     (git and vs: a few read-only subcommands, no global flags; grep: known flags only). Everything else may write,
+//     including an assignment, sed, awk, printf, sort, uniq, find, jq, rg, test / [ / [[ (their arithmetic runs `a[$(...)]`),
+//     every interpreter and every program not listed;
+//   - every output redirect goes to /dev/null, /dev/stdout or /dev/stderr (or dups / closes an fd).
+// Over-counting writers only restores the older, stricter result (more writer families).
+// Known limit: git runs programs named in the repo config (core.fsmonitor on status / diff, a diff textconv driver on
+// diff / log -p / show / blame). Planting one (`git config ...`) is itself a write, judged at its own time; a run that
+// planted one before its last commit and triggers it after is the same limit as edits left unstaged before that commit.
+export const READ_ONLY_PROGRAMS = Object.freeze([
+  "cat", "head", "tail", "wc", "ls", "pwd", "cd", "echo", "true", "false", "exit", "grep", "git", "vs",
+]);
+/** Programs whose every option and operand only reads (GNU coreutils / bash builtins: no option writes or runs anything). */
+const ANY_ARGS_PROGRAMS = new Set(["cat", "head", "tail", "wc", "ls", "pwd", "cd", "echo", "true", "false", "exit"]);
+// Compound-command words stripped from the front of a segment (`then cat a`, `done`); no `for` / `select` (they assign a
+// variable: `for PATH in /tmp/x; do cat a; done` runs /tmp/x/cat) and no `case` (its patterns need `)`).
+const SHELL_LEAD_KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "!", "{", "}"]);
+/** Unquoted `{ }` alone as a whole word are a command group; inside a word, `[ ] { }` are glob / brace syntax. */
+const STANDALONE_BRACKET_WORDS = new Set(["{", "}"]);
+const DURATION_RE = /^\d+(?:\.\d+)?[smhd]?$/;
+const SAFE_REDIRECT_RE = /^\/dev\/(?:null|stdout|stderr)$/;
+/** The word after `>&` that duplicates or closes an fd (`2`, `2-`, `-`) instead of naming a file. */
+const FD_DUP_RE = /^(?:\d+-?|-)(?=$|[ \t\n;|&<>])/;
+/**
+ * rn-d9a4399c6247 H1 / L1: input the tokenizer does not model fails closed before tokenizing (over-counting is the safe side).
+ * Only tab and printable ASCII, minus `#` (a comment swallows quotes and `\<newline>` up to the next line) and `\`; no
+ * newline or CR; no quote right before `<` / `>` (`'2'>&1` is a word, not an fd).
+ */
+const SHELL_UNSAFE_INPUT_RE = /[^\t\x20-\x7e]|[#\\]|['"][<>]/;
+
+/**
+ * Split a shell command into words ({ w }) and operators ({ op: ";" | "<" }, { redir: true }), quotes stripped.
+ * null (cannot tell: may write) on any expansion, glob, substitution, heredoc, subshell, background job or unbalanced quote.
+ */
+function shellWords(cmd) {
+  const toks = [];
+  let cur = "";
+  let has = false;
+  let bracket = false;
+  let quoted = false; // the word so far has a quote: `''2>` is the word 2, not fd 2
+  let bad = false;
+  const push = () => {
+    if (has) {
+      if (bracket && !STANDALONE_BRACKET_WORDS.has(cur)) bad = true; // `[ab].ts`, `{a,b}`: glob / brace expansion
+      toks.push({ w: cur });
+    }
+    cur = ""; has = false; bracket = false; quoted = false;
+  };
+  for (let i = 0; i < cmd.length && !bad; i++) {
+    const c = cmd[i];
+    if (c === "'") {
+      const j = cmd.indexOf("'", i + 1);
+      if (j < 0) return null; // unbalanced: cannot tell
+      cur += cmd.slice(i + 1, j); has = true; quoted = true; i = j; continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      let body = "";
+      for (; j < cmd.length && cmd[j] !== '"'; j++) {
+        const d = cmd[j];
+        if (d === "\\" && j + 1 < cmd.length && '$`"\\\n'.includes(cmd[j + 1])) {
+          if (cmd[j + 1] !== "\n") body += cmd[j + 1];
+          j++;
+          continue;
+        }
+        if (d === "$" || d === "`") return null; // expansion / substitution inside double quotes: fail closed
+        body += d;
+      }
+      if (j >= cmd.length) return null;
+      cur += body; has = true; quoted = true; i = j; continue;
+    }
+    if (c === "\\" && i + 1 < cmd.length) {
+      if (cmd[i + 1] === "\n") { i++; continue; }
+      cur += cmd[i + 1]; has = true; quoted = true; i++; continue;
+    }
+    // No expansion of any kind (`$X`, `${X}`, `$(...)`, `$'...'`, backticks, globs), no heredoc / here-string, no subshell,
+    // process substitution, extglob or function definition (`(`, `)`).
+    if (c === "$" || c === "`" || c === "*" || c === "?" || c === "(" || c === ")") return null;
+    if (c === "<" && cmd[i + 1] === "<") return null;
+    if (c === " " || c === "\t") { push(); continue; } // bash splits on IFS only: other whitespace is part of a word
+    if (c === "\n" || c === ";") { push(); toks.push({ op: ";" }); continue; }
+    if (c === "&" && cmd[i + 1] === "&") { push(); toks.push({ op: ";" }); i++; continue; }
+    if (c === "|") {
+      if (cmd[i + 1] === "&") return null; // |&
+      push(); toks.push({ op: ";" }); if (cmd[i + 1] === "|") i++; continue;
+    }
+    if (c === "&" && cmd[i + 1] === ">") { push(); toks.push({ redir: true }); i += cmd[i + 2] === ">" ? 2 : 1; continue; }
+    if (c === "&") return null; // background job
+    if (c === ">") {
+      // `2>&1`, `2>/dev/null`: the fd digits before > belong to the redirect.
+      if (!quoted && /^\d+$/.test(cur)) { cur = ""; has = false; } else push();
+      if (cmd[i + 1] === ">") i++;
+      if (cmd[i + 1] === "&") {
+        // >&2 / 2>&1 / >&- / >&2-: fd duplication, no file. `>&file` (any other word, `>&1-2` too: rn-8226a3cc77fe L1)
+        // writes stdout+stderr to the file.
+        const fd = FD_DUP_RE.exec(cmd.slice(i + 2));
+        if (fd) { i += 1 + fd[0].length; continue; }
+        i++;
+      }
+      toks.push({ redir: true });
+      continue;
+    }
+    if (c === "<") { push(); toks.push({ op: "<" }); continue; }
+    if (c === "[" || c === "]" || c === "{" || c === "}") bracket = true;
+    cur += c; has = true;
+  }
+  if (bad) return null;
+  push();
+  return bad ? null : toks;
+}
+
+function segmentMayWrite(words) {
+  let i = 0;
+  while (i < words.length && SHELL_LEAD_KEYWORDS.has(words[i])) i++;
+  // `timeout <duration> <program>` only: any timeout flag (-k, --signal) may hide the real program.
+  while (words[i] === "timeout") {
+    if (!DURATION_RE.test(words[i + 1] ?? "")) return true;
+    i += 2;
+  }
+  if (i >= words.length) return false;
+  const prog = words[i];
+  const args = words.slice(i + 1);
+  if (ANY_ARGS_PROGRAMS.has(prog)) return false;
+  if (prog === "grep") return grepMayWrite(args);
+  if (prog === "git") return gitMayWrite(args);
+  if (prog === "vs") return vsMayWrite(args);
+  return true; // sed, awk, printf, sort, uniq, find, jq, python, node, an assignment, a path, anything unknown
+}
+
+// grep: known flags only (none of GNU grep's writes or runs anything; an unknown one is not judged). `-` and every word
+// after `--` are operands.
+const GREP_SHORT = "EFGPiyvwxcLlqsbHhnTZzaIrRUo";
+const GREP_SHORT_VALUED = "ABCmefdD";
+const GREP_LONG_RE = /^--(?:extended-regexp|fixed-strings|basic-regexp|perl-regexp|ignore-case|no-ignore-case|word-regexp|line-regexp|null-data|no-messages|invert-match|count|colou?r(?:=(?:never|always|auto))?|files-without-match|files-with-matches|only-matching|quiet|silent|byte-offset|with-filename|no-filename|line-number|initial-tab|null|text|recursive|dereference-recursive|line-buffered|binary|(?:regexp|file|max-count|label|after-context|before-context|context|binary-files|devices|directories|exclude|exclude-from|exclude-dir|include)=.*)$/;
+
+function grepMayWrite(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") return false;
+    if (!a.startsWith("-") || a === "-") continue;
+    if (a.startsWith("--")) {
+      if (GREP_LONG_RE.test(a)) continue;
+      return true;
+    }
+    if (/^-\d+$/.test(a)) continue; // -3: context lines
+    for (let j = 1; j < a.length; j++) {
+      const ch = a[j];
+      if (GREP_SHORT.includes(ch)) continue;
+      if (GREP_SHORT_VALUED.includes(ch)) { if (j === a.length - 1) i++; break; }
+      return true;
+    }
+  }
+  return false;
+}
+
+// git: no global flag (-c, -C, --exec-path, --git-dir ... set config or a command git will run) and a few read-only
+// subcommands (help runs a browser / man viewer, fetch runs core.sshCommand / uploadpack, grep -O a pager: not listed).
+const GIT_READ_ONLY = new Set([
+  "status", "log", "show", "diff", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "blame",
+  "describe", "shortlog",
+]);
+// Long options that write a file or run a command; git accepts any unambiguous prefix (`--outp=x` is --output).
+const GIT_WRITE_LONG = ["output", "ext-diff", "textconv", "filters", "open-files-in-pager", "exec", "upload-pack", "receive-pack"];
+const BRANCH_READ_FLAG_RE = /^(?:-a|-r|-v|-vv|--all|--remotes|--show-current|--sort=.*|--format=.*|--color(?:=.*)?|--no-color|--verbose|--no-abbrev|--abbrev=.*)$/;
+const BRANCH_LIST_FLAG_RE = /^(?:--list|-l|--contains|--no-contains|--merged|--no-merged|--points-at)$/;
+
+/** One git option that writes a file or runs a command (--output and its prefixes, --ext-diff, -O<pager> ...). */
+function gitArgMayWrite(a) {
+  if (/^-[^-]*O/.test(a) || a === "-o") return true; // grep -O[<pager>] runs it (diff's -O<orderfile> is over-counted)
+  if (!a.startsWith("--")) return false;
+  const name = a.slice(2).split("=")[0];
+  return GIT_WRITE_LONG.some((d) => d.startsWith(name));
+}
+
+function gitMayWrite(args) {
+  const sub = args[0] ?? "";
+  const dd = args.indexOf("--");
+  const opts = args.slice(1, dd < 0 ? args.length : dd); // after `--`: pathspecs
+  if (sub === "branch") {
+    // Listing only: no args, or read-only flags, with name operands only under a listing flag (--list / --contains ...).
+    const listing = opts.some((a) => BRANCH_LIST_FLAG_RE.test(a));
+    return dd >= 0 || !opts.every((a) => BRANCH_READ_FLAG_RE.test(a) || BRANCH_LIST_FLAG_RE.test(a) || (listing && !a.startsWith("-")));
+  }
+  if (!GIT_READ_ONLY.has(sub)) return true; // a global flag, a write, an alias, anything unknown
+  return opts.some(gitArgMayWrite);
+}
+
+/** vs: who, status, verdict, and `vs log` reading the Squad log (`--since-me [--limit N] [--peek]`). */
+function vsMayWrite(args) {
+  const sub = args[0] ?? "";
+  if (sub === "who" || sub === "status" || sub === "verdict") return false;
+  if (sub !== "log") return true;
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === "--since-me" || args[i] === "--peek") continue;
+    if (args[i] === "--limit" && /^\d+$/.test(args[i + 1] ?? "")) { i++; continue; }
+    return true; // `vs log <type> "<text>"` writes an entry
+  }
+  return false;
+}
+
+/** True when a shell command may change files: true unless every segment is provably read-only (see the allowlist above). */
+export function shellMayWrite(command) {
+  // rn-80f82116e662 M3: a missing or blank command is a shell call whose text was lost: cannot tell.
+  if (typeof command !== "string" || !command.trim()) return true;
+  if (SHELL_UNSAFE_INPUT_RE.test(command)) return true;
+  const toks = shellWords(command);
+  if (!toks) return true;
+  let words = [];
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.redir) {
+      // rn-8226a3cc77fe M1: no scratch path (/tmp, ~/.cache): one may be a symlink into the worktree, and resolving it at
+      // judge time races its deletion.
+      if (!SAFE_REDIRECT_RE.test(toks[k + 1]?.w ?? "")) return true;
+      k++;
+      continue;
+    }
+    if (t.op === "<") {
+      if (toks[k + 1]?.w === undefined) return true; // `<` with no file operand: cannot tell
+      k++; // input redirect: its file operand is read
+      continue;
+    }
+    if (t.op) {
+      if (segmentMayWrite(words)) return true;
+      words = [];
+      continue;
+    }
+    words.push(t.w);
+  }
+  return segmentMayWrite(words);
+}
+
+const CLAUDE_READ_ONLY_TOOLS = new Set([
+  "Read", "Grep", "Glob", "LS", "ToolSearch", "WebFetch", "WebSearch", "TodoWrite", "TodoRead", "BashOutput", "TaskOutput",
+  "KillShell", "KillBash", "ExitPlanMode", "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool",
+]);
+const ACP_READ_ONLY_KINDS = new Set(["read", "search", "fetch", "think", "switch_mode"]);
+// agy's manage_task only lists / polls / kills its background commands (ManageTaskCallStep actions ACTION_LIST, ACTION_STATUS,
+// ACTION_KILL in the agy binary): Claude's BashOutput / KillShell. The command it polls was judged when it started.
+const ACP_READ_ONLY_OTHER_RE = /^Run (?:mcp_vibesquad_\w+|update_steps|task_boundary|notify_user|manage_task)$/;
+const PLAYWRIGHT_WRITE_RE = /screenshot|file_upload|run_code|pdf/i;
+/** runner/adapters/acp.mjs keeps the first 512 chars of an execute command. */
+const ACP_COMMAND_MAX_CHARS = 512;
+
+const CLAUDE_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+const SCRATCH_PATH_RE = /^\/(?:tmp|var\/tmp|dev\/shm)(?:\/|$)|\/\.cache(?:\/|$)/;
+
+/**
+ * True when a file tool's target is provably outside the run's cwd (its worktree): the provider's own brain dir is never a
+ * branch edit. Only an absolute path, or a relative one that climbs out with "../", is judged; anything else (no cwd, no
+ * path, a path inside, a scratch path under /tmp or a .cache dir) is not "outside".
+ */
+function pathOutsideCwd(target, cwd) {
+  const t = clean(target);
+  const c = clean(cwd);
+  if (!t || !c || !path.isAbsolute(c)) return false;
+  if (!path.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
+  const abs = path.resolve(c, t);
+  // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
+  // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
+  if (SCRATCH_PATH_RE.test(abs)) return false;
+  const rel = path.relative(path.resolve(c), abs);
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
+/**
+ * True when one runner-log tool call (phase "call") may have changed files in `cwd` (the run's worktree, from its
+ * `created` event). Unknown tools may write; a file-edit tool aimed outside the cwd does not.
+ */
+export function toolCallMayWrite(e, cwd = "") {
+  if (!e || typeof e !== "object") return true;
+  const name = clean(e.name);
+  const kind = clean(e.kind);
+  if (kind) {
+    // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
+    if (ACP_READ_ONLY_KINDS.has(kind)) return false;
+    // rn-80f82116e662 M3: the title is not the command; no command, or one at the adapter's cap (its tail cut), may write.
+    if (kind === "execute") return typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command);
+    if (kind === "other") return !ACP_READ_ONLY_OTHER_RE.test(name);
+    // agy titles a file edit "File <path>" (relative to the run's cwd).
+    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return false;
+    return true; // edit, delete, move, unknown
+  }
+  if (CLAUDE_READ_ONLY_TOOLS.has(name)) return false;
+  if (CLAUDE_FILE_TOOLS.has(name)) return !pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd);
+  if (name === "Bash" || name === "bash" || name === "PowerShell") return shellMayWrite(e.input?.command); // missing/blank: true
+  if (name.startsWith("mcp__vibesquad__")) return false;
+  if (name.startsWith("mcp__playwright__")) return PLAYWRIGHT_WRITE_RE.test(name);
+  return true; // Edit, Write, MultiEdit, NotebookEdit, Agent/Task (subagents), anything unknown
+}
+
+const PROGRESS_TYPES = new Set(["tool", "output", "usage", "turn_done", "session", "permission"]);
+
+/**
+ * A run's activity from its runner log text: { startMs, endMs, writeMs } (writeMs = times of may-write tool calls, ascending).
+ * startMs = the `created` event, endMs = the last turn-progress event (archive/cancel bookkeeping does not extend it).
+ * null when the text has no `created` event (not a runner log, or truncated), a non-empty line is not a JSON object, or a
+ * may-write tool call has no valid time: cannot tell.
+ */
+export function runActivityFromLog(text) {
+  let startMs = null;
+  let endMs = null;
+  let cwd = "";
+  const writeMs = [];
+  for (const line of String(text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    // rn-80f82116e662 L2: a corrupt or truncated line may be the tool call that wrote: cannot tell (null: the run counts).
+    let e;
+    try { e = JSON.parse(line); } catch { return null; }
+    if (!e || typeof e !== "object") return null;
+    const ts = Number(e.ts);
+    if (!Number.isFinite(ts)) {
+      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd)) return null; // a write with no time
+      continue;
+    }
+    if (e.type === "created") {
+      if (startMs === null) { startMs = ts; cwd = clean(e.cwd); }
+      continue;
+    }
+    const progress = PROGRESS_TYPES.has(e.type) || (e.type === "status" && (e.status === "running" || e.status === "idle"));
+    if (progress && (endMs === null || ts > endMs)) endMs = ts;
+    if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd)) writeMs.push(ts);
+  }
+  if (startMs === null) return null;
+  writeMs.sort((a, b) => a - b);
+  return { startMs, endMs: endMs ?? startMs, writeMs };
+}
+
+const isoMs = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+  return Date.parse(String(v ?? ""));
+};
+
+/**
+ * Which candidate runs wrote the scope, per the rule above. `evidence` = { commits, activity }:
+ *   commits:  [{ sha, authorMs, commitMs, merge, inScope }] for the whole branch (fork point..tip), newest first or any order;
+ *   activity: { [runId]: { startMs, endMs, writeMs } | null } from runActivityFromLog.
+ * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts).
+ */
+export function writerRunsByEvidence(runs, evidence) {
+  const list = Array.isArray(runs) ? runs : [];
+  const commits = Array.isArray(evidence?.commits) ? evidence.commits : null;
+  if (!commits) return { runs: list, fallback: true };
+  const activity = evidence.activity ?? {};
+  const windows = list.map((a) => {
+    const act = activity[a.id] ?? null;
+    const start = act?.startMs ?? isoMs(a.createdAt);
+    const end = act?.endMs ?? Math.max(isoMs(a.updatedAt) || -Infinity, isoMs(a.lastActivityAt) || -Infinity);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    return [start - COMMIT_SLACK_BEFORE_MS, end + COMMIT_SLACK_AFTER_MS];
+  });
+  // Times of a commit that fall inside run i's lifetime ([] = not this run's commit).
+  const hits = (c, i) => {
+    const w = windows[i];
+    if (!w) return [];
+    return [c.authorMs, c.commitMs].filter((t) => Number.isFinite(t) && t >= w[0] && t <= w[1]);
+  };
+  // rn-3420d9683a8e H1: a scope with no own commit (an empty range, only merges) explains no run's work; judging by
+  // may-write calls alone would drop the run that committed the work and keep one that only ran `npm test`.
+  if (!commits.some((c) => c.inScope && !c.merge)) return { runs: list, fallback: true };
+  for (const c of commits) {
+    if (!c.inScope || c.merge) continue;
+    if (!list.some((_, i) => hits(c, i).length)) return { runs: list, fallback: true }; // an unexplained in-scope commit
+  }
+  const out = [];
+  list.forEach((a, i) => {
+    const status = clean(a.status).toLowerCase();
+    if (!windows[i] || !["idle", "closed", "error"].includes(status)) return void out.push(a); // live or unknown state
+    if (commits.some((c) => c.inScope && hits(c, i).length)) return void out.push(a);
+    const act = activity[a.id];
+    if (!act || !Array.isArray(act.writeMs)) return void out.push(a); // no runner log: cannot tell
+    let lastOwn = -Infinity;
+    for (const c of commits) for (const t of hits(c, i)) if (t > lastOwn) lastOwn = t;
+    if (act.writeMs.some((t) => t > lastOwn + COMMIT_TIME_FLOOR_MS)) out.push(a); // edits after its last commit (or with none): left for others
+  });
+  return { runs: out, fallback: false };
+}
+
+/**
+ * Source (b): writer families of a branch from the agent list. A run counts when its worktree basename (or its `unit` /
+ * `branch` label) is the branch and it is a writer run. Several families wrote it -> all of them (none may review).
+ * With `evidence` (writerRunsByEvidence), only the runs that wrote the scope count; without it, every candidate (pre-1782).
+ */
+export function writerFamiliesFromAgents(branch, agents, evidence = null) {
+  let runs = branchWriterRuns(branch, agents);
+  if (evidence) runs = writerRunsByEvidence(runs, evidence).runs;
+  const out = [];
+  for (const a of runs) {
+    const f = familyOfRun(a);
     if (f && !out.includes(f)) out.push(f);
   }
   return out;
@@ -153,13 +595,19 @@ export function writerFamiliesFromAgents(branch, agents) {
  * Families = explicit label families UNION the branch record's (all branches from reviewBranchesOf). The branch record is
  * always read when a branch is known, so a caller label can add families but never drop the real implementer's.
  * `agents` may be a list or a () => list|Promise<list>.
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>)}} [opts]
- * @returns {Promise<{families: string[], source: string, branch: string}>}
+ * idea-1782/1785: `evidence` (optional) = ({ branch, base, runs }) => Promise<{ commits, activity, range } | null>, the git +
+ * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
+ * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
+ * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function}} [opts]
+ * @returns {Promise<{families: string[], source: string, branch: string, scope?: string}>}
  */
-export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
+export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
   const branches = reviewBranchesOf(labels, cwd);
-  const branch = branches[0] ?? "";
+  const branch = branch0(branches);
+  const base = reviewRangeBaseOf(labels);
+  const scopes = [];
   let fromBranch = [];
   if (branches.length) {
     let list = [];
@@ -169,14 +617,34 @@ export async function resolveWriterFamilies({ labels, cwd, agents } = {}) {
       list = [];
     }
     for (const b of branches) {
-      for (const f of writerFamiliesFromAgents(b, Array.isArray(list) ? list : [])) if (!fromBranch.includes(f)) fromBranch.push(f);
+      let runs = branchWriterRuns(b, Array.isArray(list) ? list : []);
+      if (typeof evidence === "function" && runs.length) {
+        let ev = null;
+        try {
+          ev = await evidence({ branch: b, base, runs });
+        } catch {
+          ev = null;
+        }
+        const judged = ev ? writerRunsByEvidence(runs, ev) : { runs, fallback: true };
+        // No writer left (an empty range, a base at the tip): never let the scope empty the set, keep every candidate.
+        if (!judged.fallback && judged.runs.length) {
+          runs = judged.runs;
+          scopes.push(ev.range ? "range" : "branch");
+        } else scopes.push("fallback");
+      }
+      for (const a of runs) {
+        const f = familyOfRun(a);
+        if (f && !fromBranch.includes(f)) fromBranch.push(f);
+      }
     }
   }
   const families = [...fromBranch];
   for (const f of fromLabel) if (!families.includes(f)) families.push(f);
   const source = fromLabel.length && fromBranch.length ? "label+branch" : fromBranch.length ? "branch" : fromLabel.length ? "label" : "unknown";
-  return { families, source, branch };
+  return scopes.length ? { families, source, branch, scope: scopes.join("+") } : { families, source, branch };
 }
+
+const branch0 = (branches) => branches[0] ?? "";
 
 /**
  * Reset (ISO) of what actually binds a route family; "" when none is known. Binding = explicit cap entries' own resetsAt

@@ -94,6 +94,7 @@ import {
   reviewFamilyOf,
   routeFamiliesOf,
 } from "../review-writer.mjs";
+import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -2488,8 +2489,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, page: { limit: 500 } } as any);
               return ((res?.entries ?? []) as any[]).map((e) => ({ ...e.agent, labels: e.agent?.labels ?? {} }));
             },
+            // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
+            // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
+            evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>
+              loadWriterEvidence({ cwd, branch, base, runs }),
           });
           reviewWriter = { families: got.families, source: got.source };
+          if (got.scope) logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
         }
         if (requestedProfileName && !profileMatch?.explicit) {
           const roles = liveRoles(loadStoredProfiles());

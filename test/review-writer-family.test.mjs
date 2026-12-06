@@ -4,6 +4,7 @@
 // Temp homes only: never reads or writes the host's ~/.vibesquad.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -701,6 +702,110 @@ test(
         REFUSED,
       );
       assert.equal(creates.length, 0);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+// ---- idea-1782 / idea-1785 (@bug): the hook judges writers from git commits + runner logs (temp repo, temp runner home)
+
+const EV_UNIT = "unit-rw-ev";
+const EV_T0 = Date.parse("2026-12-06T12:00:00Z");
+const EV_MIN = 60 * 1000;
+function evGit(cwd, args, ms) {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+  if (ms !== undefined) env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = `@${Math.floor(ms / 1000)} +0000`;
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=master", ...args], { cwd, env, encoding: "utf8" }).trim();
+}
+function evCommit(cwd, name, ms) {
+  writeFileSync(join(cwd, name), `${name}\n`);
+  evGit(cwd, ["add", name]);
+  evGit(cwd, ["commit", "-q", "-m", name], ms);
+  return evGit(cwd, ["rev-parse", "HEAD"]);
+}
+/** A Gemini run (closed) then a Claude run on EV_UNIT; `geminiCommits` = Gemini committed its edit, `geminiLeftEdit` = an uncommitted edit after. */
+function evFixture({ dir, vsHome }, { geminiCommits = false, geminiLeftEdit = false } = {}) {
+  const repo = join(dir, "worktrees", EV_UNIT);
+  mkdirSync(repo, { recursive: true });
+  evGit(repo, ["init", "-q"]);
+  evCommit(repo, "root.txt", EV_T0 - 60 * EV_MIN);
+  evGit(repo, ["checkout", "-q", "-b", EV_UNIT]);
+  const geminiSha = geminiCommits ? evCommit(repo, "gemini.txt", EV_T0 + 5 * EV_MIN) : "";
+  evCommit(repo, "claude.txt", EV_T0 + 30 * EV_MIN);
+  const agentsDir = join(vsHome, "runner", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  const log = (id, lines) => writeFileSync(join(agentsDir, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n"));
+  log("rn-ev-gemini", [
+    { ts: EV_T0, type: "created", cwd: repo },
+    { ts: EV_T0 + EV_MIN, type: "tool", phase: "call", kind: "execute", name: "git status", command: "git status --short" },
+    ...(geminiCommits ? [{ ts: EV_T0 + 4 * EV_MIN, type: "tool", phase: "call", kind: "edit", name: "File gemini.txt" }, { ts: EV_T0 + 5 * EV_MIN, type: "tool", phase: "call", kind: "execute", name: "git commit", command: "git commit -am g" }] : []),
+    ...(geminiLeftEdit ? [{ ts: EV_T0 + 8 * EV_MIN, type: "tool", phase: "call", kind: "edit", name: "File claude.txt" }] : []),
+    { ts: EV_T0 + 10 * EV_MIN, type: "turn_done" },
+  ]);
+  log("rn-ev-claude", [
+    { ts: EV_T0 + 20 * EV_MIN, type: "created", cwd: repo },
+    { ts: EV_T0 + 25 * EV_MIN, type: "tool", phase: "call", name: "Edit", input: { file_path: join(repo, "claude.txt") } },
+    { ts: EV_T0 + 30 * EV_MIN, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -am c" } },
+    { ts: EV_T0 + 31 * EV_MIN, type: "turn_done" },
+  ]);
+  const agents = [
+    { ...implRun("antigravity-cli", "gemini-4-neon"), id: "rn-ev-gemini", cwd: repo, status: "closed" },
+    { ...implRun("claude", "claude-sonnet-5-5"), id: "rn-ev-claude", cwd: repo, status: "idle" },
+  ];
+  return { repo, agents, geminiSha };
+}
+const OPENCODE_CAPPED = { usage: [{ id: "opencode", status: "exhausted", usedPct: 100 }, row("antigravity-cli", 10), row("claude", 10)], cappedProviders: { opencode: { capped: true } } };
+
+test(
+  "1782 hook: a Gemini run that only read the branch is not a writer -> Review routes to Gemini (was: both families wrote it -> waits)",
+  withEnv(async (env) => {
+    const { repo, agents } = evFixture(env);
+    const h = harness(OPENCODE_CAPPED);
+    try {
+      await h.attachPaseo(agents);
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini", `${out.config.provider}/${out.config.model}`);
+      assert.match(out.labels[ROUTE_LABEL], /reason=skip-writer-family:claude /);
+      // A Claude pin is still the writer's family: refused.
+      await assert.rejects(() => h.spawn({ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review", { [ROUTE_OVERRIDE_LABEL]: "provider=claude" }) }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "1782 hook fail-closed: the Gemini run left an uncommitted edit -> both families wrote it -> waits; a forged writer label cannot clear it",
+  withEnv(async (env) => {
+    const { repo, agents } = evFixture(env, { geminiLeftEdit: true });
+    const h = harness(OPENCODE_CAPPED);
+    try {
+      await h.attachPaseo(agents);
+      for (const labels of [LABELS("Review"), LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" }), LABELS("Review", { writer: "claude", "review-base": EV_UNIT })]) {
+        await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY", JSON.stringify(labels));
+      }
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "1785 hook: review-base past Gemini's commit scopes a delta re-review to Claude's commits -> Gemini may review; no base -> waits",
+  withEnv(async (env) => {
+    const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
+    const h = harness(OPENCODE_CAPPED);
+    try {
+      await h.attachPaseo(agents);
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
+      for (const key of ["review-base", "reviewBase", "review-range", "reviewRange"]) {
+        const value = key.endsWith("ange") ? `${geminiSha.slice(0, 10)}..HEAD` : geminiSha;
+        const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { [key]: value }) });
+        assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini", key);
+      }
+      // A base that is not an ancestor of the tip (unknown ref) = whole branch: still waits.
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { "review-base": "no-such-ref" }) }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
     } finally {
       h.stop?.();
     }
