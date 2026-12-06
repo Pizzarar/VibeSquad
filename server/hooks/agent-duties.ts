@@ -51,7 +51,7 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normalizeProviderFamily, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
-import { normalizeStakes, resolveStakesRoute } from "../stakes-ladder.mjs";
+import { normalizeStakes, resolveStakesRoute, routeProviderFamily } from "../stakes-ladder.mjs";
 import { AGY_CLAUDE_FAMILY, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -82,6 +82,16 @@ import {
   unknownQuotaFamilies,
 } from "../spawn-route.mjs";
 import { armRouteFor } from "../exp6-arm.mjs";
+import {
+  WRITER_FAMILY_ENV,
+  WRITER_FAMILY_LABEL,
+  familyResetIso,
+  formatReviewWaits,
+  parseWriterFamilies,
+  resolveWriterFamilies,
+  reviewFamilyOf,
+  routeFamiliesOf,
+} from "../review-writer.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
@@ -2430,10 +2440,37 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!exModel && !exEffort) return hit;
           return ((roleSpawnProfile(name, { ...args, directClaude: true }) as T) ?? hit);
         };
+        // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
+        // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
+        // writer label here, and the branch (label or worktree cwd) -> implementer runs in the agent list (archived too).
+        // Unknown: today's chain, and the route metric says review-writer=unknown.
+        // Security (tierA): the stamp (label or env twin) is caller-reachable on other spawn paths, so it is never trusted
+        // alone: it only ADDS families to the branch record, which is always re-read here (resolveWriterFamilies unions).
+        // H2 (rn-946125579299): a Review spawn by any route: the requested name (role or old name) OR the profile the hook
+        // matched (a title fuzzy-match such as "Review - Sonnet · unit-x" with no profile label/env).
+        let reviewWriter: { families: string[]; source: string } | null = null;
+        const reviewSpawn = [requestedProfileName, matchedProfile?.name].some((n) => Boolean(n) && isReviewRole(String(n)));
+        if (reviewSpawn) {
+          const stamped = [
+            ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
+            ...parseWriterFamilies(env?.[WRITER_FAMILY_ENV] || ""),
+          ];
+          const got = await resolveWriterFamilies({
+            labels: stamped.length ? { ...reqLabels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : reqLabels,
+            cwd,
+            agents: async () => {
+              if (!paseoApi) return [];
+              const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, page: { limit: 500 } } as any);
+              return ((res?.entries ?? []) as any[]).map((e) => ({ ...e.agent, labels: e.agent?.labels ?? {} }));
+            },
+          });
+          reviewWriter = { families: got.families, source: got.source };
+        }
         if (requestedProfileName && !profileMatch?.explicit) {
           const roles = liveRoles(loadStoredProfiles());
           if (roleNameHit(requestedProfileName, roles)) {
             const args = {
+              writerFamilies: reviewWriter?.families ?? [],
               stakes: stakesRaw,
               kind: kindRaw,
               caps: cappedFamilies(usageList, [provider]),
@@ -2446,6 +2483,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
             roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
+            const waits = (roleRoute as any)?.reviewWaits;
+            if (waits) {
+              const capMap = readCappedProviderMap();
+              const resets: Record<string, string> = {};
+              for (const f of waits.waitingOn ?? []) resets[f] = familyResetIso(f, { usageList, capMap });
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned });
+              logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
+              throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+            }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
               throw Object.assign(
@@ -2505,6 +2551,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           reqLabels.profile = roleName;
         }
 
+        /** idea-1517 M3: an old review name whose own (non-writer) family is hard-capped with no non-writer family left. */
+        let legacyReviewHardCapped = "";
         // Remember whether the caller explicitly named the profile BEFORE any failover, so a
         // fuzzy (role/title/cwd) match can never be promoted to an explicit match and silently
         // overwrite the caller's provider/model. An explicit profile owns the provider choice;
@@ -2546,11 +2594,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               );
             }
           } else if (wasExplicit || fuzzyOnCallerProvider) {
+            // idea-1517 M3: an old review name never fails over (soft or hard) into the writer's family. Past only the soft
+            // line it stays on its own non-writer family (soft line = no wait); hard-capped with no other family = waits below.
+            const writerFams = reviewSpawn && isReviewRole(matchedProfile.name) ? (reviewWriter?.families ?? []) : [];
             const fo = resolveProfileWithFailover(matchedProfile, loadStoredProfiles(), usageList, {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
+              ...(writerFams.length ? { skipCandidate: (c: any) => writerFams.includes(reviewFamilyOf(c?.provider, c?.model)) } : {}),
             });
+            if (writerFams.length && !fo.failedOver && fo.reason) legacyReviewHardCapped = String(fo.reason);
             if (fo.failedOver && fo.profile) {
               if (fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               matchedProfile = fo.profile;
@@ -2573,6 +2626,38 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               reqLabels.profile = fo.profile.name;
               log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             }
+          }
+        }
+
+        // idea-1517: an old review name (Review - Gemini / Review - Sonnet) on the writer's own family, or whose non-writer
+        // family is hard-capped with every other family capped or the writer's (failover above never picks the writer's).
+        if (!roleRoute && matchedProfile && reviewWriter?.families.length && isReviewRole(matchedProfile.name)) {
+          const landed = reviewFamilyOf(matchedProfile.provider, matchedProfile.model);
+          const onWriter = Boolean(landed) && reviewWriter.families.includes(landed);
+          if (onWriter || legacyReviewHardCapped) {
+            const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
+            const ownOver = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
+              stakes: stakesRaw,
+              kind: kindRaw,
+              role: matchedProfile.name,
+            }).overQuota;
+            // Capped (not pinned) when the named profile itself is over its hard line: then every non-writer family is
+            // capped too (failover found none), and the text lists them all, the named one included.
+            const capped = Boolean(legacyReviewHardCapped) || ownOver;
+            const waitingOn = capped
+              ? [
+                  ...new Set([
+                    ...(onWriter ? [] : [routeProviderFamily(matchedProfile.provider)].filter(Boolean)),
+                    ...cappedFamilies(usageList, [provider]).filter((f) => f !== AGY_CLAUDE_FAMILY && !writerRoute.has(f)),
+                  ]),
+                ]
+              : [];
+            const capMap = readCappedProviderMap();
+            const resets: Record<string, string> = {};
+            for (const f of waitingOn) resets[f] = familyResetIso(f, { usageList, capMap });
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name });
+            logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${waitingOn.join("+") || "none"}` : "pinned"}`, []);
+            throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
         }
 
@@ -2933,6 +3018,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   ? "claude"
                   : "",
             softReason: roleRoute?.route?.softReason || softFailoverReason || "",
+            writerSkip: roleRoute?.route?.writerSkip || "",
+            reviewWriter: reviewWriter
+              ? reviewWriter.families.length
+                ? `${reviewWriter.source}:${reviewWriter.families.join("+")}`
+                : "unknown"
+              : "",
           });
           logProfileMetric(reqLabels, cwd, `route: ${routeText}`, reqAgentId ? [reqAgentId] : []);
           // R2 (PLAN_PER_ROLES_LADDER_1125): the reason the spawn SHOWS (`Role · model · reason`: drawer header, spawn_worker
@@ -3183,6 +3274,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           envChanged = true;
         }
         if (envChanged) changed = true;
+
+        // idea-1517 H1 (rn-946125579299): the one final invariant every Review route passes through (role, old name, title
+        // match, failover, profile-override / VS_PROFILE_OVERRIDE keeping the caller's provider/model, provider pins): the
+        // provider/model the spawn actually runs on is never the writer's family. Fails closed whatever path got here.
+        if (reviewWriter?.families.length) {
+          const finalPm = splitProviderModel(String(next.provider ?? provider ?? ""), String(next.model ?? ""));
+          const finalFam = reviewFamilyOf(finalPm.provider || String(next.provider ?? provider ?? ""), finalPm.model || String(next.model ?? ""));
+          if (finalFam && reviewWriter.families.includes(finalFam)) {
+            const pinned = [String(next.provider ?? provider ?? ""), String(next.model ?? "")].filter(Boolean).join("/") || finalFam;
+            const name = requestedProfileName || matchedProfile?.name || "Review";
+            const text = formatReviewWaits({ writer: reviewWriter.families, pinned });
+            logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
+            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+          }
+        }
 
         return changed
           ? {

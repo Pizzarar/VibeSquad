@@ -165,7 +165,7 @@ function ctxWith(agents, logs, over = {}) {
   const ctx = createContext({
     env: { VIBESQUAD_HOME: home() },
     ...verifiedIdentity({ agentId: "rn-bud1", team: "mx", lane: "feat", role: "brainstorm" }, { backend, teams: TEAMS }),
-    cwd: "/w", teams: TEAMS, loadProfiles: async () => PROFILES, ...over,
+    cwd: "/w", teams: TEAMS, loadProfiles: async () => PROFILES, exp14: false, ...over, // EXP14 ctx arm has its own tests (exp14-ctx.test.mjs)
     withBackend: async (_t, fn) => fn(backend), findLiveLeads: async () => [],
     writeLog: async (e) => { logs.push(e); },
   });

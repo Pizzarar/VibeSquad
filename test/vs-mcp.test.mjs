@@ -150,6 +150,7 @@ function fakeCtx({ identity = { agentId: 'rn-caller', team: 'efi', lane: 'own', 
   const claimed = { ...identity };
   return {
     logs, used, identity, cwd: '/work',
+    exp14: false, // EXP14 ctx arm (result.ctx + worker-ctx-arm metric) is covered in exp14-ctx.test.mjs
     verifyAgent: async ({ id, token }) => {
       if (id !== claimed.agentId || token !== claimed.token) throw Object.assign(new Error('agent token invalid'), { status: 403 });
       return { id, role: claimed.role, lane: claimed.lane, team: claimed.team };

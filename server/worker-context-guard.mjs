@@ -12,6 +12,7 @@ import { parentOf } from "./detach-children.mjs";
 import { effectiveAgentRole, isRetiredAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
+import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
@@ -169,7 +170,8 @@ export function createWorkerContextGuard(deps = {}) {
     if (!used) return { stage: "none", usedTokens: 0 };
     lastSeen.set(worker.id, used);
     if (worker.status !== "running") episodes.delete(worker.id);
-    const thresholds = options.thresholds ?? getThresholds(worker);
+    // EXP14 (@per idea-1518): an Opus/Sonnet worker's vs.ctx arm shifts its ladder (exp14-ctx.mjs); unarmed = unchanged.
+    const thresholds = ctxThresholds(options.thresholds ?? getThresholds(worker), worker);
     const wipTokens = thresholds.wipTokens ?? WORKER_WIP_DEFAULT;
     const { softTokens } = thresholds;
     const minThreshold = Math.min(wipTokens, softTokens);
@@ -197,7 +199,8 @@ export function createWorkerContextGuard(deps = {}) {
     if (!used) return { stage: "none", usedTokens: 0 };
     const prev = lastSeen.has(worker.id) ? lastSeen.get(worker.id) : marks[worker.id]?.seen?.tokens;
     lastSeen.set(worker.id, used);
-    const thresholds = options.thresholds ?? getThresholds(worker);
+    // EXP14 (@per idea-1518): an Opus/Sonnet worker's vs.ctx arm shifts its ladder (exp14-ctx.mjs); unarmed = unchanged.
+    const thresholds = ctxThresholds(options.thresholds ?? getThresholds(worker), worker);
     const wipTokens = thresholds.wipTokens ?? WORKER_WIP_DEFAULT;
     const { softTokens, hardTokens } = thresholds;
     if (worker.status !== "running") {
@@ -236,7 +239,7 @@ export function createWorkerContextGuard(deps = {}) {
         return { stage: "not-running", usedTokens: used };
       }
       pendingWip.delete(worker.id);
-      metric(worker, `worker-context wip ${worker.id} ${kTokens(used)} (wip ${kTokens(wipTokens)})`);
+      metric(worker, `worker-context wip ${worker.id} ${kTokens(used)} (wip ${kTokens(wipTokens)})${ctxMetricSuffix(worker, thresholds.ctx, "wip")}`);
       fired.push("wip");
     }
 
@@ -264,7 +267,7 @@ export function createWorkerContextGuard(deps = {}) {
           ? `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrap-up nudge not delivered (${dropped}); spawn a fresh worker from its final note.`
           : `${nameOf(worker)} (${worker.id}) at ${kTokens(used)}: wrapping; spawn a fresh worker from its final note.`,
       );
-      metric(worker, `worker-context soft ${worker.id} ${kTokens(used)} (soft ${kTokens(softTokens)}) lead=${lead?.id ?? "none"}${dropped ? ` (nudge dropped: ${dropped})` : ""}${lead && !pinged ? " (ping failed)" : ""}`);
+      metric(worker, `worker-context soft ${worker.id} ${kTokens(used)} (soft ${kTokens(softTokens)}) lead=${lead?.id ?? "none"}${dropped ? ` (nudge dropped: ${dropped})` : ""}${lead && !pinged ? " (ping failed)" : ""}${ctxMetricSuffix(worker, thresholds.ctx, "handoff")}`);
       fired.push("soft");
     }
 
@@ -284,7 +287,7 @@ export function createWorkerContextGuard(deps = {}) {
           throw e;
         }
       }
-      metric(worker, `worker-context hard ${worker.id} ${kTokens(used)} (hard ${kTokens(hardTokens)}) running lead=${lead?.id ?? "none"}`);
+      metric(worker, `worker-context hard ${worker.id} ${kTokens(used)} (hard ${kTokens(hardTokens)}) running lead=${lead?.id ?? "none"}${ctxMetricSuffix(worker, thresholds.ctx, "fail")}`);
       fired.push("hard");
     }
 

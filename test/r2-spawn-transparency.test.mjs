@@ -87,6 +87,7 @@ function rig({ hookCaps = {}, agents = [] } = {}) {
     withBackend: async (_t, fn) => fn(backend),
     findLiveLeads: async () => [],
     writeLog: async (e) => { logs.push(e); },
+    exp14: false, // EXP14 ctx arm (its own worker-ctx-arm metric) is covered in exp14-ctx.test.mjs
   });
   const go = (args) => callTool(ctx, "spawn_worker", { title: "t", prompt: "go", ...args });
   return { go, creates, logs, stop };

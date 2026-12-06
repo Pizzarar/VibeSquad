@@ -31,6 +31,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
+import { parseWriterFamilies, reviewFamilyOf, routeFamiliesOf } from "./review-writer.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
@@ -173,12 +174,21 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * @param {string} hint
  * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false } = {}) {
+export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [] } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
   const fam = routeProviderFamily(prefer);
-  const order = found0.role.providers ?? [];
+  // idea-1517: a Review spawn whose writer family is known never routes into it (review-writer.mjs). The role's chain loses
+  // the writer's route families before the walk; an empty chain or an all-capped rest refuses (`reviewWaits`) instead of
+  // falling back to the first (capped or same-family) hop.
+  const writers = isReviewRole(found0.key) ? (Array.isArray(writerFamilies) ? writerFamilies : parseWriterFamilies(writerFamilies)).filter(Boolean) : [];
+  const writerRoute = new Set(writers.flatMap(routeFamiliesOf));
+  const order0 = found0.role.providers ?? [];
+  const order = writerRoute.size ? order0.filter((p) => !writerRoute.has(routeProviderFamily(p))) : order0;
+  if (writerRoute.size && order.length !== order0.length) {
+    table = { ...table, [found0.key]: { ...found0.role, providers: [...order] } };
+  }
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
   const preferCapped = Boolean(fam && capList.some((c) => routeProviderFamily(c) === fam));
@@ -193,7 +203,7 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     table = {
       ...table,
       [found0.key]: {
-        ...found0.role,
+        ...table[found0.key],
         ...(preferHit ? { providers: [fam, ...order.filter((p) => p !== fam)] } : {}),
         ...(tierHit ? { tier: tierNorm } : {}),
       },
@@ -215,7 +225,11 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && ovModelFam && rungs[ovModelFam]) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
-  if (!route?.provider) return null;
+  if (!route?.provider) {
+    // idea-1517: the writer's family was the whole Review chain: nothing may review it here.
+    if (writers.length && !explicit) return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "capped", writer: writers, pinned: "", waitingOn: [] } };
+    return null;
+  }
   let explicitCapped = false;
   let applied = null;
   if (explicit) {
@@ -243,6 +257,21 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
       explicitCapped = Boolean(probe?.reasons?.includes("explicit-capped"));
     }
   }
+  let reviewWaits = null;
+  if (writers.length) {
+    const label = writers.join("+");
+    const landed = reviewFamilyOf(route.provider);
+    if (explicit && (writers.includes(reviewFamilyOf(ovProvider, ovModel)) || writers.includes(landed))) {
+      // A pin (provider and/or model) naming the writer's own family: same rule, no failover (idea-1414 keeps pins in-family).
+      reviewWaits = { kind: "pinned", writer: writers, pinned: ovProvider || ovModel || route.provider, waitingOn: [] };
+    } else if (!explicit && (!order.length || route.capped || writers.includes(landed))) {
+      // Every remaining review family is hard-capped (or none is left): wait, never substitute a same-family reviewer.
+      const waitingOn = [...new Set(order.map((p) => routeProviderFamily(p)))];
+      reviewWaits = { kind: "capped", writer: writers, pinned: "", waitingOn };
+    }
+    const skipped = order0.some((p) => writerRoute.has(routeProviderFamily(p)));
+    route = { ...route, writerFamilies: [...writers], ...(skipped ? { writerSkip: label } : {}) };
+  }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
   if (armModelId && !explicit && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
@@ -265,7 +294,7 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     ...(def.icon !== undefined ? { icon: def.icon } : {}),
     ...(def.color !== undefined ? { color: def.color } : {}),
   };
-  return { profile, route, explicitCapped, override: applied };
+  return { profile, route, explicitCapped, override: applied, ...(reviewWaits ? { reviewWaits } : {}) };
 }
 
 /**
@@ -374,9 +403,13 @@ export function routeRoleKeyOf(name) {
  * model of another family than the override provider was dropped (r2), and `shadow=<diff>` when resolveRoute's
  * replay of an old name disagrees with today's walk (legacyShadowMismatch). `family=` (R10): the quota family when the
  * route ran on agy-claude, or `claude` when agy-claude was walked past as capped (then reason/why is failover).
+ * `writerSkip` / `reviewWriter` (idea-1517): Review spawns only. `+skip-writer-family:<fam>` on the reason when the writer's
+ * family was dropped from the chain; ` review-writer=<source>:<fam>` or ` review-writer=unknown` (counted by @per).
  */
-export function routeMetricText({ stakes, model, effort, reason, legacyName = false, tier, role, explicitCapped = false, modelDropped = false, shadow = "", family = "", softReason = "" }) {
-  const r = legacyName ? (reason === "default" ? "legacy-name" : `${reason}+legacy-name`) : reason;
+export function routeMetricText({ stakes, model, effort, reason, legacyName = false, tier, role, explicitCapped = false, modelDropped = false, shadow = "", family = "", softReason = "", writerSkip = "", reviewWriter = "" }) {
+  let r = legacyName ? (reason === "default" ? "legacy-name" : `${reason}+legacy-name`) : reason;
+  // idea-1517: a Review route that dropped the writer's family names it (`reason=skip-writer-family:claude`, or appended).
+  if (writerSkip) r = r === "default" ? `skip-writer-family:${writerSkip}` : `${r}+skip-writer-family:${writerSkip}`;
   return (
     `stakes=${normalizeStakes(stakes)} model=${model || "-"} effort=${effort || "-"} reason=${r}` +
     ` tier=${tier || "-"} role=${role || "-"}` +
@@ -384,7 +417,8 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
     (modelDropped ? " model-dropped=family" : "") +
     (shadow ? ` shadow=${shadow}` : "") +
     (family ? ` family=${family}` : "") +
-    (softReason ? ` soft="${softReason}"` : "")
+    (softReason ? ` soft="${softReason}"` : "") +
+    (reviewWriter ? ` review-writer=${reviewWriter}` : "")
   );
 }
 
@@ -394,14 +428,14 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { profiles, profilesPath, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env } = {}) {
+export function roleSpawnConfig(name, { profiles, profilesPath, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [] } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   if (!roleNameHit(name, roles)) return null;
   const caps = cappedFamilies(usageList, [], { ignoreDiskCaps: true });
   const softCaps = softCappedFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name, softThreshold, softThresholds, env });
   const unknown = unknownQuotaFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name });
-  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override });
-  if (!hit) return null;
+  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies });
+  if (!hit?.profile) return null;
   const p = hit.profile;
   return {
     profileName: p.name,
