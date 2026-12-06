@@ -222,7 +222,9 @@ function recentPlanHandoff(laneLogPath, entry) {
 
 // idea-883: `verdict` ({ reviewer, profile, line }) is the server-attested reviewer verdict from digestLogRecord (vibesquad-api);
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind }) {
+// G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
+// caller; only a `decision` entry keeps it.
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, closes }) {
   const baseHome = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -245,6 +247,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     ...(logType === "done" && verdict?.reviewer && verdict?.line
       ? { verdict: { reviewer: String(verdict.reviewer), profile: verdict.profile ? String(verdict.profile) : null, line: String(verdict.line) } }
       : {}),
+    ...(logType === "decision" && Array.isArray(closes) && closes.length ? { closes: closes.map(String) } : {}),
   };
   const line = JSON.stringify(entry) + "\n";
 

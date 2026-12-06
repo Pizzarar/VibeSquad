@@ -309,6 +309,7 @@ export function parseArgs(argv) {
     "lean",
     "alt",
     "kind",
+    "closes",
     "stepTimeout",
   ]);
   const booleans = new Set([
@@ -566,7 +567,8 @@ Usage:
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
-  vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works)
+  vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
+  vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
   vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>]  (--lane bug = your Squad's Bug Runner lane)
   vs inbox list [--lane <lane>|bug]
@@ -645,8 +647,16 @@ async function commandLog(flags) {
     throw new Error(`log text must be 1..${MAX_TEXT} chars (got ${text.length})`);
   }
 
+  // G2: --closes <id|last> on `vs log decision` only; the VS server checks the verified caller (no disk fallback).
+  const closes = flags.closes === undefined ? "" : flags.closes === true ? "" : String(flags.closes).trim();
+  if (flags.closes !== undefined) {
+    if (type !== "decision") throw new Error('--closes applies to decision entries only: vs log decision "<why>" --closes <decision-id|last>');
+    if (closes !== "last" && !DECISION_ID_SHAPE.test(closes)) throw new Error('--closes needs a Decision Desk id (ny-… / nl-…) or "last"');
+    if (!String(identity.agentId ?? "").trim()) throw new Error("--closes needs an agent identity (VS_AGENT_ID + VS_AGENT_TOKEN); the owner closes cards on the Decision Desk");
+  }
+
   const digestFlag = Boolean(flags.digest || flags.digestHook) || process.env.VS_DIGEST === "1";
-  const who = clientLogFields(identity, { type, refs: flags.ref, digestFlag });
+  const who = clientLogFields(identity, { type, refs: flags.ref, digestFlag, closes });
   // X1b: the entry goes to the VS server as this caller (agent headers, or the owner's local token); the server
   // re-attributes it from the verified caller. Direct disk append only for a caller without agent proof when the
   // server is down or there is no local token to present (createContext().writeLog).
@@ -671,10 +681,19 @@ async function commandLog(flags) {
     ...(plan ? { plan } : {}),
     ...(flags.pass ? { pass: true } : {}),
     ...(needsYou ?? {}),
+    ...(closes ? { closes } : {}),
   });
   process.stdout.write(JSON.stringify(entry) + "\n");
+  if (entry?.decisionId) process.stderr.write(`decision id: ${entry.decisionId} (no longer needed? vs log decision "<why>" --closes ${entry.decisionId})\n`);
+  if (entry?.close) {
+    const c = entry.close;
+    process.stderr.write(c.closed ? `closed ${c.id} (as ${c.as})\n` : `warning: close not honoured${c.id ? ` for ${c.id}` : ""}: ${c.reason} (decision logged anyway)\n`);
+  }
   return 0;
 }
+
+/** G2: the Decision Desk id shape (server/decisions.mjs DECISION_ID_RE; the server re-checks every value). */
+const DECISION_ID_SHAPE = /^n[yl]-[0-9a-f]{20}$/;
 
 /** The tools.mjs identity for a resolved CLI identity: the agent id + token (X1b), team/lane/role as the claim to verify. */
 function callerIdentity(identity) {
@@ -687,7 +706,7 @@ function callerIdentity(identity) {
  * keeps today's types; a plain worker logs `metric`, or `done`/`blocker` with refs forced to itself; a digest worker
  * (per its record, never --digest / VS_DIGEST) logs `done`/`metric` with refs forced to the worker it digests.
  */
-export function clientLogFields(identity, { type, refs, digestFlag = false } = {}) {
+export function clientLogFields(identity, { type, refs, digestFlag = false, closes = "" } = {}) {
   const list = Array.isArray(refs) ? refs.map(String) : refs !== undefined && refs !== null ? [String(refs)] : [];
   const id = String(identity.agentId ?? "").trim();
   if (!id) return { agent: identity.agent, type, refs: list };
@@ -705,6 +724,8 @@ export function clientLogFields(identity, { type, refs, digestFlag = false } = {
   // idea-629 mirror of agentLogFields: a schedule-spawned worker (protected `schedule` label on its runner record) may raise
   // needs-you as itself. The server re-checks against the runner's verified record; this only gives a clear error earlier.
   if (type === "needs-you" && identity.schedule) return { agent: id, type, refs: [id, ...list.filter((r) => !isRunnerId(r) && r !== id)] };
+  // G2 mirror: that schedule-spawned worker may close its own needs-you with `vs log decision "<why>" --closes`.
+  if (type === "decision" && identity.schedule && closes) return { agent: id, type, refs: [id] };
   throw new Error(`role=worker cannot write ${type} to the team log (only done, blocker or metric, as a self-report; needs-you only from a schedule-spawned agent); put it in your final message for your lead.`);
 }
 

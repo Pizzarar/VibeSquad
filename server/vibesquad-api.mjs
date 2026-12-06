@@ -50,7 +50,7 @@ import {
   stripBom,
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
-import { handleDecisionsAnswer, handleDecisionsList } from "./decisions.mjs";
+import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider } from "./auth.mjs";
 import {
@@ -444,7 +444,7 @@ const agentCaller = (req) => { const c = callerOf(req); return c?.kind === "agen
  * `metric`, and `done`/`blocker` with refs forced to itself (noteWorkerDone then only ever closes the author); it never refs
  * another agent. A digest worker logs `done`/`metric` only, refs forced to the worker it digests (`digestFor`).
  */
-export function agentLogFields(caller, { type, refs }) {
+export function agentLogFields(caller, { type, refs, closes }) {
   const list = Array.isArray(refs) ? refs.map(String) : [];
   if (type === "you" || type === LEGACY_USER_TYPE) throw forbidden(`log type "${type}" is the owner's; an agent cannot write it`);
   if (caller.role === "lead" || caller.role === "brainstorm") return { agent: caller.id, type, refs: list };
@@ -458,6 +458,8 @@ export function agentLogFields(caller, { type, refs }) {
   // runner's verified record (protected `schedule` label, runner/runner.mjs scheduleOf), never the body or env. Attributed
   // to the worker; refs keep itself first plus non-agent refs (files, plans), never another agent.
   if (type === "needs-you" && caller.schedule) return { agent: caller.id, type, refs: [caller.id, ...list.filter((r) => !isRunnerId(r) && r !== caller.id)] };
+  // G2: the same schedule-spawned worker may close its own needs-you (`vs log decision "<why>" --closes`); refs = itself.
+  if (type === "decision" && caller.schedule && closes != null && closes !== "") return { agent: caller.id, type, refs: [caller.id] };
   throw forbidden(`a worker may only log done, blocker or metric, not ${type}; put it in your final message for your lead`);
 }
 
@@ -1244,7 +1246,7 @@ async function handleBrainstormSummary(req, res, rootDir) {
   }
 }
 
-async function handleVsLog(req, res, opts = {}) {
+async function handleVsLog(req, res, opts = {}, rootDir) {
   try {
     if (req.method === "GET") {
       const q = new URL(req.url, "http://x").searchParams;
@@ -1275,7 +1277,11 @@ async function handleVsLog(req, res, opts = {}) {
       const type = body.type || "metric";
       const text = String(body.text ?? (type === "needs-you" ? body.summary : "") ?? "").trim();
       if (!text) return sendJson(res, 400, { ok: false, error: "empty text" });
-      const who = caller ? agentLogFields(caller, { type, refs: body.refs }) : { agent: body.agent || body.agentId || loadUserSettings().userName, type, refs: body.refs };
+      const who = caller ? agentLogFields(caller, { type, refs: body.refs, closes: body.closes }) : { agent: body.agent || body.agentId || loadUserSettings().userName, type, refs: body.refs };
+      // G2: `closes` (decision only, a verified agent only) is checked against the open items before anything is written.
+      const close = body.closes != null && body.closes !== ""
+        ? await resolveLogClose({ caller, type: who.type, closes: body.closes, teamId, backend: opts.backend ?? sharedRunnerBackend(), teams: loadTeamsRegistry(rootDir) })
+        : null;
       await drainedFeedbackGate(caller, who.type, text, opts.backend); // idea-476: a drain is only logged once the lane holds nothing
       const rec = await digestLogRecord(caller, who.type, text, opts.backend); // idea-883: text + server-attested reviewer verdict
       const resEntry = appendVsLogEntry({
@@ -1293,14 +1299,17 @@ async function handleVsLog(req, res, opts = {}) {
         do: body.do,
         alt: body.alt,
         kind: body.kind,
+        closes: close?.closed ? [close.id] : undefined,
       });
-      return sendJson(res, 200, { ok: true, entry: resEntry.entry }); // idea-242 L1: no host log path in the answer
+      // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
+      const decisionId = resEntry.entry?.type === "needs-you" ? logItemId(teamId, resEntry.entry) : undefined;
+      return sendJson(res, 200, { ok: true, entry: resEntry.entry, ...(decisionId ? { decisionId } : {}), ...(close ? { close } : {}) }); // idea-242 L1: no host log path in the answer
     }
     res.statusCode = 405;
     res.end();
   } catch (e) {
     if (sendServerFsError(res, e, "vs-log")) return; // idea-249: an fs fault names the host path; log it, answer generic
-    sendJson(res, e?.status === 403 || e?.status === 409 ? e.status : 400, { ok: false, error: String(e?.message ?? e) });
+    sendJson(res, e?.status === 403 || e?.status === 409 || e?.status === 503 ? e.status : 400, { ok: false, error: String(e?.message ?? e) });
   }
 }
 
@@ -2819,7 +2828,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/brainstorm-summary":
         return handleBrainstormSummary(req, res, rootDir);
       case "/__vibesquad/vs-log":
-        return handleVsLog(req, res, opts);
+        return handleVsLog(req, res, opts, rootDir);
       case "/__vibesquad/unstick": // owner-only: POST is gated above (isOwner for every non-GET)
         if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
         return readBody(req).then((body) => unstick({ confirmRestart: body?.confirmRestart === true })).then((r) => sendJson(res, 200, r), (e) => sendCaughtError(req, res, e, "unstick")); // idea-249 L2: a bad body stays 400
