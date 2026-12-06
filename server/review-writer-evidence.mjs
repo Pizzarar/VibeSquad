@@ -10,6 +10,8 @@ import { runActivityFromLog } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
+/** A runner log larger than this is not read (rn-3420d9683a8e L6): null, so the run counts. Real logs reach 7+ MB. */
+export const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
 /** Runner store dirs (live logs first, then imported ones), as push-guard.mjs RUNNER_LOG_DIRS. */
 const LOG_DIRS = ["agents", "agents-archive"];
 const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,61}$/;
@@ -22,12 +24,16 @@ const defaultGit = async (cwd, args) => {
 };
 
 /** A run's activity (review-writer.mjs runActivityFromLog) from its runner log; null when there is no readable log. */
-export async function readRunActivity(id, { home = runnerHome() } = {}) {
+export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
   if (!RUNNER_ID_RE.test(String(id ?? ""))) return null;
   for (const dir of LOG_DIRS) {
+    const file = path.join(home, dir, `${id}.jsonl`);
     let text;
     try {
-      text = await fs.promises.readFile(path.join(home, dir, `${id}.jsonl`), "utf8");
+      const st = await fs.promises.stat(file);
+      if (!st.isFile()) continue;
+      if (st.size > maxBytes) return null; // too big to read on a spawn: cannot tell
+      text = await fs.promises.readFile(file, "utf8");
     } catch {
       continue;
     }
@@ -105,9 +111,11 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   // history into the branch's commits.
   let fork = "";
   let forkCount = Infinity;
+  const judged = new Set(); // origin/HEAD, origin/master and master are often one sha: judge it once
   for (const ref of MAINLINES) {
     const main = await revParse(ref);
-    if (!main || main === tip) continue;
+    if (!main || main === tip || judged.has(main)) continue;
+    judged.add(main);
     const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
     // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
     if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;

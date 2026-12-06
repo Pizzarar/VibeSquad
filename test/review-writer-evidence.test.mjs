@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { MAX_BRANCH_COMMITS, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
   resolveWriterFamilies,
@@ -568,6 +568,34 @@ test(
     assert.equal(ev.activity["rn-gone1"], null);
     assert.equal(ev.activity["../etc/passwd"], null);
     assert.equal(await readRunActivity("rn-gone1", { home }), null);
+  }),
+);
+
+test(
+  "rn-3420d9683a8e L6: a runner log over the size cap reads as no log (null: the run counts); mainlines at one sha are judged once",
+  withRepo(async ({ dir, repo }) => {
+    const home = join(dir, "runner");
+    mkdirSync(join(home, "agents"), { recursive: true });
+    const lines = [{ ts: T0, type: "created", cwd: repo }, { ts: T0 + 1000, type: "turn_done" }].map((l) => JSON.stringify(l)).join("\n");
+    writeFileSync(join(home, "agents", "rn-big1.jsonl"), lines);
+    assert.deepEqual(await readRunActivity("rn-big1", { home }), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+    assert.equal(await readRunActivity("rn-big1", { home, maxBytes: 10 }), null);
+    assert.ok(MAX_RUN_LOG_BYTES >= 16 * 1024 * 1024 && MAX_RUN_LOG_BYTES <= 64 * 1024 * 1024, "real logs reach 7+ MB");
+    // origin/HEAD, origin/master and master all at one sha: one merge-base, one count.
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "a.txt", T0 + 5 * MIN);
+    const main = git(repo, ["rev-parse", "master"]);
+    git(repo, ["update-ref", "refs/remotes/origin/master", main]);
+    git(repo, ["update-ref", "refs/remotes/origin/HEAD", main]);
+    const calls = [];
+    const counting = async (cwd, args) => {
+      calls.push(args[0] === "merge-base" && args[1] !== "--is-ancestor" ? "mb" : args[0] === "rev-list" && args[1] === "--count" ? "count" : "");
+      try { return git(cwd, args); } catch { return null; }
+    };
+    const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [], git: counting });
+    assert.equal(ev.commits.length, 1);
+    assert.equal(calls.filter((c) => c === "mb").length, 1);
+    assert.equal(calls.filter((c) => c === "count").length, 1);
   }),
 );
 
