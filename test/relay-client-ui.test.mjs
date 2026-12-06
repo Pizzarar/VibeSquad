@@ -473,6 +473,63 @@ describe("installRelayFetchShim over the fake relay (real connectRelay + createR
     h.host.stop();
   });
 
+  test("attacker: a pin mismatch from reconnect is fatal at once; a host answering with a different key is never sent the token", async () => {
+    // Unit: whatever reconnect throws for the pin (RelayPinMismatchError) ends the session after ONE attempt.
+    const relay = makeRelay();
+    const h = startHost(relay);
+    const { r, store, connect } = await pairBrowser(relay, h);
+    const { win, nativeFetch } = makeWin();
+    const fatal = [];
+    let attempts = 0;
+    installRelayFetchShim({
+      client: r.client,
+      reconnect: async () => {
+        attempts++;
+        throw new RelayPinMismatchError(ID_A);
+      },
+      onFatal: (e) => fatal.push(e),
+      win,
+      minBackoffMs: 5,
+    });
+    h.host.revokeAll();
+    await until(() => fatal.length === 1, 5000, "onFatal");
+    assert.equal(attempts, 1);
+    assert.ok(fatal[0] instanceof RelayPinMismatchError);
+    assert.equal(win.fetch, nativeFetch);
+    h.host.stop();
+
+    // End to end: the PC behind the relay now answers with another key (rotated or an impostor). The resume handshake is
+    // pinned to the stored key, so it fails and the stored token never crosses; the session ends (onFatal) after the
+    // bounded retries, and the stored pin is unchanged.
+    const before = JSON.stringify(relayPinFor(ID_A, store));
+    const impostor = startHost(relay, { key: keyB, id: ID_A });
+    for (let i = 0; i < 20; i++) await tick();
+    const w2 = makeWin();
+    const fatal2 = [];
+    const { r: live } = await (async () => {
+      // A fresh session object to hand the shim; it drops at once, so the shim must reconnect to the impostor.
+      const c = { fetch: async () => new Response(""), openWebSocket: async () => ({}), close() {}, onclose: null };
+      return { r: { client: c } };
+    })();
+    installRelayFetchShim({
+      client: live.client,
+      reconnect: async () => (await resumeRelaySession(ID_A, { store, connect })).client,
+      onFatal: (e) => fatal2.push(e),
+      win: w2.win,
+      minBackoffMs: 5,
+      maxBackoffMs: 10,
+      maxAttempts: 2,
+    });
+    const authsBefore = impostor.seen.authenticate.length;
+    live.client.onclose(new Error("dropped"));
+    await until(() => fatal2.length === 1, 10000, "onFatal against the impostor");
+    assert.equal(impostor.seen.authenticate.length, authsBefore, "the impostor never saw an authenticate (no token sent)");
+    assert.equal(JSON.stringify(relayPinFor(ID_A, store)), before, "the stored pin is untouched");
+    assert.equal(w2.win.fetch, w2.nativeFetch);
+    impostor.host.stop();
+  });
+
+
   test("idea-1659 attacker: a bad-token flood (host throttle) or a host fault refuses a GOOD token without dropping it; it works again afterwards", async () => {
     const relay = makeRelay();
     const h = startHost(relay, { hostOptions: { authFailLimit: 2 } });
@@ -502,6 +559,24 @@ describe("installRelayFetchShim over the fake relay (real connectRelay + createR
     const back = await resumeRelaySession(ID_A, { store, connect });
     back.client.close();
     h.host.stop();
+  });
+
+  test("idea-1659: token throttled (kept) + pending ticket invalid (dropped) -> a plain refusal, never 'no longer accepts' while the token is stored", async () => {
+    const store = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, store, new Date(), "Home PC", { token: "tok", pendingToken: "ticket" });
+    const connect = async () => ({
+      authenticate: async (t) => Promise.reject(new transport.RelayAuthError("token rejected", t === "tok" ? "throttled" : "invalid")),
+      close() {},
+      onclose: null,
+    });
+    let err;
+    await assert.rejects(resumeRelaySession(ID_A, { store, connect }), (e) => ((err = e), true));
+    assert.ok(!(err instanceof RelaySessionEndedError), String(err));
+    assert.ok(shimMod.isTokenRejected(err) && !transport.isTokenInvalid(err), "a plain refusal, not the PC's invalid");
+    assert.doesNotMatch(relaySessionErrorMessage(err, "Home PC"), /no longer accepts/);
+    assert.match(relaySessionErrorMessage(err, "Home PC"), /didn.t accept this browser.*Connect again in a minute/);
+    assert.equal(relayPinFor(ID_A, store).token, "tok", "the throttled token is kept");
+    assert.equal(relayPinFor(ID_A, store).pendingToken, undefined, "the invalid ticket went");
   });
 
   test("idea-1659: an older host (no reason) keeps the token exactly as before", async () => {

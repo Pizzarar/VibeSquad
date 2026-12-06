@@ -160,7 +160,12 @@ export async function resumeRelaySession(relayId: string, opts: ResumeOptions = 
     // Lead decision (UX R1 #8, security over UX): a refusal clears the stored token ONLY when the PC said "invalid"
     // (idea-1659; connectWithRelayLink already dropped it, the pin stays). The host's auth throttle, a host fault or an
     // older host with no reason keep it, so anyone flooding bad tokens still cannot force a valid device to re-pair.
-    if (isTokenInvalid(e) && pin.token) throw new RelaySessionEndedError(tokenInvalidMessage(relayHostFor(relayId, store)?.label ?? ""));
+    if (isTokenInvalid(e) && pin.token) {
+      // Re-read: "invalid" may be the TICKET's answer while the token itself was only throttled and is still stored.
+      // Say "no longer accepts" only when the token really went; otherwise it is a plain refusal (Connect again / Forget).
+      if (relayPinFor(relayId, store)?.token !== pin.token) throw new RelaySessionEndedError(tokenInvalidMessage(relayHostFor(relayId, store)?.label ?? ""));
+      throw new RelayAuthError("token rejected");
+    }
     // Only a ticket was ever held: the approval was declined or ran out, the PC never accepted this device.
     if (isTokenRejected(e) && !pin.token) throw new RelaySessionEndedError(`The approval for ${thisDevice()} ran out or was declined. Make a new code on your phone and open the new link.`);
     throw e;
