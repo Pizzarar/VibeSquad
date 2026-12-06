@@ -160,7 +160,7 @@ test("rn-3420d9683a8e H1: no in-scope non-merge commit -> fallback, even when on
   const m = writerRunsByEvidence([CLAUDE, gem], { commits: [commit("m1", T0 + 44 * MIN, { merge: true }), ...commits], activity });
   assert.equal(m.fallback, true);
   const got = await resolveWriterFamilies({ labels: { "review-base": "HEAD" }, cwd: CWD, agents: [CLAUDE, gem], evidence: async () => ({ commits, activity, range: true }) });
-  assert.deepEqual(core(got), { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
+  assert.deepEqual([got.families, got.source, got.branch, got.scope], [["claude", "gemini"], "branch", UNIT, "fallback"]);
 });
 
 test("a loader that throws or returns null keeps every candidate (scope=fallback); no candidates = loader not called", async () => {
