@@ -71,6 +71,9 @@ const {
   groupFeedBySquad,
   buildAnswerBatch,
   sendAnswersInChunks,
+  runExclusive,
+  partialFailureText,
+  sendingStatusText,
   ANSWER_CHUNK_SIZE,
   lastLaneLogEvent,
   buildStatusStrip,
@@ -194,9 +197,38 @@ const okDispatch = (calls) => async (chunk) => {
   return { ok: true, results: chunk.map((c) => ({ id: c.id, choice: c.choice, status: "delivered" })) };
 };
 
-test("1206E E3: client chunk size equals the server DECISIONS_MAX_BATCH", () => {
-  const m = /export const DECISIONS_MAX_BATCH = (\d+);/.exec(readFileSync(join(ROOT, "server/decisions.mjs"), "utf8"));
-  assert.equal(ANSWER_CHUNK_SIZE, Number(m[1]));
+test("1206E E3: client chunk size equals the server DECISIONS_MAX_BATCH", async () => {
+  const { DECISIONS_MAX_BATCH } = await import("../server/decisions.mjs");
+  assert.equal(ANSWER_CHUNK_SIZE, DECISIONS_MAX_BATCH);
+});
+
+test("1206E E3: runExclusive blocks a second concurrent send and releases after, even on throw", async () => {
+  const flag = { current: false };
+  let runs = 0;
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const first = runExclusive(flag, async () => { runs++; await gate; return "a"; });
+  const second = await runExclusive(flag, async () => { runs++; return "b"; });
+  assert.equal(second, undefined);
+  assert.equal(runs, 1);
+  release();
+  assert.equal(await first, "a");
+  assert.equal(flag.current, false);
+  await assert.rejects(runExclusive(flag, async () => { throw new Error("x"); }));
+  assert.equal(flag.current, false);
+  assert.equal(await runExclusive(flag, async () => "c"), "c");
+});
+
+test("1206E E3: partial-failure banner counts delivered and keeps per-answer failures in still staged", () => {
+  assert.equal(partialFailureText(20, 42, 17, 5, "boom"), "Sent 20 of 42; 22 still staged (5 failed): boom");
+  assert.equal(partialFailureText(25, 42, 17, 0, "boom"), "Sent 25 of 42; 17 still staged: boom");
+});
+
+test("1206E E3: sending status text matches the button progress", () => {
+  assert.equal(sendingStatusText({ sent: 25, total: 42 }), "Sending 25 of 42 answers…");
+  assert.equal(sendingStatusText({ sent: 0, total: 42 }), "Sending 0 of 42 answers…");
+  assert.equal(sendingStatusText(null), "Sending answers…");
+  assert.equal(sendingStatusText({ sent: 3, total: 10 }), "Sending answers…");
 });
 
 test("1206E E3: 42 answers go out as 2 requests (25 + 17) in feed order and all land", async () => {
