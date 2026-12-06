@@ -4,13 +4,14 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { seedDefaultPack } from "../server/profiles.mjs";
-import { authorizeBuddyRestartRequest, performBrainstormRestart } from "../server/brainstorm.mjs";
+import { authorizeBuddyRestartRequest, performBrainstormRestart, readBrainstormSummary } from "../server/brainstorm.mjs";
 import { assertBuddyRestartAllowed } from "../server/buddy-restart-auth.mjs";
 import { callTool, createContext, VS_TOOLS } from "../server/mcp/tools.mjs";
+import { sanitizeBody } from "../server/vibesquad-api.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
@@ -223,6 +224,81 @@ test("route: a lead can't smuggle start semantics or another lane into a restart
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.equal(t.calls.createAgent.length, 1);
   } finally { t.cleanup(); }
+});
+
+// rn-dd268d1961e2 Medium: the "Buddy-less lane only" bound is decided on the lane's live roster (server-read), never on body fields.
+// `http` models the /__vibesquad/brainstorm-restart handler: the body goes through sanitizeBody before the route sees it.
+const http = (t, body) => t.route(sanitizeBody(body));
+
+test("route (HTTP): the hub Buddy can't smuggle a topic to spawn a second Buddy on a lane that already has one", async () => {
+  const t = setup({ callerId: "rn-hub-buddy" });
+  try {
+    const brief = readBrainstormSummary("other", t.dir).path;
+    mkdirSync(dirname(brief), { recursive: true });
+    writeFileSync(brief, "# Other brief\n", "utf8");
+    const before = readFileSync(brief, "utf8");
+    for (const extra of [{ topic: "x" }, { topic: "X " }, { topic: "x", summaryUpdate: "pwned" }]) {
+      await assert.rejects(http(t, startBody("rn-hub-buddy", "other", extra)), (e) => is403(e) && /hub Buddy/.test(e.message), JSON.stringify(extra));
+    }
+    assert.equal(t.calls.createAgent.length, 0);
+    assert.equal(t.calls.archive.length, 0);
+    assert.equal(readFileSync(brief, "utf8"), before, "the lane's brief is untouched");
+    assert.deepEqual(laneBuddies(t, "other").map((a) => a.id), ["rn-buddy-b"]);
+  } finally { t.cleanup(); }
+});
+
+test("route (HTTP): a hub Buddy start is refused on a lane whose only Buddy is a topic Buddy (live or closed): roster, not topic", async () => {
+  for (const status of ["idle", "closed"]) {
+    const t = setup({ callerId: "rn-hub-buddy" });
+    try {
+      t.agents.get("rn-buddy-b").labels.topic = "design";
+      t.agents.get("rn-buddy-b").status = status;
+      await assert.rejects(http(t, startBody("rn-hub-buddy", "other")), (e) => is403(e) && /already has a Buddy/.test(e.message), status);
+      await assert.rejects(http(t, startBody("rn-hub-buddy", "other", { topic: "design" })), is403, status);
+      assert.equal(t.calls.createAgent.length, 0, status);
+      assert.equal(t.calls.archive.length, 0, status);
+    } finally { t.cleanup(); }
+  }
+});
+
+test("route (HTTP): the hub Buddy refuses topic/summaryUpdate even on a Buddy-less lane; a plain start still works", async () => {
+  const t = setup({ callerId: "rn-hub-buddy" });
+  try {
+    for (const extra of [{ topic: "x" }, { summaryUpdate: "brief" }]) {
+      await assert.rejects(http(t, startBody("rn-hub-buddy", "fresh", extra)), is403, JSON.stringify(extra));
+    }
+    assert.equal(t.calls.createAgent.length, 0);
+    const r = await http(t, startBody("rn-hub-buddy", "fresh"));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(t.calls.createAgent.length, 1);
+  } finally { t.cleanup(); }
+});
+
+test("route (HTTP): leads and the owner keep topic starts on a lane that has a main Buddy (unchanged)", async () => {
+  for (const callerId of ["rn-hub-lead", undefined]) {
+    const t = setup({ callerId: callerId ?? "rn-hub-lead", callerRole: "lead", lane: "site-hub" });
+    try {
+      const r = await http(t, startBody(callerId, "other", { topic: "x" }));
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(t.calls.createAgent.length, 1, String(callerId));
+      assert.equal(t.calls.createAgent[0].labels.topic, "x");
+      assert.equal(t.agents.get("rn-buddy-b").archivedAt, undefined, "the main Buddy stays");
+    } finally { t.cleanup(); }
+  }
+});
+
+test("route (Low): concurrent first starts for one lane share one spawn whether or not they name teamId", async () => {
+  for (const callerId of [undefined, "rn-hub-buddy"]) {
+    const t = setup({ callerId: "rn-hub-buddy" });
+    try {
+      const withTeam = startBody(callerId, "fresh");
+      const { teamId: _drop, ...noTeam } = withTeam;
+      const [a, b] = await Promise.all([t.route(withTeam), t.route(noTeam)]);
+      assert.equal(a.ok && b.ok, true, JSON.stringify([a, b]));
+      assert.equal(t.calls.createAgent.length, 1, String(callerId));
+      assert.equal(a.newAgentId, b.newAgentId);
+    } finally { t.cleanup(); }
+  }
 });
 
 // ── Layer 3: the restart_buddy MCP tool / `vs buddy restart` ────────────────────────────────────────────────────────────

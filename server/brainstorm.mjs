@@ -446,6 +446,9 @@ function parseBrainstormTopic(agent) {
   return topicOf(agent).toLowerCase();
 }
 
+/** topic === ANY_TOPIC matches a Buddy of any topic (main or topic Buddy): "does this lane have a Buddy at all". */
+export const ANY_TOPIC = Symbol("any-topic");
+
 export function findExistingLaneBrainstorm(agents, laneId, topic = "") {
   if (!agents || !laneId) return null;
   const list = Array.isArray(agents)
@@ -456,7 +459,7 @@ export function findExistingLaneBrainstorm(agents, laneId, topic = "") {
         ? [...agents]
         : [];
   const wantLane = String(laneId).trim().toLowerCase();
-  const wantTopic = String(topic ?? "").trim().toLowerCase();
+  const wantTopic = topic === ANY_TOPIC ? ANY_TOPIC : String(topic ?? "").trim().toLowerCase();
   const matches = list
     .map((item) => item?.agent ?? item)
     .filter(Boolean)
@@ -471,7 +474,7 @@ export function findExistingLaneBrainstorm(agents, laneId, topic = "") {
       const labels = a.labels ?? {};
       const aLane = String(labels.lane || labels.lead || "").trim().toLowerCase();
       if (aLane !== wantLane) return false;
-      return parseBrainstormTopic(a) === wantTopic;
+      return wantTopic === ANY_TOPIC || parseBrainstormTopic(a) === wantTopic;
     });
   // A running/idle Buddy beats a closed one; then newest first.
   const closed = (a) => (a.status === "closed" ? 1 : 0);
@@ -572,7 +575,13 @@ export async function authorizeBuddyRestartRequest(body, rootDir = REPO_ROOT, { 
       const teams = loadTeamsRegistry(rootDir);
       const hit = resolved.teamId ? findLaneInRegistry(laneId, teams, resolved.teamId) : null;
       if (!hit || !same(hit.lane.id, laneId) || !same(hit.team.id, resolved.teamId) || !same(resolved.laneId, laneId)) throw forbid(`lane "${rawLane}" is not a lane id in the team registry`);
-      return assertBuddyRestartAllowed(caller, { labels: { team: hit.team.id, lane: hit.lane.id } }, teams, { isFirstStart: true });
+      const grant = assertBuddyRestartAllowed(caller, { labels: { team: hit.team.id, lane: hit.lane.id } }, teams, { isFirstStart: true });
+      // rn-dd268d1961e2: the hub Buddy starts only a lane's main Buddy and writes nothing else. The Buddy-less bound itself is decided on
+      // the lane's live roster in performBrainstormRestartOnce (any topic); this just keeps the request to what restart_buddy sends.
+      if (grant === "hub-buddy-start" && (String(body.topic ?? "").trim() || body.summaryUpdate != null)) {
+        throw forbid("a hub Buddy's first start takes no topic or summaryUpdate (it starts only a Buddy-less lane's main Buddy)");
+      }
+      return grant;
     }
     // Restarting an existing Buddy: strictly lead-only (lane lead or Overlord); a hub Buddy never restarts or archives one.
     if (effectiveAgentRole(caller) !== "lead") throw forbid("only a live lead (or the owner) may restart a Buddy");
@@ -622,12 +631,25 @@ function performBrainstormRestartDispatch(body, rootDir, opts = {}) {
     startInFlight.set(rkey, once);
     return once;
   }
-  const key = [body.teamId || body.team || "", body.laneId || body.lane || "", body.topic || ""].map((s) => String(s).trim().toLowerCase()).join(":");
+  // Keyed on the team/lane/topic performBrainstormRestartOnce resolves (not the raw body), so a start naming teamId and one that omits
+  // it share the spawn (rn-dd268d1961e2 Low).
+  const { teamId: keyTeam, laneId: keyLane, topic: keyTopic } = resolveStartTarget(body, rootDir);
+  const key = [keyTeam, keyLane, keyTopic].map((s) => String(s).trim().toLowerCase()).join(":");
   const pending = startInFlight.get(key);
   if (pending) return pending.then((r) => (r?.ok && r.newAgentId ? { ...r, reused: true, existingAgentId: r.newAgentId } : r));
   const run = performBrainstormRestartOnce(body, rootDir, opts).finally(() => startInFlight.delete(key));
   startInFlight.set(key, run);
   return run;
+}
+
+/** The team/lane/topic a request spawns into (oldLabels: the restarted Buddy's labels; none for a first start). */
+function resolveStartTarget(body, rootDir, oldLabels = {}) {
+  const laneHint = body.laneId || body.lane || oldLabels.lane || oldLabels.lead || "vibesquad";
+  const resolved = laneDisplayName(laneHint, rootDir);
+  const laneId = safeSegment(body.laneId || body.lane || resolved.laneId || "vibesquad");
+  const teamId = safeSegment(resolved.teamId || body.teamId || body.team || oldLabels.team || "vibesquad");
+  const topic = String(body.topic ?? oldLabels.topic ?? "").trim();
+  return { resolved, laneId, teamId, topic };
 }
 
 async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsForTest, authGrant } = {}) {
@@ -682,12 +704,8 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       }
       assertBuddyRestartAllowed(caller, oldAgent, loadTeamsRegistry(rootDir));
     }
-    const laneHint = body.laneId || body.lane || oldLabels.lane || oldLabels.lead || "vibesquad";
-    const resolved = laneDisplayName(laneHint, rootDir);
-    const laneId = safeSegment(body.laneId || body.lane || resolved.laneId || "vibesquad");
-    const teamId = safeSegment(resolved.teamId || body.teamId || body.team || oldLabels.team || "vibesquad");
+    const { resolved, laneId, teamId, topic } = resolveStartTarget(body, rootDir, oldLabels);
     const laneUpper = (resolved.laneName || laneId).toUpperCase();
-    const topic = String(body.topic ?? oldLabels.topic ?? "").trim();
 
     if (agentId !== "start-brainstorm" && reason !== "start-brainstorm") {
       if (
@@ -754,6 +772,13 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       timer.mark("fetchAgents");
       liveForBoot = liveAgents;
       const existing = findExistingLaneBrainstorm(liveAgents, laneId, topic);
+      // idea-1592 / rn-dd268d1961e2: a hub Buddy's grant is "start a Buddy-less lane's first Buddy", decided here on the lane's live
+      // roster (server-read; `agents` is never taken from an HTTP body) across every topic, so no body field (topic, team) can steer a
+      // spawn past a Buddy the lane already has. Reusing the same-topic Buddy below spawns nothing and stays allowed.
+      if (authGrant === "hub-buddy-start" && !existing) {
+        const other = findExistingLaneBrainstorm(liveAgents, laneId, ANY_TOPIC);
+        if (other) throw Object.assign(new Error(`buddy restart: forbidden: lane "${laneId}" already has a Buddy (${other.id}); a hub Buddy may only start a lane's first Buddy`), { status: 403 });
+      }
       if (existing) {
         if (existing.labels && existing.labels.team !== teamId) {
           existing.labels = { ...existing.labels, team: teamId };
