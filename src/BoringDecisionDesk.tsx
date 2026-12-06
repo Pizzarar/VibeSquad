@@ -713,6 +713,42 @@ export function useDecisionCount(views: readonly TeamView[] = [], folders: reado
   return useMemo(() => countVisibleDecisions(views, folders, s.items, overrides), [views, folders, s.items, overrides]);
 }
 
+/** Server cap per answer request (mirrors DECISIONS_MAX_BATCH in server/decisions.mjs; a test pins them equal). */
+export const ANSWER_CHUNK_SIZE = 25;
+
+export type ChunkedSendResult = {
+  results: AnswerResultItem[];
+  /** Answers never accepted by the server (the failed chunk and everything after it); they stay staged. */
+  unsent: AnswerPayloadItem[];
+  /** Request-level error from the chunk that stopped the send, if any. */
+  error?: string;
+  requests: number;
+};
+
+/** Send a batch in chunks of <=ANSWER_CHUNK_SIZE in order. Stops at the first request-level failure (a server error usually repeats), leaving the rest unsent. */
+export async function sendAnswersInChunks(
+  batch: readonly AnswerPayloadItem[],
+  dispatch: (chunk: AnswerPayloadItem[]) => Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }>,
+  onProgress?: (sent: number, total: number) => void,
+): Promise<ChunkedSendResult> {
+  const results: AnswerResultItem[] = [];
+  let requests = 0;
+  for (let i = 0; i < batch.length; i += ANSWER_CHUNK_SIZE) {
+    const chunk = batch.slice(i, i + ANSWER_CHUNK_SIZE);
+    requests++;
+    let res: { ok: boolean; results: AnswerResultItem[]; error?: string };
+    try {
+      res = await dispatch(chunk);
+    } catch (e) {
+      res = { ok: false, results: [], error: e instanceof Error ? e.message : String(e) };
+    }
+    if (res.error) return { results, unsent: batch.slice(i), error: res.error, requests };
+    results.push(...res.results);
+    onProgress?.(Math.min(i + chunk.length, batch.length), batch.length);
+  }
+  return { results, unsent: [], requests };
+}
+
 async function dispatchAnswerBatch(batch: AnswerPayloadItem[]): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
@@ -770,6 +806,7 @@ export function BoringDecisionDesk({
   const [logRev, setLogRev] = useState(0);
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
+  const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
@@ -910,8 +947,8 @@ export function BoringDecisionDesk({
     const itemsById = new Map(store.items.map((i) => [i.id, i]));
     const payloadById = new Map(toSend.map((b) => [b.id, b]));
     try {
-      const res = await dispatchAnswerBatch(toSend);
-      if (res.error) {
+      const res = await sendAnswersInChunks(toSend, dispatchAnswerBatch, (sent, total) => setProgress({ sent, total }));
+      if (res.error && res.results.length === 0) {
         setBanner({ tone: "err", text: res.error });
         return;
       }
@@ -942,12 +979,16 @@ export function BoringDecisionDesk({
       const okCount = sentDetails.length;
       const failCount = Object.keys(nextErrs).length;
       setLastSent(okCount > 0 ? sentDetails : null);
-      if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
+      if (res.error) {
+        const landed = toSend.length - res.unsent.length;
+        setBanner({ tone: "err", text: `Sent ${landed} of ${toSend.length}; ${res.unsent.length} still staged: ${res.error}` });
+      } else if (failCount > 0) setBanner({ tone: "err", text: `Sent ${okCount}; ${failCount} failed (kept open below).` });
       else setBanner({ tone: "ok", text: `Sent ${okCount} ${okCount === 1 ? "answer" : "answers"}.` });
       await refreshDecisions();
       setLogRev((n) => n + 1);
     } finally {
       setSending(false);
+      setProgress(null);
     }
   };
 
@@ -1540,7 +1581,9 @@ export function BoringDecisionDesk({
                 onClick={startSend}
               >
                 {sending
-                  ? "Sending…"
+                  ? progress && progress.total > ANSWER_CHUNK_SIZE
+                    ? `Sending ${progress.sent}/${progress.total}…`
+                    : "Sending…"
                   : `Send ${batch.length} ${batch.length === 1 ? "answer" : "answers"}${hiddenStagedLabel.suffix}`}
               </button>
             </>

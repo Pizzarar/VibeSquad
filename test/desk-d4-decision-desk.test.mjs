@@ -69,6 +69,8 @@ const {
   classifyDecisionRow,
   groupFeedBySquad,
   buildAnswerBatch,
+  sendAnswersInChunks,
+  ANSWER_CHUNK_SIZE,
   lastLaneLogEvent,
   buildStatusStrip,
   demoDecisionItems,
@@ -183,6 +185,55 @@ test("D4 buildAnswerBatch: builds lean, alt:n, not, reply (trimmed, non-empty) a
     { id: "b", choice: "alt:1" },
     { id: "c", choice: "reply", text: "45000ms" },
   ]);
+});
+
+const mkBatch = (n) => Array.from({ length: n }, (_, i) => ({ id: `ny-${String(i).padStart(20, "0")}`, choice: "lean" }));
+const okDispatch = (calls) => async (chunk) => {
+  calls.push(chunk.map((c) => c.id));
+  return { ok: true, results: chunk.map((c) => ({ id: c.id, choice: c.choice, status: "delivered" })) };
+};
+
+test("1206E E3: client chunk size equals the server DECISIONS_MAX_BATCH", () => {
+  const m = /export const DECISIONS_MAX_BATCH = (\d+);/.exec(readFileSync(join(ROOT, "server/decisions.mjs"), "utf8"));
+  assert.equal(ANSWER_CHUNK_SIZE, Number(m[1]));
+});
+
+test("1206E E3: 42 answers go out as 2 requests (25 + 17) in feed order and all land", async () => {
+  const calls = [];
+  const batch = mkBatch(42);
+  const r = await sendAnswersInChunks(batch, okDispatch(calls));
+  assert.equal(r.requests, 2);
+  assert.deepEqual(calls.map((c) => c.length), [25, 17]);
+  assert.deepEqual(calls.flat(), batch.map((b) => b.id));
+  assert.equal(r.results.length, 42);
+  assert.equal(r.unsent.length, 0);
+  assert.equal(r.error, undefined);
+});
+
+test("1206E E3: exactly 25 answers is one request", async () => {
+  const calls = [];
+  const r = await sendAnswersInChunks(mkBatch(25), okDispatch(calls));
+  assert.equal(r.requests, 1);
+  assert.equal(r.results.length, 25);
+});
+
+test("1206E E3: a failure on chunk 2 keeps the first 25 landed and the 17 unsent staged, with the error", async () => {
+  const calls = [];
+  const ok = okDispatch(calls);
+  let n = 0;
+  const batch = mkBatch(42);
+  const r = await sendAnswersInChunks(batch, async (chunk) => (++n === 2 ? (calls.push("x"), { ok: false, results: [], error: "boom" }) : ok(chunk)));
+  assert.equal(r.results.length, 25);
+  assert.deepEqual(r.unsent.map((u) => u.id), batch.slice(25).map((b) => b.id));
+  assert.equal(r.error, "boom");
+  assert.equal(r.requests, 2);
+});
+
+test("1206E E3: a thrown fetch error stops the send and leaves the chunk unsent", async () => {
+  const r = await sendAnswersInChunks(mkBatch(30), async () => { throw new Error("offline"); });
+  assert.equal(r.unsent.length, 30);
+  assert.equal(r.error, "offline");
+  assert.equal(r.requests, 1);
 });
 
 test("D4 lastLaneLogEvent & buildStatusStrip: matches newest done/decision per lane across Squads", () => {
