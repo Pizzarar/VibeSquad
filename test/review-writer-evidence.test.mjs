@@ -211,7 +211,6 @@ test("shellMayWrite: read-only commands are not writes", () => {
     "for f in a.ts b.ts; do grep -c x a.ts; done",
     "timeout 30 git diff HEAD~1 --stat",
     "find . -name '*.mjs' -type f",
-    "sed -n 1,40p server/x.mjs",
     "git -C /w/unit show HEAD --stat",
     "git branch -a --contains abc",
     "vs who lead && vs log --since-me",
@@ -324,19 +323,16 @@ test("rn-3420d9683a8e M4: sed / awk are read-only only with known-safe options a
   ]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
+  // rn-8226a3cc77fe H1: sed is never read-only now.
   for (const cmd of [
     "sed -n 1,40p server/x.mjs",
     "sed -n '/window/p' f",
     "sed -E 's/(a|b)/x/g' f",
-    "sed -n '1,40p;50q' f",
-    "sed 's|a/b|c|2' f",
-    "sed -e 's/a/b/' -e '/x/d' f",
     "sed '$!N;P;D' f",
-    "sed -n '/^start/,/^end/{p}' f",
-    "sed -n '\\,x,p' f",
-    "sed -nE -e 's/w(x)/\\1/Ip' f",
-    "sed -n '0~4p;5,+2p' f",
-    "git log | sed 's/^/  /' | head",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
     "awk -F: '{print $1}' /etc/passwd",
     "awk -v n=3 'NR<n' f",
     "awk '{print $1}' file.txt",
@@ -519,6 +515,20 @@ test("rn-80f82116e662 L2: a corrupt runner-log line, or a tool call with no vali
   // A read-only call or a non-tool event without a time is not a lost write.
   assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ ts: "bad", type: "tool", phase: "call", name: "Read" })}\n${done}`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
   assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ type: "output", text: "x" })}\n${done}\n\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+});
+
+// ---- rn-8226a3cc77fe: the read-only surface shrinks to programs whose arguments cannot write or run anything. Reviewer
+// attack strings verbatim.
+
+test("rn-8226a3cc77fe H1: sed is never read-only (a bracket expression desynced the script parser: s///e, s///w)", () => {
+  for (const cmd of [
+    "echo \"touch evil.txt #\" | sed 's/[#/]/;b /e'",
+    "echo \"evil#\" | sed 's/[#/]/;b /w evil.txt'",
+    "sed -n 1,40p server/x.mjs",
+    "git log | sed 's/^/  /' | head",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
 });
 
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
