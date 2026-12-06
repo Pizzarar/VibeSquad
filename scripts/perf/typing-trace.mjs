@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { resolvePlaywright, findBrowser } from "../ui-overlap/env.mjs";
+import { requestLocalLoginUrl } from "../../server/local-token.mjs";
 
 const out = process.argv[2];
 const SECS = Number(process.argv[3] || 30);
@@ -56,9 +57,9 @@ const INIT = `(() => {
   addEventListener("keydown", (e) => { const s = t(); requestAnimationFrame(() => { const mc = new MessageChannel(); mc.port1.onmessage = () => P.keys.push({ phase: P.phase, at: s, ms: t() - s }); mc.port2.postMessage(0); }); }, true);
 })();`;
 
-const tok = fs.readFileSync(path.join(process.env.HOME, ".vibesquad", "local-token"), "utf8").trim();
-const nr = await fetch("http://127.0.0.1:4180/__vibesquad/local-login/nonce", { method: "POST", headers: { "x-vibesquad-token": tok } });
-const { path: loginPath } = await nr.json();
+// One-time login nonce from the live server through the shared helper (the token header is minted only in server/local-token.mjs).
+const loginUrl = new URL(await requestLocalLoginUrl());
+const loginPath = loginUrl.pathname + loginUrl.search;
 
 const browser = await chromium.launch({ executablePath: findBrowser(), headless: true, args: ["--no-sandbox"] });
 const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
