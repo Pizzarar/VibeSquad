@@ -601,6 +601,35 @@ export function describeQuotaBinding(entry, threshold = QUOTA_FAILOVER_THRESHOLD
 }
 
 /**
+ * Live quota-window caps (read-only, idea-1713): one row per family with a window at/over the hard line, for `vs cap list`.
+ * Not manual caps: they lift on their own at `resetsAt` and `vs cap clear` does not touch them.
+ * @returns {{family: string, kind: "quota", readOnly: true, window: string, usedPct: number, resetsAt: string | null, threshold: number, others: {window: string, usedPct: number}[], summary: string}[]}
+ */
+export function quotaWindowCaps(usageProviders = []) {
+  const out = [];
+  for (const entry of extractUsageList(usageProviders)) {
+    const family = normalizeProviderFamily(entry?.id ?? entry?.provider ?? entry?.sourceId);
+    if (!family) continue;
+    const threshold = family === AGY_CLAUDE_FAMILY ? Math.min(QUOTA_FAILOVER_THRESHOLD, AGY_CLAUDE_FAILOVER_THRESHOLD) : QUOTA_FAILOVER_THRESHOLD;
+    const b = bindingQuotaWindows(entry, threshold);
+    if (!b) continue;
+    const rest = [...b.binding.filter((x) => x.window !== b.window), ...b.others];
+    out.push({
+      family,
+      kind: "quota",
+      readOnly: true,
+      window: b.window,
+      usedPct: b.usedPct,
+      resetsAt: b.resetsAt,
+      threshold,
+      others: rest.map((x) => ({ window: x.window, usedPct: x.usedPct })),
+      summary: `${b.window} window ${b.usedPct}%${b.resetsAt ? ` until ${b.resetsAt}` : ""}${rest.length ? ` (${rest.map((x) => `${x.window} ${x.usedPct}%`).join(", ")})` : ""}`,
+    });
+  }
+  return out;
+}
+
+/**
  * Quota verdict for one family: { overQuota, reason, usedPct } (hard line) + { softOverQuota, softThreshold, softReason }
  * (the soft line; never set for interruptible work, opts.stakes/kind/role) + hasRow: false when no usage row or cap
  * speaks for the family. Stale readings never get here (limits-read.mjs usageFromLimits drops rows older than
@@ -614,7 +643,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 
   // In-memory cap overrides are checked first.
   if (opts.cappedProviders && isFamilyCapped(opts.cappedProviders, targetFamily)) {
-    return { overQuota: true, reason: `${targetFamily} is marked capped`, usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
+    return { overQuota: true, reason: `${targetFamily} is marked capped`, capDetail: "manual cap, not a quota window; see vs cap list", usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
   }
 
   const list = extractUsageList(usageProviders);
@@ -625,7 +654,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   if (!entry && opts.ignoreDiskCaps !== true) {
     const readDisk = opts.useDiskCaps === true || !!process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
     if (readDisk && (() => { const c = readCappedProviders(opts); return capKin(targetFamily).some((f) => c[f]); })()) {
-      return { overQuota: true, reason: `${targetFamily} is marked capped`, usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
+      return { overQuota: true, reason: `${targetFamily} is marked capped`, capDetail: "manual cap, not a quota window; see vs cap list", usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
     }
   }
 
@@ -681,7 +710,9 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     const bw = describeQuotaBinding(entry, limitThreshold);
     return {
       overQuota: true,
-      reason: `${targetFamily} usage ${reportedPct}% >= ${limitThreshold}%${bw ? ` (quota window: ${bw})` : ""}`,
+      reason: `${targetFamily} usage ${reportedPct}% >= ${limitThreshold}%`,
+      // idea-1660: the binding window for refusal text only; `reason` stays stable (it is stored in labels/env).
+      capDetail: bw ? `quota window: ${bw}` : null,
       usedPct: effectiveUsedPct,
       softOverQuota: false,
       softThreshold: softLimit,

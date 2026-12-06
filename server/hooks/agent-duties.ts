@@ -2525,7 +2525,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
               // idea-1660: say why (quota window vs manual cap vs cli cap), not just "hard-capped".
               const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true });
-              const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}; ` : "";
+              const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}${(capQ as any).capDetail ? ` (${(capQ as any).capDetail})` : ""}; ` : "";
               throw Object.assign(
                 new Error(
                   `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (${capWhy}review pins never failover across provider families; wait for ${fam} quota or unpin)`,
@@ -2620,7 +2620,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const fam = normalizeProviderFamily(matchedProfile.provider) || matchedProfile.provider;
               throw Object.assign(
                 new Error(
-                  `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                  `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}${(q as any).capDetail ? ` (${(q as any).capDetail})` : ""}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
                 ),
                 { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
               );
