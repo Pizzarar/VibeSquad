@@ -2145,6 +2145,12 @@ export async function commandPinHide(verb, flags, { env = process.env, listAgent
   return 0;
 }
 
+// idea-1765: with an explicit --team, a brief that mentions the squad by name must not match the squad's own same-named hub lane.
+function isSquadNamedLane(lane, squad) {
+  const keys = [squad.id, squad.name].map((v) => String(v ?? "").toLowerCase());
+  return keys.includes(String(lane.id ?? "").toLowerCase()) || keys.includes(String(lane.name ?? "").toLowerCase());
+}
+
 export function commandPin(flags) {
   const sub = String(flags._.shift() ?? "").toLowerCase();
   if (sub === "merge") return commandPinMerge(flags);
@@ -2166,7 +2172,7 @@ export function commandPin(flags) {
   const live = lanes.filter((l) => l.state !== "done" && l.state !== "removed");
   const same = live.find((l) => String(l.name).toLowerCase() === name.toLowerCase() || l.id === slugLaneId(name));
   const hit = flags.force ? null : same ? { lane: same } : bestOverlap(`${name}
-${brief}`, live);
+${brief}`, flags.team ? live.filter((l) => !isSquadNamedLane(l, squadDef)) : live);
   if (hit) {
     process.stderr.write(`Sounds like ${hit.lane.name} (${hit.lane.id}) in ${squadDef.name}. Use that Team${same ? "" : ", or re-run with --force to pin a new one"}.\n`);
     return 1;

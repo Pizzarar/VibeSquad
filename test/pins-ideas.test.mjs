@@ -117,3 +117,22 @@ test("vs pin new writes the lane and brief, refuses overlaps", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("vs pin new --team: a brief naming that squad is not an overlap with its same-named hub lane (idea-1765)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-pin-new-squadname-"));
+  try {
+    const home = join(dir, "home");
+    const root = join(dir, "root");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(root, "docs", "brainstorm"), { recursive: true });
+    writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", paths: [], lanes: [{ id: "vibesquad", name: "VibeSquad" }, { id: "scav-ui", name: "Scavenging UI" }] }] }));
+    const env = { ...process.env, VIBESQUAD_HOME: home, VIBESQUAD_ROOT: root, PASEO_AGENT_ID: "" };
+    const vs = (...args) => spawnSync(process.execPath, ["cli/vs.mjs", "pin", "new", ...args], { env, encoding: "utf8" });
+    const ok = vs("per-probe-1591", "--brief", "probe how VibeSquad starts a first Buddy", "--team", "vibesquad");
+    assert.equal(ok.status, 0, ok.stderr);
+    // Real overlap with a non-hub lane still refuses, and without --team the squad-name hint stays.
+    assert.equal(vs("Scavenging loot", "--brief", "VibeSquad", "--team", "vibesquad").status, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
