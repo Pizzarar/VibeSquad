@@ -9,7 +9,12 @@
 // agents' `needs-you` labels. No new store: the open/closed state is derived from the same log. An item closes when
 //   - a `you` entry refs `decision:<id>` (what this API logs per answer / dismiss), or
 //   - its lane logs a newer owner `you` entry that is not a Decision Desk answer (the owner answered in chat), or
-//   - (label items) the label is cleared / snoozed, or the agent is no longer live.
+//   - (label items) the label is cleared / snoozed, or the agent is no longer live, or
+//   - G2 (docs/PLAN_DESK_DD_FRICTION.md): a `decision` entry carries `closes: [<id>]` (`vs log decision "<why>" --closes
+//     <id|last>`, MCP `report` closes) and its agent is the item's asker, or a lead / Buddy of the item's Squad and lane.
+//     The VS server writes `closes` only after resolveLogClose checked the verified caller (asker, or the lane's live lead /
+//     Buddy); openDecisions re-checks it against the writer's agent record, never against entry text. A former lead / Buddy
+//     still counts here, so a later handoff does not reopen a card its lead closed.
 // G1 (docs/PLAN_DESK_DD_FRICTION.md): an item the Assistant groups with a newer one from the same Squad, lane and asker is
 // superseded: it leaves the feed (the GET lists it under `superseded`), and the answer to the newer one also refs it in
 // that `you` entry, so the log closes it for good.
@@ -23,7 +28,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { linesFromEnd } from "./log-tail.mjs";
-import { isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
+import { isLiveAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -68,6 +73,25 @@ export function isOwnerYouEntry(e, { ownerNames = [], agentIds = new Set() } = {
   return !isRunnerAgentId(who);
 }
 const ownerNamesOf = (userName) => [...new Set([String(userName ?? "").trim(), "you"].filter(Boolean))];
+/** G2: the ids a `decision` entry closes (`closes`, written by the VS server only after resolveLogClose). */
+const closesOf = (e) => (e?.type === "decision" && Array.isArray(e.closes) ? e.closes.map(String).filter((id) => DECISION_ID_RE.test(id)) : []);
+const CLOSER_ROLES = new Set(["lead", "brainstorm", "former-lead", "former-brainstorm"]);
+const sameText = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
+/**
+ * G2 derive-time check: may the agent that wrote a `closes` entry close `item`? Its asker always; else only an agent whose
+ * own record (from the runner, never entry text) is a lead or Buddy (current or former) of the item's Squad and lane. An
+ * unknown agent (no record) closes nothing but its own asks.
+ */
+export function mayCloseItem(agentId, item, { byId, teams = [] } = {}) {
+  const who = String(agentId ?? "");
+  if (!who) return false;
+  if (who === String(item?.askerId ?? "")) return true;
+  const rec = byId?.get(who);
+  if (!rec) return false;
+  const id = resolveAgentIdentity(rec, { teams, cwd: rec.cwd });
+  if (id.isOrphan || !sameText(id.teamId, item.squad) || !sameText(id.laneId, item.lane)) return false;
+  return CLOSER_ROLES.has(normalizeRoleLabel(rec));
+}
 const decisionRefsOf = (e) => (Array.isArray(e?.refs) ? e.refs.map(String).filter((r) => r.startsWith(DECISION_REF_PREFIX)).map((r) => r.slice(DECISION_REF_PREFIX.length)) : []);
 
 /** Stable id of a `needs-you` log entry in Squad `squad`. */
@@ -91,6 +115,13 @@ function labelNeedsYou(agent, now) {
   return { reason, at };
 }
 
+/** G2: an item some `closes` entry at or after its ask closes, written by an agent mayCloseItem allows. */
+function closedByAgent(item, closers, ctx) {
+  const list = closers?.get(item.id);
+  if (!list) return false;
+  return list.some((c) => !(c.ts < item.ts) && mayCloseItem(c.agent, item, ctx));
+}
+
 /**
  * Pure: the open Decision Desk items for already-read Squad logs and the live agent list.
  * squads: [{ id, name, entries }] (entries in any order); agents: runner agent records; teams: the registry.
@@ -99,6 +130,7 @@ function labelNeedsYou(agent, now) {
 export function openDecisions({ squads = [], agents = [], teams = [], now = Date.now(), closedIds = new Set(), lookbackMs = DECISIONS_LOOKBACK_MS, ownerNames = ["you"] } = {}) {
   const byId = new Map((agents ?? []).map((a) => [a?.id, a]).filter(([id]) => id));
   const ownerCtx = { ownerNames, agentIds: new Set(byId.keys()) };
+  const closeCtx = { byId, teams };
   const items = [];
   const squadInfo = new Map();
   const cutoff = now - lookbackMs;
@@ -110,9 +142,14 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     const entries = [...(sq.entries ?? [])].filter((e) => e && typeof e === "object" && Number.isFinite(tsOf(e.ts))).sort((a, b) => tsOf(a.ts) - tsOf(b.ts));
     const closed = new Set();
     const laneYou = new Map(); // lane (lowercase) -> newest owner `you` ts that is not a Decision Desk answer
+    const closers = new Map(); // G2: id -> [{ agent, ts }] of `decision` entries that close it (checked per item below)
     const candidates = [];
     for (const e of entries) {
       const lane = String(e.lane ?? "").toLowerCase();
+      for (const id of closesOf(e)) {
+        if (!closers.has(id)) closers.set(id, []);
+        closers.get(id).push({ agent: String(e.agent ?? ""), ts: tsOf(e.ts) });
+      }
       if (isOwnerYouEntry(e, ownerCtx)) {
         const refs = decisionRefsOf(e);
         if (refs.length) refs.forEach((id) => closed.add(id));
@@ -139,10 +176,11 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         ts: tsOf(e.ts),
       });
     }
-    squadInfo.set(squad.toLowerCase(), { closed, laneYou, name: sq.name || squad });
+    squadInfo.set(squad.toLowerCase(), { closed, laneYou, closers, name: sq.name || squad });
     for (const c of candidates) logAskText.add(`${c.askerId}\u0000${c.rawText.toLowerCase()}`);
     for (const c of candidates) {
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
+      if (closedByAgent(c, closers, closeCtx)) continue;
       if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
       items.push(c);
     }
@@ -161,6 +199,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     if (info.closed.has(id) || closedIds.has(id)) continue;
     const raised = tsOf(ny.at);
     const ts = Number.isFinite(raised) ? raised : tsOf(a.updatedAt) || now;
+    if (closedByAgent({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, closeCtx)) continue;
     if ((info.laneYou.get(String(who.laneId).toLowerCase()) ?? 0) > ts) continue;
     if (logAskText.has(`${a.id}\u0000${ny.reason.toLowerCase()}`)) continue; // the same ask is a log item (open or closed)
     items.push({ id, source: "label", squad: who.teamId, lane: who.laneId, askerId: a.id, ask: ny.reason, decides: "", lean: "", alts: [], kind: "", structured: false, rawText: ny.reason, ts });
@@ -220,6 +259,59 @@ export async function collectOpenDecisions({ teams, agents, now = Date.now(), cl
     squads.push({ id, name: String(t.name ?? id), entries: await readSquadLog(join(vsHome(), "teams", id, "log.jsonl"), cutoff) });
   }
   return openDecisions({ squads, agents, teams, now, closedIds, ownerNames });
+}
+
+// ---- G2 (docs/PLAN_DESK_DD_FRICTION.md): the close verb ----
+// `vs log decision "<why>" --closes <id|last>` / MCP `report` { type: "decision", closes }. tierA-security: a new close
+// path. Only the verified agent caller of /vs-log (never body text) is checked, and the entry gets `closes` only when it
+// may close the item; anything else logs the decision without closing (`close.closed: false` says why).
+
+const closeError = (msg, status = 400) => Object.assign(new Error(msg), { status });
+export const CLOSES_LAST = "last";
+
+/** Validates a `closes` value (a decision id or "last"); throws a 400 otherwise. Returns the trimmed value. */
+export function validateClosesValue(closes) {
+  const v = typeof closes === "string" ? closes.trim() : "";
+  if (v !== CLOSES_LAST && !DECISION_ID_RE.test(v)) throw closeError(`closes must be a decision id (ny-… / nl-…) or "${CLOSES_LAST}"`);
+  return v;
+}
+
+/**
+ * Decides whether a `decision` log write by verified agent `caller` ({ id, team? }) may close `closes` (an id, or "last" =
+ * the caller's own newest open needs-you). The item must be open in the Squad the entry is written to (`teamId`), and the
+ * caller must be its asker, or a live lead / Buddy of its Squad and lane (whoCandidate, as `vs who` resolves them: retired
+ * and former agents are out). Returns { id, closed: true, as: "asker"|"lead"|"buddy" } or { id?, closed: false, reason }.
+ * Throws a 400 for a bad value / type / non-agent caller and a 503 when the agent list cannot be read (nothing is logged).
+ */
+export async function resolveLogClose({ caller, type, closes, teamId, backend, teams, now = Date.now(), collect = collectOpenDecisions }) {
+  const want = validateClosesValue(closes);
+  if (type !== "decision") throw closeError("closes applies to decision entries only");
+  if (!caller?.id) throw closeError("closes needs an agent caller (the owner closes cards on the Decision Desk)");
+  let agents;
+  let items;
+  try {
+    agents = await backend.listAgents();
+    items = await collect({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
+  } catch (e) {
+    console.warn(`[vibesquad] decisions: close check failed: ${e?.message ?? e}`);
+    throw closeError("could not read the agent list or the logs to check the close; nothing was logged", 503);
+  }
+  const inSquad = (i) => sameText(i.squad, teamId);
+  let item;
+  if (want === CLOSES_LAST) {
+    // Newest first: items come oldest first, so the last of the caller's own is its newest open needs-you.
+    item = items.filter((i) => i.askerId === caller.id && inSquad(i)).at(-1);
+    if (!item) return { closed: false, reason: "you have no open needs-you" };
+  } else {
+    item = items.find((i) => i.id === want);
+    if (!item) return { id: want, closed: false, reason: "unknown or already closed decision id" };
+    if (!inSquad(item)) return { id: want, closed: false, reason: "that decision is in another Squad" };
+  }
+  if (item.askerId === caller.id) return { id: item.id, closed: true, as: "asker" };
+  const rec = (agents ?? []).find((a) => a?.id === caller.id);
+  const role = rec ? whoCandidate(rec, { teams, wantTeamId: item.squad, wantLane: item.lane })?.role : null;
+  if (role === "lead" || role === "brainstorm") return { id: item.id, closed: true, as: role === "lead" ? "lead" : "buddy" };
+  return { id: item.id, closed: false, reason: `only its asker, or the live lead or Buddy of ${item.squad} › ${item.lane}, may close it` };
 }
 
 // ---- C1 (docs/PLAN_DESK_DD_CHOICES.md): the asker's message as context ----

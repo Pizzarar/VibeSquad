@@ -1,0 +1,280 @@
+// @desk G2 (docs/PLAN_DESK_DD_FRICTION.md): the close verb. `vs log decision "<why>" --closes <id|last>` (and MCP `report`
+// closes) closes a Decision Desk card only when the verified caller is its asker, or its lane's live lead or Buddy; anyone
+// else logs the decision without closing. The needs-you write answer names the card's id. tierA-security: a new close path.
+// A real Runner + runner HTTP server answers GET /verify-agent; the VS middleware runs on a temp VIBESQUAD_HOME, and the real
+// CLI is spawned as each agent.
+import "./setup/hermetic.mjs";
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const dirs = [];
+after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+const tmp = (p) => { const d = mkdtempSync(path.join(os.tmpdir(), p)); dirs.push(d); return d; };
+const listen = (srv) => new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
+const close = (srv) => new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
+const ADMIN = "adm1n-t0k";
+const ROOT = path.resolve(import.meta.dirname, "..");
+const CLI = path.join(ROOT, "cli", "vs.mjs");
+
+const HOME = tmp("vs-g2-home-");
+process.env.VIBESQUAD_HOME = HOME;
+delete process.env.VIBESQUAD_IGNORE_HOME_TEAMS;
+for (const k of ["VS_AGENT_ID", "PASEO_AGENT_ID", "VS_AGENT_TOKEN", "VS_TEAM", "VS_LANE", "VS_ROLE", "VS_DIGEST"]) delete process.env[k];
+
+const { Runner } = await import("../runner/runner.mjs");
+const { createServer: createRunnerServer, writeDiscovery } = await import("../runner/server.mjs");
+const { RunnerClient } = await import("../server/backend/runner-client.mjs");
+const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
+const { getLocalToken } = await import("../server/auth.mjs");
+const { localTokenHeaders } = await import("../server/local-token.mjs");
+const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+const { buildAnswerPrompt, collectOpenDecisions, logItemId, mayCloseItem, openDecisions, resolveLogClose, validateClosesValue } = await import("../server/decisions.mjs");
+const { parseArgs } = await import("../cli/vs.mjs");
+const { VS_TOOLS: TOOLS, createContext: createToolContext } = await import("../server/mcp/tools.mjs");
+
+const TEAMS = [
+  { id: "sq", name: "Squad", paths: [], lanes: [{ id: "sq", name: "Hub", hub: true }, { id: "art", name: "Art" }, { id: "ui", name: "UI" }] },
+];
+writeFileSync(path.join(HOME, "teams.json"), JSON.stringify({ teams: TEAMS }), "utf8");
+
+function fakeAdapter() {
+  return {
+    canPark: true,
+    start({ id, emit }) {
+      setImmediate(() => emit("session", { sessionId: `sess-${id}` }));
+      return { pid: 5000, ready: Promise.resolve(), send(text) { emit("status", { status: "running" }); emit("output", { text: `echo:${text}` }); emit("status", { status: "idle" }); }, cancel() {}, kill() {} };
+    },
+  };
+}
+
+const runnerHome = path.join(HOME, "runner");
+const runner = new Runner({ dir: path.join(runnerHome, "agents"), adapters: { claude: fakeAdapter() }, parkGraceMs: 60_000, bgProbe: null });
+const mk = (meta) => runner.create({ provider: "claude", cwd: HOME, meta });
+const ids = {
+  lead: mk({ team: "sq", lane: "art", role: "lead", labels: {} }),
+  buddy: mk({ team: "sq", lane: "art", role: "brainstorm", labels: {} }),
+  topicBuddy: mk({ team: "sq", lane: "art", role: "brainstorm", labels: { topic: "palette" } }), // the asker that dies
+  uiLead: mk({ team: "sq", lane: "ui", role: "lead", labels: {} }), // unrelated: another lane's lead
+};
+ids.worker = mk({ team: "sq", lane: "art", role: "worker", labels: { "vs.parent": ids.lead } });
+const runnerSrv = createRunnerServer(runner, { token: ADMIN, hash: "h" });
+runnerSrv.keepAliveTimeout = 0;
+const runnerPort = await listen(runnerSrv);
+writeDiscovery(runnerHome, { port: runnerPort, token: ADMIN });
+
+const backend = new RunnerBackend({ client: new RunnerClient({ home: runnerHome, env: {} }), hooks: false, buildPrefix: async () => "", whosHere: async () => {} });
+const api = createVibesquadMiddleware(ROOT, { backend });
+const hits = [];
+const vsSrv = http.createServer((req, res) => {
+  hits.push(`${req.method} ${req.url.split("?")[0]}`);
+  api(req, res, () => { res.statusCode = 404; res.end("no"); });
+});
+vsSrv.keepAliveTimeout = 0;
+const vsPort = await listen(vsSrv);
+after(async () => { await close(vsSrv); await close(runnerSrv); runner.shutdown(); });
+getLocalToken();
+const tokenOf = (id) => runner.tokensById.get(id);
+
+/** Run the real CLI as agent `who` (with its own token). */
+function vs(args, { who = "" } = {}) {
+  const env = { ...process.env, VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort), VS_AGENT_ID: who, PASEO_AGENT_ID: who, VS_AGENT_TOKEN: who ? tokenOf(who) : "" };
+  for (const k of ["VS_TEAM", "VS_LANE", "VS_ROLE", "VS_DIGEST"]) delete env[k];
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], { env, cwd: HOME, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => { stdout += c; });
+    child.stderr.on("data", (c) => { stderr += c; });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr, json: () => JSON.parse(stdout.trim().split(/\r?\n/).at(-1)) }));
+  });
+}
+async function post(headers, route, body) {
+  const r = await fetch(`http://127.0.0.1:${vsPort}${route}`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch { /* not json */ }
+  return { status: r.status, body: json, text };
+}
+const agentHeaders = (id) => ({ "x-vs-agent-id": id, "x-vs-agent-token": tokenOf(id) });
+const openIds = async () => new Set((await collectOpenDecisions({ teams: TEAMS, agents: await backend.listAgents(), ownerNames: ["you"] })).map((i) => i.id));
+const teamLog = () => (existsSync(path.join(HOME, "teams", "sq", "log.jsonl")) ? readFileSync(path.join(HOME, "teams", "sq", "log.jsonl"), "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+async function ask(who, text) {
+  const r = await vs(["log", "needs-you", text], { who });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  assert.match(entry.decisionId, /^ny-[0-9a-f]{20}$/, "the needs-you write answer names the Decision Desk id");
+  assert.equal(entry.decisionId, logItemId("sq", entry), "the printed id is the feed's id for that entry");
+  assert.ok(r.stderr.includes(`decision id: ${entry.decisionId}`), r.stderr);
+  assert.ok((await openIds()).has(entry.decisionId), "the card is open");
+  return entry.decisionId;
+}
+
+test("G2: the asker's `vs log decision \"done, no longer needed\" --closes last` closes its own newest card (only that one)", async () => {
+  const older = await ask(ids.lead, "G2 older ask: keep the old palette?");
+  const newest = await ask(ids.lead, "G2 newest ask: ship the icon set?");
+  const r = await vs(["log", "decision", "done, no longer needed", "--closes", "last"], { who: ids.lead });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  assert.deepEqual(entry.close, { id: newest, closed: true, as: "asker" });
+  assert.deepEqual(teamLog().at(-1).closes, [newest], "the stored entry carries closes");
+  assert.equal(teamLog().at(-1).agent, ids.lead);
+  assert.ok(r.stderr.includes(`closed ${newest} (as asker)`), r.stderr);
+  const open = await openIds();
+  assert.equal(open.has(newest), false, "the closed card leaves the feed");
+  assert.equal(open.has(older), true, "last closes only the newest open one");
+  // By id too.
+  const byId = await vs(["log", "decision", "older one is moot too", "--closes", older], { who: ids.lead });
+  assert.equal(byId.status, 0, byId.stderr);
+  assert.equal(byId.json().close.closed, true);
+  assert.equal((await openIds()).has(older), false);
+});
+
+test("G2: the same close from an unrelated agent (another lane's lead) is ignored: the decision is logged, the card stays open", async () => {
+  const id = await ask(ids.buddy, "G2 Buddy ask: split the art lane?");
+  const r = await vs(["log", "decision", "done, no longer needed", "--closes", id], { who: ids.uiLead });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = r.json();
+  assert.equal(entry.close.closed, false);
+  assert.match(entry.close.reason, /only its asker, or the live lead or Buddy/);
+  assert.equal(entry.closes, undefined, "an ignored close is not written");
+  assert.equal(teamLog().at(-1).closes, undefined);
+  assert.equal(teamLog().at(-1).agent, ids.uiLead);
+  assert.ok(r.stderr.includes("warning: close not honoured"), r.stderr);
+  assert.equal((await openIds()).has(id), true, "the card stays open");
+  // `last` from the unrelated agent names its own asks only: it has none.
+  const last = await vs(["log", "decision", "done, no longer needed", "--closes", "last"], { who: ids.uiLead });
+  assert.equal(last.status, 0, last.stderr);
+  assert.deepEqual(last.json().close, { closed: false, reason: "you have no open needs-you" });
+  assert.equal((await openIds()).has(id), true);
+  // The card's own lane lead may close it.
+  const lead = await vs(["log", "decision", "folded into the lane plan", "--closes", id], { who: ids.lead });
+  assert.deepEqual(lead.json().close, { id, closed: true, as: "lead" });
+  assert.equal((await openIds()).has(id), false);
+});
+
+test("G2: a lane lead closes a dead asker's card; the lane's live Buddy may close a card too", async () => {
+  const id = await ask(ids.topicBuddy, "G2 topic Buddy ask: which palette?");
+  runner.archive(ids.topicBuddy); // the asker is gone
+  assert.equal((await openIds()).has(id), true, "a dead asker alone does not close the card");
+  const r = await vs(["log", "decision", "asker retired; palette settled in plan", "--closes", id], { who: ids.lead });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json().close, { id, closed: true, as: "lead" });
+  assert.equal((await openIds()).has(id), false);
+  // A Buddy of the lane may close too (as buddy).
+  const id2 = await ask(ids.lead, "G2 lead ask the Buddy closes");
+  const b = await vs(["log", "decision", "answered in the lane", "--closes", id2], { who: ids.buddy });
+  assert.deepEqual(b.json().close, { id: id2, closed: true, as: "buddy" });
+  assert.equal((await openIds()).has(id2), false);
+});
+
+test("G2: --closes on a non-decision type is an error (CLI, server and MCP); the owner's shell and a plain worker cannot close", async () => {
+  const id = await ask(ids.lead, "G2 ask that stays open");
+  for (const type of ["done", "needs-you", "blocker", "metric"]) {
+    const before = hits.length;
+    const r = await vs(["log", type, "x", "--closes", id], { who: ids.lead });
+    assert.notEqual(r.status, 0, `${type} --closes must fail`);
+    assert.match(r.stderr, /--closes applies to decision entries only/);
+    assert.equal(hits.length, before, "refused before anything is sent");
+  }
+  const bad = await vs(["log", "decision", "x", "--closes", "not-an-id"], { who: ids.lead });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /--closes needs a Decision Desk id/);
+  // Server: the same refusals for a direct POST.
+  const srvType = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", { type: "done", text: "x", closes: id });
+  assert.equal(srvType.status, 400, srvType.text);
+  assert.match(srvType.body.error, /decision entries only/);
+  const srvBad = await post(agentHeaders(ids.lead), "/__vibesquad/vs-log", { type: "decision", text: "x", closes: "ny-zz" });
+  assert.equal(srvBad.status, 400, srvBad.text);
+  // The owner's shell (no agent identity): the owner closes cards on the Decision Desk, never via closes.
+  const owner = await post(localTokenHeaders(), "/__vibesquad/vs-log", { teamId: "sq", laneId: "art", type: "decision", text: "x", closes: id, agent: ids.lead });
+  assert.equal(owner.status, 400, owner.text);
+  assert.match(owner.body.error, /agent caller/);
+  // A plain worker may not log a decision at all (X1c), closes or not.
+  const worker = await post(agentHeaders(ids.worker), "/__vibesquad/vs-log", { type: "decision", text: "x", closes: id });
+  assert.equal(worker.status, 403, worker.text);
+  assert.equal((await openIds()).has(id), true, "nothing closed it");
+  // MCP report: closes only on type decision.
+  const ctx = createToolContext({ env: { VS_AGENT_ID: ids.lead, VS_AGENT_TOKEN: tokenOf(ids.lead), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
+  await assert.rejects(TOOLS.report.run(ctx, { type: "done", text: "x", closes: id }), /closes only applies to type decision/);
+  await assert.rejects(TOOLS.report.run(ctx, { type: "decision", text: "x", closes: "bogus" }), /closes must be a decision id/);
+  assert.equal(parseArgs(["log", "decision", "x", "--closes", "last"]).closes, "last");
+});
+
+test("G2: MCP report closes = last from the asker closes its card; a needs-you report returns its decisionId", async () => {
+  const ctx = createToolContext({ env: { VS_AGENT_ID: ids.buddy, VS_AGENT_TOKEN: tokenOf(ids.buddy), VIBESQUAD_HOME: HOME, VIBESQUAD_PORT: String(vsPort) } });
+  const asked = await TOOLS.report.run(ctx, { type: "needs-you", text: "G2 MCP ask: rename the lane?" });
+  assert.match(asked.decisionId, /^ny-[0-9a-f]{20}$/);
+  assert.equal((await openIds()).has(asked.decisionId), true);
+  const closed = await TOOLS.report.run(ctx, { type: "decision", text: "done, no longer needed", closes: "last" });
+  assert.deepEqual(closed.close, { id: asked.decisionId, closed: true, as: "asker" });
+  assert.equal((await openIds()).has(asked.decisionId), false);
+});
+
+// ---- Pure: the derive-time rule in openDecisions (entries reaching the log another way are re-checked) ----
+
+const T0 = Date.parse("2026-12-01T10:00:00.000Z");
+const at = (m) => new Date(T0 + m * 60_000).toISOString();
+const rec = (id, lane, role, extra = {}) => ({ id, title: id, status: "idle", labels: { team: "sq", lane, role }, ...extra });
+const AG = {
+  asker: rec("rn-asker000001", "art", "lead"),
+  artLead: rec("rn-artlead0001", "art", "lead"),
+  artBuddy: rec("rn-artbuddy001", "art", "brainstorm"),
+  oldLead: rec("rn-oldlead0001", "art", "former-lead", { archivedAt: at(1) }),
+  uiLead: rec("rn-uilead00001", "ui", "lead"),
+  artWorker: rec("rn-artwork0001", "art", "worker"),
+};
+const ask0 = { ts: at(0), agent: AG.asker.id, lane: "art", type: "needs-you", text: "pure ask" };
+const ID0 = logItemId("sq", ask0);
+const feed = (extra, agents = Object.values(AG)) =>
+  openDecisions({ squads: [{ id: "sq", name: "Squad", entries: [ask0, ...extra] }], agents, teams: TEAMS, now: T0 + 3600_000, ownerNames: ["you"] }).map((i) => i.id);
+const closeBy = (agent, m = 5, over = {}) => ({ ts: at(m), agent, lane: "art", type: "decision", text: "close", refs: [], closes: [ID0], ...over });
+
+test("G2 pure: a closes entry counts from the asker or a lead / Buddy (current or former) of the item's lane only", () => {
+  assert.deepEqual(feed([]), [ID0]);
+  assert.deepEqual(feed([closeBy(AG.asker.id)]), [], "asker");
+  assert.deepEqual(feed([closeBy(AG.artLead.id)]), [], "lane lead");
+  assert.deepEqual(feed([closeBy(AG.artBuddy.id)]), [], "lane Buddy");
+  assert.deepEqual(feed([closeBy(AG.oldLead.id)]), [], "a lead that handed off later still closed it");
+  assert.deepEqual(feed([closeBy(AG.uiLead.id)]), [ID0], "another lane's lead: ignored");
+  assert.deepEqual(feed([closeBy(AG.artWorker.id)]), [ID0], "a worker of the lane: ignored");
+  assert.deepEqual(feed([closeBy("rn-unknown0001")]), [ID0], "an agent with no record: ignored");
+  assert.deepEqual(feed([closeBy("you")]), [ID0], "an owner-named entry: ignored (the owner answers on the Desk)");
+  assert.deepEqual(feed([closeBy(AG.asker.id, 5, { type: "done" })]), [ID0], "closes on a non-decision entry: ignored");
+  assert.deepEqual(feed([closeBy(AG.asker.id, -5)]), [ID0], "a close older than the ask: ignored");
+  assert.deepEqual(feed([closeBy(AG.asker.id, 5, { closes: "ny-nope" })]), [ID0], "a malformed closes: ignored");
+  assert.deepEqual(feed([closeBy(AG.asker.id, 5, { text: `closes ${ID0}`, closes: undefined, refs: [`decision:${ID0}`] })]), [ID0], "an id in text / refs is not a close");
+  // Identity comes from the agent record, not labels the entry claims.
+  assert.deepEqual(feed([closeBy(AG.uiLead.id, 5, { lane: "art", role: "lead" })]), [ID0]);
+});
+
+test("G2 pure: mayCloseItem / validateClosesValue / resolveLogClose (the write-time check)", async () => {
+  const item = { id: ID0, squad: "sq", lane: "art", askerId: AG.asker.id };
+  const byId = new Map(Object.values(AG).map((a) => [a.id, a]));
+  assert.equal(mayCloseItem(AG.artLead.id, item, { byId, teams: TEAMS }), true);
+  assert.equal(mayCloseItem(AG.uiLead.id, item, { byId, teams: TEAMS }), false);
+  assert.equal(mayCloseItem("", item, { byId, teams: TEAMS }), false);
+  assert.equal(validateClosesValue(" last "), "last");
+  assert.throws(() => validateClosesValue("ny-1"), /decision id/);
+  assert.throws(() => validateClosesValue(42), /decision id/);
+  const items = [{ id: ID0, squad: "sq", lane: "art", askerId: AG.asker.id, ts: T0 }];
+  const deps = (agents) => ({ backend: { listAgents: async () => agents }, teams: TEAMS, teamId: "sq", collect: async () => items });
+  const live = Object.values(AG);
+  assert.deepEqual(await resolveLogClose({ ...deps(live), caller: { id: AG.artLead.id }, type: "decision", closes: ID0 }), { id: ID0, closed: true, as: "lead" });
+  assert.equal((await resolveLogClose({ ...deps(live), caller: { id: AG.oldLead.id }, type: "decision", closes: ID0 })).closed, false, "a former lead is not the live lead at write time");
+  assert.equal((await resolveLogClose({ ...deps(live), caller: { id: AG.artLead.id }, type: "decision", closes: ID0, teamId: "oth" })).closed, false, "the entry's Squad must be the item's");
+  assert.equal((await resolveLogClose({ ...deps(live), caller: { id: AG.artLead.id }, type: "decision", closes: "ny-00000000000000000000" })).closed, false);
+  await assert.rejects(resolveLogClose({ ...deps(live), caller: null, type: "decision", closes: ID0 }), (e) => e.status === 400);
+  await assert.rejects(resolveLogClose({ ...deps(live), caller: { id: AG.asker.id }, type: "done", closes: ID0 }), (e) => e.status === 400);
+  await assert.rejects(resolveLogClose({ ...deps(live), backend: { listAgents: async () => { throw new Error("down"); } }, caller: { id: AG.asker.id }, type: "decision", closes: ID0 }), (e) => e.status === 503, "fail closed");
+});
+
+test("G2: the delivered answer prompt names the decision id", () => {
+  const prompt = buildAnswerPrompt({ id: ID0, squad: "sq", lane: "art", askerId: AG.asker.id, ts: T0, ask: "pure ask", decides: "", lean: "", alts: [] }, { choice: "reply", text: "go" });
+  assert.ok(prompt.includes(`Decision ${ID0}`), prompt);
+});
