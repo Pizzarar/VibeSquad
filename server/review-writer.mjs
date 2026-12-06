@@ -478,6 +478,9 @@ export function writerRunsByEvidence(runs, evidence) {
     if (!w) return [];
     return [c.authorMs, c.commitMs].filter((t) => Number.isFinite(t) && t >= w[0] && t <= w[1]);
   };
+  // rn-3420d9683a8e H1: a scope with no own commit (an empty range, only merges) explains no run's work; judging by
+  // may-write calls alone would drop the run that committed the work and keep one that only ran `npm test`.
+  if (!commits.some((c) => c.inScope && !c.merge)) return { runs: list, fallback: true };
   for (const c of commits) {
     if (!c.inScope || c.merge) continue;
     if (!list.some((_, i) => hits(c, i).length)) return { runs: list, fallback: true }; // an unexplained in-scope commit

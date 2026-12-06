@@ -93,15 +93,20 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   if (baseRef && REF_SAFE_RE.test(baseRef) && !baseRef.includes("..")) {
     const baseSha = await revParse(baseRef);
     // Only an ancestor of the tip narrows the scope; anything else (unknown, unrelated, the tip's descendant) = whole branch.
-    const isAnc = baseSha ? await git(cwd, ["merge-base", "--is-ancestor", baseSha, tip]) : null;
-    if (baseSha && isAnc !== null) {
+    // rn-3420d9683a8e H1: the tip itself is an empty range: it would scope out the commit that explains the writer.
+    const isAnc = baseSha && baseSha !== tip ? await git(cwd, ["merge-base", "--is-ancestor", baseSha, tip]) : null;
+    if (baseSha && baseSha !== tip && isAnc !== null) {
       const inRange = await git(cwd, ["rev-list", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${baseSha}..${tip}`]);
       if (inRange !== null) {
         // In scope = the branch's own commits (fork..tip) that are also in base..tip: mainline commits a back-merge or a
         // base below the fork point brings into base..tip are not branch commits and are dropped by the intersection.
         const set = new Set(inRange.split("\n").map((s) => s.trim()).filter(Boolean));
-        for (const c of commits) c.inScope = set.has(c.sha);
-        range = true;
+        // A truncated list (--max-count hit) may miss branch commits; one sharing no commit with the branch scopes nothing.
+        // Either way the range cannot be trusted: whole branch.
+        if (set.size <= MAX_BRANCH_COMMITS && commits.some((c) => set.has(c.sha))) {
+          for (const c of commits) c.inScope = set.has(c.sha);
+          range = true;
+        }
       }
     }
   }

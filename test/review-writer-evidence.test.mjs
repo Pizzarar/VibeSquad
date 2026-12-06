@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
   resolveWriterFamilies,
@@ -146,6 +146,21 @@ test("range scope: only runs that wrote base..tip count; an empty range keeps ev
     evidence: async () => ({ commits: commits.map((c) => ({ ...c, inScope: false })), activity: quiet, range: true }),
   });
   assert.deepEqual(empty, { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
+});
+
+test("rn-3420d9683a8e H1: no in-scope non-merge commit -> fallback, even when one run is left (a committer is never dropped)", async () => {
+  // Claude wrote and committed c1 (the tip); a cancelled Gemini run ran `npm test` (may-write) and never committed.
+  const commits = [commit("c1", T0 + 30 * MIN, { inScope: false })];
+  const activity = { "rn-claude1": act(T0 + 20 * MIN, T0 + 31 * MIN, [T0 + 25 * MIN, T0 + 30 * MIN]), "rn-gemini1": act(T0 + 40 * MIN, T0 + 45 * MIN, [T0 + 42 * MIN]) };
+  const gem = { ...GEMINI, status: "closed" };
+  const r = writerRunsByEvidence([CLAUDE, gem], { commits, activity });
+  assert.equal(r.fallback, true);
+  assert.deepEqual(ids(r), ["rn-claude1", "rn-gemini1"]);
+  // Only a merge in scope: nothing explains the scope either.
+  const m = writerRunsByEvidence([CLAUDE, gem], { commits: [commit("m1", T0 + 44 * MIN, { merge: true }), ...commits], activity });
+  assert.equal(m.fallback, true);
+  const got = await resolveWriterFamilies({ labels: { "review-base": "HEAD" }, cwd: CWD, agents: [CLAUDE, gem], evidence: async () => ({ commits, activity, range: true }) });
+  assert.deepEqual(core(got), { families: ["claude", "gemini"], source: "branch", branch: UNIT, scope: "fallback" });
 });
 
 test("a loader that throws or returns null keeps every candidate (scope=fallback); no candidates = loader not called", async () => {
@@ -367,9 +382,29 @@ test(
     const low = await loadWriterEvidence({ cwd: repo, branch: UNIT, base: root, runs: [] });
     assert.equal(low.range, true);
     assert.deepEqual(low.commits.map((x) => x.inScope), [true, true, true]);
-    // Base at the tip: an empty range (resolveWriterFamilies then keeps every candidate).
-    const atTip = await loadWriterEvidence({ cwd: repo, branch: UNIT, base: c, runs: [] });
-    assert.deepEqual(atTip.commits.map((x) => x.inScope), [false, false, false]);
+    // Base at the tip (rn-3420d9683a8e H1): an empty range scopes nothing -> whole branch, range=false.
+    for (const base of [c, "HEAD", UNIT]) {
+      const atTip = await loadWriterEvidence({ cwd: repo, branch: UNIT, base, runs: [] });
+      assert.equal(atTip.range, false, base);
+      assert.deepEqual(atTip.commits.map((x) => x.inScope), [true, true, true], base);
+    }
+    // A base..tip list past MAX_BRANCH_COMMITS (truncated by --max-count) or sharing no commit with the branch: whole branch.
+    const realGit = async (cwd, args) => {
+      try { return git(cwd, args); } catch { return null; }
+    };
+    const many = Array.from({ length: MAX_BRANCH_COMMITS + 1 }, (_, i) => (i + 1).toString(16).padStart(40, "0")).join("\n");
+    const huge = await loadWriterEvidence({
+      cwd: repo, branch: UNIT, base: a, runs: [],
+      git: async (cwd, args) => (args[0] === "rev-list" && !args.includes("--count") ? `${c}\n${many}` : realGit(cwd, args)),
+    });
+    assert.equal(huge.range, false);
+    assert.deepEqual(huge.commits.map((x) => x.inScope), [true, true, true]);
+    const disjoint = await loadWriterEvidence({
+      cwd: repo, branch: UNIT, base: a, runs: [],
+      git: async (cwd, args) => (args[0] === "rev-list" && !args.includes("--count") ? "f".repeat(40) : realGit(cwd, args)),
+    });
+    assert.equal(disjoint.range, false);
+    assert.deepEqual(disjoint.commits.map((x) => x.inScope), [true, true, true]);
     // Not an ancestor (another branch's commit), unknown, or unsafe: whole branch, range=false.
     git(repo, ["checkout", "-q", "-b", "side", "master"]);
     const side = commitFile(repo, "side.txt", T0 + 40 * MIN);
