@@ -23,7 +23,7 @@ import { refreshWhosHere } from "./whos-here.mjs";
 import { readAgentLogTail } from "./compact-step.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { effectiveCrunch } from "./crunch-pure.mjs";
-import { buildFirstBuddyScan, isFirstBuddyBoot } from "./first-buddy-scan.mjs";
+import { buildFirstBuddyScan, shouldFirstBuddyScan } from "./first-buddy-scan.mjs";
 
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
@@ -988,17 +988,9 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     }
     // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
     // briefs with any recorded decision keep the plain boot.
-    const hasFormerBuddy =
-      agentId !== "start-brainstorm" ||
-      (Array.isArray(liveForBoot) &&
-        liveForBoot.some((a) => {
-          const l = (a?.agent ?? a)?.labels ?? {};
-          return l.role === "former-brainstorm" && String(l.lane ?? "").toLowerCase() === laneId.toLowerCase() && String(l.team ?? "").toLowerCase() === teamId.toLowerCase();
-        }));
-    const firstScan =
-      !reason.startsWith("auto") && isFirstBuddyBoot({ summaryContent: summary.content, hasFormerBuddy, isHub: isBootHub })
-        ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, cwd, rootDir, baseHome: body.vsHome })
-        : "";
+    const firstScan = shouldFirstBuddyScan({ reason, agentId, liveForBoot, teamId, laneId, isHub: isBootHub, summaryContent: summary.content })
+      ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, cwd, rootDir, baseHome: body.vsHome })
+      : "";
     const initialPrompt = buildBrainstormInitialPrompt({
       firstScan,
       hubTeams,

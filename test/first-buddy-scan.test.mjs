@@ -4,9 +4,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { buildBrainstormInitialPrompt } from "../server/brainstorm.mjs";
-import { FIRST_SCAN_BUDGET, buildFirstBuddyScan, isFirstBuddyBoot } from "../server/first-buddy-scan.mjs";
+import { buildBrainstormInitialPrompt, performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
+import { FIRST_SCAN_BUDGET, buildFirstBuddyScan, isFirstBuddyBoot, shouldFirstBuddyScan } from "../server/first-buddy-scan.mjs";
+import { seedDefaultPack } from "../server/profiles.mjs";
 import { isFreshPinBrief, newPinBrief } from "../server/pin-ideas.mjs";
+
+process.env.VS_DEFAULT_BACKEND = "paseo";
+delete process.env.VS_BACKEND;
 
 const scratch = join(homedir(), ".cache", "sb-first-buddy-test");
 mkdirSync(scratch, { recursive: true });
@@ -40,7 +44,7 @@ test("scan includes request, SPEC/TASKS, inbox cards, paths and commits; missing
     const bare = buildFirstBuddyScan({ summaryContent: fresh, laneId: "pay", cwd: dir, inboxCards: [] });
     assert.match(bare, /Rework payment flow/);
     assert.match(bare, /server\/payment-flow\.mjs/);
-      assert.doesNotMatch(bare, /SPEC\.md/);
+    assert.doesNotMatch(bare, /SPEC\.md/);
     mkdirSync(join(dir, "docs", "lanes", "pay"), { recursive: true });
     writeFileSync(join(dir, "docs", "lanes", "pay", "SPEC.md"), "# Pay spec\n");
     writeFileSync(join(dir, "docs", "lanes", "pay", "TASKS.json"), '{"units":[]}');
@@ -60,10 +64,13 @@ test("scan includes request, SPEC/TASKS, inbox cards, paths and commits; missing
   }
 });
 
-test("scan lists recent commits that match the request words (read-only git log of this repo)", () => {
-  const out = buildFirstBuddyScan({ summaryContent: newPinBrief("b", "B", "brainstorm restart"), laneId: "b", cwd: process.cwd(), inboxCards: [] });
-  assert.match(out, /Recent commits on the same words:/);
-  assert.match(out, /Repo paths matching the request/);
+test("scan lists recent commits that match the request words (injected git runner)", () => {
+  const runGit = (_cwd, args) => (args[0] === "ls-files" ? "server/brainstorm.mjs\nREADME.md\n" : "abc1234 fix brainstorm restart\ndef5678 unrelated\n");
+  const out = buildFirstBuddyScan({ summaryContent: newPinBrief("b", "B", "brainstorm restart"), laneId: "b", cwd: ".", inboxCards: [], runGit });
+  assert.match(out, /Recent commits on the same words:\n- abc1234 fix brainstorm restart/);
+  assert.doesNotMatch(out, /def5678/);
+  assert.match(out, /- server\/brainstorm\.mjs/);
+  assert.doesNotMatch(out, /README/);
 });
 
 test("scan is capped to the budget and defanged", () => {
@@ -94,4 +101,75 @@ test("prompt: firstScan adds scan + 3-unit tail; pending owner message wins; no 
   assert.doesNotMatch(pend, /3 proposed units/);
   const hub = buildBrainstormInitialPrompt({ ...base, hubTeams: "HUBBLOCK" });
   assert.doesNotMatch(hub, /3 proposed units/);
+});
+
+test("shouldFirstBuddyScan gate", () => {
+  const base = { reason: "start-brainstorm", agentId: "start-brainstorm", liveForBoot: [], teamId: "t", laneId: "pay", summaryContent: fresh };
+  assert.equal(shouldFirstBuddyScan(base), true);
+  assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: null }), true);
+  const former = (lane, team) => ({ agent: { labels: { role: "former-brainstorm", lane, team } } });
+  assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: [former("pay", "t")] }), false);
+  assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: [former("other", "t"), former("pay", "x")] }), true);
+  assert.equal(shouldFirstBuddyScan({ ...base, reason: "auto-token" }), false);
+  assert.equal(shouldFirstBuddyScan({ ...base, agentId: "agent-9" }), false);
+  assert.equal(shouldFirstBuddyScan({ ...base, isHub: true }), false);
+  assert.equal(shouldFirstBuddyScan({ ...base, summaryContent: fresh.replace("## Decided\n- (none recorded yet)", "## Decided\n- X") }), false);
+});
+
+function bootEnv(brief) {
+  const dir = mkdtempSync(join(scratch, "b-"));
+  const vsHome = join(dir, ".vibesquad");
+  mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+  mkdirSync(vsHome, { recursive: true });
+  writeFileSync(join(dir, "docs", "brainstorm", "pay.md"), brief, "utf8");
+  writeFileSync(join(dir, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", paths: ["vibesquad"], lanes: [{ id: "pay", name: "Pay", lastProfile: "Brainstorm - Claude" }] }] }), "utf8");
+  const profilesPath = join(vsHome, "profiles.json");
+  seedDefaultPack(profilesPath);
+  return { dir, vsHome, profilesPath };
+}
+
+async function bootPrompt(brief, { agents = [], reason = "start-brainstorm" } = {}) {
+  const env = bootEnv(brief);
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  resetBrainstormRestartState();
+  let prompt = null;
+  const agentClient = {
+    async fetchAgents() {
+      return { entries: agents.map((agent) => ({ agent })) };
+    },
+    async createAgent(req) {
+      prompt = req.initialPrompt;
+      throw new Error("stop-after-capture");
+    },
+    async archiveAgent() {},
+    async updateAgent() {},
+    async cancelAgent() {},
+  };
+  try {
+    await performBrainstormRestart(
+      { reason, mode: "quick-start", teamId: "vibesquad", laneId: "pay", laneName: "Pay", agentClient, profilesPath: env.profilesPath, vsHome: env.vsHome, agents },
+      env.dir,
+    ).catch(() => {});
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    rmSync(env.dir, { recursive: true, force: true });
+  }
+  return prompt;
+}
+
+test("boot call site: fresh pin brief gets scan + 3-unit tail; former Buddy / auto / decided brief do not", async () => {
+  const pos = await bootPrompt(fresh);
+  assert.ok(pos, "prompt captured");
+  assert.match(pos, /Lane scan \(read-only/);
+  assert.match(pos, /3 proposed units/);
+  const former = { id: "old", labels: { team: "vibesquad", lane: "pay", role: "former-brainstorm" } };
+  const withFormer = await bootPrompt(fresh, { agents: [former] });
+  assert.ok(withFormer);
+  assert.doesNotMatch(withFormer, /Lane scan/);
+  assert.doesNotMatch(withFormer, /3 proposed units/);
+  const decided = await bootPrompt(fresh.replace("## Decided\n- (none recorded yet)", "## Decided\n- Use stripe"));
+  assert.ok(decided);
+  assert.doesNotMatch(decided, /Lane scan/);
 });

@@ -41,10 +41,28 @@ export function isFirstBuddyBoot({ summaryContent, hasFormerBuddy = false, isHub
 }
 
 /**
+ * The boot-path gate (server/brainstorm.mjs): scan only a fresh pin lane's first Buddy. Not for auto restarts, restarts of an
+ * existing Buddy (agentId other than start-brainstorm), lanes with a former-brainstorm in the roster, hub lanes, or briefs with
+ * any recorded decision / in-flight line.
+ */
+export function shouldFirstBuddyScan({ reason = "", agentId = "", liveForBoot = null, teamId = "", laneId = "", isHub = false, summaryContent = "" }) {
+  if (String(reason).startsWith("auto")) return false;
+  const same = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
+  const hasFormerBuddy =
+    agentId !== "start-brainstorm" ||
+    (Array.isArray(liveForBoot) &&
+      liveForBoot.some((a) => {
+        const l = (a?.agent ?? a)?.labels ?? {};
+        return l.role === "former-brainstorm" && same(l.lane, laneId) && same(l.team, teamId);
+      }));
+  return isFirstBuddyBoot({ summaryContent, hasFormerBuddy, isHub });
+}
+
+/**
  * Bounded, read-only, no-network lane scan for a fresh lane's first Buddy. Returns "" when nothing useful is found.
  * `inboxCards` / `baseHome` let callers and tests inject the inbox. Never throws.
  */
-export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, creator = "", budget = FIRST_SCAN_BUDGET, inboxCards, baseHome } = {}) {
+export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, creator = "", budget = FIRST_SCAN_BUDGET, inboxCards, baseHome, runGit = git } = {}) {
   try {
     const idea = openIdeaOfBrief(summaryContent);
     const words = [...new Set(ideaWords(idea))].filter((w) => w.length >= 3).slice(0, 8);
@@ -69,10 +87,10 @@ export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, crea
     if (open.length) parts.push(`Open inbox cards for this lane:\n${open.join("\n")}`);
 
     if (words.length) {
-      const files = git(root, ["ls-files"]).split("\n").filter(Boolean);
+      const files = runGit(root, ["ls-files"]).split("\n").filter(Boolean);
       const paths = files.filter((f) => words.some((w) => f.toLowerCase().includes(w))).slice(0, MAX_PATHS);
       if (paths.length) parts.push(`Repo paths matching the request (git ls-files):\n${paths.map((p) => `- ${p}`).join("\n")}`);
-      const log = git(root, ["log", "-300", "--format=%h %s"]).split("\n").filter(Boolean);
+      const log = runGit(root, ["log", "-300", "--format=%h %s"]).split("\n").filter(Boolean);
       const commits = log.filter((l) => words.some((w) => l.toLowerCase().includes(w))).slice(0, MAX_COMMITS);
       if (commits.length) parts.push(`Recent commits on the same words:\n${commits.map((c) => `- ${clip(c, 140)}`).join("\n")}`);
     }
