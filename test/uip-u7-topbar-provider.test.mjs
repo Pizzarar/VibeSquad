@@ -19,8 +19,9 @@ test("resolveProviderSwitchTarget resolves provider/model/mode and skips the cur
     return m[0];
   };
   const counter = grab(/const COUNTERPART_PROFILE_MAP[\s\S]*?\r?\n};\r?\n/, "COUNTERPART_PROFILE_MAP");
+  const norm = grab(/export function normalizeProviderId[\s\S]*?\r?\n}\r?\n/, "normalizeProviderId");
   const opposite = grab(/export type OppositeProviderTarget[\s\S]*?(?=export type DrawerHeaderProps)/, "oppositeProviderTarget");
-  const js = stripTypeScriptTypes(counter + opposite, { mode: "strip" });
+  const js = stripTypeScriptTypes(counter + norm + opposite, { mode: "strip" });
   const dep = `import { GEMINI_TOP_MODEL } from ${JSON.stringify(new URL("../server/model-ids.mjs", import.meta.url).href)};
 `;
   const modSrc = dep + js;
