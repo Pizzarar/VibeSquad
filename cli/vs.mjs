@@ -585,7 +585,7 @@ Usage:
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--urgent [--reason "<why>"]] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Restart windows (idea-674): a non-urgent request is QUEUED for the next fixed UTC window (13:00Z / 21:00Z; VS_RESTART_WINDOWS="HH:MM,HH:MM" overrides) and nobody is asked or held until then; more non-urgent requests fold into it (latest tip, needs merged). --urgent (security fix, broken server, a blocker for all lanes; --reason says why, only with --urgent) drains now and pulls any queued request in with it. A durable server-side restart request: at the window (or at once with --urgent) the server asks every live lead of every Squad (--team-only: yours only; the restart is machine-wide) to drain (naming held background work), marks each lead drained on vs log restart-feedback 'drained restart <tip>' (dead leads count as drained), then fires vs restart once (all drained, or the deadline with the laggards logged) and logs restart-done. No agent turn holds the timer
-  vs buddy restart --lane <code> [--reason "<why>"] [--profile "<Brainstorm profile>" | --provider claude|gemini]   restart a lane's Buddy via the brainstorm-restart path, or start its first one if it has none (lane lead: its own lane; Overlord: any lane in its Squad; owner: any)
+  vs buddy restart --lane <code> [--reason "<why>"] [--profile "<Brainstorm profile>" | --provider claude|gemini]   restart a lane's Buddy via the brainstorm-restart path, or start its first one if it has none (lane lead: its own lane; Overlord: any lane in its Squad; hub Buddy: only a Buddy-less lane's first Buddy in its Squad; owner: any)
   vs send <agent> "<text>" | --prompt-file <path|->   message an agent (long text: --prompt-file <path>, or "-" for stdin)
   vs status <agent> [--full]   status + last assistant message (compact head+tail by default; --full up to 64KB)
   vs ls [--lane <lane>] [--team <team>]   list live agents in your lane
@@ -1809,7 +1809,7 @@ export function installVsShim({ binDirs, targetScript, baseHome, force = false, 
 
 // ---------------------------------------------------------------------------
 // vs pin new: a pinned Team from an idea (docs/PLAN_PINNED_FEATURES.md §5). Writes the lane to
-// teams.json and the brief; never spawns an agent (the first click on the pin starts its Brainstorm).
+// teams.json and the brief; never spawns an agent (`vs buddy restart --lane <id>` or the pin's Spin Up button starts its Brainstorm).
 // ---------------------------------------------------------------------------
 
 function extractBriefBullets(markdown, heading) {
@@ -2205,7 +2205,7 @@ ${brief}`, live);
       return 0;
     }
     process.stdout.write(
-      `Pinned ${name} (${reopenTarget.id}) in ${squadDef.name}. Brief: ${written.path}. No agent started; the first click on the pin starts its Brainstorm.\n`,
+      `Pinned ${name} (${reopenTarget.id}) in ${squadDef.name}. Brief: ${written.path}. No agent started; use 'vs buddy restart --lane ${reopenTarget.id}' or click Spin Up on the pin to start its Brainstorm.\n`,
     );
     return 0;
   }
@@ -2231,7 +2231,7 @@ ${brief}`, live);
     process.stdout.write(JSON.stringify({ ok: true, squad: squadDef.id, laneId: id, name, brief: written.path, teamsFile: saved.file, revision: saved.revision }, null, 2) + "\n");
     return 0;
   }
-  process.stdout.write(`Pinned ${name} (${id}) in ${squadDef.name}. Brief: ${written.path}. No agent started; the first click on the pin starts its Brainstorm.\n`);
+  process.stdout.write(`Pinned ${name} (${id}) in ${squadDef.name}. Brief: ${written.path}. No agent started; use 'vs buddy restart --lane ${id}' or click Spin Up on the pin to start its Brainstorm.\n`);
   return 0;
 }
 

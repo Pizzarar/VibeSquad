@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import os from "node:os";
-import { effectiveAgentRole, findLaneInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
+import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, formatDisplayTitle, isHiddenLane, isHubLane, isLiveAgent, isRetiredAgent, laneCodeFor, loadTeamsRegistry, resolveWorktreeRootPath, topicOf } from "./identity.mjs";
 import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
@@ -550,14 +550,20 @@ export async function authorizeBuddyRestartRequest(body, rootDir = REPO_ROOT, { 
     return (await backend.fetchAgent?.(id)?.catch(() => null))?.agent ?? null;
   };
   try {
-    // The caller is validated first, before any target/start-brainstorm shortcut, so nothing a non-lead sends gets past here.
+    // The caller is validated first, before any target/start-brainstorm shortcut, so nothing a non-live caller sends gets past here.
     const caller = await load(callerId);
     if (!caller) throw forbid("caller not found");
-    if (effectiveAgentRole(caller) !== "lead" || !isLiveAgent(caller)) throw forbid("only a live lead (or the owner) may restart a Buddy");
+    if (!isLiveAgent(caller)) throw forbid("only a live lead (or the owner) may restart a Buddy");
     const targetId = String(body.agentId || "").trim();
-    if (targetId === "start-brainstorm" || String(body.reason || "").trim() === "start-brainstorm") {
-      // idea-95: a lane's first Buddy, same grants as a restart. Check the team/lane performBrainstormRestartOnce resolves (laneDisplayName),
-      // and only a canonical lane id of that team, so an alias, code or unknown lane can't spawn a Buddy outside the grant.
+    const reason = String(body.reason || "").trim();
+    const same = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
+    // idea-1592: a first start names no real Buddy. A real agentId with reason "start-brainstorm" is NOT a first start (it would reach
+    // the restart path with start semantics); with a callerId it is refused outright below.
+    const isFirstStart = (!targetId || targetId === "start-brainstorm") && (targetId === "start-brainstorm" || reason === "start-brainstorm");
+    if (isFirstStart) {
+      // idea-95: a lane's first Buddy, same grants as a restart, plus the Squad's hub Buddy (idea-1592, isFirstStart grant). Check the
+      // team/lane performBrainstormRestartOnce resolves (laneDisplayName), and only a canonical lane id of that team, so an alias, code or
+      // unknown lane can't spawn a Buddy outside the grant.
       if (body.forceNew) throw forbid("forceNew is not allowed with a callerId");
       const rawLane = String(body.laneId || body.lane || "").trim();
       if (!rawLane) throw forbid("laneId is required");
@@ -565,17 +571,29 @@ export async function authorizeBuddyRestartRequest(body, rootDir = REPO_ROOT, { 
       const resolved = laneDisplayName(rawLane, rootDir);
       const teams = loadTeamsRegistry(rootDir);
       const hit = resolved.teamId ? findLaneInRegistry(laneId, teams, resolved.teamId) : null;
-      const same = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
       if (!hit || !same(hit.lane.id, laneId) || !same(hit.team.id, resolved.teamId) || !same(resolved.laneId, laneId)) throw forbid(`lane "${rawLane}" is not a lane id in the team registry`);
-      assertBuddyRestartAllowed(caller, { labels: { team: hit.team.id, lane: hit.lane.id } }, teams);
-      return;
+      return assertBuddyRestartAllowed(caller, { labels: { team: hit.team.id, lane: hit.lane.id } }, teams, { isFirstStart: true });
     }
+    // Restarting an existing Buddy: strictly lead-only (lane lead or Overlord); a hub Buddy never restarts or archives one.
+    if (effectiveAgentRole(caller) !== "lead") throw forbid("only a live lead (or the owner) may restart a Buddy");
+    if (reason === "start-brainstorm") throw forbid("start-brainstorm names no agentId (a real Buddy restarts with another reason)");
     if (!targetId) throw forbid("agentId is required");
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(targetId)) throw forbid("bad agentId");
     const target = await load(targetId);
     if (!target) throw forbid("target Buddy not found");
     if (!["brainstorm", "former-brainstorm"].includes(String(target.labels?.role ?? ""))) throw forbid("target is not a Buddy");
-    assertBuddyRestartAllowed(caller, target, loadTeamsRegistry(rootDir));
+    const teams = loadTeamsRegistry(rootDir);
+    const grant = assertBuddyRestartAllowed(caller, target, teams);
+    // The fresh Buddy spawns into body.laneId when one is given (performBrainstormRestartOnce), so it must be the target's own lane:
+    // otherwise a lead could restart its own Buddy into a lane outside its grant.
+    const rawLane = String(body.laneId || body.lane || "").trim();
+    if (rawLane) {
+      const targetTeam = findTeamInRegistry(String(target.labels?.team ?? "").trim(), teams);
+      const targetLane = findLaneInRegistry(String(target.labels?.lane || target.labels?.lead || "").trim(), teams, targetTeam?.id);
+      const resolved = laneDisplayName(rawLane, rootDir);
+      if (!targetLane || !same(safeSegment(rawLane), targetLane.lane.id) || !same(resolved.teamId, targetLane.team.id)) throw forbid(`lane "${rawLane}" is not the target Buddy's lane`);
+    }
+    return grant;
   } finally {
     if (client && !body.agentClient && typeof backend.close === "function") await backend.close().catch(() => {});
   }
@@ -584,7 +602,8 @@ export async function authorizeBuddyRestartRequest(body, rootDir = REPO_ROOT, { 
 /** opts.agentsForTest: DI-only roster for the caller re-check (never read from an HTTP body; X1c). */
 export function performBrainstormRestart(body, rootDir = REPO_ROOT, opts = {}) {
   // O5: a named caller is authorized before the request can join (or start) an in-flight restart.
-  if (body?.callerId != null && body.callerId !== "") return authorizeBuddyRestartRequest(body, rootDir, opts).then(() => performBrainstormRestartDispatch(body, rootDir, opts));
+  // The grant rides along (server-side only, never from the body) so a hub Buddy's first start can't replace an existing Buddy.
+  if (body?.callerId != null && body.callerId !== "") return authorizeBuddyRestartRequest(body, rootDir, opts).then((authGrant) => performBrainstormRestartDispatch(body, rootDir, { ...opts, authGrant }));
   return performBrainstormRestartDispatch(body, rootDir, opts);
 }
 
@@ -611,7 +630,7 @@ function performBrainstormRestartDispatch(body, rootDir, opts = {}) {
   return run;
 }
 
-async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsForTest } = {}) {
+async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsForTest, authGrant } = {}) {
   const reason = String(body.reason || "manual").trim();
   const agentId = String(body.agentId || (reason === "start-brainstorm" ? "start-brainstorm" : "")).trim();
   if (!agentId) throw new Error("agentId is required");
@@ -770,6 +789,10 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
           reopenedAgent = fresh?.id ? fresh : { ...existing, status: "idle", archivedAt: null };
         }
         // A Buddy that won't reopen is replaced (the post-spawn backstop retires it), never silently "reused".
+        // idea-1592: a hub Buddy's grant only STARTS a Buddy-less lane's first Buddy; replacing (retiring) an existing one needs a lead or the owner.
+        if (reopenFailed && authGrant === "hub-buddy-start") {
+          throw Object.assign(new Error(`buddy restart: forbidden: lane "${laneId}" already has a Buddy (${existing.id}); a hub Buddy may only start a lane's first Buddy`), { status: 403 });
+        }
         if (!reopenFailed) return {
           ok: true,
           reused: true,

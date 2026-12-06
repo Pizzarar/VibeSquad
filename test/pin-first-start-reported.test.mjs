@@ -62,9 +62,10 @@ const refusing = (calls) => async (url, init) => {
   return { ok: true, status: 200, json: async () => ({}) };
 };
 
-test("pin new (CLI) starts nothing and says the first click starts it", () => {
+test("pin new (CLI) starts nothing and names how to start its Buddy (idea-1592: no false first-click claim)", () => {
   const src = fs.readFileSync(resolve(ROOT_DIR, "cli/vs.mjs"), "utf8");
-  assert.match(src, /No agent started; the first click on the pin starts its Brainstorm/);
+  assert.match(src, /No agent started; use 'vs buddy restart --lane \$\{(reopenTarget\.)?id\}' or click Spin Up on the pin to start its Brainstorm/);
+  assert.doesNotMatch(src, /the first click on the pin starts its Brainstorm/);
   assert.doesNotMatch(src, /startPinnedLaneBuddy/);
 });
 

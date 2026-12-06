@@ -1016,7 +1016,8 @@ const httpRefusal = (e) => {
  * fresh one from the brief). Allowed: the owner (a human `vs`, no agent id), that lane's live lead, and the Squad's hub lead (Overlord)
  * for any lane of its own Squad. The caller's role/lane/team are read from its runner record, never from env or args; the server
  * route re-checks callerId on its own (server/buddy-restart-auth.mjs). A lane with no Buddy yet (a new `vs pin new` lane) gets its
- * first one through the same start-brainstorm path the UI's first pin click uses (idea-95), with the same grants.
+ * first one through the same start-brainstorm path the UI's first pin click uses (idea-95), with the same grants plus one more
+ * (idea-1592): the Squad's live hub Buddy (RiffBot) may START the first Buddy of a Buddy-less lane in its own Squad, never restart one.
  */
 async function restartBuddy(ctx, args = {}) {
   await verifyCaller(ctx); // X1b: a wrong/missing token is a 403 here; the owner path below needs owner proof
@@ -1028,15 +1029,19 @@ async function restartBuddy(ctx, args = {}) {
   let teamId;
   let laneId;
   let caller = null;
+  let callerIsHubBuddy = false;
   if (callerId) {
     caller = await fetchCallerRecord(ctx, callerId); // the caller's own lookup never swallows an error (X1b)
-    if (!caller || effectiveAgentRole(caller) !== LEAD_ROLE || !isLiveAgent(caller)) {
-      throw new Error(`cannot restart a Buddy: ${callerId} is not a live lead (only the owner, the lane's lead or the Squad's Overlord may)`);
-    }
+    const callerRole = caller ? effectiveAgentRole(caller) : "";
+    const notAllowed = () => new Error(`cannot restart a Buddy: ${callerId} is not a live lead (only the owner, the lane's lead or the Squad's Overlord may; the Squad's hub Buddy may only start a lane's first Buddy)`);
+    if (!caller || !isLiveAgent(caller) || (callerRole !== LEAD_ROLE && callerRole !== "brainstorm")) throw notAllowed();
     // Lane and Squad come from the caller's own record, never from env (VS_LANE/VS_TEAM are spoofable).
     const callerTeam = findTeamInRegistry(clean(caller.labels?.team), teams);
     const callerLane = findLaneInRegistry(clean(caller.labels?.lane || caller.labels?.lead), teams, callerTeam?.id);
     if (!callerLane || !callerTeam || callerLane.team.id !== callerTeam.id) throw new Error(`cannot restart a Buddy: caller record team "${caller.labels?.team ?? ""}" / lane "${caller.labels?.lane ?? ""}" is not in the team registry`);
+    // idea-1592: a Buddy passes only as the Squad's hub Buddy (RiffBot), and only to start a Buddy-less lane's first Buddy (checked below).
+    if (callerRole === "brainstorm" && !isHubLane(callerTeam, callerLane.lane)) throw notAllowed();
+    callerIsHubBuddy = callerRole === "brainstorm";
     const target = askedLane ? findLaneInRegistry(askedLane, teams, callerTeam.id) : callerLane;
     if (!target) throw new Error(`cannot restart a Buddy: lane "${askedLane}" is not in the team registry`);
     if (target.team.id !== callerTeam.id) throw new Error(`cannot restart a Buddy: lane "${target.lane.id}" is in another Squad than the caller's "${callerTeam.id}"`);
@@ -1059,7 +1064,11 @@ async function restartBuddy(ctx, args = {}) {
   // The lane's main Buddy (no topic label) restarts; a topic Buddy only when it is the sole one.
   const buddy = buddies.find((a) => !clean(a.labels?.topic)) ?? (buddies.length === 1 ? buddies[0] : null);
   if (!buddy && buddies.length) throw new Error(`cannot restart a Buddy: lane "${laneId}" has only topic Buddies`);
-  const trigger = callerId ? (caller && findLaneInRegistry(clean(caller.labels?.lane || caller.labels?.lead), teams)?.lane.id === laneId ? "lane-lead" : "overlord") : "owner";
+  // A hub Buddy never restarts (archives) an existing Buddy: that needs the owner, the lane's lead or the Squad's Overlord.
+  if (buddy && callerIsHubBuddy) {
+    throw Object.assign(new Error("cannot restart a Buddy: a hub Buddy may only start a lane's first Buddy; restarting an existing Buddy requires the owner, the lane's lead, or the Squad's Overlord"), { status: 403 });
+  }
+  const trigger = callerIsHubBuddy ? "hub-buddy" : callerId ? (caller && findLaneInRegistry(clean(caller.labels?.lane || caller.labels?.lead), teams)?.lane.id === laneId ? "lane-lead" : "overlord") : "owner";
   const send = async (body) => {
     const out = ctx.restartBuddyRequest ? await ctx.restartBuddyRequest(body) : await postBuddyRestartToServer(body, ctx);
     if (out?.ok === false || out?.error) throw new Error(`buddy restart failed: ${out.error ?? out.reason ?? "unknown"}`);
@@ -1250,7 +1259,7 @@ export const VS_TOOLS = {
     run: handoffLead,
   },
   restart_buddy: {
-    description: "Restart a lane's Buddy (archives the old Buddy, keeps its children, spawns a fresh one from the brief), or start the lane's first Buddy when it has none (a new pinned lane). A lead restarts its own lane's Buddy; the Squad's Overlord (hub lead) any lane in its Squad. Optional reason; optional profile (the role name \"brainstorm\"; the tier ladder picks the model) or provider (claude|gemini) to override. Returns {id, oldBuddyId, lane, team, title, started?}.",
+    description: "Restart a lane's Buddy (archives the old Buddy, keeps its children, spawns a fresh one from the brief), or start the lane's first Buddy when it has none (a new pinned lane). A lead restarts its own lane's Buddy; the Squad's Overlord (hub lead) any lane in its Squad; the Squad's hub Buddy (RiffBot) may only start the first Buddy of a lane in its Squad that has none (never restart one). Optional reason; optional profile (the role name \"brainstorm\"; the tier ladder picks the model) or provider (claude|gemini) to override. Returns {id, oldBuddyId, lane, team, title, started?}.",
     inputSchema: obj({ lane: S, reason: S, profile: S, provider: S }),
     run: restartBuddy,
   },
