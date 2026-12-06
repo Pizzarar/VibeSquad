@@ -294,7 +294,8 @@ export async function awaitRelayApproval(first: RelayConnectResult, opts: AwaitA
           if (e instanceof RelayPendingError) continue;
           if (isTokenRejected(e) && !closed) {
             // Only the TICKET was refused. A working token this device already held stays (X1 R1 L1) and is used instead.
-            saveRelayPin(relayId, { endpoint: pin.endpoint, pubKey: pin.pubKey }, store!, new Date(), "", { pendingToken: null });
+            // The ticket itself is KEPT too (lead decision, same as resumeRelaySession and the reconnect below): a refusal
+            // can be the host's auth throttle, so the user can still press Connect within the ticket's minute.
             if (pin.token) {
               drop();
               return await resumeRelaySession(relayId, opts);
@@ -468,10 +469,13 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
     const path = relayPathFor(url, win.location.href);
     if (!path || ended) return nativeFetch.call(win, input as RequestInfo, init);
     // Normalize through Request so FormData / URLSearchParams / Blob bodies get their content-type, as native fetch does.
+    // The EFFECTIVE method decides whether the Request's body is copied: fetch(new Request(u, { method: "POST", body }),
+    // { method: "GET" }) is a GET, and a GET/HEAD Request with a body throws.
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
     const req = new Request(new URL(path, "http://relay.invalid"), {
-      method: init?.method ?? (input instanceof Request ? input.method : "GET"),
+      method,
       headers: init?.headers ?? (input instanceof Request ? input.headers : undefined),
-      body: init?.body ?? (input instanceof Request && !["GET", "HEAD"].includes(input.method.toUpperCase()) ? await input.clone().arrayBuffer() : undefined),
+      body: init?.body ?? (input instanceof Request && !["GET", "HEAD"].includes(method.toUpperCase()) ? await input.clone().arrayBuffer() : undefined),
     });
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     if (signal?.aborted) throw abortError(signal);

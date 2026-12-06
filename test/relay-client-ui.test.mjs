@@ -284,6 +284,12 @@ describe("installRelayFetchShim over the fake relay (real connectRelay + createR
     const viaReq = await (await win.fetch(new Request("https://relay.example/api/echo", { method: "PUT", body: "raw" }))).json();
     assert.equal(viaReq.method, "PUT");
     assert.equal(viaReq.body, "raw");
+    // Tier A R1 #3: the EFFECTIVE method (init over the Request's) decides the body; a GET override sends no body, no throw.
+    const overridden = await (await win.fetch(new Request("https://relay.example/api/echo", { method: "POST", body: "x" }), { method: "GET" })).json();
+    assert.equal(overridden.method, "GET");
+    assert.equal(overridden.body, "");
+    const headOverride = await win.fetch(new Request("https://relay.example/api/echo", { method: "POST", body: "x" }), { method: "HEAD" });
+    assert.ok(headOverride instanceof Response);
     assert.equal((await win.fetch("/api/missing")).status, 404, "a non-2xx answer is a Response, not a throw");
 
     await win.fetch("/assets/index-abc.js");
@@ -725,7 +731,7 @@ describe("awaitRelayApproval: the browser checks for the phone's Approve by itse
     assert.equal(log2.length, 0);
   });
 
-  test("the PC turns the ticket down -> the ticket is cleared, a plain message, no retry; a held working token is kept and used", async () => {
+  test("the PC turns the ticket down -> a plain message, no retry, the ticket is KEPT (a refusal may be the host's throttle); a held working token is kept and used", async () => {
     const v = virtualTime();
     const store = ticketStore();
     const log = [];
@@ -736,7 +742,7 @@ describe("awaitRelayApproval: the browser checks for the phone's Approve by itse
     );
     assert.equal(log.length, 1);
     assert.ok(relayPinFor(ID_A, store), "the pin stays");
-    assert.equal(relayPinFor(ID_A, store).pendingToken, undefined, "the refused ticket is cleared");
+    assert.equal(relayPinFor(ID_A, store).pendingToken, "ticket-1", "Tier A R1 #2: a refused ticket is kept (lead keep-the-token rule), Connect can still use it");
     // Already paired (working token) and a new device-minted code was declined: resume with the working token instead.
     const s2 = fakeStore();
     saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, s2, new Date(), "Home PC", { token: "good", pendingToken: "ticket-2" });
@@ -748,7 +754,7 @@ describe("awaitRelayApproval: the browser checks for the phone's Approve by itse
     assert.equal(r.pending, false);
     assert.deepEqual(resumed, [keyA.pubB64]);
     assert.equal(relayPinFor(ID_A, s2).token, "good", "the working token is never dropped for a refused ticket (X1 R1 L1)");
-    assert.equal(relayPinFor(ID_A, s2).pendingToken, undefined);
+    assert.equal(relayPinFor(ID_A, s2).pendingToken, "ticket-2", "the refused ticket is not cleared either");
     r.client.close();
   });
 
@@ -897,6 +903,234 @@ describe("relay session pill: placement (UX R1 #1)", () => {
     assert.match(s, /deviceName: relayDeviceName\(\)/);
     assert.doesNotMatch(s, /relay session (UI itself )?is not\s+\/\/ built yet|opens in a later build/, "stale 'not built yet' text is gone");
     assert.match(s, /location\.href = pairRedeemUrl\(hostN, codeN, undefined, location\.origin\);/, "LAN/Meshnet still redeems on the PC");
+  });
+});
+
+// ---- RemotePairScreen: state transitions keep the hook order (Tier A R1 High) -------------------------------------------
+// No DOM or test renderer is installed, and renderToStaticMarkup renders once. So the component's "react" import is
+// swapped for a small hooks runtime: it calls RemotePairScreen as a plain function, keeps one slot per hook call across
+// renders and throws React's own errors when a render calls more, fewer or different hooks than the previous one did.
+// The test then drives the component's REAL onClick / onChange / onSubmit handlers from the returned element tree. Effects
+// are recorded but not run (as in SSR), so no probe, deep link or network work starts.
+
+describe("RemotePairScreen: moving between the relay screen, the reopening screen and the form keeps the hook order", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-relay-pair-hooks-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const reactUrl = JSON.stringify(import.meta.resolve("react"));
+  const srcUrl = (f) => JSON.stringify(pathToFileURL(join(rootDir, "src", f)).href);
+  writeFileSync(
+    join(dir, "hooks.mjs"),
+    `import Real from ${reactUrl};
+let cur = null;
+const sameDeps = (a, b) => Boolean(a && b && a.length === b.length && a.every((x, i) => Object.is(x, b[i])));
+function slot(kind) {
+  const inst = cur;
+  if (!inst) throw new Error("hook called outside a render");
+  const i = inst.i++;
+  let s = inst.slots[i];
+  if (inst.renders > 0 && !s) throw new Error("Rendered more hooks than during the previous render.");
+  if (s && s.kind !== kind) throw new Error("React has detected a change in the order of Hooks: " + s.kind + " became " + kind + " (hook " + i + ").");
+  if (!s) s = inst.slots[i] = { kind, inst };
+  return s;
+}
+export function useState(init) {
+  const s = slot("useState");
+  if (!("value" in s)) {
+    s.value = typeof init === "function" ? init() : init;
+    s.set = (v) => {
+      s.value = typeof v === "function" ? v(s.value) : v;
+      s.inst.dirty = true;
+    };
+  }
+  return [s.value, s.set];
+}
+export function useRef(v) {
+  const s = slot("useRef");
+  if (!("ref" in s)) s.ref = { current: v };
+  return s.ref;
+}
+export function useCallback(fn, deps) {
+  const s = slot("useCallback");
+  if (!("fn" in s) || !sameDeps(s.deps, deps)) Object.assign(s, { fn, deps });
+  return s.fn;
+}
+export function useMemo(make, deps) {
+  const s = slot("useMemo");
+  if (!("val" in s) || !sameDeps(s.deps, deps)) Object.assign(s, { val: make(), deps });
+  return s.val;
+}
+export function useEffect() { slot("useEffect"); }
+export function useLayoutEffect() { slot("useLayoutEffect"); }
+export default { createElement: Real.createElement, Fragment: Real.Fragment };
+export function mount(Component, props) {
+  const inst = { slots: [], i: 0, renders: 0, count: 0, dirty: false, out: null };
+  const render = () => {
+    inst.i = 0;
+    cur = inst;
+    try {
+      inst.out = Component(props);
+    } finally {
+      cur = null;
+    }
+    if (inst.renders > 0 && inst.i < inst.count) throw new Error("Rendered fewer hooks than expected. This may be caused by an accidental early return statement.");
+    inst.count = inst.i;
+    inst.renders++;
+  };
+  render();
+  return {
+    inst,
+    get tree() { return inst.out; },
+    flush() {
+      for (let n = 0; inst.dirty; n++) {
+        if (n > 50) throw new Error("render loop");
+        inst.dirty = false;
+        render();
+      }
+    },
+  };
+}
+`,
+  );
+  // The live pairing fragment the screen reads at mount: the real module, with pairingFragment made settable.
+  writeFileSync(
+    join(dir, "fragment.mjs"),
+    `export * from ${srcUrl("remoteRelayTransport.ts")};\nexport let pairingFragment = null;\nexport function setPairingFragment(f) { pairingFragment = f; }\n`,
+  );
+  writeFileSync(join(dir, "diagOverlay.mjs"), "export function diagStep() {}\n");
+  writeFileSync(join(dir, "vsTrust.mjs"), "export function nativeTrust() { return null; }\nexport function createTrustClient() { return null; }\n");
+  const hooksUrl = JSON.stringify(pathToFileURL(join(dir, "hooks.mjs")).href);
+  const code = transformSync("RemotePairScreen.tsx", src("src/RemotePairScreen.tsx"), { lang: "tsx", jsx: { runtime: "classic" } })
+    .code.replace(/^/, `import React from ${hooksUrl};\n`)
+    .replace('"react"', hooksUrl)
+    .replace('"./remoteRelayTransport"', '"./fragment.mjs"')
+    .replace('"./remoteRelayConnect"', srcUrl("remoteRelayConnect.ts"))
+    .replace('"./relayFetchShim"', srcUrl("relayFetchShim.ts"))
+    .replace('"./remoteSession"', srcUrl("remoteSession.ts"))
+    .replace('"./diagOverlay"', '"./diagOverlay.mjs"')
+    .replace('"./vsTrust"', '"./vsTrust.mjs"');
+  writeFileSync(join(dir, "RemotePairScreen.mjs"), code);
+
+  const load = async () => ({
+    ...(await import(pathToFileURL(join(dir, "hooks.mjs")).href)),
+    ...(await import(pathToFileURL(join(dir, "fragment.mjs")).href)),
+    ...(await import(pathToFileURL(join(dir, "RemotePairScreen.mjs")).href)),
+  });
+  /** Every host element (string type) in the tree; function components (QrScanner) are left unexpanded. */
+  const walk = (node, out = []) => {
+    if (Array.isArray(node)) node.forEach((n) => walk(n, out));
+    else if (node && typeof node === "object" && "props" in node) {
+      if (typeof node.type === "string") out.push(node);
+      walk(node.props.children, out);
+    }
+    return out;
+  };
+  const text = (node) =>
+    Array.isArray(node) ? node.map(text).join("") : node == null || typeof node === "boolean" ? "" : typeof node === "object" ? text(node.props?.children) : String(node);
+  const byTestId = (tree, id) => walk(tree).find((e) => e.props["data-testid"] === id);
+  const byText = (tree, type, t) => walk(tree).find((e) => e.type === type && text(e).trim() === t);
+  const withGlobals = async (store, fn) => {
+    const prev = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", { value: store, configurable: true, writable: true });
+    try {
+      return await fn();
+    } finally {
+      if (prev) Object.defineProperty(globalThis, "localStorage", prev);
+      else delete globalThis.localStorage;
+    }
+  };
+  const relayFragment = () => parseRelayPairingLink(link.buildBrowserRelayPairingLink({ hostId: ID_A, pub: keyA.pubB64, relay: RELAY, code: "123456" }));
+
+  test("harness check: it throws React's errors for a hook after an early return", async () => {
+    const { mount, useState } = await load();
+    const Bad = () => {
+      const [flag, setFlag] = useState(true);
+      Bad.set = setFlag;
+      if (flag) return null;
+      useState(0);
+      return null;
+    };
+    const m = mount(Bad, {});
+    Bad.set(false);
+    assert.throws(() => m.flush(), /Rendered more hooks than during the previous render/);
+  });
+
+  test("relay link -> 'Use a network address instead' -> the network form -> paste a relay link -> the relay screen again", async () => {
+    const { mount, setPairingFragment, RemotePairScreen } = await load();
+    await withGlobals(fakeStore(), async () => {
+      setPairingFragment(relayFragment());
+      try {
+        const m = mount(RemotePairScreen, {});
+        assert.ok(byTestId(m.tree, "relay-pair-short"), "starts on the relay short screen");
+        byTestId(m.tree, "relay-use-network").props.onClick();
+        m.flush(); // c38c9243: "Rendered more hooks than during the previous render."
+        assert.ok(byTestId(m.tree, "pair-host"), "the network form shows");
+        assert.ok(!byTestId(m.tree, "relay-pair-short"));
+        // Form -> a relay link arrives (paste + Pair, the same apply() a scan or deep link runs).
+        byTestId(m.tree, "pair-link").props.onChange({ target: { value: link.buildBrowserRelayPairingLink({ hostId: ID_A, pub: keyA.pubB64, relay: RELAY, code: "654321" }) } });
+        m.flush();
+        walk(m.tree).find((e) => e.type === "form").props.onSubmit({ preventDefault() {} });
+        m.flush(); // c38c9243: "Rendered fewer hooks than expected."
+        assert.ok(byTestId(m.tree, "relay-pair-short"), "back on the relay screen");
+        assert.match(text(byTestId(m.tree, "relay-confirm")), /Code 654 321/);
+        assert.ok(m.inst.renders >= 4);
+      } finally {
+        setPairingFragment(null);
+      }
+    });
+  });
+
+  test("a plain form (no link at load) -> a relay link arrives -> the relay screen", async () => {
+    const { mount, RemotePairScreen } = await load();
+    await withGlobals(fakeStore(), async () => {
+      const m = mount(RemotePairScreen, {});
+      assert.ok(byTestId(m.tree, "pair-host"), "starts on the form");
+      byTestId(m.tree, "pair-link").props.onChange({ target: { value: link.buildBrowserRelayPairingLink({ hostId: ID_A, pub: keyA.pubB64, relay: RELAY, code: "123456" }) } });
+      m.flush();
+      walk(m.tree).find((e) => e.type === "form").props.onSubmit({ preventDefault() {} });
+      m.flush(); // c38c9243: "Rendered fewer hooks than expected."
+      assert.ok(byTestId(m.tree, "relay-pair-short"), "the relay screen shows");
+    });
+  });
+
+  test("returning browser: the folded form opens with 'Use a network address instead' (the hook that moved)", async () => {
+    const { mount, RemotePairScreen } = await load();
+    const store = fakeStore();
+    saveRelayPin(ID_A, { endpoint: RELAY, pubKey: keyA.pubB64 }, store, new Date(), "Home PC", { token: "tok" });
+    await withGlobals(store, async () => {
+      const m = mount(RemotePairScreen, { onRelayConnect() {}, onRelaySession() {} });
+      const net = () => walk(m.tree).find((e) => e.props.className === "remote-pair-net");
+      assert.equal(net().props.hidden, true, "folded");
+      byTestId(m.tree, "relay-show-network").props.onClick();
+      m.flush();
+      assert.equal(net().props.hidden, false, "unfolded");
+      assert.ok(!byTestId(m.tree, "relay-show-network"));
+    });
+  });
+
+  test("APK reopening a saved PC -> 'Pair a different PC' -> the form; and -> 'Forget' -> the form", async () => {
+    const { mount, RemotePairScreen } = await load();
+    for (const press of ["Pair a different PC", "Forget 192.168.1.20:4180"]) {
+      const store = fakeStore();
+      session.saveSession("192.168.1.20:4180", store, new Date(), "", "");
+      await withGlobals(store, async () => {
+        const m = mount(RemotePairScreen, {});
+        assert.match(text(walk(m.tree).find((e) => e.type === "h1")), /Connecting to 192\.168\.1\.20:4180/, "starts on the reopening screen");
+        byText(m.tree, "button", press).props.onClick();
+        m.flush(); // c38c9243: "Rendered more hooks than during the previous render."
+        assert.ok(byTestId(m.tree, "pair-host"), `${press}: the form shows`);
+        if (press.startsWith("Forget")) assert.equal(session.readSession(store)?.hosts.length ?? 0, 0, "the PC is forgotten");
+        else assert.ok(byTestId(m.tree, "reconnect-pc"), "the saved PC keeps its Reconnect");
+      });
+    }
+  });
+
+  test("source: no hook call after the first early return in RemotePairScreen", () => {
+    const s = src("src/RemotePairScreen.tsx");
+    const start = s.indexOf("export function RemotePairScreen(");
+    const body = s.slice(start, s.indexOf("\n}\n", start)); // the component body only (QrScanner below has its own hooks)
+    const afterReturn = body.slice(body.indexOf("\n  if (reopening && saved) {"));
+    assert.ok(afterReturn.length < body.length, "anchor found");
+    assert.doesNotMatch(afterReturn, /\buse(State|Effect|Ref|Callback|Memo|LayoutEffect|Context|Reducer)\(/);
   });
 });
 

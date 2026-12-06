@@ -122,6 +122,9 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
   const [relayDone, setRelayDone] = useState(() => (relayNotice && relayNoticeTone === "info" ? relayNotice : ""));
   // A pending (device-minted) code: the browser checks for the phone's Approve by itself until the ticket TTL.
   const [waiting, setWaiting] = useState("");
+  // UX R2 #3: the folded network form (below). Every hook sits above the early returns (reopening, relay link): a hook
+  // after a conditional return changes the hook count between renders and React throws (Tier A R1 High).
+  const [showNet, setShowNet] = useState(false);
   const approvalRef = useRef<AbortController | null>(null);
   useEffect(() => () => approvalRef.current?.abort(), []);
   const onRelaySessionRef = useRef(onRelaySession);
@@ -472,7 +475,6 @@ export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice, 
     </>
   );
   // UX R2 #3: a returning browser sees Connect, the message and Forget first; the network form is folded away.
-  const [showNet, setShowNet] = useState(false);
   const folded = connectFirst && !showNet;
   return (
     <div className="remote-pair" data-testid="remote-pair">
