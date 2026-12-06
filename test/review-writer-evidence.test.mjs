@@ -508,6 +508,19 @@ test("rn-80f82116e662 M3: a shell call with a missing, empty or truncated comman
   assert.equal(toolCallMayWrite(acp({ command: "git log --oneline" }), cwd), false);
 });
 
+test("rn-80f82116e662 L2: a corrupt runner-log line, or a tool call with no valid time, reads as no log (null: the run counts)", () => {
+  const head = JSON.stringify({ ts: T0, type: "created", cwd: "/w/unit-x" });
+  const done = JSON.stringify({ ts: T0 + 1000, type: "turn_done" });
+  assert.deepEqual(runActivityFromLog(`${head}\n${done}\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+  assert.equal(runActivityFromLog(`${head}\nnot json\n${done}`), null);
+  assert.equal(runActivityFromLog(`${head}\n{"ts":${T0 + 500},"type":"tool","phase":"call","name":"Ed`), null);
+  assert.equal(runActivityFromLog(`${head}\n${JSON.stringify({ ts: "bad", type: "tool", phase: "call", name: "Edit" })}\n${done}`), null);
+  assert.equal(runActivityFromLog(`${head}\n${JSON.stringify({ type: "tool", phase: "call", name: "Edit" })}\n${done}`), null);
+  // A read-only call or a non-tool event without a time is not a lost write.
+  assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ ts: "bad", type: "tool", phase: "call", name: "Read" })}\n${done}`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+  assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ type: "output", text: "x" })}\n${done}\n\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
@@ -551,9 +564,8 @@ test("runActivityFromLog: lifetime from created .. last progress event; may-writ
     { seq: 6, ts: T0 + 4000, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -m x" } },
     { seq: 7, ts: T0 + 5000, type: "turn_done" },
     { seq: 8, ts: T0 + 9 * MIN, type: "archived" }, // bookkeeping: does not extend the lifetime
-    { seq: 9, ts: "bad", type: "tool", phase: "call", name: "Edit" },
   ];
-  const text = `${lines.map((l) => JSON.stringify(l)).join("\n")}\nnot json\n`;
+  const text = `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`;
   assert.deepEqual(runActivityFromLog(text), { startMs: T0, endMs: T0 + 5000, writeMs: [T0 + 3000, T0 + 4000] });
   assert.equal(runActivityFromLog(lines.slice(1).map((l) => JSON.stringify(l)).join("\n")), null);
   assert.equal(runActivityFromLog(""), null);

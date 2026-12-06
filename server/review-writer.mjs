@@ -673,7 +673,8 @@ const PROGRESS_TYPES = new Set(["tool", "output", "usage", "turn_done", "session
 /**
  * A run's activity from its runner log text: { startMs, endMs, writeMs } (writeMs = times of may-write tool calls, ascending).
  * startMs = the `created` event, endMs = the last turn-progress event (archive/cancel bookkeeping does not extend it).
- * null when the text has no `created` event (not a runner log, or truncated): cannot tell.
+ * null when the text has no `created` event (not a runner log, or truncated), a non-empty line is not a JSON object, or a
+ * may-write tool call has no valid time: cannot tell.
  */
 export function runActivityFromLog(text) {
   let startMs = null;
@@ -681,11 +682,16 @@ export function runActivityFromLog(text) {
   let cwd = "";
   const writeMs = [];
   for (const line of String(text ?? "").split("\n")) {
-    if (!line) continue;
+    if (!line.trim()) continue;
+    // rn-80f82116e662 L2: a corrupt or truncated line may be the tool call that wrote: cannot tell (null: the run counts).
     let e;
-    try { e = JSON.parse(line); } catch { continue; }
-    const ts = Number(e?.ts);
-    if (!Number.isFinite(ts)) continue;
+    try { e = JSON.parse(line); } catch { return null; }
+    if (!e || typeof e !== "object") return null;
+    const ts = Number(e.ts);
+    if (!Number.isFinite(ts)) {
+      if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd)) return null; // a write with no time
+      continue;
+    }
     if (e.type === "created") {
       if (startMs === null) { startMs = ts; cwd = clean(e.cwd); }
       continue;
