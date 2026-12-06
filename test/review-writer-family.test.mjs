@@ -97,13 +97,38 @@ test("formatReviewWaits: capped text names family + reset + retry hint; pinned t
   assert.match(none, /`vs cap list`/);
 });
 
-test("familyResetIso: latest reset from cap file and usage rows (seconds or ISO)", () => {
+test("familyResetIso: cap entry and capped window bind (seconds or ISO); latest of them", () => {
   const iso = familyResetIso("antigravity-cli", {
     capMap: { "antigravity-cli": { capped: true, resetsAt: "2026-12-06T09:00:00Z" } },
-    usageList: [{ id: "antigravity-cli", windows: [{ resetsAt: Date.parse("2026-12-06T11:00:00Z") / 1000 }] }],
+    usageList: [{ id: "antigravity-cli", windows: [{ usedPct: 100, resetsAt: Date.parse("2026-12-06T11:00:00Z") / 1000 }] }],
   });
   assert.equal(iso, "2026-12-06T11:00:00.000Z");
   assert.equal(familyResetIso("claude", {}), "");
+});
+
+const NOW = Date.parse("2026-12-06T13:10:00Z");
+const fiveH = { id: "5h", usedPct: 96, resetsAt: "2026-12-06T13:32:05Z" };
+const weekly = { id: "weekly", usedPct: 51, resetsAt: "2026-12-12T22:32:05Z" };
+
+test("familyResetIso: 5h capped + weekly not capped -> the 5h reset", () => {
+  const iso = familyResetIso("antigravity-cli", { now: NOW, usageList: [{ id: "antigravity-cli", windows: [weekly, fiveH] }] });
+  assert.equal(iso, "2026-12-06T13:32:05.000Z");
+});
+
+test("familyResetIso: both windows capped -> the later reset", () => {
+  const iso = familyResetIso("antigravity-cli", {
+    now: NOW,
+    usageList: [{ id: "antigravity-cli", windows: [fiveH, { ...weekly, usedPct: 97 }] }],
+  });
+  assert.equal(iso, "2026-12-12T22:32:05.000Z");
+});
+
+test("familyResetIso: no window over the line -> the earliest future reset", () => {
+  const iso = familyResetIso("antigravity-cli", {
+    now: NOW,
+    usageList: [{ id: "antigravity-cli", windows: [weekly, { ...fiveH, usedPct: 40 }, { id: "old", usedPct: 1, resetsAt: "2026-12-06T12:00:00Z" }] }],
+  });
+  assert.equal(iso, "2026-12-06T13:32:05.000Z");
 });
 
 test("writerFamiliesFromAgents: implementer runs only (reviewers, leads, pre-checks skipped); several families = all", () => {
