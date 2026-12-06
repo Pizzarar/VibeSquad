@@ -36,6 +36,18 @@ test("review-waits text names window + percent + the healthy window", () => {
   assert.ok(!text.includes(WEEK));
 });
 
+test("detail names the same cap whose reset is shown (quota window + manual cap both present)", () => {
+  const LATE = "2026-12-20T00:00:00.000Z";
+  const EARLY = "2026-12-06T10:00:00.000Z";
+  const late = { "antigravity-cli": { reason: "credit out", resetsAt: LATE } };
+  const o = { usageList: agy(), capMap: late };
+  assert.equal(familyResetIso("antigravity-cli", o), LATE);
+  assert.equal(familyCapDetail("antigravity-cli", o), "manual cap: credit out");
+  const early = { usageList: agy(), capMap: { "antigravity-cli": { reason: "credit out", resetsAt: EARLY } } };
+  assert.equal(familyResetIso("antigravity-cli", early), FIVE);
+  assert.match(familyCapDetail("antigravity-cli", early), /^5h window 100%/);
+});
+
 test("familyCapDetail: manual cap vs cli cap", () => {
   assert.equal(familyCapDetail("opencode", { capMap: { opencode: { reason: "cli cap" } } }), "manual cap (vs cap)");
   assert.equal(familyCapDetail("opencode", { capMap: { opencode: { reason: "credit out" } } }), "manual cap: credit out");
@@ -60,7 +72,9 @@ test("quotaWindowCaps: only families with a binding window, read-only", () => {
 });
 
 test("vs cap list: quota section + manual caps; --json keeps capped and adds quota", () => {
-  const dir = mkdtempSync(path.join(os.homedir(), ".cache", "sb-1660", "t-"));
+  const parent = path.join(os.homedir(), ".cache", "sb-1660");
+  mkdirSync(parent, { recursive: true });
+  const dir = mkdtempSync(path.join(parent, "t-"));
   const home = path.join(dir, ".vibesquad");
   mkdirSync(path.join(home, "runner"), { recursive: true });
   const at = new Date().toISOString();

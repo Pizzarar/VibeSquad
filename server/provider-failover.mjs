@@ -610,7 +610,7 @@ export function quotaWindowCaps(usageProviders = []) {
   for (const entry of extractUsageList(usageProviders)) {
     const family = normalizeProviderFamily(entry?.id ?? entry?.provider ?? entry?.sourceId);
     if (!family) continue;
-    const threshold = family === AGY_CLAUDE_FAMILY ? Math.min(QUOTA_FAILOVER_THRESHOLD, AGY_CLAUDE_FAILOVER_THRESHOLD) : QUOTA_FAILOVER_THRESHOLD;
+    const threshold = quotaHardLine(family);
     const b = bindingQuotaWindows(entry, threshold);
     if (!b) continue;
     const rest = [...b.binding.filter((x) => x.window !== b.window), ...b.others];

@@ -234,20 +234,30 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
  * @param {{usageList?: any[], capMap?: Record<string, any>}} [opts]
  */
 export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {}) {
+  let quota = "";
+  let quotaResetMs = NaN;
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
     if (!ids.some((id) => id && normalizeProviderFamily(id) === routeFamily)) continue;
     const bw = bindingQuotaWindows(e, quotaHardLine(routeFamily));
     if (!bw) continue;
     const rest = [...bw.binding.filter((x) => x.window !== bw.window), ...bw.others].map((x) => `${x.window} ${x.usedPct}%`);
-    return `${bw.window} window ${bw.usedPct}%${rest.length ? `; ${rest.join(", ")}` : ""}`;
+    quota = `${bw.window} window ${bw.usedPct}%${rest.length ? `; ${rest.join(", ")}` : ""}`;
+    quotaResetMs = Date.parse(String(bw.resetsAt ?? ""));
+    break;
   }
+  let manual = "";
   for (const [k, v] of Object.entries(capMap ?? {})) {
     if (normalizeProviderFamily(k) !== routeFamily && !(routeFamily === "opencode" && /^deepseek/i.test(k))) continue;
     const why = v && typeof v === "object" ? String(v.reason ?? "") : "";
-    return why === "cli cap" || !why ? "manual cap (vs cap)" : `manual cap: ${why}`;
+    manual = why === "cli cap" || !why ? "manual cap (vs cap)" : `manual cap: ${why}`;
+    break;
   }
-  return "";
+  if (!quota) return manual;
+  if (!manual) return quota;
+  // Both bind: name the one whose reset familyResetIso shows (the later one; a manual cap with no reset time never wins).
+  const manualResetMs = Date.parse(familyResetIso(routeFamily, { capMap }));
+  return Number.isFinite(manualResetMs) && (!Number.isFinite(quotaResetMs) || manualResetMs >= quotaResetMs) ? manual : quota;
 }
 
 /**
