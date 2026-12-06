@@ -70,7 +70,7 @@ function loadTeamsConfig(rootDir = REPO_ROOT) {
   return res.data ?? { teams: [] };
 }
 
-/** Lane-code Buddy title: `<Code> Buddy[ · topic]` (docs/NAMING.md). */
+/** Lane-name Buddy title: `<lane name>[ · topic]` (docs/NAMING.md; formatDisplayTitle). */
 export function buddyTitle(laneId, laneName, topic, rootDir = REPO_ROOT) {
   const teams = loadTeamsConfig(rootDir).teams;
   const list = Array.isArray(teams) ? teams : [];
