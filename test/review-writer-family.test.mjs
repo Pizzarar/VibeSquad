@@ -57,7 +57,7 @@ const reviewRun = (provider, model) => ({
 });
 
 /** resolveWriterFamilies' family fields only (idea-1798 adds writerModels / writerModelsKnown / tips, asserted separately). */
-const core = ({ writerModels, writerModelsKnown, tips, ...rest }) => rest;
+const core = ({ writerModels, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
 
 // ---- pure helpers
 
@@ -900,6 +900,26 @@ test("1798 resolveWriterFamilies: writer models from the branch record; labels o
   const forged = await resolveWriterFamilies({ labels: { writer: "claude-sonnet-5-5" }, cwd: CWD, agents: [] });
   assert.deepEqual([forged.families, forged.writerModels, forged.writerModelsKnown], [["claude"], ["sonnet"], false]);
   assert.equal(crossV(forged.writerModels, "claude-opus-5-5", { known: forged.writerModelsKnown }).reason, "writer-model-unknown");
+});
+
+test("1798 rn-3420d9683a8e M5: a label naming another branch cannot lend its Claude writer models; the spot-check targets the worktree", async () => {
+  const OTHER = "some-sonnet-branch";
+  const borrowed = { ...implRun("claude", "claude-sonnet-5-5", { unit: OTHER }), id: "rn-borrow", cwd: `/home/u/.vibesquad/worktrees/VibeSquad/${OTHER}` };
+  // The worktree under review has no recorded run at all; a branch label points at a Sonnet-written branch.
+  const none = await resolveWriterFamilies({ labels: { writer: "claude", branch: OTHER }, cwd: CWD, agents: [borrowed] });
+  assert.deepEqual([none.families, none.writerModels, none.writerModelsKnown], [["claude"], ["sonnet"], false]);
+  assert.equal(crossV(none.writerModels, "claude-opus-5-5", { known: none.writerModelsKnown }).reason, "writer-model-unknown");
+  assert.equal(none.tipBranch, UNIT);
+  // The worktree has only Gemini runs (a Claude writer of it is unrecorded): still not known.
+  const gem = await resolveWriterFamilies({ labels: { writer: "claude", unit: OTHER }, cwd: CWD, agents: [borrowed, implRun("antigravity-cli", "gemini-4-neon")] });
+  assert.equal(gem.writerModelsKnown, false);
+  assert.equal(gem.tipBranch, UNIT);
+  // Both branches with known Claude lines: known, and the models are the union.
+  const both = await resolveWriterFamilies({ labels: { branch: OTHER }, cwd: CWD, agents: [borrowed, implRun("claude", "claude-sonnet-5-5")] });
+  assert.deepEqual([both.writerModels, both.writerModelsKnown, both.tipBranch], [["sonnet"], true, UNIT]);
+  // No worktree cwd: the first branch label is the tip branch.
+  const main = await resolveWriterFamilies({ labels: { branch: OTHER }, cwd: "/home/u/projects/VibeSquad", agents: [borrowed] });
+  assert.deepEqual([main.writerModelsKnown, main.tipBranch], [true, OTHER]);
 });
 
 test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other Claude line; refusals keep waiting", () => {

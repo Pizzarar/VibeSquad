@@ -757,9 +757,10 @@ export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
  * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function}} [opts]
- * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (the branch record has
- * Claude writer runs and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
- * @returns {Promise<{families: string[], source: string, branch: string, scope?: string, writerModels: string[], writerModelsKnown: boolean, tips: Record<string, string>}>}
+ * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
+ * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
+ * `tipBranch`: the spawn cwd's worktree branch, else `branch` (the claude-cross spot-check target).
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], writerModelsKnown: boolean, tips: Record<string, string>}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
@@ -770,8 +771,11 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   let fromBranch = [];
   // idea-1798: Claude writer model lines of the same runs (branch record only), and each branch's tip from the evidence.
   const branchModels = [];
-  let claudeRuns = 0;
   let unknownModels = 0;
+  // rn-3420d9683a8e M5: every branch looked up must itself record a Claude writer run. A branch with none (no run at all,
+  // or Gemini runs only while a label says Claude wrote) has an unrecorded Claude writer whose model line nobody knows; a
+  // `branch` / `unit` label naming some other branch must not lend that branch's models to it.
+  let everyBranchHasClaude = branches.length > 0;
   const tips = {};
   if (branches.length) {
     let list = [];
@@ -802,7 +806,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
         if (f && !fromBranch.includes(f)) fromBranch.push(f);
       }
       const cm = claudeWriterModelsOfRuns(runs);
-      claudeRuns += cm.claudeRuns;
+      if (!cm.claudeRuns) everyBranchHasClaude = false;
       unknownModels += cm.unknown;
       for (const m of cm.models) if (!branchModels.includes(m)) branchModels.push(m);
     }
@@ -813,8 +817,10 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   // Labels only ADD model lines; known = the branch record itself has Claude writer runs, every one with a known model.
   const writerModels = [...branchModels];
   for (const m of explicitWriterModels(labels)) if (!writerModels.includes(m)) writerModels.push(m);
-  const writerModelsKnown = claudeRuns > 0 && unknownModels === 0;
-  const out = { families, source, branch, writerModels, writerModelsKnown, tips };
+  const writerModelsKnown = everyBranchHasClaude && unknownModels === 0;
+  // The branch the Review actually reads (its worktree), else the first branch label: the spot-check card's target.
+  const tipBranch = worktreeNameOfCwd(cwd) || branch;
+  const out = { families, source, branch, tipBranch, writerModels, writerModelsKnown, tips };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 

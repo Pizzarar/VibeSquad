@@ -2535,6 +2535,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           families: string[];
           source: string;
           branch?: string;
+          tipBranch?: string;
           scope?: string;
           writerModels?: string[];
           writerModelsKnown?: boolean;
@@ -2563,6 +2564,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             families: got.families,
             source: got.source,
             branch: got.branch,
+            tipBranch: got.tipBranch,
             scope: got.scope,
             writerModels: got.writerModels ?? [],
             writerModelsKnown: got.writerModelsKnown === true,
@@ -3442,9 +3444,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               caps: crossCaps,
               reviewerModel: finalModel,
             });
-            const branch = String(reviewWriter.branch ?? "");
+            // rn-3420d9683a8e M5: the spot-check targets the branch the reviewer reads (its worktree), not a branch label.
+            const tipBranch = String(reviewWriter.tipBranch || reviewWriter.branch || "");
             const tips = reviewWriter.tips ?? {};
-            const tipBranch = branch && tips[branch] ? branch : Object.keys(tips)[0] || branch;
             let tip = tips[tipBranch] ?? "";
             if (!tip && tipBranch) {
               const r = await gitExecOffLoop(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${tipBranch}^{commit}`], 3000).catch(() => null);
