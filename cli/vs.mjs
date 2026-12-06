@@ -2147,8 +2147,10 @@ export async function commandPinHide(verb, flags, { env = process.env, listAgent
 
 // idea-1765: with an explicit --team, a brief that mentions the squad by name must not match the squad's own same-named hub lane.
 function isSquadNamedLane(lane, squad) {
-  const keys = [squad.id, squad.name].map((v) => String(v ?? "").toLowerCase());
-  return keys.includes(String(lane.id ?? "").toLowerCase()) || keys.includes(String(lane.name ?? "").toLowerCase());
+  const norm = (v) => String(v ?? "").trim().toLowerCase();
+  const keys = new Set([squad.id, squad.name].map(norm).filter(Boolean));
+  if (!keys.size) return false;
+  return [lane.id, lane.name, ...(lane.aliases ?? [])].map(norm).some((v) => v && keys.has(v));
 }
 
 export function commandPin(flags) {
@@ -2170,7 +2172,14 @@ export function commandPin(flags) {
 
   // Done and removed teams never count as a match; --force skips the refusal entirely (ids still dedupe below).
   const live = lanes.filter((l) => l.state !== "done" && l.state !== "removed");
-  const same = live.find((l) => String(l.name).toLowerCase() === name.toLowerCase() || l.id === slugLaneId(name));
+  const nameLower = name.toLowerCase();
+  const nameSlug = slugLaneId(name);
+  const same = live.find(
+    (l) =>
+      String(l.name ?? "").toLowerCase() === nameLower ||
+      String(l.id ?? "").toLowerCase() === nameSlug ||
+      (l.aliases ?? []).some((a) => String(a ?? "").toLowerCase() === nameLower || slugLaneId(String(a ?? "")) === nameSlug),
+  );
   const hit = flags.force ? null : same ? { lane: same } : bestOverlap(`${name}
 ${brief}`, flags.team ? live.filter((l) => !isSquadNamedLane(l, squadDef)) : live);
   if (hit) {

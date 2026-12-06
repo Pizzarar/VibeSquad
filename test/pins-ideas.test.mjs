@@ -130,8 +130,34 @@ test("vs pin new --team: a brief naming that squad is not an overlap with its sa
     const vs = (...args) => spawnSync(process.execPath, ["cli/vs.mjs", "pin", "new", ...args], { env, encoding: "utf8" });
     const ok = vs("per-probe-1591", "--brief", "probe how VibeSquad starts a first Buddy", "--team", "vibesquad");
     assert.equal(ok.status, 0, ok.stderr);
-    // Real overlap with a non-hub lane still refuses, and without --team the squad-name hint stays.
+    // Real overlap with a non-hub lane still refuses.
     assert.equal(vs("Scavenging loot", "--brief", "VibeSquad", "--team", "vibesquad").status, 1);
+    // Duplicate name of the hub lane itself is still refused with --team.
+    assert.equal(vs("VibeSquad", "--brief", "x", "--team", "vibesquad").status, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("vs pin new --team: alias-named hub lane is excluded from overlap but its alias still refuses as a duplicate; empty squad name excludes nothing (idea-1765)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vs-pin-new-alias-"));
+  try {
+    const home = join(dir, "home");
+    const root = join(dir, "root");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(root, "docs", "brainstorm"), { recursive: true });
+    const env = { ...process.env, VIBESQUAD_HOME: home, VIBESQUAD_ROOT: root, PASEO_AGENT_ID: "" };
+    const vs = (...args) => spawnSync(process.execPath, ["cli/vs.mjs", "pin", "new", ...args], { env, encoding: "utf8" });
+    writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", paths: [], lanes: [{ id: "hub", name: "RiffBot", hub: true, aliases: ["vibesquad"] }, { id: "scav-ui", name: "Scavenging UI" }] }] }));
+    const ok = vs("per-probe-alias", "--brief", "probe how VibeSquad starts a first Buddy", "--team", "vibesquad");
+    assert.equal(ok.status, 0, ok.stderr);
+    const dup = vs("VibeSquad", "--brief", "x", "--team", "vibesquad");
+    assert.equal(dup.status, 1);
+    assert.match(dup.stderr, /Sounds like RiffBot/);
+    // Empty squad name: lanes with an empty name must not be excluded from overlap.
+    writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [{ id: "sq", name: "", paths: [], lanes: [{ id: "scav-ui", name: "" , aliases: ["scavenging loot"] }] }] }));
+    const refused = vs("Scavenging loot probe", "--brief", "scavenging loot", "--team", "sq");
+    assert.equal(refused.status, 1, refused.stderr);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
