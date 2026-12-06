@@ -61,6 +61,29 @@ for (const theme of ["dark", "light"]) for (const [w, h] of [[1440, 720], [1920,
       assert.ok(m.sw <= m.cw + 1, "no horizontal clip/scroll");
       assert.ok(m.headTop < m.sideBottom - 20, "Projects header stays on-screen");
       assert.ok(m.treeH > 40 || m.headTop + m.headH < m.sideBottom, "Projects section not squished");
+      // The row menu on the last visible card must sit fully inside the scroll box (never clipped).
+      const mb = await page.evaluate(() => {
+        const ul = document.querySelector(".boring-needs-rows");
+        const items = [...ul.querySelectorAll(".boring-needs-item")];
+        const lr = ul.getBoundingClientRect();
+        const last = items.find((i) => i.getBoundingClientRect().bottom > lr.bottom - 1) ?? items[items.length - 1];
+        ul.scrollTop = ul.scrollHeight;
+        return { ok: !!last };
+      });
+      assert.ok(mb.ok);
+      const more = page.locator(".boring-needs-rows .boring-needs-item .boring-needs-more").last();
+      await more.scrollIntoViewIfNeeded();
+      await more.focus();
+      const r = await page.evaluate(() => {
+        const ul = document.querySelector(".boring-needs-rows");
+        const lr = ul.getBoundingClientRect();
+        const menu = [...ul.querySelectorAll(".boring-needs-menu")].pop();
+        const mr = menu.getBoundingClientRect();
+        return { list: [lr.top, lr.bottom, lr.left], menu: [mr.top, mr.bottom, mr.left, mr.width], shown: getComputedStyle(menu).display };
+      });
+      console.log("menu", JSON.stringify(r));
+      assert.equal(r.shown, "flex");
+      assert.ok(r.menu[0] >= r.list[0] - 0.5 && r.menu[1] <= r.list[1] + 0.5 && r.menu[2] >= r.list[2] - 0.5, "row menu fully inside the list");
     } finally { await context.close(); }
   });
 }

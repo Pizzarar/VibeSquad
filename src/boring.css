@@ -2515,3 +2515,5 @@ html[data-vibe="boring"] .boring-decision-pill-staged-dot { width: 6px; height: 
 html[data-vibe="boring"] .boring-needs-you { flex: none; }
 html[data-vibe="boring"] .boring-needs-rows { flex: none; max-height: min(320px, 38vh); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: stable; }
 html[data-vibe="boring"] .boring-needs-rows > .boring-needs-item { flex: none; min-width: 0; }
+/* A2: inside the scrolling list the row menu opens leftward as one horizontal row so the list's overflow never clips it. */
+html[data-vibe="boring"] .boring-needs-rows .boring-needs-menu { top: 0; right: 100%; margin-right: 4px; flex-direction: row; gap: 0; min-width: 0; white-space: nowrap; }
