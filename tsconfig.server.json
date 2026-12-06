@@ -13,6 +13,5 @@
     "checkJs": false,
     "erasableSyntaxOnly": true
   },
-  "include": ["server/hooks/*.ts"],
-  "exclude": ["server/hooks/*.test.ts"]
+  "include": ["server/hooks/*.ts"]
 }
