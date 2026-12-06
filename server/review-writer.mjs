@@ -289,11 +289,11 @@ function segmentMayWrite(words) {
   const args = rest.slice(1);
   if (prog === "git") return gitMayWrite(args);
   if (prog === "vs") return vsMayWrite(args);
-  if (prog === "sed") return args.some((a) => /^-[A-Za-z]*i|^--in-place/.test(a) || /(?:^|[;}\s\/])[wW]\s|(?:^|[;}\s])e(?:\s|$)/.test(a));
+  if (prog === "sed") return sedMayWrite(args);
   if (prog === "find") return args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)$/.test(a));
   if (prog === "sort") return args.some((a) => /^-[A-Za-z]*o|^--output/.test(a));
   if (prog === "uniq") return args.filter((a) => !a.startsWith("-")).length > 1;
-  if (prog === "awk" || prog === "gawk" || prog === "mawk") return args.some((a) => /system\s*\(|print[f]?[^;}]*>|\|\s*"|getline/.test(a));
+  if (prog === "awk" || prog === "gawk" || prog === "mawk") return awkMayWrite(args);
   if (prog === "python" || prog === "python3") {
     const c = args.indexOf("-c");
     if (c < 0 || c !== args.findIndex((a) => a.startsWith("-"))) return true; // a script or a module: may write
@@ -302,6 +302,125 @@ function segmentMayWrite(words) {
   }
   if (prog === "set") return false;
   return !READ_ONLY_PROGRAMS.has(prog);
+}
+
+// rn-3420d9683a8e M4: sed and awk are read-only only when every option is a known-safe one and the script is judged safe;
+// anything else (-i, -f, an unknown flag, a script that does not parse) may write.
+const SED_SAFE_SHORT = new Set(["n", "E", "r", "u", "s", "z"]);
+const SED_SAFE_LONG = new Set(["--quiet", "--silent", "--regexp-extended", "--unbuffered", "--separate", "--null-data", "--posix", "--debug", "--sandbox"]);
+
+function sedMayWrite(args) {
+  const scripts = [];
+  const operands = [];
+  let opts = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!opts || a === "-" || !a.startsWith("-")) { operands.push(a); continue; }
+    if (a === "--") { opts = false; continue; }
+    if (a.startsWith("--")) {
+      if (a === "--expression") { if (i + 1 >= args.length) return true; scripts.push(args[++i]); continue; }
+      if (a.startsWith("--expression=")) { scripts.push(a.slice(13)); continue; }
+      if (SED_SAFE_LONG.has(a) || /^--line-length=\d+$/.test(a)) continue;
+      return true; // --in-place, --file, anything unknown
+    }
+    for (let j = 1; j < a.length; j++) {
+      const ch = a[j];
+      if (SED_SAFE_SHORT.has(ch)) continue;
+      if (ch === "e" || ch === "l") {
+        const rest = a.slice(j + 1);
+        const val = rest || args[++i];
+        if (val === undefined) return true;
+        if (ch === "e") scripts.push(val);
+        else if (!/^\d+$/.test(val)) return true;
+        break;
+      }
+      return true; // -i, -f, anything unknown
+    }
+  }
+  if (!scripts.length) {
+    if (!operands.length) return true;
+    scripts.push(operands[0]);
+  }
+  return scripts.some(sedScriptMayWrite);
+}
+
+/**
+ * True unless a sed script is only addresses plus commands that print, delete, move text between pattern and hold space,
+ * branch or quit, with `s` / `y` whose flags are g, p, i/I, m/M or a number. w/W/r/R/e, a/i/c, the s///w and s///e flags,
+ * and anything that does not parse may write (or cannot be told).
+ */
+function sedScriptMayWrite(script) {
+  const s = String(script ?? "");
+  const n = s.length;
+  let i = 0;
+  const spaces = () => { while (i < n && (s[i] === " " || s[i] === "\t")) i++; };
+  const digits = () => { while (i < n && /\d/.test(s[i])) i++; };
+  // Past a delimited part (i just after the opening delimiter); false when unterminated.
+  const delimited = (d) => {
+    while (i < n) {
+      if (s[i] === "\\") { i += 2; continue; }
+      if (s[i] === "\n") return false;
+      if (s[i++] === d) return true;
+    }
+    return false;
+  };
+  const address = () => {
+    if (/\d/.test(s[i])) { digits(); if (s[i] === "~") { i++; digits(); } return true; }
+    if (s[i] === "$") { i++; return true; }
+    let d = "";
+    if (s[i] === "/") { d = "/"; i++; } else if (s[i] === "\\" && i + 1 < n && s[i + 1] !== "\n") { d = s[i + 1]; i += 2; }
+    if (!d || !delimited(d)) return false;
+    while (i < n && /[IM]/.test(s[i])) i++;
+    return true;
+  };
+  while (i < n) {
+    while (i < n && /[\s;]/.test(s[i])) i++;
+    if (i >= n) break;
+    if (/[\d$/\\]/.test(s[i])) {
+      if (!address()) return true;
+      spaces();
+      if (s[i] === ",") {
+        i++;
+        spaces();
+        if (s[i] === "+" || s[i] === "~") { i++; digits(); } else if (!address()) return true;
+      }
+    }
+    spaces();
+    while (s[i] === "!") { i++; spaces(); }
+    const c = s[i++];
+    if (c === "{" || c === "}") continue;
+    if (c !== undefined && "pPdDnNhHgGxz=lFqQ".includes(c)) { spaces(); digits(); continue; }
+    if (c === "b" || c === "t" || c === "T" || c === ":") { while (i < n && s[i] !== ";" && s[i] !== "\n") i++; continue; }
+    if (c === "s" || c === "y") {
+      const d = s[i++];
+      if (!d || d === "\n" || d === "\\") return true;
+      if (!delimited(d) || !delimited(d)) return true;
+      if (c === "s") while (i < n && !/[\s;}]/.test(s[i])) if (!/[gpiImM\d]/.test(s[i++])) return true; // w, e: may write
+      continue;
+    }
+    return true; // w W r R e a i c v anything else
+  }
+  return false;
+}
+
+const AWK_SAFE_FLAGS = new Set(["-b", "-c", "-n", "-N", "-P", "-r", "-S", "-t", "--posix", "--traditional", "--sandbox", "--characters-as-bytes", "--non-decimal-data", "--use-lc-numeric", "--re-interval"]);
+// May write: system(), an output redirect, a pipe (print | cmd, cmd | getline), getline, gawk @load / @include.
+const AWK_WRITE_RE = /system\s*\(|print[f]?[^;}]*>|(?:^|[^|])\|(?!\|)|getline|@load|@include/;
+
+function awkMayWrite(args) {
+  let i = 0;
+  for (; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") { i++; break; }
+    if (!a.startsWith("-") || a === "-") break;
+    if (a === "-F" || a === "-v") { i++; continue; }
+    if (/^-[Fv]./.test(a) || /^--(?:field-separator|assign)=/.test(a)) continue;
+    if (AWK_SAFE_FLAGS.has(a)) continue;
+    return true; // -f, -i, -l, -o, -d, -p, -E, --include, anything unknown
+  }
+  const program = args[i];
+  if (program === undefined) return true;
+  return AWK_WRITE_RE.test(program);
 }
 
 const BRANCH_READ_FLAG_RE = /^(?:-a|-r|-v|-vv|--all|--remotes|--show-current|--sort=.*|--format=.*|--color(?:=.*)?|--no-color|--verbose|--no-abbrev|--abbrev=.*)$/;

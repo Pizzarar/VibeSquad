@@ -285,6 +285,60 @@ test("rn-3420d9683a8e H3: process substitution, `..` in a scratch redirect and a
   }
 });
 
+test("rn-3420d9683a8e M4: sed / awk are read-only only with known-safe options and scripts", () => {
+  for (const cmd of [
+    "sed 's/.*/rm foo/e' f",
+    "sed 'wout.txt' f",
+    "sed -n '1w out' f",
+    "sed 's/a/b/w out' f",
+    "sed 's/a/b/gw out' f",
+    "sed '1e touch x' f",
+    "sed -f script.sed f",
+    "sed --file=x.sed f",
+    "sed -ni 'p' f",
+    "sed -s -i.bak 's/a/b/' f",
+    "sed --in-place=.bak 's/a/b/' f",
+    "sed 's/a/b' f",
+    "sed -n '/x/{w out' f",
+    "sed '1a\\' f",
+    "sed",
+    "gawk -i inplace '{print}' f",
+    "awk -f script.awk f",
+    "awk --include=x '1' f",
+    "awk '{print | \"sh\"}' f",
+    "awk '{print | cmd}' f",
+    "awk '@load \"inplace\"; {print}' f",
+    "awk -o out.awk '1' f",
+    "awk -d '1' f",
+    "awk -p '1' f",
+    "awk '{system(\"rm x\")}' f",
+    "awk '{print > \"out\"}' f",
+    "awk",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "sed -n 1,40p server/x.mjs",
+    "sed -n '/window/p' f",
+    "sed -E 's/(a|b)/x/g' f",
+    "sed -n '1,40p;50q' f",
+    "sed 's|a/b|c|2' f",
+    "sed -e 's/a/b/' -e '/x/d' f",
+    "sed '$!N;P;D' f",
+    "sed -n '/^start/,/^end/{p}' f",
+    "sed -n '\\,x,p' f",
+    "sed -nE -e 's/w(x)/\\1/Ip' f",
+    "sed -n '0~4p;5,+2p' f",
+    "git log | sed 's/^/  /' | head",
+    "awk -F: '{print $1}' /etc/passwd",
+    "awk -v n=3 'NR<n' f",
+    "awk -vn=3 -F, 'a || b {print}' f",
+    "awk '{print $1}' file.txt",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
