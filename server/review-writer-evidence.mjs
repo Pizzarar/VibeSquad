@@ -80,8 +80,11 @@ async function sameRepoAsRuns(cwd, runs, git) {
 /**
  * Reflog subjects of a ref move that MADE a new commit on that ref, in the worktree that had it checked out. Fast-forwards,
  * resets, `branch: Created from`, pulls and rebases only point the ref at an existing commit (maybe a mainline one): never.
+ * rn-24ee81d973c6 M1: an automatic `git merge` ("merge <x>: Merge made by ...") never commits the run's unstaged edits to
+ * files the merge did not touch, so it is no proof the run committed its work: never an own commit. Any recovered commit with
+ * two or more parents (`commit (merge)`) is dropped too (readOwnReflog) and writerRunsByEvidence ignores a merge-flagged one.
  */
-const OWN_COMMIT_SUBJECT_RE = /^(?:commit(?: \((?:amend|initial|merge)\))?: |cherry-pick: |revert: |merge [^:]*: Merge made by )/;
+const OWN_COMMIT_SUBJECT_RE = /^(?:commit(?: \((?:amend|initial)\))?: |cherry-pick: |revert: )/;
 /** A commit made at a ref move has (to the second) the move's time; more apart = not made there (or a rewritten date). */
 const REFLOG_COMMIT_SKEW_MS = 60 * 1000;
 
@@ -97,7 +100,8 @@ async function readOwnReflog(cwd, ref, git) {
     const commitMs = /^\d+$/.test(ct) ? Number(ct) * 1000 : NaN;
     if (!moved || !Number.isFinite(commitMs) || !OWN_COMMIT_SUBJECT_RE.test(rest.join("\x1f"))) continue;
     if (Math.abs(Number(moved[1]) * 1000 - commitMs) > REFLOG_COMMIT_SKEW_MS) continue;
-    own.set(sha, { commitMs, merge: parents.trim().split(/\s+/).length > 1 });
+    if (parents.trim().split(/\s+/).length > 1) continue; // rn-24ee81d973c6 M1: a merge never proves the run's edits were committed
+    own.set(sha, { commitMs, merge: false });
   }
   return own;
 }

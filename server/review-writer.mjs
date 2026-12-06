@@ -558,6 +558,8 @@ export function writerRunsByEvidence(runs, evidence) {
     // idea-1782: a reflog own-commit entry (review-writer-evidence.mjs reflogOwnCommits) is only a run's own when it was made
     // in that run's worktree: `cwds` lists the run cwds whose HEAD reflog made it.
     if (Array.isArray(c.cwds) && !c.cwds.includes(clean(list[i]?.cwd))) return [];
+    // rn-24ee81d973c6 M1: a merge-flagged reflog entry never sets a run's last own commit (fail closed: the run stays a writer).
+    if (Array.isArray(c.cwds) && c.merge !== false) return [];
     return [c.authorMs, c.commitMs].filter((t) => Number.isFinite(t) && t >= w[0] && t <= w[1]);
   };
   // rn-3420d9683a8e H1: a scope with no own commit (an empty range, only merges) explains no run's work; judging by

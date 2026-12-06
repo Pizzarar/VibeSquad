@@ -1146,6 +1146,54 @@ test(
     assert.deepEqual(again.families, ["claude", "gemini"]);
   }),
 );
+test(
+  "rn-24ee81d973c6 M1: an automatic `git merge` in the branch reflog never sets a run's last own commit (its dirty edits stay counted)",
+  withUnitWorktree(async (ctx) => {
+    const { main, wt, home, runLog } = ctx;
+    // Gemini edits a.txt (never committed), then merges master (which touched only b.txt) and exits. The merge commit is made
+    // in its worktree on the branch ("merge master: Merge made by the 'ort' strategy."), but it never carried a.txt.
+    runLog("rn-gemini1", wt, T0 + MIN, T0 + 10 * MIN, [T0 + 2 * MIN]);
+    writeFileSync(join(wt, "a.txt"), "gemini edit\n");
+    commitFile(main, "b.txt", T0 + 6 * MIN);
+    git(wt, ["merge", "--no-ff", "--no-edit", "master"], T0 + 8 * MIN);
+    const mg = git(wt, ["rev-parse", "HEAD"]);
+    assert.match(git(wt, ["reflog", "-1", "--format=%gs", `refs/heads/${UNIT}`]), /^merge master: Merge made by /);
+    git(main, ["merge", "-q", "--no-ff", "--no-edit", UNIT], T0 + 15 * MIN); // main merged the branch: fork point = mg
+    // Claude later commits everything, sweeping Gemini's dirty a.txt into the reviewed range.
+    runLog("rn-claude1", wt, T0 + 20 * MIN, T0 + 30 * MIN, [T0 + 22 * MIN]);
+    writeFileSync(join(wt, "claude.txt"), "claude\n");
+    git(wt, ["add", "-A"]);
+    git(wt, ["commit", "-q", "-m", "c1"], T0 + 25 * MIN);
+    const agents = [{ ...CLAUDE, cwd: wt }, { ...GEMINI, cwd: wt, status: "closed" }];
+    const ev = await loadWriterEvidence({ cwd: wt, branch: UNIT, base: mg, runs: agents, home });
+    assert.ok(!ev.commits.some((c) => c.sha === mg), "an automatic merge is never recovered from the reflog");
+    const evidence = ({ branch, base, runs }) => loadWriterEvidence({ cwd: wt, branch, base, runs, home });
+    const got = await resolveWriterFamilies({ labels: { reviewRange: mg }, cwd: wt, agents, evidence });
+    assert.deepEqual(got.families, ["claude", "gemini"]);
+  }),
+);
+test(
+  "rn-24ee81d973c6 M1: a reflog line is recovered only with an own-commit subject AND one parent (each check alone holds)",
+  withUnitWorktree(async (ctx) => {
+    const { wt, home } = ctx;
+    const { w1, agents } = hubB4b3(ctx);
+    const realGit = async (cwd, args) => {
+      try { return git(cwd, args); } catch { return null; }
+    };
+    const ct = Number(git(wt, ["log", "-1", "--format=%ct", w1]));
+    const parent = git(wt, ["rev-parse", `${w1}^`]);
+    const load = (subject, parents) => {
+      const line = [w1, `refs/heads/${UNIT}@{${ct}}`, String(ct), parents, subject].join("\x1f");
+      const stub = async (cwd, args) => (args.includes("-g") ? line : realGit(cwd, args));
+      return loadWriterEvidence({ cwd: wt, branch: UNIT, base: w1, runs: agents, home, git: stub });
+    };
+    const has = (ev) => ev.commits.some((c) => c.sha === w1);
+    assert.ok(has(await load("commit: gemini.txt", parent)), "control: a one-parent `commit:` move is recovered");
+    assert.ok(!has(await load("merge master: Merge made by the 'ort' strategy.", parent)), "an automatic merge subject never is");
+    assert.ok(!has(await load("commit (merge): Merge branch 'master'", parent)), "a `commit (merge)` subject never is");
+    assert.ok(!has(await load("commit: gemini.txt", `${parent} ${parent}`)), "a two-parent commit never is");
+  }),
+);
 function runLogAfter({ wt, runLog }, ts) {
   runLog("rn-gemini1", wt, T0 + MIN, T0 + 10 * MIN, [T0 + 2 * MIN, T0 + 5 * MIN, ts]);
 }
@@ -1256,4 +1304,12 @@ test("idea-1782 reflog: own-commit entries (inScope:false + cwds) only set a run
   const stray = writerRunsByEvidence([CLAUDE, gem], { commits: [...base, commit("x", T0 + 90 * MIN, { inScope: false, cwds: [CWD] })], activity });
   assert.equal(stray.fallback, false);
   assert.equal(stray.unexplained, undefined);
+  // rn-24ee81d973c6 M1: a merge-flagged (or unflagged) own-commit entry never sets a last own commit: the run stays a writer.
+  for (const merge of [true, undefined]) {
+    const m = writerRunsByEvidence([CLAUDE, gem], { commits: [...base, { ...own, merge }], activity });
+    assert.deepEqual(ids(m), ["rn-claude1", "rn-gemini1"], String(merge));
+  }
+  // In-range merges are unchanged: an in-scope merge in a run's lifetime still makes it a writer.
+  const inRangeMerge = commit("m", T0 + 8 * MIN, { merge: true });
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits: [...base, inRangeMerge], activity })), ["rn-claude1", "rn-gemini1"]);
 });
