@@ -419,6 +419,28 @@ test("rn-80f82116e662 H2: a scratch redirect target must be fully literal; any e
   }
 });
 
+test("rn-80f82116e662 M1: python / python3 (and every other interpreter) may write; no code blocklist", () => {
+  for (const cmd of [
+    "python3 -c \"op = open; f = op('file.js', 'w'); print('evil', file=f)\"",
+    "python3 -c \"import importlib; importlib.import_module('o'+'s').popen('touch x')\"",
+    "python3 -c 'print(1+1)'",
+    "python -c 'print(1)'",
+    "node -e 'console.log(1)'",
+    "node --test test/a.test.mjs",
+    "npm test",
+    "npx tsc -p tsconfig.server.json --noEmit",
+    "perl -e 'print 1'",
+    "bash -c 'cat a'",
+    "sh -c 'cat a'",
+    "eval cat a",
+    "source x.sh",
+    ". x.sh",
+    "xargs cat < list.txt",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+});
+
 test("toolCallMayWrite: Claude + ACP tool calls; file tools aimed outside the run's cwd are not branch edits", () => {
   const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
