@@ -1129,12 +1129,12 @@ test(
 );
 
 test(
-  "Stage 9a2 (idea-570 L3): a cap with updatedAt = now still fails over; one with updatedAt 6h ago (past the 5h default TTL) does not",
+  "Stage 9a2 (idea-570 L3 / idea-1073): a cap without resetsAt (even 6h old) or with future resetsAt fails over; a passed resetsAt does not",
   withEnv(async ({ briefRoot }) => {
-    const spawnWith = async (updatedAt: string) => {
+    const spawnWith = async (entry: Record<string, any>) => {
       const h = harness(new Map(), {
         briefRoot,
-        cappedProviders: { capped: { claude: { reason: "cli cap", updatedAt } } },
+        cappedProviders: { capped: { claude: entry } },
       });
       try {
         return await h.beforeCreate({
@@ -1146,12 +1146,17 @@ test(
         h.stop?.();
       }
     };
-    const fresh = await spawnWith(new Date().toISOString());
-    assert.equal(fresh.config.provider, "antigravity-cli", "a just-written cap fails over");
-    assert.equal(fresh.labels?.profile, "Brainstorm - Gemini");
-    const stale = await spawnWith(new Date(Date.now() - 6 * 3600_000).toISOString());
-    assert.equal(stale.config.provider, "claude", "an expired cap is dropped: no failover");
-    assert.equal(stale.labels?.profile, "Brainstorm - Claude");
+    const now = Date.now();
+    const sixHoursAgo = new Date(now - 6 * 3600_000).toISOString();
+    const indefinite = await spawnWith({ reason: "cli cap", updatedAt: sixHoursAgo });
+    assert.equal(indefinite.config.provider, "antigravity-cli", "idea-1073: a cap without resetsAt never lapses");
+    assert.equal(indefinite.labels?.profile, "Brainstorm - Gemini");
+    const activeReset = await spawnWith({ reason: "breaker cap", updatedAt: sixHoursAgo, resetsAt: new Date(now + 3600_000).toISOString() });
+    assert.equal(activeReset.config.provider, "antigravity-cli", "a cap with future resetsAt fails over");
+    assert.equal(activeReset.labels?.profile, "Brainstorm - Gemini");
+    const expiredReset = await spawnWith({ reason: "breaker cap", updatedAt: new Date(now).toISOString(), resetsAt: new Date(now - 60_000).toISOString() });
+    assert.equal(expiredReset.config.provider, "claude", "a cap past resetsAt is dropped: no failover");
+    assert.equal(expiredReset.labels?.profile, "Brainstorm - Claude");
   }),
 );
 
