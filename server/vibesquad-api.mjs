@@ -739,8 +739,10 @@ function handleTeams(req, res, rootDir, opts = {}) {
         const backend = opts.backend ?? sharedRunnerBackend();
         createCrunchToggle({
           rootDir,
+          baseHome: opts.baseHome,
           listAgents: () => backend.listAgents(),
           send: (id, text, o) => backend.sendAgentPrompt(id, text, o),
+          ...opts.crunchToggle,
         })
           .onTeamsSave(result.prevTeams, result.body.teams)
           .catch((e) => console.warn(`[vibesquad] crunch-toggle: ${e?.message ?? e}`));
