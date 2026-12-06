@@ -439,6 +439,43 @@ test(
 );
 
 test(
+  "rn-3420d9683a8e H2: a Review cwd in another repo than every candidate run's, or a run cwd gone -> null (every run counts); a linked worktree is fine",
+  withRepo(async ({ dir, repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "a.txt", T0 + 5 * MIN);
+    // A look-alike repo with the same branch name and its own (forged) history.
+    const fake = join(dir, "fake", "worktrees", UNIT);
+    mkdirSync(fake, { recursive: true });
+    git(fake, ["init", "-q"]);
+    commitFile(fake, "root.txt", T0 - 60 * MIN);
+    git(fake, ["checkout", "-q", "-b", UNIT]);
+    commitFile(fake, "forged.txt", T0 + 30 * MIN);
+    const runs = [{ id: "rn-claude1", cwd: repo }, { id: "rn-gemini1", cwd: repo }];
+    assert.equal(await loadWriterEvidence({ cwd: fake, branch: UNIT, runs }), null);
+    // One existing run cwd elsewhere is enough to refuse, even if another matches.
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [{ id: "rn-claude1", cwd: repo }, { id: "rn-gemini1", cwd: fake }] }), null);
+    // A run cwd that is not a git repo at all: cannot tell -> null.
+    const plain = join(dir, "plain");
+    mkdirSync(plain);
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [{ id: "rn-claude1", cwd: plain }] }), null);
+    // A run cwd gone from disk (or none): cannot tell -> null, even beside a matching one (a run planted in a look-alike
+    // repo must not stand in for real runs whose worktree was swept).
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [{ id: "rn-claude1", cwd: join(dir, "gone") }] }), null);
+    assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [{ id: "rn-claude1", cwd: repo }, { id: "rn-gemini1" }] }), null);
+    assert.equal(await loadWriterEvidence({ cwd: fake, branch: UNIT, runs: [{ id: "rn-claude1", cwd: join(dir, "gone") }, { id: "rn-x1", cwd: fake }] }), null);
+    // Same repo: the main checkout and a linked worktree share one common dir.
+    const linked = join(dir, "wt2", "worktrees", "other-unit");
+    git(repo, ["worktree", "add", "-q", "-b", "other-unit", linked, "master"]);
+    const ev = await loadWriterEvidence({ cwd: linked, branch: UNIT, runs: [{ id: "rn-claude1", cwd: repo }, { id: "rn-gemini1", cwd: linked }] });
+    assert.ok(ev);
+    assert.equal(ev.commits.length, 1);
+    const sub = join(repo, "sub");
+    mkdirSync(sub);
+    assert.ok(await loadWriterEvidence({ cwd: sub, branch: UNIT, runs: [{ id: "rn-claude1", cwd: repo }] }));
+  }),
+);
+
+test(
   "loadWriterEvidence: run activity from runner logs (agents, then agents-archive); missing or bad ids -> null",
   withRepo(async ({ dir, repo }) => {
     git(repo, ["checkout", "-q", "-b", UNIT]);
@@ -449,7 +486,7 @@ test(
     const log = (cwd, ts) => [{ ts, type: "created", cwd }, { ts: ts + 1000, type: "tool", phase: "call", name: "Edit", input: { file_path: `${cwd}/a.txt` } }, { ts: ts + 2000, type: "turn_done" }].map((l) => JSON.stringify(l)).join("\n");
     writeFileSync(join(home, "agents", "rn-live1.jsonl"), log(repo, T0));
     writeFileSync(join(home, "agents-archive", "rn-old1.jsonl"), log(repo, T0 + MIN));
-    const runs = [{ id: "rn-live1" }, { id: "rn-old1" }, { id: "rn-gone1" }, { id: "../etc/passwd" }, { id: "rn-live1" }];
+    const runs = [{ id: "rn-live1", cwd: repo }, { id: "rn-old1", cwd: repo }, { id: "rn-gone1", cwd: repo }, { id: "../etc/passwd", cwd: repo }, { id: "rn-live1", cwd: repo }];
     const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home });
     assert.deepEqual(ev.activity["rn-live1"], { startMs: T0, endMs: T0 + 2000, writeMs: [T0 + 1000] });
     assert.deepEqual(ev.activity["rn-old1"], { startMs: T0 + MIN, endMs: T0 + MIN + 2000, writeMs: [T0 + MIN + 1000] });

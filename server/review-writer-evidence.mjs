@@ -36,6 +36,41 @@ export async function readRunActivity(id, { home = runnerHome() } = {}) {
   return null;
 }
 
+/** The real path of a dir's git common dir (shared by every linked worktree of one repo); "" when not a git repo. */
+async function gitCommonDir(dir, git) {
+  const out = String((await git(dir, ["rev-parse", "--git-common-dir"])) ?? "").trim();
+  if (!out) return "";
+  try {
+    return fs.realpathSync(path.resolve(dir, out));
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * True when every candidate run's cwd is on disk and in the same repo (git common dir) as `cwd`. A run with no cwd, a gone
+ * cwd (a swept worktree) or one in no git repo = false (cannot tell): otherwise a run planted in a look-alike repo could
+ * stand in for real runs whose worktree is gone.
+ */
+async function sameRepoAsRuns(cwd, runs, git) {
+  const want = await gitCommonDir(cwd, git);
+  if (!want) return false;
+  const seen = new Map();
+  for (const a of runs) {
+    const raw = typeof a?.cwd === "string" ? a.cwd.trim() : "";
+    if (!raw || !path.isAbsolute(raw)) return false;
+    const dir = path.resolve(raw);
+    try {
+      if (!fs.statSync(dir).isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    if (!seen.has(dir)) seen.set(dir, await gitCommonDir(dir, git));
+    if (seen.get(dir) !== want) return false;
+  }
+  return true;
+}
+
 /**
  * Evidence for one branch: { commits, activity, range } or null.
  *   commits: the branch's own line fork-point..tip (--first-parent) as { sha, authorMs, commitMs, merge, inScope }; inScope =
@@ -55,6 +90,10 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   } catch {
     return null;
   }
+  // rn-3420d9683a8e H2: the commits must come from the repo the candidate runs worked in. A Review cwd in some other repo
+  // (a look-alike with the same branch name) would let the caller hand in its own history. Every candidate run's cwd must be on
+  // disk must share the Review cwd's git common dir (a linked worktree of the same repo does).
+  if (runs.length && !(await sameRepoAsRuns(cwd, runs, git))) return null;
   const revParse = async (ref) => {
     const out = await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
     const sha = String(out ?? "").trim();
