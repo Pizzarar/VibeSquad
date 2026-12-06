@@ -12,6 +12,7 @@ import test from "node:test";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
+  COMMIT_SLACK_BEFORE_MS,
   resolveWriterFamilies,
   reviewRangeBaseOf,
   runActivityFromLog,
@@ -1330,6 +1331,17 @@ test("idea-1782 reflog: own-commit entries (inScope:false + cwds) only set a run
   for (const merge of [true, undefined]) {
     const m = writerRunsByEvidence([CLAUDE, gem], { commits: [...base, { ...own, merge }], activity });
     assert.deepEqual(ids(m), ["rn-claude1", "rn-gemini1"], String(merge));
+  }
+  // rn-24ee81d973c6 L3: a reflog entry must fall inside the run's own [start, end]: no slack either side. In-range commits keep it.
+  // (The before-start side cannot hide a write: every may-write call is at or after start. The after-end side is the one pinned.)
+  const gEnd = T0 + 10 * MIN;
+  for (const t of [gEnd + COMMIT_SLACK_AFTER_MS - 1000, gEnd + 1, T0 - COMMIT_SLACK_BEFORE_MS + 500, T0 - 1]) {
+    const m = writerRunsByEvidence([CLAUDE, gem], { commits: [...base, { ...own, authorMs: t, commitMs: t }], activity });
+    assert.deepEqual(ids(m), ["rn-claude1", "rn-gemini1"], `reflog entry at ${t - T0} ms`);
+  }
+  for (const t of [T0 + 3 * MIN, gEnd]) {
+    const m = writerRunsByEvidence([CLAUDE, gem], { commits: [...base, { ...own, authorMs: t, commitMs: t }], activity });
+    assert.deepEqual(ids(m), ["rn-claude1"], `reflog entry at ${t - T0} ms is inside [start, end]`);
   }
   // In-range merges are unchanged: an in-scope merge in a run's lifetime still makes it a writer.
   const inRangeMerge = commit("m", T0 + 8 * MIN, { merge: true });

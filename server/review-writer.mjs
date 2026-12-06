@@ -549,7 +549,7 @@ export function writerRunsByEvidence(runs, evidence) {
     const start = act?.startMs ?? isoMs(a.createdAt);
     const end = act?.endMs ?? Math.max(isoMs(a.updatedAt) || -Infinity, isoMs(a.lastActivityAt) || -Infinity);
     if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
-    return [start - COMMIT_SLACK_BEFORE_MS, end + COMMIT_SLACK_AFTER_MS];
+    return [start - COMMIT_SLACK_BEFORE_MS, end + COMMIT_SLACK_AFTER_MS, start, end];
   });
   // Times of a commit that fall inside run i's lifetime ([] = not this run's commit).
   const hits = (c, i) => {
@@ -560,7 +560,10 @@ export function writerRunsByEvidence(runs, evidence) {
     if (Array.isArray(c.cwds) && !c.cwds.includes(clean(list[i]?.cwd))) return [];
     // rn-24ee81d973c6 M1: a merge-flagged reflog entry never sets a run's last own commit (fail closed: the run stays a writer).
     if (Array.isArray(c.cwds) && c.merge !== false) return [];
-    return [c.authorMs, c.commitMs].filter((t) => Number.isFinite(t) && t >= w[0] && t <= w[1]);
+    // rn-24ee81d973c6 L3: a reflog entry's time is the commit made in that worktree: it must fall inside the run's own
+    // [start, end], no slack (a commit 9 s after a run ended is another run's). In-range commits keep the slack.
+    const [lo, hi] = Array.isArray(c.cwds) ? [w[2], w[3]] : [w[0], w[1]];
+    return [c.authorMs, c.commitMs].filter((t) => Number.isFinite(t) && t >= lo && t <= hi);
   };
   // rn-3420d9683a8e H1: a scope with no own commit (an empty range, only merges) explains no run's work; judging by
   // may-write calls alone would drop the run that committed the work and keep one that only ran `npm test`.
