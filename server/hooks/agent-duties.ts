@@ -87,6 +87,7 @@ import {
   WRITER_FAMILY_ENV,
   WRITER_FAMILY_LABEL,
   familyResetIso,
+  familyCapDetail,
   formatReviewWaits,
   parseWriterFamilies,
   resolveWriterFamilies,
@@ -2511,16 +2512,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (waits) {
               const capMap = readCappedProviderMap();
               const resets: Record<string, string> = {};
-              for (const f of waits.waitingOn ?? []) resets[f] = familyResetIso(f, { usageList, capMap });
-              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned });
+              const details: Record<string, string> = {};
+              for (const f of waits.waitingOn ?? []) {
+                resets[f] = familyResetIso(f, { usageList, capMap });
+                details[f] = familyCapDetail(f, { usageList, capMap });
+              }
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned, details });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
+              // idea-1660: say why (quota window vs manual cap vs cli cap), not just "hard-capped".
+              const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true, cappedProviders: readCappedProviderMap() });
+              const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}${(capQ as any).capDetail ? ` (${(capQ as any).capDetail})` : ""}; ` : "";
               throw Object.assign(
                 new Error(
-                  `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                  `refused ${requestedProfileName} spawn: pinned provider "${fam}" is hard-capped (${capWhy}review pins never failover across provider families; wait for ${fam} quota or unpin)`,
                 ),
                 { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
               );
@@ -2607,12 +2615,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
+              cappedProviders: readCappedProviderMap(),
             });
             if (q.overQuota) {
               const fam = normalizeProviderFamily(matchedProfile.provider) || matchedProfile.provider;
               throw Object.assign(
                 new Error(
-                  `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
+                  `refused ${matchedProfile.name} spawn: pinned provider "${fam}" is hard-capped (${q.reason}${(q as any).capDetail ? ` (${(q as any).capDetail})` : ""}; review pins never failover across provider families; wait for ${fam} quota or unpin)`,
                 ),
                 { spawnRefused: true, code: "PINNED_REVIEW_CAPPED" },
               );
@@ -2678,8 +2687,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               : [];
             const capMap = readCappedProviderMap();
             const resets: Record<string, string> = {};
-            for (const f of waitingOn) resets[f] = familyResetIso(f, { usageList, capMap });
-            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name });
+            const details: Record<string, string> = {};
+            for (const f of waitingOn) {
+              resets[f] = familyResetIso(f, { usageList, capMap });
+              details[f] = familyCapDetail(f, { usageList, capMap });
+            }
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name, details });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${waitingOn.join("+") || "none"}` : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
