@@ -140,7 +140,7 @@ test('turn_ended: a worker with a job gets a digest agent (autoArchive), never d
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
     const digest = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id), 8000, 'digest agent');
     assert.equal(digest.labels.role, 'worker');
-    assert.equal(digest.labels.profile, 'Pre-check - Flash');
+    assert.equal(digest.labels.profile, 'Pre-check');
     assert.equal(digest.provider, 'antigravity-cli');
     assert.ok((await inputs(b, digest.id)).some((t) => t.includes(`--ref ${w.id}`)), 'digest prompt names the worker');
     // the digest's own turn end must not spawn another digest
