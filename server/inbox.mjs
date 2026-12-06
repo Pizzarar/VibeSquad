@@ -20,6 +20,11 @@ export const INBOX_LANES = ["main-game", "ui-lab", "plugins", "vibesquad", "site
 /** Valid card lifecycle statuses (a card may also be "accepted" or "rejected" by a triager). */
 export const INBOX_STATUSES = ["parked", "handed-off", "archived", "accepted", "rejected"];
 
+/** An open card: no status yet, parked, or accepted (the `status: "open"` filter of the list view). */
+export function isOpenInboxCard(c) {
+  return !c?.status || c.status === "parked" || c.status === "accepted";
+}
+
 const STOPWORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could",
   "do", "does", "for", "from", "get", "got", "had", "has", "have", "how",
@@ -453,7 +458,7 @@ export function listInboxCards(filter = {}, rootDir = REPO_ROOT) {
 
   return cards.filter((c) => {
     if (status === "open") {
-      if (c.status && c.status !== "parked" && c.status !== "accepted") return false;
+      if (!isOpenInboxCard(c)) return false;
     } else if (status && status !== "all" && c.status !== status) return false;
     if (laneId && laneId !== "all" && String(c.laneId).toLowerCase() !== String(laneId).toLowerCase()) return false;
     if (teamId && teamId !== "all" && !matchesTeamFilter(c, teamId, teams)) return false;

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BOOT_CONTEXT_BUDGET } from "./boot-roster.mjs";
-import { readInboxCards } from "./inbox.mjs";
+import { isOpenInboxCard, readInboxCards } from "./inbox.mjs";
 import { ideaWords, isFreshPinBrief, openIdeaOfBrief } from "./pin-ideas.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 
@@ -53,7 +53,8 @@ export function shouldFirstBuddyScan({ reason = "", agentId = "", liveForBoot = 
     (Array.isArray(liveForBoot) &&
       liveForBoot.some((a) => {
         const l = (a?.agent ?? a)?.labels ?? {};
-        return l.role === "former-brainstorm" && same(l.lane, laneId) && same(l.team, teamId);
+        // Any Buddy of the lane (live or former) means this is not the first: a closed Buddy whose reopen failed is still "brainstorm".
+        return (l.role === "former-brainstorm" || l.role === "brainstorm") && same(l.lane, laneId) && same(l.team, teamId) && (a?.agent ?? a)?.id !== agentId;
       }));
   return isFirstBuddyBoot({ summaryContent, hasFormerBuddy, isHub });
 }
@@ -62,7 +63,7 @@ export function shouldFirstBuddyScan({ reason = "", agentId = "", liveForBoot = 
  * Bounded, read-only, no-network lane scan for a fresh lane's first Buddy. Returns "" when nothing useful is found.
  * `inboxCards` / `baseHome` let callers and tests inject the inbox. Never throws.
  */
-export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, creator = "", budget = FIRST_SCAN_BUDGET, inboxCards, baseHome, runGit = git } = {}) {
+export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, teamId = "", creator = "", budget = FIRST_SCAN_BUDGET, inboxCards, baseHome, runGit = git } = {}) {
   try {
     const idea = openIdeaOfBrief(summaryContent);
     const words = [...new Set(ideaWords(idea))].filter((w) => w.length >= 3).slice(0, 8);
@@ -81,7 +82,13 @@ export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, crea
       cards = inboxCards ?? readInboxCards(baseHome);
     } catch {}
     const open = (Array.isArray(cards) ? cards : [])
-      .filter((c) => c && String(c.laneId ?? "").toLowerCase() === String(laneId).toLowerCase() && !/^(done|dismissed|removed|merged)$/i.test(String(c.status ?? "")))
+      .filter(
+        (c) =>
+          c &&
+          isOpenInboxCard(c) &&
+          String(c.laneId ?? "").toLowerCase() === String(laneId).toLowerCase() &&
+          (!c.teamId || !teamId || String(c.teamId).toLowerCase() === String(teamId).toLowerCase()),
+      )
       .slice(0, MAX_CARDS)
       .map((c) => `- ${c.id ?? "?"}: ${clip(c.title ?? c.text ?? "", 140)}`);
     if (open.length) parts.push(`Open inbox cards for this lane:\n${open.join("\n")}`);
@@ -95,6 +102,7 @@ export function buildFirstBuddyScan({ summaryContent, laneId, cwd, rootDir, crea
       if (commits.length) parts.push(`Recent commits on the same words:\n${commits.map((c) => `- ${clip(c, 140)}`).join("\n")}`);
     }
 
+    if (!idea && parts.length <= 1) return ""; // nothing to ground on: no scan, no 3-unit tail
     const head = "Lane scan (read-only, built at boot; no network):";
     let out = defangPromptFences([head, ...parts].join("\n\n"));
     if (out.length > budget) out = `${out.slice(0, Math.max(0, budget - 40))}\n[...scan truncated to budget]`;

@@ -26,6 +26,7 @@ export interface InboxCard {
 export const INBOX_SCOPES: InboxScope[];
 export const INBOX_LANES: string[];
 export const INBOX_STATUSES: InboxStatus[];
+export function isOpenInboxCard(card: { status?: string } | null | undefined): boolean;
 export function significantTokenOverlap(textA: string, textB: string): { shared: number; jaccard: number };
 
 export function getInboxPath(baseHome?: string): string;

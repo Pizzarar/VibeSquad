@@ -49,9 +49,9 @@ test("scan includes request, SPEC/TASKS, inbox cards, paths and commits; missing
     writeFileSync(join(dir, "docs", "lanes", "pay", "SPEC.md"), "# Pay spec\n");
     writeFileSync(join(dir, "docs", "lanes", "pay", "TASKS.json"), '{"units":[]}');
     const cards = [
-      { id: "idea-1", laneId: "pay", title: "Retry card", status: "open" },
+      { id: "idea-1", laneId: "pay", title: "Retry card", status: "parked" },
       { id: "idea-2", laneId: "other", title: "Nope" },
-      { id: "idea-3", laneId: "pay", title: "Gone", status: "done" },
+      { id: "idea-3", laneId: "pay", title: "Gone", status: "archived" },
     ];
     const full = buildFirstBuddyScan({ summaryContent: fresh, laneId: "pay", cwd: dir, inboxCards: cards, creator: "owner" });
     assert.match(full, /Pay spec/);
@@ -62,6 +62,23 @@ test("scan includes request, SPEC/TASKS, inbox cards, paths and commits; missing
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("scan inbox filter uses real statuses and the Squad", () => {
+  const mk = (id, status, extra = {}) => ({ id, laneId: "pay", title: `T${id}`, ...(status ? { status } : {}), ...extra });
+  const cards = [
+    mk("a1", undefined), mk("a2", "parked"), mk("a3", "accepted"),
+    mk("b1", "archived"), mk("b2", "handed-off"), mk("b3", "rejected"),
+    mk("c1", "parked", { teamId: "other-squad" }), mk("c2", "parked", { teamId: "mine" }),
+  ];
+  const out = buildFirstBuddyScan({ summaryContent: fresh, laneId: "pay", teamId: "mine", cwd: ".", inboxCards: cards, runGit: () => "" });
+  for (const id of ["a1", "a2", "a3", "c2"]) assert.match(out, new RegExp(`- ${id}:`));
+  for (const id of ["b1", "b2", "b3", "c1"]) assert.doesNotMatch(out, new RegExp(`- ${id}:`));
+});
+
+test("scan is empty when there is no idea and nothing else to ground on", () => {
+  const empty = newPinBrief("pay", "Pay", "");
+  assert.equal(buildFirstBuddyScan({ summaryContent: empty, laneId: "pay", cwd: ".", inboxCards: [], runGit: () => "" }), "");
 });
 
 test("scan lists recent commits that match the request words (injected git runner)", () => {
@@ -110,6 +127,9 @@ test("shouldFirstBuddyScan gate", () => {
   const former = (lane, team) => ({ agent: { labels: { role: "former-brainstorm", lane, team } } });
   assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: [former("pay", "t")] }), false);
   assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: [former("other", "t"), former("pay", "x")] }), true);
+  const closed = { id: "closed-1", labels: { role: "brainstorm", lane: "pay", team: "t" } };
+  assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: [closed] }), false, "failed-reopen replacement: old Buddy still role brainstorm");
+  assert.equal(shouldFirstBuddyScan({ ...base, liveForBoot: [{ id: "start-brainstorm", labels: closed.labels }] }), true);
   assert.equal(shouldFirstBuddyScan({ ...base, reason: "auto-token" }), false);
   assert.equal(shouldFirstBuddyScan({ ...base, agentId: "agent-9" }), false);
   assert.equal(shouldFirstBuddyScan({ ...base, isHub: true }), false);
@@ -148,7 +168,7 @@ async function bootPrompt(brief, { agents = [], reason = "start-brainstorm" } = 
   };
   try {
     await performBrainstormRestart(
-      { reason, mode: "quick-start", teamId: "vibesquad", laneId: "pay", laneName: "Pay", agentClient, profilesPath: env.profilesPath, vsHome: env.vsHome, agents },
+      { reason, agentId: "start-brainstorm", mode: "quick-start", teamId: "vibesquad", laneId: "pay", laneName: "Pay", agentClient, profilesPath: env.profilesPath, vsHome: env.vsHome, agents },
       env.dir,
     ).catch(() => {});
   } finally {
@@ -169,6 +189,10 @@ test("boot call site: fresh pin brief gets scan + 3-unit tail; former Buddy / au
   assert.ok(withFormer);
   assert.doesNotMatch(withFormer, /Lane scan/);
   assert.doesNotMatch(withFormer, /3 proposed units/);
+  const auto = await bootPrompt(fresh, { reason: "auto-token" });
+  assert.ok(auto);
+  assert.doesNotMatch(auto, /Lane scan/);
+  assert.doesNotMatch(auto, /3 proposed units/);
   const decided = await bootPrompt(fresh.replace("## Decided\n- (none recorded yet)", "## Decided\n- Use stripe"));
   assert.ok(decided);
   assert.doesNotMatch(decided, /Lane scan/);

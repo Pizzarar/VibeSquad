@@ -989,7 +989,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     // idea-1591: the first Buddy of a fresh pin lane gets a bounded lane scan + a 3-unit opening. Hub lanes, restarts and
     // briefs with any recorded decision keep the plain boot.
     const firstScan = shouldFirstBuddyScan({ reason, agentId, liveForBoot, teamId, laneId, isHub: isBootHub, summaryContent: summary.content })
-      ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, cwd, rootDir, baseHome: body.vsHome })
+      ? buildFirstBuddyScan({ summaryContent: summary.content, laneId, teamId, cwd, rootDir, baseHome: body.vsHome })
       : "";
     const initialPrompt = buildBrainstormInitialPrompt({
       firstScan,
