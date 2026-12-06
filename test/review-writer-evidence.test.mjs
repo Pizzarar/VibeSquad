@@ -781,6 +781,22 @@ test(
 );
 
 test(
+  "rn-80f82116e662 L1: a failed or empty `rev-list --count` is no fork point (never Number(\"\") = 0)",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT]);
+    commitFile(repo, "a.txt", T0 + 5 * MIN);
+    const realGit = async (cwd, args) => {
+      try { return git(cwd, args); } catch { return null; }
+    };
+    for (const bad of ["", "  \n", null, "abc", "-1", "1e3"]) {
+      const stub = async (cwd, args) => (args[0] === "rev-list" && args[1] === "--count" ? bad : realGit(cwd, args));
+      assert.equal(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [], git: stub }), null, JSON.stringify(bad));
+    }
+    assert.ok(await loadWriterEvidence({ cwd: repo, branch: UNIT, runs: [], git: realGit }));
+  }),
+);
+
+test(
   "end to end: a Gemini run that only read the branch drops out; Claude's commit keeps Claude (temp repo + runner logs)",
   withRepo(async ({ dir, repo }) => {
     git(repo, ["checkout", "-q", "-b", UNIT]);

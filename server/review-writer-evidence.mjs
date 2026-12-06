@@ -119,8 +119,11 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
     // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
     if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;
-    const n = Number(String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim());
-    if (Number.isFinite(n) && n < forkCount) {
+    // rn-80f82116e662 L1: a failed or odd count (null, "", "abc") is no count: Number("") = 0 would win the fork point.
+    const raw = String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim();
+    if (!/^\d+$/.test(raw)) continue;
+    const n = Number(raw);
+    if (n < forkCount) {
       fork = mb;
       forkCount = n;
     }
