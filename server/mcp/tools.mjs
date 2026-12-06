@@ -16,6 +16,7 @@ import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.
 import { planPathInText } from "../plan-log.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
+import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
@@ -581,6 +582,21 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // R2: every spawn names its model (not only arm picks); the spawn hook re-syncs it to the final model after failover /
   // the stakes ladder, or drops it when the provider's own default runs.
   if (model) labels[MODEL_LABEL] = model;
+  // EXP14 (@per idea-1518): an Opus/Sonnet WORKER spawn alternates per lane between the vs.ctx=120 (today's ladder) and
+  // vs.ctx=160 worker context arms (exp14-ctx.mjs); the worker guard reads vs.ctx back at runtime. Only this tool writes the
+  // stamps: a caller's valid vs.ctx is kept as an override (vs.ctx-reason=override, never counted); leads, other models and
+  // a failed agent-list read get none. ctx.exp14 === false turns it off (tests / kill switch).
+  const askedCtx = labels[CTX_LABEL];
+  delete labels[CTX_LABEL];
+  delete labels[CTX_REASON_LABEL];
+  const ctxArm = await decideCtx({
+    asLead, role, model, labels: { [CTX_LABEL]: askedCtx }, lane: labels.lane, team: labels.team, enabled: ctx.exp14 !== false,
+    listAgents: async () => entriesOf(await ctx.withBackend({ lane: labels.lane }, (b) => (b.fetchAgents ?? b.listAgents).call(b, { filter: { includeArchived: true } }))).map((e) => e?.agent ?? e),
+  });
+  if (ctxArm?.ctx) {
+    labels[CTX_LABEL] = ctxArm.ctx;
+    labels[CTX_REASON_LABEL] = ctxArm.reason;
+  }
   const spawnCwd = clean(args.cwd) || ctx.cwd;
   const allowMainCheckout = hasMainCheckoutOptOut(labels, ctx.env);
   const writerTarget = profileName || profile?.roleKey || profile?.name || labels.profile || "";
@@ -670,6 +686,17 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : prompt,
     // are not alternation data (countArms reads vs.arm only). refs = the new agent, so the metric joins its outcome.
     const metric = `implementer-arm: ${profileName} -> ${ab.role ? `${shown}@${actualProvider}` : shown} arm=${ab.arm ?? "none"} reason=${ab.reason} model=${actualModel || "?"} lane=${labels.lane ?? ""}${counts}`;
     try { await ctx.writeLog({ type: "metric", text: metric, ...(result.id ? { refs: [result.id] } : {}) }); } catch { /* metrics are best effort: never fail the spawn */ }
+  }
+  if (ctxArm) {
+    // The hook failed over off Opus/Sonnet (or dropped vs.model): the guard ignores vs.ctx there (ctxOfAgent), so report
+    // no arm (ctx=none reason=failover) and name only the model that runs, never the pre-hook pick.
+    const lost = Boolean(ctxArm.ctx) && !isCtxModel(actualModel);
+    const arm = lost ? null : ctxArm.ctx;
+    const why = lost ? "failover" : ctxArm.reason;
+    result.ctx = { arm, reason: why, counts: ctxArm.counts };
+    const counts = ctxArm.counts ? ` counts=${Object.entries(ctxArm.counts).map(([k, v]) => `${k}:${v}`).join(",")}` : "";
+    const metric = `worker-ctx-arm: ctx=${arm ?? "none"} reason=${why} model=${actualModel || "?"} lane=${labels.lane ?? ""}${counts}`;
+    try { await ctx.writeLog({ type: "metric", text: metric, ...(result.id ? { refs: [result.id] } : {}) }); } catch { /* best effort: never fail the spawn */ }
   }
   if (asLead && clean(ctx.identity.role).toLowerCase() === "brainstorm") await logPlanHandoff(ctx, prompt, "spawn"); // a hub lead spawning another lane's lead is not a Buddy handoff
   const partnerName = !asLead && !args._duetPartner ? ART_DUET[labels.profile] : undefined;
