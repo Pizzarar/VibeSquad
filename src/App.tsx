@@ -2071,10 +2071,12 @@ export function App() {
       {modal === "new-squad" && (
         <NewSquadModal
           onClose={() => setModal(null)}
-          onCreated={(newTeamId) => {
-            setModal(null);
-            onTeam(newTeamId);
-          }}
+          onCreated={(newTeamId, pin) =>
+            handleNewSquadCreated(newTeamId, pin, {
+              closeModal: () => setModal(null),
+              selectTeam: onTeam,
+            })
+          }
         />
       )}
       <CommandPaletteHost members={members} archived={archivedMembers} views={views} onAgent={onPaletteAgent} onTeam={onTeam} actions={paletteActions} />
@@ -2395,4 +2397,23 @@ export function App() {
       {overlays}
     </div>
   );
+}
+
+export function handleNewSquadCreated(
+  newTeamId: string,
+  pin: Pin | null,
+  deps: {
+    closeModal: () => void;
+    selectTeam: (id: string) => void;
+    spinUp?: (pin: Pin, profile?: string) => Promise<unknown>;
+    toast?: (msg: string) => void;
+  },
+): void {
+  deps.closeModal();
+  deps.selectTeam(newTeamId);
+  if (pin) {
+    void (deps.spinUp ?? spinUpPin)(pin, pin.lane.lastProfile).catch((err) => {
+      (deps.toast ?? showPinToast)(`${pin.lane.name} created, but its Buddy did not start: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
 }
