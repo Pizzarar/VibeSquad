@@ -1,6 +1,7 @@
 // @desk D4 (docs/PLAN_DESK_DECISION_DESK.md): unit tests for BoringDecisionDesk helpers,
 // URL state (?view=decisions), BoringAde default landing + sidebar entry + popstate wiring,
 // and WCAG contrast of Decision Desk tokens.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
