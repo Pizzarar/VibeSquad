@@ -18,6 +18,8 @@ import {
   patchLane,
   resolvePin,
   runSpinOffOnce,
+  beginSpinOffStart,
+  endSpinOffStart,
   slugLaneId,
   uniqueLaneId,
   type Pin,
