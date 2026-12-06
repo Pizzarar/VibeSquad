@@ -187,6 +187,23 @@ test("UX Reviewer is not an H/M/L code reviewer: digest 'done' is not rewritten 
   assert.equal(g.exitCode ?? g.code, GATE_EXIT.notReviewer);
 });
 
+test("idea-1798: the gate accepts a claude-cross reviewer's verdict like any reviewer's (no family check in the gate)", () => {
+  const tip = "ed4da6e6aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const cross = {
+    id: "rn-rev-cross",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Review · unit",
+    labels: { role: "worker", profile: "Review", "vs.claude-cross": "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=unit tip=ed4da6e6" },
+  };
+  assert.equal(isReviewerAgent(cross), true);
+  assert.equal(evaluateVerdictGate({ agent: cross, lastMessage: "PASS 0/0/0 ed4da6e6", tip, branch: "unit" }).code, GATE_EXIT.pass);
+  assert.equal(evaluateVerdictGate({ agent: cross, lastMessage: "FAIL 1/0/0 ed4da6e6", tip, branch: "unit" }).code, GATE_EXIT.fail);
+  assert.equal(evaluateVerdictGate({ agent: cross, lastMessage: "PASS 0/0/0 1234567", tip, branch: "unit" }).code, GATE_EXIT.staleHash);
+  // Known limit: the gate has no writer evidence, so it would accept a same-model verdict too; the spawn hook is the only
+  // family guard (server/hooks/agent-duties.ts final invariant + claudeCrossVerdict).
+});
+
 test("idea-1200: profile and role label decide before the title; the title is only a fallback", () => {
   const tip = "ed4da6e6aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   // Repro (Per4 rn-7a04150cd996 / rn-52607d95dc8a): a Review profile whose title mentions "UX Review" is a code reviewer.

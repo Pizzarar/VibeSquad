@@ -31,7 +31,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { parseWriterFamilies, reviewFamilyOf, routeFamiliesOf } from "./review-writer.mjs";
+import { claudeCrossBlocker, claudeCrossVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf } from "./review-writer.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
@@ -168,13 +168,16 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * rest keep their order, so a capped/over-quota preferred family still fails over along the role's list. The model is
  * still that family's tier-ladder rung. Unknown/blank = the role's own order. An override provider beats it.
  * `directClaude` (R10): the walk skips agy-claude (resolveRoute), so the route is exactly the pre-R10 one.
+ * `claudeCross` (idea-1798): { models, modelsKnown } = the Claude writer model lines of the reviewed scope (resolveWriterFamilies
+ * writerModels / writerModelsKnown). A Review that would wait on a Claude writer runs on direct claude instead when
+ * claudeCrossRoute allows it (route.claudeCross = { reviewer, model, writers }); null/omitted = never.
  * `armModel` (X2): the model an arm pins on its own provider (exp6-arm armModel, e.g. carbon -> gemini-4-carbon). It
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
  * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [] } = {}) {
+export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -269,6 +272,15 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
       const waitingOn = [...new Set(order.map((p) => routeProviderFamily(p)))];
       reviewWaits = { kind: "capped", writer: writers, pinned: "", waitingOn };
     }
+    // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
+    // used, when gemini and opencode are both hard-capped (review-writer.mjs claudeCrossVerdict).
+    if (reviewWaits && claudeCross) {
+      const cross = claudeCrossRoute({ writers, claudeCross, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
+      if (cross) {
+        route = cross;
+        reviewWaits = null;
+      }
+    }
     const skipped = order0.some((p) => writerRoute.has(routeProviderFamily(p)));
     route = { ...route, writerFamilies: [...writers], ...(skipped ? { writerSkip: label } : {}) };
   }
@@ -295,6 +307,36 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     ...(def.color !== undefined ? { color: def.color } : {}),
   };
   return { profile, route, explicitCapped, override: applied, ...(reviewWaits ? { reviewWaits } : {}) };
+}
+
+/**
+ * idea-1798: the direct-claude route a claude-cross Review runs on, or null (not allowed: the review waits as before).
+ * Model = the first Claude tier-ladder rung no Claude writer used, tried in order: the rung the stakes / Review tier pick,
+ * then top, then mid (cheap/Haiku only when the stakes pick it: the ladder never sends a normal or tierA Review to Haiku).
+ * A pin to the claude family keeps its model (judged the same way); a pin to any other family never gets here as claude.
+ * A capped claude = null (the review still waits).
+ */
+function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
+  const pre = { writers, writerModels: claudeCross.models ?? [], writerModelsKnown: claudeCross.modelsKnown === true, caps };
+  if (claudeCrossBlocker(pre)) return null;
+  if (explicit && reviewFamilyOf(ovProvider, ovModel) !== "claude") return null;
+  const picks = [];
+  if (explicit && ovModel) picks.push(ovModel);
+  else {
+    const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
+    for (const t of [first, "top", "mid"]) {
+      const m = rungs?.claude?.[t]?.model;
+      if (m && !picks.includes(m)) picks.push(m);
+    }
+  }
+  const model = picks.find((m) => claudeCrossVerdict({ ...pre, reviewerModel: m }).ok);
+  if (!model) return null;
+  const crossTable = { ...table, [found.key]: { ...table[found.key], providers: ["claude"] } };
+  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider: "claude", model } }, { roles: crossTable });
+  if (!route?.provider || route.capped || route.provider !== "claude") return null;
+  const v = claudeCrossVerdict({ ...pre, reviewerModel: route.model });
+  if (!v.ok) return null;
+  return { ...route, claudeCross: { reviewer: v.reviewer, model: route.model, writers: [...pre.writerModels] } };
 }
 
 /**
@@ -428,13 +470,13 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { profiles, profilesPath, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [] } = {}) {
+export function roleSpawnConfig(name, { profiles, profilesPath, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   if (!roleNameHit(name, roles)) return null;
   const caps = cappedFamilies(usageList, [], { ignoreDiskCaps: true });
   const softCaps = softCappedFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name, softThreshold, softThresholds, env });
   const unknown = unknownQuotaFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name });
-  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies });
+  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross });
   if (!hit?.profile) return null;
   const p = hit.profile;
   return {

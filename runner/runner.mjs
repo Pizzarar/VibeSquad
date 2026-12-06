@@ -147,7 +147,9 @@ export const PROTECTED_META_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pro
 // isReviewerAgent (role=) and the usage fold (family=); no agent may rewrite it after spawn.
 // idea-1381: vs.spawn-configured likewise (enforceProfileAfterSpawn, server/hooks/agent-duties.ts agent.created: a patched "1"
 // skips its model/mode backstop). Its only writers are the spawn hook path (createAgent) and admin label writes (no caller).
-export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured'];
+// idea-1798: vs.claude-cross (review-writer.mjs CLAUDE_CROSS_LABEL) likewise: the hook's record that a Claude reviewer was
+// allowed on Claude-written work; agent.created queues the Gemini spot-check from it.
+export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -156,7 +158,7 @@ export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pr
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = ['vs.route', 'vs.spawn-configured'];
+export const HOOK_ONLY_SPAWN_LABELS = ['vs.route', 'vs.spawn-configured', 'vs.claude-cross'];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
