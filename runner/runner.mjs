@@ -118,6 +118,13 @@ const profileKey = (name) => String(name ?? '').normalize('NFKC').toLowerCase().
 // and "Buddy" / "RiffBot" / "Brainstorm - Opus" are Brainstorm profiles in any case or spacing.
 const ALIAS_BY_KEY = new Map(Object.entries(LEGACY_PROFILE_ALIASES).map(([alias, target]) => [profileKey(alias), target]));
 const DIGEST_PROFILE_KEY = profileKey(DIGEST_PROFILE);
+// idea-1707: the hook now spawns a digest by its ROLE ("pre-check"; the hook relabels it "Pre-check"). The profile label of a
+// digest is therefore the legacy name OR the role name; every check below still needs labels.digestFor (protected meta).
+const DIGEST_ROLE_KEY = profileKey('pre-check');
+const isDigestProfileLabel = (profile) => {
+  const k = profileKey(profile);
+  return k === DIGEST_PROFILE_KEY || k === DIGEST_ROLE_KEY;
+};
 // Brainstorm role (server/role-route.mjs ROLE_TABLE.brainstorm) and its legacy profiles (server/profiles.mjs
 // LEGACY_PROFILE_ROLES "Brainstorm - Claude" / "Brainstorm - Gemini"): any name whose key starts with "brainstorm"; plus the
 // Buddy spellings identity.mjs reads as the brainstorm role.
@@ -467,7 +474,7 @@ export const CONTINUE_PROMPT = '[VibeSquad runtime] Your previous turn was inter
 // A worker digest by its (protected) meta: the same test verifyAgent uses for the digest caller shape.
 export function isDigestMeta(meta) {
   const { profile, labels } = identityOf(meta ?? {});
-  return profile === DIGEST_PROFILE && !!String(labels?.digestFor ?? '').trim();
+  return isDigestProfileLabel(profile) && !!String(labels?.digestFor ?? '').trim();
 }
 export function providerFamily(provider) {
   const p = PROVIDER_ALIASES[provider] ?? provider;
@@ -910,7 +917,7 @@ export class Runner {
     const orphan = String(labels.orphan ?? '').trim().toLowerCase();
     if (orphan === '1' || orphan === 'true') return null; // idea-134: both spellings mark an orphan
     const digestFor = labels.digestFor ? String(labels.digestFor) : null;
-    const digest = profile === DIGEST_PROFILE && !!digestFor;
+    const digest = isDigestProfileLabel(profile) && !!digestFor;
     const overlord = role === 'lead' && !!lane && !!team && this.hubLane(team) === lane;
     const schedule = scheduleOf(meta); // idea-629: a schedule-spawned agent (trusted label, see scheduleOf)
     return { id, role, lane, team, profile, digest, digestFor, status: s.status, overlord, schedule };

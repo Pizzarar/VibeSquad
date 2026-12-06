@@ -76,6 +76,7 @@ import {
   roleNameHit,
   roleSpawnProfile,
   routeMetricText,
+  routeOverrideLabel,
   routeRoleKeyOf,
   routeTierOf,
   softCappedFamilies,
@@ -129,6 +130,12 @@ export const HANDOFF_PROMPT_TOKENS = LEAD_FLAG_DEFAULT;
 export const HANDOFF_READY_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT;
 export const DIGEST_PROVIDER = "antigravity-cli/gemini-3.8-flash";
 export const DIGEST_PROFILE = "Pre-check - Flash";
+/**
+ * idea-1707: the name a digest SPAWNS by (the profile label + VS_PROFILE hint). The role, not DIGEST_PROFILE: the role route at
+ * normal stakes resolves to exactly what the old name did (Gemini Flash low, then Haiku low when Gemini is capped; proven in
+ * server/legacy-spawn-names.test.ts). DIGEST_PROFILE stays only as the stored-profile lookup key (resolveStoredProfile).
+ */
+export const DIGEST_ROLE = "pre-check";
 export const DIGEST_MODE_ID = "default";
 export const DIGEST_THINKING_OPTION_ID = "low";
 
@@ -139,6 +146,8 @@ export interface DigestSpawnConfig {
   modeId: string;
   thinkingOptionId: string;
   featureValues?: Record<string, any>;
+  /** ROUTE_OVERRIDE value ("provider=<p> model=<m>") when the role spawn must land on the alternate's own provider/model. */
+  routeOverride?: string;
 }
 
 /** Profile modes that forbid tool execution (opencode/claude `plan`, codex `read-only`): a digest there can't run `vs log`. */
@@ -163,6 +172,21 @@ export function executingDigestProfileOn(family: string, model: string | undefin
     pool.push(p);
   }
   return pool.find((p) => model && p.model === model) ?? pool[0] ?? null;
+}
+
+/**
+ * idea-1707: the digest respawn config for alternate profile `alt`, spawned by role. The role route (normal stakes, the
+ * alternate's provider + model as the caller override) must land on exactly alt's provider/model/mode/effort, else the old
+ * profile name is kept (an opencode plan-mode Audit - DSF swap, an edited profile: the role can't express it).
+ */
+export function digestAlternateConfig(alt: StoredProfile): DigestSpawnConfig {
+  const legacy = digestSpawnConfig(alt, alt.name);
+  const ov = { provider: normalizeProviderFamily(alt.provider), model: alt.model };
+  const hit = roleSpawnProfile(DIGEST_ROLE, { stakes: "normal", override: ov, roles: liveRoles(loadStoredProfiles()) });
+  const p = hit?.profile;
+  const got = p ? `${p.provider}/${p.model}` : "";
+  if (!p || got !== legacy.provider || (p.modeId || DIGEST_MODE_ID) !== legacy.modeId || (p.thinkingOptionId || DIGEST_THINKING_OPTION_ID) !== legacy.thinkingOptionId) return legacy;
+  return { ...legacy, profile: DIGEST_ROLE, routeOverride: routeOverrideLabel(ov) };
 }
 
 /** The digest create config for `p` (null: the built-in digest defaults), labelled `profile`. */
@@ -4017,8 +4041,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           cwd: worker.cwd,
           title: `${cfg.profile} digest`,
           prompt,
-          labels: { team, lane, role: "worker", profile: cfg.profile, digestFor: worker.id, ...(tid ? { [DIGEST_TURN_LABEL]: tid } : {}) },
-          env: { VS_PROFILE: cfg.profile },
+          labels: { team, lane, role: "worker", profile: cfg.profile, digestFor: worker.id, ...(tid ? { [DIGEST_TURN_LABEL]: tid } : {}), ...(cfg.routeOverride ? { [ROUTE_OVERRIDE_LABEL]: cfg.routeOverride } : {}) },
+          env: { VS_PROFILE: cfg.profile, ...(cfg.routeOverride ? { [ROUTE_OVERRIDE_ENV]: cfg.routeOverride } : {}) },
           // No autoArchive (idea-207 H1): the host would archive on the first failed turn, before the A4 retry is delivered
           // (the resend then throws "is not running"). awaitWithRetries owns the one archive, after the retry loop.
         });
@@ -4080,11 +4104,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (isWorkerBusy(await snap(paseo, workerId))) return null;
         const alt = alternateDigestProfile([primary.provider, run.provider]);
-        return alt ? digestSpawnConfig(alt, alt.name) : null;
+        return alt ? digestAlternateConfig(alt) : null;
       };
 
       try {
-        const primaryCfg = digestSpawnConfig(resolveStoredProfile(DIGEST_PROFILE, DIGEST_PROVIDER, DIGEST_PROFILE, "worker"), DIGEST_PROFILE);
+        const primaryCfg = digestSpawnConfig(resolveStoredProfile(DIGEST_PROFILE, DIGEST_PROVIDER, DIGEST_PROFILE, "worker"), DIGEST_ROLE);
         const first = await createDigest(primaryCfg);
         if (!first) return;
         void (async () => {
@@ -4583,8 +4607,8 @@ ${detail}` : text, refs: [d.setId] };
           cwd: target.cwd,
           title: `${DIGEST_PROFILE} digest`,
           prompt,
-          labels: { team, lane, role: "worker", profile: DIGEST_PROFILE, digestFor: d.setId },
-          env: { VS_PROFILE: DIGEST_PROFILE },
+          labels: { team, lane, role: "worker", profile: DIGEST_ROLE, digestFor: d.setId },
+          env: { VS_PROFILE: DIGEST_ROLE },
           autoArchive: true,
         });
         const createdId = String(handle?.id ?? handle?.agent?.id ?? "").trim();
