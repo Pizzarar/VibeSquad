@@ -58,7 +58,7 @@ type PairStartResponse = {
   /** E4b: true when this browser is itself a remote paired device, so the redeem waits for Approve below. */
   requiresApproval?: boolean;
   /** E5 §7 item 8: present only while the PC's outbound relay is running (settings.json relay.endpoint, wss://). The same code redeems inside the E2EE channel. */
-  relay?: { endpoint: string; hostId: string; connected: boolean; link: string; qrSvg: string } | null;
+  relay?: { endpoint: string; hostId: string; connected: boolean; link: string; qrSvg: string; browserLink?: string } | null;
   error?: string;
 };
 
@@ -748,6 +748,20 @@ export function PairDeviceModal({
                         {copied === "relay" ? "✓ Copied Relay Link" : "Copy Relay Link"}
                       </button>
                     </div>
+                    {pair.relay.browserLink && (
+                      <div data-testid="relay-browser-card" style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                        <span className="field-label">OPEN ON A COMPUTER (ANY BROWSER, NO APP)</span>
+                        <span className="muted small">Same code. Open this link in the computer&apos;s browser; it pairs that browser over the relay.</span>
+                        <code className="small pair-relay-link" data-testid="relay-browser-link">
+                          {pair.relay.browserLink}
+                        </code>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button className="btn ok small" data-testid="relay-browser-copy" onClick={() => copyText("relay-browser", pair.relay!.browserLink!)}>
+                            {copied === "relay-browser" ? "✓ Copied Computer Link" : "Copy Computer Link"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

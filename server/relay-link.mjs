@@ -49,3 +49,25 @@ export function buildRelayPairingLink({ base = RELAY_LINK_BASE, hostId, pub, rel
   const q = new URLSearchParams({ hostId: id, pub: key, relay: endpoint, code: c });
   return `${b}#${q.toString()}`;
 }
+
+/**
+ * E5-R2 (idea-1460): the browser pairing page a relay serves itself (the Forge relay-server.mjs serves dist-remote at
+ * `/` and `/pair`). Only for a relay whose public endpoint is exactly `wss://<host>/ws`: then the page lives at
+ * `https://<host>/pair` (same host and port). Any other path gets no browser link (null) rather than a guessed URL.
+ */
+export function browserPairingBaseFor(relay) {
+  let u;
+  try {
+    u = new URL(String(relay ?? "").trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "wss:" || u.pathname !== "/ws" || !u.hostname) return null;
+  return `https://${u.host}/pair`;
+}
+
+/** `https://<host>/pair#hostId=&pub=&relay=&code=` for a `wss://<host>/ws` relay, or null. Same fragment as the APK link. */
+export function buildBrowserRelayPairingLink({ hostId, pub, relay, code }) {
+  const base = browserPairingBaseFor(relay);
+  return base ? buildRelayPairingLink({ base, hostId, pub, relay, code }) : null;
+}

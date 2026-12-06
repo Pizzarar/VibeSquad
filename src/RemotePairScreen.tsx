@@ -2,11 +2,13 @@
 // or a vibesquad://pair deep link. All of them end in the same step the paired-PC browser takes: open
 // https://<host>/pair?code=… so the server sets the vs_device cookie and serves its own UI.
 // E5 §7 item 8: a RELAY link (`vibesquad://pair#hostId=&pub=&relay=&code=`) instead pairs inside the E2EE relay channel
-// (remoteRelayConnect.ts): pinned host key, stored token, one hosts[] entry per PC. The relay session UI itself is not
-// built yet (E5 §7 item 6), so this screen only pairs and reports; LAN/Meshnet still opens the PC's own UI.
+// (remoteRelayConnect.ts): pinned host key, stored token, one hosts[] entry per PC. E5-R2 (idea-1460): when the caller
+// passes `onRelaySession` (src/main.tsx RemoteRoot), a live relay pairing hands the open session over and <App /> runs
+// over the E2EE channel; saved relay pins get a "Connect … over relay" button (`onRelayConnect`, stored pin + token only).
+// Without those props the screen only pairs and reports. LAN/Meshnet still opens the PC's own UI, unchanged.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pairingFragment, type PairingFragment } from "./remoteRelayTransport"; // first: strips a #fragment from the URL before anything else runs
-import { connectWithRelayLink, parseRelayPairingLink, relayConnectErrorMessage } from "./remoteRelayConnect";
+import { connectWithRelayLink, parseRelayPairingLink, relayConnectErrorMessage, type RelayConnectResult } from "./remoteRelayConnect";
 import {
   activeHost,
   activeMeshnetHost,
@@ -78,7 +80,19 @@ function openServer(host: string): void {
   location.href = serverUrl(host, location.origin);
 }
 
-export function RemotePairScreen() {
+export type RemotePairScreenProps = {
+  /** E5-R2: a live (non-pending) relay pairing is handed over open instead of closed; the caller runs the session. */
+  onRelaySession?: (r: RelayConnectResult) => void;
+  /** E5-R2: reconnect to a saved relay PC by its relay id (the caller resumes from the stored pin + token). */
+  onRelayConnect?: (relayId: string) => void;
+  /** E5-R2: why the last relay session ended (shown once as the screen's error). */
+  relayNotice?: string;
+};
+
+// A browser tab served by the relay host names itself so the PC's device list tells it apart from the APK.
+const relayDeviceName = (): string | undefined => ((globalThis as any).__TAURI_INTERNALS__ ? undefined : "VibeSquad Browser");
+
+export function RemotePairScreen({ onRelaySession, onRelayConnect, relayNotice }: RemotePairScreenProps = {}) {
   // v:3 session (E4a): one active host out of hosts[]; the screen only ever shows the active one, and no switcher
   // chrome exists while hosts.length <= 1 (the switcher rule in remoteSession.ts says no). A second host arrives with E5.
   const session = readSession();
@@ -90,13 +104,17 @@ export function RemotePairScreen() {
   const [code, setCode] = useState("");
   const [fp, setFp] = useState("");
   const [link, setLink] = useState("");
-  const [error, setError] = useState<RemoteError | null>(null);
+  const [error, setError] = useState<RemoteError | null>(() => (relayNotice ? remoteError("unknown", relayNotice) : null));
   const [fromLink, setFromLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   // A relay link waiting for the user's Pair press (a web client gets it from the URL fragment, captured at load).
   const [relayLink, setRelayLink] = useState<PairingFragment | null>(() => pairingFragment);
   const [relayDone, setRelayDone] = useState("");
+  const onRelaySessionRef = useRef(onRelaySession);
+  onRelaySessionRef.current = onRelaySession;
+  // Saved PCs this device can reach over the relay with what it stored (a token, or a ticket awaiting approval).
+  const relayHosts = onRelayConnect ? (session?.hosts ?? []).filter((h) => h.relay && (h.relay.token || h.relay.pendingToken)) : [];
   // A saved server reopens on launch unless the user came here to re-pair.
   const [reopening, setReopening] = useState(() => {
     let cameBack = false;
@@ -162,16 +180,22 @@ export function RemotePairScreen() {
     setRelayDone("");
     try {
       const r = await connectWithRelayLink(f, {
+        deviceName: relayDeviceName(),
         confirmRepoint: ({ label, from, to }) =>
           window.confirm(
             `This link moves ${label} to a different relay:\n${to}\n\nIt is currently reached through:\n${from}\n\nSwitch to the new relay? Only answer OK if you set up ${safeRelayHost(to)} yourself. Cancel keeps the current one.`,
           ),
       });
-      r.client.close(); // nothing drives the session yet (E5 §7 item 6); the pin and token are stored for it
+      const hand = onRelaySessionRef.current;
+      if (!r.pending && hand) {
+        hand(r); // E5-R2: the caller owns the open, authenticated session from here
+        return;
+      }
+      r.client.close(); // pending approval, or no session runner (pairs and reports): the pin and token are stored
       setRelayDone(
         r.pending
           ? `Code accepted. Approve this phone on the device that made the code; ${r.label} is then paired over the relay.`
-          : `Paired over the relay with ${r.label}${r.repointed ? " (relay endpoint updated)" : ""}. The relay session opens in a later build; LAN or Meshnet still opens the PC's UI.`,
+          : `Paired over the relay with ${r.label}${r.repointed ? " (relay endpoint updated)" : ""}.`,
       );
       setRelayLink(null);
       setFromLink(false);
@@ -403,6 +427,18 @@ export function RemotePairScreen() {
         <button type="submit" className="btn ok remote-pair-go" disabled={busy} data-testid="pair-go">
           {busy ? "Connecting…" : relayLink ? "Pair over relay" : "Pair"}
         </button>
+        {relayHosts.map((h) => (
+          <button
+            key={h.relay!.hostId}
+            type="button"
+            className="btn ok remote-pair-go"
+            data-testid="relay-connect-pc"
+            disabled={busy}
+            onClick={() => onRelayConnect!(h.relay!.hostId)}
+          >
+            Connect to {h.label} over relay
+          </button>
+        ))}
         {saved && (
           <button type="button" className="btn ok remote-pair-go" data-testid="reconnect-pc" disabled={busy} onClick={() => reconnect(saved.host)}>
             Reconnect to {saved.host}

@@ -31,6 +31,8 @@ type PairStart = {
   lanQrSvg?: string | null;
   expiresAt: number;
   requiresApproval?: boolean;
+  /** E5-R2: present while the PC's relay runs; `browserLink` only for a relay at wss://<host>/ws (it serves the browser page). */
+  relay?: { link: string; browserLink?: string } | null;
   error?: string;
 };
 
@@ -44,7 +46,7 @@ export function PhonePairSheet() {
   const [devices, setDevices] = useState<PhoneDevice[]>([]);
   const [pending, setPending] = useState<PendingPair[]>([]);
   const [confirm, setConfirm] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"" | "link" | "browser">("");
   const [now, setNow] = useState(() => Date.now());
   // E6c: DEVICE ACCESS ROLE. Switching role or toggling a Squad clears the shown code, so an owner code is never handed out as a tester invite.
   const [role, setRole] = useState<DeviceRole>("owner");
@@ -179,11 +181,11 @@ export function PhonePairSheet() {
     }
   };
 
-  const copy = async (text: string) => {
+  const copy = async (text: string, what: "link" | "browser" = "link") => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      setCopied(what);
+      setTimeout(() => setCopied(""), 1500);
     } catch {
       /* no clipboard */
     }
@@ -235,9 +237,21 @@ export function PhonePairSheet() {
               <div className="phone-pair-link-row">
                 <code className="phone-pair-link" data-testid="phone-pair-link">{link}</code>
                 <button type="button" className="btn ghost small" onClick={() => void copy(link)}>
-                  {copied ? "Copied" : "Copy"}
+                  {copied === "link" ? "Copied" : "Copy"}
                 </button>
               </div>
+              {pair.relay?.browserLink && (
+                <div data-testid="phone-pair-browser">
+                  <div className="field-label">OPEN ON A COMPUTER</div>
+                  <div className="muted small">Same code, any browser, no app. Send this link to the computer and open it there.</div>
+                  <div className="phone-pair-link-row">
+                    <code className="phone-pair-link" data-testid="phone-pair-browser-link">{pair.relay.browserLink}</code>
+                    <button type="button" className="btn ghost small" data-testid="phone-pair-browser-copy" onClick={() => void copy(pair.relay!.browserLink!, "browser")}>
+                      {copied === "browser" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
           {pair && expired && (
