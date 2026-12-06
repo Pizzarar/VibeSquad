@@ -190,9 +190,11 @@ export function reviewRangeBaseOf(labels) {
 
 // Shell read-only classifier. rn-8226a3cc77fe: a minimal allowlist, small enough to be obviously right (third round of
 // bypasses: the per-program parsers for sed, awk, find, sort, uniq, printf ... are gone). A shell call is read-only ONLY when
+//   - the text is one line of tab / printable ASCII with no `#`, no `\` and no quote right before `<` / `>`
+//     (rn-d9a4399c6247: the tokenizer models no comments or escapes; it does not learn more bash, the input fails closed);
 //   - every word is plain literal text: any unquoted `$` or backtick (in double quotes too), glob `*?[`, brace `{a,b}`,
 //     heredoc / here-string, subshell or process substitution `( )`, background `&` or `|&` makes it may-write;
-//   - its segments are joined only by `|`, `&&`, `||`, `;` or a newline;
+//   - its segments are joined only by `|`, `&&`, `||` or `;`;
 //   - every segment runs a program in READ_ONLY_PROGRAMS, named bare, whose arguments cannot write a file or run a command
 //     (git and vs: a few read-only subcommands, no global flags; grep: known flags only). Everything else may write,
 //     including an assignment, sed, awk, printf, sort, uniq, find, jq, rg, test / [ / [[ (their arithmetic runs `a[$(...)]`),
@@ -216,6 +218,12 @@ const DURATION_RE = /^\d+(?:\.\d+)?[smhd]?$/;
 const SAFE_REDIRECT_RE = /^\/dev\/(?:null|stdout|stderr)$/;
 /** The word after `>&` that duplicates or closes an fd (`2`, `2-`, `-`) instead of naming a file. */
 const FD_DUP_RE = /^(?:\d+-?|-)(?=$|[ \t\n;|&<>])/;
+/**
+ * rn-d9a4399c6247 H1 / L1: input the tokenizer does not model fails closed before tokenizing (over-counting is the safe side).
+ * Only tab and printable ASCII, minus `#` (a comment swallows quotes and `\<newline>` up to the next line) and `\`; no
+ * newline or CR; no quote right before `<` / `>` (`'2'>&1` is a word, not an fd).
+ */
+const SHELL_UNSAFE_INPUT_RE = /[^\t\x20-\x7e]|[#\\]|['"][<>]/;
 
 /**
  * Split a shell command into words ({ w }) and operators ({ op: ";" | "<" }, { redir: true }), quotes stripped.
@@ -226,20 +234,21 @@ function shellWords(cmd) {
   let cur = "";
   let has = false;
   let bracket = false;
+  let quoted = false; // the word so far has a quote: `''2>` is the word 2, not fd 2
   let bad = false;
   const push = () => {
     if (has) {
       if (bracket && !STANDALONE_BRACKET_WORDS.has(cur)) bad = true; // `[ab].ts`, `{a,b}`: glob / brace expansion
       toks.push({ w: cur });
     }
-    cur = ""; has = false; bracket = false;
+    cur = ""; has = false; bracket = false; quoted = false;
   };
   for (let i = 0; i < cmd.length && !bad; i++) {
     const c = cmd[i];
     if (c === "'") {
       const j = cmd.indexOf("'", i + 1);
       if (j < 0) return null; // unbalanced: cannot tell
-      cur += cmd.slice(i + 1, j); has = true; i = j; continue;
+      cur += cmd.slice(i + 1, j); has = true; quoted = true; i = j; continue;
     }
     if (c === '"') {
       let j = i + 1;
@@ -255,11 +264,11 @@ function shellWords(cmd) {
         body += d;
       }
       if (j >= cmd.length) return null;
-      cur += body; has = true; i = j; continue;
+      cur += body; has = true; quoted = true; i = j; continue;
     }
     if (c === "\\" && i + 1 < cmd.length) {
       if (cmd[i + 1] === "\n") { i++; continue; }
-      cur += cmd[i + 1]; has = true; i++; continue;
+      cur += cmd[i + 1]; has = true; quoted = true; i++; continue;
     }
     // No expansion of any kind (`$X`, `${X}`, `$(...)`, `$'...'`, backticks, globs), no heredoc / here-string, no subshell,
     // process substitution, extglob or function definition (`(`, `)`).
@@ -276,7 +285,7 @@ function shellWords(cmd) {
     if (c === "&") return null; // background job
     if (c === ">") {
       // `2>&1`, `2>/dev/null`: the fd digits before > belong to the redirect.
-      if (/^\d+$/.test(cur)) { cur = ""; has = false; } else push();
+      if (!quoted && /^\d+$/.test(cur)) { cur = ""; has = false; } else push();
       if (cmd[i + 1] === ">") i++;
       if (cmd[i + 1] === "&") {
         // >&2 / 2>&1 / >&- / >&2-: fd duplication, no file. `>&file` (any other word, `>&1-2` too: rn-8226a3cc77fe L1)
@@ -390,6 +399,7 @@ function vsMayWrite(args) {
 export function shellMayWrite(command) {
   // rn-80f82116e662 M3: a missing or blank command is a shell call whose text was lost: cannot tell.
   if (typeof command !== "string" || !command.trim()) return true;
+  if (SHELL_UNSAFE_INPUT_RE.test(command)) return true;
   const toks = shellWords(command);
   if (!toks) return true;
   let words = [];

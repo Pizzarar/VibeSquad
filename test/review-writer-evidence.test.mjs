@@ -204,7 +204,7 @@ test("reviewRangeBaseOf: base of a review-base / review-range label; unsafe revi
 test("shellMayWrite: read-only commands are not writes", () => {
   for (const cmd of [
     "git status --short",
-    "cd /w/unit || exit 1\npwd\ngit log --oneline -5 | head -20",
+    "cd /w/unit || exit 1; pwd; git log --oneline -5 | head -20",
     "grep -rn foo src 2>/dev/null | head -50",
     "ls -la > /dev/null 2>&1",
     "cat a.txt >&2",
@@ -569,7 +569,7 @@ test("rn-8226a3cc77fe: the complete read-only program set; every program not on 
   // One read-only call per listed program.
   const readOnly = {
     cat: "cat -n a.txt", head: "head -50 a", tail: "tail -n 20 -f a", wc: "wc -l a b", ls: "ls -la src", pwd: "pwd -P",
-    cd: "cd /w/unit", echo: "echo -e 'a\\tb'", true: "true x", false: "false", exit: "exit 1", grep: "grep -rn foo src",
+    cd: "cd /w/unit", echo: "echo -n 'a b'", true: "true x", false: "false", exit: "exit 1", grep: "grep -rn foo src",
     git: "git log --oneline -5", vs: "vs who lead",
   };
   assert.deepEqual(Object.keys(readOnly).sort(), [...expected].sort());
@@ -596,7 +596,7 @@ test("rn-8226a3cc77fe: the complete read-only program set; every program not on 
   }
 });
 
-test("rn-8226a3cc77fe: test / [ / [[ and for evaluate or assign; segments join only by | && || ; and newline", () => {
+test("rn-8226a3cc77fe: test / [ / [[ and for evaluate or assign; segments join only by | && || ; (a newline fails closed)", () => {
   for (const cmd of [
     "[ -v 'a[$(touch evil)]' ]", // bash evaluates the subscript: runs touch
     "test -v 'a[$(touch evil)]'",
@@ -619,7 +619,7 @@ test("rn-8226a3cc77fe: test / [ / [[ and for evaluate or assign; segments join o
   for (const cmd of [
     "cat a; pwd",
     "cat a && pwd || echo no",
-    "git log | head -20\nwc -l a",
+    "git log | head -20; wc -l a",
     "cd /w/unit || exit 1",
     "if grep -q x a; then echo yes; else echo no; fi",
     "while true; do cat a; done",
@@ -695,6 +695,73 @@ test("rn-8226a3cc77fe: git has no global flags and a few read-only subcommands; 
     "vs verdict rn-x --branch b",
     "vs log --since-me --limit 5 --peek",
     "vs log",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
+// ---- rn-d9a4399c6247: the tokenizer knows no comments, so the input fails closed before tokenizing: `#`, a newline or CR,
+// a backslash, a quote right before `<` / `>`, or any character outside printable ASCII (tab allowed). Reviewer attack
+// strings verbatim.
+
+test("rn-d9a4399c6247 H1: `#`, newline, CR, backslash and non-printable input may write (a comment desynced quotes)", () => {
+  for (const cmd of [
+    "echo # '\ntouch evil.txt # '",
+    "echo # \"\ntouch evil.txt # \"",
+    "echo # \\\ntouch evil.txt",
+    "echo 'a # b'",
+    "echo \"a#b\"",
+    "echo a#b",
+    "git log --oneline # recent",
+    "git status\ngit log",
+    "cat a\npwd",
+    "cat a\rrm b",
+    "cat a\r\npwd",
+    "git log \\\n  --oneline",
+    "cat a\\ b",
+    "echo 'a\\tb'",
+    "cat a\u000bb",
+    "cat a\u0000",
+    "cat a\u00a0b",
+    "cat a\u2028rm b",
+    "cat \u00e9.txt",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, JSON.stringify(cmd));
+  }
+});
+
+test("rn-d9a4399c6247 L1: a quoted fd number is a word (`git branch '2'>&1` creates branch 2); only unquoted digits are fds", () => {
+  for (const cmd of [
+    "git branch '2'>&1",
+    "git branch \"2\">/dev/null",
+    "git branch ''2>&1",
+    "git branch 2''>&1",
+    "git branch \"\"2>/dev/null",
+    "git branch '2'<a",
+    "cat 'a'>/dev/null",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+});
+
+test("rn-d9a4399c6247: common reviewer / tester reads stay read-only", () => {
+  for (const cmd of [
+    "git log --oneline -20",
+    "git diff HEAD~1 --stat",
+    "git diff origin/master...HEAD -- server/review-writer.mjs",
+    "git show 80d0b6df --stat",
+    "git status --short",
+    "cat server/review-writer.mjs | head -50",
+    "head -n 40 a.txt",
+    "tail -20 a.log",
+    "grep -n 'shellWords' server/review-writer.mjs | head -50",
+    "grep -rn \"foo bar\" src 2>&1 | head -50",
+    "git log --oneline 2>&1 | head -50",
+    "ls 2>/dev/null",
+    "git branch 2>&1",
+    "cat a 1>/dev/null 2>&1",
+    "cd /w/unit && git log --format='%h %s' -5",
+    "git log -3\tHEAD",
   ]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
