@@ -82,12 +82,51 @@ test("scan is empty when there is no idea and nothing else to ground on", () => 
 });
 
 test("scan lists recent commits that match the request words (injected git runner)", () => {
-  const runGit = (_cwd, args) => (args[0] === "ls-files" ? "server/brainstorm.mjs\nREADME.md\n" : "abc1234 fix brainstorm restart\ndef5678 unrelated\n");
-  const out = buildFirstBuddyScan({ summaryContent: newPinBrief("b", "B", "brainstorm restart"), laneId: "b", cwd: ".", inboxCards: [], runGit });
-  assert.match(out, /Recent commits on the same words:\n- abc1234 fix brainstorm restart/);
+  const runGit = (_cwd, args) => (args[0] === "ls-files" ? "server/brainstorm.mjs\nREADME.md\n" : "abc1234 fix brainstorm scan ranking\ndef5678 unrelated\n");
+  const out = buildFirstBuddyScan({ summaryContent: newPinBrief("b", "B", "brainstorm scan"), laneId: "b", cwd: ".", inboxCards: [], runGit });
+  assert.match(out, /Recent commits on the same words:\n- abc1234 fix brainstorm scan ranking/);
   assert.doesNotMatch(out, /def5678/);
   assert.match(out, /- server\/brainstorm\.mjs/);
   assert.doesNotMatch(out, /README/);
+});
+
+test("scan ranks by distinct request-word hits, ignores generic words, filters weak commits (idea-1591)", () => {
+  const files = [
+    ...Array.from({ length: 30 }, (_, i) => `art/x/build_${i}.lua`),
+    "server/stale-runtime.mjs",
+    "cli/vs.mjs",
+    "server/restart-request.mjs",
+  ].join("\n");
+  const log = [
+    "aaa1111 Merge idea-1591: first Buddy scan, restart",
+    "bbb2222 fix stale runtime restart handling",
+    "ccc3333 merge first lead confirm running",
+    ...Array.from({ length: 10 }, (_, i) => `ddd${i}000 chore: merge branch ${i}`),
+  ].join("\n");
+  const runGit = (_cwd, args) => (args[0] === "ls-files" ? files : log);
+  const brief = "a tiny vs CLI flag that prints the running build stamp commit so leads can confirm a restart picked up their merge stale runtime idea-1591";
+  const out = buildFirstBuddyScan({ summaryContent: newPinBrief("p", "P", brief), laneId: "p", cwd: ".", inboxCards: [], runGit });
+  const paths = out.split("Repo paths matching")[1].split("\n\n")[0].split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2));
+  assert.ok(paths.length <= 15);
+  assert.ok(paths.slice(0, 5).includes("server/stale-runtime.mjs"), `stale-runtime in top 5: ${paths}`);
+  assert.ok(!paths.some((p) => p.startsWith("art/")), `no art path: ${paths}`);
+  // restart-request matches only the stoplisted "restart": it must not match through that word
+  assert.ok(!paths.includes("server/restart-request.mjs"));
+  const commits = out.split("Recent commits on the same words:")[1] ?? "";
+  assert.match(commits, /bbb2222/);
+  assert.doesNotMatch(commits, /aaa1111|ccc3333|ddd/);
+});
+
+test("only the generic-ish word 'build' matching gives no Repo paths section; a rare word gives its file", () => {
+  const files = Array.from({ length: 30 }, (_, i) => `art/x/build_${i}.lua`).concat(["server/gizmo.mjs", "cli/vs.mjs"]).join("\n");
+  const runGit = (_c, args) => (args[0] === "ls-files" ? files : "");
+  const probe = "a tiny vs CLI flag that prints the running build stamp commit so leads can confirm a restart picked up their merge";
+  const none = buildFirstBuddyScan({ summaryContent: newPinBrief("p", "P", probe), laneId: "p", cwd: ".", inboxCards: [], runGit });
+  assert.doesNotMatch(none, /Repo paths matching/);
+  assert.doesNotMatch(none, /Recent commits/);
+  const rare = buildFirstBuddyScan({ summaryContent: newPinBrief("p", "P", `${probe} gizmo`), laneId: "p", cwd: ".", inboxCards: [], runGit });
+  assert.match(rare, /- server\/gizmo\.mjs/);
+  assert.doesNotMatch(rare, /art\//);
 });
 
 test("scan is capped to the budget and defanged", () => {
