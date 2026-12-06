@@ -7,7 +7,7 @@
 // While a `vs restart` waits on a coordinated drain (idea-197, the D2 window in server/restart-coord.mjs) a full run is
 // refused, and a queued full run leaves the queue; targeted runs (file args) still go. Owner override, logged:
 //   npm test -- --ignore-drain   (or VIBESQUAD_IGNORE_DRAIN=1), the owner's shell only
-// Other args are forwarded as test files (default: test/*.test.mjs).
+// Other args are forwarded as test files (default: DEFAULT_SUITE_GLOBS — test/*.test.mjs, server/hooks/*.test.ts).
 // idea-577: if the shell that launched this run dies (TaskStop kills the shell only), the run is orphaned but its pid stays live,
 // so nothing would ever take the slot over. scripts/orphan-guard.mjs notices; a queued run leaves the queue, a holder kills its
 // test process tree and writes a last record with orphaned:true, then exits 1. Off with VS_TEST_ORPHAN_GUARD=0.
@@ -20,6 +20,7 @@ import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "..
 import { checkTestTmp, childEnv, sweepTestScratch, testTmpdirEnv, testTmpdirOverride } from "./test-child-env.mjs";
 import { startWatchdog, DEFAULT_FILE_IDLE_MS } from "./test-watchdog.mjs";
 import { finishSlot, slotHolder, suitePaths, tryAcquireSlot, waitForSlot } from "./suite-lock.mjs";
+import { DEFAULT_SUITE_GLOBS } from "./suite-globs.mjs";
 import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
 import { readLock } from "../runner/lock.mjs";
 import { killTree, startOrphanGuard } from "./orphan-guard.mjs";
@@ -153,7 +154,7 @@ child = spawn(
     `--test-reporter=${reporter}`, "--test-reporter-destination=stdout",
     `--test-reporter=${summaryReporter}`, `--test-reporter-destination=${summaryFile}`,
     `--test-reporter=${progressReporter}`, `--test-reporter-destination=${progressFile}`,
-    ...(files.length ? files : ["test/*.test.mjs"]),
+    ...(files.length ? files : DEFAULT_SUITE_GLOBS),
   ],
   // The live runtime (VIBESQUAD_RUNTIME_DIR in agent shells) must never reach test children; hermetic.mjs then sets a temp one.
   { cwd: root, stdio: "inherit", env: childEnv(process.env) },
