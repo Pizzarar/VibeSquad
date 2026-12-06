@@ -7,6 +7,11 @@
 // Relay framing (JSON text frames; b = base64):
 //   host <-> relay : {t:"open",cid} | {t:"msg",cid,b} | {t:"close",cid}   (relay assigns cid per client socket)
 //   client <-> relay: {t:"msg",b} | {t:"close"}
+// role=host proof of possession (E5-R1, T16; server/relay-server.mjs). A relay that does not send a challenge (the test
+// fake) is still served; one that does gets exactly one answer per socket:
+//   relay -> host: {t:"host-challenge",pub,nonce}   host -> relay: {t:"host-auth",pub:S,proof}   relay -> host: {t:"host-ok"}
+//   proof = HMAC-SHA256(DH(s, relayEph), "vs-relay-host-auth-v1" || hostId || nonce). The relay already knows that DH
+//   (it holds the ephemeral private key), so the answer proves possession of s and reveals nothing new.
 // Handshake (client knows host static pubkey S out of band; relay never does anything but forward):
 //   msg1 = 0x01 || e_c(32)                       client ephemeral
 //   msg2 = e_h(32) || record(h2c, ctr 0, "vs-ok") host ephemeral + key confirmation (proves it holds S's private key)
@@ -19,6 +24,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   diffieHellman,
@@ -525,6 +531,35 @@ export function createInProcessStreamBridge(requestListener, { maxBodyBytes } = 
     });
 }
 
+// ---- role=host proof of possession (E5-R1) ---------------------------------------------------------------------------
+
+export const HOST_AUTH_LABEL = "vs-relay-host-auth-v1";
+
+/**
+ * Answers a relay's {t:"host-challenge",pub,nonce}. Returns the {t:"host-auth"} frame, or null when the challenge is
+ * malformed, the relay key is low-order (all-zero DH), or hostId is not this key's self-certifying id (the relay would
+ * refuse the proof anyway, and answering would only hand out work for nothing).
+ */
+export function answerHostChallenge({ hostKey, hostId, challenge }) {
+  const b64 = (v, len) => {
+    if (typeof v !== "string" || v.length > 64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(v)) return null;
+    const b = Buffer.from(v, "base64");
+    return b.length === len ? b : null;
+  };
+  const relayPub = b64(challenge?.pub, 32);
+  const nonce = b64(challenge?.nonce, 32);
+  if (!relayPub || !nonce) return null;
+  if (selfCertifyingHostId(hostKey.publicRaw) !== hostId) return null;
+  let shared;
+  try {
+    shared = dhChecked(hostKey.privateKey, pubFromRaw(relayPub));
+  } catch {
+    return null;
+  }
+  const proof = createHmac("sha256", shared).update(Buffer.concat([Buffer.from(HOST_AUTH_LABEL), Buffer.from(hostId), nonce])).digest();
+  return { t: "host-auth", pub: hostKey.pubB64, proof: proof.toString("base64") };
+}
+
 // ---- the tunnel -------------------------------------------------------------------------------------------------------
 
 const MAX_WIRE_CHARS = Math.ceil(((MAX_RECORD_BYTES + 8 + TAG_LEN) * 4) / 3) + 512; // raw relay frame, before JSON/base64
@@ -577,6 +612,7 @@ export function createRelayHost(opts) {
     maxSessionRecords = 2 ** 20,
   } = opts;
   let sock = null;
+  let relayAuth = "none"; // per relay socket: none | sent | ok | refused (role=host proof, E5-R1)
   let attempt = 0;
   let timer = null;
   let stopped = true;
@@ -838,6 +874,21 @@ export function createRelayHost(opts) {
     } catch {
       return;
     }
+    if (f?.t === "host-challenge") {
+      if (relayAuth !== "none") return; // one answer per socket
+      const reply = answerHostChallenge({ hostKey, hostId, challenge: f });
+      relayAuth = reply ? "sent" : "refused";
+      onEvent({ type: reply ? "relay-host-auth-sent" : "relay-host-auth-refused" });
+      if (reply) relaySend(reply);
+      return;
+    }
+    if (f?.t === "host-ok") {
+      if (relayAuth === "sent") {
+        relayAuth = "ok";
+        onEvent({ type: "relay-host-ok" });
+      }
+      return;
+    }
     const cid = typeof f?.cid === "string" ? f.cid.slice(0, 64) : "";
     if (!cid) return;
     if (f.t === "close") return closeSession(cid, false);
@@ -906,6 +957,7 @@ export function createRelayHost(opts) {
       return schedule();
     }
     sock = ws;
+    relayAuth = "none";
     ws.addEventListener("open", () => {
       if (sock !== ws) return;
       attempt = 0;
@@ -965,7 +1017,7 @@ export function createRelayHost(opts) {
       redeemLocked = false;
       redeemFails = 0;
     },
-    status: () => ({ connected: sock?.readyState === 1, sessions: sessions.size, attempt, redeemFails, redeemLocked }),
+    status: () => ({ connected: sock?.readyState === 1, relayAuth, sessions: sessions.size, attempt, redeemFails, redeemLocked }),
   };
 }
 

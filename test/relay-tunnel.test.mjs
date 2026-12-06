@@ -19,6 +19,7 @@ import {
 } from "../src/remoteRelayTransport.ts";
 import {
   acceptHandshake,
+  answerHostChallenge,
   backoffDelay,
   createInProcessDispatcher,
   createInProcessStreamBridge,
@@ -36,6 +37,7 @@ import {
   startClientHandshake,
 } from "../server/relay-tunnel.mjs";
 import { makeRelay } from "./helpers/fake-relay.mjs";
+import { verifyHostAuth } from "../server/relay-server.mjs";
 
 // Tests use free-form host ids; production default is self-certified (X1 M-2). Strict behaviour has its own tests.
 const connectRelay = (o) => connectRelayStrict({ requireSelfCertifiedHostId: false, ...o });
@@ -1323,5 +1325,67 @@ describe("E5 wiring: E4b pending redeem inside the channel", () => {
     await assert.rejects(c3.authenticate("tok-WRONG"), /token rejected/);
     await assert.rejects(c3.authenticate("tok-PENDING"), /token rejected/); // host-wide throttle (authFailLimit 2) now applies
     host.stop();
+  });
+});
+
+describe("E5-R1 role=host proof of possession (relay-server host-challenge)", () => {
+  const SELF_ID = selfCertifyingHostId(hostKey.publicRaw);
+  const challenge = () => {
+    const eph = generateKeyPairSync("x25519");
+    const pub = Buffer.from(eph.publicKey.export({ format: "jwk" }).x, "base64url");
+    const nonce = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 7 + 3) & 0xff));
+    return { eph, nonce, frame: { t: "host-challenge", pub: pub.toString("base64"), nonce: nonce.toString("base64") } };
+  };
+  const hostAuths = (relay) => relay.frames.filter((f) => f.dir === "h2c" && JSON.parse(f.raw).t === "host-auth").map((f) => JSON.parse(f.raw));
+
+  test("answers a challenge once per socket with a proof the relay verifier accepts; host-ok is tracked; redial re-answers", async () => {
+    const relay = makeRelay();
+    const { host, timers, events } = makeHost(relay, { hostId: SELF_ID });
+    host.start();
+    await tick();
+    assert.equal(host.status().relayAuth, "none");
+    const ch = challenge();
+    relay.host.fire("message", { data: JSON.stringify(ch.frame) });
+    relay.host.fire("message", { data: JSON.stringify(challenge().frame) }); // a second challenge on the same socket
+    const auths = hostAuths(relay);
+    assert.equal(auths.length, 1, "exactly one answer per socket");
+    assert.equal(auths[0].pub, hostKey.pubB64);
+    assert.equal(verifyHostAuth({ hostId: SELF_ID, ephPrivateKey: ch.eph.privateKey, nonce: ch.nonce, frame: auths[0] }), true);
+    assert.equal(verifyHostAuth({ hostId: SELF_ID, ephPrivateKey: ch.eph.privateKey, nonce: Buffer.alloc(32, 1), frame: auths[0] }), false, "nonce-bound");
+    assert.equal(verifyHostAuth({ hostId: SELF_ID, ephPrivateKey: challenge().eph.privateKey, nonce: ch.nonce, frame: auths[0] }), false, "bound to that relay key");
+    assert.equal(host.status().relayAuth, "sent");
+    relay.host.fire("message", { data: JSON.stringify({ t: "host-ok" }) });
+    assert.equal(host.status().relayAuth, "ok");
+    assert.ok(events.some((e) => e.type === "relay-host-ok"));
+    assert.ok(!relay.frames.some((f) => f.raw.includes(hostKey.privateKey.export({ format: "jwk" }).d)), "private key never on the wire");
+    relay.dropHost();
+    timers.at(-1).fn();
+    await tick();
+    assert.equal(host.status().relayAuth, "none", "reset per socket");
+    relay.host.fire("message", { data: JSON.stringify(challenge().frame) });
+    assert.equal(hostAuths(relay).length, 2);
+    host.stop();
+  });
+
+  test("refuses when hostId is not self-certifying, or the relay key is low-order; sessions keep working (fake relay compat)", async () => {
+    const relay = makeRelay();
+    const { host, events } = makeHost(relay); // HOST_ID is free-form
+    host.start();
+    await tick();
+    relay.host.fire("message", { data: JSON.stringify(challenge().frame) });
+    assert.equal(hostAuths(relay).length, 0);
+    assert.equal(host.status().relayAuth, "refused");
+    assert.ok(events.some((e) => e.type === "relay-host-auth-refused"));
+    const c = await paired(relay); // a relay that never challenges (test/helpers/fake-relay.mjs) is still served
+    assert.equal((await c.fetch("/api/hello")).status, 200);
+    c.close();
+    host.stop();
+    for (const pub of [Buffer.alloc(32, 0), Buffer.concat([Buffer.from([1]), Buffer.alloc(31, 0)])]) {
+      const frame = { t: "host-challenge", pub: pub.toString("base64"), nonce: Buffer.alloc(32, 5).toString("base64") };
+      assert.equal(answerHostChallenge({ hostKey, hostId: SELF_ID, challenge: frame }), null, "all-zero DH rejected");
+    }
+    for (const bad of [{}, { pub: "x", nonce: "y" }, { ...challenge().frame, nonce: Buffer.alloc(16).toString("base64") }]) {
+      assert.equal(answerHostChallenge({ hostKey, hostId: SELF_ID, challenge: bad }), null);
+    }
   });
 });
