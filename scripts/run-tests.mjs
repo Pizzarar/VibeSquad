@@ -19,8 +19,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "../server/restart-coord.mjs";
 import { checkTestTmp, childEnv, sweepTestScratch, testTmpdirEnv, testTmpdirOverride } from "./test-child-env.mjs";
 import { startWatchdog, DEFAULT_FILE_IDLE_MS } from "./test-watchdog.mjs";
-import { finishSlot, suitePaths, tryAcquireSlot, waitForSlot } from "./suite-lock.mjs";
+import { finishSlot, slotHolder, suitePaths, tryAcquireSlot, waitForSlot } from "./suite-lock.mjs";
 import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
+import { readLock } from "../runner/lock.mjs";
 import { killTree, startOrphanGuard } from "./orphan-guard.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -118,9 +119,9 @@ if (queue) {
 } else {
   slot = tryAcquireSlot(paths, run);
   if (!slot) {
-    let holder = null;
-    try { holder = JSON.parse(readFileSync(paths.lock, "utf8")); } catch {}
-    console.error(`npm test refused: another suite is running (${who(holder)}, lock ${paths.lock}). Only one suite at a time; ask the lead for the slot, or wait for it with npm test -- --queue.`);
+    const holder = slotHolder(paths);
+    const lockFile = readLock(paths.lock) || !paths.legacyLock ? paths.lock : paths.legacyLock; // an old-code holder (idea-1644 cutover)
+    console.error(`npm test refused: another suite is running (${who(holder)}, lock ${lockFile}). Only one suite at a time; ask the lead for the slot, or wait for it with npm test -- --queue.`);
     process.exit(1);
   }
 }

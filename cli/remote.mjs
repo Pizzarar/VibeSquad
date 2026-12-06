@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redactCmdSecrets } from "../runner/health-diag.mjs";
-import { ensureTestLockDir, testLockDir } from "./fifo-queue.mjs";
+import { ensureTestLockDir, legacyTestLockDir, testLockDir } from "./fifo-queue.mjs";
 import * as slotPool from "./slot-pool.mjs";
 
 export const REMOTE_USAGE =
@@ -928,7 +928,7 @@ export async function runRemote(
   // Block 2: per-host lock via cli/slot-pool.mjs (`remote-<host>`).
   const pool = remotePoolName(hostCfg.name);
   const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
-  const paths = slotPool.poolPaths(pool, ensureTestLockDir(lockDir ?? testLockDir(env)));
+  const paths = slotPool.poolPaths(pool, ensureTestLockDir(lockDir ?? testLockDir(env)), { legacyDir: lockDir ? null : legacyTestLockDir(env) });
   const waitSec = Math.max(0, Number(opts.waitSec) || 0);
 
   let slot = null;

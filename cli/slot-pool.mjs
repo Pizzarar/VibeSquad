@@ -6,6 +6,9 @@
 //   <dir>/vibesquad-slot-<pool>-<i>.lock   {pid, startedAt, pool, index, agentId, squad, cmd}  slot i of 0..max-1, held for the run
 //   <dir>/vibesquad-slot-<pool>.queue      join / beat / done lines (cli/fifo-queue.mjs)
 //   <dir>/vibesquad-slot-<pool>.claim      only under reservations: held for the instant of one take (see below)
+// idea-1644 cutover: a caller on the default dir also mirrors slot i into the pre-1644 /tmp dir (legacyTestLockDir), beats and
+// releases the mirror with the slot, and skips slot i while an old-code holder is live there, so old and new `vs slot run`
+// never share an index and the count stays at max.
 // Liveness: a holder whose pid is dead is reclaimed at once. A holder touches its lock's mtime every HOLD_BEAT_MS, so one
 // whose pid was reused by another process (Windows recycles pids fast) goes stale after HOLD_STALE_MS without a beat and
 // is reclaimed too. A waiter judges that only after it has itself been awake for HOLD_STALE_MS, so a machine that just woke
@@ -24,7 +27,7 @@ import { readdirSync, rmSync, statSync, utimesSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { acquireStartLock, pidAlive, readLock, releaseLock } from "../runner/lock.mjs";
-import { appendQueue, ensureTestLockDir, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, testLockDir } from "./fifo-queue.mjs";
+import { appendQueue, ensureTestLockDir, legacyTestLockDir, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, testLockDir } from "./fifo-queue.mjs";
 
 export const DEFAULT_POOL_MAX = Object.freeze({ godot: 3 });
 // idea-578 (owner 11-22): 2 of the 3 godot slots are reserved for Squad efi; the 3rd is shared by every Squad.
@@ -166,13 +169,20 @@ export function lineTurn(live, idx, { max, holders, reserve }) {
   return { handed: mayTake(live[idx]?.squad, { free, held, reserve }), ahead };
 }
 
-export function poolPaths(pool, dir = testLockDir()) {
+/**
+ * The pool's files in `dir`. With no `dir` (the real pools), `legacySlot(i)` names slot i's idea-1644 cutover mirror in
+ * legacyTestLockDir(); an explicit dir gets no mirror unless `legacyDir` is passed (callers that resolved the default dir
+ * themselves pass legacyDir: legacyTestLockDir(env)).
+ */
+export function poolPaths(pool, dir, { legacyDir = dir === undefined ? legacyTestLockDir() : null } = {}) {
+  dir ??= testLockDir();
   return {
     dir,
     pool,
     queue: path.join(dir, `vibesquad-slot-${pool}.queue`),
     claim: path.join(dir, `vibesquad-slot-${pool}.claim`),
     slot: (i) => path.join(dir, `vibesquad-slot-${pool}-${i}.lock`),
+    legacySlot: legacyDir ? (i) => path.join(legacyDir, `vibesquad-slot-${pool}-${i}.lock`) : null,
   };
 }
 
@@ -208,19 +218,28 @@ export function poolHolders(paths, { alive = pidAlive, now = Date.now(), holdSta
   return out.sort((a, b) => a.index - b.index);
 }
 
-/** One try at any of slots 0..max-1. Returns {index, file, pid, startedAt} or null when all are held by live holders. */
+/**
+ * One try at any of slots 0..max-1. Returns {index, file, pid, startedAt[, legacyFile]} or null when all are held by live
+ * holders. With paths.legacySlot (cutover), slot i is mirrored there; a live old-code holder of the mirror gives slot i back.
+ */
 export function tryAcquirePoolSlot(paths, { max, pid = process.pid, alive = pidAlive, staleMs = HOLD_STALE_MS, agentId = agentIdOf(), squad = null, cmd = null, onSteal } = {}) {
   for (let index = 0; index < max; index++) {
     const file = paths.slot(index);
     const startedAt = Date.now();
-    const ok = acquireStartLock(file, {
-      staleMs,
-      alive,
-      pid,
-      body: { startedAt, pool: paths.pool, index, agentId, squad: normSquad(squad), cmd },
-      onSteal: (old, reason) => onSteal?.({ ...old, index, reason }),
-    });
-    if (ok) return { index, file, pid, startedAt };
+    const body = { startedAt, pool: paths.pool, index, agentId, squad: normSquad(squad), cmd };
+    const ok = acquireStartLock(file, { staleMs, alive, pid, body, onSteal: (old, reason) => onSteal?.({ ...old, index, reason }) });
+    if (!ok) continue;
+    const slot = { index, file, pid, startedAt };
+    const legacyFile = paths.legacySlot?.(index);
+    if (legacyFile) {
+      const m = mirrorLegacyLock(legacyFile, { pid, alive, staleMs, body: { ...body, mirrorOf: file }, onSteal: (old, reason) => onSteal?.({ ...old, index, reason }) });
+      if (m === "held") {
+        releaseLock(file, pid);
+        continue;
+      }
+      if (m === "taken") slot.legacyFile = legacyFile;
+    }
+    return slot;
   }
   return null;
 }
@@ -254,14 +273,24 @@ export function beatPoolSlot(slot) {
   try {
     const t = new Date();
     utimesSync(slot.file, t, t);
-    return true;
   } catch {
     return false;
   }
+  // The cutover mirror needs the beat too, or an old-code waiter reclaims it after HOLD_STALE_MS. Best effort: a lost
+  // mirror does not cost the slot.
+  if (slot.legacyFile && ours({ ...slot, file: slot.legacyFile })) {
+    try {
+      const t = new Date();
+      utimesSync(slot.legacyFile, t, t);
+    } catch {}
+  }
+  return true;
 }
 
 export function releasePoolSlot(slot) {
-  if (slot && ours(slot)) rmSync(slot.file, { force: true });
+  if (!slot) return;
+  if (ours(slot)) rmSync(slot.file, { force: true });
+  releaseMirror(slot.legacyFile, slot);
 }
 
 /**
@@ -455,7 +484,7 @@ export async function runInSlot({ pool, max, reserve, squad = null, timeoutSec =
   reserve ??= poolReserve(pool, { max, env });
   squad = normSquad(squad);
   const mine = Object.keys(reserve).length ? `; reserved ${formatReserve(reserve)}, you: ${squad && reserve[squad] ? squad : `${squad ?? "no squad"}, shared`}` : "";
-  const paths = poolPaths(pool, ensureTestLockDir(dir ?? testLockDir(env)));
+  const paths = poolPaths(pool, ensureTestLockDir(dir ?? testLockDir(env)), { legacyDir: dir ? null : legacyTestLockDir(env) });
   const label = [cmd, ...args].join(" ").slice(0, 200);
   const say = (s) => stderr.write(`vs slot: ${s}\n`);
 
