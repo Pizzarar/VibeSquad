@@ -442,13 +442,13 @@ test("run-tests.mjs: caps node --test file concurrency (idea-412); VS_TEST_CONCU
 // last-run record. testLockDir() is fixed; only VIBESQUAD_TEST_LOCK_DIR moves it.
 test("the suite slot, the slot pools and the watcher share one lock dir regardless of TMPDIR", async (t) => {
   const { testLockDir } = await import("../cli/fifo-queue.mjs");
-  assert.equal(testLockDir({}, { platform: "linux", home: "/home/x", uid: 1000 }), "/tmp/vibesquad-test-lock-1000");
-  assert.equal(testLockDir({ TMPDIR: "/home/x/.vibesquad/tmp" }, { platform: "darwin", home: "/home/x", uid: 501 }), "/tmp/vibesquad-test-lock-501");
-  assert.equal(testLockDir({}, { platform: "linux", uid: 1001 }), "/tmp/vibesquad-test-lock-1001", "per OS user (review M1)");
+  // idea-1644: off /tmp, under the passwd home's .cache (more cases: test/lock-dir-cutover.test.mjs).
+  assert.equal(testLockDir({}, { platform: "linux", home: "/home/x" }), "/home/x/.cache/vibesquad-test-lock");
+  assert.equal(testLockDir({ TMPDIR: "/home/x/.vibesquad/tmp" }, { platform: "darwin", home: "/Users/x" }), "/Users/x/.cache/vibesquad-test-lock");
   assert.equal(testLockDir({ LOCALAPPDATA: String.raw`C:\Users\x\AppData\Local`, TEMP: String.raw`D:\t` }, { platform: "win32", home: String.raw`C:\Users\x` }), String.raw`C:\Users\x\AppData\Local\vibesquad-test-lock`);
   assert.equal(testLockDir({}, { platform: "win32", home: String.raw`C:\Users\x` }), String.raw`C:\Users\x\AppData\Local\vibesquad-test-lock`);
   assert.equal(testLockDir({ VIBESQUAD_TEST_LOCK_DIR: "/srv/lk" }, { platform: "linux" }), "/srv/lk", "the env override still wins");
-  assert.equal(testLockDir({ VIBESQUAD_TEST_LOCK_DIR: "  " }, { platform: "linux", home: "/home/x", uid: 7 }), "/tmp/vibesquad-test-lock-7", "blank override = default");
+  assert.equal(testLockDir({ VIBESQUAD_TEST_LOCK_DIR: "  " }, { platform: "linux", home: "/home/x" }), "/home/x/.cache/vibesquad-test-lock", "blank override = default");
 
   // Real processes: two different TMPDIRs, no override -> the same lock, last-run record, pool lock and watcher dir.
   const a = tmp(t);
@@ -475,7 +475,7 @@ test("the suite slot, the slot pools and the watcher share one lock dir regardle
   assert.ok(!ra.lock.startsWith(a) && !ra.lock.startsWith(b), ra.lock);
   // The server's watcher reads the suite files from the same dir by default.
   const src = readFileSync(path.join(root, "server", "watch-sets.mjs"), "utf8");
-  assert.match(src, /tmpdir = testLockDir\(\)/);
+  assert.match(src, /const td = tmpdir \?\? testLockDir\(\)/);
 });
 
 // Tier A review M1: the default lock dir sits in a shared /tmp, so it must fail closed when it is not provably ours.
