@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -144,7 +145,7 @@ function maskFrame(opcode, payload, { fin = true, len = payload.length, masked =
 }
 
 function wrap(socket, head) {
-  const w = { socket, msgs: [], closeCode: null, ended: false, pings: 0 };
+  const w = { socket, msgs: [], closeCode: null, ended: false, pings: 0, pongs: 0 };
   let buf = Buffer.alloc(0);
   const onData = (c) => {
     buf = Buffer.concat([buf, c]);
@@ -167,7 +168,11 @@ function wrap(socket, head) {
       buf = buf.subarray(off + len);
       if (op === 1) w.msgs.push(JSON.parse(p.toString("utf8")));
       else if (op === 8) w.closeCode = p.length >= 2 ? p.readUInt16BE(0) : 1005;
-      else if (op === 9) w.pings++;
+      else if (op === 9) {
+        w.pings++;
+        if (!socket.destroyed) socket.write(maskFrame(10, Buffer.from(p))); // auto-pong, like a browser
+      }
+      else if (op === 10) w.pongs++;
     }
   };
   if (head?.length) onData(head);
@@ -567,6 +572,149 @@ describe("allowlist + caps (T8/T9)", () => {
     assert.equal(relay.hasActiveHost(HOST_ID), true);
     assert.ok(!hostEvents.some((e) => e.type === "disconnected"));
     host.stop();
+  });
+});
+
+describe("Tier A R1 hardening (WsConn parser, backpressure, handshake, raw sockets)", () => {
+  // R1 finding 1: 0-byte continuation frames passed the byte cap and grew the fragment list without bound.
+  test("a fragmented message is capped at 128 frames, 0-byte continuations included; a message at the cap still delivers", async () => {
+    const { relay, port } = await startRelay();
+    const h = await rawHost(port);
+    // 1 opening frame + 200 empty continuations: closed 1009 at frame 129, never accumulated
+    const c1 = (await rawUpgrade(port)).ws;
+    const flood = [maskFrame(1, Buffer.alloc(0), { fin: false })];
+    for (let i = 0; i < 200; i++) flood.push(maskFrame(0, Buffer.alloc(0), { fin: false }));
+    c1.socket.write(Buffer.concat(flood));
+    await until(() => c1.closeCode === 1009, 5000, "c1 1009 too many fragments");
+    // the same on the host socket (role=host has the same parser)
+    const flood2 = [maskFrame(1, Buffer.alloc(0), { fin: false })];
+    for (let i = 0; i < 200; i++) flood2.push(maskFrame(0, Buffer.alloc(0), { fin: false }));
+    h.socket.write(Buffer.concat(flood2));
+    await until(() => h.closeCode === 1009, 5000, "host 1009 too many fragments");
+    await until(() => relay.stats().sockets === 0, 5000, "released");
+
+    // exactly 128 frames (empty ones interleaved with a ping) is a legal message and arrives whole at the host
+    const h2 = await rawHost(port);
+    const c2 = (await rawUpgrade(port)).ws;
+    const open = await h2.next((m) => m.t === "open", "open");
+    const text = Buffer.from(JSON.stringify({ t: "msg", b: "QUJD" }));
+    const frames = [maskFrame(1, text.subarray(0, 5), { fin: false })];
+    for (let i = 0; i < 125; i++) frames.push(maskFrame(0, Buffer.alloc(0), { fin: false }));
+    frames.push(maskFrame(9, Buffer.from("mid-message ping"))); // control frame between fragments (RFC 6455 §5.4)
+    frames.push(maskFrame(0, text.subarray(5, 9), { fin: false }));
+    frames.push(maskFrame(0, text.subarray(9)));
+    assert.equal(frames.length, 129); // 128 data frames + the ping
+    c2.socket.write(Buffer.concat(frames));
+    const got = await h2.next((m) => m.t === "msg" && m.cid === open.cid, "reassembled msg");
+    assert.equal(got.b, "QUJD");
+    await until(() => c2.pongs === 1, 5000, "pong for the interleaved ping");
+    assert.equal(c2.closeCode, null);
+    h2.close();
+  });
+
+  test("a header and payload split into tiny TCP reads reassemble (7/16/64-bit lengths, masks across chunk edges)", async () => {
+    const { port } = await startRelay();
+    const h = await rawHost(port);
+    const c = (await rawUpgrade(port)).ws;
+    c.socket.setNoDelay(true);
+    const open = await h.next((m) => m.t === "open", "open");
+    for (const n of [4, 300, 70_000]) {
+      const b = Buffer.alloc(n, "A").toString("base64");
+      const frame = maskFrame(1, Buffer.from(JSON.stringify({ t: "msg", b })));
+      for (let o = 0; o < frame.length; ) {
+        const step = o < 16 ? 1 : 4093; // 1-byte header reads, then odd-sized payload reads
+        c.socket.write(frame.subarray(o, o + step));
+        o += step;
+        await sleep(o < 16 ? 2 : 0);
+      }
+      const got = await h.next((m) => m.t === "msg" && m.cid === open.cid && m.b === b, `msg of ${n}`);
+      assert.equal(got.b.length, b.length);
+    }
+    h.close();
+  });
+
+  // R1 finding 2: PONGs were written with no write-queue check, so a ping flood that never reads grew memory unbounded.
+  test("a ping flood from a peer that never reads is terminated at the write backlog cap", async () => {
+    const { relay, port, events } = await startRelay({ maxBufferedBytes: 64 * 1024 });
+    await rawHost(port);
+    const c = (await rawUpgrade(port)).ws;
+    c.socket.pause(); // never reads: pongs pile up in the relay's write queue
+    const batch = Buffer.concat(Array.from({ length: 2000 }, () => maskFrame(9, Buffer.alloc(125, 0x50))));
+    for (let i = 0; i < 400 && !events.some((e) => e.type === "write-backpressure"); i++) {
+      if (!c.socket.write(batch)) await new Promise((r) => c.socket.once("drain", r).once("close", r));
+      if (c.socket.destroyed) break;
+      await sleep(0);
+    }
+    await until(() => events.some((e) => e.type === "write-backpressure" && e.role === "client"), 10_000, "write-backpressure");
+    await until(() => relay.stats().clients === 0, 5000, "flooder dropped");
+    c.close();
+  });
+
+  test("a client that never sends a msg (pings only) is closed 1008 at the hello deadline; a real client is not", async () => {
+    const { relay, port, events } = await startRelay({ clientHelloTimeoutMs: 300, pingIntervalMs: 100 });
+    const h = await rawHost(port);
+    const lurker = (await rawUpgrade(port, { xff: "203.0.113.40" })).ws;
+    const timer = setInterval(() => lurker.socket.write(maskFrame(9, Buffer.from("hi"))), 50); // alive, but no msg
+    const real = (await rawUpgrade(port, { xff: "203.0.113.41" })).ws;
+    real.send({ t: "msg", b: "aGk=" }); // the E2EE handshake goes first in a real client
+    await until(() => lurker.closeCode === 1008, 5000, "lurker 1008");
+    clearInterval(timer);
+    assert.ok(lurker.pongs > 0, "the lurker was answered while alive");
+    assert.ok(events.some((e) => e.type === "client-hello-timeout"));
+    await sleep(600); // well past the deadline, through several ping sweeps
+    assert.equal(real.closeCode, null);
+    assert.equal(relay.stats().clients, 1);
+    h.close();
+  });
+
+  // R1 finding 3: RFC 6455 §4.2.1 requires the Upgrade token in Connection.
+  test("the upgrade needs the Upgrade token in Connection (list form accepted)", async () => {
+    const { relay, port } = await startRelay();
+    // Node only emits 'upgrade' when Connection carries the token; without it the request is plain HTTP: 426, never 101
+    assert.equal((await rawUpgrade(port, { headers: { Connection: "keep-alive" } })).status, 426);
+    assert.equal((await rawUpgrade(port, { headers: { Connection: "keep-alive, Upgrade" } })).status, 101);
+    // and onUpgrade itself rejects a request missing it, whoever emits the event
+    const fake = (connection) => {
+      const out = { text: "", destroyed: false };
+      const socket = { on() {}, end: (s) => (out.text += s ?? ""), destroy: () => (out.destroyed = true), write: (s) => (out.text += s) };
+      const headers = { upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": randomBytes(16).toString("base64") };
+      if (connection !== undefined) headers.connection = connection;
+      relay.server.emit("upgrade", { method: "GET", url: `/ws?hostId=${HOST_ID}&role=client`, headers, socket: { remoteAddress: "127.0.0.1" } }, socket, Buffer.alloc(0));
+      return out.text.split("\r\n", 1)[0];
+    };
+    assert.equal(fake(undefined), "HTTP/1.1 400 Bad Request");
+    assert.equal(fake("keep-alive"), "HTTP/1.1 400 Bad Request");
+    assert.equal(fake("upgradeX"), "HTTP/1.1 400 Bad Request");
+  });
+
+  // R1 finding 4: raw pre-upgrade TCP sockets were not bounded by maxSockets.
+  test("raw TCP sockets are capped by maxConnections and dropped when their headers never finish", async () => {
+    const { port, events } = await startRelay({ maxConnections: 3, headersTimeoutMs: 300, requestTimeoutMs: 600 });
+    const raw = () =>
+      new Promise((resolve) => {
+        const s = connect(port, "127.0.0.1", () => resolve(s));
+        s.gone = false;
+        s.on("close", () => (s.gone = true));
+        s.resume(); // read, so the relay's FIN/close is seen
+        s.on("error", () => {});
+      });
+    const held = [await raw(), await raw(), await raw()];
+    for (const s of held) s.write("GET / HTTP/1.1\r\nHost: x\r\n"); // headers never finished
+    const fourth = await raw();
+    await until(() => fourth.gone, 5000, "4th socket dropped");
+    assert.ok(events.some((e) => e.type === "tcp-dropped"));
+    // the slowloris sockets are closed by the headers timeout, freeing the slots
+    await until(() => held.every((s) => s.gone), 5000, "headers timeout closes held sockets");
+    assert.equal((await http(port, "GET", "/")).status, 200);
+  });
+
+  test("the HTTP idle timeout never applies to an upgraded WebSocket", async () => {
+    const { relay, port } = await startRelay({ httpIdleTimeoutMs: 150, pingIntervalMs: 60_000 });
+    const h = await rawHost(port);
+    await sleep(600);
+    assert.equal(h.ended, false);
+    assert.equal(relay.hasActiveHost(HOST_ID), true);
+    h.close();
   });
 });
 

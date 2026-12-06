@@ -134,18 +134,35 @@ function encodeFrame(opcode, payload) {
   return [head, payload];
 }
 
+const EMPTY = Buffer.alloc(0);
+/** Bytes of a frame header (base + extended length + mask key) once its first two bytes are known. */
+const headerSize = (b1) => 2 + ((b1 & 0x7f) === 126 ? 2 : (b1 & 0x7f) === 127 ? 8 : 0) + 4;
+
+/**
+ * Per-socket state an attacker can influence is fixed-size or bounded by bytes it really sent (E5-R1 Tier A R1):
+ *   - the frame header (<= 14 bytes) lives in one fixed buffer, so a header split into 1-byte TCP reads grows nothing;
+ *   - a payload is copied into one buffer that grows geometrically up to the length the header announced (which T9
+ *     already capped), never a list of incoming chunks (no per-chunk object overhead, no retained read buffers);
+ *   - a fragmented message keeps at most maxFragments frames (0-byte ones count) and never stores empty payloads;
+ *   - every control-frame write (pong, ping) checks the write queue first: a peer that floods pings and never reads is
+ *     terminated at maxBufferedBytes instead of growing socket.writableLength.
+ */
 class WsConn {
-  constructor(socket, { maxMessageBytes, closeGraceMs = 1000 }) {
+  constructor(socket, { maxMessageBytes, maxFragments = 128, maxBufferedBytes = 8 * 1024 * 1024, closeGraceMs = 1000 }) {
     this.socket = socket;
     this.maxMessageBytes = maxMessageBytes;
+    this.maxFragments = maxFragments;
+    this.maxBufferedBytes = maxBufferedBytes;
     this.closeGraceMs = closeGraceMs;
-    this.chunks = [];
-    this.buffered = 0;
-    this.frag = null; // { bytes, parts }
+    this.hdr = Buffer.alloc(14);
+    this.hdrLen = 0;
+    this.cur = null; // frame being received: { fin, opcode, len, mask, buf, got }
+    this.frag = null; // message being received: { bytes, count, parts }
     this.closing = false;
     this.alive = true;
     this.onText = () => {};
     this.onClose = () => {};
+    this.onOverflow = () => {};
     this.decoder = new TextDecoder("utf-8", { fatal: true });
     socket.on("data", (c) => this.onData(c));
     socket.on("close", () => this.finish());
@@ -154,6 +171,18 @@ class WsConn {
   }
   get bufferedAmount() {
     return this.socket.writableLength;
+  }
+  /** Control-frame write behind the backpressure cap: over it, the peer is not reading, so drop it. */
+  writeControl(opcode, payload) {
+    if (this.closing) return false;
+    if (this.socket.writableLength > this.maxBufferedBytes) {
+      this.onOverflow();
+      this.terminate();
+      return false;
+    }
+    const [h, p] = encodeFrame(opcode, payload);
+    this.socket.write(Buffer.concat([h, p]));
+    return true;
   }
   sendText(str) {
     if (this.closing) return false;
@@ -168,9 +197,7 @@ class WsConn {
     return this.sendText(JSON.stringify(obj));
   }
   ping() {
-    if (this.closing) return;
-    const [h, p] = encodeFrame(0x9, Buffer.alloc(0));
-    this.socket.write(Buffer.concat([h, p]));
+    return this.writeControl(0x9, EMPTY);
   }
   /** Starts the closing handshake; the application stops using this connection immediately (onClose fires now). */
   close(code = 1000, reason = "") {
@@ -201,98 +228,104 @@ class WsConn {
   fire(code) {
     if (this.fired) return;
     this.fired = true;
-    this.chunks = [];
+    this.cur = null;
     this.frag = null;
     try {
       this.onClose(code);
     } catch {}
   }
-  take(n) {
-    this.buffered -= n;
-    const first = this.chunks[0];
-    if (first.length === n) return this.chunks.shift();
-    if (first.length > n) {
-      this.chunks[0] = first.subarray(n);
-      return first.subarray(0, n);
-    }
-    const out = Buffer.allocUnsafe(n);
-    let o = 0;
-    while (o < n) {
-      const c = this.chunks[0];
-      const k = Math.min(c.length, n - o);
-      c.copy(out, o, 0, k);
-      o += k;
-      if (k === c.length) this.chunks.shift();
-      else this.chunks[0] = c.subarray(k);
-    }
-    return out;
-  }
   onData(chunk) {
     if (this.closing) return;
     this.alive = true;
-    this.chunks.push(chunk);
-    this.buffered += chunk.length;
-    while (!this.closing && this.buffered >= 2) {
-      if (this.chunks[0].length < 14 && this.chunks.length > 1) this.chunks = [Buffer.concat(this.chunks)];
-      const b = this.chunks[0];
-      const fin = (b[0] & 0x80) !== 0;
-      const opcode = b[0] & 0x0f;
-      if (b[0] & 0x70) return this.close(1002, "rsv");
-      if (!(b[1] & 0x80)) return this.close(1002, "unmasked");
-      let len = b[1] & 0x7f;
-      let off = 2;
-      if (len === 126) {
-        if (b.length < 4) return;
-        len = b.readUInt16BE(2);
-        off = 4;
-      } else if (len === 127) {
-        if (b.length < 10) return;
-        const hi = b.readUInt32BE(2);
-        len = hi >= 0x200000 ? Infinity : hi * 2 ** 32 + b.readUInt32BE(6);
-        off = 10;
-      }
-      const control = (opcode & 0x8) !== 0;
-      if (control) {
-        if (!fin || len > 125 || (opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa)) return this.close(1002, "bad control");
-      } else {
-        if (opcode === 0x2) return this.close(1003, "text only");
-        if (opcode !== 0x0 && opcode !== 0x1) return this.close(1002, "opcode");
-        if ((opcode === 0x0) !== Boolean(this.frag)) return this.close(1002, "fragment");
-        // T9: the size cap is enforced from the frame HEADER, before the payload is buffered, decoded or JSON-parsed.
-        if ((this.frag?.bytes ?? 0) + len > this.maxMessageBytes) return this.close(1009, "too big");
-      }
-      if (this.buffered < off + 4 + len) return;
-      const frame = this.take(off + 4 + len);
-      const mask = frame.subarray(off, off + 4);
-      const payload = Buffer.from(frame.subarray(off + 4));
-      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-      if (control) {
-        if (opcode === 0x9) {
-          const [h, p] = encodeFrame(0xa, payload);
-          this.socket.write(Buffer.concat([h, p]));
-        } else if (opcode === 0x8) {
-          const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
-          return this.close(code >= 1000 && code < 5000 && code !== 1005 && code !== 1006 ? code : 1000);
-        }
+    let i = 0;
+    while (i < chunk.length && !this.closing) {
+      if (!this.cur) {
+        const need = this.hdrLen < 2 ? 2 : headerSize(this.hdr[1]);
+        const k = Math.min(need - this.hdrLen, chunk.length - i);
+        chunk.copy(this.hdr, this.hdrLen, i, i + k);
+        this.hdrLen += k;
+        i += k;
+        if (this.hdrLen < need) continue;
+        if (need === 2) this.checkHead();
+        else this.startFrame(need);
         continue;
       }
-      if (!this.frag) this.frag = { bytes: 0, parts: [] };
-      this.frag.parts.push(payload);
-      this.frag.bytes += payload.length;
-      if (!fin) continue;
-      const whole = this.frag.parts.length === 1 ? this.frag.parts[0] : Buffer.concat(this.frag.parts);
-      this.frag = null;
-      let text;
-      try {
-        text = this.decoder.decode(whole);
-      } catch {
-        return this.close(1007, "utf8");
+      const cur = this.cur;
+      const k = Math.min(cur.len - cur.got, chunk.length - i);
+      if (cur.buf.length < cur.got + k) {
+        const grown = Buffer.allocUnsafe(Math.min(cur.len, Math.max(cur.got + k, cur.buf.length * 2, 16 * 1024)));
+        cur.buf.copy(grown, 0, 0, cur.got);
+        cur.buf = grown;
       }
-      try {
-        this.onText(text);
-      } catch {
-        this.close(1011);
-      }
+      const { buf, mask } = cur;
+      for (let j = 0; j < k; j++) buf[cur.got + j] = chunk[i + j] ^ mask[(cur.got + j) & 3];
+      cur.got += k;
+      i += k;
+      if (cur.got === cur.len) this.endFrame();
+    }
+  }
+  /** First two header bytes: everything except the extended length is checked before more is read. */
+  checkHead() {
+    const [b0, b1] = this.hdr;
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    if (b0 & 0x70) return this.close(1002, "rsv");
+    if (!(b1 & 0x80)) return this.close(1002, "unmasked");
+    if (opcode & 0x8) {
+      // control frames may sit between the fragments of a message (RFC 6455 §5.4); they never touch this.frag
+      if (!fin || (b1 & 0x7f) > 125 || (opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa)) return this.close(1002, "bad control");
+      return;
+    }
+    if (opcode === 0x2) return this.close(1003, "text only");
+    if (opcode !== 0x0 && opcode !== 0x1) return this.close(1002, "opcode");
+    if ((opcode === 0x0) !== Boolean(this.frag)) return this.close(1002, "fragment");
+    // every data frame counts, 0-byte continuations included: a message is at most maxFragments frames
+    if (this.frag && this.frag.count >= this.maxFragments) return this.close(1009, "too many fragments");
+  }
+  /** Whole header in: T9 caps the size from the HEADER, before any payload is buffered, decoded or JSON-parsed. */
+  startFrame(size) {
+    const h = this.hdr;
+    let len = h[1] & 0x7f;
+    if (len === 126) len = h.readUInt16BE(2);
+    else if (len === 127) {
+      const hi = h.readUInt32BE(2);
+      len = hi >= 0x200000 ? Infinity : hi * 2 ** 32 + h.readUInt32BE(6);
+    }
+    const opcode = h[0] & 0x0f;
+    if (!(opcode & 0x8) && (this.frag?.bytes ?? 0) + len > this.maxMessageBytes) return this.close(1009, "too big");
+    this.cur = { fin: (h[0] & 0x80) !== 0, opcode, len, mask: Buffer.from(h.subarray(size - 4, size)), buf: EMPTY, got: 0 };
+    this.hdrLen = 0;
+    if (len === 0) this.endFrame();
+  }
+  endFrame() {
+    const { fin, opcode, buf } = this.cur;
+    this.cur = null;
+    if (opcode === 0x9) return void this.writeControl(0xa, buf);
+    if (opcode === 0x8) {
+      const code = buf.length >= 2 ? buf.readUInt16BE(0) : 1000;
+      return this.close(code >= 1000 && code < 5000 && code !== 1005 && code !== 1006 ? code : 1000);
+    }
+    if (opcode === 0xa) return;
+    if (!this.frag) this.frag = { bytes: 0, count: 0, parts: [] };
+    this.frag.count++;
+    if (buf.length) {
+      this.frag.parts.push(buf);
+      this.frag.bytes += buf.length;
+    }
+    if (!fin) return;
+    const { parts } = this.frag;
+    this.frag = null;
+    const whole = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    let text;
+    try {
+      text = this.decoder.decode(whole);
+    } catch {
+      return this.close(1007, "utf8");
+    }
+    try {
+      this.onText(text);
+    } catch {
+      this.close(1011);
     }
   }
 }
@@ -391,6 +424,12 @@ export function createRelayServer(opts = {}) {
     pingIntervalMs = 30_000,
     maxBufferedBytes = 8 * 1024 * 1024,
     maxMessageBytes = MAX_WIRE_CHARS,
+    maxFragments = 128,
+    clientHelloTimeoutMs = 10_000,
+    maxConnections = maxSockets + 256,
+    headersTimeoutMs = 10_000,
+    requestTimeoutMs = 15_000,
+    httpIdleTimeoutMs = 30_000,
     now = Date.now,
     onEvent = () => {},
   } = opts;
@@ -475,7 +514,10 @@ export function createRelayServer(opts = {}) {
     }
     if (allowedHostId && hostId !== allowedHostId) return rejectUpgrade(socket, 403, "host-not-allowed", role);
     const key = String(req.headers["sec-websocket-key"] ?? "");
+    // RFC 6455 §4.2.1: Connection must carry the Upgrade token (it may list others, e.g. "keep-alive, Upgrade").
+    const connTokens = String(req.headers.connection ?? "").split(",").map((x) => x.trim().toLowerCase());
     if (
+      !connTokens.includes("upgrade") ||
       String(req.headers.upgrade ?? "").toLowerCase() !== "websocket" ||
       String(req.headers["sec-websocket-version"] ?? "") !== "13" ||
       decodeB64(key, 16) === null
@@ -490,7 +532,9 @@ export function createRelayServer(opts = {}) {
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     socket.setNoDelay(true);
     socket.setKeepAlive(true, pingIntervalMs);
-    const conn = new WsConn(socket, { maxMessageBytes });
+    socket.setTimeout(0); // the HTTP idle timeout is for requests; WsConn has its own liveness sweep
+    const conn = new WsConn(socket, { maxMessageBytes, maxFragments, maxBufferedBytes });
+    conn.onOverflow = () => event({ type: "write-backpressure", role });
     conn.ip = ip;
     conn.role = role;
     conn.hostId = hostId;
@@ -600,7 +644,17 @@ export function createRelayServer(opts = {}) {
     conn.cid = cid;
     conn.host = slot.host;
     slot.clients.set(cid, conn);
+    // A real client sends its E2EE handshake (msg1) as soon as the socket opens. One that sends no msg at all (only
+    // pings/pongs, or nothing) would otherwise hold a per-host client slot forever, so it gets the same bound as an
+    // unproven host. After the first msg, idleness is the E2EE session's business (the host closes a cid it rejects).
+    let helloed = false;
+    const hello = setTimeout(() => {
+      event({ type: "client-hello-timeout", role: "client" });
+      conn.close(1008, "no handshake");
+    }, clientHelloTimeoutMs);
+    hello.unref?.();
     conn.onClose = () => {
+      clearTimeout(hello);
       release();
       const s = slots.get(hostId);
       if (s?.clients.get(cid) === conn) s.clients.delete(cid);
@@ -620,6 +674,10 @@ export function createRelayServer(opts = {}) {
         if (h.bufferedAmount > maxBufferedBytes) {
           event({ type: "host-backpressure", role: "client" });
           return conn.close(1013, "host busy"); // onClose tells the host
+        }
+        if (!helloed) {
+          helloed = true;
+          clearTimeout(hello);
         }
         h.sendJson({ t: "msg", cid, b: m.b });
         return;
@@ -656,12 +714,30 @@ export function createRelayServer(opts = {}) {
     });
   }
 
-  const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 5_000 }, onRequest);
+  // Raw TCP sockets are bounded before any HTTP parsing (Funnel peers are all loopback, so no per-IP cap applies here):
+  // maxConnections counts pre-upgrade, plain HTTP and upgraded sockets alike; a socket that never finishes its headers
+  // is dropped at headersTimeoutMs (checked every second, not Node's default 30 s), and an idle HTTP socket (including a
+  // slow reader stalling a static response) at httpIdleTimeoutMs.
+  const server = createServer(
+    {
+      requestTimeout: requestTimeoutMs,
+      headersTimeout: headersTimeoutMs,
+      keepAliveTimeout: 5_000,
+      connectionsCheckingInterval: Math.min(1_000, headersTimeoutMs),
+    },
+    onRequest,
+  );
+  server.maxConnections = maxConnections;
+  server.setTimeout(httpIdleTimeoutMs);
+  server.on("drop", () => event({ type: "tcp-dropped", reason: "max-connections" }));
   server.on("upgrade", onUpgrade);
   server.on("clientError", (_e, socket) => {
     try {
-      socket.end(headerLines(400));
+      if (socket.writable) socket.end(headerLines(400));
     } catch {}
+    // end() only half-closes: a peer that never sends its FIN must not keep counting against maxConnections
+    const t = setTimeout(() => socket.destroy(), 1000);
+    t.unref?.();
   });
 
   // Liveness (half-open sockets): ping every interval; a socket that sent nothing at all (not even a pong) since the
