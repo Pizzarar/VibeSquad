@@ -2733,7 +2733,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                       const fam = reviewFamilyOf(c?.provider, c?.model);
                       // idea-1798: a Claude candidate on a model line no Claude writer used, while gemini + opencode are capped.
                       // Only a Review-role profile, never Haiku (the role route uses Haiku only when the stakes pick it; an
-                      // old-name failover has no stakes pick): Review - Gemini must not fail over into Check - Haiku.
+                      // old-name failover has no stakes pick): an old review name never fails over into the cheap check profile.
                       const cross =
                         fam === "claude" &&
                         isReviewRole(String(c?.name ?? "")) &&
