@@ -208,21 +208,26 @@ test("shellMayWrite: read-only commands are not writes", () => {
     "rg -n 'x > y' server | wc -l",
     "ls -la > /dev/null 2>&1",
     "cat a.txt >&2",
-    "for f in *.ts; do grep -c x \"$f\"; done",
+    "for f in a.ts b.ts; do grep -c x a.ts; done",
     "timeout 30 git diff HEAD~1 --stat",
-    "python3 -c 'print(1+1)'",
     "find . -name '*.mjs' -type f",
     "sed -n 1,40p server/x.mjs",
     "git -C /w/unit show HEAD --stat",
     "git branch -a --contains abc",
     "vs who lead && vs log --since-me",
     "echo probe > ~/.cache/sb-x/out.txt",
-    "env FOO=1 git rev-parse HEAD",
+    "env git rev-parse HEAD",
+    "command -v node",
+    "[ -f a.txt ] && echo yes",
+    "git --no-pager log --format='%h %s' -n 5 -- 'src/*.ts'",
+    "git fetch origin && git fetch --prune origin master",
+    "sort -rn f | uniq -c",
+    "tree -L 2 src",
+    "rg -n --pre-glob '*.gz' foo src",
     "jq '.a' < data.json",
     "git stash list",
     "git worktree list",
     "awk '{print $1}' file.txt",
-    "",
   ]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
@@ -314,6 +319,8 @@ test("rn-3420d9683a8e M4: sed / awk are read-only only with known-safe options a
     "awk '{system(\"rm x\")}' f",
     "awk '{print > \"out\"}' f",
     "awk",
+    // rn-80f82116e662 M2: any `|` in an awk program may write (this one is only `||`: over-counted, the safe side).
+    "awk -vn=3 -F, 'a || b {print}' f",
   ]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
@@ -332,9 +339,40 @@ test("rn-3420d9683a8e M4: sed / awk are read-only only with known-safe options a
     "git log | sed 's/^/  /' | head",
     "awk -F: '{print $1}' /etc/passwd",
     "awk -v n=3 'NR<n' f",
-    "awk -vn=3 -F, 'a || b {print}' f",
     "awk '{print $1}' file.txt",
   ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
+// ---- rn-80f82116e662: the shell classifier is an allowlist. A call is read-only only when every segment is a known program
+// (bare name) with known-safe options and plain literal words; anything else may write. Reviewer attack strings verbatim.
+
+test("rn-80f82116e662 H1: wrapper flags cannot smuggle a command past the classifier; path-qualified programs may write", () => {
+  for (const cmd of [
+    "env -u cat rm -rf foo",
+    "env -u cat node -e \"require('fs').writeFileSync('x', 'y')\"",
+    "env -u echo rm -rf foo",
+    "env -C ls rm -rf foo",
+    "env -u cat echo PWNED",
+    "env --unset cat rm -rf foo",
+    "env -i cat a",
+    "env FOO=1 git rev-parse HEAD", // an assignment (GIT_EXTERNAL_DIFF=..., PAGER=...) can run anything
+    "GIT_EXTERNAL_DIFF='touch x' git diff",
+    "timeout -k 1 5 cat a",
+    "timeout --signal=KILL 5 cat a",
+    "timeout cat rm -rf foo",
+    "nice -n 5 cat a",
+    "nohup cat a",
+    "command -p rm -rf foo",
+    "time -p cat a",
+    "./cat a",
+    "/tmp/x/cat a",
+    "~/bin/git status",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of ["timeout 30 cat a", "timeout 1.5m git status", "nice cat a", "env cat a", "env", "command cat a", "time git status"]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
 });

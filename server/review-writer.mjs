@@ -188,41 +188,64 @@ export function reviewRangeBaseOf(labels) {
   return "";
 }
 
-// Shell read-only classifier (conservative: anything it does not recognise may write).
-const READ_ONLY_PROGRAMS = new Set([
-  "cd", "pushd", "popd", "pwd", "ls", "ll", "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "wc", "echo",
-  "printf", "true", "false", "test", "[", "[[", "]]", "]", "cut", "tr", "jq", "diff", "stat", "file", "which", "type", "date", "sleep",
-  "basename", "dirname", "realpath", "readlink", "du", "df", "tree", "nl", "column", "comm", "xxd", "od", "hexdump", "sha1sum",
-  "sha256sum", "md5sum", "id", "whoami", "hostname", "uname", "printenv", "exit", "local", "export", "unset", "shopt", "nproc",
-  "free", "uptime", "ps", "pgrep", "read", "return", "break", "continue",
+// Shell read-only classifier. rn-80f82116e662: an allowlist, fail closed by construction. A shell call is read-only ONLY when
+// every segment is a known program named bare (no path), with known-safe options, and every word is plain literal text:
+//   - any unquoted `$` or backtick (in double quotes too), glob `*?[`, brace `{`, extglob `!( +( @(`, process substitution,
+//     heredoc or here-string makes the whole call may-write (the tokenizer returns null);
+//   - a `NAME=value` assignment, a wrapper with any flag (env -u, timeout -k, nice -n ...), an interpreter (python, node, npm,
+//     bash -c, eval, source, xargs), and every program not listed here may write;
+//   - an output redirect is safe only to /dev/null|stdout|stderr or a fully literal path under /tmp/, ~/.cache/ (unquoted ~)
+//     or /home/<user>/.cache/ with no `..` segment.
+// Over-counting only means the older, stricter result (more writer families). Known limit: a scratch path that is a symlink
+// (made earlier, e.g. `ln -s <worktree> /tmp/x`) is not resolved; the `ln` call itself counts as a write at its own time.
+// Programs with no option that writes a file or runs a command: any option and operand is fine.
+const PLAIN_READ_ONLY_PROGRAMS = new Set([
+  "cd", "pushd", "popd", "pwd", "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "echo", "printf", "true", "false",
+  ":", "test", "[", "[[", "cut", "tr", "jq", "diff", "cmp", "stat", "which", "type", "date", "sleep", "basename", "dirname",
+  "realpath", "readlink", "du", "df", "nl", "column", "comm", "od", "hexdump", "sha1sum", "sha256sum", "md5sum", "id", "whoami",
+  "uname", "printenv", "nproc", "free", "uptime", "ps", "pgrep", "exit", "return", "break", "continue", "set",
 ]);
 // Compound-command words: leading ones are stripped (`do rm x` is judged as `rm x`); a loop/case header or a closer alone is no write.
 const SHELL_LEAD_KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time"]);
-const SHELL_HEADER_KEYWORDS = new Set(["for", "case", "select", "done", "fi", "esac", "in", "}", "{"]);
-const WRAPPER_PROGRAMS = new Set(["timeout", "env", "command", "nice", "time", "nohup", "builtin"]);
+const SHELL_HEADER_KEYWORDS = new Set(["for", "case", "select", "done", "fi", "esac", "in"]);
+/** Unquoted `[ ] { }` are glob / brace syntax inside a word; alone as a whole word they are literal (test, groups). */
+const STANDALONE_BRACKET_WORDS = new Set(["[", "]", "[[", "]]", "{", "}"]);
+const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
+const DURATION_RE = /^\d+(?:\.\d+)?[smhd]?$/;
 const GIT_READ_ONLY = new Set([
   "status", "log", "show", "diff", "rev-parse", "describe", "ls-files", "ls-tree", "blame", "merge-base", "cat-file", "grep",
-  "shortlog", "rev-list", "name-rev", "for-each-ref", "show-ref", "whatchanged", "count-objects", "fetch", "help", "version",
-  "--version", "range-diff", "check-ignore", "var", "annotate", "show-branch", "cherry", "difftool",
+  "shortlog", "rev-list", "name-rev", "for-each-ref", "show-ref", "whatchanged", "count-objects", "help", "version",
+  "range-diff", "check-ignore", "var", "annotate", "show-branch", "cherry",
 ]);
 const VS_READ_ONLY = new Set([
   "who", "whoami", "status", "log", "inbox", "profiles", "verdict", "wait", "send", "watch", "help", "--help", "-h", "report",
   "cap", "usage", "lessons", "handoff-show", "version", "--version",
 ]);
-const SAFE_REDIRECT_RE = /^(?:\/dev\/(?:null|stdout|stderr)|&\d*-?|\/tmp\/\S*|~\/\.cache\/\S*|\$HOME\/\.cache\/\S*|\$\{HOME\}\/\.cache\/\S*|\/home\/[^/\s]+\/\.cache\/\S*)$/;
 /** A `..` path segment: `/tmp/../<worktree>/f` climbs out of a scratch dir (rn-3420d9683a8e H3). */
 const DOTDOT_SEGMENT_RE = /(?:^|\/)\.\.(?:\/|$)/;
-const PY_WRITE_RE = /\bopen\s*\(|\bwrite|\bos\b|shutil|subprocess|pathlib|\bPath\s*\(|\bexec\b|\beval\b|__import__|system|remove|unlink|rename|mkdir|rmdir|chmod|import\s+\*/;
 
-/** Split a shell command into words and operators, keeping quoted text (with its quotes stripped) as one word. */
+/**
+ * Split a shell command into words ({ w, tilde }) and operators ({ op: ";" | "<" }, { redir: true }), quotes stripped.
+ * null (cannot tell: may write) on any expansion, glob, substitution, heredoc or unbalanced quote. `tilde` = the word starts
+ * with an unquoted `~` (tilde expansion; a quoted one is a literal directory named ~).
+ */
 function shellWords(cmd) {
   const toks = [];
   let cur = "";
   let has = false;
-  const push = () => { if (has) toks.push({ w: cur }); cur = ""; has = false; };
-  for (let i = 0; i < cmd.length; i++) {
+  let tilde = false;
+  let bracket = false;
+  let bad = false;
+  const push = () => {
+    if (has) {
+      if (bracket && !STANDALONE_BRACKET_WORDS.has(cur)) bad = true; // `[ab].ts`, `{a,b}`: glob / brace expansion
+      toks.push({ w: cur, tilde });
+    }
+    cur = ""; has = false; tilde = false; bracket = false;
+  };
+  for (let i = 0; i < cmd.length && !bad; i++) {
     const c = cmd[i];
-    if (c === "'" ) {
+    if (c === "'") {
       const j = cmd.indexOf("'", i + 1);
       if (j < 0) return null; // unbalanced: cannot tell
       cur += cmd.slice(i + 1, j); has = true; i = j; continue;
@@ -231,23 +254,29 @@ function shellWords(cmd) {
       let j = i + 1;
       let body = "";
       for (; j < cmd.length && cmd[j] !== '"'; j++) {
-        if (cmd[j] === "\\" && j + 1 < cmd.length) { body += cmd[j + 1]; j++; continue; }
-        body += cmd[j];
+        const d = cmd[j];
+        if (d === "\\" && j + 1 < cmd.length && '$`"\\\n'.includes(cmd[j + 1])) {
+          if (cmd[j + 1] !== "\n") body += cmd[j + 1];
+          j++;
+          continue;
+        }
+        if (d === "$" || d === "`") return null; // expansion / substitution inside double quotes: fail closed
+        body += d;
       }
       if (j >= cmd.length) return null;
-      if (/\$\(|`/.test(body)) return null; // substitution inside quotes: not judged here, fail closed
       cur += body; has = true; i = j; continue;
     }
     if (c === "\\" && i + 1 < cmd.length) {
       if (cmd[i + 1] === "\n") { i++; continue; }
       cur += cmd[i + 1]; has = true; i++; continue;
     }
-    if (c === "`") return null;
-    if (c === "$" && cmd[i + 1] === "(") return null; // $(...) / $((...)): fail closed
-    if (c === "<" && cmd[i + 1] === "<") return null; // heredoc: its body is often a file write
+    // rn-80f82116e662 H2: no expansion of any kind. `$X`, `${X}`, `$(...)`, `$'...'`, backticks, globs.
+    if (c === "$" || c === "`" || c === "*" || c === "?") return null;
+    if (c === "<" && cmd[i + 1] === "<") return null; // heredoc / here-string: its body is often a file write
     // rn-3420d9683a8e H3: process substitution <(...) / >(...) runs a command the outer one would hide: fail closed.
     if ((c === "<" || c === ">") && cmd[i + 1] === "(") return null;
-    if (/\s/.test(c) && c !== "\n") { push(); continue; }
+    if (c === "(" && has && /[!+@]$/.test(cur)) return null; // extglob !(x) +(x) @(x)
+    if (c === " " || c === "\t") { push(); continue; } // bash splits on IFS only: other whitespace is part of a word
     if (c === "\n" || c === ";" || c === "(" || c === ")") { push(); toks.push({ op: ";" }); continue; }
     if (c === "&" && cmd[i + 1] === "&") { push(); toks.push({ op: ";" }); i++; continue; }
     if (c === "|") { push(); toks.push({ op: ";" }); if (cmd[i + 1] === "|" || cmd[i + 1] === "&") i++; continue; }
@@ -255,53 +284,107 @@ function shellWords(cmd) {
     if (c === "&") { push(); toks.push({ op: ";" }); continue; }
     if (c === ">") {
       // `2>&1`, `>/dev/null`: the fd digits before > belong to the redirect.
-      if (/^\d+$/.test(cur)) { cur = ""; has = false; } else push();
+      if (/^\d+$/.test(cur) && !tilde) { cur = ""; has = false; } else push();
       if (cmd[i + 1] === ">") i++;
-      if (cmd[i + 1] === "&") { // >&2 / 2>&1: fd duplication, no file
+      if (cmd[i + 1] === "&") {
+        // >&2 / 2>&1 / >&-: fd duplication, no file. `>&file` (any other word) writes stdout+stderr to the file.
         let j = i + 2;
         while (j < cmd.length && /[\d-]/.test(cmd[j])) j++;
-        i = j - 1;
-        continue;
+        if (j > i + 2 && (j >= cmd.length || /[ \t\n;|&()<>]/.test(cmd[j]))) { i = j - 1; continue; }
+        i++;
       }
       toks.push({ redir: true });
       continue;
     }
     if (c === "<") { push(); toks.push({ op: "<" }); continue; }
+    if (c === "~" && !has) tilde = true;
+    if (c === "[" || c === "]" || c === "{" || c === "}") bracket = true;
     cur += c; has = true;
   }
+  if (bad) return null;
   push();
-  return toks;
+  return bad ? null : toks;
 }
 
 function segmentMayWrite(words) {
   let i = 0;
   while (i < words.length && SHELL_LEAD_KEYWORDS.has(words[i])) i++;
   if (i < words.length && SHELL_HEADER_KEYWORDS.has(words[i])) return false;
-  while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) i++; // VAR=value prefixes
-  // Wrappers: `timeout 30 x`, `env -u X x`, `nice -n 5 x`.
-  while (i < words.length && WRAPPER_PROGRAMS.has(words[i])) {
-    i++;
-    while (i < words.length && (/^-/.test(words[i]) || /^\d+[smhd]?$/.test(words[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) i++;
+  // rn-80f82116e662 H1: wrappers are unwrapped only without flags (`timeout 30 x`, `nice x`, `env x`, `command x`); any flag
+  // may take a value that hides the real program (`env -u cat rm -rf foo`), so it may write.
+  for (;;) {
+    const w = words[i];
+    const next = words[i + 1];
+    if (w === "timeout") {
+      if (next === undefined) return false;
+      if (!DURATION_RE.test(next)) return true;
+      i += 2;
+      continue;
+    }
+    if (w === "command" && (next === "-v" || next === "-V")) return false; // prints where a name resolves; runs nothing
+    if (w === "env" || w === "nice" || w === "command" || w === "builtin") {
+      if (next === undefined) return false; // `env` / `nice` alone print
+      if (next.startsWith("-")) return true;
+      i++;
+      continue;
+    }
+    break;
   }
-  const rest = words.slice(i);
-  if (!rest.length) return false;
-  const prog = rest[0].replace(/^.*\//, "");
-  const args = rest.slice(1);
+  if (i >= words.length) return false;
+  // An assignment (GIT_EXTERNAL_DIFF=..., PAGER=..., HOME=..., X=..) can run anything or redirect a later write.
+  if (ASSIGNMENT_RE.test(words[i])) return true;
+  const prog = words[i];
+  if (prog.includes("/")) return true; // ./cat, /tmp/x/cat: not the system program
+  const args = words.slice(i + 1);
+  if (PLAIN_READ_ONLY_PROGRAMS.has(prog)) return false;
   if (prog === "git") return gitMayWrite(args);
   if (prog === "vs") return vsMayWrite(args);
   if (prog === "sed") return sedMayWrite(args);
-  if (prog === "find") return args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)$/.test(a));
-  if (prog === "sort") return args.some((a) => /^-[A-Za-z]*o|^--output/.test(a));
-  if (prog === "uniq") return args.filter((a) => !a.startsWith("-")).length > 1;
+  if (prog === "find") return findMayWrite(args);
+  if (prog === "sort") return sortMayWrite(args);
+  if (prog === "uniq") return args.filter((a) => !a.startsWith("-")).length > 1; // `uniq in out` writes out
   if (prog === "awk" || prog === "gawk" || prog === "mawk") return awkMayWrite(args);
-  if (prog === "python" || prog === "python3") {
-    const c = args.indexOf("-c");
-    if (c < 0 || c !== args.findIndex((a) => a.startsWith("-"))) return true; // a script or a module: may write
-    const code = args[c + 1] ?? "";
-    return PY_WRITE_RE.test(code);
+  // rg runs a command for --pre and --hostname-bin.
+  if (prog === "rg") return args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));
+  if (prog === "tree") return args.some((a) => /^-[^-]*o|^--o/.test(a)); // -o <file>
+  if (prog === "file") return args.some((a) => /^-[^-]*C|^--c/.test(a)); // -C / --compile writes <magic>.mgc
+  return true; // python, node, npm, sh -c, xargs, eval, xxd, tee, cp, anything unknown
+}
+
+// rn-80f82116e662 M2: find predicates are allowlisted (-delete, -exec*, -ok*, -fprint*, -fls and anything unknown may write).
+const FIND_SAFE = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-regextype", "-type", "-xtype",
+  "-maxdepth", "-mindepth", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-newer", "-anewer", "-cnewer", "-size",
+  "-empty", "-print", "-print0", "-printf", "-ls", "-prune", "-not", "-o", "-or", "-a", "-and", "-true", "-false", "-follow",
+  "-L", "-P", "-H", "-perm", "-user", "-group", "-uid", "-gid", "-nouser", "-nogroup", "-links", "-inum", "-samefile", "-lname",
+  "-ilname", "-depth", "-xdev", "-mount", "-readable", "-writable", "-executable", "-quit", "-noleaf", "-daystart",
+]);
+
+function findMayWrite(args) {
+  return args.some((a) => a.startsWith("-") && !FIND_SAFE.has(a) && !/^-\d+[a-zA-Z]?$/.test(a)); // -mtime -1, -size -10k
+}
+
+const SORT_SAFE_LONG_RE = /^--(?:numeric-sort|reverse|unique|version-sort|human-numeric-sort|ignore-case|stable|general-numeric-sort|month-sort|random-sort|zero-terminated|dictionary-order|ignore-leading-blanks|ignore-nonprinting|check(?:=[a-z-]+)?|merge|debug|key=.*|field-separator=.*|buffer-size=.*|parallel=\d+|sort=[a-z-]+)$/;
+
+/** sort writes with -o / --output (or any GNU prefix of it) and runs --compress-program: only known flags are read-only. */
+function sortMayWrite(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    if (!a.startsWith("-") || a === "-") continue;
+    if (a.startsWith("--")) {
+      if (SORT_SAFE_LONG_RE.test(a)) continue;
+      if (/^--(?:key|field-separator|buffer-size)$/.test(a)) { i++; continue; }
+      return true;
+    }
+    for (let j = 1; j < a.length; j++) {
+      const ch = a[j];
+      if ("bcCdfghiMmnRrsuVz".includes(ch)) continue;
+      if ("ktS".includes(ch)) { if (j === a.length - 1) i++; break; }
+      return true; // -o, -T, anything unknown
+    }
   }
-  if (prog === "set") return false;
-  return !READ_ONLY_PROGRAMS.has(prog);
+  return false;
 }
 
 // rn-3420d9683a8e M4: sed and awk are read-only only when every option is a known-safe one and the script is judged safe;
@@ -404,8 +487,9 @@ function sedScriptMayWrite(script) {
 }
 
 const AWK_SAFE_FLAGS = new Set(["-b", "-c", "-n", "-N", "-P", "-r", "-S", "-t", "--posix", "--traditional", "--sandbox", "--characters-as-bytes", "--non-decimal-data", "--use-lc-numeric", "--re-interval"]);
-// May write: system(), an output redirect, a pipe (print | cmd, cmd | getline), getline, gawk @load / @include.
-const AWK_WRITE_RE = /system\s*\(|print[f]?[^;}]*>|(?:^|[^|])\|(?!\|)|getline|@load|@include/;
+// rn-80f82116e662 M2: may write = any `>` or `|` anywhere in the program (a redirect or pipe even inside a string literal's
+// neighbourhood: no awk parsing), system, getline, gawk @-directives / indirect calls. `NR > 1` is over-counted: the safe side.
+const AWK_WRITE_RE = /[>|]|system|getline|@/;
 
 function awkMayWrite(args) {
   let i = 0;
@@ -416,7 +500,7 @@ function awkMayWrite(args) {
     if (a === "-F" || a === "-v") { i++; continue; }
     if (/^-[Fv]./.test(a) || /^--(?:field-separator|assign)=/.test(a)) continue;
     if (AWK_SAFE_FLAGS.has(a)) continue;
-    return true; // -f, -i, -l, -o, -d, -p, -E, --include, anything unknown
+    return true; // -f, -i, -l, -o, -d, -p, -e, -E, --include, anything unknown
   }
   const program = args[i];
   if (program === undefined) return true;
@@ -425,19 +509,41 @@ function awkMayWrite(args) {
 
 const BRANCH_READ_FLAG_RE = /^(?:-a|-r|-v|-vv|--all|--remotes|--show-current|--sort=.*|--format=.*|--color(?:=.*)?|--no-color|--verbose|--no-abbrev|--abbrev=.*)$/;
 const BRANCH_LIST_FLAG_RE = /^(?:--list|-l|--contains|--no-contains|--merged|--no-merged|--points-at)$/;
+// rn-80f82116e662 M2: git globals are allowlisted. -c, --config-env and --exec-path set a command git will run
+// (core.fsmonitor, diff.external, core.pager ...): may write.
+const GIT_GLOBAL_FLAGS = new Set(["--no-pager", "-P", "-p", "--paginate", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--bare"]);
+const GIT_GLOBAL_VALUED = new Set(["-C", "--git-dir", "--work-tree", "--namespace"]);
+// Long options that write a file or run a command; git accepts any unambiguous prefix (`--outp=x` is --output).
+const GIT_WRITE_LONG = ["output", "open-files-in-pager", "upload-pack", "receive-pack", "exec", "exec-path", "config-env"];
+const GIT_FETCH_SAFE = new Set(["--all", "--prune", "-p", "--quiet", "-q", "--tags", "-t", "--no-tags", "-n", "--verbose", "-v", "--dry-run"]);
+const GIT_CONFIG_READ_ACTION_RE = /^(?:--get|--get-all|--get-regexp|--get-urlmatch|--list|-l)$/;
+const GIT_CONFIG_SAFE_FLAG_RE = /^(?:--get|--get-all|--get-regexp|--get-urlmatch|--list|-l|--global|--local|--system|--worktree|--show-origin|--show-scope|--name-only|-z|--null|--bool|--int|--path|--type=[a-z-]+|--all|--includes|--no-includes)$/;
+
+/** One git argument that writes a file or runs a command (--output and its prefixes, grep -O <pager>, --upload-pack ...). */
+function gitArgMayWrite(a) {
+  if (/^-[^-]*O/.test(a) || a === "-o") return true; // git grep -O[<pager>] runs it (diff's -O<orderfile> is over-counted)
+  if (!a.startsWith("--") || a === "--") return false;
+  const name = a.slice(2).split("=")[0];
+  return GIT_WRITE_LONG.some((d) => d.startsWith(name));
+}
 
 function gitMayWrite(args) {
   let i = 0;
-  // Globals: -C <dir>, -c <k=v>, --no-pager, --git-dir=..., --work-tree=..., -P.
   while (i < args.length && args[i].startsWith("-")) {
-    if (args[i] === "-C" || args[i] === "-c" || args[i] === "--git-dir" || args[i] === "--work-tree" || args[i] === "--namespace") i += 2;
-    else if (/^--version$|^--help$/.test(args[i])) return false;
-    else i++;
+    const a = args[i];
+    if (a === "--version" || a === "--help") return false;
+    if (GIT_GLOBAL_FLAGS.has(a)) { i++; continue; }
+    if (GIT_GLOBAL_VALUED.has(a)) { if (i + 1 >= args.length) return true; i += 2; continue; }
+    if (/^--(?:git-dir|work-tree|namespace)=/.test(a)) { i++; continue; }
+    return true; // -c, --config-env, --exec-path, anything unknown
   }
   const sub = args[i] ?? "";
   const rest = args.slice(i + 1);
   if (!sub) return false;
-  if (GIT_READ_ONLY.has(sub)) return sub === "fetch" ? false : rest.some((a) => /^--output(?:=|$)|^-o$/.test(a));
+  if (rest.some(gitArgMayWrite)) return true;
+  // fetch moves only remote-tracking refs, never a local branch: no refspec with `:`, only known flags (no --upload-pack).
+  if (sub === "fetch") return !rest.every((a) => GIT_FETCH_SAFE.has(a) || (!a.startsWith("-") && !a.includes(":")));
+  if (GIT_READ_ONLY.has(sub)) return false; // difftool is not here: it runs a configured tool
   if (sub === "branch") {
     // Listing only: no args, or read-only flags, with name operands only under a listing flag (--list / --contains ...).
     const listing = rest.some((a) => BRANCH_LIST_FLAG_RE.test(a));
@@ -446,7 +552,12 @@ function gitMayWrite(args) {
   if (sub === "stash") return !["list", "show"].includes(rest[0] ?? "");
   if (sub === "worktree") return rest[0] !== "list";
   if (sub === "remote") return !(rest.length === 0 || rest[0] === "-v" || rest[0] === "show" || rest[0] === "get-url");
-  if (sub === "config") return !rest.some((a) => /^--get|^--list$|^-l$/.test(a));
+  if (sub === "config") {
+    // Read only with a get/list action and nothing but known read flags (`--get k --add x y` adds).
+    const verb = rest[0] === "get" || rest[0] === "list" ? 1 : 0;
+    if (!verb && !rest.some((a) => GIT_CONFIG_READ_ACTION_RE.test(a))) return true;
+    return !rest.slice(verb).every((a) => !a.startsWith("-") || GIT_CONFIG_SAFE_FLAG_RE.test(a));
+  }
   if (sub === "tag") return !(rest.length === 0 || (rest.some((a) => a === "-l" || a === "--list") && rest.every((a) => !a.startsWith("-") || /^(?:-l|--list|--contains|--points-at|--sort=.*|-n\d*)$/.test(a))));
   if (sub === "reflog") return !(rest.length === 0 || rest[0] === "show" || rest[0].startsWith("-"));
   return true;
@@ -464,18 +575,26 @@ function vsMayWrite(args) {
   return !VS_READ_ONLY.has(sub);
 }
 
-/** True when a shell command may change files (conservative: unknown programs, file redirects, substitutions -> true). */
+/** An output redirect target that is not a branch file: /dev/null|stdout|stderr or a literal scratch path (no `..`). */
+function safeRedirectTarget(t) {
+  const w = t.w;
+  if (DOTDOT_SEGMENT_RE.test(w)) return false;
+  if (/^\/dev\/(?:null|stdout|stderr)$/.test(w)) return true;
+  if (/^\/tmp\/[^/]/.test(w) || /^\/home\/[^/]+\/\.cache\/[^/]/.test(w)) return true;
+  return t.tilde && /^~\/\.cache\/[^/]/.test(w);
+}
+
+/** True when a shell command may change files: true unless every segment is provably read-only (see the allowlist above). */
 export function shellMayWrite(command) {
-  const cmd = typeof command === "string" ? command : "";
-  if (!cmd.trim()) return false;
-  const toks = shellWords(cmd);
+  if (typeof command !== "string" || !command.trim()) return true; // an empty call (M3 adds toolCallMayWrite)
+  const toks = shellWords(command);
   if (!toks) return true;
   let words = [];
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
     if (t.redir) {
-      const target = toks[k + 1]?.w;
-      if (target === undefined || !SAFE_REDIRECT_RE.test(target) || DOTDOT_SEGMENT_RE.test(target)) return true;
+      const target = toks[k + 1];
+      if (target?.w === undefined || !safeRedirectTarget(target)) return true;
       k++;
       continue;
     }
