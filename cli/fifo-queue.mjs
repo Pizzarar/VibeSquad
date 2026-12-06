@@ -57,13 +57,14 @@ export function legacyTestLockDir(env = process.env, { platform = process.platfo
  * "taken": ours, release it with the primary (releaseMirror). "held": a live old-code holder has it, so the caller must give
  * its primary lock back. "skipped": the legacy dir or file is unusable (/tmp over quota, an unsafe dir): no old-code run can
  * take it either (an existing old holder still reads "held": O_EXCL fails with EEXIST before any write), so the primary alone
- * stands. acquireStartLock's own rules apply (a dead or stale holder is taken over; onSteal sees it).
+ * stands. A write that fails after the create (EDQUOT with free inodes) is "skipped" too and leaves no empty file behind
+ * (tryCreateLock removes it), so the next caller is not blocked by a ghost holder or steal guard. acquireStartLock's own rules apply (a dead or stale holder is taken over; onSteal sees it).
  */
-export function mirrorLegacyLock(file, { pid = process.pid, alive = pidAlive, staleMs, body, onSteal, ensureDir = ensureTestLockDir } = {}) {
+export function mirrorLegacyLock(file, { pid = process.pid, alive = pidAlive, staleMs, body, onSteal, ensureDir = ensureTestLockDir, createOpts } = {}) {
   if (!file) return "skipped";
   try {
     ensureDir(path.dirname(file));
-    return acquireStartLock(file, { pid, alive, ...(staleMs !== undefined ? { staleMs } : {}), body, onSteal }) ? "taken" : "held";
+    return acquireStartLock(file, { pid, alive, ...(staleMs !== undefined ? { staleMs } : {}), body, onSteal, createOpts }) ? "taken" : "held";
   } catch {
     return "skipped";
   }

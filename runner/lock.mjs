@@ -1,6 +1,6 @@
 // Lockfiles that keep ONE runner per home. Shared by runner/server.mjs (runner.lock, held for the runner's life)
 // and server/backend/runner-client.mjs (starting.lock, held only while one process spawns the runner).
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import path from 'node:path';
 
 export const STALE_START_LOCK_MS = 15000;
@@ -75,9 +75,17 @@ export function readLock(file) {
 
 /**
  * O_EXCL create of `file` holding { pid, startedAt, ...body }. True if we now own it.
- * `open`/`exists`/`sleep`/`budgetMs` are injectable for tests.
+ * A write that fails after the create (EDQUOT/ENOSPC: a block quota or a full disk lets open(wx) through, idea-1644 review H1),
+ * or comes up short, removes the file and rethrows: an empty or half-written lock would read as a holder mid-create, and as a
+ * .steal guard it blocks every stealer for STEAL_GUARD_STALE_MS. The removal checks the inode, so a lock another process put
+ * under the name meanwhile is never deleted.
+ * The fs ops (`open`/`exists`/`write`/`close`/`fstat`/`stat`/`rm`), `sleep` and `budgetMs` are injectable for tests.
  */
-export function tryCreateLock(file, pid = process.pid, { open = openSync, exists = existsSync, sleep = sleepSync, budgetMs = LOCK_CREATE_RETRY_BUDGET_MS, body } = {}) {
+export function tryCreateLock(
+  file,
+  pid = process.pid,
+  { open = openSync, exists = existsSync, sleep = sleepSync, budgetMs = LOCK_CREATE_RETRY_BUDGET_MS, body, write = writeSync, close = closeSync, fstat = fstatSync, stat = statSync, rm = rmSync } = {},
+) {
   const deadline = Date.now() + budgetMs;
   let fd;
   for (let attempt = 0; ; attempt++) {
@@ -99,11 +107,24 @@ export function tryCreateLock(file, pid = process.pid, { open = openSync, exists
       throw e;
     }
   }
+  const data = Buffer.from(JSON.stringify({ pid, startedAt: Date.now(), ...body }));
   try {
-    writeSync(fd, JSON.stringify({ pid, startedAt: Date.now(), ...body }));
-  } finally {
-    closeSync(fd);
+    const n = write(fd, data);
+    if (typeof n === 'number' && n < data.length) throw Object.assign(new Error(`short write to ${file} (${n} of ${data.length} bytes)`), { code: 'EIO' });
+  } catch (e) {
+    let ino = null;
+    try {
+      ino = fstat(fd).ino;
+    } catch {}
+    try {
+      close(fd);
+    } catch {}
+    try {
+      if (ino === null || stat(file).ino === ino) rm(file, { force: true });
+    } catch {} // already gone
+    throw e;
   }
+  close(fd);
   return true;
 }
 
@@ -115,17 +136,18 @@ export function releaseLock(file, pid = process.pid) {
  * Start lock: O_EXCL file with a stale timeout (also stale when its owner pid is dead).
  * Returns true if acquired; false if another live process holds a fresh lock.
  * `body` adds fields to the lock JSON. `onSteal(old, reason)` runs before a stale holder's lock is removed
- * (reason "dead" | "stale"; not called for an unreadable lock).
+ * (reason "dead" | "stale"; not called for an unreadable lock). `createOpts` goes to every tryCreateLock (the lock and the steal
+ * guard; tests inject fs faults there).
  */
-export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = pidAlive, pid = process.pid, body, onSteal, guardStaleMs = STEAL_GUARD_STALE_MS } = {}) {
+export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = pidAlive, pid = process.pid, body, onSteal, guardStaleMs = STEAL_GUARD_STALE_MS, createOpts = {} } = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (tryCreateLock(file, pid, { body })) return true;
+    if (tryCreateLock(file, pid, { ...createOpts, body })) return true;
     const info = readLock(file);
     let age;
     try { age = Date.now() - statSync(file).mtimeMs; } catch { continue; } // vanished: retry
     if (info && alive(info.pid) && age < staleMs) return false;
     if (!info && age < 1000) return false; // created but not yet written
-    if (!stealStaleLock(file, info, { pid, alive, onSteal, guardStaleMs })) return false;
+    if (!stealStaleLock(file, info, { pid, alive, onSteal, guardStaleMs, createOpts })) return false;
   }
   return false;
 }
@@ -138,15 +160,15 @@ const sameHolder = (a, b) => a?.pid === b?.pid && a?.startedAt === b?.startedAt;
  * Under the guard the lock is re-read and removed only if it is still the holder we judged stale.
  * Returns false when another live process is mid-steal (the caller treats the lock as held).
  */
-function stealStaleLock(file, seen, { pid, alive, onSteal, guardStaleMs }) {
+function stealStaleLock(file, seen, { pid, alive, onSteal, guardStaleMs, createOpts = {} }) {
   const guard = `${file}.steal`;
-  if (!tryCreateLock(guard, pid)) {
+  if (!tryCreateLock(guard, pid, createOpts)) {
     let guardAge;
     try { guardAge = Date.now() - statSync(guard).mtimeMs; } catch { guardAge = Infinity; } // released meanwhile
     if (guardAge < guardStaleMs) return false;
     rmSync(guard, { force: true }); // orphaned by a holder that died mid-steal (no-op if it was released)
     // Take the guard in this same call, so clearing an orphan does not use up one of the caller's attempts.
-    if (!tryCreateLock(guard, pid)) return false; // another stealer got it first
+    if (!tryCreateLock(guard, pid, createOpts)) return false; // another stealer got it first
   }
   try {
     const now = readLock(file);

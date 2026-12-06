@@ -27,7 +27,7 @@ import { readdirSync, rmSync, statSync, utimesSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { acquireStartLock, pidAlive, readLock, releaseLock } from "../runner/lock.mjs";
-import { appendQueue, ensureTestLockDir, legacyTestLockDir, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, testLockDir } from "./fifo-queue.mjs";
+import { appendQueue, checkTestLockDir, ensureTestLockDir, legacyTestLockDir, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, testLockDir } from "./fifo-queue.mjs";
 
 export const DEFAULT_POOL_MAX = Object.freeze({ godot: 3 });
 // idea-578 (owner 11-22): 2 of the 3 godot slots are reserved for Squad efi; the 3rd is shared by every Squad.
@@ -182,6 +182,7 @@ export function poolPaths(pool, dir, { legacyDir = dir === undefined ? legacyTes
     queue: path.join(dir, `vibesquad-slot-${pool}.queue`),
     claim: path.join(dir, `vibesquad-slot-${pool}.claim`),
     slot: (i) => path.join(dir, `vibesquad-slot-${pool}-${i}.lock`),
+    legacyDir: legacyDir || null,
     legacySlot: legacyDir ? (i) => path.join(legacyDir, `vibesquad-slot-${pool}-${i}.lock`) : null,
   };
 }
@@ -191,20 +192,34 @@ function agentIdOf(env = process.env) {
 }
 
 /**
- * Who holds the pool's slots: [{index, file, pid, startedAt, agentId, cmd, fresh}] for every lock file that exists, also
+ * Who holds the pool's slots: [{index, file, pid, startedAt, agentId, cmd, fresh[, legacy]}] for every lock file that exists, also
  * slots past `max` (a caller with a bigger --max) since they use the machine all the same. `fresh` is false for a
  * holder that is dead or (with judgeBeat) silent past holdStaleMs: those slots are free for the taking.
+ * idea-1644 cutover (review M1): with paths.legacyDir (and that dir passing checkTestLockDir), slot i of an old-code holder in
+ * the legacy dir counts too (`legacy: true`), so reservations, busy counts and status see it. Per index the new dir's entry
+ * wins unless only the legacy one is fresh; our own mirrors (same pid and startedAt) are the new entry, never a second holder.
  */
-export function poolHolders(paths, { alive = pidAlive, now = Date.now(), holdStaleMs = HOLD_STALE_MS, judgeBeat = true } = {}) {
-  const prefix = `vibesquad-slot-${paths.pool}-`;
+export function poolHolders(paths, opts = {}) {
+  const out = new Map(holdersIn(paths.dir, paths.pool, opts).map((h) => [h.index, h]));
+  if (paths.legacyDir && !checkTestLockDir(paths.legacyDir)) {
+    for (const h of holdersIn(paths.legacyDir, paths.pool, opts)) {
+      const cur = out.get(h.index);
+      if (!cur || (!cur.fresh && h.fresh)) out.set(h.index, { ...h, legacy: true });
+    }
+  }
+  return [...out.values()].sort((a, b) => a.index - b.index);
+}
+
+function holdersIn(dir, pool, { alive = pidAlive, now = Date.now(), holdStaleMs = HOLD_STALE_MS, judgeBeat = true } = {}) {
+  const prefix = `vibesquad-slot-${pool}-`;
   let names = [];
   try {
-    names = readdirSync(paths.dir).filter((n) => n.startsWith(prefix) && /^\d+\.lock$/.test(n.slice(prefix.length)));
+    names = readdirSync(dir).filter((n) => n.startsWith(prefix) && /^\d+\.lock$/.test(n.slice(prefix.length)));
   } catch {}
   const out = [];
   for (const name of names) {
     const index = Number(name.slice(prefix.length, -".lock".length));
-    const file = path.join(paths.dir, name);
+    const file = path.join(dir, name);
     let mtime;
     try {
       mtime = statSync(file).mtimeMs;
@@ -215,7 +230,7 @@ export function poolHolders(paths, { alive = pidAlive, now = Date.now(), holdSta
     const fresh = info ? alive(info.pid) && (!judgeBeat || now - mtime < holdStaleMs) : now - mtime < 1000; // unreadable: mid-create
     out.push({ index, file, pid: info?.pid ?? null, startedAt: info?.startedAt ?? null, agentId: info?.agentId ?? null, squad: normSquad(info?.squad), cmd: info?.cmd ?? null, fresh });
   }
-  return out.sort((a, b) => a.index - b.index);
+  return out;
 }
 
 /**
@@ -563,9 +578,9 @@ export async function runInSlot({ pool, max, reserve, squad = null, timeoutSec =
 }
 
 /** `vs slot status`: the pool's holders and waiters. */
-export function poolStatus(pool, { dir, max, reserve = {}, alive = pidAlive } = {}) {
+export function poolStatus(pool, { dir, legacyDir, max, reserve = {}, alive = pidAlive } = {}) {
   pool = validatePool(pool);
-  const paths = poolPaths(pool, dir);
+  const paths = poolPaths(pool, dir, legacyDir !== undefined ? { legacyDir } : undefined); // no dir: the default + its legacy mirror
   const holders = poolHolders(paths, { alive });
   const { live } = readQueue(paths, { alive });
   return { pool, max, reserve, dir: paths.dir, holders, waiting: live.map((e) => ({ pid: e.pid, agentId: e.agentId, squad: normSquad(e.squad), since: e.at })) };

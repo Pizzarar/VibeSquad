@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { accountHome, ensureTestLockDir, legacyTestLockDir, mirrorLegacyLock, testLockDir } from "../cli/fifo-queue.mjs";
 import { finishSlot, slotHolder, suitePaths, tryAcquireSlot, waitForSlot } from "../scripts/suite-lock.mjs";
-import { beatPoolSlot, poolPaths, releasePoolSlot, tryAcquirePoolSlot } from "../cli/slot-pool.mjs";
+import { beatPoolSlot, poolHolders, poolPaths, poolStatus, releasePoolSlot, tryAcquirePoolSlot, tryClaimPoolSlot } from "../cli/slot-pool.mjs";
 import { acquireStartLock, readLock } from "../runner/lock.mjs";
 import { newerSuite } from "../server/watch-sets.mjs";
 
@@ -182,6 +182,51 @@ test("cutover: an unusable legacy dir (over quota, unsafe) is skipped and the ne
   assert.equal(mirrorLegacyLock(path.join(base, "quota", "x.lock"), { ensureDir: () => { throw Object.assign(new Error("quota"), { code: "EDQUOT" }); } }), "skipped");
 });
 
+// Review H1: /tmp over its block quota lets open(wx) create the mirror and then fails the write (EDQUOT). That must read as
+// "skipped" and leave nothing behind, or the empty lock / .steal guard blocks every new-code suite (1s, then 10s per guard).
+const EDQUOT = () => Object.assign(new Error("EDQUOT: disk quota exceeded"), { code: "EDQUOT" });
+const quotaFull = { write: () => { throw EDQUOT(); } };
+
+test("cutover H1: a mirror write that fails after O_EXCL is skipped, leaves no empty lock, and the next suite mirrors at once", posixOnly, (t) => {
+  const { neu, old: oldDir } = dirs(t);
+  const file = path.join(oldDir, "vibesquad-npm-test.lock");
+  assert.equal(mirrorLegacyLock(file, { body: { agentId: "rn-new" }, createOpts: quotaFull }), "skipped");
+  assert.equal(existsSync(file), false, "no 0-byte mirror left in the legacy dir");
+  const paths = suitePaths(neu, { legacyDir: oldDir });
+  const slot = tryAcquireSlot(paths);
+  assert.ok(slot, "the next suite is not refused by a ghost holder");
+  assert.equal(slot.legacyLock, paths.legacyLock, "and mirrors normally once the write works");
+  finishSlot(paths, slot);
+});
+
+test("cutover H1: a failed steal-guard write over a dead old holder leaves no .steal guard; the next caller takes over at once", posixOnly, (t) => {
+  const { neu, old: oldDir } = dirs(t);
+  const file = path.join(oldDir, "vibesquad-npm-test.lock");
+  writeFileSync(file, JSON.stringify({ pid: DEAD_PID, startedAt: 1, agentId: "rn-old" }));
+  assert.equal(mirrorLegacyLock(file, { createOpts: quotaFull }), "skipped");
+  assert.equal(existsSync(`${file}.steal`), false, "no 0-byte guard left to block stealers for 10s");
+  const paths = suitePaths(neu, { legacyDir: oldDir });
+  const slot = tryAcquireSlot(paths);
+  assert.ok(slot);
+  assert.equal(readLock(file).pid, process.pid, "the dead holder was taken over");
+  finishSlot(paths, slot);
+});
+
+test("cutover H1: a 0-byte mirror left by pre-fix code is taken over after the 1s mid-create grace, not held forever", posixOnly, (t) => {
+  const { neu, old: oldDir } = dirs(t);
+  const file = path.join(oldDir, "vibesquad-npm-test.lock");
+  writeFileSync(file, "");
+  const paths = suitePaths(neu, { legacyDir: oldDir });
+  assert.equal(tryAcquireSlot(paths), null, "within 1s it may still be a holder mid-create");
+  assert.equal(existsSync(paths.lock), false);
+  const past = new Date(Date.now() - 2_000);
+  utimesSync(file, past, past);
+  const slot = tryAcquireSlot(paths);
+  assert.ok(slot);
+  assert.equal(readLock(file).pid, process.pid);
+  finishSlot(paths, slot);
+});
+
 test("cutover: --queue waits on a live old-code holder, shows it, and takes the slot once it is released", posixOnly, async (t) => {
   const { neu, old: oldDir } = dirs(t);
   const oldPaths = suitePaths(oldDir);
@@ -257,6 +302,47 @@ test("cutover pools: a live old-code holder of slot i makes new code take anothe
   releasePoolSlot(slot);
   assert.equal(existsSync(slot.file), false);
   assert.equal(existsSync(slot.legacyFile), false);
+});
+
+// Review M1: the holders list (reservation math, busy counts, `vs slot status`, `vs remote` busy lines) includes live
+// old-code holders in the legacy dir, so a reserved pool is not over-given and status does not read idle.
+test("cutover pools M1: poolHolders and poolStatus include live old-code holders; a mirror is not counted twice", posixOnly, (t) => {
+  const { neu, old: oldDir } = dirs(t);
+  const alive = (pid) => pid === OLD_PID || pid === process.pid;
+  const old0 = tryAcquirePoolSlot(poolPaths("godot", oldDir), { max: 3, pid: OLD_PID, alive, squad: "other" });
+  assert.equal(old0.index, 0);
+  const paths = poolPaths("godot", neu, { legacyDir: oldDir });
+  const seen = poolHolders(paths, { alive });
+  assert.deepEqual(seen.map((h) => [h.index, h.pid, h.fresh, h.legacy]), [[0, OLD_PID, true, true]]);
+  const slot = tryAcquirePoolSlot(paths, { max: 3, alive });
+  assert.equal(slot.index, 1);
+  assert.deepEqual(poolHolders(paths, { alive }).map((h) => [h.index, h.pid, !!h.legacy]), [[0, OLD_PID, true], [1, process.pid, false]], "slot 1's mirror is not a second holder");
+  const st = poolStatus("godot", { dir: neu, legacyDir: oldDir, max: 3, alive });
+  assert.equal(st.holders.filter((h) => h.fresh).length, 2);
+  assert.equal(poolStatus("godot", { dir: neu, max: 3, alive }).holders.length, 1, "an explicit dir alone reads only that dir");
+  releasePoolSlot(slot);
+});
+
+test("cutover pools M1: a reservation counts an old-code holder of the shared slot (godot 3, efi:2)", posixOnly, (t) => {
+  const { neu, old: oldDir } = dirs(t);
+  const alive = (pid) => pid === OLD_PID || pid === process.pid || pid === process.pid + 1;
+  assert.ok(tryAcquirePoolSlot(poolPaths("godot", oldDir), { max: 3, pid: OLD_PID, alive, squad: "other" }), "an old-code non-efi run holds the shared slot");
+  const paths = poolPaths("godot", neu, { legacyDir: oldDir });
+  const reserve = { efi: 2 };
+  assert.equal(tryClaimPoolSlot(paths, { max: 3, reserve, squad: "other", alive }), null, "a second non-efi run would eat efi's reservation");
+  const efi = tryClaimPoolSlot(paths, { max: 3, reserve, squad: "efi", alive });
+  assert.ok(efi, "efi still gets its reserved slot");
+  releasePoolSlot(efi);
+});
+
+test("cutover L1: slotHolder does not read a legacy lock from an unsafe dir", posixOnly, (t) => {
+  const { neu, old: oldDir } = dirs(t);
+  writeFileSync(path.join(oldDir, "vibesquad-npm-test.lock"), JSON.stringify({ pid: OLD_PID, startedAt: 1, agentId: "rn-forged" }));
+  const paths = suitePaths(neu, { legacyDir: oldDir });
+  assert.equal(slotHolder(paths)?.pid, OLD_PID, "a private legacy dir is read");
+  chmodSync(oldDir, 0o777);
+  assert.equal(slotHolder(paths), null, "an open legacy dir is not");
+  chmodSync(oldDir, 0o700);
 });
 
 test("cutover watcher: newerSuite takes the later record per field; the primary wins a tie", () => {

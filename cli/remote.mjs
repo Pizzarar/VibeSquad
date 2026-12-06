@@ -708,7 +708,7 @@ export function getRemoteStatus(hostCfg, { env = process.env, lockDir, now = () 
   const pool = remotePoolName(hostCfg.name);
   const max = slotPool.poolMax(pool, { flag: hostCfg.maxConfigured ? hostCfg.max : undefined, env });
   const dir = lockDir ?? testLockDir(env);
-  const st = slotPool.poolStatus(pool, { dir, max });
+  const st = slotPool.poolStatus(pool, { dir, legacyDir: lockDir ? null : legacyTestLockDir(env), max });
   const nowMs = now();
   const holders = st.holders
     .filter((h) => h.fresh)

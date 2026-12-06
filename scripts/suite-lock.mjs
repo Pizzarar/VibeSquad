@@ -13,7 +13,7 @@ import { randomBytes } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { acquireStartLock, pidAlive, readLock, releaseLock } from "../runner/lock.mjs";
-import { appendQueue, legacyTestLockDir, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, RETRY_CODES, sleepSync, testLockDir } from "../cli/fifo-queue.mjs";
+import { appendQueue, checkTestLockDir, legacyTestLockDir, mirrorLegacyLock, QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue, releaseMirror, RETRY_CODES, sleepSync, testLockDir } from "../cli/fifo-queue.mjs";
 
 // The waiter line (join/beat/done fold) is shared with the named slot pools (cli/slot-pool.mjs) and lives in cli/fifo-queue.mjs.
 export { QUEUE_BEAT_MS, QUEUE_BEAT_STALE_MS, QUEUE_POLL_MS, readQueue };
@@ -38,9 +38,14 @@ export function suitePaths(dir, { legacyDir = dir === undefined ? legacyTestLock
   };
 }
 
-/** Who holds the slot: the lock in the new dir, else an old-code holder of the cutover mirror. null when neither exists. */
+/**
+ * Who holds the slot: the lock in the new dir, else an old-code holder of the cutover mirror. null when neither exists.
+ * The legacy lock is read only from a dir that passes checkTestLockDir, like everywhere else.
+ */
 export function slotHolder(paths) {
-  return readLock(paths.lock) ?? (paths.legacyLock ? readLock(paths.legacyLock) : null);
+  const cur = readLock(paths.lock);
+  if (cur || !paths.legacyLock || checkTestLockDir(path.dirname(paths.legacyLock))) return cur;
+  return readLock(paths.legacyLock);
 }
 
 /** The agent running this suite: the runner exports VS_AGENT_ID (and PASEO_AGENT_ID) to every agent. null for a human. */
