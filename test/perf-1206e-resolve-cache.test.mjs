@@ -61,3 +61,26 @@ test('parent-chain identity follows a changed or removed parent', async () => {
   T.resolve(new Map([[c.id, c]]));
   assert.equal(T.identityStats.misses, s.misses, 'and that result is cached too');
 });
+
+test('step 3: a roster change elsewhere keeps the other Member objects, so a lane-scoped selector (useLaneMembers + sameList) sees no change', async () => {
+  await setRegistry(['alpha', 'beta']);
+  const a = ag('rn-a', { team: 'sq', lane: 'alpha' });
+  const b = ag('rn-b', { team: 'sq', lane: 'beta' });
+  const first = T.resolve(new Map([[a.id, a], [b.id, b]]));
+  const b2 = { ...b, status: 'running' };
+  const second = T.resolve(new Map([[a.id, a], [b2.id, b2]]));
+  const lane = (ms, id) => ms.filter((m) => m.laneId === id);
+  assert.equal(lane(second, 'alpha')[0], lane(first, 'alpha')[0], 'alpha lane list is element-identical');
+  assert.notEqual(lane(second, 'beta')[0], lane(first, 'beta')[0]);
+});
+
+test('step 3: CommandPaletteHost builds no items while closed; WorkersTab reads one lane, not the roster', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/CommandPalette.tsx', import.meta.url), 'utf8');
+  const memo = src.slice(src.indexOf('const items = useMemo<PaletteItem[]>'));
+  assert.match(memo.slice(0, 400), /if \(!paletteOpen\) return \[\];/, 'closed palette short-circuits before building items');
+  assert.match(memo, /\}, \[all, props\.members, props\.views, bindings, paletteOpen, q, storybookProbeRev\]\);/);
+  const ctx = fs.readFileSync(new URL('../src/BoringContextPanel.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(ctx, /usePaseo|[^.]resolve\(/, 'no whole-roster subscription or re-resolve in the context panel');
+  assert.match(ctx, /useLaneMembers\(laneId\)/);
+});
