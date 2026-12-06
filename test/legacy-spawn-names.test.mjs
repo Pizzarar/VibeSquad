@@ -11,19 +11,27 @@ import { digestAlternateConfig, digestSpawnConfig, DIGEST_ROLE } from "../server
 
 const pick = (r) => ({ provider: r.provider, model: r.model, effort: r.effort, modeId: r.modeId, role: r.role });
 
+const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "claude"]];
+
 // Digests spawn at normal stakes only. At tierA with Gemini capped the role walk lands on agy-claude where the old name lands on
 // direct claude (R10), so the conversion is limited to normal/mechanical (no digest spawn carries tierA).
 test("Pre-check - Flash == pre-check at normal + mechanical stakes, under every cap set", () => {
   for (const stakes of ["normal", "mechanical"])
-    for (const caps of [[], ["antigravity-cli"], ["claude"]])
+    for (const caps of CAP_SETS)
       assert.deepEqual(pick(resolveRoute({ role: "pre-check", stakes, caps })), pick(resolveRoute({ role: "Pre-check - Flash", stakes, caps })), `${stakes} ${caps}`);
 });
 
-test("Check - Haiku == pre-check + provider/model override (normal, mechanical)", () => {
+test("Check - Haiku == pre-check + provider/model override (normal + mechanical stakes, under every cap set)", () => {
   for (const stakes of ["normal", "mechanical"]) {
-    const old = resolveRoute({ role: "Check - Haiku", stakes });
-    const hit = roleSpawnProfile("pre-check", { stakes, override: { provider: "claude", model: "claude-haiku-5-5" } });
-    assert.deepEqual({ provider: hit.profile.provider, model: hit.profile.model, effort: hit.profile.thinkingOptionId, modeId: hit.profile.modeId }, { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId });
+    for (const caps of CAP_SETS) {
+      const old = resolveRoute({ role: "Check - Haiku", stakes, caps });
+      const hit = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
+      assert.deepEqual(
+        { provider: hit.profile.provider, model: hit.profile.model, effort: hit.profile.thinkingOptionId, modeId: hit.profile.modeId },
+        { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId },
+        `${stakes} ${caps}`,
+      );
+    }
   }
 });
 
@@ -37,30 +45,46 @@ test("digest alternate on claude/haiku spawns by role with an override; other al
   assert.equal(digestAlternateConfig(dsf).profile, "Mechanical - DSF");
 });
 
-// Ratchet: files that may still name the legacy spawn names (profile definitions, alias/failover tables, UI pickers of stored
-// profiles, and the call sites listed as not expressible as a role in the idea-1707 report).
-const ALLOW = [
-  /^server\/(profile-aliases|role-route|legacy-profile-roles|provider-failover|profiles|profiles-v2|stakes-ladder|spawn-route|route-override|exp6-arm|art-duet|schedules|verdict|identity|interruptible-work|watch-sets|lead-handoff|brainstorm|providers-catalog|review-writer)\.mjs$/,
-  /^server\/mcp\/tools\.mjs$/,
-  /^server\/hooks\/agent-duties\.ts$/,
-  /^runner\/runner\.mjs$/,
-  /^cli\/vs\.mjs$/,
-  /^src\//,
-];
-const NAMES = /(Check - Haiku|Pre-check - Flash|Review - Sonnet)/;
-test("ratchet: legacy names stay inside the allow-list", () => {
+// Ratchet: per-file occurrence cap for files that legitimately hold the legacy names today (stored profile definitions,
+// alias/failover tables, digest backward-compat constants/CLI help, and doc comments). Files with 0 hits are omitted so any
+// new occurrence — or any increase inside an allow-listed file — fails.
+const ALLOW_MAX = {
+  "cli/vs.mjs": 3,
+  "runner/runner.mjs": 2,
+  "server/hooks/agent-duties.ts": 7,
+  "server/identity.mjs": 1,
+  "server/interruptible-work.mjs": 3,
+  "server/legacy-profile-roles.mjs": 3,
+  "server/profile-aliases.mjs": 1,
+  "server/profiles-v2.mjs": 3,
+  "server/profiles.mjs": 9,
+  "server/provider-failover.mjs": 20,
+  "server/role-route.mjs": 17,
+  "server/route-override.mjs": 1,
+  "server/watch-sets.mjs": 2,
+};
+const NAMES = /(Check - Haiku|Pre-check - Flash|Review - Sonnet)/g;
+test("ratchet: legacy names stay within per-file occurrence caps", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const out = [];
+  const over = [];
+  const counts = new Map();
   for (const dir of ["server", "runner", "cli", "scripts"]) {
     const walk = (d) => {
       for (const e of fs.readdirSync(path.join(root, d), { withFileTypes: true })) {
         const rel = `${d}/${e.name}`;
         if (e.isDirectory()) { if (e.name !== "node_modules") walk(rel); continue; }
         if (!/\.(mjs|js|ts|sh)$/.test(e.name) || /\.test\./.test(e.name)) continue;
-        if (NAMES.test(fs.readFileSync(path.join(root, rel), "utf8")) && !ALLOW.some((re) => re.test(rel))) out.push(rel);
+        const hits = [...fs.readFileSync(path.join(root, rel), "utf8").matchAll(NAMES)].length;
+        counts.set(rel, hits);
+        const cap = ALLOW_MAX[rel] ?? 0;
+        if (hits > cap) over.push(`${rel}: ${hits} > ${cap}`);
       }
     };
     walk(dir);
   }
-  assert.deepEqual(out, []);
+  assert.deepEqual(over, []);
+  const zeroOrMissing = Object.entries(ALLOW_MAX)
+    .filter(([rel, cap]) => cap <= 0 || !(counts.get(rel) > 0))
+    .map(([rel]) => rel);
+  assert.deepEqual(zeroOrMissing, [], "ALLOW_MAX must not carry 0-hit or non-walked entries");
 });

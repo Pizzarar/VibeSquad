@@ -4605,7 +4605,7 @@ ${detail}` : text, refs: [d.setId] };
         const handle = await paseo.agents.create({
           config: { provider, modeId, thinkingOptionId, featureValues },
           cwd: target.cwd,
-          title: `${DIGEST_PROFILE} digest`,
+          title: `${DIGEST_ROLE} digest`,
           prompt,
           labels: { team, lane, role: "worker", profile: DIGEST_ROLE, digestFor: d.setId },
           env: { VS_PROFILE: DIGEST_ROLE },
