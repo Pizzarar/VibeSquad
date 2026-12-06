@@ -28,6 +28,9 @@ export const WRITER_LABEL_KEYS = Object.freeze(["writerFamily", "writer-family",
 /** The review families: who can review whom. Claude direct and Claude on agy are one family (same models). */
 export const REVIEW_FAMILIES = Object.freeze(["claude", "gemini", "opencode"]);
 
+/** Bare Claude model names with an optional version/effort suffix: fable, opus-5-5, sonnet-5-5-medium, haiku. */
+const BARE_CLAUDE_RE = /^(?:sonnet|opus|haiku|fable)(?:$|[-_.\d])/;
+
 /**
  * Review family of a provider/model pair, a route family ("agy-claude"), or a bare id ("claude-sonnet-5-5", "gemini",
  * "deepseek/deepseek-v4-pro"). claude + agy-claude (any Claude model: Opus, Sonnet, Haiku, Fable) = "claude";
@@ -41,12 +44,14 @@ export function reviewFamilyOf(provider, model = "") {
   if (p === "deepseek" || p.startsWith("deepseek/") || p.startsWith("deepseek-") || m.startsWith("deepseek")) return "opencode";
   if (!p) return reviewFamilyOf(m);
   if (p === AGY_CLAUDE_FAMILY) return "claude";
+  // A bare Claude model name ("fable", "opus-5-5", "sonnet"): the claude family (spawnFamily knows only some of them).
+  if (BARE_CLAUDE_RE.test(p)) return "claude";
   // A bare model id in the provider slot ("claude-opus-5-5", "gemini-4-neon").
   const fam = spawnFamily(p, m) || normalizeProviderFamily(p);
   if (fam === "claude" || fam === AGY_CLAUDE_FAMILY) return "claude";
   if (fam === "antigravity-cli") {
     // agy serving a Claude model is agy-claude: the claude review family (an Implement run on agy-claude wrote Claude work).
-    if (m.startsWith("claude") || ["sonnet", "opus", "haiku", "fable"].includes(m)) return "claude";
+    if (m.startsWith("claude") || BARE_CLAUDE_RE.test(m)) return "claude";
     // agy serving a non-Claude, non-Gemini model (the claude-gpt pool's GPT ids) is neither family we route reviews to.
     if (m && !m.startsWith("gemini")) return "";
     return "gemini";

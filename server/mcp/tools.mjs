@@ -18,7 +18,7 @@ import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
-import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, resolveWriterFamilies } from "../review-writer.mjs";
+import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, explicitWriterFamilies } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
 import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
@@ -600,24 +600,16 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       );
     }
   }
-  // idea-1517 (@per V1): a Review spawn carries its writer's family, so the spawn hook drops it from the Review chain.
-  // Families = explicit writer label UNION branch record (labels.branch/unit and the worktree cwd -> implementer runs,
-  // archived too): a label can add a family, never hide the real writer's. The hook re-resolves and unions again (the stamp
-  // is only an extra input there); unknown = today's chain + a review-writer=unknown metric.
+  // idea-1517 (@per V1): a Review spawn forwards only the caller's explicit writer label(s) (writer / writer-family /
+  // writerFamily / vs.writer-family) as the vs.writer-family stamp + env twin. The spawn hook always re-reads the branch
+  // record itself (labels.branch/unit and the worktree cwd -> implementer runs, archived too) and unions it, so no roster
+  // fetch here (L4 rn-946125579299). A label can add a family, never hide the real writer's; non-Review spawns drop it.
+  const writerStamp = !asLead && isReviewRole(profile?.roleKey || profile?.name || profileName) ? explicitWriterFamilies(labels) : [];
+  delete labels[WRITER_FAMILY_LABEL];
   delete labels[WRITER_SOURCE_LABEL];
-  if (!asLead && isReviewRole(profile?.roleKey || profile?.name || profileName)) {
-    const w = await resolveWriterFamilies({
-      labels,
-      cwd: spawnCwd,
-      agents: async () => entriesOf(await ctx.withBackend({ lane: labels.lane }, (b) => (b.fetchAgents ?? b.listAgents).call(b, { filter: { includeArchived: true } }))).map((e) => e?.agent ?? e),
-    });
-    delete labels[WRITER_FAMILY_LABEL];
-    if (w.families.length) {
-      labels[WRITER_FAMILY_LABEL] = w.families.join("+");
-      labels[WRITER_SOURCE_LABEL] = w.source;
-    }
-  } else {
-    delete labels[WRITER_FAMILY_LABEL];
+  if (writerStamp.length) {
+    labels[WRITER_FAMILY_LABEL] = writerStamp.join("+");
+    labels[WRITER_SOURCE_LABEL] = "label";
   }
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   const env = {

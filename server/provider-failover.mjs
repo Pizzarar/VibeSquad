@@ -685,6 +685,10 @@ function lookupProfileInList(nameOrProfile, list) {
   return null;
 }
 
+/**
+ * `opts.skipCandidate(profile) -> boolean` (idea-1517): failover candidates it returns true for are never picked (a Review
+ * spawn passes "is the writer's family", so an old review name never soft- or hard-fails over into it).
+ */
 export function resolveProfileWithFailover(requestedNameOrProfile, profiles = [], usageProviders = [], opts = {}) {
   const defaultPool = registeredDefaultProfiles || BUILTIN_FALLBACK_PROFILES;
   const effectiveProfiles =
@@ -706,7 +710,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   }
 
   const threshold = opts?.threshold ?? QUOTA_FAILOVER_THRESHOLD;
-  const checkOpts = { ...opts, role: opts?.role ?? profile.name };
+  const { skipCandidate, ...restOpts } = opts ?? {};
+  const checkOpts = { ...restOpts, role: opts?.role ?? profile.name };
   const check = isProviderOverQuota(profile.provider, usageProviders, threshold, checkOpts);
   if (!check.overQuota && !check.softOverQuota) {
     return {
@@ -756,6 +761,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       lookupProfileInList(name, defaultPool);
     if (!cand || !cand.provider) continue;
     if (cand.name === profile.name) continue;
+    if (typeof skipCandidate === "function" && skipCandidate(cand)) continue;
     const candCheck = isProviderOverQuota(cand.provider, usageProviders, threshold, checkOpts);
     if (candCheck.overQuota) continue;
     if (!firstUnderHard) firstUnderHard = cand;
