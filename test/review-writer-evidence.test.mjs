@@ -15,6 +15,7 @@ import {
   resolveWriterFamilies,
   reviewRangeBaseOf,
   runActivityFromLog,
+  READ_ONLY_PROGRAMS,
   shellMayWrite,
   toolCallMayWrite,
   writerFamiliesFromAgents,
@@ -205,26 +206,11 @@ test("shellMayWrite: read-only commands are not writes", () => {
     "git status --short",
     "cd /w/unit || exit 1\npwd\ngit log --oneline -5 | head -20",
     "grep -rn foo src 2>/dev/null | head -50",
-    "rg -n 'x > y' server | wc -l",
     "ls -la > /dev/null 2>&1",
     "cat a.txt >&2",
-    "for f in a.ts b.ts; do grep -c x a.ts; done",
     "timeout 30 git diff HEAD~1 --stat",
-    "find . -name '*.mjs' -type f",
-    "git -C /w/unit show HEAD --stat",
     "git branch -a --contains abc",
     "vs who lead && vs log --since-me",
-    "env git rev-parse HEAD",
-    "command -v node",
-    "[ -f a.txt ] && echo yes",
-    "git --no-pager log --format='%h %s' -n 5 -- 'src/*.ts'",
-    "git fetch origin && git fetch --prune origin master",
-    "tree -L 2 src",
-    "rg -n --pre-glob '*.gz' foo src",
-    "jq '.a' < data.json",
-    "git stash list",
-    "git worktree list",
-    "awk '{print $1}' file.txt",
   ]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
@@ -330,13 +316,6 @@ test("rn-3420d9683a8e M4: sed / awk are read-only only with known-safe options a
   ]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
-  for (const cmd of [
-    "awk -F: '{print $1}' /etc/passwd",
-    "awk -v n=3 'NR<n' f",
-    "awk '{print $1}' file.txt",
-  ]) {
-    assert.equal(shellMayWrite(cmd), false, cmd);
-  }
 });
 
 // ---- rn-80f82116e662: the shell classifier is an allowlist. A call is read-only only when every segment is a known program
@@ -366,7 +345,7 @@ test("rn-80f82116e662 H1: wrapper flags cannot smuggle a command past the classi
   ]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
-  for (const cmd of ["timeout 30 cat a", "timeout 1.5m git status", "nice cat a", "env cat a", "env", "command cat a", "time git status"]) {
+  for (const cmd of ["timeout 30 cat a", "timeout 1.5m git status", "timeout 5 timeout 1 git log"]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
 });
@@ -469,12 +448,7 @@ test("rn-80f82116e662 M2: awk `>` in a string, git -c / --config-env / difftool,
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
   for (const cmd of [
-    "git config --get user.name",
-    "git config --list --show-origin",
-    "git grep -n foo -- src",
     "git log -p --stat --since=2.weeks -- server",
-    "find . -name '*.mjs' -not -path './node_modules/*' -print",
-    "file a.png",
   ]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
@@ -584,6 +558,144 @@ test("rn-8226a3cc77fe L1: `>&` is an fd dup only before a plain fd number (`>&1-
     assert.equal(shellMayWrite(cmd), true, cmd);
   }
   for (const cmd of ["cat a >&2", "ls 2>&1", "ls 2>&-", "ls 1>&2-", "ls 2>&1 | head", "ls 2>&1;pwd", "ls >&2&&pwd"]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
+test("rn-8226a3cc77fe: the complete read-only program set; every program not on it may write", () => {
+  const expected = ["cat", "head", "tail", "wc", "ls", "pwd", "cd", "echo", "true", "false", "exit", "grep", "git", "vs"];
+  assert.deepEqual([...READ_ONLY_PROGRAMS].sort(), [...expected].sort());
+  assert.ok(Object.isFrozen(READ_ONLY_PROGRAMS));
+  // One read-only call per listed program.
+  const readOnly = {
+    cat: "cat -n a.txt", head: "head -50 a", tail: "tail -n 20 -f a", wc: "wc -l a b", ls: "ls -la src", pwd: "pwd -P",
+    cd: "cd /w/unit", echo: "echo -e 'a\\tb'", true: "true x", false: "false", exit: "exit 1", grep: "grep -rn foo src",
+    git: "git log --oneline -5", vs: "vs who lead",
+  };
+  assert.deepEqual(Object.keys(readOnly).sort(), [...expected].sort());
+  for (const cmd of Object.values(readOnly)) assert.equal(shellMayWrite(cmd), false, cmd);
+  for (const p of expected) {
+    assert.equal(shellMayWrite(`/usr/bin/${p} a`), true, `/usr/bin/${p}`);
+    assert.equal(shellMayWrite(`./${p} a`), true, `./${p}`);
+  }
+  // Everything else may write: the programs the earlier rounds parsed, interpreters, builtins that assign or evaluate.
+  for (const p of [
+    "sed", "awk", "gawk", "mawk", "printf", "uniq", "sort", "find", "xxd", "jq", "rg", "tree", "file", "python", "python3",
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "perl", "ruby", "php", "lua", "bash", "sh", "zsh", "dash", "fish",
+    "eval", "source", ".", "exec", "xargs", "env", "nice", "nohup", "command", "builtin", "time", "timeout", "tee", "cp",
+    "mv", "rm", "ln", "mkdir", "touch", "chmod", "chown", "dd", "install", "truncate", "patch", "tar", "unzip", "gzip",
+    "curl", "wget", "make", "cargo", "go", "godot", "diff", "cmp", "cut", "tr", "stat", "which", "type", "date", "sleep",
+    "basename", "dirname", "realpath", "readlink", "du", "df", "nl", "column", "comm", "od", "hexdump", "sha256sum",
+    "md5sum", "id", "whoami", "uname", "printenv", "ps", "pgrep", "set", "export", "declare", "local", "readonly", "typeset",
+    "read", "mapfile", "let", "unset", "shift", "trap", "alias", "hash", "enable", "ulimit", "umask", "test", "[", "[[",
+    "for", "select", "case", "function", "pushd", "popd", "return", "break", "continue", ":", "less", "more", "vim", "code",
+    "xdg-open", "ssh", "rsync", "gh", "docker", "kill", "egrep", "fgrep", "X=1",
+  ]) {
+    assert.ok(!expected.includes(p), p);
+    assert.equal(shellMayWrite(`${p} a`), true, p);
+  }
+});
+
+test("rn-8226a3cc77fe: test / [ / [[ and for evaluate or assign; segments join only by | && || ; and newline", () => {
+  for (const cmd of [
+    "[ -v 'a[$(touch evil)]' ]", // bash evaluates the subscript: runs touch
+    "test -v 'a[$(touch evil)]'",
+    "[[ 1 -eq 'a[$(touch evil)]' ]]",
+    "[ -f a.txt ] && echo yes",
+    "for PATH in /tmp/bin; do cat a; done", // a loop variable is an assignment
+    "for f in a.ts b.ts; do grep -c x a.ts; done",
+    "select PATH in /tmp/bin; do cat a; done",
+    "(cat a)",
+    "cat a &",
+    "cat a & pwd",
+    "cat a |& head",
+    "f() { cat a; }",
+    "cat !(x)",
+    "cat a\nrm b",
+    "cat a; X=1",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "cat a; pwd",
+    "cat a && pwd || echo no",
+    "git log | head -20\nwc -l a",
+    "cd /w/unit || exit 1",
+    "if grep -q x a; then echo yes; else echo no; fi",
+    "while true; do cat a; done",
+    "{ cat a; pwd; }",
+    "! grep -q x a",
+    "cat < in.txt 2>/dev/null | wc -l",
+  ]) {
+    assert.equal(shellMayWrite(cmd), false, cmd);
+  }
+});
+
+test("rn-8226a3cc77fe: git has no global flags and a few read-only subcommands; grep and vs take known flags / verbs only", () => {
+  for (const cmd of [
+    "git -C /w/unit status",
+    "git --no-pager log",
+    "git -P log",
+    "git --git-dir=x log",
+    "git -c core.pager=x log",
+    "git fetch origin",
+    "git help log",
+    "git --help",
+    "git grep -n foo",
+    "git config --get user.name",
+    "git stash list",
+    "git worktree list",
+    "git difftool -y",
+    "git st",
+    "git",
+    "git diff --ext-diff",
+    "git diff --ext",
+    "git show --textconv HEAD:a",
+    "git cat-file --filters HEAD:a",
+    "git log --output=x",
+    "git log --outp=x",
+    "git branch new",
+    "git branch -D x",
+    "git branch -- x",
+    "grep --unknown x f",
+    "grep -X x f",
+    "grep --pre=x f",
+    "vs",
+    "vs log decision \"x\"",
+    "vs log --limit x",
+    "vs log --since-me needs-you x",
+    "vs send a b",
+    "vs spawn --title x",
+    "vs slot run -- cat a",
+    "vs worktree create x",
+    "vs inbox add x",
+  ]) {
+    assert.equal(shellMayWrite(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "git status --short",
+    "git log --oneline -5 -- --output=x", // after `--`: a pathspec
+    "git diff --no-ext-diff --no-textconv --stat HEAD~1",
+    "git show HEAD:a.ts",
+    "git branch",
+    "git branch -a --contains abc",
+    "git rev-parse --abbrev-ref HEAD",
+    "git cat-file -p HEAD",
+    "git merge-base HEAD origin/master",
+    "git ls-files -- src",
+    "git blame -L 1,20 a.ts",
+    "git log -p --stat --since=2.weeks -- server",
+    "grep -E -A3 -e x -- -file",
+    "grep --color=never -c x f",
+    "grep -3 x f",
+    "grep -m 5 x -",
+    "grep -rn --include='*.mjs' foo src",
+    "vs who lead --lane bug",
+    "vs status rn-x --full",
+    "vs verdict rn-x --branch b",
+    "vs log --since-me --limit 5 --peek",
+    "vs log",
+  ]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
 });
