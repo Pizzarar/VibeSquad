@@ -8,6 +8,7 @@ import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
+import { isProviderDisabled } from "./provider-failover.mjs";
 import { liveRoles, roleNameHit, roleSpawnConfig } from "./spawn-route.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
@@ -882,7 +883,9 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     const newTitle = buddyTitle(laneId, resolved.laneName, topic, rootDir);
 
     const rawOldProvider = String(body.provider || oldAgent?.provider || "claude");
-    const fallbackProfileName = rawOldProvider.startsWith("antigravity") ? "Brainstorm - Gemini" : "Brainstorm - Claude";
+    const literalFallback = rawOldProvider.startsWith("antigravity") ? "Brainstorm - Gemini" : "Brainstorm - Claude";
+    // B2: the literal default is only used while its provider is enabled; otherwise the bare role takes the role chain.
+    const fallbackProfileName = isProviderDisabled(rawOldProvider.startsWith("antigravity") ? "antigravity-cli" : "claude", { profilesPath: body.profilesPath }) ? "brainstorm" : literalFallback;
     // Remote callers can't send `profile` (REMOTE_FORBIDDEN_BODY_KEYS): the lane's lastProfile in teams.json decides.
     const bootTeams = loadTeamsConfig(rootDir).teams ?? [];
     const sameId = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
@@ -945,9 +948,10 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         ...(Array.isArray(body.usageProviders) ? body.usageProviders : []),
         ...Object.keys(cappedMap).map((id) => ({ id, status: "exhausted", usedPct: 100 })),
       ];
-      if (usageList.length > 0) {
+      if (usageList.length > 0 || isProviderDisabled(profile.provider, { profilesPath: body.profilesPath })) {
         const fo = resolveProfileWithFailover(profile, profiles, usageList, {
           useDiskCaps: true,
+          profilesPath: body.profilesPath,
           ...(body.cappedProviders !== undefined ? { cappedProviders: body.cappedProviders } : {}),
         });
         if (fo.failedOver && fo.profile) {

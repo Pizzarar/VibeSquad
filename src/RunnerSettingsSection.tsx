@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Field } from "./TeamActions";
-import { listAvailableProviders, loadOfferedModels, type OfferedModels, loadRunnerSettings, saveRunnerSettings, loadRunnerUsage, type RunnerProviderSettings, type RunnerUsage } from "./paseoProviders";
+import { listAvailableProviders, loadOfferedModels, type OfferedModels, loadRunnerSettings, saveRunnerSettings, loadRunnerUsage, loadDisabledProviders, saveDisabledProviders, type RunnerProviderSettings, type RunnerUsage } from "./paseoProviders";
 import { sortProviders, providerState, type CatalogProvider } from "./paseoProvidersLogic";
 
 /** Runner & Providers: edits the `runner` block of ~/.vibesquad/settings.json (merged server-side, other keys untouched) and shows usage rollups. */
@@ -14,6 +14,7 @@ export function RunnerSettingsSection() {
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [disabled, setDisabled] = useState<string[]>([]);
   const [offered, setOffered] = useState<Record<string, OfferedModels>>({});
   const [probing, setProbing] = useState(false);
   const refreshOffered = useCallback(async (refresh: boolean) => {
@@ -42,6 +43,23 @@ export function RunnerSettingsSection() {
       setErr(e instanceof Error ? e.message : String(e));
     }
   }, []);
+  useEffect(() => {
+    void loadDisabledProviders().then(setDisabled).catch(() => {});
+  }, []);
+  const disabledRef = useRef<string[]>([]);
+  disabledRef.current = disabled;
+  const toggleDisabled = async (id: string, off: boolean) => {
+    setErr("");
+    // Compute from the latest list (a ref, updated at once), not the render's closure: two quick toggles must both stick.
+    const next = off ? [...new Set([...disabledRef.current, id])] : disabledRef.current.filter((x) => x !== id);
+    disabledRef.current = next;
+    setDisabled(next);
+    try {
+      setDisabled(await saveDisabledProviders(next));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  };
   useEffect(() => {
     void load();
   }, [load]);
@@ -81,6 +99,10 @@ export function RunnerSettingsSection() {
               <label style={{ display: "flex", alignItems: "center", gap: 4, marginLeft: "auto" }}>
                 <input type="checkbox" data-testid={`runner-enabled-${p.provider}`} checked={d.enabled !== false} onChange={(e) => patch(p.provider, { enabled: e.target.checked })} />
                 <span className="small">Enabled</span>
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 4 }} title="Never route a Lead, Buddy or worker here (providers.disabled in profiles.json); applies like a permanent cap, clear to restore the usual order">
+                <input type="checkbox" data-testid={`provider-disabled-${p.provider}`} checked={disabled.includes(p.provider)} onChange={(e) => void toggleDisabled(p.provider, e.target.checked)} />
+                <span className="small">Never route here</span>
               </label>
             </div>
             <div data-testid={`runner-offered-${p.provider}`} style={{ marginTop: 6 }}>

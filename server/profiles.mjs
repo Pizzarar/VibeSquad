@@ -10,6 +10,8 @@ import {
   counterpartProfileName,
   isProviderOverQuota,
   pickRoleProfile,
+  readDisabledList,
+  resetDisabledCache,
   readCappedProviders,
   registerDefaultFailoverProfiles,
   resolveCappedProvidersPath,
@@ -631,6 +633,32 @@ export function profilesFileBody(block, profiles) {
   for (const k of PROFILES_FILE_KEEP_KEYS) if (block?.[k] !== undefined) out[k] = block[k];
   out.profiles = profiles;
   return out;
+}
+
+/** B2: `providers.disabled` of profiles.json (the permanent provider-off switch); the reader the router uses lives in provider-failover.mjs. */
+export function readDisabledProviders(profilesPath) {
+  return readDisabledList({ profilesPath: getProfilesPath(profilesPath) });
+}
+
+/** Set (or clear, with []) `providers.disabled`, keeping every other key of the file. Owner-only (the settings route). */
+export function writeDisabledProviders(list, profilesPath) {
+  const targetPath = getProfilesPath(profilesPath);
+  const clean = [...new Set((Array.isArray(list) ? list : []).map((x) => String(x ?? "").trim().toLowerCase()).filter((x) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(x)))];
+  let doc = {};
+  if (existsSync(targetPath)) {
+    const res = readJsonFileWithBom(targetPath, { label: "~/.vibesquad/profiles.json", fallback: null, recordWarning: true });
+    if (!res.ok || !res.data) throw new Error("profiles.json is unreadable; fix it before changing providers.disabled");
+    doc = Array.isArray(res.data) ? { profiles: res.data } : res.data;
+  }
+  const providers = doc.providers && typeof doc.providers === "object" && !Array.isArray(doc.providers) ? { ...doc.providers } : {};
+  if (clean.length) providers.disabled = clean;
+  else delete providers.disabled;
+  const next = { ...doc };
+  if (Object.keys(providers).length) next.providers = providers;
+  else delete next.providers;
+  writeSettingsAtomic(targetPath, next);
+  resetDisabledCache();
+  return clean;
 }
 
 function writeProfilesFile(targetPath, profiles) {

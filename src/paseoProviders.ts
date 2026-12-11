@@ -39,6 +39,18 @@ export async function saveRunnerSettings(runner: { providers: Record<string, Run
   return (body as { runner: RunnerSettings }).runner;
 }
 
+/** B2: `providers.disabled` of ~/.vibesquad/profiles.json: providers no role chain may route to (permanent, like a cap). */
+export async function loadDisabledProviders(): Promise<string[]> {
+  const body = await (await fetch(`${BASE}/disabled`)).json().catch(() => ({}));
+  return Array.isArray((body as { disabled?: string[] }).disabled) ? (body as { disabled: string[] }).disabled : [];
+}
+export async function saveDisabledProviders(disabled: string[]): Promise<string[]> {
+  const res = await fetch(`${BASE}/disabled`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ disabled }) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((body as { error?: string }).error ?? `disabled ${res.status}`);
+  return (body as { disabled: string[] }).disabled;
+}
+
 export interface UsageTotals { turns: number; costUsd: number }
 export interface RunnerUsage {
   note: string;

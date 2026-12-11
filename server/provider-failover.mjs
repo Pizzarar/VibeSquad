@@ -2,11 +2,12 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
-import { isForbiddenRealHome } from "./test-guard.mjs";
+import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, providerOfRouteName } from "./provider-registry.mjs";
+import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, providerOfRouteName, routesOfFamily } from "./provider-registry.mjs";
+import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
 /**
@@ -231,8 +232,9 @@ export function spawnFamily(provider, model) {
  * @param {any[]} profiles
  * @param {string} role
  * @param {string} [provider] the caller's provider ("antigravity-cli", "claude/opus", "agy-claude")
+ * @param {{ profilesPath?: string, disabledProviders?: string[] }} [opts] where providers.disabled is read (B2)
  */
-export function pickRoleProfile(profiles, role, provider = "") {
+export function pickRoleProfile(profiles, role, provider = "", opts = {}) {
   const chain = ROLE_PROVIDER_CHAINS[role];
   if (!chain || !Array.isArray(profiles)) return null;
   const roleOf = (p) => {
@@ -240,7 +242,8 @@ export function pickRoleProfile(profiles, role, provider = "") {
     const n = String(p?.name ?? "").trim().toLowerCase();
     return n === role || n.startsWith(`${role} `) || n.startsWith(`${role}-`) ? role : "";
   };
-  const ofRole = profiles.filter((p) => p && typeof p === "object" && roleOf(p) === role);
+  // B2: a disabled provider (providers.disabled) is skipped like a capped one: no profile of it is picked.
+  const ofRole = profiles.filter((p) => p && typeof p === "object" && roleOf(p) === role && !isProfileDisabled(p, opts));
   if (!ofRole.length) return null;
   const fam = normalizeProviderFamily(String(provider ?? "").split("/")[0]);
   const caller = ROUTE_POOLS[fam]?.runner ?? fam;
@@ -283,6 +286,79 @@ function extractUsageList(usageProviders) {
 /** idea-705: a `vs cap set deepseek` key is the same cap as provider `opencode` (every opencode profile is DeepSeek). Read-side only; stored keys stay as written. */
 const CAP_KIN = CAP_KIN_TABLE; // registry: opencode capAliases ["deepseek"]
 export const capKin = (family) => CAP_KIN[family] ?? [family];
+
+/**
+ * B2: the permanent Claude-off switch. `providers.disabled: string[]` in profiles.json (or opts.disabledProviders, a test/override
+ * list) names providers or model families the owner never wants routed to. isProviderOverQuota reads it first, so every chain
+ * walk and cap check (role route, handoff, restart, inbox, failover, pre-check) skips a disabled provider exactly like a capped one.
+ * Entries read as routes ("claude" also covers agy-claude: the family's routes) and cap kin.
+ */
+const disabledCache = new Map(); // path -> { sig, list }
+function profilesFilePath(opts = {}) {
+  if (opts.profilesPath) return opts.profilesPath;
+  if (process.env.VIBESQUAD_PROFILES_PATH) return process.env.VIBESQUAD_PROFILES_PATH;
+  return join(process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), "profiles.json");
+}
+export function resetDisabledCache() {
+  disabledCache.clear();
+}
+export function readDisabledList(opts = {}) {
+  if (Array.isArray(opts.disabledProviders)) return opts.disabledProviders.map((x) => String(x));
+  // Test isolation (like the disk caps): under a test runner providers.disabled is read only when the test names the file
+  // (opts.profilesPath / VIBESQUAD_PROFILES_PATH), never from an implicit HOME / VIBESQUAD_HOME profiles.json, and an
+  // ignoreDiskCaps caller needs an explicit opts.profilesPath. Production reads the default path (the Claude-off switch).
+  if (underTestRunner() && (!(opts.profilesPath || process.env.VIBESQUAD_PROFILES_PATH) || (opts.ignoreDiskCaps === true && !opts.profilesPath))) return [];
+  const path = profilesFilePath(opts);
+  if (isForbiddenRealHome(dirname(path))) return [];
+  let sig;
+  try {
+    const st = statSync(path);
+    sig = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return [];
+  }
+  const hit = disabledCache.get(path);
+  if (hit && hit.sig === sig) return hit.list;
+  let list = [];
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+    const d = raw && !Array.isArray(raw) ? raw.providers?.disabled : null;
+    if (Array.isArray(d)) list = d.map((x) => String(x ?? "").trim().toLowerCase()).filter(Boolean);
+  } catch {
+    list = [];
+  }
+  disabledCache.set(path, { sig, list });
+  return list;
+}
+
+/** The route families a disabled list covers (each entry, its cap kin, and its model family's routes). */
+export function disabledFamilies(opts = {}) {
+  const out = new Set();
+  for (const e of readDisabledList(opts)) {
+    const fam = normalizeProviderFamily(e);
+    if (fam) {
+      out.add(fam);
+      for (const k of capKin(fam)) out.add(k);
+    }
+    for (const r of routesOfFamily(e)) out.add(r);
+  }
+  return out;
+}
+
+export function isProviderDisabled(providerId, opts = {}) {
+  const fam = normalizeProviderFamily(providerId);
+  if (!fam) return false;
+  const set = disabledFamilies(opts);
+  return set.size > 0 && capKin(fam).some((f) => set.has(f));
+}
+
+/** L1: a profile is disabled by its provider OR its model family (antigravity-cli + a Claude model is Claude). */
+export function isProfileDisabled(p, opts = {}) {
+  if (!p || typeof p !== "object") return false;
+  if (isProviderDisabled(p.provider, opts)) return true;
+  const mf = lineageOfModel(p.model); // by lineage alone: antigravity-cli serves Claude ids it has no model row for
+  return !!mf && isProviderDisabled(mf, opts);
+}
 
 function matchesProvider(entry, targetFamily) {
   if (!entry || typeof entry !== "object" || !targetFamily) return false;
@@ -638,6 +714,11 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
 
+  // B2: a disabled provider is permanently over quota, whatever the caps / usage rows say.
+  if (isProviderDisabled(targetFamily, opts)) {
+    return { overQuota: true, reason: `${targetFamily} is disabled (providers.disabled)`, capDetail: "disabled in settings; not a quota window", usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true, disabled: true };
+  }
+
   // In-memory cap overrides are checked first.
   if (opts.cappedProviders && isFamilyCapped(opts.cappedProviders, targetFamily)) {
     return { overQuota: true, reason: `${targetFamily} is marked capped`, capDetail: "manual cap, not a quota window; see vs cap list", usedPct: 100, softOverQuota: false, softThreshold: null, softReason: null, hasRow: true };
@@ -793,7 +874,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const threshold = opts?.threshold ?? QUOTA_FAILOVER_THRESHOLD;
   const { skipCandidate, ...restOpts } = opts ?? {};
   const checkOpts = { ...restOpts, role: opts?.role ?? profile.name };
-  const check = isProviderOverQuota(profile.provider, usageProviders, threshold, checkOpts);
+  let check = isProviderOverQuota(profile.provider, usageProviders, threshold, checkOpts);
+  if (!check.overQuota && isProfileDisabled(profile, checkOpts)) {
+    check = { ...check, overQuota: true, reason: `${profile.name} is disabled (providers.disabled)`, disabled: true };
+  }
   if (!check.overQuota && !check.softOverQuota) {
     return {
       profile,
@@ -822,7 +906,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const curFamily = normalizeProviderFamily(profile.provider);
   for (const p of effectiveProfiles) {
     if (!p || !p.name) continue;
-    if (p.role === profile.role && normalizeProviderFamily(p.provider) !== curFamily) {
+    // L1: a same-runner profile of another model family (antigravity-cli Gemini beside an antigravity-cli Claude one) is a candidate when this one is disabled.
+    if (p.role === profile.role && (normalizeProviderFamily(p.provider) !== curFamily || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
       push(p.name);
     }
   }
@@ -843,6 +928,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     if (!cand || !cand.provider) continue;
     if (cand.name === profile.name) continue;
     if (typeof skipCandidate === "function" && skipCandidate(cand)) continue;
+    if (isProfileDisabled(cand, checkOpts)) continue;
     const candCheck = isProviderOverQuota(cand.provider, usageProviders, threshold, checkOpts);
     if (candCheck.overQuota) continue;
     if (!firstUnderHard) firstUnderHard = cand;
