@@ -194,6 +194,21 @@ for (const [name, cards, expectKick, expectText] of [
   });
 }
 
+test("laneOpenWork (idea-2236): legacy-parked (touched, no parkedAt) and held skipped; claude-cross skipped while gemini capped, counted when uncapped; accepted counts", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const c = "2026-12-05T22:00:00.000Z", u = "2026-12-06T22:00:00.000Z";
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-1", title: "legacy park", teamId: "vs", laneId: "bug", status: "parked", createdAt: c, updatedAt: u },
+    { id: "idea-2", title: "fresh", teamId: "vs", laneId: "bug", status: "parked", createdAt: c, updatedAt: c },
+    { id: "idea-3", title: "spot", teamId: "vs", laneId: "bug", status: "parked", source: "claude-cross", createdAt: c, updatedAt: c },
+    { id: "idea-4", title: "accepted", teamId: "vs", laneId: "bug", status: "accepted", createdAt: c, updatedAt: u },
+    { id: "idea-5", title: "held", teamId: "vs", laneId: "bug", status: "held", createdAt: c, updatedAt: c },
+  ]));
+  const args = { teamId: "vs", laneId: "bug", rootDir: home, baseHome: home };
+  assert.deepEqual(await laneOpenWork({ ...args, cappedFamilies: () => ["gemini"] }), ["idea-2 fresh", "idea-4 accepted"]);
+  assert.deepEqual(await laneOpenWork({ ...args, cappedFamilies: () => [] }), ["idea-2 fresh", "idea-3 spot", "idea-4 accepted"]);
+});
+
 test("open work and registry reads are cached across ticks within the TTL", async () => {
   let calls = 0;
   const s = setup({ deps: { openWork: () => (calls++, ["A"]) } });
