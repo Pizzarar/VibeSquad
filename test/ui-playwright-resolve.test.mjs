@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  isSnapBrowser, snapSafeTmpdir,
+  isSnapBrowser, snapSafeTmpdir, snapRunDir, SNAP_RUN_MAX_AGE_MS,
   playwrightCandidates, resolvePlaywrightInfo, browserSkipReason, shellQuote,
   PLAYWRIGHT_INSTALL_CMD, PLAYWRIGHT_MISSING, DURABLE_TOOLS_DIR,
 } from "../scripts/ui-overlap/env.mjs";
@@ -211,4 +211,38 @@ test("isSnapBrowser default reader only reads the head of a real file", () => {
   const f = path.join(os.tmpdir(), `snapw-${process.pid}.sh`);
   fs.writeFileSync(f, "#!/bin/sh\nexec /snap/bin/chromium\n" + "x".repeat(10000));
   try { assert.equal(isSnapBrowser(f), true); } finally { fs.rmSync(f, { force: true }); }
+});
+
+test("snapSafeTmpdir: snap-common replaces both a hidden $HOME tmpdir and /tmp (snap's private /tmp leaks profiles)", () => {
+  const common = path.join("/home/u", "snap", "chromium", "common");
+  const base = { exe: "/snap/bin/chromium", home: "/home/u", platform: "linux", exists: (p) => p === common };
+  for (const tmpdir of ["/home/u/.cache/vibesquad-tmp/vs-t-abc123", "/tmp", "/tmp/vs-t-abc123"]) {
+    assert.equal(snapSafeTmpdir({ ...base, tmpdir }), common, tmpdir);
+  }
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: path.join(common, "vs-pw-abc123") }), null, "already redirected");
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: "/home/u/work/tmp" }), null);
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: "/tmpfoo" }), null, "not under /tmp");
+  assert.equal(snapSafeTmpdir({ ...base, tmpdir: "/tmp", snap: false }), null);
+  const long = "/home/" + "u".repeat(40);
+  assert.equal(snapSafeTmpdir({ ...base, home: long, tmpdir: `${long}/.cache/t`, exists: () => true }), "/tmp", "socket path too long");
+});
+
+test("snapRunDir: removes its dir on exit and sweeps only stale vs-pw-* dirs", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "snaprun-"));
+  try {
+    const stale = path.join(base, "vs-pw-stale1");
+    const fresh = path.join(base, "vs-pw-fresh1");
+    const other = path.join(base, "keep-me");
+    for (const d of [stale, fresh, other]) fs.mkdirSync(d);
+    const old = new Date(Date.now() - SNAP_RUN_MAX_AGE_MS - 60_000);
+    for (const d of [stale, other]) fs.utimesSync(d, old, old);
+    const hooks = [];
+    const dir = snapRunDir(base, { onExit: (fn) => hooks.push(fn) });
+    assert.deepEqual(fs.readdirSync(base).sort(), ["keep-me", path.basename(dir), "vs-pw-fresh1"].sort());
+    fs.writeFileSync(path.join(dir, "profile-file"), "x");
+    hooks.forEach((fn) => fn());
+    assert.equal(fs.existsSync(dir), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

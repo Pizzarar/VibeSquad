@@ -113,25 +113,54 @@ export function isSnapBrowser(exe, { readHead = readFileHead } = {}) {
   try { return readHead(exe).includes("/snap/bin/"); } catch { return false; }
 }
 
+// Snap Chromium sees its own private /tmp and cannot write under a hidden $HOME dir. ~/snap/chromium/common is the one place it and
+// the host see identically, so Playwright can delete what the browser wrote there (idea-1834/1840).
+const SNAP_RUN_PREFIX = "vs-pw-";
+export const SNAP_RUN_MAX_AGE_MS = 3 * 3_600_000;
+// Chromium binds a unix socket under TMPDIR (107 bytes max): <common>/vs-pw-XXXXXX/org.chromium.Chromium.XXXXXX/SingletonSocket.
+const SNAP_COMMON_MAX_LEN = 107 - 13 - 45;
+
 /**
- * Snap Chromium is confined and cannot create its profile (SingletonLock) under a hidden dir in $HOME, which is where the
- * forge service puts TMPDIR (~/.cache/vibesquad-tmp). Playwright makes its temp profile under os.tmpdir() at launch, so for
- * a snap browser with such a tmpdir return a snap-visible dir to use instead; null means leave TMPDIR alone.
+ * Where a snap browser's temp files must go, or null to leave TMPDIR alone. Playwright makes its temp profile and artifacts
+ * dirs under os.tmpdir() at launch. Two tmpdirs break that for a snap: a hidden dir under $HOME (the forge service's
+ * ~/.cache/vibesquad-tmp), where the profile (SingletonLock) cannot be created, and /tmp, where the browser writes into the
+ * snap's private /tmp, so the host dir stays empty and the real profile is never removed. Both move to ~/snap/chromium/common;
+ * without that dir (or with a too-long path) a hidden tmpdir falls back to /tmp and a /tmp one stays.
  */
-export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, fallback = "/tmp" } = {}) {
+export function snapSafeTmpdir({ exe, tmpdir = os.tmpdir(), home = os.homedir(), platform = process.platform, snap, readHead, exists = fs.existsSync } = {}) {
   if (platform !== "linux") return null; // never touch the browser file off Linux
   if (!(snap ?? isSnapBrowser(exe, readHead ? { readHead } : undefined))) return null;
   const rel = path.relative(home, tmpdir);
-  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return null; // not under $HOME
-  if (!rel.split(path.sep).some((seg) => seg.startsWith("."))) return null; // no hidden segment: snap can write it
-  return fallback;
+  const underHome = !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+  const hidden = underHome && rel.split(path.sep).some((seg) => seg.startsWith("."));
+  const privateTmp = !underHome && !path.relative("/tmp", tmpdir).startsWith("..");
+  if (!hidden && !privateTmp) return null; // a visible dir: snap and host agree on it
+  const common = path.join(home, "snap", "chromium", "common");
+  if (common.length <= SNAP_COMMON_MAX_LEN && exists(common)) return common;
+  return hidden ? "/tmp" : null;
+}
+
+/**
+ * A per-process temp dir under `base`, removed when the process exits (pass, fail or process.exit). A SIGKILLed run leaves its
+ * dir behind, so dirs older than maxAgeMs are swept first.
+ */
+export function snapRunDir(base, { now = Date.now(), maxAgeMs = SNAP_RUN_MAX_AGE_MS, onExit = (fn) => process.on("exit", fn) } = {}) {
+  const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3 }); } catch {} };
+  for (const e of fs.readdirSync(base, { withFileTypes: true })) {
+    if (!e.isDirectory() || !e.name.startsWith(SNAP_RUN_PREFIX)) continue;
+    const p = path.join(base, e.name);
+    try { if (now - fs.statSync(p).mtimeMs > maxAgeMs) rm(p); } catch {}
+  }
+  const dir = fs.mkdtempSync(path.join(base, SNAP_RUN_PREFIX));
+  onExit(() => rm(dir));
+  return dir;
 }
 
 /** Point TMPDIR at a snap-visible dir when the browser we will launch needs it (every launch path resolves Playwright through here). */
 function applySnapSafeTmpdir() {
   try {
     const dir = snapSafeTmpdir({ exe: findBrowser() });
-    if (dir) process.env.TMPDIR = dir;
+    if (dir) process.env.TMPDIR = dir === "/tmp" ? dir : snapRunDir(dir);
   } catch {}
 }
 
