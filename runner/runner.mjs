@@ -15,6 +15,7 @@ import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
+import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { customProviders } from '../server/provider-registry.mjs';
@@ -100,6 +101,8 @@ export function agentEnv(id, meta = {}, base = process.env, { token, cwd } = {})
   }
   // idea-2040 C: shared per-project build caches (server/build-caches.mjs).
   if (cwd) Object.assign(env, buildCacheEnv(env, { cwd }));
+  // acp-mid-turn-drain-gate: drop an inherited $SHELL gate (SHELL=<shim>, VS_SHELL_GATE=1); the ACP adapter installs its own.
+  applyShellGate(env, { gate: false });
   // idea-888: a worker gets the git shim first on PATH, whatever its provider (runner/git-guard.mjs applyGitShim).
   return applyGitShim(env, { worker: isWorkerAgent(meta, env) });
 }

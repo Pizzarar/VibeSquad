@@ -1,0 +1,54 @@
+#!/bin/sh
+# VibeSquad ACP shell gate (acp-mid-turn-drain-gate). runner/shell-gate.mjs applyShellGate points $SHELL at this file for ACP
+# agents (opencode, agy, codex, custom; never Claude, whose PreToolUse hook does the same checks). An ACP provider runs each
+# tool command as `$SHELL -c <command>`, so this sees the command the AGENT wrote, before it runs.
+# Depth 0 only: once a command passes, VS_SHELL_GATE=1 is exported into the real shell, so every descendant (a test suite,
+# npm scripts, builds, a nested `$SHELL -c 'sleep 45'`) execs the real shell at once, unjudged. No PATH entry: only programs
+# that look up $SHELL ever reach this file (the B4 PATH `sleep` shim broke test children; docs/lanes/model-agnostic-ops/SPEC.md).
+# Judged (runner/shell-gate-check.mjs -> rule-gates.mjs shellCommandRefusal, the hook's own pure checks):
+#   restart drain open (VS_SHELL_GATE_DRAIN names drain.json and it exists): a command that backgrounds itself (&, nohup,
+#     setsid, disown) is refused, every role;
+#   R6 (VS_ROLE=worker): a sleep >= 30s, or >= 3s inside while/until/for.
+# Everything else (no -c, no `sleep` in the text, no drain file) execs the real shell with no node start. A check that cannot
+# run (node missing, a crash) ALLOWS with a warning: failing closed here would refuse every command the agent runs.
+real=${VS_SHELL_REAL:-}
+if [ -z "$real" ] || [ ! -x "$real" ] || [ "$real" -ef "$0" ]; then
+  real=/bin/sh
+  [ -x /bin/bash ] && real=/bin/bash
+fi
+[ -n "${VS_SHELL_GATE:-}" ] && exec "$real" "$@"
+
+# The command string: the first operand after the options, when an option cluster holds `c` (-c, -lc, -ec; zsh's +o nomatch -c).
+cmd=
+hasc=
+found=
+skip=
+endopts=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  if [ -n "$endopts" ]; then cmd=$a; found=1; break; fi
+  case $a in
+    --) endopts=1 ;;
+    --rcfile|--init-file) skip=1 ;;
+    --*) ;;
+    -o|+o|-O|+O) skip=1 ;;
+    -*c*) hasc=1 ;;
+    -*|+*) ;;
+    *) cmd=$a; found=1; break ;;
+  esac
+done
+VS_SHELL_GATE=1
+export VS_SHELL_GATE
+if [ -z "$hasc" ] || [ -z "$found" ]; then exec "$real" "$@"; fi
+
+need=
+case ${VS_ROLE:-} in [Ww][Oo][Rr][Kk][Ee][Rr]) case $cmd in *[Ss][Ll][Ee][Ee][Pp]*) need=1 ;; esac ;; esac
+if [ -z "$need" ] && [ -n "${VS_SHELL_GATE_DRAIN:-}" ] && [ -f "$VS_SHELL_GATE_DRAIN" ]; then need=1; fi
+[ -z "$need" ] && exec "$real" "$@"
+
+NODE_OPTIONS= "${VS_SHELL_GATE_NODE:-node}" "${0%/*}/../shell-gate-check.mjs" "$cmd"
+rc=$?
+[ "$rc" -eq 0 ] && exec "$real" "$@"
+[ "$rc" -eq 77 ] && exit 2
+echo "vs shell-gate: the drain/R6 check could not run (exit $rc, node=${VS_SHELL_GATE_NODE:-node}); command allowed" >&2
+exec "$real" "$@"
