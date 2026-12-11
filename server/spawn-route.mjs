@@ -291,18 +291,20 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     const lineData = crossLines ?? (claudeCross ? { claude: claudeCross } : null);
     if (reviewWaits && lineData) {
       let refused = "";
+      let refusedFamily = "";
       for (const family of writers) {
         if (!lineData[family]) continue;
         const cross = crossLineRoute({ family, data: lineData[family], writers, writersUnresolved, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
         if (cross?.refused) {
-          refused = refused || cross.refused;
+          if (!refused) [refused, refusedFamily] = [cross.refused, family];
         } else if (cross) {
           route = cross;
           reviewWaits = null;
           break;
         }
       }
-      if (reviewWaits && refused) reviewWaits = { ...reviewWaits, crossReason: refused };
+      // crossFamily (B3): whose lines the reason names (formatReviewWaits family); claude keeps the idea-2217 shape.
+      if (reviewWaits && refused) reviewWaits = { ...reviewWaits, crossReason: refused, ...(refusedFamily !== "claude" ? { crossFamily: refusedFamily } : {}) };
     }
     const skipped = order0.some((p) => writerRoute.has(routeProviderFamily(p)));
     route = { ...route, writerFamilies: [...writers], ...(skipped ? { writerSkip: label } : {}) };

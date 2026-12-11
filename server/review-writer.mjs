@@ -1141,11 +1141,13 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
 /**
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
  * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
- * free lines in the hint.
- * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string}} [opts]
+ * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
+ * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string}} [opts]
  */
-export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "", details = {}, crossReason = "" } = {}) {
+export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = "claude" } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
+  // B3: the family whose cross-line verdict gave crossReason ("claude" = the idea-2217 text, byte for byte).
+  const fam = familyLabel(canonicalFamily(family) || "claude");
   // idea-2217: same-family Claude review is allowed only once gemini and opencode are both capped (claude-cross / self).
   const rule = `the same family reviews its own work only when every other review family is capped (writer=${w}; profiles.mjs Review rule)`;
   // rn-3a89ae2c810d M1: the looked-up writer records disagree (claudeCrossVerdict ambiguous-scope).
@@ -1153,9 +1155,9 @@ export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned 
   if (pinned) {
     const freeHint = /free=([a-z+]+)/.exec(String(crossReason ?? ""))?.[1];
     const tail = freeHint
-      ? `pin a Claude line no writer used (${freeHint.split("+").join(" or ")}), or unpin`
+      ? `pin a ${fam} line no writer used (${freeHint.split("+").join(" or ")}), or unpin`
       : ambiguous
-        ? `Claude self-review refused: ${crossReason}`
+        ? `${fam} self-review refused: ${crossReason}`
         : "Unpin, or pin another family";
     return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`;
   }
@@ -1164,6 +1166,6 @@ export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned 
     : ["no other review family in the Review chain"];
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
   const hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
-  const why = ambiguous ? ` Claude self-review refused: ${crossReason}.` : "";
+  const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
   return `review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`;
 }
