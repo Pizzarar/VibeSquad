@@ -1,0 +1,13 @@
+{
+  "laneId": "model-agnostic-ops",
+  "updatedAt": "2026-12-11T18:44:59.594Z",
+  "units": [
+    {
+      "id": "capture-chatgpt-cap-message",
+      "goal": "Capture the real ChatGPT cap message on day 1 of the owner's Codex login and replace the placeholder CODEX_QUOTA_RE (server/backend/runner-backend.mjs); workaround from mod-b5-codex, idea-2233",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    }
+  ]
+}

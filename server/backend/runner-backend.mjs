@@ -648,6 +648,13 @@ export const CLAUDE_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:ap
 const GEMINI_QUOTA_CORE = /(?:\bRESOURCE_EXHAUSTED\b|\bTerminalQuotaError\b|resource has been exhausted|quota exceeded for quota metric|(?:you(?:'ve| have)\s+)?exhausted your capacity on this model|(?:gemini|model)\s+quota\s+(?:reached|exceeded))/i;
 export const GEMINI_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api\\s+)?error:\\s*)?${GEMINI_QUOTA_CORE.source}[^\\n]*$`, "i");
 
+// PLACEHOLDER (idea-2233, B5): the real ChatGPT/Codex plan-limit text is not captured yet (needs the owner's login; follow-up
+// task in lane model-agnostic-ops). Guess from public Codex reports: "You've hit your usage limit. Upgrade to Pro (...) or try
+// again in 3 days 4 hours." Must name ChatGPT/Codex/Pro-upgrade so it never steals Claude's "hit your usage limit" wording;
+// checked BEFORE Claude in quotaFault. No parsed reset -> PROVIDER_QUOTA_DEFAULT_TTL_MS (generic 30 min cap).
+const CODEX_QUOTA_CORE = /(?:(?:chatgpt|codex)\b[^\n]*\b(?:usage|rate)\s+limit\b|\b(?:usage|rate)\s+limit\b[^\n]*\b(?:upgrade to (?:plus|pro)|chatgpt|codex)\b)/i;
+export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api\\s+)?error:\\s*)?${CODEX_QUOTA_CORE.source}[^\\n]*$`, "i");
+
 /** Default cap TTL for a Claude/Gemini quota notice that carries no parseable reset duration. */
 export const PROVIDER_QUOTA_DEFAULT_TTL_MS = 30 * 60 * 1000;
 
@@ -677,6 +684,14 @@ export function claudeQuotaOf(text, { wholeEvent = false } = {}) {
   const msg = String(text ?? "").trim();
   if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
   if (wholeEvent ? !CLAUDE_QUOTA_RE.test(msg) : !CLAUDE_QUOTA_CORE.test(msg)) return null;
+  return { msg, resetInMs: parseQuotaResetInMs(msg) };
+}
+
+/** idea-2233 PLACEHOLDER: ChatGPT/Codex plan-limit notice in `text`, or null: { msg, resetInMs }. Pure. */
+export function codexQuotaOf(text, { wholeEvent = false } = {}) {
+  const msg = String(text ?? "").trim();
+  if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
+  if (wholeEvent ? !CODEX_QUOTA_RE.test(msg) : !CODEX_QUOTA_CORE.test(msg)) return null;
   return { msg, resetInMs: parseQuotaResetInMs(msg) };
 }
 
@@ -722,6 +737,8 @@ function quotaFault(text, { agyOnly = false } = {}) {
   const agy = agyQuotaOf(text);
   if (agy) return { kind: "quota", ttlMs: agy.resetInMs ?? AGY_CLAUDE_MIN_CAP_TTL_MS, msg: agy.msg, resetParsed: agy.resetInMs !== null, families: AGY_QUOTA_FAMILIES, reasonPrefix: "third-party quota" };
   if (agyOnly) return null;
+  const codex = codexQuotaOf(text); // placeholder regex; before Claude (shared "hit your usage limit" wording)
+  if (codex) return { kind: "quota", ttlMs: codex.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: codex.msg, resetParsed: codex.resetInMs !== null, families: CODEX_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
   const claude = claudeQuotaOf(text);
   if (claude) return { kind: "quota", ttlMs: claude.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: claude.msg, resetParsed: claude.resetInMs !== null, families: CLAUDE_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
   const gemini = geminiQuotaOf(text);
@@ -733,6 +750,8 @@ function quotaFault(text, { agyOnly = false } = {}) {
 export const AGY_QUOTA_FAMILIES = Object.freeze([AGY_CLAUDE_FAMILY, "antigravity-cli"]);
 /** idea-1101: the families a Claude 5h/weekly limit notice may cap. */
 export const CLAUDE_QUOTA_FAMILIES = Object.freeze(["claude"]);
+/** idea-2233: the families a ChatGPT/Codex plan-limit notice may cap. */
+export const CODEX_QUOTA_FAMILIES = Object.freeze(["codex"]);
 /** idea-1101: the families a Gemini quota notice may cap. */
 export const GEMINI_QUOTA_FAMILIES = Object.freeze(["antigravity-cli", "gemini"]);
 

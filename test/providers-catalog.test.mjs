@@ -4192,3 +4192,15 @@ test('idea-1884: a handed-off card blocks a refile for 14 days only', async () =
   assert.deepEqual((await run1884(home, { opus: [HAIKU_1844], day: 13 })).sentCardIds, []);
   assert.equal((await run1884(home, { opus: [HAIKU_1844], day: 15 })).sentCardIds.length, 1, 'the day-13 repeat did not restart the window');
 });
+
+// B5 7a: codex is "installed" when the codex-acp command resolves, never because a bare `codex` exists.
+test('probe: codex available iff codex-acp resolves (bare codex alone is not enough)', async () => {
+  const run = async (present) => {
+    clearProbeCache();
+    const r = (cmd) => { if (!present.includes(cmd)) throw new Error('nope'); return { file: `/bin/${cmd}`, args: [] }; };
+    const out = await probeProviders({ refresh: true, execImpl: okExec, resolveImpl: r });
+    return out.find((p) => p.provider === 'codex');
+  };
+  assert.equal((await run(['codex-acp'])).available, true);
+  assert.equal((await run(['codex'])).available, false);
+});
