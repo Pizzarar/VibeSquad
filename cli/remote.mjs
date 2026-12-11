@@ -3,6 +3,9 @@
 //          tail-capped stdout/stderr, token masking, --timeout remote process tree kill, metric line).
 // Block 2: per-host lock via cli/slot-pool.mjs pool `remote-<host>` (fail-fast exit 75, --wait <s>, --status).
 // Block 3: SSH connect-only retry (2x with backoff) + --scratch dir with weekly 7-day prune.
+// idea-2040 (PLAN_INBOX_1211A A): --scratch keyed by unit, %USERPROFILE%\vs-scratch\<project>\<unit>\ (--unit/--project, or
+//          inferred from a managed worktree cwd by cli/vs.mjs). A unit project dir carries SCRATCH_MANAGED_MARKER: the weekly
+//          prune never touches it; only the merged-unit sweep (server/managed-scratch.mjs) removes unit scratch.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -13,7 +16,7 @@ import { ensureTestLockDir, legacyTestLockDir, testLockDir } from "./fifo-queue.
 import * as slotPool from "./slot-pool.mjs";
 
 export const REMOTE_USAGE =
-  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
+  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch [--unit <u>] [--project <p>]] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
   "       vs remote <host> --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]";
 
 export const DEFAULT_HOSTS = Object.freeze({
@@ -29,6 +32,9 @@ export const SCRATCH_PRUNE_MAX_ENTRIES = 10_000;
 export const SCRATCH_PRUNE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 export const SCRATCH_PRUNE_TIMEOUT_MS = 60_000;
 export const EXIT_BUSY = 75;
+/** idea-2040: marker file in a unit-keyed scratch project dir (remote and local): the weekly prune skips it. */
+export const SCRATCH_MANAGED_MARKER = ".vs-managed";
+export const SCRATCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 export const EXIT_TIMEOUT = 124;
 
 const CLIXML_DETECT_RE = /#<\s*CLIXML|<Objs\b[^>]*schemas\.microsoft\.com\/powershell/i;
@@ -208,6 +214,8 @@ export function parseRemoteArgs(argv) {
     waitSec: 0,
     maxBytes: DEFAULT_MAX_BYTES,
     scratch: false,
+    scratchUnit: undefined,
+    scratchProject: undefined,
     status: false,
     gui: false,
     guiDryRun: false,
@@ -262,6 +270,10 @@ export function parseRemoteArgs(argv) {
       out.modeExplicit = true;
     } else if (key === "scratch" && !hasInlineVal) {
       out.scratch = true;
+    } else if (key === "unit") {
+      out.scratchUnit = scratchNameOf(takeVal(), "unit");
+    } else if (key === "project") {
+      out.scratchProject = scratchNameOf(takeVal(), "project");
     } else if (key === "status" && !hasInlineVal) {
       out.status = true;
     } else if (key === "gui" && !hasInlineVal) {
@@ -315,6 +327,7 @@ export function parseRemoteArgs(argv) {
     throw new Error(`missing <host>. ${REMOTE_USAGE}`);
   }
   const rest = argv.slice(i);
+  if ((out.scratchUnit || out.scratchProject) && !out.scratch) throw new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`);
   if (out.gui) {
     if (out.status) throw new Error(`--gui cannot be combined with --status. ${REMOTE_USAGE}`);
     if (out.modeExplicit || out.scratch) throw new Error(`--gui runs a program in the owner's session; --ps, --sh and --scratch do not apply. ${REMOTE_USAGE}`);
@@ -353,6 +366,39 @@ export function sanitizeScratchAgent(agentId) {
   return cleaned;
 }
 
+/**
+ * idea-2040: a project or unit name as one safe directory name (`feature/x` -> `feature-x`), or throws. Refuses anything with
+ * a `..` (an escape attempt, never slugged into something else), empty, or not starting with a letter/digit after cleaning.
+ */
+export function scratchNameOf(value, kind = "unit") {
+  const raw = String(value ?? "").trim();
+  if (!raw || raw.includes("..")) throw new Error(`refused scratch ${kind} "${raw}": empty or contains ".."`);
+  const s = raw
+    .replace(/[\\/]+$/, "")
+    .replace(/\.git$/i, "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  if (!SCRATCH_NAME_RE.test(s)) throw new Error(`refused scratch ${kind} "${raw}": not a safe directory name`);
+  return s;
+}
+
+/** The PowerShell lines that make, mark and enter the scratch dir: agent-keyed (legacy) or unit-keyed (`scratchKey`). */
+function psScratchLines(agentId, scratchKey) {
+  if (!scratchKey) {
+    return [`$__vsScratchDir = Join-Path (Join-Path $env:USERPROFILE 'vs-scratch') '${sanitizeScratchAgent(agentId)}'`, "New-Item -ItemType Directory -Force -Path $__vsScratchDir | Out-Null"];
+  }
+  const p = scratchNameOf(scratchKey.project, "project");
+  const u = scratchNameOf(scratchKey.unit, "unit");
+  return [
+    `$__vsScratchProj = Join-Path (Join-Path $env:USERPROFILE 'vs-scratch') '${p}'`,
+    "New-Item -ItemType Directory -Force -Path $__vsScratchProj | Out-Null",
+    `$__vsScratchMark = Join-Path $__vsScratchProj '${SCRATCH_MANAGED_MARKER}'`,
+    "if (-not (Test-Path -LiteralPath $__vsScratchMark)) { Set-Content -LiteralPath $__vsScratchMark -Value 'idea-2040' -Encoding Ascii }",
+    `$__vsScratchDir = Join-Path $__vsScratchProj '${u}'`,
+    "New-Item -ItemType Directory -Force -Path $__vsScratchDir | Out-Null",
+  ];
+}
+
 /** Generates a unique per-invocation start marker emitted by the remote wrapper before running user code. */
 export function makeStartMarker() {
   return `__VS_REMOTE_START_${randomBytes(8).toString("hex")}__`;
@@ -383,12 +429,13 @@ export function stripStartMarker(stderr, marker) {
  * Wraps a PowerShell command so it records $PID in %TEMP%\<pidFileName> and cleans it up on exit.
  * When `startMarker` is set, writes it to stderr before running user code so retry classification can
  * distinguish an outer SSH connect failure from a started command exiting 255.
- * When `scratch` is true, creates, touches, and cds into %USERPROFILE%\vs-scratch\<agentId>\.
+ * When `scratch` is true, creates, touches, and cds into %USERPROFILE%\vs-scratch\<agentId>\, or with `scratchKey`
+ * ({ project, unit }, idea-2040) into %USERPROFILE%\vs-scratch\<project>\<unit>\ (the project dir gets the managed marker).
  * Weekly pruning runs in a separate best-effort SSH invocation (`buildScratchPrunePsCommand`) so
  * the per-call wrapper stays compact.
  * `exit N` inside `try` still executes `finally` and propagates exit code N.
  */
-export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null, startMarker = null } = {}) {
+export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null, startMarker = null, scratchKey = null } = {}) {
   const safePidFile = String(pidFileName || `vs-remote-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
   const safeMarker = sanitizeMarker(startMarker);
   const lines = [
@@ -398,10 +445,8 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
     "Set-Content -LiteralPath $__vsPidFile -Value $PID -Encoding Ascii -NoNewline",
   ];
   if (scratch) {
-    const safeAgent = sanitizeScratchAgent(agentId);
     lines.push(
-      `$__vsScratchDir = Join-Path (Join-Path $env:USERPROFILE 'vs-scratch') '${safeAgent}'`,
-      "New-Item -ItemType Directory -Force -Path $__vsScratchDir | Out-Null",
+      ...psScratchLines(agentId, scratchKey),
       "try { (Get-Item -LiteralPath $__vsScratchDir).LastWriteTimeUtc = (Get-Date).ToUniversalTime() } catch {}",
       "Set-Location -LiteralPath $__vsScratchDir",
     );
@@ -443,6 +488,8 @@ export function buildScratchPrunePsScript({ pidFileName, agentId = null } = {}) 
     "      if ($__vsD.FullName -eq $__vsScratchDir -or $__vsD.LastWriteTimeUtc -ge $__vsCutoff) { continue }",
     "      $__vsFull = [System.IO.Path]::GetFullPath($__vsD.FullName)",
     "      if (-not $__vsFull.StartsWith($__vsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }",
+    // idea-2040: a unit-keyed project dir is swept only by the merged-unit sweep, never by age.
+    `      if (Test-Path -LiteralPath (Join-Path $__vsFull '${SCRATCH_MANAGED_MARKER}')) { continue }`,
     "      if (($__vsD.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
     "        [System.IO.Directory]::Delete($__vsFull, $false)",
     "        continue",
@@ -515,11 +562,16 @@ function recordScratchPruneStamp(stampPath, nowMs = Date.now()) {
 }
 
 /** Builds the raw shell command for --sh mode (adding start marker and optional mkdir/cd when --scratch is set). */
-export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null } = {}) {
+export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null, scratchKey = null } = {}) {
   const raw = String(cmd ?? "");
   const safeMarker = sanitizeMarker(startMarker);
   let body = raw;
-  if (scratch) {
+  if (scratch && scratchKey) {
+    const proj = `%USERPROFILE%\\vs-scratch\\${scratchNameOf(scratchKey.project, "project")}`;
+    const dir = `${proj}\\${scratchNameOf(scratchKey.unit, "unit")}`;
+    const mark = `${proj}\\${SCRATCH_MANAGED_MARKER}`;
+    body = `(if not exist "${dir}" mkdir "${dir}") & (if not exist "${mark}" (echo idea-2040)>"${mark}") & cd /d "${dir}" && ${raw}`;
+  } else if (scratch) {
     const safeAgent = sanitizeScratchAgent(agentId);
     const dir = `%USERPROFILE%\\vs-scratch\\${safeAgent}`;
     body = `(if not exist "${dir}" mkdir "${dir}") & cd /d "${dir}" && ${raw}`;
@@ -914,8 +966,8 @@ export async function runRemote(
   const startMarker = makeStartMarker();
   const remoteCmd =
     mode === "ps"
-      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId, startMarker }))}`
-      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId, startMarker });
+      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId, startMarker, scratchKey: opts.scratchKey ?? null }))}`
+      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId, startMarker, scratchKey: opts.scratchKey ?? null });
 
   if (remoteCmd.length > MAX_WIN_CMD_LEN) {
     const kind = mode === "ps" ? "encoded PowerShell command" : "remote command";
