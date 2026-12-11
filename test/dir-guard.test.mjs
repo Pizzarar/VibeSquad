@@ -1,7 +1,7 @@
 // idea-2040 C: the warn-once, never-block guard for dirs created outside the managed roots (runner/dir-guard.mjs).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, existsSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -58,6 +58,34 @@ test("warns once per agent, and only about unmanaged dirs", () => {
   assert.equal(call(`mkdir ${tmp}/loose2`, "rn-a"), null, "second time silent");
   assert.match(call(`git clone url ${home}/c`, "rn-b"), /vs dir-guard/);
   assert.equal(dirGuardWarning({ tool_name: "Read", tool_input: { command: `mkdir ${tmp}/z` } }, { env }), null);
+});
+
+test("markers: older than 7 days are pruned when a new one is written", () => {
+  const dir = join(root, "base", "dir-guard");
+  mkdirSync(dir, { recursive: true });
+  const age = (name, days) => {
+    const file = join(dir, name);
+    writeFileSync(file, "");
+    const at = new Date(Date.now() - days * 86_400_000);
+    utimesSync(file, at, at);
+    return file;
+  };
+  const old = age("rn-old", 8);
+  const recent = age("rn-recent", 6);
+  assert.match(call(`mkdir ${tmp}/p`, "rn-prune"), /vs dir-guard/);
+  assert.equal(existsSync(old), false);
+  assert.equal(existsSync(recent), true);
+  assert.equal(existsSync(join(dir, "rn-prune")), true);
+});
+
+test("markers: when one cannot be written, say nothing rather than warn on every call", () => {
+  // The marker dir's parent is a file, so mkdir fails with an error other than EEXIST on the marker.
+  const blocked = join(root, "blocked");
+  writeFileSync(blocked, "");
+  const bad = { ...env, VIBESQUAD_WORKTREES_DIR: join(blocked, "worktrees"), VS_AGENT_ID: "rn-blocked" };
+  for (let i = 0; i < 2; i++) {
+    assert.equal(dirGuardWarning({ tool_name: "Bash", cwd: repo, tool_input: { command: `mkdir ${tmp}/q` } }, { env: bad }), null);
+  }
 });
 
 test("hook: a worker gets context and exit 0 (never blocked); without --git-guard nothing is said", () => {

@@ -4,7 +4,7 @@
 // Allowed: the managed worktree / scratch / cache roots, the test temp root ~/.cache/vs-test-tmp (and a $TMPDIR that resolves
 // under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git checkout that is not under the temp dir
 // (project work, not scratch). A target that already exists creates nothing.
-import { mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
@@ -125,15 +125,29 @@ export function isManagedDir(target, { env = process.env } = {}) {
   return false;
 }
 
-/** Records that `agentId` was warned; false when it already was. */
+const MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Best effort: drop markers of agents warned more than 7 days ago. */
+function pruneMarkers(dir) {
+  try {
+    const cutoff = Date.now() - MARKER_TTL_MS;
+    for (const name of readdirSync(dir)) {
+      const file = path.join(dir, name);
+      try { if (statSync(file).mtimeMs < cutoff) unlinkSync(file); } catch { /* raced or not a file */ }
+    }
+  } catch { /* unreadable dir */ }
+}
+
+/** Records that `agentId` was warned; false when it already was, or when that cannot be recorded (never warn every call). */
 function claimWarning(agentId, env) {
   const dir = path.join(path.dirname(resolveManagedWorktreeRoot(env)), 'dir-guard');
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, String(agentId).replace(/[^A-Za-z0-9_-]/g, '_')), '', { flag: 'wx' });
-  } catch (e) {
-    if (e?.code === 'EEXIST') return false;
+  } catch {
+    return false;
   }
+  pruneMarkers(dir);
   return true;
 }
 
