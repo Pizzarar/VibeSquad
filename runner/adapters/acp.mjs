@@ -11,6 +11,7 @@ import { estimateCostUsd } from './pricing.mjs';
 import { localRouteOf, localRouteOpencodeConfig } from '../../server/provider-registry.mjs';
 import { isWorkerAgent } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
+import { agyGateArgs } from '../agy-hook.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -212,8 +213,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
-      if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate: Boolean(drainFile) || isWorkerAgent(meta, env), drainFile });
-      const child = spawnNoShell(command, args, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
+      const gate = Boolean(env) && (Boolean(drainFile) || isWorkerAgent(meta, env));
+      if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
+      // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
+      // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
+      const spawnArgs = def === ACP_PROVIDERS['antigravity-cli'] ? agyGateArgs(args, { gate }) : args;
+      const child = spawnNoShell(command, spawnArgs, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
       child.stdin.on('error', () => {}); // EPIPE from a write racing child exit: the 'exit' handler already reports it
