@@ -10,7 +10,8 @@ skipped by loosely-following ACP providers (opencode, agy, codex). A rule that m
 | --- | --- | --- |
 | Claude PreToolUse hook (workers) | claude only | `runner/drain-hook.mjs --git-guard`, installed by `runner/adapters/claude.mjs` |
 | Worker PATH shim dir | every provider, any shell the agent spawns (not an absolute `/bin/x`, not a rewritten PATH) | `runner/git-shim/{git,mkdir}`, put first on PATH by `applyGitShim` (`runner/git-guard.mjs`) from `runner/runner.mjs agentEnv` |
-| ACP `$SHELL` gate (acp-mid-turn-drain-gate) | ACP agents (opencode, agy, codex, custom) whose provider runs tool commands as `$SHELL -c <cmd>`; only the agent's own top-level command (`VS_SHELL_GATE=1` passes every descendant through) | `runner/shell-shim/bash` -> `runner/shell-gate-check.mjs` -> `shellCommandRefusal`; set by `applyShellGate` (`runner/shell-gate.mjs`) from `runner/adapters/acp.mjs` start (workers, plus every role when the runner has a drain file). Not on PATH; `agentEnv` strips an inherited one |
+| ACP `$SHELL` gate (acp-mid-turn-drain-gate) | ACP agents (opencode, codex?, custom; NOT agy, see next row) whose provider runs tool commands as `$SHELL -c <cmd>`; only the agent's own top-level command (`VS_SHELL_GATE=1` passes every descendant through) | `runner/shell-shim/bash` -> `runner/shell-gate-check.mjs` -> `shellCommandRefusal`; set by `applyShellGate` (`runner/shell-gate.mjs`) from `runner/adapters/acp.mjs` start (workers, plus every role when the runner has a drain file). Not on PATH; `agentEnv` strips an inherited one |
+| agy PreToolUse hook (acp-shell-gate-agy-verify) | agy only: its `run_command` types into a PTY terminal and never runs `$SHELL -c` (live 12-11, agy 1.5.29: `gate= shell0=bash`, `sleep 45` ran) | `runner/agy-gate/.agents/hooks.json` (matcher `run_command`) -> `runner/agy-hook.mjs` `agyHookDecision` -> `acpGateRefusal` (`runner/rule-gates.mjs`, the shell gate's own env reader: `VS_SHELL_GATE_DRAIN`, `VS_ROLE`). The ACP adapter adds `--add-dir runner/agy-gate` (`agyGateArgs`) exactly when it installs the `$SHELL` gate. Deny = `{"decision":"deny","reason"}`; pass = `{"decision":"ask"}` (agy reads `{}` as deny, live); fail open on a crash |
 | The guarded script/CLI/server refuses by itself | every provider, no bypass short of editing the tool | `cli/vs.mjs` (role checks), `server/release.mjs`, `scripts/sign-windows.mjs`, `.githooks/*` + `server/push-guard.mjs` |
 
 New in B4: the shared pure checks in `runner/rule-gates.mjs` (called by the hook AND by the shims through
@@ -72,9 +73,11 @@ Prompt lines: see "Open" (the shrink to a one-line pointer waits on B1, which ow
   `cmd &`, which only the shell-string check sees. opencode (verified in its v2.3.2 bundle) runs `$SHELL -c <cmd>` when `$SHELL` is an
   absolute file, else `bash` from PATH. Fail mode: a check that cannot run ALLOWS with a stderr warning (failing closed would refuse
   every command the agent runs); the turn-end `Runner._drainRefusesHold` stays as the backstop. Gaps (named follow-ups, for the lead to queue):
-  - `acp-shell-gate-agy-verify`: agy's `run_command` shell launch is unverified live (its binary has `SHELL` lookups but also a PTY
-    `LocalTerminal`; commands typed into a persistent terminal never reach `$SHELL -c`). agy has a native `PreToolUse` hook
-    (`hooks.json`, matcher `run_command`, deny = exit 0 + `{"decision":"deny"}`): the stronger agy gate if the live probe shows a miss.
+  - `acp-shell-gate-agy-verify` (done): the live probe showed the miss (`echo gate=$VS_SHELL_GATE shell0=$0; sleep 45` -> `gate= shell0=bash`,
+    45s, CRLF output: a PTY terminal). agy is now gated by its native PreToolUse hook (row "agy PreToolUse hook" above), verified live: a
+    worker's `sleep 45` -> `tool call denied by pre-tool hook: vs rule-gate R6: refused ...`, `echo` still runs through agy's permission
+    request. The drain/bg refusal is unit-tested only (`test/agy-hook.test.mjs`). Not gated: `send_command_input` (stdin typed into an
+    already-running command) and the `shell_exec` step type (not seen in ACP sessions).
   - `acp-shell-gate-codex`: codex(-acp) is not installed here, so its shell launch is unverified; codex is believed to take the user
     shell from the passwd entry (or run `bash -lc` from PATH), not `$SHELL`, which would skip this gate. Verify on the first codex login.
   - Provider-native async/background flags (agy `WaitMsBeforeAsync`, `Blocking:false`) look like a plain foreground command to the
