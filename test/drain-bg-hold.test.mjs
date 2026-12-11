@@ -217,7 +217,7 @@ test("(1) drain hook: a request drain refuses background Bash with the request's
   const text = drainHookDecision(bg, drain);
   assert.equal(text, drainRefusalText(drain));
   assert.match(text, /restart request rr-9, tip abc1234/);
-  assert.match(text, /Run it in the foreground, or wait for restart-done/);
+  assert.match(text, /Run it in the foreground, or start it after the restart: leads\/Buddies arm `vs watch add --restart`/);
   assert.equal(drainHookDecision({ tool_name: "Bash", tool_input: { command: "npm test" } }, drain), null, "foreground untouched");
   const file = path.join(tmp(), "drain.json");
   writeFileSync(file, JSON.stringify(drain));
