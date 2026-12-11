@@ -3,7 +3,7 @@
 // (rule-gates.mjs shellCommandRefusal: the Claude hook's own drain + R6 checks) and passes every descendant through.
 // The agent here is test/fixtures/fake-shell-acp.mjs, a real child over stdio that runs each prompt as `$SHELL -c <prompt>`,
 // launched by the real createAcpAdapter with the env the runner builds (agentEnv). No provider is called live.
-import "./helpers/clean-env.mjs";
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this); drops an inherited VS_SHELL_GATE
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
