@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { buildCacheEnv, defaultPnpmStoreDir, projectOfCwd, resolveManagedCacheRoot } from "../server/build-caches.mjs";
 import { agentEnv } from "../runner/runner.mjs";
-import { buildPsWrapper, buildShCommand, parseRemoteArgs } from "../cli/remote.mjs";
+import { buildPsWrapper, buildShCommand, parseRemoteArgs, runRemote } from "../cli/remote.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "vs-caches-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -53,18 +53,59 @@ test("runner agentEnv sets the cache env for the agent's cwd", () => {
 });
 
 test("vs remote --build-clone: one clone and cargo target per project (ps and sh), never per unit", () => {
-  const opts = parseRemoteArgs(["mediapp", "--build-clone", "--project", "drat", "--", "cargo build"]);
+  const opts = parseRemoteArgs(["mediapp", "--build-clone", "--ref", "abc1234", "--project", "drat", "--", "cargo build"]);
   assert.equal(opts.buildClone, true);
   assert.equal(opts.scratchProject, "drat");
-  const ps = buildPsWrapper(opts.cmd, { pidFileName: "p.pid", buildProject: "drat" });
+  const ps = buildPsWrapper(opts.cmd, { pidFileName: "p.pid", buildProject: "drat", buildRef: opts.buildRef });
   assert.match(ps, /Join-Path \(Join-Path \$env:USERPROFILE 'vs-cache'\) 'drat'/);
   assert.match(ps, /\$env:CARGO_TARGET_DIR = Join-Path \$__vsCache 'cargo-target'/);
   assert.match(ps, /Set-Location -LiteralPath \$env:VS_BUILD_CLONE/);
-  const sh = buildShCommand("cargo build", { buildProject: "drat" });
+  const sh = buildShCommand("cargo build", { buildProject: "drat", buildRef: "abc1234" });
   assert.ok(sh.includes('set "CARGO_TARGET_DIR=%USERPROFILE%\\vs-cache\\drat\\cargo-target"'), sh);
-  assert.ok(sh.includes('cd /d "%USERPROFILE%\\vs-cache\\drat\\clone" && cargo build'), sh);
+  assert.ok(sh.includes('cd /d "%USERPROFILE%\\vs-cache\\drat\\clone" && git fetch --quiet --prune origin && git checkout --quiet --force --detach abc1234 || exit 1 & cargo build'), sh);
   assert.ok(!buildPsWrapper("x", { pidFileName: "p.pid" }).includes("vs-cache"), "off by default");
-  assert.throws(() => buildPsWrapper("x", { buildProject: "../up" }), /refused scratch project/);
+  assert.throws(() => buildPsWrapper("x", { buildProject: "../up", buildRef: "main" }), /refused scratch project/);
   assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--scratch", "--", "x"]), /cannot be combined/);
   assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--unit", "u", "--", "x"]), /need --scratch/);
+});
+
+test("vs remote --build-clone --ref: required, validated, checked out before the command (ps and sh)", () => {
+  assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--", "x"]), /--build-clone needs --ref/);
+  assert.throws(() => parseRemoteArgs(["mediapp", "--ref", "main", "--", "x"]), /--ref needs --build-clone/);
+  for (const bad of ["a b", "x;rm", "a'b", "a&b", "-f", "a..b"]) {
+    assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--ref", bad, "--", "x"]), /refused --ref/, bad);
+  }
+  assert.equal(parseRemoteArgs(["mediapp", "--build-clone", "--ref=origin/feat/x", "--", "x"]).buildRef, "feat/x");
+  const ps = buildPsWrapper("cargo build", { pidFileName: "p.pid", buildProject: "drat", buildRef: "feat/x" });
+  assert.ok(ps.includes("git checkout --quiet --force --detach 'refs/remotes/origin/feat/x'"), ps);
+  assert.ok(ps.indexOf("git fetch") < ps.indexOf("git checkout") && ps.indexOf("git checkout") < ps.indexOf("\ncargo build\n"), ps);
+  assert.match(ps, /git checkout [^\n]+\nif \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}\ncargo build/);
+  const sh = buildShCommand("a || b", { buildProject: "drat", buildRef: "main" });
+  assert.ok(sh.endsWith("--detach refs/remotes/origin/main || exit 1 & a || b"), sh);
+  assert.throws(() => buildShCommand("x", { buildProject: "drat" }), /refused --ref/);
+});
+
+test("vs remote --build-clone is refused, before any ssh, when the host's slot pool is above 1", async () => {
+  const run = async (extra) => {
+    let err = "";
+    let spawned = 0;
+    const code = await runRemote(
+      parseRemoteArgs(["mediapp", "--build-clone", "--ref", "main", "--project", "drat", "--", "x"]),
+      {
+        env: { ...env, ...extra },
+        configPath: join(root, "no-hosts.json"),
+        lockDir: join(root, "locks"),
+        stdout: { write() {} },
+        stderr: { write: (s) => { err += s; } },
+        spawnFn: () => { spawned += 1; throw new Error("no ssh in tests"); },
+      },
+    );
+    return { code, err, spawned };
+  };
+  for (const extra of [{ VS_SLOT_MAX_REMOTE_MEDIAPP: "2" }, { VS_REMOTE_HOSTS: "mediapp=devpc:3" }]) {
+    const got = await run(extra);
+    assert.equal(got.code, 2);
+    assert.equal(got.spawned, 0);
+    assert.match(got.err, /--build-clone refused: mediapp has [23] slots/);
+  }
 });
