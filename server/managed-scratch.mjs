@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { MAX_WIN_CMD_LEN, SCRATCH_MANAGED_MARKER, buildPsWrapper, encodePowerShell, scratchNameOf } from "../cli/remote.mjs";
 import {
   FRESH_GRACE_MS,
@@ -49,7 +50,8 @@ export const SCRATCH_SIZE_MAX_MS = 5_000;
 /** Remote scripts: units per `vs remote` call, and the per-call timeout. */
 export const REMOTE_SCRATCH_BATCH = 6;
 export const REMOTE_SCRATCH_TIMEOUT_SEC = 300;
-const GIT_SCAN_MAX_DIRS = 2_000;
+/** Dirt scan cap (forge and remote): more dirs than this under a unit dir keeps it ("scan-capped"). */
+export const SCRATCH_DIRT_MAX_DIRS = 50_000;
 const PROTECTED = new Set(["main", "master"]);
 const HOST_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -240,10 +242,17 @@ export function createLocalScratch({ root = resolveManagedScratchRoot(), project
   return { host: LOCAL_HOST, project: p, unit: u, branch: rec.branch, path: dir, created };
 }
 
+// idea-2040 fix H1 (rn-68f81b1970ea): the remote scripts run on Windows PowerShell 5.1, where names are case-insensitive
+// ($d is $D) and a short function name can lose to a built-in alias (`Rp` is Remove-ItemProperty). Rules, enforced by the
+// static guard in test/managed-scratch-ps.test.mjs: functions are `Verb-Vs<Noun>` (no built-in alias has a dash),
+// variables are unique ignoring case and never automatic ones, no parameter alias newer than 5.1 (`-LP`), no pwsh 7
+// operators. Paths use DirectorySeparatorChar, so the same scripts run under pwsh on Linux in the tests. The default runner
+// sends them packed (packRemoteScript), so descriptive names still fit Windows' command-line limit.
 const PS_HEAD = [
   "$ErrorActionPreference='Stop'",
-  "$r=[IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'vs-scratch')).TrimEnd('\\')",
-  "function Rp($x){((Get-Item -LiteralPath $x -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0}",
+  "$vsSep=[IO.Path]::DirectorySeparatorChar",
+  "$vsRoot=[IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'vs-scratch')).TrimEnd($vsSep)",
+  "function Test-VsLink([string]$LinkPath){([IO.File]::GetAttributes($LinkPath) -band [IO.FileAttributes]::ReparsePoint) -ne 0}",
 ];
 
 /** PowerShell: make (idempotent) and mark `vs-scratch\<project>\<unit>`; prints `VS-SCRATCH PATH <full>` or `VS-SCRATCH ESCAPE`. */
@@ -252,11 +261,27 @@ export function buildRemoteScratchCreateScript(project, unit) {
   const u = scratchNameOf(unit, "unit");
   return [
     ...PS_HEAD,
-    "if(-not(Test-Path -LiteralPath $r)){New-Item -ItemType Directory -Path $r|Out-Null}",
-    `$p=Join-Path $r '${p}';$u=Join-Path $p '${u}'`,
-    "foreach($d in @($p,$u)){if(Test-Path -LiteralPath $d){if(Rp $d){'VS-SCRATCH ESCAPE';exit 3}}else{New-Item -ItemType Directory -Path $d|Out-Null}}",
-    `$m=Join-Path $p '${SCRATCH_MANAGED_MARKER}';if(-not(Test-Path -LiteralPath $m)){Set-Content -LiteralPath $m -Value 'idea-2040' -Encoding Ascii}`,
-    "'VS-SCRATCH PATH '+[IO.Path]::GetFullPath($u)",
+    "if(-not(Test-Path -LiteralPath $vsRoot)){New-Item -ItemType Directory -Path $vsRoot|Out-Null}",
+    `$vsProjDir=Join-Path $vsRoot '${p}'`,
+    `$vsUnitDir=Join-Path $vsProjDir '${u}'`,
+    "foreach($vsMakeDir in @($vsProjDir,$vsUnitDir)){if(Test-Path -LiteralPath $vsMakeDir){if(Test-VsLink $vsMakeDir){'VS-SCRATCH ESCAPE';exit 3}}else{New-Item -ItemType Directory -Path $vsMakeDir|Out-Null}}",
+    `$vsMarker=Join-Path $vsProjDir '${SCRATCH_MANAGED_MARKER}'`,
+    "if(-not(Test-Path -LiteralPath $vsMarker)){Set-Content -LiteralPath $vsMarker -Value 'idea-2040' -Encoding Ascii}",
+    "'VS-SCRATCH PATH '+[IO.Path]::GetFullPath($vsUnitDir)",
+  ].join("\n");
+}
+
+/**
+ * Gzip + base64 a script behind a short decompress stub (Windows PowerShell 5.1 has GZipStream). The default runner sends
+ * every scratch script this way; remoteScriptFits measures the packed form. `exit N` inside still ends the call with N.
+ */
+export function packRemoteScript(script) {
+  const z = gzipSync(Buffer.from(String(script), "utf8"), { level: 9 }).toString("base64");
+  return [
+    `$vsPacked='${z}'`,
+    "$vsPackedZip=New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,[Convert]::FromBase64String($vsPacked))),([IO.Compression.CompressionMode]::Decompress))",
+    "$vsPackedText=(New-Object IO.StreamReader($vsPackedZip,[Text.Encoding]::UTF8)).ReadToEnd()",
+    "& ([scriptblock]::Create($vsPackedText))",
   ].join("\n");
 }
 
@@ -268,7 +293,7 @@ const VS_CLI = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
  */
 export function defaultRunRemotePs(host, script, { timeoutSec = REMOTE_SCRATCH_TIMEOUT_SEC, env = process.env } = {}) {
   return new Promise((done) => {
-    const child = spawn(process.execPath, [VS_CLI, "remote", host, "--ps", "--timeout", String(timeoutSec), "--", script], {
+    const child = spawn(process.execPath, [VS_CLI, "remote", host, "--ps", "--timeout", String(timeoutSec), "--", packRemoteScript(script)], {
       stdio: ["ignore", "pipe", "pipe"],
       env,
       windowsHide: true,
@@ -282,9 +307,9 @@ export function defaultRunRemotePs(host, script, { timeoutSec = REMOTE_SCRATCH_T
   });
 }
 
-/** True when the script still fits Windows' command-line limit once wrapped and encoded by `vs remote --ps`. */
+/** True when the script still fits Windows' command-line limit once packed, wrapped and encoded by `vs remote --ps`. */
 export function remoteScriptFits(script) {
-  const wrapped = buildPsWrapper(script, { pidFileName: "vs-remote-0000000000000000.pid", startMarker: "__VS_REMOTE_START_0000000000000000__" });
+  const wrapped = buildPsWrapper(packRemoteScript(script), { pidFileName: "vs-remote-0000000000000000.pid", startMarker: "__VS_REMOTE_START_0000000000000000__" });
   return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(wrapped)}`.length <= MAX_WIN_CMD_LEN;
 }
 
@@ -440,7 +465,7 @@ export function scratchDirt(dir, { git = defaultGit } = {}) {
   const repos = [];
   let scanned = 0;
   const walk = (d, depth) => {
-    if (++scanned > GIT_SCAN_MAX_DIRS) throw Object.assign(new Error("too many dirs"), { code: "ETOOMANY" });
+    if (++scanned > SCRATCH_DIRT_MAX_DIRS) throw Object.assign(new Error("too many dirs"), { code: "ETOOMANY" });
     let ents;
     try {
       ents = readdirSync(d, { withFileTypes: true });
@@ -703,30 +728,86 @@ export function sweepScratch({
   return { root: rootR, apply, results, remote, trashPurged };
 }
 
-/** PowerShell for one host: per unit, check (pinned, dirty, escape, open handle) and size; with `apply`, rename + delete. */
+// The PowerShell size walk (list + sweep): `Measure-VsSize <dir>` returns @(bytes, capped); links are never entered.
+const PS_MEASURE = `function Measure-VsSize([string]$SizeDir){$sizeCount=0;$sizeBytes=[long]0;$sizeQueue=New-Object 'Collections.Generic.Queue[string]';$sizeQueue.Enqueue($SizeDir);while($sizeQueue.Count -gt 0){$sizeCur=$sizeQueue.Dequeue();foreach($sizeFile in [IO.Directory]::GetFiles($sizeCur)){$sizeCount++;$sizeBytes+=(New-Object IO.FileInfo $sizeFile).Length;if($sizeCount -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return @($sizeBytes,$true)}};foreach($sizeSub in [IO.Directory]::GetDirectories($sizeCur)){if(-not(Test-VsLink $sizeSub)){$sizeQueue.Enqueue($sizeSub)}}};@($sizeBytes,$false)}`;
+
+// The PowerShell dirt check, the same rules as scratchDirt on forge (H2/H3): every level of the unit dir (links never
+// entered; more than SCRATCH_DIRT_MAX_DIRS dirs = 'scan-capped', kept), and in each git checkout found: uncommitted or
+// untracked changes, commits on no remote (branches and HEAD, so a detached HEAD counts) and a stash. core.longpaths=true
+// so a long untracked path does not read as clean. Returns the keep reason, or $null when clean.
+const PS_DIRT = [
+  "function Get-VsDirt([string]$DirtDir){",
+  "$ErrorActionPreference='Continue'",
+  "$dirtGit=Get-Command git -ErrorAction SilentlyContinue",
+  "$dirtSeen=0",
+  "$dirtQueue=New-Object 'Collections.Generic.Queue[string]'",
+  "$dirtQueue.Enqueue($DirtDir)",
+  "while($dirtQueue.Count -gt 0){",
+  "$dirtCur=$dirtQueue.Dequeue()",
+  "$dirtSeen++",
+  `if($dirtSeen -gt ${SCRATCH_DIRT_MAX_DIRS}){return 'scan-capped'}`,
+  "if(Test-Path -LiteralPath (Join-Path $dirtCur '.git')){",
+  "if(-not $dirtGit){return 'unreadable'}",
+  "$dirtOut=& git -c core.longpaths=true -C $dirtCur status --porcelain 2>$null",
+  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
+  "if($dirtOut){return 'dirty'}",
+  "$dirtRefs=@('--branches')",
+  "$null=& git -c core.longpaths=true -C $dirtCur rev-parse --verify --quiet HEAD 2>$null",
+  "if($LASTEXITCODE -eq 0){$dirtRefs+='HEAD'}",
+  "$dirtOut=& git -c core.longpaths=true -C $dirtCur log @dirtRefs --not --remotes --max-count=1 '--format=%H' 2>$null",
+  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
+  "if($dirtOut){return 'unpushed'}",
+  "$dirtOut=& git -c core.longpaths=true -C $dirtCur for-each-ref --count=1 '--format=%(objectname)' refs/stash 2>$null",
+  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
+  "if($dirtOut){return 'stashed'}",
+  "}",
+  "try{$dirtSubs=[IO.Directory]::GetDirectories($dirtCur)}catch{return 'unreadable'}",
+  "foreach($dirtSub in $dirtSubs){if([IO.Path]::GetFileName($dirtSub) -eq '.git'){continue};if(Test-VsLink $dirtSub){continue};$dirtQueue.Enqueue($dirtSub)}",
+  "}",
+  "return $null",
+  "}",
+].join("\n");
+
+/** `Format-VsError $_`: a row reason `remote-error: <message>` (whitespace folded, first 300 chars), so a failure shows why. */
+const PS_FORMAT_ERROR = "function Format-VsError($ErrRecord){$errText=(''+$ErrRecord.Exception.Message) -replace '\\s+',' ';if($errText.Length -gt 300){$errText=$errText.Substring(0,300)};'remote-error: '+$errText}";
+const PS_ERROR_REASON = "(Format-VsError $_)";
+
+/**
+ * PowerShell for one host: per unit, check (escape, marked project, pinned, dirty/unpushed/stashed clone at any depth) and
+ * size; with `apply`, rename into `.trash` (fails on an open handle) and delete without following links.
+ */
 export function buildRemoteScratchSweepScript(units, { apply = false } = {}) {
-  const list = units.map((x) => `@('${scratchNameOf(x.project, "project")}','${scratchNameOf(x.unit, "unit")}')`).join(",");
-  // Compact on purpose: wrapped + UTF-16 base64 it must stay under MAX_WIN_CMD_LEN (remoteScriptFits). O reads $p $u $B $C
-  // from the loop's scope (PowerShell dynamic scoping).
+  const list = units.map((x) => `'${scratchNameOf(x.project, "project")}/${scratchNameOf(x.unit, "unit")}'`).join(",");
+  // Write-VsRow reads $vsProject $vsUnit $vsBytes $vsCapped from the loop's scope (PowerShell dynamic scoping).
   return [
     ...PS_HEAD,
-    `$A=${apply ? 1 : 0};$D=[IO.Directory];$Q='Collections.Generic.Queue[string]'`,
-    "function O($a,$w){'VS-SCRATCH '+(@{project=$p;unit=$u;action=$a;reason=$w;bytes=$B;capped=$C}|ConvertTo-Json -Compress)}",
-    `function Sz($d){$n=0;$b=0;$q=New-Object $Q;$q.Enqueue($d);while($q.Count){$c=$q.Dequeue();foreach($f in $D::GetFiles($c)){$n++;$b+=(New-Object IO.FileInfo $f).Length;if($n -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return $b,$true}};foreach($s in $D::GetDirectories($c)){if(-not(Rp $s)){$q.Enqueue($s)}}};$b,$false}`,
-    "function Dt($d){$ErrorActionPreference='Continue';$g=Get-Command git -EA 0;foreach($c in @($d)+$D::GetDirectories($d)){if(Test-Path -LP (Join-Path $c '.git')){if(-not $g){return 'unreadable'};$s=git -C $c status --porcelain 2>$null;if($LASTEXITCODE){return 'unreadable'};if($s){return 'dirty'};$l=git -C $c log --branches --not --remotes -1 --format=%H 2>$null;if($LASTEXITCODE){return 'unreadable'};if($l){return 'unpushed'}}}}",
-    `foreach($x in @(${list})){$p=$x[0];$u=$x[1];$B=0;$C=$false;$pd=Join-Path $r $p;$d=Join-Path $pd $u;try{`,
-    "if(-not(Test-Path -LP $d)){O 'gone';continue}",
-    "$f=[IO.Path]::GetFullPath($d);if((Rp $pd) -or (Rp $d) -or -not $f.StartsWith($r+'\\',5)){O 'kept' 'escape';continue}",
-    `if(-not(Test-Path -LP (Join-Path $pd '${SCRATCH_MANAGED_MARKER}'))){O 'kept' 'unmanaged';continue}`,
-    "$B,$C=Sz $f",
-    `if(Test-Path -LP (Join-Path $f '${SCRATCH_KEEP_MARKER}')){O 'kept' 'pinned';continue}`,
-    "$w=Dt $f;if($w){O 'kept' $w;continue}",
-    "if(-not $A){O 'would-remove';continue}",
-    `$t=Join-Path $r '${SCRATCH_TRASH_DIR}';if(-not(Test-Path -LP $t)){$null=$D::CreateDirectory($t)};if(Rp $t){O 'kept' 'trash-unusable';continue}`,
-    "$y=Join-Path $t ($p+'--'+$u+'--'+[guid]::NewGuid().ToString('N').Substring(0,8))",
-    "try{$D::Move($f,$y)}catch{O 'kept' 'open-handle';continue}",
-    "try{$q=New-Object $Q;$q.Enqueue($y);while($q.Count){$c=$q.Dequeue();foreach($g in $D::GetFiles($c)){[IO.File]::SetAttributes($g,'Normal')};foreach($s in $D::GetDirectories($c)){if(Rp $s){$D::Delete($s,$false)}else{$q.Enqueue($s)}}};$D::Delete($y,$true);O 'removed'}catch{O 'trashed' 'trash-partial'}",
-    "}catch{O 'kept' 'remote-error'}}",
+    `$vsApply=${apply ? "$true" : "$false"}`,
+    `$vsUnits=@(${list})`,
+    "function Write-VsRow([string]$RowAction,$RowReason){'VS-SCRATCH '+(@{project=$vsProject;unit=$vsUnit;action=$RowAction;reason=$RowReason;bytes=$vsBytes;capped=$vsCapped}|ConvertTo-Json -Compress)}",
+    PS_FORMAT_ERROR,
+    PS_MEASURE,
+    PS_DIRT,
+    "foreach($vsPair in $vsUnits){",
+    "$vsProject,$vsUnit=$vsPair.Split('/');$vsBytes=0;$vsCapped=$false",
+    "$vsProjDir=Join-Path $vsRoot $vsProject;$vsUnitDir=Join-Path $vsProjDir $vsUnit",
+    "try{",
+    "if(-not(Test-Path -LiteralPath $vsUnitDir)){Write-VsRow 'gone' $null;continue}",
+    "$vsFull=[IO.Path]::GetFullPath($vsUnitDir)",
+    "if((Test-VsLink $vsProjDir) -or (Test-VsLink $vsFull) -or -not $vsFull.StartsWith($vsRoot+$vsSep,[StringComparison]::OrdinalIgnoreCase)){Write-VsRow 'kept' 'escape';continue}",
+    `if(-not(Test-Path -LiteralPath (Join-Path $vsProjDir '${SCRATCH_MANAGED_MARKER}'))){Write-VsRow 'kept' 'unmanaged';continue}`,
+    "$vsBytes,$vsCapped=Measure-VsSize $vsFull",
+    `if(Test-Path -LiteralPath (Join-Path $vsFull '${SCRATCH_KEEP_MARKER}')){Write-VsRow 'kept' 'pinned';continue}`,
+    "$vsDirt=Get-VsDirt $vsFull",
+    "if($vsDirt){Write-VsRow 'kept' $vsDirt;continue}",
+    "if(-not $vsApply){Write-VsRow 'would-remove' $null;continue}",
+    `$vsTrash=Join-Path $vsRoot '${SCRATCH_TRASH_DIR}'`,
+    "if(-not(Test-Path -LiteralPath $vsTrash)){$null=[IO.Directory]::CreateDirectory($vsTrash)}",
+    "if(Test-VsLink $vsTrash){Write-VsRow 'kept' 'trash-unusable';continue}",
+    "$vsDest=Join-Path $vsTrash ($vsProject+'--'+$vsUnit+'--'+[guid]::NewGuid().ToString('N').Substring(0,8))",
+    "try{[IO.Directory]::Move($vsFull,$vsDest)}catch{Write-VsRow 'kept' 'open-handle';continue}",
+    "try{$delQueue=New-Object 'Collections.Generic.Queue[string]';$delQueue.Enqueue($vsDest);while($delQueue.Count -gt 0){$delCur=$delQueue.Dequeue();foreach($delFile in [IO.Directory]::GetFiles($delCur)){if(-not(Test-VsLink $delFile)){[IO.File]::SetAttributes($delFile,'Normal')}};foreach($delSub in [IO.Directory]::GetDirectories($delCur)){if(Test-VsLink $delSub){[IO.Directory]::Delete($delSub,$false)}else{$delQueue.Enqueue($delSub)}}};[IO.Directory]::Delete($vsDest,$true);Write-VsRow 'removed' $null}catch{Write-VsRow 'trashed' 'trash-partial'}",
+    `}catch{Write-VsRow 'kept' ${PS_ERROR_REASON}}`,
+    "}",
   ].join("\n");
 }
 
@@ -912,10 +993,24 @@ export function listLocalScratch({ root = resolveManagedScratchRoot(), git = def
 export function buildRemoteScratchListScript() {
   return [
     ...PS_HEAD,
-    "function O($p,$u,$a,$w,$b,$c){'VS-SCRATCH '+(@{project=$p;unit=$u;action=$a;reason=$w;bytes=$b;capped=$c}|ConvertTo-Json -Compress)}",
-    `function Sz($d){$n=0;$b=0;$q=New-Object Collections.Generic.Queue[string];$q.Enqueue($d);while($q.Count){$c=$q.Dequeue();foreach($f in [IO.Directory]::GetFiles($c)){$n++;$b+=(New-Object IO.FileInfo $f).Length;if($n -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return @($b,$true)}};foreach($s in [IO.Directory]::GetDirectories($c)){if(-not(Rp $s)){$q.Enqueue($s)}}};@($b,$false)}`,
-    "if(-not(Test-Path -LiteralPath $r)){exit 0}",
-    `foreach($pd in [IO.Directory]::GetDirectories($r)){if(-not(Test-Path -LiteralPath (Join-Path $pd '${SCRATCH_MANAGED_MARKER}'))){continue};$p=Split-Path $pd -Leaf;foreach($d in [IO.Directory]::GetDirectories($pd)){$u=Split-Path $d -Leaf;if(Rp $d){O $p $u 'listed' 'escape' 0 $false;continue};$z=Sz $d;O $p $u 'listed' $null $z[0] $z[1]}}`,
+    "function Write-VsListRow([string]$RowProject,[string]$RowUnit,$RowReason,$RowBytes,$RowCapped){'VS-SCRATCH '+(@{project=$RowProject;unit=$RowUnit;action='listed';reason=$RowReason;bytes=$RowBytes;capped=$RowCapped}|ConvertTo-Json -Compress)}",
+    PS_FORMAT_ERROR,
+    PS_MEASURE,
+    "if(-not(Test-Path -LiteralPath $vsRoot)){exit 0}",
+    "foreach($vsProjDir in [IO.Directory]::GetDirectories($vsRoot)){",
+    "$vsProject=[IO.Path]::GetFileName($vsProjDir)",
+    `if($vsProject.StartsWith('.') -or -not(Test-Path -LiteralPath (Join-Path $vsProjDir '${SCRATCH_MANAGED_MARKER}'))){continue}`,
+    "if(Test-VsLink $vsProjDir){Write-VsListRow $vsProject '-' 'escape' 0 $false;continue}",
+    "foreach($vsUnitDir in [IO.Directory]::GetDirectories($vsProjDir)){",
+    "$vsUnit=[IO.Path]::GetFileName($vsUnitDir)",
+    "if($vsUnit.StartsWith('.')){continue}",
+    "try{",
+    "if(Test-VsLink $vsUnitDir){Write-VsListRow $vsProject $vsUnit 'escape' 0 $false;continue}",
+    "$vsBytes,$vsCapped=Measure-VsSize $vsUnitDir",
+    "Write-VsListRow $vsProject $vsUnit $null $vsBytes $vsCapped",
+    `}catch{Write-VsListRow $vsProject $vsUnit ${PS_ERROR_REASON} 0 $false}`,
+    "}",
+    "}",
   ].join("\n");
 }
 
