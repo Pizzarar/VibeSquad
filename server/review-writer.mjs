@@ -640,7 +640,8 @@ export function claudeReviewLines(stakes) {
   return s === "tierA-security" || s === "tierA-invariant" ? ["opus", "sonnet"] : [...CLAUDE_REVIEW_LINES];
 }
 /** Route families that must both be hard-capped before a Claude reviewer may review Claude-written work. */
-export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(["antigravity-cli", "opencode"]);
+// B1: the Review chain's route families outside the claude family (registry order: antigravity-cli, opencode).
+export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(ROLE_PROVIDER_CHAINS.review.filter((f) => !routesOfFamily("claude").includes(f)));
 
 /** The Claude model line of a model id ("claude-opus-5-5" -> "opus", "sonnet-5-5-medium" -> "sonnet"); "" when unknown. */
 export function claudeModelKeyOf(model) {
@@ -682,14 +683,14 @@ export function explicitWriterModels(labels) {
   return out;
 }
 
-/** Route families from a caps list (route families, providers or model ids; deepseek = opencode). */
+/** Route families from a caps list (route families, providers or model ids; registry cap aliases: deepseek = opencode). */
 function capRouteFamilies(caps) {
   const list = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const out = new Set();
   for (const c of list) {
     const raw = clean(String(c ?? "")).toLowerCase();
     if (!raw) continue;
-    out.add(/^deepseek/.test(raw) ? "opencode" : normalizeProviderFamily(raw) || raw);
+    out.add(capAliasRoute(raw) || normalizeProviderFamily(raw) || raw);
   }
   return out;
 }
@@ -953,7 +954,7 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
     if (isCapped) list.push(t);
   };
   for (const [k, v] of Object.entries(capMap ?? {})) {
-    if (normalizeProviderFamily(k) !== routeFamily && !(routeFamily === "opencode" && /^deepseek/i.test(k))) continue;
+    if (normalizeProviderFamily(k) !== routeFamily && capAliasRoute(k) !== routeFamily) continue;
     if (v && typeof v === "object") for (const key of ["resetsAt", "resetAt", "resetTime"]) collect(capped, v[key], true);
   }
   for (const e of Array.isArray(usageList) ? usageList : []) {
@@ -997,7 +998,7 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
   }
   let manual = "";
   for (const [k, v] of Object.entries(capMap ?? {})) {
-    if (normalizeProviderFamily(k) !== routeFamily && !(routeFamily === "opencode" && /^deepseek/i.test(k))) continue;
+    if (normalizeProviderFamily(k) !== routeFamily && capAliasRoute(k) !== routeFamily) continue;
     const why = v && typeof v === "object" ? String(v.reason ?? "") : "";
     manual = why === "cli cap" || !why ? "manual cap (vs cap)" : `manual cap: ${why}`;
     break;

@@ -223,6 +223,36 @@ export function spawnFamily(provider, model) {
   return fam;
 }
 
+/**
+ * B1: the stored profile for a bare role (lead / brainstorm), picked by role instead of by a provider-named profile
+ * ("Lead - Claude"): among the profiles of that role, the caller's own provider first (a Gemini lead asking for "lead"
+ * keeps Gemini), else the first provider in the role's chain (ROLE_PROVIDER_CHAINS) that has one; list order breaks ties.
+ * null when the role has no chain or no profile.
+ * @param {any[]} profiles
+ * @param {string} role
+ * @param {string} [provider] the caller's provider ("antigravity-cli", "claude/opus", "agy-claude")
+ */
+export function pickRoleProfile(profiles, role, provider = "") {
+  const chain = ROLE_PROVIDER_CHAINS[role];
+  if (!chain || !Array.isArray(profiles)) return null;
+  const roleOf = (p) => {
+    if (p?.role) return p.role;
+    const n = String(p?.name ?? "").trim().toLowerCase();
+    return n === role || n.startsWith(`${role} `) || n.startsWith(`${role}-`) ? role : "";
+  };
+  const ofRole = profiles.filter((p) => p && typeof p === "object" && roleOf(p) === role);
+  if (!ofRole.length) return null;
+  const fam = normalizeProviderFamily(String(provider ?? "").split("/")[0]);
+  const caller = ROUTE_POOLS[fam]?.runner ?? fam;
+  const famOf = (p) => normalizeProviderFamily(p.provider);
+  if (caller) {
+    const own = ofRole.find((p) => famOf(p) === caller);
+    if (own) return own;
+  }
+  const rank = (p) => (chain.includes(famOf(p)) ? chain.indexOf(famOf(p)) : chain.length);
+  return ofRole.reduce((best, p) => (rank(p) < rank(best) ? p : best));
+}
+
 export function counterpartProfileName(profileName) {
   const raw = String(profileName ?? "").trim();
   if (!raw) return null;

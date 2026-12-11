@@ -15,6 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
+import { canonicalFamily } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -188,7 +189,10 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   // idea-1517: a Review spawn whose writer family is known never routes into it (review-writer.mjs). The role's chain loses
   // the writer's route families before the walk; an empty chain or an all-capped rest refuses (`reviewWaits`) instead of
   // falling back to the first (capped or same-family) hop.
-  const writers = isReviewRole(found0.key) ? (Array.isArray(writerFamilies) ? writerFamilies : parseWriterFamilies(writerFamilies)).filter(Boolean) : [];
+  const writers = isReviewRole(found0.key) ? (Array.isArray(writerFamilies) ? writerFamilies : parseWriterFamilies(writerFamilies))
+        .filter(Boolean)
+        .map((f) => canonicalFamily(f) || f) // B1: an old `opencode` writer reads as deepseek
+    : [];
   const writerRoute = new Set(writers.flatMap(routeFamiliesOf));
   const order0 = found0.role.providers ?? [];
   const order = writerRoute.size ? order0.filter((p) => !writerRoute.has(routeProviderFamily(p))) : order0;

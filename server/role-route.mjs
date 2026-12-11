@@ -8,6 +8,7 @@
 import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork } from "./provider-failover.mjs";
+import { ROUTE_POOLS } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -19,6 +20,9 @@ import {
 } from "./stakes-ladder.mjs";
 
 export { routeProviderFamily };
+
+/** R10 agy-claude pool (registry ROUTE_POOLS): runs on `runner`, sits just before its `direct` provider in worker walks. */
+const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
 
 /**
  * The 10 roles (8 from the 12 profiles in use 2026-11-17, + planner in R1, + ux-review in R1 fu). `providers` is the preference order walked on cap/quota, read
@@ -402,7 +406,7 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
   // R10 (@per): worker roles try Claude on agy (its own pool) just before direct claude, on the tiers it has a rung for
   // (top/mid; no Haiku on agy, so cheap stays direct). Leads and Buddies stay direct claude. Role names only: legacy
   // names replay today's routing. The pool (>= AGY_CLAUDE_FAILOVER_THRESHOLD) or `vs cap add agy-claude` caps it.
-  const ci = order.indexOf("claude");
+  const ci = order.indexOf(AGY_POOL.direct);
   if (!legacy && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model) {
     order.splice(ci, 0, AGY_CLAUDE_FAMILY);
   }
@@ -452,7 +456,7 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
       if (!provider) {
         // R10 fu2: agy-claude trips at 85% (and is first in the walk), so when every family is capped it is the likeliest to be
         // dead; direct claude (95% / its own cap) is the likelier survivor, so keep that instead of agy-claude.
-        provider = order[0] === AGY_CLAUDE_FAMILY && order.includes("claude") ? "claude" : order[0];
+        provider = order[0] === AGY_CLAUDE_FAMILY && order.includes(AGY_POOL.direct) ? AGY_POOL.direct : order[0];
         if (order.length) reasons.push("all-capped");
       } else {
         walked = true;
@@ -478,7 +482,7 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
   } else {
     const rung = rungs[provider]?.[tier] ?? {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
-    const roleMode = roleDef?.modes?.[provider] ?? (provider === AGY_CLAUDE_FAMILY ? roleDef?.modes?.["antigravity-cli"] : undefined) ?? {};
+    const roleMode = roleDef?.modes?.[provider] ?? (provider === AGY_CLAUDE_FAMILY ? roleDef?.modes?.[AGY_POOL.runner] : undefined) ?? {};
     model = rung.model;
     effort = rung.effort ?? roleMode.effort;
     modeId = roleMode.modeId;

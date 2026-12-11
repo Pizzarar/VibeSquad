@@ -9,6 +9,7 @@ import {
   ROLE_FAILOVER_CHAINS,
   counterpartProfileName,
   isProviderOverQuota,
+  pickRoleProfile,
   readCappedProviders,
   registerDefaultFailoverProfiles,
   resolveCappedProvidersPath,
@@ -18,6 +19,7 @@ import {
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
+import { PROVIDER_IDS } from "./provider-registry.mjs";
 
 export {
   COUNTERPART_PROFILES,
@@ -689,7 +691,7 @@ export function readPaseoConfig(paseoConfigPath) {
       exists: false,
       path: cfgPath,
       agentProfiles: [],
-      installedProviders: ["claude", "antigravity-cli", "opencode", "codex"],
+      installedProviders: [...PROVIDER_IDS],
     };
   }
   const res = readJsonFileWithBom(cfgPath, {
@@ -702,7 +704,7 @@ export function readPaseoConfig(paseoConfigPath) {
       exists: false,
       path: cfgPath,
       agentProfiles: [],
-      installedProviders: ["claude", "antigravity-cli", "opencode", "codex"],
+      installedProviders: [...PROVIDER_IDS],
       ...(res.error ? { parseError: res.error } : {}),
     };
   }
@@ -718,7 +720,7 @@ export function readPaseoConfig(paseoConfigPath) {
     if (v && typeof v === "object" && v.enabled !== false) installed.add(k);
   }
   if (!installed.size) {
-    for (const p of ["claude", "antigravity-cli", "opencode", "codex"]) installed.add(p);
+    for (const p of PROVIDER_IDS) installed.add(p);
   }
   return {
     exists: true,
@@ -806,7 +808,7 @@ export function loadProfiles(profilesPath, options = {}) {
           exists: true,
           path: "",
           agentProfiles: options.paseoProfiles,
-          installedProviders: options.installedProviders || ["claude", "antigravity-cli", "opencode", "codex"],
+          installedProviders: options.installedProviders || [...PROVIDER_IDS],
         }
       : readPaseoConfig(options.paseoConfigPath);
 
@@ -1125,16 +1127,8 @@ function findStoredProfile(nameOrRole, profilesInput) {
   const ci = profiles.find((p) => p.name.toLowerCase() === lower);
   if (ci) return ci;
 
-  if (lower === "lead") {
-    return profiles.find((p) => p.name === "Lead - Claude") || profiles.find((p) => p.role === "lead") || null;
-  }
-  if (lower === "brainstorm") {
-    return (
-      profiles.find((p) => p.name === "Brainstorm - Claude") ||
-      profiles.find((p) => p.role === "brainstorm") ||
-      null
-    );
-  }
+  // B1: a bare role picks by role, then the first provider in that role's chain (no provider-named first pick).
+  if (lower === "lead" || lower === "brainstorm") return pickRoleProfile(profiles, lower);
   if (lower === "worker") {
     return (
       profiles.find((p) => p.name === "Implement - Sonnet") ||
