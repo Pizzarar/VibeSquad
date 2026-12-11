@@ -6,6 +6,7 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
+import { CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, providerOfRouteName } from "./provider-registry.mjs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
 /**
@@ -80,31 +81,9 @@ export function resolveSoftQuotaThreshold(providerId, opts = {}) {
 // one definition lives in the pure interruptible-work.mjs (src/roleSpawn.ts imports it too).
 export { isInterruptibleWork };
 
-// Role failover chains (R1, docs/PLAN_PER_ROLES_LADDER_1125.md): role key -> provider families in hop order, the most
-// capable provider for that role first. The one source for server/role-route.mjs ROLE_TABLE.providers; a role spawn
-// walks it on cap/quota and the tier ladder picks each hop's model. Same hops the old-name chains below land on.
-export const ROLE_PROVIDER_CHAINS = Object.freeze({
-  lead: Object.freeze(["claude", "antigravity-cli", "opencode"]),
-  brainstorm: Object.freeze(["claude", "antigravity-cli", "opencode"]),
-  planner: Object.freeze(["claude", "antigravity-cli", "opencode"]),
-  implement: Object.freeze(["claude", "antigravity-cli", "opencode"]),
-  "work-order": Object.freeze(["opencode", "claude", "antigravity-cli"]),
-  review: Object.freeze(["antigravity-cli", "claude", "opencode"]),
-  // R1 fu (@per, UX_REVIEW_PER_R1A owner decision 2): the UX gate. Opus first, then Gemini Neon; no DeepSeek (it never
-  // judged UI and can't see screenshots).
-  "ux-review": Object.freeze(["claude", "antigravity-cli"]),
-  "pre-check": Object.freeze(["antigravity-cli", "claude", "opencode"]),
-  "art-director": Object.freeze(["antigravity-cli", "claude", "opencode"]),
-  "art-painter": Object.freeze(["claude", "antigravity-cli", "opencode"]),
-});
-
-// Tier walk orders (A2 idea-986, PLAN_PER_ROLES_LADDER_1125 Amend 11-25 Per3): a tier listed here re-orders every role's
-// chain above when stakes force that tier. stakes=mechanical (tier cheap) tries Gemini Flash, then Claude Haiku, and
-// DeepSeek last, so opencode only runs when both others are capped. Only the role's own families are walked (a stored
-// role without opencode stays without it). Tiers not listed (top, mid) keep the role's order. Old names: unaffected.
-export const TIER_PROVIDER_CHAINS = Object.freeze({
-  cheap: Object.freeze(["antigravity-cli", "claude", "opencode"]),
-});
+// Role failover chains (R1) and tier walk orders (A2 idea-986): data in the provider registry (B1,
+// server/provider-registry.mjs), re-exported here for their existing readers (role-route.mjs, tests).
+export { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS };
 
 // Legacy failover tables (COUNTERPART_PROFILES, ROLE_FAILOVER_CHAINS): read-only for old profile names until P5f
 // (now R5); they route exactly as before. Role names fail over along ROLE_PROVIDER_CHAINS above instead (P5c, R1).
@@ -223,23 +202,11 @@ export function normalizeProviderFamily(providerId) {
     .trim()
     .toLowerCase();
   // R10: the agy Claude/GPT pool row and suffixed agy Claude ids are agy-claude, never claude or antigravity-cli.
-  if (raw === "antigravity-cli/claude-gpt" || raw === AGY_CLAUDE_FAMILY || AGY_CLAUDE_SUFFIXED_RE.test(raw)) return AGY_CLAUDE_FAMILY;
+  if (poolOfKey(raw) === AGY_CLAUDE_FAMILY || AGY_CLAUDE_SUFFIXED_RE.test(raw)) return AGY_CLAUDE_FAMILY;
   raw = raw.split("/")[0].trim();
   if (!raw) return "";
-  if (
-    raw === "claude" ||
-    raw === "anthropic" ||
-    raw.startsWith("claude-") ||
-    raw === "sonnet" ||
-    raw === "opus" ||
-    raw === "haiku"
-  ) {
-    return "claude";
-  }
-  if (raw === "antigravity-cli" || raw === "antigravity" || raw === "gemini" || raw.startsWith("gemini-")) {
-    return "antigravity-cli";
-  }
-  return raw;
+  // B1: other spellings of a provider (anthropic, sonnet, claude-*, gemini, gemini-*, antigravity) come from the registry.
+  return providerOfRouteName(raw) || raw;
 }
 
 /**
@@ -252,7 +219,7 @@ export function spawnFamily(provider, model) {
   if (fam === AGY_CLAUDE_FAMILY) return fam;
   // A "provider/model" string ("antigravity-cli/claude-opus-5-5-high") carries the model when none is passed.
   const m = model || (typeof provider === "string" && provider.includes("/") ? provider.slice(provider.indexOf("/") + 1) : "");
-  if (fam === "antigravity-cli" && isAgyClaudeModel(m)) return AGY_CLAUDE_FAMILY;
+  if (fam === ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner && isAgyClaudeModel(m)) return AGY_CLAUDE_FAMILY;
   return fam;
 }
 
@@ -284,7 +251,7 @@ function extractUsageList(usageProviders) {
 }
 
 /** idea-705: a `vs cap set deepseek` key is the same cap as provider `opencode` (every opencode profile is DeepSeek). Read-side only; stored keys stay as written. */
-const CAP_KIN = Object.assign(Object.create(null), { opencode: ["opencode", "deepseek"], deepseek: ["deepseek", "opencode"] });
+const CAP_KIN = CAP_KIN_TABLE; // registry: opencode capAliases ["deepseek"]
 export const capKin = (family) => CAP_KIN[family] ?? [family];
 
 function matchesProvider(entry, targetFamily) {

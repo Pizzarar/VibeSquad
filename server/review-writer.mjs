@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
+import { PROVIDER_IDS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyOfProviderModel, lineageOfModel, routesOfFamily } from "./provider-registry.mjs";
 import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -28,47 +28,36 @@ export const WRITER_SOURCE_ENV = "VS_WRITER_SOURCE";
 /** Caller labels that name the writer explicitly (source a). */
 export const WRITER_LABEL_KEYS = Object.freeze(["writerFamily", "writer-family", "writer", "vs.writer-family"]);
 
-/** The review families: who can review whom. Claude direct and Claude on agy are one family (same models). */
-export const REVIEW_FAMILIES = Object.freeze(["claude", "gemini", "opencode"]);
-
-/** Bare Claude model names with an optional version/effort suffix: fable, opus-5-5, sonnet-5-5-medium, haiku. */
-const BARE_CLAUDE_RE = /^(?:sonnet|opus|haiku|fable)(?:$|[-_.\d])/;
+/** The review families: who can review whom (B1: model lineage, from server/provider-registry.mjs MODEL_FAMILIES).
+ * Claude direct and Claude on agy are one family (same models); DeepSeek is `deepseek` (old records' `opencode` is an
+ * alias); GPT is `codex`; qwen/llama resolve from model ids. */
+export const REVIEW_FAMILIES = REVIEW_FAMILY_IDS;
 
 /**
- * Review family of a provider/model pair, a route family ("agy-claude"), or a bare id ("claude-sonnet-5-5", "gemini",
- * "deepseek/deepseek-v4-pro"). claude + agy-claude (any Claude model: Opus, Sonnet, Haiku, Fable) = "claude";
- * antigravity-cli with a Gemini model = "gemini"; opencode/deepseek = "opencode". "" when unknown.
+ * Review family of a provider/model pair, a route family ("agy-claude"), a family name or alias ("gemini", "opencode"),
+ * or a bare model id ("claude-sonnet-5-5", "fable", "deepseek/deepseek-v4-pro", "gpt-5.4"): the registry's model rows
+ * decide (a provider serving a model of its own lineage = that family; agy's GPT pool = none). "" when unknown.
  */
 export function reviewFamilyOf(provider, model = "") {
   const p = String(provider ?? "").trim().toLowerCase();
   const m = String(model ?? "").trim().toLowerCase();
   if (!p && !m) return "";
-  if (p === "gemini" || p === "google") return "gemini";
-  if (p === "deepseek" || p.startsWith("deepseek/") || p.startsWith("deepseek-") || m.startsWith("deepseek")) return "opencode";
   if (!p) return reviewFamilyOf(m);
-  if (p === AGY_CLAUDE_FAMILY) return "claude";
-  // A bare Claude model name ("fable", "opus-5-5", "sonnet"): the claude family (spawnFamily knows only some of them).
-  if (BARE_CLAUDE_RE.test(p)) return "claude";
-  // A bare model id in the provider slot ("claude-opus-5-5", "gemini-4-neon").
-  const fam = spawnFamily(p, m) || normalizeProviderFamily(p);
-  if (fam === "claude" || fam === AGY_CLAUDE_FAMILY) return "claude";
-  if (fam === "antigravity-cli") {
-    // agy serving a Claude model is agy-claude: the claude review family (an Implement run on agy-claude wrote Claude work).
-    if (m.startsWith("claude") || BARE_CLAUDE_RE.test(m)) return "claude";
-    // agy serving a non-Claude, non-Gemini model (the claude-gpt pool's GPT ids) is neither family we route reviews to.
-    if (m && !m.startsWith("gemini")) return "";
-    return "gemini";
+  // A route pool or registry provider, under any spelling normalizeProviderFamily reads ("agy-claude", "anthropic",
+  // "claude-opus-5-5", "gemini-4-neon", "codex", "antigravity-cli/<model>"): the family of the model it serves.
+  const route = spawnFamily(p, m) || normalizeProviderFamily(p);
+  if (ROUTE_POOLS[route] || PROVIDER_IDS.includes(route)) {
+    const slash = p.indexOf("/");
+    const inline = slash > 0 && PROVIDER_IDS.includes(p.slice(0, slash)) ? p.slice(slash + 1) : "";
+    return familyOfProviderModel(route, m || inline);
   }
-  if (fam === "opencode") return "opencode";
-  return "";
+  // A family name or alias ("google", "deepseek", "openai"), else a bare model id ("fable", "deepseek/deepseek-v4-pro").
+  return canonicalFamily(p) || lineageOfModel(p) || lineageOfModel(m);
 }
 
-/** Route families (resolveRoute order entries) that belong to a review family. */
+/** Route families (resolveRoute order entries) that belong to a review family (family aliases read too). */
 export function routeFamiliesOf(reviewFamily) {
-  if (reviewFamily === "claude") return ["claude", AGY_CLAUDE_FAMILY];
-  if (reviewFamily === "gemini") return ["antigravity-cli"];
-  if (reviewFamily === "opencode") return ["opencode"];
-  return [];
+  return routesOfFamily(reviewFamily);
 }
 
 const clean = (v) => (typeof v === "string" ? v.trim() : "");
