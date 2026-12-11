@@ -188,7 +188,7 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * @param {string} hint
  * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false } = {}) {
+export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -284,7 +284,7 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     } else if (!explicit && (!order.length || route.capped || writers.includes(landed))) {
       // Every remaining review family is hard-capped (or none is left): wait, never substitute a same-family reviewer.
       // disabled-wait-reason: a providers.disabled family never resets; list it apart (kind "disabled" when nothing else is waited on).
-      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))]);
+      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))], profilesPath ? { profilesPath } : {});
       reviewWaits = { kind: waitingOn.length || !disabledOn.length ? "capped" : "disabled", writer: writers, pinned: "", waitingOn, ...(disabledOn.length ? { disabledOn } : {}) };
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
@@ -538,7 +538,7 @@ export function roleSpawnConfig(name, { profiles, profilesPath, stakes, kind, us
   const caps = cappedFamilies(usageList, [], { ignoreDiskCaps: true, ...(profilesPath ? { profilesPath } : {}) }); // B2: profilesPath finds providers.disabled
   const softCaps = softCappedFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name, softThreshold, softThresholds, env });
   const unknown = unknownQuotaFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name });
-  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross });
+  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
   if (!hit?.profile) return null;
   const p = hit.profile;
   return {

@@ -28,3 +28,21 @@ test("no disabled: text unchanged", () => {
   assert.equal(formatReviewWaits({ writer: ["gemini"], waitingOn: ["opencode"] }),
     "review waits: opencode capped (no reset time known); the same family reviews its own work only when every other review family is capped (writer=gemini; profiles.mjs Review rule). No same-family substitute; retry the Review spawn once a family's cap clears (`vs cap list`).");
 });
+
+test("roleSpawnProfile reads providers.disabled from the passed profilesPath, not the default file", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { roleSpawnProfile } = await import("../server/spawn-route.mjs");
+  const base = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || (await import("node:os")).tmpdir();
+  const dir = mkdtempSync(join(base, "dwr-"));
+  const pp = join(dir, "profiles.json");
+  writeFileSync(pp, JSON.stringify({ providers: { disabled: ["opencode"] } }));
+  const caps = ["gemini", "opencode", "antigravity-cli", "codex", "qwen", "llama", "agy-claude", "opencode-qwen", "opencode-llama", "agy"];
+  const args = { stakes: "normal", writerFamilies: ["claude"], caps };
+  const withPath = roleSpawnProfile("Review", { ...args, profilesPath: pp });
+  const without = roleSpawnProfile("Review", args);
+  const flat = (r) => [...(r?.reviewWaits?.waitingOn ?? []), ...(r?.reviewWaits?.disabledOn ?? [])];
+  assert.ok(flat(withPath).includes("opencode"), JSON.stringify(withPath));
+  assert.ok(withPath.reviewWaits.disabledOn?.includes("opencode"), JSON.stringify(withPath.reviewWaits));
+  assert.ok(!without?.reviewWaits?.disabledOn?.includes("opencode"));
+});
