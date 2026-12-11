@@ -168,8 +168,8 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * rest keep their order, so a capped/over-quota preferred family still fails over along the role's list. The model is
  * still that family's tier-ladder rung. Unknown/blank = the role's own order. An override provider beats it.
  * `directClaude` (R10): the walk skips agy-claude (resolveRoute), so the route is exactly the pre-R10 one.
- * `claudeCross` (idea-1798): { models, modelsKnown } = the Claude writer model lines of the reviewed scope (resolveWriterFamilies
- * writerModels / writerModelsKnown). A Review that would wait on a Claude writer runs on direct claude instead when
+ * `claudeCross` (idea-1798): { models, modelsKnown, recordModels } = the Claude writer model lines of the reviewed scope
+ * (resolveWriterFamilies writerModels / writerModelsKnown / recordModels; no recordModels = no writer line self-reviews). A Review that would wait on a Claude writer runs on direct claude instead when
  * claudeCrossRoute allows it (route.claudeCross = { reviewer, mode: "cross" | "self", model, writers }); null/omitted = never.
  * A refused Claude pin keeps reviewWaits.kind "pinned" with `crossReason` (idea-2217: names the free lines).
  * `armModel` (X2): the model an arm pins on its own provider (exp6-arm armModel, e.g. carbon -> gemini-4-carbon). It
@@ -316,15 +316,23 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
 /**
  * idea-1798: the direct-claude route a claude-cross Review runs on, or null (not allowed: the review waits as before).
  * Model = the first Claude tier-ladder rung no Claude writer used, tried in order: the rung the stakes / Review tier pick,
- * then top, then mid, then cheap (idea-2217: Haiku as a last cross line beats a self-review).
- * idea-2217: no cross line (every review line wrote, or the writer models are unknown) = a self-review: the first of those
- * rungs whose line no KNOWN writer used, else the stakes' own rung (tierA = top = Opus). claudeCrossVerdict judges each.
+ * then top, then mid, then cheap (idea-2217: Haiku as a last cross line beats a self-review; L3: never at tierA stakes).
+ * idea-2217: no cross line = a self-review: the first of those rungs whose line no known writer used (a partial record), then
+ * one the branch record did not use (a label-only line), else the stakes' own rung (tierA = top = Opus). claudeCrossVerdict
+ * judges each with the stakes, so Opus+Sonnet+unknown at normal stakes self-reviews on Haiku (the free line) instead of waiting.
  * A pin to the claude family keeps its model (judged the same way: a pinned writer line refuses while another line is
  * free, with `reason` for the hint); a pin to any other family never gets here as claude. A capped claude = null.
  * @returns {any} the route, or null; a refused pin returns { refused: <claudeCrossVerdict reason> }
  */
 function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
-  const pre = { writers, writerModels: claudeCross.models ?? [], writerModelsKnown: claudeCross.modelsKnown === true, caps };
+  const pre = {
+    writers,
+    writerModels: claudeCross.models ?? [],
+    ...(Array.isArray(claudeCross.recordModels) ? { recordModels: claudeCross.recordModels } : {}),
+    writerModelsKnown: claudeCross.modelsKnown === true,
+    caps,
+    stakes,
+  };
   if (claudeCrossBlocker(pre)) return null;
   if (explicit && reviewFamilyOf(ovProvider, ovModel) !== "claude") return null;
   const picks = [];
@@ -337,11 +345,14 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
     }
   }
   const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];
+  const recordLines = pre.recordModels ?? [];
   const judged = picks.map((m) => ({ m, v: claudeCrossVerdict({ ...pre, reviewerModel: m }) }));
   const cross = judged.find((j) => j.v.mode === "cross");
-  // Self: prefer a line no known writer used (unknown-model scopes), but never Haiku unless the stakes picked it.
-  const selfOk = judged.filter((j, i) => j.v.mode === "self" && (i === 0 || j.v.reviewer !== "haiku"));
-  const self = selfOk.find((j) => !knownLines.includes(j.v.reviewer)) ?? selfOk[0];
+  // Self: prefer a line no known writer used, then one the branch record did not use, else the first (the stakes' rung).
+  // The verdict already keeps tierA off Haiku (L3), and Haiku is fair at other stakes (M2: Opus+Sonnet+unknown never waits).
+  const selfOk = judged.filter((j) => j.v.mode === "self");
+  const self =
+    selfOk.find((j) => !knownLines.includes(j.v.reviewer)) ?? selfOk.find((j) => !recordLines.includes(j.v.reviewer)) ?? selfOk[0];
   const model = (cross ?? self)?.m;
   if (!model) return explicit && judged[0] ? { refused: judged[0].v.reason } : null;
   const crossTable = { ...table, [found.key]: { ...table[found.key], providers: ["claude"] } };
