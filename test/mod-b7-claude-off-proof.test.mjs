@@ -26,7 +26,7 @@ import { Runner, defaultAdapters } from "../runner/runner.mjs";
 const FAKE = resolve(import.meta.dirname, "fixtures", "fake-echo-acp.mjs");
 const ROOT = join(tmpdir(), "mod-b7");
 mkdirSync(ROOT, { recursive: true });
-const sweepTemps = () => { try { for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); } catch {} }; // hermetic may already have removed the root at exit
+const sweepTemps = () => { try { for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); } catch (e) { if (e?.code !== "ENOENT") throw e; } }; // hermetic may already have removed the root at exit
 sweepTemps(); // leftovers from a crashed run
 process.on("exit", sweepTemps); // this run's own t-* folders, after the runner has stopped writing
 const until = async (fn, ms = 8000) => {
