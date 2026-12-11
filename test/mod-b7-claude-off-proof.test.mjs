@@ -1,0 +1,217 @@
+// B7 (docs/PLAN_MODEL_AGNOSTIC_1211.md): the team's done line. With `providers.disabled=["claude"]` and a fake echo ACP provider
+// registered through `providers.custom`, every role is filled without Claude (Buddy, Lead, Implement, Review, Pre-check), one lead
+// handoff and one Buddy restart follow the role chain, and a Review for work written by each family (claude, gemini, deepseek, codex,
+// qwen, llama, the custom family) gets a non-Claude reviewer from another family or a reasoned wait. Fakes only: the echo agent is
+// test/fixtures/fake-echo-acp.mjs (a real child over stdio), no provider is called live. Temp under ~/.cache/vs-test-tmp/mod-b7.
+//
+// mod-pool-caps note: that branch changes crossLineProviderOf so qwen/llama work gets its own pool back once every chain family is
+// capped. The cells marked POOL-CAPS below accept either answer (wait, or a same-pool cross-line reviewer); update them there.
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
+import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
+import { LLAMA_MID_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
+import { clearCustomProviders } from "../server/provider-registry.mjs";
+import { isProviderDisabled, resetDisabledCache } from "../server/provider-failover.mjs";
+import { seedDefaultPack } from "../server/profiles.mjs";
+import { reviewFamilyOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
+import { cappedFamilies, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { Runner, defaultAdapters } from "../runner/runner.mjs";
+
+const FAKE = resolve(import.meta.dirname, "fixtures", "fake-echo-acp.mjs");
+const ROOT = join(homedir(), ".cache", "vs-test-tmp", "mod-b7");
+mkdirSync(ROOT, { recursive: true });
+for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); // swept at the next run's start
+const until = async (fn, ms = 8000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+/** Claude off + the echo ACP agent registered, on a seeded profiles.json in a temp home. */
+function proofEnv(fn) {
+  return async (t) => {
+    const dir = mkdtempSync(join(ROOT, "t-"));
+    const vsHome = join(dir, ".vibesquad");
+    const profilesPath = join(vsHome, "profiles.json");
+    const capFile = join(vsHome, "capped-providers.json");
+    mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
+    writeFileSync(join(dir, "docs", "brainstorm", "site-polish.md"), "# Brief\n\n## Open\n- polish\n");
+    writeFileSync(
+      join(dir, "teams.json"),
+      JSON.stringify({ teams: [{ id: "site", name: "example.dev", paths: ["example.dev"], lanes: [{ id: "site-polish", name: "Site Polish", lastProfile: "Brainstorm - Claude" }] }] }),
+    );
+    seedDefaultPack(profilesPath);
+    const doc = JSON.parse(readFileSync(profilesPath, "utf8"));
+    doc.providers = { ...(doc.providers ?? {}), disabled: ["claude"], custom: [{ id: "echo-acp", label: "Echo", command: process.execPath, args: [FAKE] }] };
+    writeFileSync(profilesPath, JSON.stringify(doc, null, 2));
+    const saved = { h: process.env.VIBESQUAD_HOME, c: process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH, p: process.env.VIBESQUAD_PROFILES_PATH };
+    process.env.VIBESQUAD_HOME = vsHome;
+    process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = capFile;
+    process.env.VIBESQUAD_PROFILES_PATH = profilesPath;
+    resetDisabledCache();
+    try {
+      await fn({ dir, vsHome, profilesPath, capFile }, t);
+    } finally {
+      for (const [k, v] of [["VIBESQUAD_HOME", saved.h], ["VIBESQUAD_CAPPED_PROVIDERS_PATH", saved.c], ["VIBESQUAD_PROFILES_PATH", saved.p]]) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      clearCustomProviders();
+      resetDisabledCache();
+    }
+  };
+}
+
+const NOT_CLAUDE = (p) => p && p !== "claude" && p !== "agy-claude" && !/^claude/.test(p);
+
+test("B7 setup: claude is off, the echo provider is registered", proofEnv((e) => {
+  assert.equal(isProviderDisabled("claude"), true);
+  assert.equal(isProviderDisabled("echo-acp"), false);
+  assert.deepEqual(cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }).sort(), ["agy-claude", "claude"]);
+}));
+
+test("B7 Lead handoff and Buddy restart follow the role chain, not Claude", proofEnv(async (e) => {
+  const oldLead = { id: "lead-old", title: "★ SITE POLISH ord5", provider: "claude", model: "claude-opus-5-5", cwd: e.dir, status: "idle", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead - Claude" } };
+  const agents = new Map([[oldLead.id, oldLead]]);
+  const payloads = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: e.dir,
+    baseHome: e.vsHome,
+    profilesPath: e.profilesPath,
+    cappedProvidersPath: e.capFile,
+    usageProviders: [],
+    listAgents: async () => [...agents.values()],
+    getAgent: async (id) => agents.get(id) ?? null,
+    setLabels: async () => {},
+    sendMessage: async () => {},
+    createAgent: async (payload) => {
+      payloads.push(payload);
+      const created = { id: `succ-${payloads.length}`, title: payload.title, provider: payload.config.provider, model: payload.config.model, cwd: payload.cwd, status: "running", labels: { ...payload.labels } };
+      agents.set(created.id, created);
+      return created;
+    },
+    deleteHeartbeat: async () => {},
+    appendLog: () => {},
+    reownWatches: async () => [],
+  });
+  const res = await coordinator.triggerSelfHandoff(oldLead);
+  assert.equal(res?.ok, true, JSON.stringify(res));
+  const lead = payloads[0];
+  assert.ok(NOT_CLAUDE(lead.config.provider), `lead on ${lead.config.provider}`);
+  assert.equal(lead.labels.role, "lead");
+  assert.ok(lead.initialPrompt.includes("docs/brainstorm/site-polish.md") && lead.initialPrompt.includes("handoff"), "successor packet carries the brief + handoff read");
+
+  resetBrainstormRestartState();
+  const created = [];
+  const agentClient = {
+    async fetchAgents() { return []; },
+    async createAgent(req) { created.push(req); return { id: `bs-${created.length}`, labels: req.labels }; },
+    async archiveAgent() {},
+    async updateAgent() {},
+    async cancelAgent() {},
+  };
+  await performBrainstormRestart(
+    { reason: "start-brainstorm", mode: "quick-start", teamId: "site", laneId: "site-polish", laneName: "Site Polish", agentClient, profilesPath: e.profilesPath, backstopDelayMs: 60000, forceNew: true },
+    e.dir,
+  );
+  assert.equal(created.length, 1);
+  assert.ok(NOT_CLAUDE(created[0].config.provider), `buddy on ${created[0].config.provider}`);
+  assert.ok(created[0].initialPrompt || created[0].prompt, "buddy packet built");
+}));
+
+test("B7 Implement, Pre-check and Review fill from the chain without Claude; the echo ACP agent runs an Implement turn", proofEnv(async (e, t) => {
+  const pick = (role, extra = {}) => roleSpawnConfig(role, { profilesPath: e.profilesPath, usageList: [], ...extra })?.spawnCfg;
+  for (const role of ["Implement", "Pre-check", "Review"]) {
+    const cfg = pick(role);
+    assert.ok(cfg && NOT_CLAUDE(cfg.provider), `${role} -> ${cfg?.provider}`);
+  }
+  // A spawn pinned to the custom provider routes there and runs a real turn over stdio (provider=<id> override path).
+  const prof = roleSpawnProfile("Implement", { override: { provider: "echo-acp", model: "echo-1" } });
+  assert.equal(prof.profile.provider, "echo-acp");
+  const runner = new Runner({ dir: join(e.dir, "agents"), adapters: defaultAdapters({ mcp: false }) });
+  t.after(() => runner.shutdown());
+  const unit = "b7-echo-unit";
+  const id = runner.create({ provider: prof.profile.provider, model: prof.profile.model, cwd: e.dir, prompt: "ping", meta: { title: "Implement", labels: { role: "worker", profile: "Implement", unit } } });
+  await until(() => runner.timeline(id).find((x) => x.type === "turn_done"));
+  assert.match(JSON.stringify(runner.timeline(id)), /echo: /);
+  const st = runner.status(id);
+  assert.deepEqual(writerFamiliesFromAgents(unit, [{ id, provider: st.provider, model: st.model, cwd: st.cwd, title: "Implement", labels: { role: "worker", profile: "Implement", unit } }]), ["echo-acp"]);
+}));
+
+// Writer family -> the (provider, model) that wrote the branch. The agent record goes through the real writer resolution.
+const WRITERS = [
+  ["claude", "claude", "claude-opus-5-5"],
+  ["gemini", "antigravity-cli", "gemini-4-neon"],
+  ["deepseek", "opencode", "deepseek/deepseek-v4-pro"],
+  ["codex", "codex", "gpt-5.4"],
+  ["qwen", "opencode", QWEN_MID_MODEL],
+  ["llama", "opencode", LLAMA_MID_MODEL],
+  ["echo-acp", "echo-acp", "echo-1"],
+];
+// Cap sets on top of the disabled Claude. `route` ids as cappedFamilies/roleSpawnProfile read them.
+const CAP_SETS = [
+  { name: "none", caps: [] },
+  { name: "gemini capped", caps: ["antigravity-cli"] },
+  { name: "deepseek capped", caps: ["opencode"] },
+  { name: "gemini+deepseek capped", caps: ["antigravity-cli", "opencode"], allDown: true },
+];
+
+test("B7 Review routing: every writer family gets a non-Claude reviewer from another family, or a reasoned wait", proofEnv((e) => {
+  const claudeCaps = cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath });
+  const matrix = [];
+  for (const [family, provider, model] of WRITERS) {
+    const unit = `b7-${family}-unit`;
+    const agent = { id: `w-${family}`, provider, model, cwd: `/home/u/.vibesquad/worktrees/VibeSquad/${unit}`, title: "Implement", labels: { role: "worker", profile: "Implement" } };
+    const writers = writerFamiliesFromAgents(unit, [agent]);
+    assert.deepEqual(writers, [family], `${family}: writer family resolves`);
+    for (const set of CAP_SETS) {
+      const r = roleSpawnProfile("Review", { caps: [...claudeCaps, ...set.caps], writerFamilies: writers });
+      const cell = `${family} / ${set.name}`;
+      if (r?.reviewWaits) {
+        // A wait names why and on whom: never a silent hang.
+        assert.equal(r.reviewWaits.kind, "capped", cell);
+        assert.ok(r.reviewWaits.waitingOn.length > 0, `${cell}: wait names what it waits on`);
+        assert.deepEqual(r.reviewWaits.writer, [family], cell);
+        assert.equal(r.reviewWaits.waitingOn.includes("echo-acp"), false, cell);
+        matrix.push(`${cell} -> WAIT(${r.reviewWaits.waitingOn.join(",")})`);
+        continue;
+      }
+      assert.ok(r?.profile, `${cell}: neither a reviewer nor a wait (dead end)`);
+      const rev = r.profile;
+      assert.ok(NOT_CLAUDE(rev.provider), `${cell}: reviewer ${rev.provider} is Claude`);
+      assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
+      const revFamily = reviewFamilyOf(rev.provider, rev.model);
+      if (set.allDown && (family === "qwen" || family === "llama")) {
+        // POOL-CAPS: mod-pool-caps lets qwen/llama work fall back to its own pool once every chain family is capped, so a
+        // same-family reviewer on a cross-line is valid there; today it waits. Either holds. Update when that branch merges.
+        assert.ok(revFamily !== "claude", `${cell}: POOL-CAPS cell`);
+      } else {
+        assert.notEqual(revFamily, family, `${cell}: reviewer family must differ from the writer`);
+        assert.ok(revFamily, `${cell}: reviewer family resolves`);
+      }
+      matrix.push(`${cell} -> ${rev.provider}/${revFamily}`);
+    }
+  }
+  // Each family that can be reviewed with at least one chain family up is reviewed (no wait) in the "none" column.
+  for (const [family] of WRITERS) assert.ok(matrix.find((m) => m.startsWith(`${family} / none -> `) && !m.includes("WAIT")), `${family} / none reviews`);
+  // With the whole chain capped (Claude off too) every family waits today, each with a reason (POOL-CAPS may turn qwen/llama into a reviewer).
+  for (const [family] of WRITERS) {
+    const cell = matrix.find((m) => m.startsWith(`${family} / gemini+deepseek capped -> `));
+    if (family === "qwen" || family === "llama") assert.ok(cell, "POOL-CAPS cell present");
+    else assert.match(cell, /WAIT\(/, cell);
+  }
+  // Deepseek work with gemini capped and Claude off is the genuine no-reviewer case: waits on the capped families, not a hang.
+  assert.match(matrix.find((m) => m.startsWith("deepseek / gemini capped")), /WAIT\(.*antigravity-cli/);
+  // Echo work is never reviewed by the echo provider, and echo is no reviewer in any chain.
+  assert.equal(matrix.some((m) => m.includes("-> echo-acp")), false);
+  if (process.env.B7_PRINT) console.log(matrix.join("\n"));
+}));
