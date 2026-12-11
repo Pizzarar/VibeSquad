@@ -2794,7 +2794,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const onWriter = Boolean(landed) && reviewWriter.families.includes(landed) && !crossLegacy;
           // rn-db2035b45de2 L5: an old non-Claude review name that would wait on a Claude-written scope runs the Review role's
           // claude-cross route (a cross line first, else a self-review on the stakes' rung; tierA never Haiku), so it agrees
-          // with a `Review` spawn. A Claude old name (Review - Sonnet) stays a pin: its own line, or refused naming the free
+          // with a `Review` spawn. A Claude old review name (the Sonnet one) stays a pin: its own line, or refused naming the free
           // lines, as a pinned role spawn is.
           let legacyCross: typeof roleRoute = null;
           if ((onWriter || legacyReviewHardCapped) && landed !== "claude" && reviewWriter.families.includes("claude")) {
