@@ -843,7 +843,7 @@ test("R18 relay-owner-go-signals rule: same text in all sources, after R17", () 
 });
 
 test("R19 managed-scratch rule: same text in all sources, after R18 (idea-2040, idea-1636)", () => {
-  const RULE = "- R19 (Scratch): Test temp (VS_TEST_TMPDIR / TMPDIR, pytest `--basetemp`) goes under `~/.cache/vs-test-tmp`, outside ~/.vibesquad. All other scratch (files, clones, build copies) goes under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders.";
+  const RULE = "- R19 (Scratch): Test temp (VS_TEST_TMPDIR / TMPDIR, pytest `--basetemp`) goes under `~/.cache/vs-test-tmp`, outside ~/.vibesquad. All other scratch (files, clones, build copies) goes under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders (workers' mkdir is gated).";
   assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R19");
   assert.ok(SHARED_NOTE_PREFIX.indexOf("R18 (Relaying owner go-signals)") < SHARED_NOTE_PREFIX.indexOf(RULE));
   for (const p of PACK) assert.ok(p.notes.includes(RULE), `${p.name}: note missing R19`);
