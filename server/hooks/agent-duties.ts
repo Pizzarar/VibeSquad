@@ -2538,8 +2538,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           tipBranch?: string;
           scope?: string;
           writerModels?: string[];
-          recordModels?: string[];
-          recordUnionModels?: string[];
+          records?: string[][];
           writerModelsKnown?: boolean;
           tips?: Record<string, string>;
         } | null = null;
@@ -2569,8 +2568,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             tipBranch: got.tipBranch,
             scope: got.scope,
             writerModels: got.writerModels ?? [],
-            recordModels: got.recordModels ?? [],
-            recordUnionModels: got.recordUnionModels ?? [],
+            records: got.records ?? [],
             writerModelsKnown: got.writerModelsKnown === true,
             tips: got.tips ?? {},
           };
@@ -2581,16 +2579,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // path (role route, old-name failover, the final invariant below) asks this one test with the model it would run.
         // idea-2217: same test, now also true for a binding self-review (mode=self) when no Claude line is free of the writers
         // or the writer models are unknown; caps still need gemini AND opencode positively capped (unreadable = uncapped).
-        // rn-db2035b45de2: free lines judge by the reviewed branch's own record (recordModels; labels only narrow) and the
-        // stakes (tierA never lands on Haiku). rn-fc0f1eebfb29 M1: a line only another looked-up record shows judges by the
-        // union of records (recordUnionModels), whichever worktree the Review runs in.
+        // rn-db2035b45de2: free lines judge by the records (labels only narrow) and the stakes (tierA never lands on Haiku).
+        // rn-3a89ae2c810d M1: each looked-up branch's record on its own (records, never pooled): a recorded line self-reviews
+        // only when every record showing it covers the review lines; disagreeing records wait (ambiguous-scope).
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
         const claudeCrossJudge = (model: string) =>
           claudeCrossVerdict({
             writers: reviewWriter!.families,
             writerModels: reviewWriter!.writerModels ?? [],
-            recordModels: reviewWriter!.recordModels ?? [],
-            recordUnionModels: reviewWriter!.recordUnionModels ?? [],
+            records: reviewWriter!.records ?? [],
             writerModelsKnown: reviewWriter!.writerModelsKnown === true,
             caps: crossCaps,
             stakes: stakesRaw,
@@ -2600,8 +2597,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           reviewWriter
             ? {
                 models: reviewWriter.writerModels ?? [],
-                recordModels: reviewWriter.recordModels ?? [],
-                recordUnionModels: reviewWriter.recordUnionModels ?? [],
+                records: reviewWriter.records ?? [],
                 modelsKnown: reviewWriter.writerModelsKnown === true,
               }
             : null;

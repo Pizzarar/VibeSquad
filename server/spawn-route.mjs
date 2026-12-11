@@ -168,11 +168,12 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * rest keep their order, so a capped/over-quota preferred family still fails over along the role's list. The model is
  * still that family's tier-ladder rung. Unknown/blank = the role's own order. An override provider beats it.
  * `directClaude` (R10): the walk skips agy-claude (resolveRoute), so the route is exactly the pre-R10 one.
- * `claudeCross` (idea-1798): { models, modelsKnown, recordModels, recordUnionModels } = the Claude writer model lines of the
- * reviewed scope (resolveWriterFamilies writerModels / writerModelsKnown / recordModels / recordUnionModels; no recordModels =
- * no writer line self-reviews). A Review that would wait on a Claude writer runs on direct claude instead when
+ * `claudeCross` (idea-1798): { models, modelsKnown, records } = the Claude writer model lines of the reviewed scope
+ * (resolveWriterFamilies writerModels / writerModelsKnown / records, one array per looked-up branch; no records = no writer
+ * line self-reviews). A Review that would wait on a Claude writer runs on direct claude instead when
  * claudeCrossRoute allows it (route.claudeCross = { reviewer, mode: "cross" | "self", model, writers }); null/omitted = never.
- * A refused Claude pin keeps reviewWaits.kind "pinned" with `crossReason` (idea-2217: names the free lines).
+ * A refused Claude pin keeps reviewWaits.kind "pinned" with `crossReason` (idea-2217: names the free lines); an unpinned
+ * wait whose records disagree carries crossReason ambiguous-scope (rn-3a89ae2c810d M1).
  * `armModel` (X2): the model an arm pins on its own provider (exp6-arm armModel, e.g. carbon -> gemini-4-carbon). It
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
@@ -329,8 +330,7 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
   const pre = {
     writers,
     writerModels: claudeCross.models ?? [],
-    ...(Array.isArray(claudeCross.recordModels) ? { recordModels: claudeCross.recordModels } : {}),
-    ...(Array.isArray(claudeCross.recordUnionModels) ? { recordUnionModels: claudeCross.recordUnionModels } : {}),
+    ...(Array.isArray(claudeCross.records) ? { records: claudeCross.records } : {}),
     writerModelsKnown: claudeCross.modelsKnown === true,
     caps,
     stakes,
@@ -347,7 +347,7 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
     }
   }
   const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];
-  const recordLines = [...(pre.recordModels ?? []), ...(pre.recordUnionModels ?? [])];
+  const recordLines = (pre.records ?? []).flat();
   const judged = picks.map((m) => ({ m, v: claudeCrossVerdict({ ...pre, reviewerModel: m }) }));
   const cross = judged.find((j) => j.v.mode === "cross");
   // Self: prefer a line no known writer used, then one the branch record did not use, else the first (the stakes' rung).
@@ -356,7 +356,12 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
   const self =
     selfOk.find((j) => !knownLines.includes(j.v.reviewer)) ?? selfOk.find((j) => !recordLines.includes(j.v.reviewer)) ?? selfOk[0];
   const model = (cross ?? self)?.m;
-  if (!model) return explicit && judged[0] ? { refused: judged[0].v.reason } : null;
+  if (!model) {
+    if (explicit && judged[0]) return { refused: judged[0].v.reason };
+    // rn-3a89ae2c810d M1: records that disagree make the unpinned review wait too; say why (fix the labels).
+    const ambiguous = judged.find((j) => j.v.reason.startsWith("ambiguous-scope"));
+    return ambiguous ? { refused: ambiguous.v.reason } : null;
+  }
   const crossTable = { ...table, [found.key]: { ...table[found.key], providers: ["claude"] } };
   const route = resolveRoute({ ...base, directClaude: true, explicit: { provider: "claude", model } }, { roles: crossTable });
   if (!route?.provider || route.capped || route.provider !== "claude") return null;
