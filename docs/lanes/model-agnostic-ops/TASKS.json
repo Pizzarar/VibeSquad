@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T21:49:56.257Z",
+  "updatedAt": "2026-12-11T22:08:27.599Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -124,7 +124,9 @@
       "goal": "agy gate follow-ups (from da5c9462, rn-0a5cc71c34f9 + review rn-1d9a84ecad78): live-check the drain background refusal on agy (only unit-tested); gate send_command_input and shell_exec; agy self-backgrounded commands (WaitMsBeforeAsync) caught only at turn end; L1 measure whether hook 'ask' adds a permission round trip vs agy auto-run; L2 missing-node (exit 127) path untested; L3 SPEC: agy ungated on win32. Live checks on agy-claude only, no Gemini.",
       "files": [],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "branch": "mod-agy-gaps",
+      "commit": "a1cc54c2"
     },
     {
       "id": "drain-refusal-watch-hint",
