@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T21:16:58.596Z",
+  "updatedAt": "2026-12-11T21:23:45.351Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -99,7 +99,9 @@
       "goal": "Lows from follow-up reviews: reviewWaits/formatReviewWaits read disabled families from the default profiles path while roleSpawnConfig uses its own profilesPath (spawn-route ~:538), so a non-default profiles file reports disabled as capped (rn-507e541f1b6c); B7 sweepTemps should catch only ENOENT (rn-3486a69d3ea8); shell-shim/bash execs the real shell by absolute path so $0 is /bin/bash not bash (exec -a) (rn-4065d6efb63f)",
       "files": [],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "branch": "mod-review-lows",
+      "commit": "33fb4f7c"
     },
     {
       "id": "acp-shell-gate-agy-verify",
