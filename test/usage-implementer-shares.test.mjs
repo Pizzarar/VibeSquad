@@ -198,3 +198,94 @@ test('usa-68: ledger snapshot carries implementerShares and folds back; old rows
   const q = Object.fromEntries(buildQualityByModel(u.merged.units).map((r) => [r.model, r]));
   close(q['gemini-4-pro'].costUsd, 1);
 });
+
+// ---- usa-79 fix round r1: Clean-Run Floor overhead booking guards (fix spawns, loop-vs-rework cap, coordinator first turn, predecessor catch-up)
+/** n costed turns at $perTurn each (costUsd is cumulative), created in a unit worktree. */
+const manyTurns = ({ ts, cwd, profile = 'Implement - Sonnet', turns, perTurn, provider = 'claude', model = 'claude-sonnet-5-5' }) => ev([
+  { ts, type: 'created', provider, model, cwd, meta: { lane: 'usage', role: 'worker', profile } },
+  { ts: ts + 1000, type: 'input', text: 'do the thing' },
+  ...Array.from({ length: turns }, (_, i) => ({ ts: ts + 5000 + i, type: 'turn_done', costUsd: perTurn * (i + 1), usage: { inputTokens: 1, outputTokens: 1 } })),
+]);
+const coord = ({ ts, role = 'lead', labels = {}, costs }) => ev([
+  { ts, type: 'created', provider: 'claude', model: 'claude-sonnet-5-5', meta: { lane: 'usage', role, labels } },
+  ...costs.map((c, i) => ({ ts: ts + 1000 + i, type: 'turn_done', costUsd: c })), // cumulative
+]);
+const sumBuckets = (f) => f.cleanCostUsd + f.reworkCostUsd + f.loopAndAbandonedCostUsd + f.fixAfterMergeCostUsd + f.restartOverheadCostUsd;
+
+test('usa-79 r1 M1: rework unit with a post-FAIL fix spawn books rework = fix run cost + reviewer x (R-1)/R; the fix run is not also abandoned', () => {
+  const h = home({
+    'rn-a': worker({ ts: T0, cwd: WT('unit-fx-1'), cost: 4 }),
+    'rn-r1': reviewer({ ts: T0 + 10 * MIN, lines: [`FAIL 1/0/0 ${SHA('b').slice(0, 8)}`] }),
+    'rn-fix': worker({ ts: T0 + 15 * MIN, cwd: WT('unit-fx-1'), profile: 'Mechanical - DSF', cost: 1 }),
+    'rn-r2': reviewer({ ts: T0 + 30 * MIN, cwd: WT('unit-fx-1'), lines: [`PASS 0/0/0 ${SHA('b').slice(0, 8)}`] }),
+  });
+  const u = usage(h, [{ m: 'a', b: 'b', unit: 'unit-fx-1', ms: T0 + 60 * MIN, bsubject: 'feat review r2 (@usa)' }]);
+  const m = unitsOf(u)['unit-fx-1'];
+  assert.equal(m.reviewRounds, 2);
+  assert.deepEqual(m.fixSpawns.map((f) => f.agentId), ['rn-fix']);
+  assert.ok(m.reviewerAgentId, 'reviewer attributed');
+  const revCost = 0.1; // reviewer() fixture turn cost
+  close(u.floor.reworkCostUsd, 1 + revCost * 0.5); // measured fix run ($1), NOT the $4 x 1/2 approximation
+  close(u.floor.loopAndAbandonedCostUsd, 0); // the fix run is booked as rework only
+  close(sumBuckets(u.floor), u.totals.costUsd);
+});
+
+test('usa-79 r1 L2: one fix agent listed in two units fixSpawns books once', () => {
+  // unit `fx-2` owns the worktree; unit `unit-fx-2` has none, so it aliases to the same worktree's runs (usa-55): the fix run is a candidate of both
+  const h = home({
+    'rn-a': worker({ ts: T0, cwd: WT('fx-2'), cost: 4 }),
+    'rn-r1': reviewer({ ts: T0 + 10 * MIN, lines: [`FAIL 1/0/0 ${SHA('b').slice(0, 8)}`, `FAIL 1/0/0 ${SHA('d').slice(0, 8)}`] }),
+    'rn-fix': worker({ ts: T0 + 15 * MIN, cwd: WT('fx-2'), profile: 'Mechanical - DSF', cost: 2 }),
+  });
+  const u = usage(h, [
+    { m: 'a', b: 'b', unit: 'fx-2', ms: T0 + 60 * MIN, bsubject: 'feat review r2 (@usa)' },
+    { m: 'c', b: 'd', unit: 'unit-fx-2', ms: T0 + 61 * MIN, bsubject: 'feat review r2 (@usa)' },
+  ]);
+  const us = unitsOf(u);
+  for (const k of ['fx-2', 'unit-fx-2']) assert.deepEqual((us[k].fixSpawns ?? []).map((f) => f.agentId), ['rn-fix'], `${k} lists the shared fix agent`);
+  assert.equal(us['fx-2'].reviewRounds, 2);
+  assert.equal(us['unit-fx-2'].reviewRounds, 2);
+  close(u.floor.reworkCostUsd, 2); // the $2 fix run books once, not 2 x $2 (reviewer cost excluded: not attributed to either unit)
+  close(u.floor.loopAndAbandonedCostUsd, 0);
+  close(sumBuckets(u.floor), u.totals.costUsd);
+});
+
+test('usa-79 r1 M2: merged loop implementer on a rework unit: loop overhead is capped by what rework already booked (no double count)', () => {
+  // 80 turns x $1 = $80, R=3: rework impl = 80 x 2/3 = 53.33; loop would be 40 (turns past 40) but capped at 80 - 53.33 = 26.67
+  const h = home({ 'rn-l': manyTurns({ ts: T0, cwd: WT('unit-lp-1'), turns: 80, perTurn: 1 }) });
+  const u = usage(h, [{ m: 'a', b: 'b', unit: 'unit-lp-1', ms: T0 + 60 * MIN, bsubject: 'feat review r3 (@usa)' }]);
+  assert.equal(unitsOf(u)['unit-lp-1'].reviewRounds, 3);
+  close(u.floor.reworkCostUsd, 80 * (2 / 3));
+  close(u.floor.loopAndAbandonedCostUsd, 80 / 3);
+  close(u.floor.reworkCostUsd + u.floor.loopAndAbandonedCostUsd, 80); // never more than the run's own spend
+});
+
+test('usa-79 r1 L2: a non-primary loop share run is capped by its own rework slice', () => {
+  // rn-a $80 (1 turn, earliest) + rn-b $80 (80 turns, share 0.5); R=3 => unit $160, rework impl = 106.67, rn-b slice = 53.33
+  const h = home({
+    'rn-a': manyTurns({ ts: T0, cwd: WT('unit-lp-2'), turns: 1, perTurn: 80 }),
+    'rn-b': manyTurns({ ts: T0 + 5 * MIN, cwd: WT('unit-lp-2'), turns: 80, perTurn: 1, profile: 'Implement - Gemini', provider: 'gemini', model: 'gemini-4-pro' }),
+  });
+  const u = usage(h, [{ m: 'a', b: 'b', unit: 'unit-lp-2', ms: T0 + 60 * MIN, bsubject: 'feat review r3 (@usa)' }]);
+  const m = unitsOf(u)['unit-lp-2'];
+  assert.deepEqual(m.implementerShares.map((s) => s.share), [0.5, 0.5]);
+  close(u.floor.reworkCostUsd, 160 * (2 / 3));
+  close(u.floor.loopAndAbandonedCostUsd, 80 - (160 * (2 / 3)) / 2); // min(40, 80 - 53.33)
+});
+
+test('usa-79 r1 L1: an extra non-handoff coordinator books its first turn as restart overhead; the first one is clean', () => {
+  const h = home({
+    'rn-l1': coord({ ts: T0, costs: [2] }),
+    'rn-l2': coord({ ts: T0 + MIN, costs: [2, 3] }),
+  });
+  const u = usage(h, []);
+  close(u.floor.restartOverheadCostUsd, 2); // one extra lead: its first turn ($2) only
+  close(sumBuckets(u.floor), u.totals.costUsd);
+});
+
+test('usa-79 r1 L1: a handed-off predecessor lingering turns book as restart overhead (catchupCostUsd)', () => {
+  const h = home({ 'rn-p': coord({ ts: T0, labels: { 'handoff-successor': 'rn-s' }, costs: [1, 2, 3] }) });
+  const u = usage(h, []);
+  close(u.floor.restartOverheadCostUsd, 3); // all 3 turns are post-handoff predecessor turns
+  close(sumBuckets(u.floor), u.totals.costUsd);
+});

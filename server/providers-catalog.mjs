@@ -3105,6 +3105,7 @@ function buildCohorts(merged) {
  *                              capped at what rework did not already book for that run).
  *   restartOverheadCostUsd   = measured catch-up cost per run (successor catch-up turns + predecessor lingering turns, see catchupCostUsd),
  *                              plus, for each extra (non-first, non-handoff) lead/brainstorm per lane, its first turn (APPROXIMATION: re-onboarding).
+ * Known overlap (kept): a handoff-successor's catch-up turns in a rework unit can count in both restart and rework (APPROXIMATION).
  * cleanCostUsd = total - Σ buckets (clamped >= 0), so clean + buckets === total by construction.
  */
 function buildFloor(merged, agents, totals) {
@@ -3121,8 +3122,15 @@ function buildFloor(merged, agents, totals) {
       const extra = (R - 1) / R;
       const fixRuns = (u.fixSpawns ?? []).map((f) => agentById.get(f.agentId)).filter(Boolean);
       let impl;
-      if (fixRuns.length) { impl = fixRuns.reduce((n, a) => n + money(a.costUsd), 0); for (const a of fixRuns) fixAgentIds.add(a.agentId); }
-      else { impl = c * extra; if (u.implementerAgentId) reworkImpl.set(u.implementerAgentId, (reworkImpl.get(u.implementerAgentId) ?? 0) + impl); }
+      if (fixRuns.length) { // a fix agent listed in two units' fixSpawns books once (first unit wins)
+        impl = 0;
+        for (const a of fixRuns) { if (fixAgentIds.has(a.agentId)) continue; fixAgentIds.add(a.agentId); impl += money(a.costUsd); }
+      } else {
+        impl = c * extra;
+        // every implementer run of the unit (primary + usa-68 share runs) carries its slice, so loop overhead on any of them is capped by it
+        const runs = u.implementerShares?.length ? u.implementerShares.map((s) => [s.agentId, s.share]) : (u.implementerAgentId ? [[u.implementerAgentId, 1]] : []);
+        for (const [id, w] of runs) reworkImpl.set(id, (reworkImpl.get(id) ?? 0) + impl * (Number.isFinite(w) ? w : 0));
+      }
       rework += impl;
       const rev = u.reviewerAgentId && !reviewerSeen.has(u.reviewerAgentId) ? agentById.get(u.reviewerAgentId) : null;
       if (rev) { reviewerSeen.add(rev.agentId); rework += money(rev.costUsd) * extra; }
