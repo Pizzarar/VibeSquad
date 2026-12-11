@@ -14,6 +14,12 @@ export const MODEL_PRICES = {
     { input: 2, output: 10, cachedRead: 0.1 },
     { from: '2026-12-01T00:00:00Z', input: 4, output: 20, cachedRead: 0.2 },
   ],
+  // B5 idea-2233 2026-12-11: GPT-5 family LIST-PRICE ESTIMATE, one prefix row (matches gpt-5, gpt-5-*, gpt-5.x) for every gpt-5.x id (5.4/5.5/...): GPT-5 launch rates
+  // $1.25 in / $10 out / $0.125 cached per 1M. Source: https://openai.com/api/pricing/ (not re-read for 5.4+; refine per id when it matters).
+  // gpt-5-mini / gpt-5-nano launch rates (longest prefix wins over 'gpt-5'): https://openai.com/api/pricing/ (GPT-5 launch, 2025-08-07)
+  'gpt-5-mini': { input: 0.25, output: 2, cachedRead: 0.025 },
+  'gpt-5-nano': { input: 0.05, output: 0.4, cachedRead: 0.005 },
+  'gpt-5': { input: 1.25, output: 10, cachedRead: 0.125 },
   'gemini-3.8-flash': { input: 0.5, output: 3, cachedRead: 0.05 },
 };
 
@@ -65,7 +71,7 @@ export function pickTier(entry, atMs) {
 export function priceFor(model, atMs = Date.now()) {
   const id = normalizeModelId(model);
   if (!id) return null;
-  const key = Object.keys(MODEL_PRICES).filter((k) => id === k || id.startsWith(`${k}-`)).sort((a, b) => b.length - a.length)[0];
+  const key = Object.keys(MODEL_PRICES).filter((k) => id === k || id.startsWith(`${k}-`) || id.startsWith(`${k}.`)).sort((a, b) => b.length - a.length)[0];
   return key ? pickTier(MODEL_PRICES[key], atMs) : null;
 }
 

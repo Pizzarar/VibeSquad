@@ -73,7 +73,7 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   codex: {
-    cli: "codex",
+    cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
     label: "Codex",
     family: "codex",

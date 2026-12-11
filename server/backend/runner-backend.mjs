@@ -648,6 +648,13 @@ export const CLAUDE_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:ap
 const GEMINI_QUOTA_CORE = /(?:\bRESOURCE_EXHAUSTED\b|\bTerminalQuotaError\b|resource has been exhausted|quota exceeded for quota metric|(?:you(?:'ve| have)\s+)?exhausted your capacity on this model|(?:gemini|model)\s+quota\s+(?:reached|exceeded))/i;
 export const GEMINI_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api\\s+)?error:\\s*)?${GEMINI_QUOTA_CORE.source}[^\\n]*$`, "i");
 
+// PLACEHOLDER (idea-2233, B5): the real ChatGPT/Codex plan-limit text is not captured yet (needs the owner's login; follow-up
+// task in lane model-agnostic-ops). Guess from public Codex reports: "You've hit your usage limit. Upgrade to Pro (...) or try
+// again in 3 days 4 hours." Must name ChatGPT/Codex/Pro-upgrade so it never steals Claude's "hit your usage limit" wording;
+// checked BEFORE Claude in quotaFault. No parsed reset -> PROVIDER_QUOTA_DEFAULT_TTL_MS (generic 30 min cap).
+const CODEX_QUOTA_CORE = /(?:(?:chatgpt|codex)\b(?!-)[^\n]*\b(?:usage|rate)\s+limit\b|\b(?:usage|rate)\s+limit\b[^\n]*\b(?:upgrade to (?:plus|pro)|chatgpt\b(?!-)|codex\b(?!-|\s+\w+\s+tool\b)))/i;
+export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api\\s+)?error:\\s*)?${CODEX_QUOTA_CORE.source}[^\\n]*$`, "i");
+
 /** Default cap TTL for a Claude/Gemini quota notice that carries no parseable reset duration. */
 export const PROVIDER_QUOTA_DEFAULT_TTL_MS = 30 * 60 * 1000;
 
@@ -680,6 +687,14 @@ export function claudeQuotaOf(text, { wholeEvent = false } = {}) {
   return { msg, resetInMs: parseQuotaResetInMs(msg) };
 }
 
+/** idea-2233 PLACEHOLDER: ChatGPT/Codex plan-limit notice in `text`, or null: { msg, resetInMs }. Pure. */
+export function codexQuotaOf(text, { wholeEvent = false } = {}) {
+  const msg = String(text ?? "").trim();
+  if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
+  if (wholeEvent ? !CODEX_QUOTA_RE.test(msg) : !CODEX_QUOTA_CORE.test(msg)) return null;
+  return { msg, resetInMs: parseQuotaResetInMs(msg) };
+}
+
 /** idea-1101: Gemini / agy-Gemini quota notice in `text`, or null: { msg, resetInMs }. Pure. */
 export function geminiQuotaOf(text, { wholeEvent = false } = {}) {
   const msg = String(text ?? "").trim();
@@ -693,7 +708,7 @@ export function geminiQuotaOf(text, { wholeEvent = false } = {}) {
  * claude 5h/weekly, gemini), `balance` (error or exit), `binary-missing` (error or exit) or `upstream` (exit flagged by
  * the ACP adapter). Task-side failures (bad tool call, gone cwd) are never one.
  */
-export function providerFaultOf(e, { cwd, exists = fs.existsSync } = {}) {
+export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {}) {
   // idea-1077: agy's own pool notice is the ONLY quota wall read from assistant `output` (agy sends it as plain text, then
   // end_turn). idea-1101 H1: Claude / Gemini walls are read only from provider error channels (the Claude adapter's failed-result
   // `error`, the ACP adapter's JSON-RPC `error`, an `exit` reason), never from streamed assistant text: the ACP adapter emits one
@@ -707,7 +722,7 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync } = {}) {
     if (/^error_/i.test(String(e.subtype ?? ""))) return null;
     if (msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
   }
-  const quota = quotaFault(msg);
+  const quota = quotaFault(msg, { family });
   if (quota) return quota;
   if (msg && BALANCE_ERROR_RE.test(msg)) return { kind: "balance", ttlMs: BALANCE_CAP_TTL_MS, msg };
   // A runner from before the spawnErrorMessage cwd check still names the binary when the agent's cwd is gone: not a binary fault.
@@ -718,10 +733,13 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync } = {}) {
 
 /** A quota fault holds to the notice's own reset; with none parsed it holds for the provider's default window.
  *  `agyOnly` (assistant output): only agy's whole-event pool notice counts. */
-function quotaFault(text, { agyOnly = false } = {}) {
+function quotaFault(text, { agyOnly = false, family } = {}) {
   const agy = agyQuotaOf(text);
   if (agy) return { kind: "quota", ttlMs: agy.resetInMs ?? AGY_CLAUDE_MIN_CAP_TTL_MS, msg: agy.msg, resetParsed: agy.resetInMs !== null, families: AGY_QUOTA_FAMILIES, reasonPrefix: "third-party quota" };
   if (agyOnly) return null;
+  // L1: when the run's family is known and is not codex, the placeholder must not claim the notice (falls through to Claude/Gemini).
+  const codex = family && family !== "codex" ? null : codexQuotaOf(text); // placeholder regex; before Claude (shared "hit your usage limit" wording)
+  if (codex) return { kind: "quota", ttlMs: codex.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: codex.msg, resetParsed: codex.resetInMs !== null, families: CODEX_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
   const claude = claudeQuotaOf(text);
   if (claude) return { kind: "quota", ttlMs: claude.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: claude.msg, resetParsed: claude.resetInMs !== null, families: CLAUDE_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
   const gemini = geminiQuotaOf(text);
@@ -733,6 +751,8 @@ function quotaFault(text, { agyOnly = false } = {}) {
 export const AGY_QUOTA_FAMILIES = Object.freeze([AGY_CLAUDE_FAMILY, "antigravity-cli"]);
 /** idea-1101: the families a Claude 5h/weekly limit notice may cap. */
 export const CLAUDE_QUOTA_FAMILIES = Object.freeze(["claude"]);
+/** idea-2233: the families a ChatGPT/Codex plan-limit notice may cap. */
+export const CODEX_QUOTA_FAMILIES = Object.freeze(["codex"]);
 /** idea-1101: the families a Gemini quota notice may cap. */
 export const GEMINI_QUOTA_FAMILIES = Object.freeze(["antigravity-cli", "gemini"]);
 
@@ -784,7 +804,7 @@ export function agyClaudePoolHoldMs(now, pool = () => liveQuotaUsage({ now }), t
 }
 
 export function capProviderOnUpstreamExit(provider, e, { cwd, agentId, strikes = balanceStrikes, pool, cap = setProviderCapped, readCaps = cap === setProviderCapped ? () => readLiveCapDoc().capped : null, log = logRunnerMetric, now = Date.now(), exists = fs.existsSync } = {}) {
-  const fault = provider ? providerFaultOf(e, { cwd, exists }) : null;
+  const fault = provider ? providerFaultOf(e, { cwd, exists, family: normalizeProviderFamily(provider) }) : null;
   if (!fault) return null;
   const family = normalizeProviderFamily(provider);
   // idea-1077 / idea-1101: a provider quota notice only caps its own provider families (never native claude on an agy quote).
@@ -1949,7 +1969,7 @@ export class RunnerBackend {
       // googleapis). Set here, not in the pure reduceTurn, whose outcome shape stays as idea-1077 pinned it.
       let quotaWall = !!t.quotaFault;
       if (!quotaWall && e.type === "exit") {
-        const f = providerFaultOf(e, { cwd: agent.cwd });
+        const f = providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(capFamilyOf(agent)) });
         quotaWall = (f?.kind === "quota" || f?.kind === "balance") && faultMatchesFamily(f, normalizeProviderFamily(capFamilyOf(agent)));
       }
       if (quotaWall) lifecycle = { ...lifecycle, outcome: { ...lifecycle.outcome, error: { ...lifecycle.outcome.error, quota: true } } };
@@ -1972,7 +1992,7 @@ export class RunnerBackend {
       // R10: the spawn family (antigravity-cli + a Claude id = agy-claude), so an agy-claude death caps agy-claude only, never Gemini.
       const fam = capFamilyOf(agent);
       const capped = capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
-      const rawFault = providerFaultOf(e, { cwd: agent.cwd });
+      const rawFault = providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(fam) });
       const fault = capped?.kind ?? (rawFault && faultMatchesFamily(rawFault, normalizeProviderFamily(fam)) ? rawFault.kind : undefined);
       // idea-1101 L1: a quota/credit exit only hands off when it cut an open turn (died mid-turn). An exit after a turn that
       // already ended (completed, or failed and handed off at its own turn_ended) is never a reason to resume (invariant 3).
@@ -1995,6 +2015,7 @@ export class RunnerBackend {
     try {
       const agent = this.live.known.get(id) ?? (await bounded(this.fetchAgent(id))).agent;
       const family = capFamilyOf(agent);
+      if (fault) fault = providerFaultOf(e, { family: normalizeProviderFamily(family) }); // L1: re-read with the run's family (the placeholder never claims another family's notice)
       if (!fault || !faultMatchesFamily(fault, normalizeProviderFamily(family))) return;
       if (t) markQuotaTurn(t, fault.msg);
       capProviderOnUpstreamExit(family, e, { cwd: agent?.cwd, agentId: id });

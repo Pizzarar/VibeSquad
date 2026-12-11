@@ -3,7 +3,7 @@
 import path from 'node:path';
 import os from 'node:os';
 import { existsSync, openSync, fstatSync, readSync, closeSync, statSync } from 'node:fs';
-import { killTree, spawnNoShell, spawnErrorMessage } from '../spawn.mjs';
+import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
@@ -103,16 +103,25 @@ export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 
 // Provider ids are the ones profiles use (server/profiles.mjs). Codex has no ACP mode of its own: Zed's
 // codex-acp wraps it (Paseo drives `codex app-server` natively instead; we stay on ACP until it measurably fails).
+export const CODEX_ACP_PACKAGE = '@zed-industries/codex-acp';
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
-  codex: { command: 'npx', args: ['-y', '@zed-industries/codex-acp'], resolve: resolveNpx },
+  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch },
 };
 
 // npx is a .cmd shim that cannot be spawned without a shell; run npm's own npx-cli.js with the current node instead.
 function resolveNpx() {
   const cli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js');
   return existsSync(cli) ? { file: process.execPath, args: [cli] } : undefined;
+}
+// M1 (B5 r1): ONE resolution for launch and probe. The `codex-acp` bin wins when it resolves on PATH; else npx runs the package.
+// via:'bin' | 'npx'; via:'npx' with resolved undefined means npx itself could not be found.
+export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
+  try { return { via: 'bin', command: 'codex-acp', args: [], resolved: resolveImpl('codex-acp') }; } catch { /* fall through to npx */ }
+  let resolved = resolveNpx();
+  if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
+  return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
 }
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
 export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
@@ -136,10 +145,11 @@ export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service 
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved } = {}) {
   const def = ACP_PROVIDERS[PROVIDER_ALIASES[provider] ?? provider];
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
-  command ??= def.command;
-  args ??= def.args;
+  const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
+  command ??= launch?.command ?? def.command;
+  args ??= launch?.args ?? def.args;
   name ??= provider;
-  resolved ??= def?.resolve?.();
+  resolved ??= launch ? launch.resolved : def?.resolve?.();
   return {
     name,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log

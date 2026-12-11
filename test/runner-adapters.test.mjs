@@ -9,7 +9,7 @@ import path from 'node:path';
 import { Runner, defaultAdapters } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { RunnerBackend, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
-import { ACP_PROVIDERS, createAcpAdapter, pickModel, parseAcpUsage } from '../runner/adapters/acp.mjs';
+import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, pickModel, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
@@ -861,4 +861,44 @@ test('usa-72: validateModelPrices accepts current table and drops malformed from
   assert.equal('from' in tierWithPresentCachedRead, false);
   assert.equal('cachedRead' in tierWithPresentCachedRead, true);
   assert.deepEqual(tierWithPresentCachedRead, { input: 4, output: 20, cachedRead: 0.2 });
+});
+
+// B5 (idea-2232/2233): fake codex-acp end to end: spawn -> one turn -> usage recorded (tokens + gpt-5.x cost) -> exit.
+test('fake codex-acp: spawn -> turn -> usage recorded -> exit', async () => {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-5.4', options: [{ value: 'gpt-5.4' }] }] } });
+    if (m.method === 'session/prompt') {
+      child.push({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } } });
+      child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 1000, outputTokens: 200, cachedReadTokens: 400 } } });
+    }
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
+  const id = runner.create({ provider: 'codex', model: 'gpt-5.4', cwd: '.', prompt: 'hi' });
+  await tick(); await tick(); await tick();
+  const tl = runner.timeline(id);
+  const u = tl.find((e) => e.type === 'usage' && e.inputTokens);
+  assert.deepEqual([u.inputTokens, u.outputTokens], [1400, 200]); // inputTokens = whole prompt (fresh + cache read)
+  const done = tl.find((e) => e.type === 'turn_done');
+  assert.equal(typeof done.costUsd, 'number', 'gpt-5.4 is priced');
+  spawnImpl.last.emit('exit', 0, null);
+  await tick();
+  assert.equal(runner.timeline(id).at(-1).type, 'exit');
+});
+
+test('pricing: gpt-5.x ids price (exact, variant suffix, provider prefix); unknown gpt-4 does not', () => {
+  for (const m of ['gpt-5', 'gpt-5.4', 'gpt-5.5-high', 'openai/gpt-5.4']) {
+    const c = estimateCostUsd(m, { inputTokens: 1_000_000, outputTokens: 1_000_000 });
+    assert.equal(typeof c, 'number', m);
+    assert.ok(Math.abs(c - 11.25) < 1e-9, m);
+  }
+  assert.equal(estimateCostUsd('gpt-4o', { inputTokens: 1 }), null);
+});
+
+// B5 r1 M1: launcher uses the codex-acp bin when it resolves, else npx -y <pkg>.
+test('codexAcpLaunch: bin on PATH wins, else npx -y package', () => {
+  const bin = codexAcpLaunch({ resolveImpl: (c) => { if (c !== 'codex-acp') throw new Error('no'); return { file: '/bin/codex-acp', args: [] }; } });
+  assert.equal(bin.via, 'bin'); assert.equal(bin.resolved.file, '/bin/codex-acp');
+  const npx = codexAcpLaunch({ resolveImpl: () => { throw new Error('no'); } });
+  assert.equal(npx.via, 'npx'); assert.deepEqual(npx.args, ['-y', '@zed-industries/codex-acp']);
 });
