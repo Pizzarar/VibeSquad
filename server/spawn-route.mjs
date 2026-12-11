@@ -32,7 +32,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { crossLineBlocker, crossLineVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf } from "./review-writer.mjs";
+import { crossLineBlocker, crossLineVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, splitDisabledWaits } from "./review-writer.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
@@ -283,8 +283,9 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
       reviewWaits = { kind: "pinned", writer: writers, pinned: ovProvider || ovModel || route.provider, waitingOn: [] };
     } else if (!explicit && (!order.length || route.capped || writers.includes(landed))) {
       // Every remaining review family is hard-capped (or none is left): wait, never substitute a same-family reviewer.
-      const waitingOn = [...new Set(order.map((p) => routeProviderFamily(p)))];
-      reviewWaits = { kind: "capped", writer: writers, pinned: "", waitingOn };
+      // disabled-wait-reason: a providers.disabled family never resets; list it apart (kind "disabled" when nothing else is waited on).
+      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))]);
+      reviewWaits = { kind: waitingOn.length || !disabledOn.length ? "capped" : "disabled", writer: writers, pinned: "", waitingOn, ...(disabledOn.length ? { disabledOn } : {}) };
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
     // used, when gemini and opencode are both hard-capped (review-writer.mjs claudeCrossVerdict).

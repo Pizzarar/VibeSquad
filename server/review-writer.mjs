@@ -15,7 +15,7 @@
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
 import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
-import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
+import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
 
@@ -1146,12 +1146,25 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
 }
 
 /**
+ * disabled-wait-reason: providers.disabled never resets, so a disabled family is not something a review "waits on" like a cap.
+ * Splits a wait list into the capped families (waitingOn) and the disabled ones (disabledOn); order kept, decision untouched.
+ * @param {string[]} families
+ * @param {{profilesPath?: string, disabledProviders?: string[]}} [opts]
+ */
+export function splitDisabledWaits(families, opts = {}) {
+  const waitingOn = [];
+  const disabledOn = [];
+  for (const f of families ?? []) (isProviderDisabled(f, opts) ? disabledOn : waitingOn).push(f);
+  return { waitingOn, disabledOn };
+}
+
+/**
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
  * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
  * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
- * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string}} [opts]
+ * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
  */
-export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = "claude" } = {}) {
+export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = "claude" } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   // B3: the family whose cross-line verdict gave crossReason ("claude" = the idea-2217 text, byte for byte).
   const fam = familyLabel(canonicalFamily(family) || "claude");
@@ -1168,11 +1181,15 @@ export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned 
         : "Unpin, or pin another family";
     return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`;
   }
-  const parts = waitingOn.length
-    ? waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`)
-    : ["no other review family in the Review chain"];
+  const cappedParts = waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`);
+  const disabledParts = disabledOn.map((f) => `${f} disabled (providers.disabled, not a quota cap)`);
+  const parts = cappedParts.length || disabledParts.length ? [...cappedParts, ...disabledParts] : ["no other review family in the Review chain"];
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
-  const hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
+  const onlyDisabled = !waitingOn.length && disabledOn.length > 0;
+  const disabledFix = `re-enable ${disabledOn.join(" / ")} in Settings or add a provider`;
+  const hint = onlyDisabled
+    ? `waiting will not help (a disabled provider never resets): ${disabledFix}`
+    : `${resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)"}${disabledOn.length ? `; ${disabledFix}` : ""}`;
   const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
   return `review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`;
 }
