@@ -8,6 +8,7 @@
 // Exit 2 + stderr is Claude Code's "block this tool call and show the model why".
 // idea-767: with --git-guard (installed for role=worker agents only) the same hook also refuses destructive git in a repo's
 // main checkout (runner/git-guard.mjs). Workers always read stdin; everyone else keeps the no-drain fast path.
+// idea-2040: it also warns once per worker about dirs created outside the managed roots (runner/dir-guard.mjs).
 //   node runner/drain-hook.mjs <drain.json | -> [--git-guard]
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -133,6 +134,19 @@ if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.arg
         why = gitGuardDecision(input);
       } catch (e) {
         process.stderr.write(`vs git-guard: check failed (${e?.message ?? e}); command allowed\n`);
+      }
+    }
+    if (!why && gitGuard) {
+      // idea-2040 C: the same worker-only hook warns (never blocks) once about dirs made outside the managed roots.
+      try {
+        const { dirGuardWarning } = await import('./dir-guard.mjs');
+        const warning = dirGuardWarning(input);
+        if (warning) {
+          process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: warning } }), () => process.exit(0));
+          return;
+        }
+      } catch (e) {
+        process.stderr.write(`vs dir-guard: check failed (${e?.message ?? e}); command allowed\n`);
       }
     }
     if (!why) process.exit(0);
