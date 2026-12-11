@@ -35,7 +35,7 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
+import { isProviderDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
@@ -564,7 +564,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const oldLabels = oldLead?.labels ?? {};
   const rawProvider = String(oldLead?.provider || "claude");
   const isAgy = rawProvider.startsWith("antigravity");
-  const fallbackProfileName = isAgy ? "Lead - Gemini" : "Lead - Claude";
+  // B2: the literal default is only used while its provider is enabled; otherwise the bare role takes the role chain.
+  const literalFallback = isAgy ? "Lead - Gemini" : "Lead - Claude";
+  const fallbackProfileName = isProviderDisabled(isAgy ? "antigravity-cli" : "claude", { profilesPath }) ? "lead" : literalFallback;
   // G2 r1 (L2): a failed-over lead carries the profile it was meant to run (FAILOVER_FROM_LABEL); the next handoff asks
   // for that one again, so the lane returns to it once its quota is back instead of staying on the counterpart.
   const desiredKey = (requested || String(oldLabels[FAILOVER_FROM_LABEL] || oldLabels.profile || fallbackProfileName)).trim();
@@ -614,9 +616,9 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // (NON_CLAUDE_LEAD_CAP_RULES), labels and env match the provider it runs on.
   // usageList already holds the caps (in-memory + disk) ahead of quota rows, so disk is not re-read here.
   let failover = null;
-  const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead" }) : null;
+  const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
   if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota)) {
-    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead" });
+    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath });
     if (fo.failedOver && fo.profile) {
       failover = { from: profile.name, to: fo.profile.name, reason: fo.reason };
       profile = fo.profile;

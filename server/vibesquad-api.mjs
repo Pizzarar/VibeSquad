@@ -123,12 +123,14 @@ import {
   importPaseoProfiles,
   loadProfiles,
   normalizeProfile,
+  readDisabledProviders,
   readPaseoConfig,
   saveProfiles,
   seedDefaultPack,
   syncProfilesToPaseo,
   toPaseoProfileShape,
   toPaseoSpawnConfig,
+  writeDisabledProviders,
 } from "./profiles.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
@@ -1693,6 +1695,20 @@ async function handlePushTest(req, res) {
   }
 }
 
+async function handleProvidersDisabled(req, res) {
+  try {
+    if (req.method === "GET") return sendFor(req, res, 200, { ok: true, disabled: readDisabledProviders() });
+    if (req.method !== "POST" && req.method !== "PUT") return sendJson(res, 405, { error: "method not allowed" });
+    const body = await readCleanBody(req);
+    if (!Array.isArray(body.disabled)) return sendJson(res, 400, { error: "disabled must be an array of provider ids" });
+    const saved = await withFileLock(getProfilesPath(), () => writeDisabledProviders(body.disabled));
+    return sendFor(req, res, 200, { ok: true, disabled: saved });
+  } catch (e) {
+    if (sendServerFsError(res, e, "providers.disabled")) return;
+    return sendJson(res, 500, { error: e instanceof Error ? e.message : String(e) });
+  }
+}
+
 async function handleProfiles(req, res) {
   try {
     if (req.method === "GET") {
@@ -2774,6 +2790,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
+    if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res); // B2: owner-only (not in the agent write allowlist)
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
     if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)
     if (path === "/__vibesquad/local-image") return handleLocalImage(req, res);
