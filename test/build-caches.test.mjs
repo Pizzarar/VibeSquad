@@ -72,7 +72,7 @@ test("vs remote --build-clone: one clone and cargo target per project (ps and sh
   assert.match(ps, /Set-Location -LiteralPath \$env:VS_BUILD_CLONE/);
   const sh = buildShCommand("cargo build", { buildProject: "drat", buildRef: "abc1234" });
   assert.ok(sh.includes('set "CARGO_TARGET_DIR=%USERPROFILE%\\vs-cache\\drat\\cargo-target"'), sh);
-  assert.ok(sh.includes('cd /d "%USERPROFILE%\\vs-cache\\drat\\clone" && git fetch --quiet --prune origin && git checkout --quiet --force --detach abc1234 || exit 1 & cargo build'), sh);
+  assert.ok(sh.includes('cd /d "%USERPROFILE%\\vs-cache\\drat\\clone" && git fetch --quiet --prune origin && (git rev-parse'), sh);
   assert.ok(!buildPsWrapper("x", { pidFileName: "p.pid" }).includes("vs-cache"), "off by default");
   assert.throws(() => buildPsWrapper("x", { buildProject: "../up", buildRef: "main" }), /refused scratch project/);
   assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--scratch", "--", "x"]), /cannot be combined/);
@@ -102,6 +102,22 @@ test("vs remote --build-clone --sh: refuses a folder with no .git before any git
   assert.ok(sh.startsWith(check), sh);
   assert.ok(sh.indexOf("git fetch") > check.length, sh);
   assert.ok(!sh.includes("mkdir"), sh);
+});
+
+test("vs remote --build-clone --ref <hex>: origin's branch of that name wins over reading it as a sha (ps and sh)", () => {
+  const branch = "refs/remotes/origin/cafe1234";
+  const ps = buildPsWrapper("cargo build", { pidFileName: "p.pid", buildProject: "drat", buildRef: "cafe1234" });
+  const probe = `git rev-parse --verify --quiet '${branch}' | Out-Null\n$__vsRef = if ($LASTEXITCODE -eq 0) { '${branch}' } else { 'cafe1234' }\n`;
+  assert.ok(ps.includes(probe), ps);
+  assert.ok(ps.indexOf("git fetch") < ps.indexOf(probe), ps);
+  assert.match(ps, /git checkout --quiet --force --detach \$__vsRef\nif \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}\ncargo build/);
+  const sh = buildShCommand("cargo build", { buildProject: "drat", buildRef: "cafe1234" });
+  const pick = `git fetch --quiet --prune origin && (git rev-parse --verify --quiet ${branch} >nul & if errorlevel 1 (git checkout --quiet --force --detach cafe1234) else (git checkout --quiet --force --detach ${branch})) || exit 1 & cargo build`;
+  assert.ok(sh.endsWith(pick), sh);
+  for (const ref of ["main", "cafe12", "cafe123x"]) {
+    assert.ok(!buildShCommand("x", { buildProject: "drat", buildRef: ref }).includes("rev-parse"), ref);
+    assert.ok(!buildPsWrapper("x", { pidFileName: "p.pid", buildProject: "drat", buildRef: ref }).includes("rev-parse"), ref);
+  }
 });
 
 test("vs remote --build-clone is refused, before any ssh, when the host's slot pool is above 1", async () => {
