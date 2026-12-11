@@ -168,8 +168,9 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * rest keep their order, so a capped/over-quota preferred family still fails over along the role's list. The model is
  * still that family's tier-ladder rung. Unknown/blank = the role's own order. An override provider beats it.
  * `directClaude` (R10): the walk skips agy-claude (resolveRoute), so the route is exactly the pre-R10 one.
- * `claudeCross` (idea-1798): { models, modelsKnown, recordModels } = the Claude writer model lines of the reviewed scope
- * (resolveWriterFamilies writerModels / writerModelsKnown / recordModels; no recordModels = no writer line self-reviews). A Review that would wait on a Claude writer runs on direct claude instead when
+ * `claudeCross` (idea-1798): { models, modelsKnown, recordModels, recordUnionModels } = the Claude writer model lines of the
+ * reviewed scope (resolveWriterFamilies writerModels / writerModelsKnown / recordModels / recordUnionModels; no recordModels =
+ * no writer line self-reviews). A Review that would wait on a Claude writer runs on direct claude instead when
  * claudeCrossRoute allows it (route.claudeCross = { reviewer, mode: "cross" | "self", model, writers }); null/omitted = never.
  * A refused Claude pin keeps reviewWaits.kind "pinned" with `crossReason` (idea-2217: names the free lines).
  * `armModel` (X2): the model an arm pins on its own provider (exp6-arm armModel, e.g. carbon -> gemini-4-carbon). It
@@ -329,6 +330,7 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
     writers,
     writerModels: claudeCross.models ?? [],
     ...(Array.isArray(claudeCross.recordModels) ? { recordModels: claudeCross.recordModels } : {}),
+    ...(Array.isArray(claudeCross.recordUnionModels) ? { recordUnionModels: claudeCross.recordUnionModels } : {}),
     writerModelsKnown: claudeCross.modelsKnown === true,
     caps,
     stakes,
@@ -345,7 +347,7 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
     }
   }
   const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];
-  const recordLines = pre.recordModels ?? [];
+  const recordLines = [...(pre.recordModels ?? []), ...(pre.recordUnionModels ?? [])];
   const judged = picks.map((m) => ({ m, v: claudeCrossVerdict({ ...pre, reviewerModel: m }) }));
   const cross = judged.find((j) => j.v.mode === "cross");
   // Self: prefer a line no known writer used, then one the branch record did not use, else the first (the stakes' rung).

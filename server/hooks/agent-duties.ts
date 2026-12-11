@@ -2539,6 +2539,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           scope?: string;
           writerModels?: string[];
           recordModels?: string[];
+          recordUnionModels?: string[];
           writerModelsKnown?: boolean;
           tips?: Record<string, string>;
         } | null = null;
@@ -2569,6 +2570,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             scope: got.scope,
             writerModels: got.writerModels ?? [],
             recordModels: got.recordModels ?? [],
+            recordUnionModels: got.recordUnionModels ?? [],
             writerModelsKnown: got.writerModelsKnown === true,
             tips: got.tips ?? {},
           };
@@ -2580,13 +2582,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-2217: same test, now also true for a binding self-review (mode=self) when no Claude line is free of the writers
         // or the writer models are unknown; caps still need gemini AND opencode positively capped (unreadable = uncapped).
         // rn-db2035b45de2: free lines judge by the reviewed branch's own record (recordModels; labels only narrow) and the
-        // stakes (tierA never lands on Haiku).
+        // stakes (tierA never lands on Haiku). rn-fc0f1eebfb29 M1: a line only another looked-up record shows judges by the
+        // union of records (recordUnionModels), whichever worktree the Review runs in.
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
         const claudeCrossJudge = (model: string) =>
           claudeCrossVerdict({
             writers: reviewWriter!.families,
             writerModels: reviewWriter!.writerModels ?? [],
             recordModels: reviewWriter!.recordModels ?? [],
+            recordUnionModels: reviewWriter!.recordUnionModels ?? [],
             writerModelsKnown: reviewWriter!.writerModelsKnown === true,
             caps: crossCaps,
             stakes: stakesRaw,
@@ -2594,7 +2598,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           });
         const claudeCrossArg = () =>
           reviewWriter
-            ? { models: reviewWriter.writerModels ?? [], recordModels: reviewWriter.recordModels ?? [], modelsKnown: reviewWriter.writerModelsKnown === true }
+            ? {
+                models: reviewWriter.writerModels ?? [],
+                recordModels: reviewWriter.recordModels ?? [],
+                recordUnionModels: reviewWriter.recordUnionModels ?? [],
+                modelsKnown: reviewWriter.writerModelsKnown === true,
+              }
             : null;
         const claudeCrossOk = (model: string) => Boolean(reviewWriter) && claudeCrossJudge(model).ok;
         /** idea-2217: why a Claude reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */

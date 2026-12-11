@@ -62,7 +62,7 @@ const reviewRun = (provider, model) => ({
 });
 
 /** resolveWriterFamilies' family fields only (idea-1798 adds writerModels / writerModelsKnown / tips, asserted separately). */
-const core = ({ writerModels, recordModels, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
+const core = ({ writerModels, recordModels, recordUnionModels, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
 
 // ---- pure helpers
 
@@ -1325,11 +1325,11 @@ const rnEvidence = async () => ({
 });
 const rnResolve = (labels, agents) => resolveWriterFamilies({ labels: { unit: UNIT, ...labels }, cwd: CWD, agents, evidence: rnEvidence });
 const rnJudge = (w, model, stakes = "tierA-security") =>
-  claudeCrossVerdict({ writers: w.families, writerModels: w.writerModels, recordModels: w.recordModels, writerModelsKnown: w.writerModelsKnown, caps: BOTH, stakes, reviewerModel: model });
+  claudeCrossVerdict({ writers: w.families, writerModels: w.writerModels, recordModels: w.recordModels, recordUnionModels: w.recordUnionModels, writerModelsKnown: w.writerModelsKnown, caps: BOTH, stakes, reviewerModel: model });
 const rnRoute = (w, stakes, override) =>
   roleSpawnProfile("Review", {
     writerFamilies: w.families,
-    claudeCross: { models: w.writerModels, recordModels: w.recordModels, modelsKnown: w.writerModelsKnown },
+    claudeCross: { models: w.writerModels, recordModels: w.recordModels, recordUnionModels: w.recordUnionModels, modelsKnown: w.writerModelsKnown },
     caps: BOTH,
     stakes,
     ...(override ? { override } : {}),
@@ -1419,4 +1419,66 @@ test("rn-db2035b45de2 L3: tierA never lands on Haiku (pinned or routed); normal 
     assert.deepEqual([rnJudge(w, "claude-haiku-5-5", stakes).ok, rnJudge(w, "claude-haiku-5-5", stakes).mode], [true, "cross"], stakes);
     assert.deepEqual([rnRoute(w, stakes).route.claudeCross.reviewer, rnRoute(w, stakes).route.claudeCross.mode], ["haiku", "cross"], stakes);
   }
+});
+
+// ---- rn-fc0f1eebfb29 M1 (Tier A delta re-review of idea-2217): a self grant on a recorded line needs proof from the
+// records alone, whichever worktree the Review runs in. The probe's N2c / N3 / N1 cases.
+const REV_CWD = "/home/u/.vibesquad/worktrees/VibeSquad/rev-x";
+const MAIN_CWD = "/home/u/projects/VibeSquad";
+const rnResolveAt = (cwd, labels, agents) => resolveWriterFamilies({ labels, cwd, agents, evidence: rnEvidence });
+
+test("rn-fc0f1eebfb29 M1 N2c/N3: a Review from a separate review worktree (unit=<Opus-written unit>) never gives Opus a self-review while Sonnet is free", async () => {
+  const opus = [rnRun("w1", "claude-opus-5-5")];
+  for (const [why, labels] of [
+    ["N2c no writer label", { unit: UNIT }],
+    ["N3 writer=sonnet", { unit: UNIT, writer: "claude-sonnet-5-5" }],
+    ["N2 writer=sonnet+haiku", { unit: UNIT, writer: "claude-sonnet-5-5+claude-haiku-5-5" }],
+  ]) {
+    const w = await rnResolveAt(REV_CWD, labels, opus);
+    assert.equal(w.tipBranch, "rev-x", why);
+    // The review worktree records no Claude run: the record is the union of the looked-up records, never [].
+    assert.deepEqual([w.recordModels, w.recordUnionModels], [["opus"], ["opus"]], why);
+    for (const stakes of ["tierA-security", "tierA-invariant"]) {
+      const v = rnJudge(w, "claude-opus-5-5", stakes);
+      assert.deepEqual([v.ok, v.reason], [false, "same-model:opus free=sonnet"], `${why} ${stakes}`);
+      const pinned = rnRoute(w, stakes, OPUS_PIN);
+      assert.equal(pinned.reviewWaits?.kind, "pinned", `${why} ${stakes}`);
+      assert.equal(pinned.reviewWaits?.crossReason, "same-model:opus free=sonnet", `${why} ${stakes}`);
+      const r = rnRoute(w, stakes);
+      assert.equal(r.reviewWaits, undefined, `${why} ${stakes}`);
+      assert.deepEqual([r.route.provider, r.route.claudeCross.reviewer, r.route.claudeCross.mode], ["claude", "sonnet", "self"], `${why} ${stakes}`);
+    }
+  }
+});
+
+test("rn-fc0f1eebfb29 M1 N1: main checkout + stray branch=nope + unit=<Opus-written unit> + writer labels -> pinned Opus refused, unpinned tierA Sonnet", async () => {
+  const opus = [rnRun("w1", "claude-opus-5-5")];
+  for (const writer of ["claude-sonnet-5-5", "claude-sonnet-5-5+claude-haiku-5-5"]) {
+    const w = await rnResolveAt(MAIN_CWD, { branch: "nope", unit: UNIT, writer }, opus);
+    assert.equal(w.tipBranch, "nope", writer);
+    assert.deepEqual([w.recordModels, w.recordUnionModels, w.writerModelsKnown], [["opus"], ["opus"], false], writer);
+    for (const stakes of ["tierA-security", "tierA-invariant"]) {
+      assert.equal(rnJudge(w, "claude-opus-5-5", stakes).reason, "same-model:opus free=sonnet", `${writer} ${stakes}`);
+      assert.equal(rnRoute(w, stakes, OPUS_PIN).reviewWaits?.kind, "pinned", `${writer} ${stakes}`);
+      const r = rnRoute(w, stakes);
+      assert.deepEqual([r.reviewWaits, r.route.claudeCross.reviewer, r.route.claudeCross.mode], [undefined, "sonnet", "self"], `${writer} ${stakes}`);
+    }
+  }
+});
+
+test("rn-fc0f1eebfb29 M1: a line another looked-up record shows judges by the union of records, never by label-only lines", async () => {
+  // The Review runs in a Sonnet-written worktree with unit=<Opus-written unit> and a writer=haiku label (normal stakes):
+  // Opus is recorded (unit), so a Haiku label must not fill "no line is free" for it; Haiku stays the free line.
+  const sonnetRun = { ...rnRun("w-s", "claude-sonnet-5-5"), cwd: REV_CWD, labels: { role: "worker", profile: "Implement", unit: "rev-x" } };
+  const w = await rnResolveAt(REV_CWD, { unit: UNIT, writer: "claude-haiku-5-5" }, [rnRun("w1", "claude-opus-5-5"), sonnetRun]);
+  assert.deepEqual([w.recordModels, [...w.recordUnionModels].sort()], [["sonnet"], ["opus", "sonnet"]]);
+  assert.equal(rnJudge(w, "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
+  assert.equal(rnJudge(w, "claude-sonnet-5-5", "normal").reason, "same-model:sonnet free=opus+haiku");
+  assert.equal(rnRoute(w, "normal", OPUS_PIN).reviewWaits?.kind, "pinned");
+  const r = rnRoute(w, "normal");
+  assert.deepEqual([r.reviewWaits, r.route.claudeCross.reviewer, r.route.claudeCross.mode], [undefined, "haiku", "self"]);
+  // Without the label (unknown-writer behaviour unchanged when no record has a Claude run): any line self-reviews.
+  const none = await rnResolveAt(REV_CWD, { unit: UNIT, writer: "claude-sonnet-5-5" }, []);
+  assert.deepEqual([none.recordModels, none.recordUnionModels], [[], []]);
+  assert.deepEqual([rnJudge(none, "claude-opus-5-5").ok, rnJudge(none, "claude-opus-5-5").mode], [true, "self"]);
 });
