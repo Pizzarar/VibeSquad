@@ -1,6 +1,6 @@
 // idea-1517 (@per PLAN_PER_REVIEW_FAMILY_1206 V1): Review routing never fails over into the writer's provider family.
-// Rule text (server/profiles.mjs:137): "Review on a different provider family than the writer ... If that reviewer is
-// capped, the block waits (the same family can't review its own work)." A same-family review is void, so routing one is
+// Rule text (server/profiles.mjs:138): "Review on a different provider family than the writer ... If that reviewer is
+// capped, the block waits, unless every other review family is capped too." A same-family review is void, so routing one is
 // a wasted run: the Review chain drops the writer's family, and when every other family is capped the spawn refuses with
 // "review waits: <family> capped until <reset>". idea-1798/2217: a Claude-written scope is the exception once gemini and
 // opencode are both capped (claude-cross, then a binding Claude self-review; see claudeCrossVerdict).
