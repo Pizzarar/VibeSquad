@@ -236,6 +236,9 @@ test("(1) drain hook end-to-end: drain.json present + background Bash exits 2 wi
   assert.equal(refused.status, 2, `expected exit 2, got ${refused.status}: ${refused.stderr}`);
   assert.match(refused.stderr, /VibeSquad is draining for a runtime restart/);
   assert.match(refused.stderr, /new background commands are refused/);
+  // agy-gate-gaps item 7: the ordinary restart text carries the same lead/Buddy vs watch / worker hint as the request and detach texts.
+  assert.match(refused.stderr, /end your turn \(leads\/Buddies: arm `vs watch add --restart` first; workers: just finish\) and rerun it after the restart\./);
+  for (const t of [drainRefusalText(drain), drainRefusalText({ ...drain, kind: "request", request: { id: "rr-1" } })]) assert.doesNotMatch(t, /restart-done|retry it after/);
   // No drain file: the hook exits 0 without reading stdin (the common case) and stays silent.
   const absent = path.join(dir, "no-drain.json");
   const pass = spawnSync(process.execPath, [DRAIN_HOOK_SCRIPT, absent], { input: JSON.stringify(bg), encoding: "utf8", timeout: 10_000 });

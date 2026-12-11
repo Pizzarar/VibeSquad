@@ -21,12 +21,12 @@ export function drainRefusalText(drain) {
   if (drain?.kind === 'request') { // idea-476: a server-side restart request is open (runner setRequestDrain); vs restart has not started yet
     const what = drain.request?.id ? `restart request ${drain.request.id}${drain.request.tip ? `, tip ${drain.request.tip}` : ''}` : 'a restart request';
     return `restart drain open (${what}): new background commands are refused so the restart is not held up. ` +
-      'Run it in the foreground, or start it after the restart: leads/Buddies arm `vs watch add --restart` and end the turn; workers finish the turn and rerun it after restart-done. Already-running background work keeps running.';
+      'Run it in the foreground, or start it after the restart: leads/Buddies arm `vs watch add --restart` and end the turn; workers finish the turn and rerun it after the restart. Already-running background work keeps running.';
   }
   const until = Number.isFinite(drain?.until) ? new Date(drain.until).toISOString() : 'shortly';
   return `VibeSquad is draining for a runtime restart (${drain?.reason || 'vs restart'}; drain ends by ${until} at the latest): ` +
     'new background commands are refused so the restart is not held up. Already-running background work keeps running. ' +
-    'Do not start the suite/build in the foreground instead; finish your turn and retry it after the restart.';
+    'Do not start the suite/build in the foreground instead: end your turn (leads/Buddies: arm `vs watch add --restart` first; workers: just finish) and rerun it after the restart.';
 }
 
 // idea-697: a FOREGROUND command that backgrounds itself (`nohup x > log &`, `setsid x`, `(x &)`, `disown`) leaves the tool
