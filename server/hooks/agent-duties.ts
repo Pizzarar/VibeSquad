@@ -2789,7 +2789,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // claude-cross route (a cross line first, else a self-review on the stakes' rung; tierA never Haiku), so it agrees
           // with a `Review` spawn. A Claude old review name (the Sonnet one) stays a pin: its own line, or refused naming the free
           // lines, as a pinned role spawn is.
-          let legacyCross: typeof roleRoute = null;
+          let legacyCross: any = null; // `typeof roleRoute` is narrowed to null here (the !roleRoute guard), which typed it never
           if ((onWriter || legacyReviewHardCapped) && landed !== "claude" && reviewWriter.families.includes("claude")) {
             const hit: any = roleSpawnProfile("Review", {
               writerFamilies: reviewWriter.families,

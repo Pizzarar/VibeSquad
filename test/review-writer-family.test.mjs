@@ -75,8 +75,9 @@ test("reviewFamilyOf maps providers, route families and model ids to review fami
   assert.equal(reviewFamilyOf("antigravity-cli", "gemini-4-neon"), "gemini");
   assert.equal(reviewFamilyOf("antigravity-cli"), "gemini");
   assert.equal(reviewFamilyOf("gemini"), "gemini");
-  assert.equal(reviewFamilyOf("opencode", "deepseek/deepseek-v4-pro"), "opencode");
-  assert.equal(reviewFamilyOf("deepseek"), "opencode");
+  // B1 (PLAN_MODEL_AGNOSTIC_1211 Decided): DeepSeek's review family is `deepseek`; the old `opencode` string is its alias.
+  assert.equal(reviewFamilyOf("opencode", "deepseek/deepseek-v4-pro"), "deepseek");
+  assert.equal(reviewFamilyOf("deepseek"), "deepseek");
   assert.equal(reviewFamilyOf("", "claude-haiku-5-5"), "claude");
   assert.equal(reviewFamilyOf("claude-sonnet-5-5"), "claude");
   assert.equal(reviewFamilyOf("antigravity-cli", "gpt-6"), "", "agy GPT pool is neither review family");
@@ -170,7 +171,7 @@ test("writerFamiliesFromAgents: implementer runs only (reviewers, leads, pre-che
   assert.deepEqual(writerFamiliesFromAgents(UNIT, agents), ["claude"]);
   assert.deepEqual(writerFamiliesFromAgents(UNIT, [...agents, implRun("antigravity-cli", "gemini-4-neon")]), ["claude", "gemini"]);
   // A run matched by its unit label (cwd elsewhere) also counts.
-  assert.deepEqual(writerFamiliesFromAgents(UNIT, [{ ...implRun("opencode", "deepseek/deepseek-v4-pro", { unit: UNIT }), cwd: "/x" }]), ["opencode"]);
+  assert.deepEqual(writerFamiliesFromAgents(UNIT, [{ ...implRun("opencode", "deepseek/deepseek-v4-pro", { unit: UNIT }), cwd: "/x" }]), ["deepseek"]);
   assert.deepEqual(writerFamiliesFromAgents("", agents), []);
 });
 
@@ -409,7 +410,7 @@ test(
       const h3 = harness({ usage: [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "claude", usedPct: 10 }], cappedProviders: { "antigravity-cli": { capped: true } } });
       try {
         const o = await h3.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" }) });
-        assert.equal(reviewFamilyOf(o.config.provider, o.config.model), "opencode");
+        assert.equal(reviewFamilyOf(o.config.provider, o.config.model), "deepseek");
         assert.equal(o.labels[CLAUDE_CROSS_LABEL], undefined);
       } finally {
         h3.stop?.();
