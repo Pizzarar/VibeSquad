@@ -10,7 +10,7 @@ import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
-import { readCappedProviders } from "./provider-failover.mjs";
+import { normalizeProviderFamily, readCappedProviders } from "./provider-failover.mjs";
 import { getInboxPath } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 
@@ -156,12 +156,11 @@ function readCapFamilies() {
   }
 }
 
-/** A "parked" card the owner/triage touched after creation (park via an older path with no parkedAt stamp, e.g. idea-1585):
- * a never-touched new card has updatedAt === createdAt; any later update means triage parked it (idea-2236). */
+/** An explicitly parked card: status "parked" with the parkedAt stamp every triage --park writes (inbox.mjs). A never-triaged
+ * new card is also status "parked" but has no stamp, and still counts. Bounce/delivery/merge bump updatedAt on open cards,
+ * so updatedAt is never a parked signal (idea-2236). */
 function parkedByTriage(c) {
-  if (c.status !== "parked") return false;
-  if (c.parkedAt) return true;
-  return !!c.createdAt && !!c.updatedAt && c.updatedAt !== c.createdAt;
+  return c.status === "parked" && !!c.parkedAt;
 }
 
 /** Open work in priority order: TASKS.json live units, then plan blocks not PASS in the brief.
@@ -183,13 +182,13 @@ export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = 
     // idea-481: an explicitly parked card (triage --park stamps parkedAt) waits for triage; and any non-parked
     // status except "accepted" (archived/handed-off/rejected) is not open lane work. A plain new card (status
     // "parked", no marker) and an accepted card still count.
-    if (parkedByTriage(c)) continue; // held: triage --park marker, or a parked card touched after creation (idea-2236)
+    if (parkedByTriage(c)) continue; // held: triage --park marker, explicit park only (idea-2236)
     if (c.status && c.status !== "parked" && c.status !== "accepted") continue;
     if (!sameId(c.laneId, laneId) || !sameId(c.teamId, teamId)) continue;
     // idea-2236: an auto-filed Gemini spot-check (source claude-cross) is not work while the gemini family is capped
     if (c.source === "claude-cross") {
       caps ??= cappedFamilies();
-      if (caps.includes("gemini")) continue;
+      if (caps.includes(normalizeProviderFamily("gemini"))) continue;
     }
     // held: an unanswered needs-you in the lane log names this card, unless the card was accepted or updated after it
     held ??= await needsYouCardIds({ nowMs, text: await logText() });
