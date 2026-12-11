@@ -287,12 +287,8 @@ export function buildRemoteScratchCreateScript(project, unit) {
  */
 export function packRemoteScript(script) {
   const z = gzipSync(Buffer.from(String(script), "utf8"), { level: 9 }).toString("base64");
-  return [
-    `$vsPacked='${z}'`,
-    "$vsPackedZip=New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,[Convert]::FromBase64String($vsPacked))),([IO.Compression.CompressionMode]::Decompress))",
-    "$vsPackedText=(New-Object IO.StreamReader($vsPackedZip,[Text.Encoding]::UTF8)).ReadToEnd()",
-    "& ([scriptblock]::Create($vsPackedText))",
-  ].join("\n");
+  // one expression, no variables: every stub char costs ~2.7 once -EncodedCommand'd (StreamReader reads UTF-8 by default)
+  return `& ([scriptblock]::Create((New-Object IO.StreamReader(New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,[Convert]::FromBase64String('${z}'))),([IO.Compression.CompressionMode]::Decompress)))).ReadToEnd()))`;
 }
 
 const VS_CLI = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
