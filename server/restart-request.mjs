@@ -633,13 +633,13 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null, stamp = null } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null, stamp = null, requesterWatched = false } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
   req.drained ??= {};
   req.gone ??= {};
-  const close = () => notifyClosed(req, at, actions, asleep, leads);
+  const close = () => notifyClosed(req, at, actions, asleep, leads, { requesterWatched });
   if (TERMINAL.has(req.state)) return close();
   if (req.state === "queued") {
     // idea-674: nothing happens before the window: no asks, no held list kept, no deadline running.
@@ -801,6 +801,9 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
           req.state = "done";
           req.doneAt = at;
           req.result = { file: r.file ?? null, ok: true, finishedAt: r.finishedAt ?? null };
+          // idea-1856: leads the script's D3 done broadcast reached (scripts/restart-runtime.mjs doneBroadcast) are not told twice.
+          const told = (Array.isArray(r.doneBroadcast?.sent) ? r.doneBroadcast.sent : []).filter((x) => x?.ok && x.leadId).map((x) => String(x.leadId));
+          if (told.length) req.result.doneBroadcastLeads = told;
           event(req, at, `restart done (${r.file ? path.basename(r.file) : "result"})`);
         }
       } else if (r) {
@@ -836,12 +839,18 @@ function isManualAbortReason(reason) {
 }
 
 /**
- * Once per finished request: log the outcome and wake every lead drained for the request that is still alive (logged
- * drained, auto-drained, and deadline laggards; idea-1407). Dead/archived leads (req.gone and still not live, or not in
- * post-restart `live` with no live lane successor) are never resurrected — only reported in the woken/skipped summary.
- * Asleep Squads (B11a) are skipped and reported. Idempotent via `req.notifiedAt` and deduplicated by target lead id.
+ * Once per finished request: log the outcome and wake the leads that were asked to hold: every lead the request prompted
+ * (drain ask sent, including deadline laggards that were asked and prompted leads later auto-drained) or that logged its own
+ * '${DRAINED_TEXT}' (idea-1407 for those). idea-1856: a lead auto-drained or held off without ever being prompted (`quiet`)
+ * held nothing and gets no prompt, only the team-log line (it is counted "not asked" in the woken/skipped summary); the
+ * 12-06 restarts woke 64 such leads each to "lift" a hold they never had. Dead/archived leads (req.gone and still not live,
+ * or not in post-restart `live` with no live lane successor) are never resurrected — only reported. Asleep Squads (B11a)
+ * are skipped and reported. A lead the restart script's own done broadcast already told (req.result.doneBroadcastLeads,
+ * scripts/restart-runtime.mjs D3) is not told twice. Idempotent via `req.notifiedAt` and deduplicated by target lead id.
+ * The requester (an agent, not "owner") gets its own outcome line with no "lift your hold" in it, unless `requesterWatched`
+ * (it armed a `vs watch --restart`, which pings it) or `requester: false` (the sync-refusal path sends it needs-you instead).
  */
-function notifyClosed(req, at, actions, asleep = null, live = null) {
+function notifyClosed(req, at, actions, asleep = null, live = null, { requesterWatched = false, requester = true } = {}) {
   if (req.notifiedAt) return actions;
   req.notifiedAt = at;
   const done = req.state === "done";
@@ -858,8 +867,19 @@ function notifyClosed(req, at, actions, asleep = null, live = null) {
   const skipped = [];
   const pendingFallback = [];
 
-  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads.
+  // idea-1856: leads the restart script's done broadcast already sent restart-done to (it ran inside this request's fire).
+  if (done) for (const id of req.result?.doneBroadcastLeads ?? []) wokenIds.add(String(id));
+
+  // Pass 1: directly live (or liveness-unknown) non-gone, non-asleep leads that were asked to hold.
   for (const [id, a] of askedEntries) {
+    if (a?.quiet) {
+      skipped.push({ leadId: id, reason: "not asked" }); // idea-1856: never prompted, held nothing: the log line is enough
+      continue;
+    }
+    if (wokenIds.has(id)) {
+      skipped.push({ leadId: id, reason: "told by vs restart" });
+      continue;
+    }
     if (req.gone?.[id]) {
       if (hasLive && liveById.has(id) && !asleep?.has?.(String(a?.team ?? "").toLowerCase())) {
         // Marked gone during draining, but confirmed alive after restart.
@@ -925,6 +945,20 @@ function notifyClosed(req, at, actions, asleep = null, live = null) {
         : `Restart request ${req.id} (tip ${req.tip}) was aborted: ${req.abortReason}${stale}. No restart is pending from it; lift your background-suite hold.`;
   for (const w of woken) {
     actions.push({ kind: "send", leadId: w.leadId, text, ...(w.resolved ? { resolved: true } : {}) });
+  }
+  // idea-1856: the requester is told the outcome once, in its own words (it held nothing, so nothing to lift).
+  const by = String(req.requestedBy ?? "");
+  const why = String(req.abortReason ?? "");
+  const selfAbort = !done && Boolean(by) && [`aborted by ${by}`, `vs restart abort by ${by}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
+  if (requester && !requesterWatched && !selfAbort && by && by !== "owner" && !wokenIds.has(by)) {
+    req.wake.requester = by;
+    // The heads stay the ones classifyTurnTrigger anchors on (restart-done / restart-request), so usage keeps counting them.
+    const reqText = done
+      ? `${DONE_TEXT}: the VS restart finished (${at}) (restart-request ${req.id}, tip ${req.tip})${stale}. You requested it; there is no hold to lift.`
+      : isFailureDone || isFailedAbort
+        ? `Restart request ${req.id} (tip ${req.tip}), which you requested, FAILED: ${req.abortReason}${stale}. No restart is pending from it.`
+        : `Restart request ${req.id} (tip ${req.tip}), which you requested, was aborted: ${req.abortReason}${stale}. No restart is pending from it.`;
+    actions.push({ kind: "send", leadId: by, text: reqText, resolved: true });
   }
   return actions;
 }
@@ -1338,7 +1372,7 @@ export function createRestartRequestLoop({
               doc.current.result = { file: null, ok: false, refused: true, stampCommit: gotSha, expectedTip: req.tip, finishedAt: at };
               const failReason = `${DONE_TEXT} FAILED (sync refused; runtime ${gotShort} != tip ${wantShort}): ${clean(s?.reason ?? "unknown", 240)}`;
               abort(doc.current, at, failReason);
-              closeActions = notifyClosed(doc.current, at, [], asleep, leads);
+              closeActions = notifyClosed(doc.current, at, [], asleep, leads, { requester: false }); // the requester gets the needs-you below
             }
           });
           log(text);
