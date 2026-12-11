@@ -15,6 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
+import { canonicalFamily } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -178,7 +179,7 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean}} [opts]
+ * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any}} [opts]
  */
 export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null } = {}) {
   let table = roles ?? ROLE_TABLE;
@@ -188,7 +189,10 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   // idea-1517: a Review spawn whose writer family is known never routes into it (review-writer.mjs). The role's chain loses
   // the writer's route families before the walk; an empty chain or an all-capped rest refuses (`reviewWaits`) instead of
   // falling back to the first (capped or same-family) hop.
-  const writers = isReviewRole(found0.key) ? (Array.isArray(writerFamilies) ? writerFamilies : parseWriterFamilies(writerFamilies)).filter(Boolean) : [];
+  const writers = isReviewRole(found0.key) ? (Array.isArray(writerFamilies) ? writerFamilies : parseWriterFamilies(writerFamilies))
+        .filter(Boolean)
+        .map((f) => canonicalFamily(f) || f) // B1: an old `opencode` writer reads as deepseek
+    : [];
   const writerRoute = new Set(writers.flatMap(routeFamiliesOf));
   const order0 = found0.role.providers ?? [];
   const order = writerRoute.size ? order0.filter((p) => !writerRoute.has(routeProviderFamily(p))) : order0;

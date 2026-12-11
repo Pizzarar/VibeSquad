@@ -14,6 +14,7 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, PROVIDER_ALIASES } from "../runner/adapters/acp.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS } from "./provider-registry.mjs";
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // runner.mjs is import-safe here: it (and its deps — adapters, log, limits) only declare factories/constants, no
 // import-time side effects, and none of them import back into this module (no cycle). turnCapsFromEnv is a pure env read.
@@ -36,41 +37,15 @@ import { DONE_TEXT } from "./restart-coord.mjs";
 const PROBE_TTL_MS = 10 * 60_000;
 const PROBE_TIMEOUT_MS = 4000;
 
+// B1: providers, their CLIs, listed models and modes are data in server/provider-registry.mjs (re-exported here: the
+// catalog is the registry's public face; the leaf module exists so provider-failover/review-writer avoid an import cycle).
+export * from "./provider-registry.mjs";
+const fromRegistry = (pick) => Object.fromEntries(PROVIDER_IDS.map((id) => [id, pick(REGISTRY_PROVIDERS[id])]));
 /** Provider id -> the CLI binary probed for it. */
-export const PROBE_COMMANDS = {
-  claude: "claude",
-  codex: "codex",
-  "antigravity-cli": "agy",
-  opencode: "opencode",
-};
-const LABELS = { claude: "Claude", codex: "Codex", "antigravity-cli": "Antigravity (Gemini)", opencode: "OpenCode" };
-
-const BASE_MODELS = {
-  claude: [
-    ["claude-opus-5-5", "Opus 5.5"],
-    ["claude-sonnet-5-5", "Sonnet 5.5"],
-    ["claude-haiku-5-5", "Haiku 5.5"],
-    ["claude-fable-5-1", "Fable 5.1"],
-  ],
-  codex: [],
-  "antigravity-cli": [],
-  opencode: [],
-};
-const BASE_MODES = {
-  claude: [
-    ["default", "Default", "Ask before edits and commands"],
-    ["acceptEdits", "Accept edits", "Edits allowed without asking"],
-    ["plan", "Plan", "Read-only planning"],
-    ["auto", "Auto", "Classifier-approved actions"],
-    ["bypassPermissions", "Bypass permissions", "No prompts"],
-  ],
-  "antigravity-cli": [
-    ["default", "Default", ""],
-    ["accept-edits", "Accept edits", ""],
-  ],
-  codex: [["default", "Default", ""]],
-  opencode: [["default", "Default", ""]],
-};
+export const PROBE_COMMANDS = fromRegistry((p) => p.cli);
+const LABELS = fromRegistry((p) => p.label);
+const BASE_MODELS = fromRegistry((p) => p.models.filter((r) => r.label).map((r) => [r.id, r.label]));
+const BASE_MODES = fromRegistry((p) => p.modes.map((m) => [...m]));
 
 const canon = (p) => PROVIDER_ALIASES[p] ?? p;
 
@@ -119,7 +94,7 @@ export function probeProviders({ refresh = false, now = Date.now(), execImpl = e
 // ---------------------------------------------------------------- offered-model probe (idea-403)
 // Providers whose CLI has a cheap list command: provider -> args after the executable. Output is `<id>	<label>` per line
 // (agy prints a "Fetching available models..." header, which has no tab and is skipped).
-export const MODEL_LIST_COMMANDS = { "antigravity-cli": ["models"] };
+export const MODEL_LIST_COMMANDS = Object.fromEntries(PROVIDER_IDS.filter((id) => REGISTRY_PROVIDERS[id].listModels).map((id) => [id, [...REGISTRY_PROVIDERS[id].listModels]]));
 const MODEL_PROBE_TTL_MS = 30 * 60_000;
 const MODEL_PROBE_FAIL_TTL_MS = 60_000; // negative cache: a failing CLI is not respawned on every request
 const MODEL_PROBE_TIMEOUT_MS = 15_000;
