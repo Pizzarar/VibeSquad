@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CLAUDE_CROSS_LABEL, crossLineBlocker, crossLineVerdict, formatReviewWaits, parseClaudeCrossLabel, claudeCrossLabelText, reviewFamilyOf, writerFamiliesOfRun } from "../server/review-writer.mjs";
-import { REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
+import { REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
@@ -60,7 +60,10 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
           continue;
         }
         // (2) every other chain family is capped: only the writer's own family, on its own provider, under the cross-line rule.
-        const own = CHAIN_FAMS.includes(writer) && !capped.includes(writer) && familyLines(writer).reviewLines.length > 0;
+        // qwen-llama-pool-caps: a family off the chain with a lineage-strict pool (qwen, llama) reviews on that pool, whose
+        // own cap key is never in this table's caps; codex (no pool) still waits.
+        const ownRoute = CHAIN_FAMS.includes(writer) ? !capped.includes(writer) : Boolean(ROUTE_POOLS[crossLineProviderOf(writer)]?.lineageStrict);
+        const own = ownRoute && familyLines(writer).reviewLines.length > 0;
         if (!own) {
           assert.ok(r.reviewWaits, `${why}: expected wait, got ${r.route?.provider}/${r.profile?.model}`);
           assert.equal(r.route?.crossLine, undefined, why);

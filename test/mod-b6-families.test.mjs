@@ -104,8 +104,8 @@ test("B6 pools: own routes (never opencode), runner opencode, no role chain walk
     assert.equal(ROUTE_POOLS[pool].runner, "opencode");
     assert.equal(runnerProviderOf(pool), "opencode", pool);
     for (const [role, chain] of Object.entries(ROLE_PROVIDER_CHAINS)) assert.ok(!chain.includes(pool), `${role} chain walks ${pool}`);
-    // No automatic same-family fallback: a pool is not a provider id.
-    assert.equal(crossLineProviderOf(ROUTE_POOLS[pool].family), "");
+    // qwen-llama-pool-caps: the same-family cross-line fallback is the family's lineage-strict pool (its own cap key).
+    assert.equal(crossLineProviderOf(ROUTE_POOLS[pool].family), pool);
   }
   assert.equal(runnerProviderOf("agy-claude"), "antigravity-cli", "agy-claude unchanged");
   assert.equal(reviewFamilyOf("agy-claude", "gemini-4-neon"), "claude", "agy-claude pool is not lineage-strict (pre-B6 answer kept)");
