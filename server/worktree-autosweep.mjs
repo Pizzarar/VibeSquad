@@ -280,6 +280,10 @@ export function createWorktreeAutoSweep({
     const out = { apply, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results };
     if (!res.scratch) return out;
     // idea-2040: scratch of the same units. Forge dirs were judged in the heavy step; remote ones go to their host now.
+    // Known limit (fix round 1, L4): scratch is judged only on the tick that sees its unit's merge. A unit whose worktree
+    // is still there on that tick is kept (worktree-present, also fresh / live-cwd) and this sweep never retries it: it
+    // waits for a manual `vs worktree sweep` (without --here it judges every scratch record) or stays. Fails closed (kept, never removed early).
+    // A retry would need a pending-key set judged on later ticks under the lock, with a roster read and the remote phase.
     let scratch = [...(res.scratch.results ?? []).filter((r) => r.action !== "remote-check")];
     if (res.scratch.error) say(`scratch-autosweep error: ${res.scratch.error}`);
     if (res.scratch.remote?.length) {
