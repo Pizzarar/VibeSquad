@@ -94,6 +94,18 @@ import { laneWorkingDir } from "../server/brief-path.mjs";
 import * as slotPool from "./slot-pool.mjs";
 import * as remoteExec from "./remote.mjs";
 import {
+  createLocalScratch,
+  createRemoteScratch,
+  formatScratchList,
+  inferScratchKey,
+  listLocalScratch,
+  listRemoteScratch,
+  recordScratch,
+  resolveManagedScratchRoot,
+  sweepRemoteScratchPhase,
+  sweepScratch,
+} from "../server/managed-scratch.mjs";
+import {
   LEGACY_NEEDS_LABEL,
   LEGACY_NEEDS_REASON,
   LEGACY_NEEDS_UNTIL,
@@ -281,6 +293,8 @@ export function parseArgs(argv) {
     "branch",
     "commit",
     "projectsDir",
+    "host",
+    "project",
     "category",
     "cause",
     "rule",
@@ -602,6 +616,7 @@ Usage:
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (e.g. mediapp -> devpc) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
   vs archive <agent>   archive a single agent
+  vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; .vs-keep pins a dir
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
   vs wait <agent> [--timeout <seconds>]   block until idle (exit 0), error or blocked (1), timeout (2); no limit by default
@@ -3477,10 +3492,15 @@ function commandWorktree(flags) {
         };
     const stepTimeoutMs = flags.stepTimeout === undefined ? undefined : Number(flags.stepTimeout) * 1000;
     if (stepTimeoutMs !== undefined && !(stepTimeoutMs > 0)) throw new Error("--step-timeout must be a number of seconds > 0");
+    // idea-2040: managed scratch is judged in the same pass under the same lock (forge dirs); remote records that pass every
+    // forge-side check go to the host afterwards (sweepRemoteScratchPhase re-takes the lock and re-judges on apply).
+    const scratchRoot = resolveManagedScratchRoot();
+    const refreshScratchCwds = apply ? throttledLiveCwds(() => listRunnerAgentsSync()) : null;
     const res = sweepAllRepos({
       apply,
       liveCwds,
       holdCwds,
+      scratchSweep: flags.here ? null : ({ heartbeat }) => sweepScratch({ root: scratchRoot, apply, liveCwds, refreshLiveCwds: refreshScratchCwds, heartbeat }),
       onProgress: progress,
       ...(stepTimeoutMs ? { stepTimeoutMs } : {}),
       // A full sweep runs for minutes: re-read the roster (at most every 30s) right before each removal.
@@ -3492,9 +3512,26 @@ function commandWorktree(flags) {
     });
     if (apply && !liveCwds) process.stderr.write("Warning: agent roster unreadable; nothing removed (live-cwd guard fails closed).\n");
     if (res.busy) process.stderr.write("Warning: another worktree sweep holds the sanctuary lock; nothing removed.\n");
-    const out = flags.summary ? { root: res.root, apply, summary: res.summary, dangling: res.dangling.length } : res;
-    process.stdout.write(JSON.stringify(out, null, 2) + "\n");
-    return 0;
+    return (async () => {
+      if (res.scratch?.remote?.length && !res.busy) {
+        if (!flags.quiet) process.stderr.write(`scratch: ${res.scratch.remote.length} remote unit dir(s) to check on host\n`);
+        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot });
+        res.scratch = { ...res.scratch, remoteResults: remote.results, ...(remote.busy ? { remoteBusy: true } : {}) };
+        const s = res.summary?.scratch;
+        if (s) {
+          for (const x of remote.results) {
+            if (x.action === "would-remove" || x.action === "removed" || x.action === "trashed") {
+              s.remove++;
+              s.bytes += x.bytes ?? 0;
+            } else if (x.action === "kept") s.kept[x.reason] = (s.kept[x.reason] ?? 0) + 1;
+          }
+          s.remotePending = 0;
+        }
+      }
+      const out = flags.summary ? { root: res.root, apply, summary: res.summary, dangling: res.dangling.length } : res;
+      process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+      return 0;
+    })();
   }
 
   if (sub === "retention") {
@@ -3691,6 +3728,7 @@ export const KNOWN_VERBS = [
   "mcp",
   "install-shim",
   "temp-ttl",
+  "scratch",
   "slot",
   "remote",
   "storybook",
@@ -3798,8 +3836,85 @@ async function commandSlot(argv) {
   return slotPool.runInSlot({ pool, max, reserve, squad, timeoutSec: Number(opts.timeout ?? 0), cmd: opts.cmd, args: opts.args });
 }
 
+/**
+ * `vs scratch create|list|root` (idea-2040, PLAN_INBOX_1211A A): managed scratch keyed by unit. The unit and branch default
+ * to the managed worktree the cwd is in; the project to the main checkout's folder name (same as the sanctuary).
+ */
+async function commandScratch(flags) {
+  const sub = String(flags._[0] ?? "list").toLowerCase();
+  const root = resolveManagedScratchRoot();
+  if (sub === "root" || sub === "path") {
+    process.stdout.write(root + "\n");
+    return 0;
+  }
+  const host = flags.host ? String(flags.host).trim().toLowerCase() : null;
+  const isLocal = !host || host === "local" || host === "forge";
+  if (sub === "create") {
+    const cwd = process.cwd();
+    const cwdIsRepo = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8" }).status === 0;
+    const repoRoot = cwdIsRepo ? resolveMainCheckout(cwd) : resolveMainCheckout(path.resolve(import.meta.dirname, ".."));
+    const fromCwd = inferScratchKey({ cwd, worktreeRoot: resolveManagedWorktreeRoot() });
+    const unit = flags._[1] ?? fromCwd?.unit;
+    if (!unit) throw new Error("usage: vs scratch create <unit> [--host <h>] [--branch <b>] [--project <p>] [--json] (no unit given and the cwd is not in a managed worktree)");
+    const key = inferScratchKey({ cwd, unit: String(unit), project: flags.project ? String(flags.project) : undefined, mainCheckout: repoRoot });
+    if (!key) throw new Error("vs scratch create: could not work out the project; pass --project <p>");
+    let branch = flags.branch ? String(flags.branch).trim() : "";
+    if (!branch && fromCwd && fromCwd.unit === key.unit) {
+      const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
+      if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") branch = b.stdout.trim();
+    }
+    const base = { root, project: key.project, unit: key.unit, branch: branch || key.unit, repoRoot, agentId: process.env.VS_AGENT_ID || null };
+    const res = isLocal ? createLocalScratch(base) : await createRemoteScratch({ ...base, host });
+    process.stdout.write(flags.json ? JSON.stringify(res, null, 2) + "\n" : res.path + "\n");
+    return 0;
+  }
+  if (sub === "list" || sub === "ls") {
+    const rows = isLocal ? listLocalScratch({ root }) : await listRemoteScratch({ root, host });
+    process.stdout.write(flags.json ? JSON.stringify(rows, null, 2) + "\n" : formatScratchList(rows));
+    return 0;
+  }
+  throw new Error(`unknown scratch subcommand "${sub}". Use: vs scratch create | list | root`);
+}
+
+/**
+ * idea-2040: `vs remote --scratch` keyed by unit (--unit/--project, else the managed worktree the cwd is in), recorded on
+ * forge so the merged-unit sweep can judge it. No key: the legacy agent-id dir. A record that cannot be written only warns
+ * (the dir stays unregistered, which the sweep never removes).
+ */
+function remoteScratchKey(opts) {
+  if (!opts.scratch || opts.gui || opts.status) return null;
+  const cwd = process.cwd();
+  const cwdIsRepo = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8" }).status === 0;
+  const repoRoot = cwdIsRepo ? resolveMainCheckout(cwd) : null;
+  const fromCwd = inferScratchKey({ cwd, worktreeRoot: resolveManagedWorktreeRoot() });
+  let key = null;
+  try {
+    key = opts.scratchUnit ? inferScratchKey({ cwd, unit: opts.scratchUnit, project: opts.scratchProject, mainCheckout: repoRoot, worktreeRoot: resolveManagedWorktreeRoot() }) : fromCwd && opts.scratchProject ? { ...fromCwd, project: opts.scratchProject } : fromCwd;
+  } catch (e) {
+    throw new Error(`vs remote --scratch: ${e.message}`);
+  }
+  if (!key) {
+    if (opts.scratchUnit) throw new Error("vs remote --scratch --unit: could not work out the project; pass --project <p>");
+    return null;
+  }
+  let branch = key.unit;
+  if (fromCwd && fromCwd.unit === key.unit && cwdIsRepo) {
+    const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
+    if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") branch = b.stdout.trim();
+  }
+  try {
+    const host = String(opts.host).trim().toLowerCase();
+    recordScratch(resolveManagedScratchRoot(), { host, project: key.project, unit: key.unit, branch, repoRoot, agentId: process.env.VS_AGENT_ID || null });
+  } catch (e) {
+    process.stderr.write(`Warning: scratch record not written (${e.message}); this dir is never swept automatically.\n`);
+  }
+  return key;
+}
+
 async function commandRemote(argv) {
   const opts = remoteExec.parseRemoteArgs(argv);
+  const scratchKey = remoteScratchKey(opts);
+  if (scratchKey) opts.scratchKey = scratchKey;
   const logMetric = async (text) => {
     try {
       const identity = resolveIdentity({ _: [] });
@@ -3925,6 +4040,7 @@ export function main(argv) {
     if (command === "storybook") return commandStorybook(flags);
     if (command === "push-guard") return commandPushGuard(flags);
     if (command === "temp-ttl") return commandTempTtl(flags);
+    if (command === "scratch") return commandScratch(flags);
     if (
       command === "spawn" ||
       command === "send" ||

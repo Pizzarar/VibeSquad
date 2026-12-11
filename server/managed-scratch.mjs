@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { MAX_WIN_CMD_LEN, SCRATCH_MANAGED_MARKER, buildPsWrapper, encodePowerShell, scratchNameOf } from "../cli/remote.mjs";
 import {
   FRESH_GRACE_MS,
+  acquireSweepLock,
   branchHasOwnCommit,
   cwdHoldsWorktree,
   defaultGit,
@@ -30,6 +31,7 @@ import {
   normPath,
   removeTreeNoFollow,
   resolveManagedScratchRoot,
+  resolveManagedWorktreeRoot,
   worktreeDirt,
 } from "./team-worktrees.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
@@ -793,6 +795,44 @@ export async function sweepRemoteScratch({ candidates = [], apply = false, runPs
     }
   }
   return { apply, results };
+}
+
+/**
+ * The remote phase after a forge sweep (`vs worktree sweep`, the auto-sweep): `candidates` = sweepScratch().remote.
+ * Dry run: one report call per batch, no lock. Apply: takes the sanctuary sweep lock (busy = every candidate kept),
+ * re-judges the candidates on forge under it (merged, own commit, no worktree, fresh), then removes on the host. Async.
+ */
+export async function sweepRemoteScratchPhase({
+  candidates = [],
+  apply = false,
+  root = resolveManagedScratchRoot(),
+  lockRoot = resolveManagedWorktreeRoot(),
+  runPs = defaultRunRemotePs,
+  git = defaultGit,
+  acquire = (r) => acquireSweepLock(r),
+  freshGraceMs = FRESH_GRACE_MS,
+  now = Date.now(),
+} = {}) {
+  const remote = (candidates ?? []).filter((c) => c && c.host !== LOCAL_HOST);
+  if (!remote.length) return { apply, results: [] };
+  if (!apply) return sweepRemoteScratch({ candidates: remote, apply: false, runPs });
+  let release = null;
+  try {
+    release = acquire(lockRoot);
+  } catch {}
+  if (!release) {
+    return { apply, busy: true, results: remote.map((c) => ({ host: c.host, project: c.project, unit: c.unit, branch: c.branch ?? null, action: "kept", reason: "sweep-busy" })) };
+  }
+  try {
+    const keys = new Set(remote.map((c) => `${c.host}/${c.project}/${c.unit}`));
+    // liveCwds [] is fine here: only remote records pass `only`, and forge cwds never sit inside a remote dir.
+    const again = sweepScratch({ root, apply: false, liveCwds: [], git, freshGraceMs, now, heartbeat: release.beat, only: (r) => r.host !== LOCAL_HOST && keys.has(`${r.host}/${r.project}/${r.unit}`) });
+    const kept = again.results.filter((r) => r.action !== "remote-check");
+    const res = await sweepRemoteScratch({ candidates: again.remote, apply: true, runPs, heartbeat: release.beat });
+    return { apply, results: [...kept, ...res.results] };
+  } finally {
+    release();
+  }
 }
 
 // ── list ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
