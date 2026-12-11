@@ -1,16 +1,16 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T18:29:53.778Z",
+  "updatedAt": "2026-12-11T19:01:28.195Z",
   "units": [
     {
       "id": "acp-mid-turn-drain-gate",
-      "goal": "ACP mid-turn drain via git-shim-style PATH gate for background shells (workaround follow-up from B4: acp.mjs ~:440 drain veto stays turn-end only)",
+      "goal": "ACP mid-turn drain via git-shim-style PATH gate for background shells, plus ACP R6 sleep coverage (long sleep / poll loop: no PATH shim possible for sleep, needs a shell-wrapper or adapter-level check; B4 dropped the sleep shim) (follow-ups from B4: acp.mjs ~:440 drain veto stays turn-end only)",
       "files": [
         "runner/adapters/acp.mjs",
         "runner/git-shim",
         "runner/drain-hook.mjs"
       ],
-      "doneCheck": "",
+      "doneCheck": "an ACP fake agent running 'sleep 45' or 'while ...; do sleep 5; done' is refused, and a background shell during a restart drain is refused mid-turn",
       "status": "todo"
     }
   ]

@@ -6,7 +6,7 @@
 import "./helpers/clean-env.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -60,9 +60,21 @@ test("R19 scratch: a loose dir is refused for the claude hook and the ACP PATH g
   // tool state dirs: XDG roots (defaults and overrides) and node_modules pass; a loose dir beside them still refuses.
   for (const d of [".config/tool", ".cache/tool/x", ".local/share/tool", ".local/state/tool"]) acpAllows(`mkdir -p ${join(home, d)}`);
   acpAllows(`mkdir -p ${join(repo, "pkg", "node_modules", ".cache", "x")}`);
-  const xdgEnv = { ...workerEnv, XDG_CACHE_HOME: join(root, "xdgcache") };
-  acpAllows(`mkdir -p ${join(root, "xdgcache", "tool")}`, xdgEnv);
+  const xdgEnv = { ...workerEnv, XDG_CACHE_HOME: join(home, "xdgcache") };
+  acpAllows(`mkdir -p ${join(home, "xdgcache", "tool")}`, xdgEnv);
   acpRefuses(`mkdir -p ${join(home, ".localx", "y")}`, /outside the managed roots/);
+  // XDG overrides that would open everything are ignored; node_modules counts only beside a package.json.
+  for (const [k, v] of [["XDG_CACHE_HOME", home], ["XDG_CACHE_HOME", "/"], ["XDG_DATA_HOME", "/tmp"], ["XDG_CONFIG_HOME", "rel"]]) {
+    acpRefuses(`mkdir -p ${join(home, "scratchx")}`, /outside the managed roots/, { ...workerEnv, [k]: v });
+  }
+  acpRefuses(`mkdir -p ${join(tmp, "node_modules", "x")}`, /outside the managed roots/);
+  mkdirSync(join(home, "app"), { recursive: true });
+  writeFileSync(join(home, "app", "package.json"), "{}");
+  acpAllows(`mkdir -p ${join(home, "app", "node_modules", "x")}`);
+  // the Claude hook stays strict: no XDG / node_modules allowance.
+  claudeRefuses(`mkdir -p ${join(home, ".cache", "myclone")}`, /outside the managed roots/);
+  claudeRefuses(`git clone https://x/y.git ${join(home, ".cache", "myclone")}`, /outside the managed roots/);
+  claudeRefuses(`cp -r src ${join(tmp, "node_modules", "copy")}`, /outside the managed roots/);
   assert.equal(acp(`test -e ${loose2}`).status, 1);
 });
 
@@ -82,6 +94,10 @@ test("R6 waiting: a long sleep or a poll loop is refused for the claude hook; th
   claudeAllows("for i in 1 2 3; do echo $i; done; sleep 5");
   claudeAllows("while read l; do echo $l; done < f; sleep 10");
   claudeRefuses("for i in 1 2; do sleep 5; done; echo ok", /poll loop/);
+  // nested loops opened after do/then/else
+  claudeRefuses("while true; do for i in 1 2; do echo; done; sleep 5; done", /poll loop/);
+  claudeRefuses("while x; do while y; do echo; done; sleep 5; done", /poll loop/);
+  claudeRefuses("if true; then while ! curl x; do sleep 5; done; fi", /poll loop/);
   // short pauses and quoted text pass for both.
   for (const cmd of ["sleep 0.1", "sleep 1s", "echo 'sleep 600'", "ls # sleep 99"]) { claudeAllows(cmd); acpAllows(cmd); }
   for (const cmd of ["sleep 29", "sleep 5", "for i in 1 2; do sleep 1; done"]) claudeAllows(cmd); // judged, never run (a real 29s sleep would stall the suite)

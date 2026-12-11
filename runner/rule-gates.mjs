@@ -6,7 +6,7 @@
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
-import { dirGuardRefusal, dirsCreatedBy, isManagedDir } from './dir-guard.mjs';
+import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
 
 /** R6: a foreground `sleep` this long (seconds) is a wait, not a pause. Waiting is `vs wait <id> --timeout` / `vs watch add`. */
 export const WAIT_SLEEP_MAX_S = 30;
@@ -31,7 +31,7 @@ const STRIP = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g;
 const HEREDOC = /<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?^\s*\2\s*$/gm;
 const COMMENT = /(^|\s)#.*$/gm;
 // A loop opens at a command-position while/until/for and closes at the matching `done` (command position too).
-const LOOP_TOKEN = /(?:^|[;&|({`]|\$\(|\n)\s*(while|until|for|done)(?![\w-])/g;
+const LOOP_TOKEN = /(?:(?:^|[;&|({`]|\$\(|\n)\s*|\b(?:do|then|else|elif)\s+)(while|until|for|done)(?![\w-])/g;
 /** [start,end) spans of outermost while/until/for ... done bodies; an unclosed loop runs to the end of the command. */
 function loopSpans(src) {
   const spans = [];
@@ -69,7 +69,7 @@ export function pollCommandRefusal(command) {
 /** R19 for the PATH gate: `mkdir <args>` run in `cwd` must stay inside the managed roots / a checkout. */
 export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env } = {}) {
   const quoted = (args ?? []).map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
-  const bad = dirsCreatedBy(`mkdir ${quoted}`, { cwd, env }).find((p) => !isManagedDir(p, { env }));
+  const bad = dirsCreatedBy(`mkdir ${quoted}`, { cwd, env }).find((p) => !isManagedDir(p, { env }) && !isToolStateDir(p, { env }));
   return bad ? dirGuardRefusal(bad) : null;
 }
 

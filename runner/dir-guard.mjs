@@ -121,15 +121,35 @@ export function isManagedDir(target, { env = process.env } = {}) {
   if (roots.some((r) => within(at, real(r)))) return true;
   const temp = scratchRootsOf(env).map(real).find((r) => within(at, r));
   if (temp) return path.relative(temp, at).split(path.sep)[0].startsWith('vs-');
-  // Tool state dirs a build or test legitimately makes: the XDG roots (~/.config, ~/.cache, ~/.local/share|state, or their env overrides)
-  // and anything under node_modules.
-  if (at.split(path.sep).includes('node_modules')) return true;
-  const xdg = (v, dflt) => (env[v] && path.isAbsolute(env[v]) ? env[v] : path.join(home, dflt));
-  const xdgRoots = [xdg('XDG_CONFIG_HOME', '.config'), xdg('XDG_CACHE_HOME', '.cache'), xdg('XDG_DATA_HOME', '.local/share'), xdg('XDG_STATE_HOME', '.local/state')];
-  if (xdgRoots.some((r) => within(at, real(r)))) return true;
   const realHome = real(home);
   for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
     if (d !== realHome && exists(path.join(d, '.git'))) return true;
+  }
+  return false;
+}
+
+/**
+ * Tool state dirs a build or test legitimately makes (PATH-shim mkdir only: the shim sees child processes, the Claude hook must stay strict):
+ * the XDG roots (~/.config, ~/.cache, ~/.local/share|state, or their env overrides) and node_modules beside a package.json.
+ * An XDG override that is relative, is / or $HOME itself, or sits outside $HOME is ignored (it would open everything).
+ */
+export function isToolStateDir(target, { env = process.env } = {}) {
+  const at = real(target);
+  const home = path.resolve(env.HOME || os.homedir());
+  const realHome = real(home);
+  const xdg = (v, dflt) => {
+    const o = env[v];
+    if (o && path.isAbsolute(o)) {
+      const r = real(o);
+      if (r !== realHome && r !== path.parse(r).root && within(r, realHome)) return r;
+    }
+    return real(path.join(home, dflt));
+  };
+  const roots = [xdg('XDG_CONFIG_HOME', '.config'), xdg('XDG_CACHE_HOME', '.cache'), xdg('XDG_DATA_HOME', '.local/share'), xdg('XDG_STATE_HOME', '.local/state')];
+  if (roots.some((r) => within(at, r))) return true;
+  const parts = at.split(path.sep);
+  for (let i = 1; i < parts.length; i++) {
+    if (parts[i] === 'node_modules' && exists(path.join(parts.slice(0, i).join(path.sep) || path.sep, 'package.json'))) return true;
   }
   return false;
 }
