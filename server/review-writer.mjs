@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { PROVIDER_IDS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyOfProviderModel, lineageOfModel, routesOfFamily } from "./provider-registry.mjs";
+import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -136,6 +136,26 @@ export function branchWriterRuns(branch, agents) {
 }
 
 const familyOfRun = (a) => reviewFamilyOf(a.provider, a.model || a.labels?.["vs.model"]);
+
+/**
+ * B3: the writer families one writer run counts as: { families, unresolved }. A run whose family resolves = [it]. A run
+ * that names a provider or model but resolves to "" (agy's GPT pool, an unknown model on a multi-family provider, an
+ * unknown provider) fails closed: its model's lineage when known (GPT -> codex), else every family its provider serves,
+ * else every review family; `unresolved` = true, which blocks every cross-line grant (crossLineBlocker). A record with
+ * neither provider nor model names no writer (unchanged).
+ */
+export function writerFamiliesOfRun(a) {
+  const f = familyOfRun(a);
+  if (f) return { families: [f], unresolved: false };
+  const provider = clean(a?.provider);
+  const model = modelOfRun(a);
+  if (!provider && !model) return { families: [], unresolved: false };
+  const lin = lineageOfModel(model);
+  if (lin) return { families: [lin], unresolved: true };
+  const route = normalizeProviderFamily(provider);
+  const served = route ? servedFamilies(route) : [];
+  return { families: served.length ? served : [...REVIEW_FAMILY_IDS], unresolved: true };
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // idea-1782 / idea-1785 (@bug): who WROTE the branch (or the reviewed range), not who ran on it.
@@ -583,10 +603,7 @@ export function writerFamiliesFromAgents(branch, agents, evidence = null) {
   let runs = branchWriterRuns(branch, agents);
   if (evidence) runs = writerRunsByEvidence(runs, evidence).runs;
   const out = [];
-  for (const a of runs) {
-    const f = familyOfRun(a);
-    if (f && !out.includes(f)) out.push(f);
-  }
+  for (const a of runs) for (const f of writerFamiliesOfRun(a).families) if (!out.includes(f)) out.push(f);
   return out;
 }
 
@@ -629,58 +646,91 @@ export function writerFamiliesFromAgents(branch, agents, evidence = null) {
 // Claude only: a Gemini or DeepSeek writer is never reviewed by its own family under this rule (writer-not-claude).
 // ---------------------------------------------------------------------------------------------------------------------
 
+// B3 (PLAN_MODEL_AGNOSTIC_1211, owner 12-11): the rule above, for ANY family. A `family`-written scope may be reviewed by
+// that family's own models only when every other review-chain family is capped (crossCapFamilies: B2's disabled providers
+// arrive through the same caps list), on a model line no writer of that family used (mode=cross), else the idea-2217
+// binding self-review (mode=self) by exactly the claude rules below, with the family's own lines (registry MODEL_FAMILIES
+// lines / reviewLines / weakest: tierA never lands on the weakest line). A family with no lines (qwen, llama) never gets
+// one: its review waits. claude-cross is this rule with family "claude"; every claude* helper below is a thin wrapper and
+// keeps its exact output. A writer run whose family is unknown ("" family: writerFamiliesOfRun) blocks it for every family.
+
 /** Claude model lines claude-cross tells apart. */
-export const CLAUDE_MODEL_LINES = Object.freeze(["opus", "sonnet", "haiku", "fable"]);
+export const CLAUDE_MODEL_LINES = Object.freeze(familyLines("claude").lines);
 /** idea-2217: the lines a self-review needs all of as known writers before a known writer line may review (Fable never
  * rides a ladder rung, so it is never the free line a self-review must yield to). */
-export const CLAUDE_REVIEW_LINES = Object.freeze(["opus", "sonnet", "haiku"]);
+export const CLAUDE_REVIEW_LINES = Object.freeze(familyLines("claude").reviewLines);
+
+/** B3: the review lines of `family` a Review at these stakes may land on (tierA never lands on the family's weakest line). */
+export function familyReviewLines(family, stakes) {
+  const { reviewLines, weakest } = familyLines(family);
+  const s = normalizeStakes(stakes);
+  return s === "tierA-security" || s === "tierA-invariant" ? reviewLines.filter((l) => l !== weakest) : reviewLines;
+}
 /** idea-2217 L3: the Claude lines a Review at these stakes may land on (tierA never lands on Haiku). */
 export function claudeReviewLines(stakes) {
-  const s = normalizeStakes(stakes);
-  return s === "tierA-security" || s === "tierA-invariant" ? ["opus", "sonnet"] : [...CLAUDE_REVIEW_LINES];
+  return familyReviewLines("claude", stakes);
+}
+
+/** B3: route families that must all be hard-capped (or unavailable) before `family` may review its own work: the Review
+ * chain's route families outside `family`. */
+export function crossCapFamilies(family) {
+  const own = routesOfFamily(family);
+  return ROLE_PROVIDER_CHAINS.review.filter((f) => !own.includes(f));
 }
 /** Route families that must both be hard-capped before a Claude reviewer may review Claude-written work. */
 // B1: the Review chain's route families outside the claude family (registry order: antigravity-cli, opencode).
-export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(ROLE_PROVIDER_CHAINS.review.filter((f) => !routesOfFamily("claude").includes(f)));
+export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(crossCapFamilies("claude"));
 
+/** B3: the model line of a model id within `family` ("" when the id is not of that family or names no line). */
+export function familyModelKeyOf(family, model) {
+  const m = clean(String(model ?? "")).toLowerCase();
+  if (!m || reviewFamilyOf(m) !== canonicalFamily(family)) return "";
+  return modelLineOf(family, m);
+}
 /** The Claude model line of a model id ("claude-opus-5-5" -> "opus", "sonnet-5-5-medium" -> "sonnet"); "" when unknown. */
 export function claudeModelKeyOf(model) {
-  const m = clean(String(model ?? "")).toLowerCase();
-  if (!m || reviewFamilyOf(m) !== "claude") return "";
-  const hit = /(?:^|[^a-z])(opus|sonnet|haiku|fable)(?=$|[^a-z])/.exec(m);
-  return hit ? hit[1] : "";
+  return familyModelKeyOf("claude", model);
 }
 
 const modelOfRun = (a) => clean(a?.model) || clean(a?.labels?.["vs.model"]);
 
+/** B3: `family` writer model lines of writer runs: { models, familyRuns, unknown } (other families' runs ignored). */
+export function familyWriterModelsOfRuns(family, runs) {
+  const models = [];
+  let familyRuns = 0;
+  let unknown = 0;
+  for (const a of Array.isArray(runs) ? runs : []) {
+    if (familyOfRun(a) !== family) continue;
+    familyRuns++;
+    const k = familyModelKeyOf(family, modelOfRun(a));
+    if (!k) unknown++;
+    else if (!models.includes(k)) models.push(k);
+  }
+  return { models, familyRuns, unknown };
+}
 /**
  * Claude writer model lines of writer runs: { models, claudeRuns, unknown } (unknown = Claude runs whose model line is not
  * known). Non-Claude runs are ignored.
  */
 export function claudeWriterModelsOfRuns(runs) {
-  const models = [];
-  let claudeRuns = 0;
-  let unknown = 0;
-  for (const a of Array.isArray(runs) ? runs : []) {
-    if (familyOfRun(a) !== "claude") continue;
-    claudeRuns++;
-    const k = claudeModelKeyOf(modelOfRun(a));
-    if (!k) unknown++;
-    else if (!models.includes(k)) models.push(k);
-  }
-  return { models, claudeRuns, unknown };
+  const { models, familyRuns, unknown } = familyWriterModelsOfRuns("claude", runs);
+  return { models, claudeRuns: familyRuns, unknown };
 }
 
-/** Claude model lines every explicit writer label names (a bare family such as "claude" names no line). */
-export function explicitWriterModels(labels) {
+/** B3: `family` model lines every explicit writer label names (a bare family name names no line). */
+export function explicitWriterLines(family, labels) {
   const out = [];
   for (const k of WRITER_LABEL_KEYS) {
     for (const tok of clean(labels?.[k]).split(/[+,\s]+/)) {
-      const m = claudeModelKeyOf(tok);
+      const m = familyModelKeyOf(family, tok);
       if (m && !out.includes(m)) out.push(m);
     }
   }
   return out;
+}
+/** Claude model lines every explicit writer label names (a bare family such as "claude" names no line). */
+export function explicitWriterModels(labels) {
+  return explicitWriterLines("claude", labels);
 }
 
 /** Route families from a caps list (route families, providers or model ids; registry cap aliases: deepseek = opencode). */
@@ -696,60 +746,63 @@ function capRouteFamilies(caps) {
 }
 
 /**
- * The preconditions of claude-cross that do not depend on the reviewer: "" when met, else the reason it is not allowed
- * (writer-not-claude | uncapped:<family>). idea-2217: unknown writer models no longer block (they make it a self-review).
- * @param {{writers?: string[], writerModels?: string[], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * B3: the preconditions of a `family` cross-line review that do not depend on the reviewer: "" when met, else why not
+ * (writer-not-<family> | writer-family-unknown | uncapped:<route families>). `writersUnresolved` = some writer run's
+ * family is unknown (it may be any family, any line): never a grant.
+ * @param {{family?: string, writers?: string[], writersUnresolved?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
-export function claudeCrossBlocker({ writers = [], caps = [] } = {}) {
-  if (!Array.isArray(writers) || !writers.includes("claude")) return "writer-not-claude";
+export function crossLineBlocker({ family = "", writers = [], writersUnresolved = false, caps = [] } = {}) {
+  const fam = canonicalFamily(family);
+  if (!fam || !Array.isArray(writers) || !writers.includes(fam)) return `writer-not-${fam || "?"}`;
+  if (writersUnresolved) return "writer-family-unknown";
   const capped = capRouteFamilies(caps);
-  const open = CLAUDE_CROSS_CAP_FAMILIES.filter((f) => !capped.has(f));
+  const open = crossCapFamilies(fam).filter((f) => !capped.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
   return "";
 }
+/**
+ * The preconditions of claude-cross that do not depend on the reviewer: "" when met, else the reason it is not allowed
+ * (writer-not-claude | uncapped:<family>). idea-2217: unknown writer models no longer block (they make it a self-review).
+ * @param {{writers?: string[], writersUnresolved?: boolean, writerModels?: string[], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ */
+export function claudeCrossBlocker({ writers = [], writersUnresolved = false, caps = [] } = {}) {
+  return crossLineBlocker({ family: "claude", writers, writersUnresolved, caps });
+}
 
+/** B3: whether every `family` writer model line of the scope is known (the cross test needs it; else self only). */
+export function familyWriterModelsKnown(family, { writerModels = [], writerModelsKnown = false } = {}) {
+  const lines = familyLines(family).lines;
+  return writerModelsKnown === true && Array.isArray(writerModels) && writerModels.length > 0 && writerModels.every((m) => lines.includes(m));
+}
 /** Whether every Claude writer model line of the scope is known (the idea-1798 cross test needs it; else self only). */
 export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown = false } = {}) {
-  return (
-    writerModelsKnown === true &&
-    Array.isArray(writerModels) &&
-    writerModels.length > 0 &&
-    writerModels.every((m) => CLAUDE_MODEL_LINES.includes(m))
-  );
+  return familyWriterModelsKnown("claude", { writerModels, writerModelsKnown });
 }
 
 /**
- * Whether a Claude reviewer on `reviewerModel` may review this Claude-written scope (claude-cross / idea-2217 self).
- * { ok, reason, reviewer, mode } (reviewer = the reviewer's model line; mode "cross" = a line no Claude writer used,
- * "self" = the line may have written it, "" when refused; reason "" when ok, else claudeCrossBlocker's reason,
- * reviewer-model-unknown, tierA-no-haiku, writer-record-unknown or same-model:<line> free=<lines>).
- * `writerModels` = every known writer line (the branch records UNION labels); `records` = each looked-up branch's own
- * recorded Claude lines, one array per branch (resolveWriterFamilies records; labels never add to them). `stakes` picks
- * the review lines (claudeReviewLines). Self rules (rn-db2035b45de2, rn-fc0f1eebfb29, rn-3a89ae2c810d):
- *   - a line no known writer used (only when the record is partial): self;
- *   - a line some record shows: self only when EVERY record that shows it holds every review line by itself (never a
- *     union of records; label-only lines never count). Records that disagree = refused (ambiguous-scope), the review waits;
- *   - a label-only writer line: self only when every review line is in writerModels (the records alone already leave
- *     that line free, so the label only refuses it or marks the grant mode=self; it never turns a refusal into a grant).
- * Fail closed: no `records` array = a writer line never self-reviews.
- * @param {{reviewerModel?: string, stakes?: string, writers?: string[], writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
- * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self"}}
+ * B3: whether a `family` reviewer on `reviewerModel` may review this `family`-written scope (cross-line / idea-2217 self).
+ * Same contract and rules as claudeCrossVerdict (below), with the family's own lines; reason tierA-no-<weakest line>.
+ * @param {{family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self", family: string}}
  */
-export function claudeCrossVerdict({ reviewerModel = "", stakes = "", ...pre } = {}) {
-  const blocker = claudeCrossBlocker(pre);
-  const reviewer = claudeModelKeyOf(reviewerModel);
-  const no = (reason) => ({ ok: false, reason, reviewer, mode: /** @type {""} */ ("") });
-  const yes = (mode) => ({ ok: true, reason: "", reviewer, mode });
+export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", ...pre } = {}) {
+  const fam = canonicalFamily(family);
+  const blocker = crossLineBlocker({ ...pre, family: fam });
+  const reviewer = fam ? familyModelKeyOf(fam, reviewerModel) : "";
+  const no = (reason) => ({ ok: false, reason, reviewer, mode: /** @type {""} */ (""), family: fam });
+  const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });
   if (blocker) return no(blocker);
   if (!reviewer) return no("reviewer-model-unknown");
-  const lines = claudeReviewLines(stakes);
-  if (reviewer === "haiku" && !lines.includes("haiku")) return no("tierA-no-haiku");
-  const lineList = (xs) => (Array.isArray(xs) ? xs.filter((m) => CLAUDE_MODEL_LINES.includes(m)) : []);
+  const { lines: familyLineIds, weakest } = familyLines(fam);
+  const lines = familyReviewLines(fam, stakes);
+  if (!lines.length) return no("reviewer-model-unknown"); // a family with no review lines never reviews itself
+  if (reviewer === weakest && !lines.includes(weakest)) return no(`tierA-no-${weakest}`);
+  const lineList = (xs) => (Array.isArray(xs) ? xs.filter((m) => familyLineIds.includes(m)) : []);
   // rn-3a89ae2c810d M1: each looked-up branch's record on its own (resolveWriterFamilies records); never merged.
   const records = Array.isArray(pre.records) ? pre.records.map(lineList) : null;
   const recorded = [...new Set((records ?? []).flat())];
   const all = [...new Set([...lineList(pre.writerModels), ...recorded])];
-  if (claudeWriterModelsKnown(pre) && !all.includes(reviewer)) return yes("cross");
+  if (familyWriterModelsKnown(fam, pre) && !all.includes(reviewer)) return yes("cross");
   // A line no known writer used, on a partial record: the unknown writer may be it, so a binding self-review.
   if (!all.includes(reviewer)) return yes("self");
   if (!records) return no("writer-record-unknown");
@@ -772,6 +825,29 @@ export function claudeCrossVerdict({ reviewerModel = "", stakes = "", ...pre } =
 }
 
 /**
+ * Whether a Claude reviewer on `reviewerModel` may review this Claude-written scope (claude-cross / idea-2217 self).
+ * { ok, reason, reviewer, mode } (reviewer = the reviewer's model line; mode "cross" = a line no Claude writer used,
+ * "self" = the line may have written it, "" when refused; reason "" when ok, else claudeCrossBlocker's reason,
+ * reviewer-model-unknown, tierA-no-haiku, writer-record-unknown or same-model:<line> free=<lines>).
+ * `writerModels` = every known writer line (the branch records UNION labels); `records` = each looked-up branch's own
+ * recorded Claude lines, one array per branch (resolveWriterFamilies records; labels never add to them). `stakes` picks
+ * the review lines (claudeReviewLines). Self rules (rn-db2035b45de2, rn-fc0f1eebfb29, rn-3a89ae2c810d):
+ *   - a line no known writer used (only when the record is partial): self;
+ *   - a line some record shows: self only when EVERY record that shows it holds every review line by itself (never a
+ *     union of records; label-only lines never count). Records that disagree = refused (ambiguous-scope), the review waits;
+ *   - a label-only writer line: self only when every review line is in writerModels (the records alone already leave
+ *     that line free, so the label only refuses it or marks the grant mode=self; it never turns a refusal into a grant).
+ * Fail closed: no `records` array = a writer line never self-reviews.
+ * B3: crossLineVerdict with family "claude".
+ * @param {{reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self"}}
+ */
+export function claudeCrossVerdict(opts = {}) {
+  const { ok, reason, reviewer, mode } = crossLineVerdict({ ...opts, family: "claude" });
+  return { ok, reason, reviewer, mode };
+}
+
+/**
  * Hook-only spawn label (runner HOOK_ONLY_SPAWN_LABELS / PROTECTED_LABEL_KEYS: a caller's value is dropped before the hook
  * runs and a meta patch may not write it) on a claude-cross Review: before(agent.create) stamps it, agent.created reads it
  * to queue the Gemini spot-check with the reviewer's id.
@@ -781,16 +857,21 @@ export const CLAUDE_CROSS_LABEL = "vs.claude-cross";
 /** idea-2217: the claude-cross mode token ("self" only when said; anything else is "cross", the idea-1798 grant). */
 const crossMode = (mode) => (mode === "self" ? "self" : "cross");
 
+/** B3: a cross-line family token ("" / unknown = claude, the idea-1798 label had none). */
+const crossFamily = (family) => canonicalFamily(family) || "claude";
+
 /**
- * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`.
- * @param {{reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
+ * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`,
+ * plus ` family=<f>` for a non-Claude cross-line review (B3; a Claude one keeps the idea-1798 text byte for byte).
+ * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
-export function claudeCrossLabelText({ reviewer = "", mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+export function claudeCrossLabelText({ family = "claude", reviewer = "", mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
   const v = (x) => String(x ?? "").replace(/\s+/g, "") || "?";
-  return `reviewer=${v(reviewer)} mode=${crossMode(mode)} model=${v(model)} writers=${v(writers.join("+"))} scope=${v(scope || "branch")} branch=${v(branch)} tip=${v(tip || "unknown")}`;
+  const fam = crossFamily(family);
+  return `reviewer=${v(reviewer)} mode=${crossMode(mode)} model=${v(model)} writers=${v(writers.join("+"))} scope=${v(scope || "branch")} branch=${v(branch)} tip=${v(tip || "unknown")}${fam === "claude" ? "" : ` family=${fam}`}`;
 }
 
-/** Parse a CLAUDE_CROSS_LABEL value; null when it is not one. */
+/** Parse a CLAUDE_CROSS_LABEL value; null when it is not one. `family` = "claude" when the label names none (idea-1798). */
 export function parseClaudeCrossLabel(raw) {
   const out = {};
   for (const tok of clean(String(raw ?? "")).split(/\s+/)) {
@@ -798,7 +879,10 @@ export function parseClaudeCrossLabel(raw) {
     if (i > 0) out[tok.slice(0, i)] = tok.slice(i + 1);
   }
   if (!out.reviewer || !out.branch) return null;
+  // B3: a family token naming no known family is not a cross-line label (fail closed: no spot-check, no grant read).
+  if (out.family !== undefined && !canonicalFamily(out.family)) return null;
   return {
+    family: crossFamily(out.family),
     reviewer: out.reviewer,
     mode: crossMode(out.mode),
     model: out.model === "?" ? "" : out.model ?? "",
@@ -809,23 +893,41 @@ export function parseClaudeCrossLabel(raw) {
   };
 }
 
+/** B3: the families named in a cross-line metric's caps= (the claude one keeps the idea-1798 "gemini,opencode"). */
+const capsText = (fam) => (fam === "claude" ? "gemini,opencode" : crossCapFamilies(fam).join(","));
+
 /**
  * The `review-writer: claude-cross mode=<cross|self> ...` metric line (idea-2217: mode=self = a same-model review).
- * @param {{reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
+ * B3: a non-Claude family reads `review-writer: cross-line family=<f> mode=...` with that family's caps.
+ * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
-export function claudeCrossMetricText({ reviewer, mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+export function claudeCrossMetricText({ family = "claude", reviewer, mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+  const fam = crossFamily(family);
+  const head = fam === "claude" ? "review-writer: claude-cross" : `review-writer: cross-line family=${fam}`;
   return (
-    `review-writer: claude-cross mode=${crossMode(mode)} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
-    ` scope=${scope || "branch"} caps=gemini,opencode branch=${branch || "?"} tip=${tip || "unknown"}`
+    `${head} mode=${crossMode(mode)} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
+    ` scope=${scope || "branch"} caps=${capsText(fam)} branch=${branch || "?"} tip=${tip || "unknown"}`
   );
 }
 
 /**
  * The inbox card text that queues a Gemini spot-check of a claude-cross reviewed branch for after merge.
- * @param {{branch?: string, tip?: string, reviewerId?: string, reviewer?: string, mode?: string, writers?: string[]}} [info]
+ * B3: a non-Claude family's card asks for a spot-check by any other review family once one's cap clears.
+ * @param {{family?: string, branch?: string, tip?: string, reviewerId?: string, reviewer?: string, mode?: string, writers?: string[]}} [info]
  */
-export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
+export function claudeCrossSpotCheckText({ family = "claude", branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
   const self = crossMode(mode) === "self";
+  const fam = crossFamily(family);
+  if (fam !== "claude") {
+    const label = familyLabel(fam);
+    const others = REVIEW_FAMILY_IDS.filter((f) => f !== fam && routesOfFamily(f).some((r) => ROLE_PROVIDER_CHAINS.review.includes(r)));
+    const otherText = others.map(familyLabel).join(" or ") || "another family";
+    return (
+      `Cross-family spot-check after merge (B3 ${self ? `${label} self-review` : `${label} cross-line`}): branch ${branch || "?"} tip ${tip || "unknown"} was reviewed by ` +
+      `${reviewerId || "?"} (${label} ${reviewer || "?"}${self ? ", same model line may have written it" : ""}) on ${writers.join("+") || "?"}-written work while ` +
+      `${crossCapFamilies(fam).join(" and ")} were capped. Once a cap clears, spawn Review (${otherText}) on ${tip || branch || "the merge"} and log its verdict.`
+    );
+  }
   return (
     `Gemini spot-check after merge (${self ? "idea-2217 claude self-review" : "idea-1798 claude-cross"}): branch ${branch || "?"} tip ${tip || "unknown"} was reviewed by ` +
     `${reviewerId || "?"} (Claude ${reviewer || "?"}${self ? ", same model line may have written it" : ""}) on ${writers.join("+") || "?"}-written work while gemini and opencode ` +
@@ -842,7 +944,7 @@ export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, perFamily?: boolean}} [opts]
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
  * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
  * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or
@@ -853,9 +955,11 @@ export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "
  * claudeCrossVerdict judges a recorded line's self-review by. The cwd worktree is just one more looked-up branch: with no
  * run of its own it adds no record (it only makes writerModelsKnown false: a cross grant becomes a binding self), and its
  * own record can only add refusals, so the grant never depends on which worktree the Review runs in.
- * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>}>}
+ * B3 (`perFamily: true`, the hook's call; off keeps the pre-B3 shape): `lines` = { [family]: { writerModels, records, writerModelsKnown } } for every writer family with model lines (claude's
+ * equal the top-level fields); `unresolved` = some writer run's family is unknown (writerFamiliesOfRun: no cross-line grant).
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean}>}
  */
-export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = {}) {
+export async function resolveWriterFamilies({ labels, cwd, agents, evidence, perFamily = false } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
   const branches = reviewBranchesOf(labels, cwd);
   const branch = branch0(branches);
@@ -876,6 +980,9 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   // rn-e943b4657995 M1: every branch's scope must be explained by git evidence, else some writer (and its model) is unknown.
   let everyBranchExplained = branches.length > 0 && typeof evidence === "function";
   const tips = {};
+  // B3: every looked-up branch's judged writer runs (for the per-family lines below) and whether any run's family is unknown.
+  const branchRuns = [];
+  let unresolved = false;
   if (branches.length) {
     let list = [];
     try {
@@ -904,9 +1011,11 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
         }
       } else everyBranchExplained = false;
       for (const a of runs) {
-        const f = familyOfRun(a);
-        if (f && !fromBranch.includes(f)) fromBranch.push(f);
+        const wf = writerFamiliesOfRun(a);
+        if (wf.unresolved) unresolved = true;
+        for (const f of wf.families) if (!fromBranch.includes(f)) fromBranch.push(f);
       }
+      branchRuns.push(runs);
       const cm = claudeWriterModelsOfRuns(runs);
       if (!cm.claudeRuns) everyBranchHasClaude = false;
       unknownModels += cm.unknown;
@@ -921,8 +1030,27 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   const writerModels = [...branchModels];
   for (const m of explicitWriterModels(labels)) if (!writerModels.includes(m)) writerModels.push(m);
   const writerModelsKnown = everyBranchHasClaude && everyBranchExplained && unknownModels === 0;
+  // B3: the same three facts for every writer family with model lines (claude's equal the fields above), for the generic
+  // cross-line review (crossLineVerdict). Built exactly like the claude ones: records per branch, labels only add lines.
+  const lines = {};
+  for (const fam of families) {
+    if (!familyLines(fam).lines.length) continue;
+    const fModels = [];
+    const fRecords = [];
+    let everyHas = branchRuns.length > 0 && branchRuns.length === branches.length;
+    let unknownLines = 0;
+    for (const runs of branchRuns) {
+      const fm = familyWriterModelsOfRuns(fam, runs);
+      if (!fm.familyRuns) everyHas = false;
+      unknownLines += fm.unknown;
+      for (const m of fm.models) if (!fModels.includes(m)) fModels.push(m);
+      if (fm.models.length) fRecords.push([...fm.models]);
+    }
+    for (const m of explicitWriterLines(fam, labels)) if (!fModels.includes(m)) fModels.push(m);
+    lines[fam] = { writerModels: fModels, records: fRecords, writerModelsKnown: everyHas && everyBranchExplained && unknownLines === 0 };
+  }
   // tipBranch (above) = the branch the Review actually reads: the spot-check card's target (never a verdict input).
-  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips };
+  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(perFamily ? { lines, unresolved } : {}) };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 

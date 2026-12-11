@@ -127,7 +127,7 @@ export const PROVIDERS = deepFreeze({
     listModels: ["models"],
     // A1: Antigravity must never wait on a permission prompt.
     featureValues: { approvalPolicy: "skip" },
-    // The claude-gpt pool's GPT ids have no row: by lineage they are codex (B3: familyOfProviderModel, lineage wins).
+    // The claude-gpt pool's GPT ids have no row: reviewFamilyOf stays "" (pinned by test/review-writer-family); B3: a writer run on it counts as codex by lineage and blocks cross-line grants (writerFamiliesOfRun).
     models: [
       { id: GEMINI_TOP_MODEL, family: "gemini" },
       { id: GEMINI_CARBON_MODEL, family: "gemini" },
@@ -228,10 +228,11 @@ export function servedFamilies(providerOrPool) {
 }
 
 /**
- * Model family of a run on a registry provider (or route pool): a bare provider = its own family; a model of a known
- * lineage = that lineage, row or not (B3, Decided "review family = model lineage": agy's claude-gpt pool GPT ids are
- * codex); an unknown model id = the provider's family when it serves one family only, else "" (unknown: review-writer
- * fails closed on it, see writerFamiliesOfRun). "" for an unknown provider.
+ * Model family of a run on a registry provider (or route pool): a bare provider = its own family; a model whose lineage
+ * the provider serves = that family; a model of a lineage the provider has no row for = "" (agy's GPT pool); an unknown
+ * model id = the provider's family when it serves one family only, else "". "" for an unknown provider.
+ * B3: "" = unknown, never "some other family": review-writer.mjs writerFamiliesOfRun fails closed on a writer run with ""
+ * (its lineage, else every family its provider serves, and no cross-line grant), and a Review landing on "" is refused.
  */
 export function familyOfProviderModel(provider, model = "") {
   const pool = ROUTE_POOLS[provider];
@@ -239,9 +240,9 @@ export function familyOfProviderModel(provider, model = "") {
   const p = PROVIDERS[provider];
   if (!p) return "";
   if (!String(model ?? "").trim()) return p.family;
-  const lin = lineageOfModel(model);
-  if (lin) return lin;
   const served = servedFamilies(provider);
+  const lin = lineageOfModel(model);
+  if (lin) return served.includes(lin) ? lin : "";
   return served.length === 1 ? p.family : "";
 }
 
