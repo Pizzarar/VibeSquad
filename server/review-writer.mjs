@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -1064,6 +1064,16 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, per
 const branch0 = (branches) => branches[0] ?? "";
 
 /**
+ * cap-alias-pools: whether a cap key / usage row id speaks for `routeFamily`: the family itself, a registry cap alias
+ * (deepseek -> opencode), or its cap kin (CAP_KIN_TABLE: qwen <-> opencode-qwen, llama <-> opencode-llama), the same kin
+ * isProviderOverQuota reads, so a `vs cap add qwen` names its reset and reason on the opencode-qwen pool.
+ */
+function capKeyNames(key, routeFamily) {
+  const fam = normalizeProviderFamily(key);
+  return fam === routeFamily || capAliasRoute(key) === routeFamily || (CAP_KIN_TABLE[routeFamily] ?? []).includes(fam);
+}
+
+/**
  * Reset (ISO) of what actually binds a route family; "" when none is known. Binding = explicit cap entries' own resetsAt
  * plus every usage window at/over the routing hard line (QUOTA_FAILOVER_THRESHOLD, shared helpers with isProviderOverQuota: threshold incl. agy-claude, report.* shape);
  * several -> the latest (all must clear). Nothing identifiable as capped -> the earliest future reset (never the
@@ -1089,12 +1099,12 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
     if (isCapped) list.push(t);
   };
   for (const [k, v] of Object.entries(capMap ?? {})) {
-    if (normalizeProviderFamily(k) !== routeFamily && capAliasRoute(k) !== routeFamily) continue;
+    if (!capKeyNames(k, routeFamily)) continue;
     if (v && typeof v === "object") for (const key of ["resetsAt", "resetAt", "resetTime"]) collect(capped, v[key], true);
   }
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
-    if (!ids.some((id) => id && normalizeProviderFamily(id) === routeFamily)) continue;
+    if (!ids.some((id) => id && capKeyNames(id, routeFamily))) continue;
     const windows = usageEntryWindows(e);
     const status = usageEntryStatus(e);
     const rowCapped = status === "exhausted" || status === "unavailable" || status === "error";
@@ -1123,7 +1133,7 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
   let quotaResetMs = NaN;
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
-    if (!ids.some((id) => id && normalizeProviderFamily(id) === routeFamily)) continue;
+    if (!ids.some((id) => id && capKeyNames(id, routeFamily))) continue;
     const bw = bindingQuotaWindows(e, quotaHardLine(routeFamily));
     if (!bw) continue;
     const rest = [...bw.binding.filter((x) => x.window !== bw.window), ...bw.others].map((x) => `${x.window} ${x.usedPct}%`);
@@ -1133,7 +1143,7 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
   }
   let manual = "";
   for (const [k, v] of Object.entries(capMap ?? {})) {
-    if (normalizeProviderFamily(k) !== routeFamily && capAliasRoute(k) !== routeFamily) continue;
+    if (!capKeyNames(k, routeFamily)) continue;
     const why = v && typeof v === "object" ? String(v.reason ?? "") : "";
     manual = why === "cli cap" || !why ? "manual cap (vs cap)" : `manual cap: ${why}`;
     break;

@@ -556,13 +556,28 @@ export function capAliasRoute(key) {
   return "";
 }
 
-/** Cap kin table: provider -> [provider, ...capAliases] and alias -> [alias, provider]. */
+/**
+ * Cap kin table: provider -> [provider, ...capAliases] and alias -> [alias, provider]; cap-alias-pools: a family whose
+ * route is a lineage-strict pool -> [family, ...its pools] and pool -> [pool, family] (qwen <-> opencode-qwen, llama <->
+ * opencode-llama), so `vs cap add qwen` and a cap on the pool are the same cap both ways. Derived from MODEL_FAMILIES.routes
+ * and ROUTE_POOLS only. A pool's runner (opencode) is never its kin: DeepSeek caps and Qwen / Llama caps stay independent.
+ */
 export const CAP_KIN_TABLE = (() => {
   const kin = Object.create(null);
   for (const [id, p] of Object.entries(PROVIDERS)) {
     for (const a of p.capAliases ?? []) {
       kin[id] = [...(kin[id] ?? [id]), a];
       kin[a] = [a, id];
+    }
+  }
+  const providerKin = new Set(Object.keys(kin)); // a provider / cap alias keeps its own kin (never widened here)
+  for (const [fam, f] of Object.entries(MODEL_FAMILIES)) {
+    if (providerKin.has(fam)) continue;
+    for (const r of f.routes ?? []) {
+      const pool = ROUTE_POOLS[r];
+      if (!pool?.lineageStrict || pool.family !== fam || providerKin.has(r) || kin[r]) continue;
+      kin[fam] = [...(kin[fam] ?? [fam]), r];
+      kin[r] = [r, fam];
     }
   }
   return Object.freeze(kin);
