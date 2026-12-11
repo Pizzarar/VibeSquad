@@ -32,12 +32,51 @@ function deepFreeze(o) {
  * Order matters only for the order of REVIEW_FAMILIES.
  */
 export const MODEL_FAMILIES = deepFreeze({
-  claude: { label: "Claude", match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/, routes: ["claude", AGY_CLAUDE_FAMILY] },
-  gemini: { label: "Gemini", match: /^gemini(?:$|-)/, routes: ["antigravity-cli"], aliases: ["google"] },
+  claude: {
+    label: "Claude",
+    match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/,
+    routes: ["claude", AGY_CLAUDE_FAMILY],
+    // B3 cross-line (idea-1798/2217): model lines told apart; reviewLines = the lines a self-review needs all of (Fable never
+    // rides a ladder rung); weakest = the review line tierA drops. At tierA a reviewer must be on a tierA review line or a
+    // tierAArms line (rn-f91a6592780e M1): Fable kept its pre-B3 tierA grant (it is stronger than every rung).
+    lines: ["opus", "sonnet", "haiku", "fable"],
+    reviewLines: ["opus", "sonnet", "haiku"],
+    weakest: "haiku",
+    tierAArms: ["fable"],
+  },
+  gemini: {
+    label: "Gemini",
+    match: /^gemini(?:$|-)/,
+    routes: ["antigravity-cli"],
+    aliases: ["google"],
+    // Carbon is an arm, not a ladder rung (like Fable); argon = the retired top line (records before N1).
+    lines: ["neon", "flash", "carbon", "argon"],
+    reviewLines: ["neon", "flash"],
+    weakest: "flash",
+  },
   // The old review-family string `opencode` (records and writer labels before B1) reads as deepseek.
-  deepseek: { label: "DeepSeek", match: /^deepseek/, routes: ["opencode"], aliases: ["opencode"] },
-  codex: { label: "GPT", match: /^(?:gpt|codex)(?:$|[-_.\d])/, routes: ["codex"], aliases: ["openai"] },
-  // B6 adds their model rows (opencode) and route families; until then they resolve from a model id only.
+  deepseek: {
+    label: "DeepSeek",
+    match: /^deepseek/,
+    routes: ["opencode"],
+    aliases: ["opencode"],
+    lines: ["pro", "flash"],
+    reviewLines: ["pro", "flash"],
+    weakest: "flash",
+  },
+  codex: {
+    label: "GPT",
+    match: /^(?:gpt|codex)(?:$|[-_.\d])/,
+    routes: ["codex"],
+    aliases: ["openai"],
+    // A GPT id with no line token ("gpt-5.4") is the main line; pro / mini / nano are their own lines.
+    lines: ["pro", "main", "mini", "nano"],
+    defaultLine: "main",
+    reviewLines: ["pro", "main", "mini"],
+    weakest: "mini",
+  },
+  // B6 adds their model rows (opencode) and route families; until then they resolve from a model id only. No lines yet:
+  // a Qwen/Llama-written scope never gets a cross-line review (fail closed: it waits).
   qwen: { label: "Qwen", match: /^qwen/, routes: [] },
   llama: { label: "Llama", match: /^llama/, routes: [] },
 });
@@ -90,7 +129,7 @@ export const PROVIDERS = deepFreeze({
     listModels: ["models"],
     // A1: Antigravity must never wait on a permission prompt.
     featureValues: { approvalPolicy: "skip" },
-    // The claude-gpt pool's GPT ids have no row: GPT on agy resolves to no review family (unchanged by B1; see B3).
+    // The claude-gpt pool's GPT ids have no row: reviewFamilyOf stays "" (pinned by test/review-writer-family); B3: a writer run on it counts as codex by lineage and blocks cross-line grants (writerFamiliesOfRun).
     models: [
       { id: GEMINI_TOP_MODEL, family: "gemini" },
       { id: GEMINI_CARBON_MODEL, family: "gemini" },
@@ -194,6 +233,8 @@ export function servedFamilies(providerOrPool) {
  * Model family of a run on a registry provider (or route pool): a bare provider = its own family; a model whose lineage
  * the provider serves = that family; a model of a lineage the provider has no row for = "" (agy's GPT pool); an unknown
  * model id = the provider's family when it serves one family only, else "". "" for an unknown provider.
+ * B3: "" = unknown, never "some other family": review-writer.mjs writerFamiliesOfRun fails closed on a writer run with ""
+ * (its lineage, else every family its provider serves, and no cross-line grant), and a Review landing on "" is refused.
  */
 export function familyOfProviderModel(provider, model = "") {
   const pool = ROUTE_POOLS[provider];
@@ -205,6 +246,39 @@ export function familyOfProviderModel(provider, model = "") {
   const lin = lineageOfModel(model);
   if (lin) return served.includes(lin) ? lin : "";
   return served.length === 1 ? p.family : "";
+}
+
+/**
+ * B3: the model line of a model id inside its family ("claude-opus-5-5" -> "opus", "gemini-3.8-flash" -> "flash",
+ * "deepseek/deepseek-v4-pro" -> "pro", "gpt-5.4" -> "main", "gpt-5.4-mini" -> "mini"). The id must be of `family` by
+ * lineage. "" when the family has no lines or the id names none (and the family has no defaultLine).
+ */
+export function modelLineOf(family, model) {
+  const id = canonicalFamily(family);
+  const f = id ? MODEL_FAMILIES[id] : null;
+  const m = String(model ?? "").trim().toLowerCase();
+  if (!f || !m || !Array.isArray(f.lines) || !f.lines.length || lineageOfModel(m) !== id) return "";
+  const hit = new RegExp(`(?:^|[^a-z])(${f.lines.join("|")})(?=$|[^a-z])`).exec(m);
+  if (hit) return hit[1];
+  return f.defaultLine ?? "";
+}
+
+/** B3: { lines, reviewLines, weakest, tierAArms } of a family (empty when it has none: no cross-line review). */
+export function familyLines(family) {
+  const id = canonicalFamily(family);
+  const f = id ? MODEL_FAMILIES[id] : null;
+  return { lines: [...(f?.lines ?? [])], reviewLines: [...(f?.reviewLines ?? [])], weakest: f?.weakest ?? "", tierAArms: [...(f?.tierAArms ?? [])] };
+}
+
+/** B3: the provider route a family's cross-line review runs on (its first route that is a provider id); "" when none. */
+export function crossLineProviderOf(family) {
+  return routesOfFamily(family).find((r) => PROVIDER_IDS.includes(r)) ?? "";
+}
+
+/** The family's display label ("GPT" for codex); the id itself when unknown. */
+export function familyLabel(family) {
+  const id = canonicalFamily(family);
+  return (id && MODEL_FAMILIES[id].label) || String(family ?? "");
 }
 
 /** Route families (resolveRoute order entries / cap keys) of a family or family alias; [] when unknown. */

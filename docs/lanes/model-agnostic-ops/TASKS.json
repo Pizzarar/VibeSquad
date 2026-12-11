@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T19:11:00.926Z",
+  "updatedAt": "2026-12-11T19:17:04.788Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -30,6 +30,13 @@
     {
       "id": "custom-provider-family-rows",
       "goal": "registered custom/fake providers carry a family row so their writer runs resolve (B7 fake-ACP proof depends on it)",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "b4-prompt-shrink",
+      "goal": "Shrink R6/R10/R19 prompt lines to one-line gate pointers across agent-duties.ts, server/profiles.mjs, src/profiles.ts, docs/profiles/* (parity tests r10-rule-sync, profiles); after B3 merges (agent-duties.ts)",
       "files": [],
       "doneCheck": "",
       "status": "todo"
