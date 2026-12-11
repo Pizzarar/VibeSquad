@@ -289,11 +289,11 @@ test("remote sweep: busy / unreachable keep every unit; dry run never accepts a 
         return { exitCode: 0, stdout: `${line("a", "removed")}\r\n${line("b", "kept", "dirty")}\r\ngarbage` };
       },
     });
-    assert.match(script, /\$A=1/);
+    assert.match(script, /\$vsApply=\$true/);
     assert.deepEqual(ok.results.map((r) => [r.unit, r.action, r.reason]), [["a", "removed", null], ["b", "kept", "dirty"]]);
     assert.deepEqual(readScratchRecords(root).map((r) => r.unit), ["b"]);
     assert.equal(parseRemoteScratchLines("VS-SCRATCH {bad json\nVS-SCRATCH {\"project\":1}").size, 0);
-    assert.match(buildRemoteScratchSweepScript([{ project: "P", unit: "a" }]), /\$A=0/);
+    assert.match(buildRemoteScratchSweepScript([{ project: "P", unit: "a" }]), /\$vsApply=\$false/);
     const six = Array.from({ length: 6 }, (_, i) => ({ project: "VibeSquad", unit: `bug-unit-with-a-long-name-${i}` }));
     assert.ok(remoteScriptFits(buildRemoteScratchSweepScript(six, { apply: true })), "a full batch fits the Windows command limit");
     // list: exit 75 is reported as busy, not as an empty host
@@ -397,7 +397,7 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const scripts = [];
     const runPs = async (host, script) => {
       scripts.push({ host, script });
-      const apply = /\$A=1/.test(script);
+      const apply = /\$vsApply=\$true/.test(script);
       return { exitCode: 0, stdout: `VS-SCRATCH ${JSON.stringify({ project: "repo", unit: "u-auto", action: apply ? "removed" : "would-remove", bytes: 7, capped: false })}\n` };
     };
     const agents = [{ id: "w", cwd: tmp, status: "idle" }];
@@ -414,14 +414,14 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     assert.equal(ds["mediapp/u-auto"].action, "would-remove");
     assert.ok(existsSync(local));
     assert.ok(dryLogs.some((t) => /^scratch-autosweep would-remove host=local unit=repo\/u-auto /.test(t)), dryLogs.join("\n"));
-    assert.ok(scripts.every((s) => /\$A=0/.test(s.script)));
+    assert.ok(scripts.every((s) => /\$vsApply=\$false/.test(s.script)));
     const res = await sweep.tick();
     const s = Object.fromEntries(res.scratch.map((r) => [`${r.host}/${r.unit}`, r]));
     assert.equal(res.results.find((r) => r.branch === "u-auto").action, "removed");
     assert.equal(s["local/u-auto"].action, "removed");
     assert.equal(existsSync(local), false);
     assert.equal(s["mediapp/u-auto"].action, "removed");
-    assert.ok(scripts.some((x) => x.host === "mediapp" && /\$A=1/.test(x.script)));
+    assert.ok(scripts.some((x) => x.host === "mediapp" && /\$vsApply=\$true/.test(x.script)));
     assert.ok(existsSync(untouched), "an unmerged unit's scratch is not a candidate");
     assert.equal(s["local/u-other"], undefined);
     assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-auto"));

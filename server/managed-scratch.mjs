@@ -457,41 +457,46 @@ export function defaultHoldersOf(dir, { platform = process.platform } = {}) {
 }
 
 /**
- * Git checkouts in the unit dir (the dir itself and two levels down, links never followed): any with uncommitted
- * (non build-output) changes or commits on no remote makes the dir dirty. Returns { dirty, reason } (reason dirty |
- * unpushed | unreadable).
+ * Git checkouts anywhere in the unit dir (every level, links never followed; idea-2040 fix H2): any with uncommitted
+ * (non build-output) changes, commits on no remote (branches and HEAD, so a detached HEAD counts) or a stash makes the
+ * dir dirty. Fails closed: an unreadable dir, a git error, or more than `maxDirs` dirs (the scan was cut off) is dirty too.
+ * Returns { dirty, reason } (reason dirty | unpushed | stashed | unreadable | scan-capped). Same rules as Get-VsDirt.
  */
-export function scratchDirt(dir, { git = defaultGit } = {}) {
+export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_DIRS } = {}) {
   const repos = [];
+  const stack = [dir];
   let scanned = 0;
-  const walk = (d, depth) => {
-    if (++scanned > SCRATCH_DIRT_MAX_DIRS) throw Object.assign(new Error("too many dirs"), { code: "ETOOMANY" });
+  while (stack.length) {
+    const d = stack.pop();
+    if (++scanned > maxDirs) return { dirty: true, reason: "scan-capped" };
     let ents;
     try {
       ents = readdirSync(d, { withFileTypes: true });
     } catch {
-      return;
+      return { dirty: true, reason: "unreadable" }; // L2: an unreadable subdir is not known to be clean
     }
     if (ents.some((e) => e.name === ".git")) repos.push(d);
-    if (depth >= 2) return;
-    for (const e of ents) if (e.isDirectory() && !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules" && e.name !== "target") walk(join(d, e.name), depth + 1);
-  };
-  try {
-    walk(dir, 0);
-  } catch {
-    return { dirty: true, reason: "unreadable" };
+    for (const e of ents) if (e.isDirectory() && !e.isSymbolicLink() && e.name !== ".git") stack.push(join(d, e.name));
   }
+  const lp = ["-c", "core.longpaths=true"];
   for (const r of repos) {
     const dirt = worktreeDirt(r, { git });
     if (dirt.error) return { dirty: true, reason: "unreadable" };
     if (!dirt.clean) return { dirty: true, reason: "dirty" };
-    let ahead;
+    let hasHead = false;
     try {
-      ahead = String(git(["log", "--branches", "--not", "--remotes", "--max-count=1", "--format=%H"], r) ?? "").trim();
+      hasHead = /^[0-9a-f]{40,64}$/i.test(String(git([...lp, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], r) ?? "").trim());
+    } catch {} // unborn HEAD: only the branches are checked (there are none either)
+    let ahead;
+    let stash;
+    try {
+      ahead = String(git([...lp, "log", "--branches", ...(hasHead ? ["HEAD"] : []), "--not", "--remotes", "--max-count=1", "--format=%H"], r) ?? "").trim();
+      stash = String(git([...lp, "for-each-ref", "--count=1", "--format=%(objectname)", "refs/stash"], r) ?? "").trim();
     } catch {
       return { dirty: true, reason: "unreadable" };
     }
     if (ahead) return { dirty: true, reason: "unpushed" };
+    if (stash) return { dirty: true, reason: "stashed" };
   }
   return { dirty: false, reason: null };
 }
