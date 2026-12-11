@@ -138,7 +138,8 @@ test('usa-68: buildFloor does not double count non-earliest share runs (rework u
   const single = usage(home({ 'rn-s': worker({ ts: T0, cwd: WT('unit-efi-f2'), cost: 4 }) }), merge('unit-efi-f2'));
   assert.ok(unitsOf(split)['unit-efi-f1'].reviewRounds >= 2, 'fixture is a rework unit');
   close(split.floor.loopAndAbandonedCostUsd, 0);
-  close(split.floor.reworkCostUsd, 4);
+  const R = unitsOf(split)['unit-efi-f1'].reviewRounds;
+  close(split.floor.reworkCostUsd, (4 * (R - 1)) / R); // usa-79: only the extra-round share of the one $4 implementer
   close(split.floor.reworkCostUsd, single.floor.reworkCostUsd);
   close(split.floor.loopAndAbandonedCostUsd, single.floor.loopAndAbandonedCostUsd);
   close(split.floor.cleanCostUsd, single.floor.cleanCostUsd);
