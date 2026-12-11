@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey } from "../server/disk-alarm.mjs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, mediappScript, parseMediappProbe, probeMediapp } from "../server/disk-alarm.mjs";
+import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
 const MIN = 60_000;
 // Volume labels: win32 keys a volume by drive letter; elsewhere by device id (dev:<id>), so the fixture maps C:/D: to two fake devices.
@@ -168,4 +172,161 @@ test("off win32 a volume is its device id: dev:<id>, shared by paths on one devi
   assert.equal(await defaultVolumeKey("/mnt/a/not/yet/created", "linux", probe), "dev:7");
   assert.equal(await defaultVolumeKey("/home/u", "linux", probe), "dev:1");
   assert.equal(await defaultVolumeKey("D:/x", "win32", probe), "D:");
+});
+
+test("inodes below 20% alarm with blocks healthy; re-arm needs both above 25%", async () => {
+  const p = { blocks: 80, inodes: 50 };
+  const logs = [];
+  let t = 1_000_000;
+  const alarm = createDiskAlarm({
+    platform: "linux",
+    targets: ["/tmp"],
+    volumeKey: async () => "dev:9",
+    stat: async () => ({ total: 1000 * 1024 ** 3, free: p.blocks * 10 * 1024 ** 3, inodes: 1000, inodesFree: p.inodes * 10 }),
+    now: () => t,
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  const needs = () => logs.filter((l) => l.type === "needs-you");
+  const tick = async () => { t += 10 * MIN; await alarm.tick(); };
+  await tick();
+  assert.equal(logs[0].text, "disk-free drive=dev:9 free=800.0 pct=80 inodes=50");
+  p.inodes = 5; await tick();
+  assert.equal(needs().length, 1);
+  assert.match(needs()[0].text, /^Disk low on dev:9: 800\.0 GB free \(80%\), 5% inodes\./);
+  assert.equal(logs.filter((l) => l.type === "metric").length, 2); // the inode drop alone logs a new metric
+  p.inodes = 22; await tick(); p.inodes = 19; await tick();
+  assert.equal(needs().length, 1); // not re-armed at 22
+  p.inodes = 60; await tick(); p.blocks = 10; await tick();
+  assert.equal(needs().length, 2); // re-armed, then blocks cross
+});
+
+test("a volume with no inode table (files=0) is judged on blocks only", async () => {
+  const logs = [];
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"],
+    stat: async () => ({ total: 1000, free: 500, inodes: 0, inodesFree: 0 }),
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  const [r] = await alarm.tick();
+  assert.equal(r.ipct, null);
+  assert.equal(r.raised, false);
+  assert.ok(!logs[0].text.includes("inodes"), logs[0].text);
+});
+
+const G = 1024 ** 3;
+
+test("formatTop keeps five long names within 240 chars, marks partial sizes, drops dirs only when out of room", () => {
+  const dirs = [300, 40, 12.5, 2, 0.5].map((g, i) => ({ name: `unit-${i}-${"x".repeat(60)}`, bytes: g * G, partial: i === 0 }));
+  const prefix = "Disk low on dev:66306: 1234.5 GB free (19%), 100% inodes. Biggest:";
+  const text = formatTop(prefix, dirs);
+  assert.ok(text.length <= 240, `${text.length}`);
+  for (const size of ["300G+", "40G", "13G", "2.0G", "512M"]) assert.ok(text.includes(` ${size}`), `${size}: ${text}`);
+  const short = formatTop(prefix, [{ name: "a", bytes: G }, { name: "y".repeat(80), bytes: G }]);
+  assert.ok(short.length === 240 || short.includes(` a 1.0G, ${"y".repeat(80)} 1.0G`), short);
+  assert.equal(formatTop("p".repeat(215), dirs).split(", ").length, 1);
+  assert.equal(formatTop(prefix, []), null);
+});
+
+test("the needs-you names the biggest dirs; a failing walk still alarms", async () => {
+  for (const [top, want] of [
+    [async () => [{ name: "drat-build", bytes: 300 * G }], /\(10%\)\. Biggest: drat-build 300G$/],
+    [async () => { throw new Error("EACCES"); }, /\(10%\)\. Free space or move/],
+  ]) {
+    const logs = [];
+    const alarm = createDiskAlarm({ targets: ["C:\\data"], top, stat: async () => ({ total: 1000 * G, free: 100 * G }), log: async (type, text) => logs.push({ type, text }) });
+    await alarm.tick();
+    assert.match(logs.find((l) => l.type === "needs-you").text, want);
+  }
+});
+
+test("biggestDirs ranks <project>/<unit> dirs across roots, ignoring symlinks and missing roots", async () => {
+  const base = await mkdtemp(join(tmpdir(), "vs-diskalarm-"));
+  try {
+    const put = async (rel, kb) => { await mkdir(join(base, dirname(rel)), { recursive: true }); await writeFile(join(base, rel), Buffer.alloc(kb * 1024, 1)); };
+    await put("worktrees/proj/small/a", 8);
+    await put("worktrees/proj/big/deep/b", 256);
+    await put("scratch/proj/mid/c", 64);
+    await put("outside/huge", 512);
+    await symlink(join(base, "outside"), join(base, "worktrees/proj/small/link"), "junction");
+    const roots = managedRoots({ VIBESQUAD_WORKTREES_DIR: join(base, "worktrees") });
+    const top = await biggestDirs([...roots, join(base, "nope")]);
+    assert.deepEqual(top.map((d) => [d.name, d.partial]), [["big", false], ["mid", false], ["small", false]]);
+    assert.ok(top[2].bytes < 64 * 1024, `${top[2].bytes}`);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("biggestDirs stops at its time cap and marks what it did not finish", async () => {
+  let t = 0, ops = 0;
+  const dirent = (name, dir) => ({ name, isDirectory: () => dir, isFile: () => !dir });
+  const fs = { // two projects of one endless unit each: every listing yields a file and another dir
+    readdir: async (p) => { t++; ops++; const base = p.split(/[\\/]/).at(-1); return base === "root" ? [dirent("p1", true), dirent("p2", true)] : /^p\d$/.test(base) ? [dirent(`u-${base}`, true)] : [dirent("f", false), dirent("d", true)]; },
+    lstat: async () => { t++; ops++; return { size: 1024, nlink: 1 }; },
+  };
+  const top = await biggestDirs(["root"], { capMs: 100, clock: () => t, fs });
+  assert.ok(ops < 130, `${ops}`);
+  assert.deepEqual(top.map((d) => [d.name, d.partial]).sort(), [["u-p1", true], ["u-p2", true]]);
+});
+
+test("parseMediappProbe reads the disk and dir lines; noise or no disk line is null", () => {
+  const out = `banner\r\nVSDISK|C:|${50 * G}|${1000 * G}\r\nVSDIR|${G}|0|small\r\nVSDIR|0|0|empty\r\nVSDIR|${300 * G}|1|drat build\r\n`;
+  assert.deepEqual(parseMediappProbe(out), { drive: "C:", free: 50 * G, total: 1000 * G, dirs: [{ name: "drat build", bytes: 300 * G, partial: true }, { name: "small", bytes: G, partial: false }] });
+  for (const bad of ["", "vs remote: mediapp is busy", "VSDISK|C:|0|0", null]) assert.equal(parseMediappProbe(bad), null);
+});
+
+test("probeMediapp goes through vs remote; a busy or offline host is null", async () => {
+  const calls = [];
+  const exec = (r) => async (file, args) => { calls.push(args); return r; };
+  assert.equal((await probeMediapp({ exec: exec({ ok: true, out: "VSDISK|C:|5|10" }) })).free, 5);
+  assert.deepEqual(calls[0].slice(1, 3), ["remote", "mediapp"]);
+  for (const code of [75, 255, 124]) assert.equal(await probeMediapp({ exec: exec({ ok: false, code, out: "VSDISK|C:|5|10" }) }), null);
+});
+
+test("the mediapp script fits the remote command limit", () => {
+  const wrapped = buildPsWrapper(mediappScript(), { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: makeStartMarker() });
+  const len = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(wrapped)}`.length;
+  assert.ok(len < MAX_WIN_CMD_LEN, `${len}`);
+  assert.ok(mediappScript({ want: false }).includes("if($false)"));
+});
+
+test("mediapp is probed at most every 30 min, alarms once with its dirs, and skips never alarm", async () => {
+  let t = 1_000_000, free = null;
+  const wants = [], logs = [];
+  const alarm = createDiskAlarm({
+    targets: [], now: () => t, log: async (type, text) => logs.push({ type, text }),
+    remote: async ({ want }) => {
+      wants.push(want);
+      if (free === "throw") throw new Error("ssh");
+      return free === null ? null : { drive: "C:", free: free * G, total: 1000 * G, dirs: [{ name: "drat-build", bytes: 300 * G, partial: false }] };
+    },
+  });
+  const tick = async () => { await alarm.tick(); t += 10 * MIN; };
+  for (let i = 0; i < 4; i++) await tick(); // t+0 and t+30 probe
+  assert.equal(wants.length, 2);
+  assert.equal(logs.length, 0);
+  free = "throw"; t += 30 * MIN; await tick();
+  assert.equal(logs.length, 0);
+  free = 100; t += 30 * MIN; await tick();
+  t += 30 * MIN; await tick();
+  const needs = logs.filter((l) => l.type === "needs-you");
+  assert.equal(needs.length, 1);
+  assert.equal(needs[0].text, "Disk low on mediapp C: 100.0 GB free (10%). Biggest: drat-build 300G");
+  assert.deepEqual(wants.slice(-2), [true, false]); // no walk while the episode is already raised
+});
+
+test("two volumes crossing in one tick walk the dirs once", async () => {
+  let walks = 0;
+  const logs = [];
+  const alarm = createDiskAlarm({
+    platform: "linux",
+    targets: ["/a", "/b"],
+    volumeKey: async (p) => `dev:${p}`,
+    stat: async () => ({ total: 1000 * G, free: 100 * G }),
+    top: async () => { walks++; return [{ name: "drat-build", bytes: 300 * G }]; },
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  await alarm.tick();
+  assert.equal(logs.filter((l) => l.type === "needs-you" && l.text.endsWith("Biggest: drat-build 300G")).length, 2);
+  assert.equal(walks, 1);
 });

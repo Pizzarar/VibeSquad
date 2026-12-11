@@ -37,9 +37,11 @@ test("posix: unresolvable path falls back to the path root; win32 keeps the driv
 });
 
 test("defaultTargets adds the sanctuary root off win32 only", () => {
-  const env = { VIBESQUAD_WORKTREES_DIR: "/srv/wt", LOCALAPPDATA: "" };
+  const env = { VIBESQUAD_WORKTREES_DIR: "/srv/wt", LOCALAPPDATA: "", TMPDIR: "/home/u/.cache/vibesquad-tmp" };
   const linux = defaultTargets("/repo", { platform: "linux", env });
   assert.ok(linux.some((t) => t.replaceAll("\\", "/").endsWith("/srv/wt")));
+  assert.ok(linux.includes("/home/u/.cache/vibesquad-tmp"), "the injected TMPDIR is watched");
+  assert.ok(linux.includes("/tmp"), "/tmp is watched even when TMPDIR points elsewhere");
   assert.equal(defaultTargets("/repo", { platform: "win32", env }).length, 2);
 });
 
