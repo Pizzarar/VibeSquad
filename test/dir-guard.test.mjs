@@ -52,6 +52,20 @@ test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that r
   assert.match(warn('mkdir "$TMPDIR/abc"', tmp, "rn-tt3"), /vs dir-guard/, "any other TMPDIR still warns");
 });
 
+test("a symlink inside a managed root is judged by where it points", () => {
+  for (const [i, base] of [join(home, ".cache", "vs-test-tmp"), join(root, "base", "worktrees"), join(root, "base", "scratch"), join(root, "base", "cache"), join(repo, "src")].entries()) {
+    mkdirSync(base, { recursive: true });
+    const link = join(base, "lnk");
+    symlinkSync(process.platform === "win32" ? tmp : "/tmp", link, "junction");
+    assert.equal(isManagedDir(join(link, "escaped", "deep"), { env }), false, base);
+    assert.match(call(`mkdir ${link}/escaped`, `rn-lnk${i}`), /vs dir-guard/, base);
+    rmSync(link);
+  }
+  const into = join(root, "into-scratch");
+  symlinkSync(join(root, "base", "scratch"), into, "junction");
+  assert.equal(isManagedDir(join(into, "x"), { env }), true, "a link that points into a managed root is fine");
+});
+
 test("warns once per agent, and only about unmanaged dirs", () => {
   assert.equal(call("mkdir -p newdir", "rn-a"), null);
   assert.match(call(`mkdir ${tmp}/loose`, "rn-a"), /warning only.*vs scratch create/s);
