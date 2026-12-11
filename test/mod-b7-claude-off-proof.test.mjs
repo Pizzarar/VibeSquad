@@ -183,13 +183,15 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
       const r = roleSpawnProfile("Review", { caps: [...claudeCaps, ...set.caps], writerFamilies: writers, crossLines });
       const cell = `${family} / ${set.name}`;
       if (r?.reviewWaits) {
-        // L3: the wait lists the disabled claude as "capped" (B2/B3 behaviour, predates B7; separate task).
+        // disabled-wait-reason: the disabled claude is listed apart (disabledOn), never as a "capped" family.
         // A wait names why and on whom: never a silent hang.
-        assert.equal(r.reviewWaits.kind, "capped", cell);
-        assert.ok(r.reviewWaits.waitingOn.length > 0, `${cell}: wait names what it waits on`);
+        const all = [...r.reviewWaits.waitingOn, ...(r.reviewWaits.disabledOn ?? [])];
+        assert.equal(r.reviewWaits.waitingOn.some((f) => /claude/.test(f)), false, `${cell}: disabled claude not in waitingOn`);
+        assert.equal(r.reviewWaits.kind, r.reviewWaits.waitingOn.length ? "capped" : "disabled", cell);
+        assert.ok(all.length > 0, `${cell}: wait names what it waits on`);
         assert.deepEqual(r.reviewWaits.writer, [family], cell);
         assert.equal(r.reviewWaits.waitingOn.includes("echo-acp"), false, cell);
-        matrix.push(`${cell} -> WAIT(${r.reviewWaits.waitingOn.join(",")})`);
+        matrix.push(`${cell} -> WAIT(${all.join(",")})`);
         continue;
       }
       assert.ok(r?.profile, `${cell}: neither a reviewer nor a wait (dead end)`);
@@ -248,6 +250,6 @@ test("B7 qwen/llama own-family review on the pool when the whole chain is down; 
     assert.equal(both.route.crossLine.mode, "self");
     // No line information: a reasoned wait, not a guess.
     const none = review({});
-    assert.ok(none.reviewWaits?.waitingOn.length > 0, `${family} waits with a reason`);
+    assert.ok(none.reviewWaits && [...none.reviewWaits.waitingOn, ...(none.reviewWaits.disabledOn ?? [])].length > 0, `${family} waits with a reason`);
   }
 }));
