@@ -57,6 +57,12 @@ test("R19 scratch: a loose dir is refused for the claude hook and the ACP PATH g
   for (const d of ok) { claudeAllows(`mkdir -p ${d}`); acpAllows(`mkdir -p ${d}`); }
   acpAllows("mkdir -p rel/dir");
   acpAllows("mkdir -p ."); // an existing dir creates nothing
+  // tool state dirs: XDG roots (defaults and overrides) and node_modules pass; a loose dir beside them still refuses.
+  for (const d of [".config/tool", ".cache/tool/x", ".local/share/tool", ".local/state/tool"]) acpAllows(`mkdir -p ${join(home, d)}`);
+  acpAllows(`mkdir -p ${join(repo, "pkg", "node_modules", ".cache", "x")}`);
+  const xdgEnv = { ...workerEnv, XDG_CACHE_HOME: join(root, "xdgcache") };
+  acpAllows(`mkdir -p ${join(root, "xdgcache", "tool")}`, xdgEnv);
+  acpRefuses(`mkdir -p ${join(home, ".localx", "y")}`, /outside the managed roots/);
   assert.equal(acp(`test -e ${loose2}`).status, 1);
 });
 
@@ -65,23 +71,23 @@ test("R19 scratch: leads and Buddies are not gated (workers only)", { skip: !pos
   acpAllows(`mkdir ${d}`, leadEnv);
 });
 
-test("R6 waiting: a long sleep or a poll loop is refused for the claude hook; the ACP PATH gate refuses the long sleep", { skip: !posix }, () => {
+test("R6 waiting: a long sleep or a poll loop is refused for the claude hook; the ACP PATH has no sleep gate", { skip: !posix }, () => {
   claudeRefuses("sleep 45", /R6.*limit 30s/);
   claudeRefuses("sleep 2m", /R6/);
   claudeRefuses("while ! curl -s localhost:1; do sleep 5; done", /poll loop/);
   claudeRefuses("until [ -f done ]; do sleep 10; done", /poll loop/);
   claudeRefuses("bash -c 'sleep 600'", /R6/);
-  acpRefuses("sleep 45", /R6.*limit 30s/);
-  acpRefuses("sleep 2m", /R6/);
-  acpRefuses("sleep 20 20", /R6/);
-  acpRefuses("sleep infinity", /R6/);
+  // sleep 45 / 2m would stall the suite: only prove the worker PATH has no sleep shim.
+  assert.equal(acp("command -v sleep").stdout.includes("git-shim"), false, "no sleep shim on the worker PATH");
+  claudeAllows("for i in 1 2 3; do echo $i; done; sleep 5");
+  claudeAllows("while read l; do echo $l; done < f; sleep 10");
+  claudeRefuses("for i in 1 2; do sleep 5; done; echo ok", /poll loop/);
   // short pauses and quoted text pass for both.
   for (const cmd of ["sleep 0.1", "sleep 1s", "echo 'sleep 600'", "ls # sleep 99"]) { claudeAllows(cmd); acpAllows(cmd); }
-  for (const cmd of ["sleep 29", "for i in 1 2; do sleep 1; done"]) claudeAllows(cmd); // judged, never run (a real 29s sleep would stall the suite)
+  for (const cmd of ["sleep 29", "sleep 5", "for i in 1 2; do sleep 1; done"]) claudeAllows(cmd); // judged, never run (a real 29s sleep would stall the suite)
 });
 
-test("R6 waiting: the shim is the only wait gate a lead has not got (workers only)", { skip: !posix }, () => {
-  acpAllows("sleep 0.1", leadEnv);
+test("R6 waiting: sleepSeconds parses GNU durations", () => {
   assert.equal(sleepSeconds("1h"), 3600);
   assert.equal(sleepSeconds("$N"), null);
 });

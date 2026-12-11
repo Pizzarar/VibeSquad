@@ -42,7 +42,8 @@ test("allowed: managed roots, tmpdir vs-*, inside a checkout; loose and tmp dirs
 test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that resolves under it", () => {
   const testTmp = join(home, ".cache", "vs-test-tmp");
   for (const p of [testTmp, join(testTmp, "unit", "d")]) assert.equal(isManagedDir(p, { env }), true, p);
-  assert.equal(isManagedDir(join(home, ".cache", "sb-foo"), { env }), false);
+  assert.equal(isManagedDir(join(home, ".cache", "sb-foo"), { env }), true, "XDG cache root");
+  assert.equal(isManagedDir(join(home, ".sb-foo"), { env }), false);
   const mine = join(testTmp, "u1");
   mkdirSync(mine, { recursive: true });
   const warn = (command, TMPDIR, agent) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: { ...env, TMPDIR, VS_AGENT_ID: agent } });

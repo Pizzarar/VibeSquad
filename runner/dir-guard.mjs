@@ -121,6 +121,12 @@ export function isManagedDir(target, { env = process.env } = {}) {
   if (roots.some((r) => within(at, real(r)))) return true;
   const temp = scratchRootsOf(env).map(real).find((r) => within(at, r));
   if (temp) return path.relative(temp, at).split(path.sep)[0].startsWith('vs-');
+  // Tool state dirs a build or test legitimately makes: the XDG roots (~/.config, ~/.cache, ~/.local/share|state, or their env overrides)
+  // and anything under node_modules.
+  if (at.split(path.sep).includes('node_modules')) return true;
+  const xdg = (v, dflt) => (env[v] && path.isAbsolute(env[v]) ? env[v] : path.join(home, dflt));
+  const xdgRoots = [xdg('XDG_CONFIG_HOME', '.config'), xdg('XDG_CACHE_HOME', '.cache'), xdg('XDG_DATA_HOME', '.local/share'), xdg('XDG_STATE_HOME', '.local/state')];
+  if (xdgRoots.some((r) => within(at, real(r)))) return true;
   const realHome = real(home);
   for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
     if (d !== realHome && exists(path.join(d, '.git'))) return true;

@@ -1,7 +1,8 @@
 // Model-agnostic rule gates (docs/lanes/model-agnostic-ops/SPEC.md, block B4). A team rule that only lives in the prompt is skipped
 // by providers that follow prompts loosely, so each rule here is a pure check that every provider reaches:
 //   Claude  -> the PreToolUse hook (runner/drain-hook.mjs --git-guard, workers only) calls hookRuleRefusal.
-//   any ACP -> the PATH gate (runner/git-shim/{mkdir,sleep} -> runner/cmd-guard-check.mjs) calls argvRuleRefusal.
+//   any ACP -> the PATH gate (runner/git-shim/mkdir -> runner/cmd-guard-check.mjs) calls argvRuleRefusal. R6 has no PATH gate: a
+//              `sleep` shim runs for the worker's whole process tree, so it cannot tell an agent's wait from a test's dummy child.
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
@@ -20,35 +21,38 @@ export function sleepSeconds(arg) {
   const m = /^(\d+(?:\.\d+)?|\.\d+)([smhd]?)$/.exec(t);
   return m ? Number(m[1]) * UNIT[m[2] || 's'] : null;
 }
-/** Total seconds of a sleep's operands (GNU sleep adds them); null when none parses. */
-const sleepTotal = (args) => {
-  const vals = args.filter((a) => !a.startsWith('-')).map(sleepSeconds);
-  return vals.length && vals.every((v) => v !== null) ? vals.reduce((a, b) => a + b, 0) : null;
-};
 
 export function pollRefusalText(why) {
   return `vs rule-gate R6: refused (${why}). Waiting is not done with sleep: use \`vs wait <id> --timeout <s>\` (workers) or ` +
     '`vs watch add <ids...>` and end the turn (leads/Buddies); run tests and builds in the foreground with a larger timeout.';
 }
 
-/** R6 for ONE sleep invocation (the PATH gate sees argv only): refuses a long wait. */
-export function sleepArgvRefusal(args) {
-  const total = sleepTotal(args ?? []);
-  return total !== null && total >= WAIT_SLEEP_MAX_S ? pollRefusalText(`\`sleep ${args.join(' ')}\` waits ${Number.isFinite(total) ? `${total}s` : 'forever'}, limit ${WAIT_SLEEP_MAX_S}s`) : null;
-}
-
 const STRIP = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g;
 const HEREDOC = /<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?^\s*\2\s*$/gm;
 const COMMENT = /(^|\s)#.*$/gm;
-const LOOP = /(?:^|[;&|({`]|\$\()\s*(?:while|until|for)\b/m;
+// A loop opens at a command-position while/until/for and closes at the matching `done` (command position too).
+const LOOP_TOKEN = /(?:^|[;&|({`]|\$\(|\n)\s*(while|until|for|done)(?![\w-])/g;
+/** [start,end) spans of outermost while/until/for ... done bodies; an unclosed loop runs to the end of the command. */
+function loopSpans(src) {
+  const spans = [];
+  let depth = 0;
+  let start = 0;
+  for (const m of src.matchAll(LOOP_TOKEN)) {
+    const at = m.index + m[0].length - m[1].length;
+    if (m[1] !== 'done') { if (depth++ === 0) start = at; } else if (depth > 0 && --depth === 0) spans.push([start, at]);
+  }
+  if (depth > 0) spans.push([start, src.length]);
+  return spans;
+}
 const SLEEP_CALL = /(?:^|[;&|({`\s])(?:sleep|Start-Sleep)\s+((?:-\w+\s+)?[^\s;&|)}]+)/gi;
 
 /** R6 for a whole shell command line (the Claude hook): a long sleep anywhere, or a sleep of POLL_LOOP_SLEEP_MIN_S+ in a loop. */
 export function pollCommandRefusal(command) {
   const t = String(command ?? '').replace(HEREDOC, '<<_$3\n').replace(COMMENT, '$1');
   const src = t.replace(STRIP, (s) => (/^["']/.test(s) ? ' _ ' : s)); // quoted text is data; bash -c bodies are rescanned below
-  const inLoop = LOOP.test(src);
+  const spans = loopSpans(src);
   for (const m of src.matchAll(SLEEP_CALL)) {
+    const inLoop = spans.some(([a, b]) => m.index >= a && m.index < b);
     const operand = m[1].replace(/^-\w+\s+/, ''); // Start-Sleep -Seconds 5
     const s = sleepSeconds(operand);
     if (s === null) continue;
@@ -85,10 +89,9 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
   return scratchCommandRefusal(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' }) ?? pollCommandRefusal(command);
 }
 
-/** The PATH gate's decision for one command (`mkdir` | `sleep`) and its argv. */
+/** The PATH gate's decision for one command (`mkdir`) and its argv. */
 export function argvRuleRefusal(cmd, args, opts) {
   if (cmd === 'mkdir') return mkdirArgvRefusal(args, opts);
-  if (cmd === 'sleep') return sleepArgvRefusal(args);
   return null;
 }
 
