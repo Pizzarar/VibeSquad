@@ -1,6 +1,7 @@
 // idea-2040 block A (docs/PLAN_INBOX_1211A.md): managed scratch keyed by unit, swept after the unit's branch merges.
 // Tier A: the sweep fails closed (unmerged, merged-unknown, no own commit, worktree still there, live cwd, open handle,
 // dirty/unpushed clone, .vs-keep, path escape all keep the dir), dry run by default, links never followed.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -404,7 +405,7 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const dryLogs = [];
     const logs = [];
     const dry = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now: () => NOW });
-    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, log: (t) => logs.push(t), now: () => NOW });
+    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t), now: () => NOW });
     await dry.tick();
     await sweep.tick(); // baselines
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u-auto'", "u-auto"], repo);

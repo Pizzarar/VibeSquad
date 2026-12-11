@@ -30,6 +30,7 @@ import {
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
   sweepMergedWorktrees,
+  throttledLiveCwds,
 } from "./team-worktrees.mjs";
 
 export const AUTOSWEEP_TICK_MS = 10 * 60_000;
@@ -101,8 +102,11 @@ export const AUTOSWEEP_HEAVY = {
    * With apply, holds the sweep lock for the whole call; busy -> { busy }. Returns { results: [{ repo, via, refs, ...r }] }.
    * idea-2040: with `scratchRoot`, also { scratch: { results, remote } }: managed scratch of the same merged units (records
    * whose branch a merge names or whose tip is a merged parent), judged after the worktrees under the same lock.
+   * Review rn-7d380052aabd L3: with `refreshRoster` (apply), each scratch removal re-reads the roster right before it
+   * (throttledLiveCwds over `readRoster`, the sync runner roster: the worker injects listRunnerAgentsSync); a missing reader
+   * or an unreadable roster keeps the dir (live-cwd-unknown).
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null }) {
+  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, refreshRoster = false, readRoster = null }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
@@ -146,6 +150,7 @@ export const AUTOSWEEP_HEAVY = {
           git,
           now,
           heartbeat: apply ? release.beat : null,
+          refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
           only: (rec) => scratchFilters.some((f) => f(rec)),
           dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),
         });
@@ -203,8 +208,11 @@ export function createWorktreeAutoSweep({
   runHeavy = null,
   scratchRoot = resolveManagedScratchRoot(),
   runPs = defaultRunRemotePs,
+  readRoster = null,
 } = {}) {
-  const heavy = runHeavy ?? (async (name, args) => AUTOSWEEP_HEAVY[name]({ ...args, git, discover }));
+  // In-process steps get `readRoster` (tests; null: a scratch removal on apply is kept, live-cwd-unknown); the worker
+  // path loads listRunnerAgentsSync itself (worktree-autosweep-worker.mjs).
+  const heavy = runHeavy ?? (async (name, args) => AUTOSWEEP_HEAVY[name]({ ...args, git, discover, readRoster }));
   const tips = new Map(); // `${repoRoot}|${ref}` -> last seen sha
   let repoCache = { at: -Infinity, repos: [] }; // discovery + default branch, refreshed every CACHE_TTL_MS
   const say = (text) => {
@@ -261,7 +269,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, refreshRoster: apply });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };
