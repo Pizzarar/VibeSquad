@@ -35,7 +35,7 @@ function env(fn) {
     const saved = { h: process.env.VIBESQUAD_HOME, c: process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH, p: process.env.VIBESQUAD_PROFILES_PATH };
     process.env.VIBESQUAD_HOME = vsHome;
     process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = capFile;
-    delete process.env.VIBESQUAD_PROFILES_PATH;
+    process.env.VIBESQUAD_PROFILES_PATH = profilesPath; // opt in: providers.disabled is never read from an implicit home under test
     const setDisabled = (list) => {
       const doc = JSON.parse(readFileSync(profilesPath, "utf8"));
       const providers = { ...(doc.providers ?? {}) };
@@ -118,8 +118,8 @@ test("B2: providers.disabled reads through profiles.json; claude disables the wh
   assert.equal(isProviderDisabled("claude/opus"), true);
   assert.equal(isProviderDisabled("agy-claude"), true);
   assert.equal(isProviderDisabled("antigravity-cli"), false);
-  assert.equal(isProviderOverQuota("claude", [], 95, { ignoreDiskCaps: true }).overQuota, true);
-  assert.equal(isProviderOverQuota("antigravity-cli", [], 95, { ignoreDiskCaps: true }).overQuota, false);
+  assert.equal(isProviderOverQuota("claude", [], 95, { ignoreDiskCaps: true, profilesPath: e.profilesPath }).overQuota, true);
+  assert.equal(isProviderOverQuota("antigravity-cli", [], 95, { ignoreDiskCaps: true, profilesPath: e.profilesPath }).overQuota, false);
   e.setDisabled(null);
   assert.equal(isProviderDisabled("claude"), false);
 }));

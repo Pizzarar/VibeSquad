@@ -105,7 +105,7 @@ export async function readArmCaps({ env = process.env, stakes, kind, role, softT
     const fam = normalizeProviderFamily(entry?.id);
     if (!fam || caps[fam]) continue;
     const q = isProviderOverQuota(fam, quota, undefined, { ignoreDiskCaps: true, env, stakes, kind, role, softThreshold, softThresholds });
-    if (q.overQuota) caps[fam] = { reason: q.reason, quota: true };
+    if (q.overQuota) caps[fam] = q.disabled ? { reason: q.reason, disabled: true } : { reason: q.reason, quota: true };
     else if (q.softOverQuota) caps[fam] = { reason: q.softReason, quota: true, soft: true };
   }
   return caps;

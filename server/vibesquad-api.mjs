@@ -1,4 +1,5 @@
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { PROVIDER_IDS } from "./provider-registry.mjs";
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
@@ -1701,6 +1702,8 @@ async function handleProvidersDisabled(req, res) {
     if (req.method !== "POST" && req.method !== "PUT") return sendJson(res, 405, { error: "method not allowed" });
     const body = await readCleanBody(req);
     if (!Array.isArray(body.disabled)) return sendJson(res, 400, { error: "disabled must be an array of provider ids" });
+    const wanted = new Set(body.disabled.map((x) => String(x ?? "").trim().toLowerCase()));
+    if (PROVIDER_IDS.length && PROVIDER_IDS.every((id) => wanted.has(id))) return sendJson(res, 400, { error: "cannot disable every provider: nothing would be left to route to; leave at least one enabled" });
     const saved = await withFileLock(getProfilesPath(), () => writeDisabledProviders(body.disabled));
     return sendFor(req, res, 200, { ok: true, disabled: saved });
   } catch (e) {

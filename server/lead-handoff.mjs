@@ -600,7 +600,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
       const head = ROLE_PROVIDER_CHAINS.lead.slice(0, Math.max(0, ROLE_PROVIDER_CHAINS.lead.indexOf(landed)));
       const why = head
         .map((f) => {
-          const q = isProviderOverQuota(f, usageList, undefined, { ignoreDiskCaps: true, role: "lead" });
+          const q = isProviderOverQuota(f, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath });
           return q.reason || (q.softOverQuota ? `${q.softReason} -> ${landed}` : null);
         })
         .filter(Boolean);

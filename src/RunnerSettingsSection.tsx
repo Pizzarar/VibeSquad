@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Field } from "./TeamActions";
 import { listAvailableProviders, loadOfferedModels, type OfferedModels, loadRunnerSettings, saveRunnerSettings, loadRunnerUsage, loadDisabledProviders, saveDisabledProviders, type RunnerProviderSettings, type RunnerUsage } from "./paseoProviders";
 import { sortProviders, providerState, type CatalogProvider } from "./paseoProvidersLogic";
@@ -46,10 +46,16 @@ export function RunnerSettingsSection() {
   useEffect(() => {
     void loadDisabledProviders().then(setDisabled).catch(() => {});
   }, []);
+  const disabledRef = useRef<string[]>([]);
+  disabledRef.current = disabled;
   const toggleDisabled = async (id: string, off: boolean) => {
     setErr("");
+    // Compute from the latest list (a ref, updated at once), not the render's closure: two quick toggles must both stick.
+    const next = off ? [...new Set([...disabledRef.current, id])] : disabledRef.current.filter((x) => x !== id);
+    disabledRef.current = next;
+    setDisabled(next);
     try {
-      setDisabled(await saveDisabledProviders(off ? [...new Set([...disabled, id])] : disabled.filter((x) => x !== id)));
+      setDisabled(await saveDisabledProviders(next));
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
