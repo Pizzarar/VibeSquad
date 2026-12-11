@@ -11,7 +11,7 @@ skipped by loosely-following ACP providers (opencode, agy, codex). A rule that m
 | Claude PreToolUse hook (workers) | claude only | `runner/drain-hook.mjs --git-guard`, installed by `runner/adapters/claude.mjs` |
 | Worker PATH shim dir | every provider, any shell the agent spawns (not an absolute `/bin/x`, not a rewritten PATH) | `runner/git-shim/{git,mkdir}`, put first on PATH by `applyGitShim` (`runner/git-guard.mjs`) from `runner/runner.mjs agentEnv` |
 | ACP `$SHELL` gate (acp-mid-turn-drain-gate) | ACP agents (opencode, codex?, custom; NOT agy, see next row) whose provider runs tool commands as `$SHELL -c <cmd>`; only the agent's own top-level command (`VS_SHELL_GATE=1` passes every descendant through) | `runner/shell-shim/bash` -> `runner/shell-gate-check.mjs` -> `shellCommandRefusal`; set by `applyShellGate` (`runner/shell-gate.mjs`) from `runner/adapters/acp.mjs` start (workers, plus every role when the runner has a drain file). Not on PATH; `agentEnv` strips an inherited one |
-| agy PreToolUse hook (acp-shell-gate-agy-verify) | agy only: its `run_command` types into a PTY terminal and never runs `$SHELL -c` (live 12-11, agy 1.5.29: `gate= shell0=bash`, `sleep 45` ran) | `runner/agy-gate/.agents/hooks.json` (matcher `run_command`) -> `runner/agy-hook.mjs` `agyHookDecision` -> `acpGateRefusal` (`runner/rule-gates.mjs`, the shell gate's own env reader: `VS_SHELL_GATE_DRAIN`, `VS_ROLE`). The ACP adapter adds `--add-dir runner/agy-gate` (`agyGateArgs`) exactly when it installs the `$SHELL` gate. Deny = `{"decision":"deny","reason"}`; pass = `{"decision":"ask"}` (agy reads `{}` as deny, live); fail open on a crash |
+| agy PreToolUse hook (acp-shell-gate-agy-verify, agy-gate-gaps) | agy only, POSIX only (win32: `agyGateArgs` adds nothing, the hook command is `sh`; agy is ungated there): its `run_command` types into a PTY terminal and never runs `$SHELL -c` (live 12-11, agy 1.5.29: `gate= shell0=bash`, `sleep 45` ran) | `runner/agy-gate/.agents/hooks.json` (one group per matcher: `run_command`, `manage_task`, `send_command_input`, `shell_exec`) -> `runner/agy-hook.mjs` `agyHookDecision` (`agyCommandText`: `CommandLine`; `manage_task` `Action: send_input` `Input`; `send_command_input` `Input`; `shell_exec` `Command`) -> `acpGateRefusal` (`runner/rule-gates.mjs`, the shell gate's own env reader: `VS_SHELL_GATE_DRAIN`, `VS_ROLE`). The ACP adapter adds `--add-dir runner/agy-gate` (`agyGateArgs`) exactly when it installs the `$SHELL` gate. Deny = `{"decision":"deny","reason"}`. Pass (`agyPassOutput`): `run_command` prints `{"decision":"ask"}` (agy asks for every run_command anyway: no extra round trip, live S2/S3); task tools print nothing (agy fails open = no hook; `ask` would add a permission request, live S1 vs S2/S4). `{}` is a deny (live); a crash or missing node (exit 127) prints nothing and fails open (live S3) |
 | The guarded script/CLI/server refuses by itself | every provider, no bypass short of editing the tool | `cli/vs.mjs` (role checks), `server/release.mjs`, `scripts/sign-windows.mjs`, `.githooks/*` + `server/push-guard.mjs` |
 
 New in B4: the shared pure checks in `runner/rule-gates.mjs` (called by the hook AND by the shims through
@@ -33,7 +33,7 @@ New in B4: the shared pure checks in `runner/rule-gates.mjs` (called by the hook
 | R4 large files: grep first, offset/limit | advice | provider tool layer (Claude Read already caps) |
 | **R6 waiting: no sleep/poll loops** | **gate (B4)** | Claude: `hookRuleRefusal` -> `pollCommandRefusal` (`runner/rule-gates.mjs`): `sleep >= 30s` anywhere, or `sleep >= 3s` inside while/until/for. Hook-only (Claude); loops are scoped to the `while/until/for ... done` body. There is deliberately NO PATH `sleep` shim: it runs for the worker's whole process tree, so it cannot tell an agent's wait from a test's dummy child (it broke proc-groups, git-spawn, worktree-sweep and win-git-runner tests, Review-Opus rn-2e3652ef40f4). ACP (acp-mid-turn-drain-gate): the `$SHELL` gate runs the same `pollCommandRefusal` (via `shellCommandRefusal`) on the command an ACP worker hands its shell, depth 0 only, so a test's `sleep 45` child passes (`test/acp-shell-gate.test.mjs`). ACP gaps: see Workarounds |
 | R6 leads/Buddies wait with `vs watch add` | enforceable | the shim and hook are worker-only; extend to leads = put the shim dir on lead PATH too (Overlord wake loops are legitimate; needs the owner's call) |
-| R6 workers: no background shell / Monitor then end turn | **gate (partial)** | Runner `_drainRefusesHold` + turn-end park hold; Claude `drain-hook.mjs` refuses `run_in_background` during a drain only. ACP mid-turn (acp-mid-turn-drain-gate): the `$SHELL` gate refuses a command that backgrounds itself (`&`, nohup, setsid, disown: `selfBackgrounds`) while `drain.json` is active (`activeDrain`, the hook's own read), every role. A provider-native async run (agy `WaitMsBeforeAsync`) is still turn-end only: see Workarounds |
+| R6 workers: no background shell / Monitor then end turn | **gate (partial)** | Runner `_drainRefusesHold` + turn-end park hold; Claude `drain-hook.mjs` refuses `run_in_background` during a drain only. ACP mid-turn (acp-mid-turn-drain-gate): the `$SHELL` gate refuses a command that backgrounds itself (`&`, nohup, setsid, disown: `selfBackgrounds`) while `drain.json` is active (`activeDrain`, the hook's own read), every role; agy gets the same check through its PreToolUse hook (live S1, agy-gate-gaps), win32 excepted. A provider-native async run (agy `WaitMsBeforeAsync`) is still turn-end only: see Workarounds |
 | R8 worktrees via `vs worktree create`, `@lane` handles | **gate (partial)** | `server/team-worktrees.mjs` sanctuary; loose dirs refused by R19 gate. `git worktree add` by hand in a sibling folder: enforceable by judging `git worktree add <path>` in `runner/git-guard.mjs` (out of scope: "no new git gate") |
 | R9 owner shorthand decoding, queue split | advice | |
 | **R10 releases: only the Release Desk** | **gate (B4)** | `server/release-gate.mjs` `releaseRefusal`, called first in `server/release.mjs` and `scripts/sign-windows.mjs` (not `--check`): any agent (`VS_AGENT_ID` set, every provider) outside lane `release-desk` exits 3. Tag/publish by raw `git tag`/`gh release`: `server/push-guard.mjs` tag guard + `test/release-tag-guard.test.mjs` cover tags; `gh release create` is not gated (enforceable: PATH shim for `gh`) |
@@ -76,14 +76,30 @@ Prompt lines: see "Open" (the shrink to a one-line pointer waits on B1, which ow
   - `acp-shell-gate-agy-verify` (done): the live probe showed the miss (`echo gate=$VS_SHELL_GATE shell0=$0; sleep 45` -> `gate= shell0=bash`,
     45s, CRLF output: a PTY terminal). agy is now gated by its native PreToolUse hook (row "agy PreToolUse hook" above), verified live: a
     worker's `sleep 45` -> `tool call denied by pre-tool hook: vs rule-gate R6: refused ...`, `echo` still runs through agy's permission
-    request. The drain/bg refusal is unit-tested only (`test/agy-hook.test.mjs`). Not gated: `send_command_input` (stdin typed into an
-    already-running command) and the `shell_exec` step type (not seen in ACP sessions).
+    request.
+  - `agy-gate-gaps` (done, live on agy-claude, claude-sonnet-5-5-low, 4 short sessions S1-S4 12-11):
+    - Drain veto live (S1, worker, drain.json open): `sleep 5 &` and `nohup sleep 3 > /dev/null 2>&1 &` -> `tool call denied by pre-tool
+      hook: VibeSquad is draining for a runtime restart (...): this command backgrounds itself ...`.
+    - Input typed into a running command: agy 1.5.29 exposes it as `manage_task {Action: "send_input", Input, TaskId}` (live hook
+      payload S1; actions list/kill/status/send_input), not `send_command_input`. Now gated (S4: `bash` sent to the background, then
+      send_input `sleep 45` -> `input sent to a running command (manage_task): vs rule-gate R6: refused`, `sleep 3 &` during a drain ->
+      the detach refusal, `echo fed-ok` / status / kill pass with no permission request). `send_command_input` {Input} and `shell_exec`
+      {Command} (step types in the binary, never offered to the model in an ACP session) are matched defensively, unverified live.
+    - L1: agy sends `session/request_permission` for every `run_command` with no hook at all (S2 baseline: 2 commands, 2 requests), and
+      `allow` / `ask` / empty / exit 127 all still asked once (S3), so `ask` on run_command costs nothing. On `manage_task` an `ask` adds a
+      request the baseline never sends (S1 vs S2), so the task tools pass with no output (S4: 1 request, for the run_command only).
+    - L2: missing node -> the hook command exits 127 with no stdout; agy fails open (S3: `echo probe-127` ran, no hook text reached the
+      model). Unit test: `test/agy-hook.test.mjs` L2.
   - `acp-shell-gate-codex`: codex(-acp) is not installed here, so its shell launch is unverified; codex is believed to take the user
     shell from the passwd entry (or run `bash -lc` from PATH), not `$SHELL`, which would skip this gate. Verify on the first codex login.
   - Provider-native async/background flags (agy `WaitMsBeforeAsync`, `Blocking:false`) look like a plain foreground command to the
-    shell: drain veto stays turn-end only for those (`_drainRefusesHold`).
+    shell: drain veto stays turn-end only for those (`_drainRefusesHold`). agy: the PreToolUse payload does carry `WaitMsBeforeAsync`
+    (live: `{"CommandLine":"cat","WaitMsBeforeAsync":500}`), but every run_command goes to the background once it outlives that wait
+    (schema: max 10000 ms; S1: `cat` -> `running as a background task with task id ...`), and whether it will is unknown before it
+    runs. Refusing on the flag would refuse every agy command during a drain, so this stays turn-end only (agy-gate-gaps).
   - An agent command that exports `VS_SHELL_GATE=1` into a provider that captures its env, or that runs `/bin/bash -c` itself, skips the
-    gate (accident guard, not a sandbox). win32: no gate (POSIX sh shim, same as `runner/git-shim`).
+    gate (accident guard, not a sandbox). win32: no gate (POSIX sh shim, same as `runner/git-shim`), and agy is ungated on win32 too
+    (`agyGateArgs` skips `--add-dir` there; the hook command is POSIX sh; agy runs hooks with `cmd /c` on Windows).
 - Gaps that stay: absolute paths (`/bin/mkdir`), rewritten PATH, provider-native file tools (the same limits as the git shim; accident guard, not a sandbox). win32 has no shims (POSIX sh).
 
 ## Open
