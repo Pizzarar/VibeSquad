@@ -3881,10 +3881,7 @@ async function commandScratch(flags) {
     if (!key) throw new Error("vs scratch create: could not work out the project; pass --project <p>");
     const repoRoot = scratchRepoRootForCli(key.project, cwdRepoRoot);
     let branch = flags.branch ? String(flags.branch).trim() : "";
-    if (!branch && fromCwd && fromCwd.unit === key.unit) {
-      const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
-      if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") branch = b.stdout.trim();
-    }
+    if (!branch) branch = scratchBranchFromCwd({ cwd, cwdIsRepo, fromCwd, key }) || "";
     const base = { root, project: key.project, unit: key.unit, branch: branch || key.unit, repoRoot, agentId: process.env.VS_AGENT_ID || null };
     if (!repoRoot) process.stderr.write(`Warning: no repo named ${key.project} found (cwd or worktree sanctuary); the scratch is recorded without one and the sweep keeps it.\n`);
     const res = isLocal ? createLocalScratch(base) : await createRemoteScratch({ ...base, host });
@@ -3913,6 +3910,18 @@ function scratchRepoRootForCli(project, cwdRepoRoot) {
   return scratchRepoRootFor({ project, cwdRepoRoot, sanctuaryRepos });
 }
 
+/**
+ * The branch a scratch record takes from the cwd: only when the cwd is that same unit's worktree, i.e. both the project
+ * and the unit match (review rn-7d380052aabd L1: unit alone let project A's u1 move project B's u1 record onto A's branch).
+ * Else null, and the caller uses --branch / the unit name / the existing record.
+ */
+function scratchBranchFromCwd({ cwd, cwdIsRepo, fromCwd, key }) {
+  if (!cwdIsRepo || !fromCwd || !key || fromCwd.unit !== key.unit || fromCwd.project !== key.project) return null;
+  const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
+  const out = b.status === 0 ? b.stdout.trim() : "";
+  return out && out !== "HEAD" ? out : null;
+}
+
 function remoteScratchKey(opts) {
   if (!opts.scratch || opts.gui || opts.status) return null;
   const cwd = process.cwd();
@@ -3930,15 +3939,9 @@ function remoteScratchKey(opts) {
     return null;
   }
   const repoRoot = scratchRepoRootForCli(key.project, cwdRepoRoot);
-  let branch = key.unit;
-  let branchKnown = false; // read from the unit's own worktree, not the unit-name fallback
-  if (fromCwd && fromCwd.unit === key.unit && cwdIsRepo) {
-    const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
-    if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") {
-      branch = b.stdout.trim();
-      branchKnown = true;
-    }
-  }
+  const cwdBranch = scratchBranchFromCwd({ cwd, cwdIsRepo, fromCwd, key });
+  const branch = cwdBranch || key.unit;
+  const branchKnown = Boolean(cwdBranch); // read from the unit's own worktree, not the unit-name fallback
   try {
     const host = String(opts.host).trim().toLowerCase();
     // H4: a unit now on another branch moves its record to that branch (the sweep judges the branch in use).

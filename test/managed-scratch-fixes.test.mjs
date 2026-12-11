@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { SCRATCH_DIRT_SHALLOW_DIRS, scratchDirt, scratchRepoRootFor } from "../server/managed-scratch.mjs";
 
@@ -283,4 +283,24 @@ test("L3 createRemoteScratch: a case-only clash is refused before the remote dir
     };
     await assert.rejects(createRemoteScratch({ root, host: "mediapp", project: "proj", unit: "unit-a", branch: "unit-a", repoRoot: tmp, runPs }), /differs only in case/);
     assert.equal(calls, 0, "no remote call");
+  }));
+
+// Review rn-7d380052aabd (re-review of 9c35ef16), new Lows. Same rule: when unsure, keep the dir.
+test("review L1 cli: the cwd's branch goes to a scratch record only when the cwd is that project's unit, not another project's same-named unit", () =>
+  withTmp((tmp) => {
+    const vs = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const repoA = join(tmp, "repoA");
+    initRepo(repoA);
+    const wt = join(tmp, "sanct", "repoA", "u1");
+    git(["worktree", "add", "-q", "-b", "feat-x", wt], repoA);
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: join(tmp, "sanct"), VIBESQUAD_SCRATCH_DIR: join(tmp, "scratch") };
+    const run = (args) => JSON.parse(execFileSync(process.execPath, [vs, ...args], { cwd: wt, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 }));
+    // From repoA's u1 (on feat-x), a record for repoB's u1 must not take feat-x: it keeps the unit-name branch.
+    const other = run(["scratch", "create", "--project", "repoB", "--json"]);
+    assert.deepEqual([other.project, other.unit, other.branch], ["repoB", "u1", "u1"]);
+    const otherU = run(["scratch", "create", "u1", "--project", "repoB", "--json"]);
+    assert.deepEqual([otherU.project, otherU.unit, otherU.branch], ["repoB", "u1", "u1"]);
+    // The cwd's own project and unit still take the branch in use.
+    const own = run(["scratch", "create", "--json"]);
+    assert.deepEqual([own.project, own.unit, own.branch], ["repoA", "u1", "feat-x"]);
   }));
