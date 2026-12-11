@@ -15,6 +15,7 @@ import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
+import { buildCacheEnv } from '../server/build-caches.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -86,7 +87,7 @@ export function validateCreate({ model, cwd, meta = {} }) {
 // so every agent id/team/lane/role is overwritten from its own meta. The per-agent token (X1a) is set from the runner's
 // memory only, and an inherited one (the runner was started from an agent's shell) is always dropped first: a child
 // never carries another agent's token. Workers also get the provider-neutral git gate on PATH (idea-888).
-export function agentEnv(id, meta = {}, base = process.env, { token } = {}) {
+export function agentEnv(id, meta = {}, base = process.env, { token, cwd } = {}) {
   const env = { ...base, VS_AGENT_ID: id, PASEO_AGENT_ID: id };
   delete env.VS_AGENT_TOKEN;
   delete env.VS_PLUGIN_LOG; // a polluted parent must not make an agent's own plugin log to stderr
@@ -95,6 +96,8 @@ export function agentEnv(id, meta = {}, base = process.env, { token } = {}) {
     if (v !== undefined && v !== null && v !== '') env[k] = String(v);
     else delete env[k];
   }
+  // idea-2040 C: shared per-project build caches (server/build-caches.mjs).
+  if (cwd) Object.assign(env, buildCacheEnv(env, { cwd }));
   // idea-888: a worker gets the git shim first on PATH, whatever its provider (runner/git-guard.mjs applyGitShim).
   return applyGitShim(env, { worker: isWorkerAgent(meta, env) });
 }
@@ -1021,7 +1024,7 @@ export class Runner {
     };
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { token: this.tokenFor(id) }), model, cwd, meta, systemPrompt, emit, resume, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { token: this.tokenFor(id), cwd }), model, cwd, meta, systemPrompt, emit, resume, history: () => this._primer(id),
         onExit: (info) => {
           if (entry.parked) return; // stopped on purpose; the log already says parked
           entry.status = 'exited';

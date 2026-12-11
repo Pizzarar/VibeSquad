@@ -14,9 +14,10 @@ import path from "node:path";
 import { redactCmdSecrets } from "../runner/health-diag.mjs";
 import { ensureTestLockDir, legacyTestLockDir, testLockDir } from "./fifo-queue.mjs";
 import * as slotPool from "./slot-pool.mjs";
+import { projectOfCwd } from "../server/build-caches.mjs";
 
 export const REMOTE_USAGE =
-  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch [--unit <u>] [--project <p>]] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
+  "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch [--unit <u>] [--project <p>]] [--build-clone [--project <p>]] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
   "       vs remote <host> --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]";
 
 export const DEFAULT_HOSTS = Object.freeze({
@@ -274,6 +275,8 @@ export function parseRemoteArgs(argv) {
       out.scratchUnit = scratchNameOf(takeVal(), "unit");
     } else if (key === "project") {
       out.scratchProject = scratchNameOf(takeVal(), "project");
+    } else if (key === "build-clone" && !hasInlineVal) {
+      out.buildClone = true;
     } else if (key === "status" && !hasInlineVal) {
       out.status = true;
     } else if (key === "gui" && !hasInlineVal) {
@@ -327,7 +330,9 @@ export function parseRemoteArgs(argv) {
     throw new Error(`missing <host>. ${REMOTE_USAGE}`);
   }
   const rest = argv.slice(i);
-  if ((out.scratchUnit || out.scratchProject) && !out.scratch) throw new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`);
+  if (out.buildClone && (out.scratch || out.gui)) throw new Error(`--build-clone cannot be combined with --scratch or --gui. ${REMOTE_USAGE}`);
+  if (out.scratchUnit && !out.scratch) throw new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`);
+  if (out.scratchProject && !out.scratch && !out.buildClone) throw new Error(`--unit and --project need --scratch. ${REMOTE_USAGE}`);
   if (out.gui) {
     if (out.status) throw new Error(`--gui cannot be combined with --status. ${REMOTE_USAGE}`);
     if (out.modeExplicit || out.scratch) throw new Error(`--gui runs a program in the owner's session; --ps, --sh and --scratch do not apply. ${REMOTE_USAGE}`);
@@ -399,6 +404,23 @@ function psScratchLines(agentId, scratchKey) {
   ];
 }
 
+/**
+ * idea-2040 C: the one clone per project on a remote host, with its cargo target next to it
+ * (%USERPROFILE%\\vs-cache\\<project>\\{clone,cargo-target}). The target is only shared together with the clone (cargo's
+ * mtime freshness is unsafe across two checkouts); the per-host slot lock serialises calls, so check out the ref and
+ * build in ONE call. The pnpm store stays the host's single default one.
+ */
+function psBuildCloneLines(project) {
+  const p = scratchNameOf(project, "project");
+  return [
+    `$__vsCache = Join-Path (Join-Path $env:USERPROFILE 'vs-cache') '${p}'`,
+    "$env:VS_BUILD_CLONE = Join-Path $__vsCache 'clone'",
+    "$env:CARGO_TARGET_DIR = Join-Path $__vsCache 'cargo-target'",
+    "New-Item -ItemType Directory -Force -Path $env:VS_BUILD_CLONE | Out-Null",
+    "Set-Location -LiteralPath $env:VS_BUILD_CLONE",
+  ];
+}
+
 /** Generates a unique per-invocation start marker emitted by the remote wrapper before running user code. */
 export function makeStartMarker() {
   return `__VS_REMOTE_START_${randomBytes(8).toString("hex")}__`;
@@ -435,7 +457,7 @@ export function stripStartMarker(stderr, marker) {
  * the per-call wrapper stays compact.
  * `exit N` inside `try` still executes `finally` and propagates exit code N.
  */
-export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null, startMarker = null, scratchKey = null } = {}) {
+export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = null, startMarker = null, scratchKey = null, buildProject = null } = {}) {
   const safePidFile = String(pidFileName || `vs-remote-${randomBytes(8).toString("hex")}.pid`).replace(/[^A-Za-z0-9._-]/g, "");
   const safeMarker = sanitizeMarker(startMarker);
   const lines = [
@@ -451,6 +473,7 @@ export function buildPsWrapper(cmd, { pidFileName, scratch = false, agentId = nu
       "Set-Location -LiteralPath $__vsScratchDir",
     );
   }
+  if (buildProject) lines.push(...psBuildCloneLines(buildProject));
   lines.push(
     "try {",
     String(cmd ?? ""),
@@ -562,11 +585,15 @@ function recordScratchPruneStamp(stampPath, nowMs = Date.now()) {
 }
 
 /** Builds the raw shell command for --sh mode (adding start marker and optional mkdir/cd when --scratch is set). */
-export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null, scratchKey = null } = {}) {
+export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null, scratchKey = null, buildProject = null } = {}) {
   const raw = String(cmd ?? "");
   const safeMarker = sanitizeMarker(startMarker);
   let body = raw;
-  if (scratch && scratchKey) {
+  if (buildProject) {
+    const cache = `%USERPROFILE%\\vs-cache\\${scratchNameOf(buildProject, "project")}`;
+    const clone = `${cache}\\clone`;
+    body = `(if not exist "${clone}" mkdir "${clone}") & set "VS_BUILD_CLONE=${clone}" & set "CARGO_TARGET_DIR=${cache}\\cargo-target" & cd /d "${clone}" && ${raw}`;
+  } else if (scratch && scratchKey) {
     const proj = `%USERPROFILE%\\vs-scratch\\${scratchNameOf(scratchKey.project, "project")}`;
     const dir = `${proj}\\${scratchNameOf(scratchKey.unit, "unit")}`;
     const mark = `${proj}\\${SCRATCH_MANAGED_MARKER}`;
@@ -961,13 +988,19 @@ export async function runRemote(
   const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
   const cmdHead = maskedCmdHead(opts.cmd, 80);
 
+  const buildProject = opts.buildClone ? (opts.scratchProject ?? projectOfCwd(process.cwd(), env)) : null;
+  if (opts.buildClone && !buildProject) {
+    stderr.write("vs remote: --build-clone needs --project <p> outside a git repo\n");
+    return 2;
+  }
+
   // Build remote command early and enforce Windows cmd.exe length limit (with margin for sshd's `cmd.exe /c `).
   const pidFileName = mode === "ps" ? `vs-remote-${randomBytes(8).toString("hex")}.pid` : null;
   const startMarker = makeStartMarker();
   const remoteCmd =
     mode === "ps"
-      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId, startMarker, scratchKey: opts.scratchKey ?? null }))}`
-      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId, startMarker, scratchKey: opts.scratchKey ?? null });
+      ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(opts.cmd, { pidFileName, scratch: Boolean(opts.scratch), agentId, startMarker, scratchKey: opts.scratchKey ?? null, buildProject }))}`
+      : buildShCommand(opts.cmd, { scratch: Boolean(opts.scratch), agentId, startMarker, scratchKey: opts.scratchKey ?? null, buildProject });
 
   if (remoteCmd.length > MAX_WIN_CMD_LEN) {
     const kind = mode === "ps" ? "encoded PowerShell command" : "remote command";
