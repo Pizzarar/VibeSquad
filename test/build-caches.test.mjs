@@ -95,6 +95,15 @@ test("vs remote --build-clone --ref: required, validated, checked out before the
   assert.throws(() => buildShCommand("x", { buildProject: "drat" }), /refused --ref/);
 });
 
+test("vs remote --build-clone --sh: refuses a folder with no .git before any git command, and never creates it", () => {
+  const sh = buildShCommand("cargo build", { buildProject: "drat", buildRef: "main" });
+  const clone = "%USERPROFILE%\\vs-cache\\drat\\clone";
+  const check = `(if not exist "${clone}\\.git" (echo vs remote: no git clone at "${clone}"; clone it there once with a plain vs remote call 1>&2 & exit 2))`;
+  assert.ok(sh.startsWith(check), sh);
+  assert.ok(sh.indexOf("git fetch") > check.length, sh);
+  assert.ok(!sh.includes("mkdir"), sh);
+});
+
 test("vs remote --build-clone is refused, before any ssh, when the host's slot pool is above 1", async () => {
   const run = async (extra) => {
     let err = "";

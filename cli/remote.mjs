@@ -622,7 +622,9 @@ export function buildShCommand(cmd, { scratch = false, agentId = null, startMark
   if (buildProject) {
     const cache = `%USERPROFILE%\\vs-cache\\${scratchNameOf(buildProject, "project")}`;
     const clone = `${cache}\\clone`;
-    body = `(if not exist "${clone}" mkdir "${clone}") & set "VS_BUILD_CLONE=${clone}" & set "CARGO_TARGET_DIR=${cache}\\cargo-target" & cd /d "${clone}" && git fetch --quiet --prune origin && git checkout --quiet --force --detach ${buildCheckoutTarget(buildRef)} || exit 1 & ${raw}`;
+    // The .git check comes before any git command: without it git would find a parent folder's repo and force-checkout that.
+    const needsClone = `(if not exist "${clone}\\.git" (echo vs remote: no git clone at "${clone}"; clone it there once with a plain vs remote call 1>&2 & exit 2))`;
+    body = `${needsClone} & set "VS_BUILD_CLONE=${clone}" & set "CARGO_TARGET_DIR=${cache}\\cargo-target" & cd /d "${clone}" && git fetch --quiet --prune origin && git checkout --quiet --force --detach ${buildCheckoutTarget(buildRef)} || exit 1 & ${raw}`;
   } else if (scratch && scratchKey) {
     const proj = `%USERPROFILE%\\vs-scratch\\${scratchNameOf(scratchKey.project, "project")}`;
     const dir = `${proj}\\${scratchNameOf(scratchKey.unit, "unit")}`;
