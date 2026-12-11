@@ -63,7 +63,7 @@ import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles } f
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
-import { quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
+import { capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
 import { staleWarning } from "../server/stale-runtime.mjs";
 import { linkNodeModules } from "../server/runtime-dir.mjs";
@@ -3391,8 +3391,15 @@ function commandCap(flags) {
     // idea-1713/1660: live quota-window caps are not manual caps; list them separately and read-only.
     let quota = [];
     try { quota = quotaWindowCaps(liveQuotaUsage()); } catch { quota = []; }
+    // cap-alias-pools: the other keys each cap also stops (registry cap kin: qwen <-> opencode-qwen, deepseek <-> opencode).
+    const sameCap = {};
+    for (const key of Object.keys(doc.capped)) {
+      const fam = normalizeProviderFamily(key);
+      const kin = capKin(fam).filter((k) => k !== fam);
+      if (kin.length) sameCap[key] = kin;
+    }
     if (flags.json) {
-      process.stdout.write(JSON.stringify({ ...doc, quota }, null, 2) + "\n");
+      process.stdout.write(JSON.stringify({ ...doc, quota, sameCap }, null, 2) + "\n");
       return 0;
     }
     const entries = Object.entries(doc.capped);
@@ -3401,7 +3408,8 @@ function commandCap(flags) {
       return 0;
     }
     for (const [provider, info] of entries) {
-      process.stdout.write(`${provider}: ${info?.reason ?? ""} (${info?.updatedAt ?? ""})\n`);
+      const kin = sameCap[provider] ? ` [same cap as ${sameCap[provider].join(", ")}]` : "";
+      process.stdout.write(`${provider}: ${info?.reason ?? ""} (${info?.updatedAt ?? ""})${kin}\n`);
     }
     for (const q of quota) {
       process.stdout.write(`${q.family}: quota cap, ${q.summary} [quota, read-only; lifts at reset, not clearable]\n`);
