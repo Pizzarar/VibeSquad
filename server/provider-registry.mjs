@@ -218,8 +218,9 @@ export const ROUTE_POOLS = deepFreeze({
   [AGY_CLAUDE_FAMILY]: { runner: "antigravity-cli", family: "claude", direct: "claude", keys: ["antigravity-cli/claude-gpt"] },
   // B6: Qwen / Llama on the opencode runner. Tier-ladder slots (mid hosted, cheap local) and cap keys of their own. No role
   // chain walks them (no live spend until the plan's Open item is answered): a spawn reaches them only by a pin.
-  [OPENCODE_QWEN_POOL]: { runner: "opencode", family: "qwen", keys: [] },
-  [OPENCODE_LLAMA_POOL]: { runner: "opencode", family: "llama", keys: [] },
+  // lineageStrict: a GPT / Claude / ... id named on the pool is not a Qwen / Llama run (familyOfProviderModel fails closed).
+  [OPENCODE_QWEN_POOL]: { runner: "opencode", family: "qwen", keys: [], lineageStrict: true },
+  [OPENCODE_LLAMA_POOL]: { runner: "opencode", family: "llama", keys: [], lineageStrict: true },
 });
 
 // Role failover chains (R1, docs/PLAN_PER_ROLES_LADDER_1125.md): role key -> provider families in hop order, the most
@@ -393,14 +394,20 @@ export function servedFamilies(providerOrPool) {
 
 /**
  * Model family of a run on a registry provider (or route pool): a bare provider = its own family; a model whose lineage
- * the provider serves = that family; a model of a lineage the provider has no row for = "" (agy's GPT pool); an unknown
- * model id = the provider's family when it serves one family only, else "". "" for an unknown provider.
+ * the provider serves = that family; a model of a lineage the provider has no row for = "" (a GPT id on opencode); an unknown
+ * model id = the provider's family when it serves one family only, else "". "" for an unknown provider. A route pool = its
+ * family (B6: a lineageStrict pool running a model of another known lineage = "").
  * B3: "" = unknown, never "some other family": review-writer.mjs writerFamiliesOfRun fails closed on a writer run with ""
  * (its lineage, else every family its provider serves, and no cross-line grant), and a Review landing on "" is refused.
  */
 export function familyOfProviderModel(provider, model = "") {
   const pool = ROUTE_POOLS[provider];
-  if (pool) return pool.family;
+  if (pool) {
+    // B6: a lineage-strict pool (opencode-qwen / opencode-llama) running a model of another known lineage is unknown
+    // (fails closed), never the pool's family. agy-claude keeps its pre-B6 answer (its family, whatever the model).
+    const lin = pool.lineageStrict ? lineageOfModel(model) : "";
+    return lin && lin !== pool.family ? "" : pool.family;
+  }
   const p = PROVIDERS[provider];
   if (!p) return customFamilyOfModel(provider, model);
   if (!String(model ?? "").trim()) return p.family;

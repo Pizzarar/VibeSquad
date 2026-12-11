@@ -38,7 +38,7 @@ test("review family = model lineage, not the CLI (Decided)", () => {
   assert.equal(reviewFamilyOf("agy-claude"), "claude");
   assert.equal(reviewFamilyOf("antigravity-cli/claude-gpt"), "claude");
   assert.equal(reviewFamilyOf("antigravity-cli", "gemini-4-neon"), "gemini");
-  assert.equal(reviewFamilyOf("antigravity-cli", "gpt-6"), "", "agy GPT pool has no row (unchanged)");
+  assert.equal(reviewFamilyOf("antigravity-cli", "gpt-6"), "codex", "agy GPT pool is codex by lineage (agy-gpt-codex-family, B6)");
   assert.equal(reviewFamilyOf("", "qwen/qwen3-coder"), "qwen");
   assert.equal(reviewFamilyOf("", "llama-4-scout"), "llama");
   assert.equal(reviewFamilyOf("nonsense-provider"), "");

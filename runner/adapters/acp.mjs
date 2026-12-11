@@ -8,6 +8,7 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
+import { localRouteOpencodeConfig } from '../../server/provider-registry.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -142,6 +143,20 @@ export function pickModel(want, available = []) {
 // - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
 export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service unavailable|overloaded|rate.?limit|\b(429|500|502|503|504)\b|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
 
+/**
+ * B6: a model on a local route ("ollama/qwen3-coder:30b") runs through opencode's OpenAI-compatible provider, which opencode
+ * only knows from config: pass it inline (OPENCODE_CONFIG_CONTENT, base URL from VS_OLLAMA_BASE_URL, registry
+ * localRouteOpencodeConfig). Returns `env` unchanged when not opencode, not a local model, or the caller already set the
+ * variable (an owner's own config wins). `env` undefined = the inherited process env, copied before adding the key.
+ */
+export function localRouteEnv(isOpencode, model, env) {
+  if (!isOpencode) return env;
+  const base = env ?? process.env;
+  if (String(base.OPENCODE_CONFIG_CONTENT ?? '').trim()) return env;
+  const cfg = localRouteOpencodeConfig(model, base);
+  return cfg ? { ...base, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg) } : env;
+}
+
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved } = {}) {
   const def = ACP_PROVIDERS[PROVIDER_ALIASES[provider] ?? provider];
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
@@ -154,6 +169,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
+      env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env);
       const child = spawnNoShell(command, args, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();

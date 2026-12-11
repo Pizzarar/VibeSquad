@@ -15,7 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { canonicalFamily, crossLineProviderOf } from "./provider-registry.mjs";
+import { ROUTE_POOLS, canonicalFamily, crossLineProviderOf } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -54,10 +54,11 @@ const ROUTE_FAMILIES = ["claude", "antigravity-cli", "opencode", AGY_CLAUDE_FAMI
 
 /**
  * R10: the runner provider for a routing family. agy-claude is a quota family, not a runner: it runs on antigravity-cli
- * (the model id picks Claude). Every other family is its own runner provider.
+ * (the model id picks Claude); B6 opencode-qwen / opencode-llama run on opencode. Every other family is its own runner provider.
  */
 export function runnerProviderOf(family) {
-  return family === AGY_CLAUDE_FAMILY ? "antigravity-cli" : family;
+  // B6: every route pool names its runner (agy-claude -> antigravity-cli, opencode-qwen / opencode-llama -> opencode).
+  return ROUTE_POOLS[family]?.runner ?? family;
 }
 
 /**
