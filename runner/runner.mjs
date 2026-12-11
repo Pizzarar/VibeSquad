@@ -17,6 +17,8 @@ export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
+import { customProviders } from '../server/provider-registry.mjs';
+import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
 import path from 'node:path';
@@ -310,7 +312,32 @@ export function defaultAdapters(opts = {}) {
   const adapters = { claude: createClaudeAdapter(opts) };
   for (const provider of acpProviderIds()) adapters[provider] = createAcpAdapter({ ...opts, provider });
   for (const [alias, target] of Object.entries(PROVIDER_ALIASES)) adapters[alias] = adapters[target];
-  return adapters;
+  return withCustomAdapters(adapters, opts);
+}
+
+/**
+ * custom-provider-adapters: a provider registered in profiles.json `providers.custom` with a `command` runs through the same
+ * ACP adapter as opencode / codex. Looked up lazily per id (the owner may add an entry while the server runs), built once per
+ * launch signature, spawned as an argv array (spawnNoShell). A built-in id never reaches this: registerCustomProvider refuses
+ * built-in names, and an own key of `adapters` always wins.
+ */
+export function withCustomAdapters(adapters, opts = {}, customLookup = customProviders) {
+  const built = new Map(); // id -> { sig, adapter }
+  const customFor = (key) => {
+    if (typeof key !== 'string' || Object.hasOwn(adapters, key)) return undefined;
+    const launch = customLookup().get(key.trim().toLowerCase())?.launch;
+    if (!launch) return undefined;
+    const sig = JSON.stringify([launch.command, launch.args]);
+    const hit = built.get(key);
+    if (hit?.sig === sig) return hit.adapter;
+    const adapter = createAcpAdapter({ ...opts, provider: key, name: key, command: launch.command, args: launch.args });
+    built.set(key, { sig, adapter });
+    return adapter;
+  };
+  return new Proxy(adapters, {
+    get: (t, key, recv) => (typeof key === 'string' && !Reflect.has(t, key) ? customFor(key) : Reflect.get(t, key, recv)),
+    has: (t, key) => Reflect.has(t, key) || customFor(key) !== undefined,
+  });
 }
 
 // Overall safety ceiling on live agent processes. Process-per-turn keeps the real count near the running turns

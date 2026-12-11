@@ -14,7 +14,7 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, customProviders } from "./provider-registry.mjs";
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // runner.mjs is import-safe here: it (and its deps — adapters, log, limits) only declare factories/constants, no
 // import-time side effects, and none of them import back into this module (no cycle). turnCapsFromEnv is a pure env read.
@@ -78,9 +78,21 @@ async function probeCodex({ execImpl, resolveImpl }) {
   return v.ok ? { provider: "codex", available: true, version: v.version } : { provider: "codex", available: false, error: hint };
 }
 
+/** custom-provider-adapters: a custom ACP agent is available when its command resolves on PATH (it need not answer --version). */
+function probeCustom(provider, launch, { resolveImpl }) {
+  try {
+    resolveImpl(launch.command);
+    return { provider, available: true };
+  } catch {
+    return { provider, available: false, error: `${launch.command} not found on PATH` };
+  }
+}
+
 async function probeOne(provider, { execImpl, resolveImpl }) {
   probeRuns++;
   if (provider === "codex") return probeCodex({ execImpl, resolveImpl });
+  const custom = !PROBE_COMMANDS[provider] ? customProviders().get(provider)?.launch : null;
+  if (custom) return probeCustom(provider, custom, { resolveImpl });
   let r;
   try {
     r = resolveImpl(PROBE_COMMANDS[provider]);
@@ -96,7 +108,7 @@ async function probeOne(provider, { execImpl, resolveImpl }) {
 /** Probe every known CLI once per TTL. Concurrent callers share the in-flight probe. */
 export function probeProviders({ refresh = false, now = Date.now(), execImpl = execFile, resolveImpl = resolveExecutable } = {}) {
   return Promise.all(
-    Object.keys(PROBE_COMMANDS).map((p) => {
+    [...Object.keys(PROBE_COMMANDS), ...[...customProviders().values()].filter((c) => c.launch).map((c) => c.id)].map((p) => {
       const hit = probeCache.get(p);
       if (!refresh && hit && now - hit.at < PROBE_TTL_MS) return hit.value;
       const value = probeOne(p, { execImpl, resolveImpl });
@@ -300,7 +312,8 @@ export function buildCatalog({ probes, home } = {}) {
   const settings = loadRunnerSettings(home);
   const profiles = profileList(home);
   const probeBy = new Map((probes ?? []).map((p) => [p.provider, p]));
-  const ids = [...new Set([...Object.keys(PROBE_COMMANDS), ...Object.keys(ACP_PROVIDERS), ...Object.keys(settings.providers)])];
+  const customRunnable = [...customProviders().values()].filter((c) => c.launch);
+  const ids = [...new Set([...Object.keys(PROBE_COMMANDS), ...Object.keys(ACP_PROVIDERS), ...customRunnable.map((c) => c.id), ...Object.keys(settings.providers)])];
   const out = {};
   for (const id of ids) {
     const cfg = settings.providers[id] ?? {};
@@ -312,6 +325,7 @@ export function buildCatalog({ probes, home } = {}) {
     for (const m of cachedModelLists()[id]?.models ?? []) add(m.id, m.label, "cli probe");
     for (const p of profiles) if (canon(p.provider) === id && p.model) add(p.model, p.model, `profile ${p.name}`);
     for (const mid of cfg.models ?? []) add(mid, mid, "settings.json");
+    for (const m of customProviders().get(id)?.models ?? []) add(m.id, m.id, "providers.custom");
     const modes = new Map();
     const addMode = (mid, label, description = "") => mid && !modes.has(mid) && modes.set(mid, { id: mid, label: label || mid, description });
     for (const [mid, label, d] of BASE_MODES[id] ?? []) addMode(mid, label, d);
@@ -322,7 +336,7 @@ export function buildCatalog({ probes, home } = {}) {
     const disabled = cfg.enabled === false;
     out[id] = {
       provider: id,
-      label: LABELS[id] ?? id,
+      label: LABELS[id] ?? customProviders().get(id)?.label ?? id,
       available: !disabled && (probe ? probe.available : !known),
       ...(disabled ? { error: "disabled in settings.json" } : probe && !probe.available ? { error: probe.error } : {}),
       ...(probe?.version ? { version: probe.version } : {}),
