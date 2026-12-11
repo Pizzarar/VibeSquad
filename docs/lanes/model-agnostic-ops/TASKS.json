@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T20:29:10.585Z",
+  "updatedAt": "2026-12-11T20:39:25.065Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -68,6 +68,20 @@
     {
       "id": "cap-alias-pools",
       "goal": "vs cap add qwen|llama writes key qwen/llama which the pools opencode-qwen/opencode-llama don't read; map family cap keys to their pools (pool-caps review L1, rn-d268255b036c)",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "disabled-wait-reason",
+      "goal": "review wait lists a disabled provider (e.g. claude with providers.disabled) in waitingOn with kind capped; disabled never resets, so report kind disabled / drop it from waitingOn (B7 review L3, rn-023c7b01fe90)",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "b7-guide-test-lows",
+      "goal": "B7 lows (rn-5888c8ac851c): test ROOT from os.tmpdir() (hermetic deletes VS_TEST_TMPDIR, mod-b7-claude-off-proof.test.mjs:27); guide: id starts with letter/digit, command can't start with '-'; models[].family is a claim; non-builtin family = shared custom family, not a claim",
       "files": [],
       "doneCheck": "",
       "status": "todo"
