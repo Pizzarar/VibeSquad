@@ -1740,6 +1740,8 @@ function agentV2(st, agentId, archived = false) {
     handoff: !!st.handoff,
     catchupCapped: !!st.catchupCapped,
     firstTurnCostUsd: st.firstTurnCostUsd ?? null,
+    // usa-79: measured restart overhead of this run = successor catch-up turns (postHandoff) + predecessor lingering turns (postHandoffPredecessor)
+    catchupCostUsd: [...(st.turnTriggers?.values() ?? [])].reduce((n, e) => n + (e.postHandoff || e.postHandoffPredecessor ? e.costUsd : 0), 0),
     wrapUpCostUsd: st.wrapUpCostUsd ?? 0,
     wrapUpTurns: st.wrapUpTurns ?? 0,
     loop: st.turns > LOOP_TURN_THRESHOLD && !st.pass,
@@ -3092,31 +3094,65 @@ function buildCohorts(merged) {
 }
 
 /**
- * Clean-Run Floor: split total spend into "clean shipping" vs four waste buckets.
- *   reworkCostUsd            = Σ costUsd of merged units with reviewRounds >= 2
- *   fixAfterMergeCostUsd     = Σ costUsd of merged units flagged fixAfterMerge (non-rework)
- *   loopAndAbandonedCostUsd  = Σ costUsd of loop-flagged agents + abandoned workers (turns>0, !pass, never merged)
- *   restartOverheadCostUsd   = Σ costUsd of handoff-carrier agents + extra (non-first) lead/brainstorm per lane
+ * Clean-Run Floor: split total spend into "clean shipping" vs four waste buckets. usa-79: each bucket books only the OVERHEAD
+ * portion of the spend, never the whole agent/unit (whole-cost booking read ~53% waste live).
+ *   reworkCostUsd            = extra review rounds (r2+) of merged units: the fix-spawn implementer runs' measured cost when the unit has
+ *                              them, else the implementer cost x (R-1)/R (APPROXIMATION: rounds assumed equal-cost); plus the attributed
+ *                              reviewer run's cost x (R-1)/R (the re-reviews; first review is clean). Round 1 stays clean.
+ *   fixAfterMergeCostUsd     = Σ costUsd of merged units flagged fixAfterMerge (non-rework), whole unit
+ *   loopAndAbandonedCostUsd  = abandoned implementer workers (turns>0, !pass, never merged): whole cost. Loop-flagged (> LOOP_TURN_THRESHOLD turns,
+ *                              !pass) implementers whose work merged: only the turns beyond the threshold (APPROXIMATION: cost x excess/turns,
+ *                              capped at what rework did not already book for that run).
+ *   restartOverheadCostUsd   = measured catch-up cost per run (successor catch-up turns + predecessor lingering turns, see catchupCostUsd),
+ *                              plus, for each extra (non-first, non-handoff) lead/brainstorm per lane, its first turn (APPROXIMATION: re-onboarding).
+ * Known overlap (kept): a handoff-successor's catch-up turns in a rework unit can count in both restart and rework (APPROXIMATION).
  * cleanCostUsd = total - Σ buckets (clamped >= 0), so clean + buckets === total by construction.
  */
 function buildFloor(merged, agents, totals) {
+  const agentById = new Map(agents.map((a) => [a.agentId, a]));
+  const money = (n) => (Number.isFinite(n) ? n : 0);
   let rework = 0, fixCost = 0;
+  const fixAgentIds = new Set();
+  const reworkImpl = new Map(); // agentId -> implementer cost already booked as rework (so loop overhead does not double count it)
+  const reviewerSeen = new Set();
   for (const u of merged) {
-    const c = Number.isFinite(u.costUsd) ? u.costUsd : 0;
-    if ((u.reviewRounds ?? 0) >= 2) rework += c;
-    else if (u.fixAfterMerge) fixCost += c;
+    const c = money(u.costUsd);
+    const R = u.reviewRounds ?? 0;
+    if (R >= 2) {
+      const extra = (R - 1) / R;
+      const fixRuns = (u.fixSpawns ?? []).map((f) => agentById.get(f.agentId)).filter(Boolean);
+      let impl;
+      if (fixRuns.length) { // a fix agent listed in two units' fixSpawns books once (first unit wins)
+        impl = 0;
+        for (const a of fixRuns) { if (fixAgentIds.has(a.agentId)) continue; fixAgentIds.add(a.agentId); impl += money(a.costUsd); }
+      } else {
+        impl = c * extra;
+        // every implementer run of the unit (primary + usa-68 share runs) carries its slice, so loop overhead on any of them is capped by it
+        const runs = u.implementerShares?.length ? u.implementerShares.map((s) => [s.agentId, s.share]) : (u.implementerAgentId ? [[u.implementerAgentId, 1]] : []);
+        for (const [id, w] of runs) reworkImpl.set(id, (reworkImpl.get(id) ?? 0) + impl * (Number.isFinite(w) ? w : 0));
+      }
+      rework += impl;
+      const rev = u.reviewerAgentId && !reviewerSeen.has(u.reviewerAgentId) ? agentById.get(u.reviewerAgentId) : null;
+      if (rev) { reviewerSeen.add(rev.agentId); rework += money(rev.costUsd) * extra; }
+    } else if (u.fixAfterMerge) fixCost += c;
   }
   // usa-68: every share run is part of a merged unit (its spend is in u.costUsd), never abandoned waste
   const implementerIds = new Set(merged.flatMap((u) => [u.implementerAgentId, ...(u.implementerShares ?? []).map((s) => s.agentId)]).filter(Boolean));
   let loopAbandoned = 0, restart = 0;
   const firstCoord = new Set();
   for (const a of agents) {
-    if (a.jobKind === "implementer" && a.loop) { loopAbandoned += a.costUsd; continue; } // usa-29: digests/scouts/reviewers are not abandoned-worker waste
-    if (a.jobKind === "implementer" && a.role === "worker" && a.turns > 0 && !a.pass && !implementerIds.has(a.agentId)) { loopAbandoned += a.costUsd; continue; }
-    if (a.handoff) { restart += a.costUsd; continue; }
-    if (COORDINATION_ROLES.has(a.role) && (a.turns > 0 || a.costUsd > 0)) {
+    if (fixAgentIds.has(a.agentId)) continue; // already booked as rework (the extra-round fix run)
+    const cost = money(a.costUsd);
+    if (a.jobKind === "implementer" && a.loop) { // usa-29: digests/scouts/reviewers are not abandoned-worker waste
+      if (implementerIds.has(a.agentId)) loopAbandoned += Math.max(0, Math.min(cost * ((a.turns - LOOP_TURN_THRESHOLD) / a.turns), cost - (reworkImpl.get(a.agentId) ?? 0))); // merged: only the turns past the threshold
+      else loopAbandoned += cost;
+      continue;
+    }
+    if (a.jobKind === "implementer" && a.role === "worker" && a.turns > 0 && !a.pass && !implementerIds.has(a.agentId)) { loopAbandoned += cost; continue; }
+    restart += Math.min(cost, money(a.catchupCostUsd));
+    if (!a.handoff && COORDINATION_ROLES.has(a.role) && (a.turns > 0 || a.costUsd > 0)) {
       const key = `${a.lane}|${a.role}`;
-      if (firstCoord.has(key)) restart += a.costUsd;
+      if (firstCoord.has(key)) restart += Math.max(0, Math.min(money(a.firstTurnCostUsd), cost - Math.min(cost, money(a.catchupCostUsd))));
       else firstCoord.add(key);
     }
   }
@@ -3523,7 +3559,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   }
   const floor = u.floor;
   if (floor) {
-    out.push(`Clean-Run Floor: cleanShare ${floor.cleanShare ?? "-"}, cleanCostPerUnit $${floor.cleanCostPerUnit ?? "-"}, waste rework=$${floor.reworkCostUsd} loops/abandoned=$${floor.loopAndAbandonedCostUsd} post-merge-fix=$${floor.fixAfterMergeCostUsd} restart/handoff=$${floor.restartOverheadCostUsd}.`);
+    out.push(`Clean-Run Floor: cleanShare ${floor.cleanShare ?? "-"}, cleanCostPerUnit $${floor.cleanCostPerUnit ?? "-"}, waste (overhead only) extra-round rework=$${floor.reworkCostUsd} loops/abandoned (merged loops: turns past threshold only)=$${floor.loopAndAbandonedCostUsd} post-merge-fix=$${floor.fixAfterMergeCostUsd} restart/handoff=$${floor.restartOverheadCostUsd}.`);
   }
   const prevKpis = previousReview?.kpis;
   if (previousReview) {
@@ -4693,10 +4729,10 @@ export function usageToMarkdown(u) {
     lines.push("");
     lines.push("## Clean-run floor & waste");
     lines.push(`- clean: $${f.cleanCostUsd}${f.cleanShare === null ? "" : ` (${Math.round(f.cleanShare * 100)}%)`}`);
-    lines.push(`- rework r2+: $${f.reworkCostUsd}`);
-    lines.push(`- loops/abandoned: $${f.loopAndAbandonedCostUsd}`);
+    lines.push(`- rework (extra review rounds r2+, overhead only): $${f.reworkCostUsd}`);
+    lines.push(`- loops/abandoned (merged loops: turns past threshold only): $${f.loopAndAbandonedCostUsd}`);
     lines.push(`- post-merge fixes: $${f.fixAfterMergeCostUsd}`);
-    lines.push(`- restart/handoff: $${f.restartOverheadCostUsd}`);
+    lines.push(`- restart/handoff (catch-up overhead only): $${f.restartOverheadCostUsd}`);
   }
   const c = u.cohorts;
   if (c?.recent?.units) {

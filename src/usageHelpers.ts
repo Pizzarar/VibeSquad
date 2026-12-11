@@ -787,10 +787,10 @@ export function floorSegments(f: Floor | null | undefined): FloorSegment[] {
   if (!f) return [];
   const raw: [FloorSegment["key"], string, number][] = [
     ["clean", "Clean shipping", f.cleanCostUsd],
-    ["rework", "Rework (r2+)", f.reworkCostUsd],
+    ["rework", "Rework (extra rounds)", f.reworkCostUsd],
     ["loops", "Loops/Abandoned", f.loopAndAbandonedCostUsd],
     ["fixes", "Post-merge fixes", f.fixAfterMergeCostUsd],
-    ["restarts", "Restarts", f.restartOverheadCostUsd],
+    ["restarts", "Restart overhead", f.restartOverheadCostUsd],
   ];
   const vals = raw.map(([, , v]) => (Number.isFinite(v) && v > 0 ? v : 0));
   const total = vals.reduce((s, v) => s + v, 0);
