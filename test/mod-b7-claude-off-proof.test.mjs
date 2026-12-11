@@ -10,7 +10,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
@@ -24,9 +24,9 @@ import { cappedFamilies, roleSpawnConfig, roleSpawnProfile } from "../server/spa
 import { Runner, defaultAdapters } from "../runner/runner.mjs";
 
 const FAKE = resolve(import.meta.dirname, "fixtures", "fake-echo-acp.mjs");
-const ROOT = process.env.VS_TEST_TMPDIR ? join(process.env.VS_TEST_TMPDIR, "mod-b7") : join(homedir(), ".cache", "vs-test-tmp", "mod-b7");
+const ROOT = join(tmpdir(), "mod-b7");
 mkdirSync(ROOT, { recursive: true });
-const sweepTemps = () => { for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); };
+const sweepTemps = () => { try { for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); } catch {} }; // hermetic may already have removed the root at exit
 sweepTemps(); // leftovers from a crashed run
 process.on("exit", sweepTemps); // this run's own t-* folders, after the runner has stopped writing
 const until = async (fn, ms = 8000) => {

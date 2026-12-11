@@ -17,12 +17,12 @@ Any CLI that speaks the Agent Client Protocol (ACP) over stdio can run VibeSquad
 
 | Field | Meaning |
 | --- | --- |
-| `id` | The provider name you pin in a spawn (`provider=my-agent`). Required. A slug: lowercase letters, digits, `.` `_` `-`, at most 64 characters (it is lowercased). |
-| `command` | One executable name or path, not a command line in one string. It is looked up on `PATH`; the catalog shows the agent as unavailable (with a hint) when it is missing. |
+| `id` | The provider name you pin in a spawn (`provider=my-agent`). Required. A slug: lowercase letters, digits, `.` `_` `-`, at most 64 characters (it is lowercased), starting with a letter or digit. |
+| `command` | One executable name or path, not a command line in one string, and it can't start with `-`. It is looked up on `PATH`; the catalog shows the agent as unavailable (with a hint) when it is missing. |
 | `args` | Optional array of strings, each passed as one argument: nothing runs through a shell. A bad `args` value means the agent never launches. |
 | `label` | Optional display name. |
-| `models` | Optional list of model ids the agent serves. |
-| `family` | Optional, see below. Leave it out unless you know you need it. |
+| `models` | Optional list of model ids the agent serves. Each is an id string or `{ "id": "...", "family": "..." }`; a model's family follows the same rules as `family` below. |
+| `family` | Optional, see below. Leave it out unless you know you need it. A name that is not a built-in family just makes a new family of that name, which several of your wrappers can share. |
 
 An entry with no `command` still registers (it gets a family and a name), but nothing launches.
 
@@ -52,10 +52,10 @@ Review is about who trained the model, not which CLI runs it, and an independent
 - A custom provider is not itself a reviewer: it is not in the Review chain.
 - If every other family is capped or disabled, Review **waits** and says what it is waiting on. It never reviews the work
   on the writer's own family, because a custom family has no second model line to fall back to.
-- `family` is a claim, not an override. Declaring a built-in family (for example `"family": "llama"`) is not trusted.
+- `family` is a claim, not an override. Declaring a built-in family, on the agent or on a `models` entry (for example `"family": "llama"`) is not trusted.
   The claimed family is added to the families that wrote the work, so neither your agent's family nor `llama` may review
   it, and no self-review is ever granted on the claim. Review still goes to another uncapped family. Leave `family` out
-  unless you want that extra exclusion.
+  unless you want that extra exclusion or want wrappers to share one custom family. A new, non-built-in name is not a claim.
 
 ## Try it without spending anything
 
