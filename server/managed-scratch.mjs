@@ -52,6 +52,11 @@ export const REMOTE_SCRATCH_BATCH = 6;
 export const REMOTE_SCRATCH_TIMEOUT_SEC = 300;
 /** Dirt scan cap (forge and remote): more dirs than this under a unit dir keeps it ("scan-capped"). */
 export const SCRATCH_DIRT_MAX_DIRS = 50_000;
+// Build-output / dependency dirs: the dirt scan only checks for a `.git` directly inside one (a checkout there still
+// counts) and never descends, so a big target/ or node_modules does not cut the scan off (scan-capped keeps forever).
+// One list for the forge scan (scratchDirt) and the remote one (Get-VsDirt; matched case-insensitively there).
+export const SCRATCH_DIRT_SHALLOW_DIRS = Object.freeze(["target", "node_modules", ".gradle", ".next", "dist", "build", "__pycache__", ".venv"]);
+const SHALLOW = new Set(SCRATCH_DIRT_SHALLOW_DIRS);
 const PROTECTED = new Set(["main", "master"]);
 const HOST_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -492,6 +497,7 @@ export function defaultHoldersOf(dir, { platform = process.platform } = {}) {
  * Git checkouts anywhere in the unit dir (every level, links never followed; idea-2040 fix H2): any with uncommitted
  * (non build-output) changes, commits on no remote (branches and HEAD, so a detached HEAD counts) or a stash makes the
  * dir dirty. Fails closed: an unreadable dir, a git error, or more than `maxDirs` dirs (the scan was cut off) is dirty too.
+ * Dirs named in SCRATCH_DIRT_SHALLOW_DIRS (below the unit dir) are only checked for a `.git` directly inside, not entered.
  * Returns { dirty, reason } (reason dirty | unpushed | stashed | unreadable | scan-capped). Same rules as Get-VsDirt.
  */
 export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_DIRS } = {}) {
@@ -508,7 +514,21 @@ export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_
       return { dirty: true, reason: "unreadable" }; // L2: an unreadable subdir is not known to be clean
     }
     if (ents.some((e) => e.name === ".git")) repos.push(d);
-    for (const e of ents) if (e.isDirectory() && !e.isSymbolicLink() && e.name !== ".git") stack.push(join(d, e.name));
+    for (const e of ents) {
+      if (!e.isDirectory() || e.isSymbolicLink() || e.name === ".git") continue;
+      const sub = join(d, e.name);
+      if (!SHALLOW.has(e.name)) {
+        stack.push(sub);
+        continue;
+      }
+      // a build-output dir: a `.git` directly inside is a checkout to judge; nothing deeper is read
+      try {
+        lstatSync(join(sub, ".git"));
+        repos.push(sub);
+      } catch (err) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return { dirty: true, reason: "unreadable" };
+      }
+    }
   }
   const lp = ["-c", "core.longpaths=true"];
   for (const r of repos) {
@@ -784,11 +804,28 @@ const PS_MEASURE = `function Measure-VsSize([string]$SizeDir){$sizeCount=0;$size
 // The PowerShell dirt check, the same rules as scratchDirt on forge (H2/H3): every level of the unit dir (links never
 // entered; more than SCRATCH_DIRT_MAX_DIRS dirs = 'scan-capped', kept), and in each git checkout found: uncommitted or
 // untracked changes, commits on no remote (branches and HEAD, so a detached HEAD counts) and a stash. core.longpaths=true
-// so a long untracked path does not read as clean. Returns the keep reason, or $null when clean.
+// so a long untracked path does not read as clean. Returns the keep reason, or $null when clean. Dirs named in
+// SCRATCH_DIRT_SHALLOW_DIRS (case-insensitive) are only checked for a `.git` directly inside (Test-VsRepoDirt), never entered.
 const PS_DIRT = [
+  "function Test-VsRepoDirt([string]$RepoDir){",
+  "if(-not(Get-Command git -ErrorAction SilentlyContinue)){return 'unreadable'}",
+  "$repoOut=& git -c core.longpaths=true -C $RepoDir status --porcelain 2>$null",
+  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
+  "if($repoOut){return 'dirty'}",
+  "$repoRefs=@('--branches')",
+  "$null=& git -c core.longpaths=true -C $RepoDir rev-parse --verify --quiet HEAD 2>$null",
+  "if($LASTEXITCODE -eq 0){$repoRefs+='HEAD'}",
+  "$repoOut=& git -c core.longpaths=true -C $RepoDir log @repoRefs --not --remotes --max-count=1 '--format=%H' 2>$null",
+  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
+  "if($repoOut){return 'unpushed'}",
+  "$repoOut=& git -c core.longpaths=true -C $RepoDir for-each-ref --count=1 '--format=%(objectname)' refs/stash 2>$null",
+  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
+  "if($repoOut){return 'stashed'}",
+  "return $null",
+  "}",
   "function Get-VsDirt([string]$DirtDir){",
   "$ErrorActionPreference='Continue'",
-  "$dirtGit=Get-Command git -ErrorAction SilentlyContinue",
+  `$dirtShallow=@(${SCRATCH_DIRT_SHALLOW_DIRS.map((n) => `'${n}'`).join(",")})`,
   "$dirtSeen=0",
   "$dirtQueue=New-Object 'Collections.Generic.Queue[string]'",
   "$dirtQueue.Enqueue($DirtDir)",
@@ -796,23 +833,16 @@ const PS_DIRT = [
   "$dirtCur=$dirtQueue.Dequeue()",
   "$dirtSeen++",
   `if($dirtSeen -gt ${SCRATCH_DIRT_MAX_DIRS}){return 'scan-capped'}`,
-  "if(Test-Path -LiteralPath (Join-Path $dirtCur '.git')){",
-  "if(-not $dirtGit){return 'unreadable'}",
-  "$dirtOut=& git -c core.longpaths=true -C $dirtCur status --porcelain 2>$null",
-  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
-  "if($dirtOut){return 'dirty'}",
-  "$dirtRefs=@('--branches')",
-  "$null=& git -c core.longpaths=true -C $dirtCur rev-parse --verify --quiet HEAD 2>$null",
-  "if($LASTEXITCODE -eq 0){$dirtRefs+='HEAD'}",
-  "$dirtOut=& git -c core.longpaths=true -C $dirtCur log @dirtRefs --not --remotes --max-count=1 '--format=%H' 2>$null",
-  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
-  "if($dirtOut){return 'unpushed'}",
-  "$dirtOut=& git -c core.longpaths=true -C $dirtCur for-each-ref --count=1 '--format=%(objectname)' refs/stash 2>$null",
-  "if($LASTEXITCODE -ne 0){return 'unreadable'}",
-  "if($dirtOut){return 'stashed'}",
-  "}",
+  "if(Test-Path -LiteralPath (Join-Path $dirtCur '.git')){$dirtWhy=Test-VsRepoDirt $dirtCur;if($dirtWhy){return $dirtWhy}}",
   "try{$dirtSubs=[IO.Directory]::GetDirectories($dirtCur)}catch{return 'unreadable'}",
-  "foreach($dirtSub in $dirtSubs){if([IO.Path]::GetFileName($dirtSub) -eq '.git'){continue};if(Test-VsLink $dirtSub){continue};$dirtQueue.Enqueue($dirtSub)}",
+  "foreach($dirtSub in $dirtSubs){",
+  "$dirtName=[IO.Path]::GetFileName($dirtSub)",
+  "if($dirtName -eq '.git'){continue}",
+  "if(Test-VsLink $dirtSub){continue}",
+  // a build-output dir: only a `.git` directly inside counts; it is never entered
+  "if($dirtShallow -contains $dirtName){try{$dirtHits=@([IO.Directory]::GetFileSystemEntries($dirtSub,'.git'))}catch{return 'unreadable'};if($dirtHits.Count -gt 0){$dirtWhy=Test-VsRepoDirt $dirtSub;if($dirtWhy){return $dirtWhy}};continue}",
+  "$dirtQueue.Enqueue($dirtSub)",
+  "}",
   "}",
   "return $null",
   "}",

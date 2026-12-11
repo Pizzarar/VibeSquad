@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { scratchDirt, scratchRepoRootFor } from "../server/managed-scratch.mjs";
+import { SCRATCH_DIRT_SHALLOW_DIRS, scratchDirt, scratchRepoRootFor } from "../server/managed-scratch.mjs";
 
 const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 }).trim();
 
@@ -195,3 +195,37 @@ test("M1 scratchRepoRootFor: the cwd repo only when named for the project, else 
   // case differs: not the same project
   assert.equal(scratchRepoRootFor({ project: "game", cwdRepoRoot: "/r/Game" }), null);
 });
+
+test("decision 1 scratchDirt: build-output dirs are not entered (no scan-capped), but a .git directly inside one still counts", () =>
+  withTmp((tmp) => {
+    const origin = join(tmp, "origin");
+    initRepo(origin);
+    assert.deepEqual([...SCRATCH_DIRT_SHALLOW_DIRS], ["target", "node_modules", ".gradle", ".next", "dist", "build", "__pycache__", ".venv"]);
+    // A deep target/ and node_modules (more dirs than the cap) under a clean clone: no longer cut off.
+    const big = join(tmp, "u-big");
+    const repo = cloneOf(origin, join(big, "proj"));
+    for (const name of ["target", "node_modules"]) for (let i = 0; i < 6; i++) mkdirSync(join(repo, name, `d${i}`, "x", "y"), { recursive: true });
+    assert.deepEqual(scratchDirt(big, { maxDirs: 10 }), { dirty: false, reason: null });
+    // The same tree under an ordinary dir name still caps (fails closed).
+    const other = join(tmp, "u-other");
+    for (let i = 0; i < 6; i++) mkdirSync(join(other, "stuff", `d${i}`, "x"), { recursive: true });
+    assert.equal(scratchDirt(other, { maxDirs: 10 }).reason, "scan-capped");
+    // A checkout directly inside a build dir is judged: dirt there keeps the dir.
+    const inTarget = join(tmp, "u-in-target");
+    writeFileSync(join(cloneOf(origin, join(inTarget, "target")), "README.md"), "changed\n");
+    assert.equal(scratchDirt(inTarget).reason, "dirty");
+    const inBuild = join(tmp, "u-in-build");
+    const br = cloneOf(origin, join(inBuild, "a", "build"));
+    writeFileSync(join(br, "n.txt"), "n\n");
+    git(["add", "n.txt"], br);
+    git(["commit", "-q", "-m", "local"], br);
+    assert.equal(scratchDirt(inBuild).reason, "unpushed");
+    // Deeper than directly inside: not read (that is the point of not descending).
+    const deeper = join(tmp, "u-deeper");
+    writeFileSync(join(cloneOf(origin, join(deeper, "node_modules", "pkg")), "README.md"), "changed\n");
+    assert.deepEqual(scratchDirt(deeper), { dirty: false, reason: null });
+    // The unit dir itself named like a build dir is still walked.
+    const self = join(tmp, "build");
+    writeFileSync(join(cloneOf(origin, join(self, "a", "repo")), "README.md"), "changed\n");
+    assert.equal(scratchDirt(self).reason, "dirty");
+  }));
