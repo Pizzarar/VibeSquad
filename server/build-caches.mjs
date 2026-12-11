@@ -7,34 +7,41 @@
 //   cargo unit, and a build in one can report Finished and run the other's binary (measured; server/disk-dedupe.mjs,
 //   "Cargo note"). VS_SHARED_CARGO_TARGET=1 opts a host in. A remote host shares it safely because it also has one clone
 //   per project (`vs remote <host> --build-clone`, cli/remote.mjs).
-import { readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 
 export const resolveManagedCacheRoot = (env = process.env) => join(dirname(resolveManagedWorktreeRoot(env)), "cache");
 
 /**
- * The project a cwd belongs to: the repo dir name, the same for the main checkout and every linked worktree of it.
+ * The key of the repo at `dir`: its folder name plus a short hash of its absolute path, so two repos with the same folder
+ * name never share a cache.
+ */
+function repoKey(dir) {
+  let at = resolve(dir);
+  try { at = realpathSync(at); } catch { /* gone: key the path as given */ }
+  return `${basename(at)}-${createHash("sha256").update(at).digest("hex").slice(0, 8)}`;
+}
+
+/**
+ * The project a cwd belongs to (see repoKey), the same for the main checkout and every linked worktree of it.
  * null outside a repo.
  */
-export function projectOfCwd(cwd, env = process.env) {
+export function projectOfCwd(cwd) {
   if (!cwd) return null;
-  const at = resolve(String(cwd));
-  const rel = relative(resolveManagedWorktreeRoot(env), at);
-  const parts = rel.split(sep);
-  if (parts.length >= 2 && parts[0] && parts[0] !== ".." && resolve(rel) !== rel) return parts[0];
-  for (let d = at; dirname(d) !== d; d = dirname(d)) {
+  for (let d = resolve(String(cwd)); dirname(d) !== d; d = dirname(d)) {
     const dot = join(d, ".git");
     let st;
     try { st = statSync(dot); } catch { continue; }
-    if (st.isDirectory()) return basename(d);
+    if (st.isDirectory()) return repoKey(d);
     try {
       // A linked worktree: `gitdir: <main>/.git/worktrees/<name>`.
       const m = /^gitdir:\s*(.+?)[\\/]\.git[\\/]worktrees[\\/][^\\/]+[\\/]?\s*$/m.exec(readFileSync(dot, "utf8"));
-      return basename(m ? resolve(d, m[1]) : d);
+      return repoKey(m ? resolve(d, m[1]) : d);
     } catch {
-      return basename(d);
+      return repoKey(d);
     }
   }
   return null;
@@ -66,7 +73,7 @@ export function buildCacheEnv(env = process.env, { cwd = null, platform = proces
   const out = {};
   if (!pnpmStoreConfigured(env, cwd)) out.pnpm_config_store_dir = defaultPnpmStoreDir(env, platform);
   if (env.VS_SHARED_CARGO_TARGET === "1" && !env.CARGO_TARGET_DIR) {
-    const project = projectOfCwd(cwd, env);
+    const project = projectOfCwd(cwd);
     if (project) out.CARGO_TARGET_DIR = join(resolveManagedCacheRoot(env), project, "cargo-target");
   }
   return out;

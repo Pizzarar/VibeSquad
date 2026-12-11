@@ -18,11 +18,21 @@ mkdirSync(join(main, ".git"), { recursive: true });
 mkdirSync(join(linked, "sub"), { recursive: true });
 writeFileSync(join(linked, ".git"), `gitdir: ${join(main, ".git", "worktrees", "unit-a")}\n`);
 
-test("projectOfCwd: sanctuary path, main checkout and linked worktree name the same project; no repo is null", () => {
-  assert.equal(projectOfCwd(join(env.VIBESQUAD_WORKTREES_DIR, "Proj", "unit-b", "src"), env), "Proj");
-  assert.equal(projectOfCwd(main, env), "Proj");
-  assert.equal(projectOfCwd(join(linked, "sub"), env), "Proj");
-  assert.equal(projectOfCwd(home, env), null);
+const key = projectOfCwd(main);
+
+test("projectOfCwd: main checkout and linked worktree name the same project; no repo is null", () => {
+  assert.match(key, /^Proj-[0-9a-f]{8}$/);
+  assert.equal(projectOfCwd(join(linked, "sub")), key);
+  assert.equal(projectOfCwd(home), null);
+});
+
+test("projectOfCwd: two repos with the same folder name get different keys, so they never share a cargo target", () => {
+  const other = join(root, "work", "Proj");
+  mkdirSync(join(other, ".git"), { recursive: true });
+  assert.match(projectOfCwd(other), /^Proj-[0-9a-f]{8}$/);
+  assert.notEqual(projectOfCwd(other), key);
+  const on = { ...env, VS_SHARED_CARGO_TARGET: "1" };
+  assert.notEqual(buildCacheEnv(on, { cwd: other }).CARGO_TARGET_DIR, buildCacheEnv(on, { cwd: main }).CARGO_TARGET_DIR);
 });
 
 test("one pnpm store: pnpm's own default location, and a configured store-dir wins", () => {
@@ -37,7 +47,7 @@ test("one pnpm store: pnpm's own default location, and a configured store-dir wi
 test("cargo target: not shared locally by default; opt-in is per project under the managed base; a set value wins", () => {
   assert.equal(buildCacheEnv(env, { cwd: main }).CARGO_TARGET_DIR, undefined);
   const on = { ...env, VS_SHARED_CARGO_TARGET: "1" };
-  const want = join(resolveManagedCacheRoot(env), "Proj", "cargo-target");
+  const want = join(resolveManagedCacheRoot(env), key, "cargo-target");
   assert.equal(resolveManagedCacheRoot(env), join(root, "base", "cache"));
   assert.equal(buildCacheEnv(on, { cwd: main }).CARGO_TARGET_DIR, want);
   assert.equal(buildCacheEnv(on, { cwd: linked }).CARGO_TARGET_DIR, want);
@@ -47,7 +57,7 @@ test("cargo target: not shared locally by default; opt-in is per project under t
 test("runner agentEnv sets the cache env for the agent's cwd", () => {
   const base = { ...env, VS_SHARED_CARGO_TARGET: "1" };
   const got = agentEnv("rn-cache", { role: "worker" }, base, { cwd: linked });
-  assert.equal(got.CARGO_TARGET_DIR, join(root, "base", "cache", "Proj", "cargo-target"));
+  assert.equal(got.CARGO_TARGET_DIR, join(root, "base", "cache", key, "cargo-target"));
   assert.ok(got.pnpm_config_store_dir.endsWith(join("pnpm", "store")));
   assert.equal(agentEnv("rn-cache", {}, base).pnpm_config_store_dir, undefined, "no cwd, no change");
 });

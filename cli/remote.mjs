@@ -1018,7 +1018,7 @@ export async function runRemote(
   const maxBytes = opts.maxBytes ?? (Number(env.VS_REMOTE_MAX_BYTES) || DEFAULT_MAX_BYTES);
   const cmdHead = maskedCmdHead(opts.cmd, 80);
 
-  const buildProject = opts.buildClone ? (opts.scratchProject ?? projectOfCwd(process.cwd(), env)) : null;
+  const buildProject = opts.buildClone ? (opts.scratchProject ?? projectOfCwd(process.cwd())) : null;
   if (opts.buildClone && !buildProject) {
     stderr.write("vs remote: --build-clone needs --project <p> outside a git repo\n");
     return 2;
