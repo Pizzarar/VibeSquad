@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
-import { AGY_CLAUDE_MID_MODEL, AGY_CLAUDE_TOP_MODEL, DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
+import { AGY_CLAUDE_MID_MODEL, AGY_CLAUDE_TOP_MODEL, DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, LLAMA_LOCAL_MODEL, LLAMA_MID_MODEL, OPENCODE_LLAMA_POOL, OPENCODE_QWEN_POOL, QWEN_LOCAL_MODEL, QWEN_MID_MODEL, migrateModelId } from "./model-ids.mjs";
 
 export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
 
@@ -117,6 +117,16 @@ export const DEFAULT_TIER_LADDER = deepFreeze({
     top: { model: DEEPSEEK_TOP_MODEL, effort: "high" },
     mid: { model: DEEPSEEK_TOP_MODEL },
     cheap: { model: DEEPSEEK_CHEAP_MODEL }, // R7: was v4-pro, so mechanical/cheap never ran Flash
+  },
+  // B6 (PLAN_MODEL_AGNOSTIC_1211): Qwen / Llama on the opencode runner (route pools, runner provider = opencode). mid =
+  // hosted, cheap = local Ollama (no spend); no top rung. No role chain walks these pools: a spawn lands here only by a pin.
+  [OPENCODE_QWEN_POOL]: {
+    mid: { model: QWEN_MID_MODEL },
+    cheap: { model: QWEN_LOCAL_MODEL },
+  },
+  [OPENCODE_LLAMA_POOL]: {
+    mid: { model: LLAMA_MID_MODEL },
+    cheap: { model: LLAMA_LOCAL_MODEL },
   },
 });
 

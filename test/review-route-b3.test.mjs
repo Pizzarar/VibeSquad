@@ -173,8 +173,10 @@ test("B3 tierA: only a tierA review line (or a tierAArms line) reviews; codex na
 });
 
 test("B3 fail closed: unresolved writer runs and line-less families never get a same-family review", () => {
-  // agy's GPT pool resolves to "" but counts as codex by lineage; an unknown provider counts as every family.
-  assert.deepEqual(writerFamiliesOfRun({ provider: "antigravity-cli", model: "gpt-6" }), { families: ["codex"], unresolved: true });
+  // B6: agy's GPT pool now resolves to codex (agy-gpt-codex-family). A GPT id on a provider with no GPT row (opencode)
+  // resolves to "" but counts as codex by lineage; an unknown provider counts as every family.
+  assert.deepEqual(writerFamiliesOfRun({ provider: "antigravity-cli", model: "gpt-6" }), { families: ["codex"], unresolved: false });
+  assert.deepEqual(writerFamiliesOfRun({ provider: "opencode", model: "gpt-6" }), { families: ["codex"], unresolved: true });
   const any = writerFamiliesOfRun({ provider: "mystery-cli", model: "m-1" });
   assert.equal(any.unresolved, true);
   assert.deepEqual([...any.families].sort(), [...REVIEW_FAMILY_IDS].sort());
@@ -187,7 +189,8 @@ test("B3 fail closed: unresolved writer runs and line-less families never get a 
       assert.equal(r.route?.crossLine, undefined, fam);
     }
   }
-  // Qwen / Llama have no lines: their work waits once every chain family is capped (no same-family fallback exists).
+  // Qwen / Llama (B6: lines now, but their routes are opencode pools, not provider ids): their work still waits once every
+  // chain family is capped (no same-family fallback provider exists; a line only counts when a reviewer is pinned).
   for (const fam of ["qwen", "llama"]) assert.ok(route(fam, CHAIN_FAMS, "", null).reviewWaits, fam);
 });
 
@@ -390,10 +393,11 @@ test("B3 hook old name: Review - Gemini (Neon) on a Flash-written branch stays a
 });
 
 test("B3 hook final check: a pinned reviewer of unresolved family that may be the writer's is refused (finalMaybeWriter)", async () => {
-  // An unregistered provider may be any family (gemini included); agy's GPT pool may be codex (a codex writer).
+  // An unregistered provider may be any family (gemini included); a GPT id on opencode (no GPT row: B6 moved agy GPT to a
+  // resolved codex) may be codex (a codex writer).
   for (const [writer, pin, maybe] of [
     [GEM_NEON, { provider: "mystery-cli", model: "m-1" }, "gemini"],
-    [{ provider: "codex", model: "gpt-5.4-pro" }, { provider: "antigravity-cli", model: "gpt-6" }, "codex"],
+    [{ provider: "codex", model: "gpt-5.4-pro" }, { provider: "opencode", model: "gpt-6" }, "codex"],
   ]) {
     await withHook(writer, async ({ create, metrics }) => {
       const out = await create(pin, { profile: "Review", "profile-override": "1" });
@@ -402,9 +406,9 @@ test("B3 hook final check: a pinned reviewer of unresolved family that may be th
       assert.ok(metrics().some((m) => m.includes(" reviewer-family-unknown maybe=") && m.split("maybe=")[1].split(" ")[0].split("+").includes(maybe)), `${maybe}\n${metrics().join("\n")}`);
     });
   }
-  // agy's GPT pool may only be codex: on a Gemini-written branch the final check does not refuse it as a maybe-writer.
+  // A GPT id on opencode may only be codex: on a Gemini-written branch the final check does not refuse it as a maybe-writer.
   await withHook(GEM_NEON, async ({ create, metrics }) => {
-    await create({ provider: "antigravity-cli", model: "gpt-6" }, { profile: "Review", "profile-override": "1" });
+    await create({ provider: "opencode", model: "gpt-6" }, { profile: "Review", "profile-override": "1" });
     assert.ok(!metrics().some((m) => m.includes("reviewer-family-unknown")), metrics().join("\n"));
   });
 });

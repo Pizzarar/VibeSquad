@@ -6,7 +6,7 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, providerOfRouteName, routesOfFamily } from "./provider-registry.mjs";
+import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -301,6 +301,7 @@ function profilesFilePath(opts = {}) {
 }
 export function resetDisabledCache() {
   disabledCache.clear();
+  customCache.clear();
 }
 export function readDisabledList(opts = {}) {
   if (Array.isArray(opts.disabledProviders)) return opts.disabledProviders.map((x) => String(x));
@@ -330,6 +331,47 @@ export function readDisabledList(opts = {}) {
   disabledCache.set(path, { sig, list });
   return list;
 }
+
+/**
+ * custom-provider-family-rows: `providers.custom: [{ id, family?, label?, models? }]` in profiles.json, the custom / fake ACP
+ * providers the registry gives a family row (provider-registry.mjs customProviders). Same file, test isolation and cache
+ * rules as providers.disabled above. Returns the same array while the file is unchanged (the registry memoizes on it).
+ * r1 (rn-4ce9e688b6a3 L4): the file is stat'ed at most once per CUSTOM_RECHECK_MS per path (canonicalFamily / isKnownProvider
+ * read it on every unknown name); resetDisabledCache forces a re-read.
+ */
+const CUSTOM_RECHECK_MS = 2000;
+const customCache = new Map(); // path -> { sig, list, at }
+export function readCustomProviderList(opts = {}) {
+  if (underTestRunner() && !(opts.profilesPath || process.env.VIBESQUAD_PROFILES_PATH)) return [];
+  const path = profilesFilePath(opts);
+  const hit = customCache.get(path);
+  const now = Date.now();
+  if (hit && now - hit.at < CUSTOM_RECHECK_MS) return hit.list;
+  if (isForbiddenRealHome(dirname(path))) return [];
+  let sig;
+  try {
+    const st = statSync(path);
+    sig = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    customCache.set(path, { sig: "", list: [], at: now });
+    return [];
+  }
+  if (hit && hit.sig === sig) {
+    hit.at = now;
+    return hit.list;
+  }
+  let list = [];
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+    const c = raw && !Array.isArray(raw) ? raw.providers?.custom : null;
+    if (Array.isArray(c)) list = c.filter((e) => e && typeof e === "object" && !Array.isArray(e));
+  } catch {
+    list = [];
+  }
+  customCache.set(path, { sig, list, at: now });
+  return list;
+}
+setCustomProviderLoader(() => readCustomProviderList());
 
 /** The route families a disabled list covers (each entry, its cap kin, and its model family's routes). */
 export function disabledFamilies(opts = {}) {

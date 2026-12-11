@@ -1,8 +1,10 @@
 // Per-model price table (USD per 1M tokens) so ACP adapters can put a costUsd on turn_done like the claude adapter does.
 // Dated 2026-11-07, LIST-PRICE ESTIMATES (not read from any provider API): verify against the provider's pricing page
-// when a number matters. Keys match by longest prefix after stripping a "provider/" prefix and a -low/-medium/-high/-minimal variant.
+// when a number matters. Keys match by longest prefix after stripping a "provider/" (or "provider/vendor/") prefix and a -low/-medium/-high/-minimal variant.
 // Entries may be a flat { input, output, cachedRead } or a list of { from?: ISO date, input, output, cachedRead } tiers.
 // Unknown model -> no price -> callers omit costUsd (never write 0).
+import { localRouteOf } from '../../server/provider-registry.mjs';
+
 export const MODEL_PRICES = {
   'deepseek-v4-pro': { input: 0.55, output: 2.2, cachedRead: 0.055 },
   'deepseek-v4-flash': { input: 0.14, output: 0.28, cachedRead: 0.014 },
@@ -21,7 +23,15 @@ export const MODEL_PRICES = {
   'gpt-5-nano': { input: 0.05, output: 0.4, cachedRead: 0.005 },
   'gpt-5': { input: 1.25, output: 10, cachedRead: 0.125 },
   'gemini-3.8-flash': { input: 0.5, output: 3, cachedRead: 0.05 },
+  // B6 2026-12-11: Qwen / Llama hosted on opencode, LIST-PRICE ESTIMATES (not re-read live; no spend until the plan's Open item
+  // is answered). qwen3-coder-plus: first input tier (<=32K): https://openrouter.ai/qwen/qwen3-coder-plus
+  'qwen3-coder-plus': { input: 1, output: 5, cachedRead: 0.1 },
+  // llama-4-maverick: https://openrouter.ai/meta-llama/llama-4-maverick (lowest listed host; no cache discount listed)
+  'llama-4-maverick': { input: 0.15, output: 0.6 },
 };
+
+/** B6: model ids on a local route (registry LOCAL_MODEL_ROUTES: "ollama/<tag>") run on the owner's machine: price 0. */
+const LOCAL_PRICE = Object.freeze({ input: 0, output: 0, cachedRead: 0 });
 
 export function validateModelPrices(prices = MODEL_PRICES) {
   const badKeys = [];
@@ -44,7 +54,8 @@ export function validateModelPrices(prices = MODEL_PRICES) {
 validateModelPrices(MODEL_PRICES);
 
 export function normalizeModelId(model) {
-  return String(model ?? '').toLowerCase().replace(/^[^/]+\//, '').replace(/-(minimal|low|medium|high)$/, '');
+  // B6: the whole vendor path goes ("openrouter/qwen/qwen3-coder-plus" -> "qwen3-coder-plus"); no price key has a "/".
+  return String(model ?? '').toLowerCase().replace(/^.*\//, '').replace(/-(minimal|low|medium|high)$/, '');
 }
 
 export function pickTier(entry, atMs) {
@@ -69,6 +80,8 @@ export function pickTier(entry, atMs) {
 }
 
 export function priceFor(model, atMs = Date.now()) {
+  // B6: before the provider prefix is stripped (normalizeModelId), so "ollama/qwen3-coder:30b" is local, not "qwen3-coder".
+  if (localRouteOf(model)) return { ...LOCAL_PRICE };
   const id = normalizeModelId(model);
   if (!id) return null;
   const key = Object.keys(MODEL_PRICES).filter((k) => id === k || id.startsWith(`${k}-`) || id.startsWith(`${k}.`)).sort((a, b) => b.length - a.length)[0];

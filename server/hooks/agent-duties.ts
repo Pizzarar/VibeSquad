@@ -3503,8 +3503,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const finalPm = splitProviderModel(String(next.provider ?? provider ?? ""), String(next.model ?? ""));
           const finalFam = reviewFamilyOf(finalPm.provider || String(next.provider ?? provider ?? ""), finalPm.model || String(next.model ?? ""));
           const finalModel = finalPm.model || String(next.model ?? "");
-          // B3: a reviewer of an unresolved family (agy's GPT pool, an unknown model or provider) may be any family it could
-          // be (writerFamiliesOfRun's fail-closed set); it never reviews a scope one of those families wrote.
+          // B3: a reviewer of an unresolved family (a model of a lineage its provider has no row for, an unknown model or
+          // provider) may be any family it could be (writerFamiliesOfRun's fail-closed set); it never reviews a scope one of
+          // those families wrote.
           const finalMaybe = finalFam ? [] : writerFamiliesOfRun({ provider: finalPm.provider || String(next.provider ?? provider ?? ""), model: finalModel }).families;
           const finalMaybeWriter = finalMaybe.filter((f: string) => reviewWriter!.families.includes(f));
           if (finalFam && reviewWriter.families.includes(finalFam) && crossOk(finalFam, finalModel)) {
