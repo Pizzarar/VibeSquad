@@ -3,6 +3,7 @@
 // variables, `Verb-Vs*` function names, no parameter aliases like -LP, no pwsh-7-only operators) over every script the
 // scratch code sends; and a real pwsh run of the packed create / list / sweep scripts against a fixture home (skipped,
 // with the reason, when pwsh is missing). Rule under test: when unsure, keep the dir.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
