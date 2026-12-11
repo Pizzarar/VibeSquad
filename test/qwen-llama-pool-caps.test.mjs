@@ -45,9 +45,11 @@ test("#1 an upstream failure on a Qwen / Llama run writes the pool's cap key; De
   const e = { type: "exit", upstream: true, error: "Internal error: Internal service failure" };
   for (const { pool, mid } of POOLS) {
     const wrote = [];
+    // The stub's doc has no entry for the key (as a fresh real write would carry this exit's own reason / resetsAt), so
+    // capProviderOnUpstreamExit does not read it as "a longer cap won the race".
     const cap = (provider) => {
       wrote.push(provider);
-      return { [provider]: { reason: "x" } };
+      return {};
     };
     const out = capProviderOnUpstreamExit(capFamilyOf({ provider: "opencode", model: mid }), e, { cap, readCaps: () => ({}), log() {}, now: 1 });
     assert.equal(out?.kind, "upstream");
@@ -73,7 +75,7 @@ test("independence: a DeepSeek cap and a Qwen / Llama cap never stop each other 
       ["deepseek", "opencode", pool],
     ]) {
       setProviderCapped(capKey, true, { cappedProvidersPath: capPath, reason: "test" });
-      assert.ok(readCappedProviders({ cappedProvidersPath: capPath })[capKey], `${capKey} written under its own key`);
+      assert.ok(readCappedProviders(disk)[capKey], `${capKey} written under its own key`);
       assert.equal(isProviderOverQuota(stops, [], 95, disk).overQuota, true, `${capKey} cap stops ${stops}`);
       assert.equal(isProviderOverQuota(free, [], 95, disk).overQuota, false, `${capKey} cap leaves ${free} free`);
       const usage = [exhausted(capKey)];
