@@ -3500,7 +3500,17 @@ function commandWorktree(flags) {
       apply,
       liveCwds,
       holdCwds,
-      scratchSweep: flags.here ? null : ({ heartbeat }) => sweepScratch({ root: scratchRoot, apply, liveCwds, refreshLiveCwds: refreshScratchCwds, heartbeat }),
+      scratchSweep: flags.here
+        ? null
+        : ({ heartbeat, report }) =>
+            sweepScratch({
+              root: scratchRoot,
+              apply,
+              liveCwds,
+              refreshLiveCwds: refreshScratchCwds,
+              heartbeat,
+              dryRunGoneBranches: apply ? null : new Set((report?.repos ?? []).flatMap((r) => (r.results ?? []).filter((x) => x.action === "would-remove" && x.branch).map((x) => x.branch))),
+            }),
       onProgress: progress,
       ...(stepTimeoutMs ? { stepTimeoutMs } : {}),
       // A full sweep runs for minutes: re-read the roster (at most every 30s) right before each removal.

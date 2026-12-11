@@ -9,6 +9,9 @@
 // Dry run by default (logs would-remove): removal needs `apply: true` (server: VS_WORKTREE_AUTOSWEEP=apply). An apply holds
 // the sanctuary sweep lock (shared with `vs worktree sweep --apply`). In the server the synchronous git work (discovery and
 // the sweep itself) runs in a worker thread, so the event loop is never blocked.
+// idea-2040 (PLAN_INBOX_1211A A): the same tick sweeps managed scratch (server/managed-scratch.mjs) of the units the moved
+// merges name, inside the same lock and after their worktrees: forge dirs in the heavy step, remote (mediapp) dirs afterwards
+// through sweepRemoteScratchPhase (re-takes the lock, re-judges on forge in the worker, then the host checks and removes).
 // idea-518: a quiet tick spawns no git at all. Each repo's default-branch tips are read from .git with async fs (git-refs-fs.mjs),
 // yielding to the event loop between repos; `git for-each-ref` is only the fallback when .git cannot be parsed. On Windows every
 // git child costs a synchronous CreateProcess on the server loop (11-21: one per sanctuary repo every 2 min, ~5% of stall
@@ -16,6 +19,7 @@
 import { execFile } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { gitDirsFs, resolveRefsFs } from "./git-refs-fs.mjs";
+import { defaultRunRemotePs, judgeRemoteScratch, scratchCandidateFilter, sweepRemoteScratchPhase, sweepScratch } from "./managed-scratch.mjs";
 import {
   acquireSweepLock,
   defaultGit,
@@ -23,6 +27,7 @@ import {
   discoverSanctuaryRepos,
   holdAgentCwds,
   liveAgentCwds,
+  resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
   sweepMergedWorktrees,
 } from "./team-worktrees.mjs";
@@ -83,6 +88,10 @@ export function mergesBetween(repoRoot, prev, tip, { git = defaultGit } = {}) {
  * are plain data (structured-clone safe); `git` and `discover` are only injectable in-process (tests).
  */
 export const AUTOSWEEP_HEAVY = {
+  /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
+  scratchJudge({ scratchRoot, keys, now, git = defaultGit }) {
+    return judgeRemoteScratch({ root: scratchRoot, keys, now, git });
+  },
   /** Sanctuary repos and their default branch: [{ repo: { name, repoRoot }, def: { name, refs } }]. */
   repos({ root, git = defaultGit, discover = discoverSanctuaryRepos }) {
     return discover(root).repos.map((r) => ({ repo: { name: r.name, repoRoot: r.repoRoot }, def: detectDefaultBranch(r.repoRoot, { git }) }));
@@ -90,12 +99,15 @@ export const AUTOSWEEP_HEAVY = {
   /**
    * groups: [{ repo, def, moves: [{ ref, prev, tip }] }], one per repo (several moved refs of a repo are swept once).
    * With apply, holds the sweep lock for the whole call; busy -> { busy }. Returns { results: [{ repo, via, refs, ...r }] }.
+   * idea-2040: with `scratchRoot`, also { scratch: { results, remote } }: managed scratch of the same merged units (records
+   * whose branch a merge names or whose tip is a merged parent), judged after the worktrees under the same lock.
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit }) {
+  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
       const results = [];
+      const scratchFilters = [];
       for (const { repo, def, moves } of groups) {
         const heads = new Map();
         const names = new Map();
@@ -106,6 +118,7 @@ export const AUTOSWEEP_HEAVY = {
           }
         }
         if (!heads.size && !names.size) continue;
+        if (scratchRoot) scratchFilters.push(scratchCandidateFilter({ repoRoot: repo.repoRoot, heads, names, git }));
         const res = sweepMergedWorktrees(repo.repoRoot, {
           apply,
           liveCwds,
@@ -123,7 +136,24 @@ export const AUTOSWEEP_HEAVY = {
           results.push({ repo: repo.name, via, refs: moves.map((m) => m.ref).join(","), ...r });
         }
       }
-      return { results };
+      if (!scratchRoot || !scratchFilters.length) return { results };
+      let scratch;
+      try {
+        const s = sweepScratch({
+          root: scratchRoot,
+          apply,
+          liveCwds,
+          git,
+          now,
+          heartbeat: apply ? release.beat : null,
+          only: (rec) => scratchFilters.some((f) => f(rec)),
+          dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),
+        });
+        scratch = { results: s.results, remote: s.remote, ...(s.skipped ? { skipped: s.skipped } : {}) };
+      } catch (e) {
+        scratch = { error: String(e?.message ?? e), results: [], remote: [] };
+      }
+      return { results, scratch };
     } finally {
       release();
     }
@@ -171,6 +201,8 @@ export function createWorktreeAutoSweep({
   now = () => Date.now(),
   apply = false,
   runHeavy = null,
+  scratchRoot = resolveManagedScratchRoot(),
+  runPs = defaultRunRemotePs,
 } = {}) {
   const heavy = runHeavy ?? (async (name, args) => AUTOSWEEP_HEAVY[name]({ ...args, git, discover }));
   const tips = new Map(); // `${repoRoot}|${ref}` -> last seen sha
@@ -229,7 +261,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now() });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };
@@ -245,7 +277,36 @@ export function createWorktreeAutoSweep({
     }
     const removed = res.results.filter((r) => r.action === "removed").length;
     const wouldRemove = res.results.filter((r) => r.action === "would-remove").length;
-    return { apply, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results };
+    const out = { apply, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results };
+    if (!res.scratch) return out;
+    // idea-2040: scratch of the same units. Forge dirs were judged in the heavy step; remote ones go to their host now.
+    let scratch = [...(res.scratch.results ?? []).filter((r) => r.action !== "remote-check")];
+    if (res.scratch.error) say(`scratch-autosweep error: ${res.scratch.error}`);
+    if (res.scratch.remote?.length) {
+      try {
+        const remote = await sweepRemoteScratchPhase({
+          candidates: res.scratch.remote,
+          apply,
+          root: scratchRoot,
+          lockRoot: root,
+          runPs,
+          now: now(),
+          judge: (keys) => heavy("scratchJudge", { scratchRoot, keys, now: now() }),
+        });
+        scratch = scratch.concat(remote.results);
+      } catch (e) {
+        say(`scratch-autosweep remote error: ${e?.message ?? e}`);
+      }
+    }
+    for (const r of scratch) {
+      const what = `host=${r.host} unit=${r.project}/${r.unit} branch=${r.branch ?? "?"}`;
+      say(
+        r.action === "removed" || r.action === "would-remove" || r.action === "trashed"
+          ? `scratch-autosweep ${r.action} ${what}${r.bytes ? ` bytes=${r.bytes}${r.capped ? "+" : ""}` : ""}`
+          : `scratch-autosweep ${r.action} ${what}${r.reason ? ` reason=${r.reason}` : ""}`,
+      );
+    }
+    return { ...out, scratch };
   }
 
   return { tick };

@@ -583,6 +583,8 @@ function removeLocalUnit(real, rootR, project, unit) {
  *   holdersOf       (realDir) => pids[] | null (defaultHoldersOf); a hit keeps ("open-handle"), null keeps ("open-handle-unknown").
  *   sizeOf          (realDir) => { bytes, capped } (scratchDirBytes).
  *   freshGraceMs    a record younger than this is kept ("fresh"), FRESH_GRACE_MS.
+ *   dryRunGoneBranches  optional Set of branches whose worktree the same dry run would remove: a dry run reports their
+ *                   scratch as it would be judged after that removal. Ignored on apply (the worktree must really be gone).
  * Returns { root, apply, results, remote, trashPurged }: `results` judge forge dirs (and remote records that failed a
  * forge-side check); `remote` lists remote records that passed every forge-side check, for sweepRemoteScratch.
  */
@@ -598,7 +600,9 @@ export function sweepScratch({
   sizeOf = (d) => scratchDirBytes(d),
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
+  dryRunGoneBranches = null,
 } = {}) {
+  const assumeGone = !apply && dryRunGoneBranches instanceof Set ? dryRunGoneBranches : null;
   const rootAbs = resolve(root);
   if (isForbiddenRealHome(rootAbs)) return { root: rootAbs, apply, skipped: "test-real-home", results: [], remote: [], trashPurged: 0 };
   if (!existsSync(rootAbs)) return { root: rootAbs, apply, results: [], remote: [], trashPurged: 0 };
@@ -647,7 +651,7 @@ export function sweepScratch({
       // W1 keeps a unit's worktree until it is merged, clean and free of live/held cwds: while it stands, so does its scratch.
       const wts = m.ctx?.worktrees;
       if (!Array.isArray(wts)) return keep("worktrees-unknown");
-      if (wts.some((w) => w.branch === rec.branch)) return keep("worktree-present");
+      if (wts.some((w) => w.branch === rec.branch && !assumeGone?.has(w.branch))) return keep("worktree-present");
       if (!isLocal) {
         // Pinned/dirty/open-handle and the removal itself are judged on the host (sweepRemoteScratch).
         Object.assign(r, { action: "remote-check", reason: null });
@@ -798,6 +802,16 @@ export async function sweepRemoteScratch({ candidates = [], apply = false, runPs
 }
 
 /**
+ * Forge-side re-judgement of remote records named by `keys` ("<host>/<project>/<unit>"), report only: { results, remote }.
+ * liveCwds [] is fine here: only remote records pass, and forge cwds never sit inside a remote dir. Plain data in and out.
+ */
+export function judgeRemoteScratch({ root = resolveManagedScratchRoot(), keys = [], git = defaultGit, freshGraceMs = FRESH_GRACE_MS, now = Date.now(), heartbeat = null } = {}) {
+  const want = new Set(keys);
+  const res = sweepScratch({ root, apply: false, liveCwds: [], git, freshGraceMs, now, heartbeat, only: (r) => r.host !== LOCAL_HOST && want.has(`${r.host}/${r.project}/${r.unit}`) });
+  return { results: res.results, remote: res.remote };
+}
+
+/**
  * The remote phase after a forge sweep (`vs worktree sweep`, the auto-sweep): `candidates` = sweepScratch().remote.
  * Dry run: one report call per batch, no lock. Apply: takes the sanctuary sweep lock (busy = every candidate kept),
  * re-judges the candidates on forge under it (merged, own commit, no worktree, fresh), then removes on the host. Async.
@@ -812,6 +826,7 @@ export async function sweepRemoteScratchPhase({
   acquire = (r) => acquireSweepLock(r),
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
+  judge = null,
 } = {}) {
   const remote = (candidates ?? []).filter((c) => c && c.host !== LOCAL_HOST);
   if (!remote.length) return { apply, results: [] };
@@ -824,9 +839,15 @@ export async function sweepRemoteScratchPhase({
     return { apply, busy: true, results: remote.map((c) => ({ host: c.host, project: c.project, unit: c.unit, branch: c.branch ?? null, action: "kept", reason: "sweep-busy" })) };
   }
   try {
-    const keys = new Set(remote.map((c) => `${c.host}/${c.project}/${c.unit}`));
-    // liveCwds [] is fine here: only remote records pass `only`, and forge cwds never sit inside a remote dir.
-    const again = sweepScratch({ root, apply: false, liveCwds: [], git, freshGraceMs, now, heartbeat: release.beat, only: (r) => r.host !== LOCAL_HOST && keys.has(`${r.host}/${r.project}/${r.unit}`) });
+    const keys = remote.map((c) => `${c.host}/${c.project}/${c.unit}`);
+    // `judge(keys)` lets the server run the forge re-check in its worker thread; default in-process (judgeRemoteScratch).
+    let again = null;
+    try {
+      again = judge ? await judge(keys) : judgeRemoteScratch({ root, keys, git, freshGraceMs, now, heartbeat: release.beat });
+    } catch {}
+    if (!Array.isArray(again?.results) || !Array.isArray(again?.remote)) {
+      return { apply, results: remote.map((c) => ({ host: c.host, project: c.project, unit: c.unit, branch: c.branch ?? null, action: "kept", reason: "rejudge-failed" })) };
+    }
     const kept = again.results.filter((r) => r.action !== "remote-check");
     const res = await sweepRemoteScratch({ candidates: again.remote, apply: true, runPs, heartbeat: release.beat });
     return { apply, results: [...kept, ...res.results] };

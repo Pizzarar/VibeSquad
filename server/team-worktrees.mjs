@@ -1720,13 +1720,14 @@ export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot()) {
  */
 export function sweepAllRepos(opts = {}) {
   const { root = resolveManagedWorktreeRoot(), apply = false, scratchSweep = null } = opts;
-  // idea-2040: `scratchSweep({ heartbeat })` (managed-scratch.mjs sweepScratch) runs after the worktrees, inside the same
-  // lock, so a unit's worktree and its scratch are judged in one pass; its result is `scratch` on the report.
+  // idea-2040: `scratchSweep({ heartbeat, report })` (managed-scratch.mjs sweepScratch) runs after the worktrees, inside the
+  // same lock, so a unit's worktree and its scratch are judged in one pass (`report` = the worktree result, for a dry run's
+  // would-remove branches); its result is `scratch` on the report.
   const withScratch = (res, heartbeat) => {
     if (typeof scratchSweep !== "function") return res;
     let scratch;
     try {
-      scratch = scratchSweep({ heartbeat });
+      scratch = scratchSweep({ heartbeat, report: res });
     } catch (e) {
       scratch = { error: String(e?.message ?? e), results: [], remote: [] };
     }
