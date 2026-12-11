@@ -15,7 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { canonicalFamily } from "./provider-registry.mjs";
+import { canonicalFamily, crossLineProviderOf } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -32,7 +32,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { claudeCrossBlocker, claudeCrossVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf } from "./review-writer.mjs";
+import { crossLineBlocker, crossLineVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf } from "./review-writer.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
@@ -172,16 +172,20 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * `claudeCross` (idea-1798): { models, modelsKnown, records } = the Claude writer model lines of the reviewed scope
  * (resolveWriterFamilies writerModels / writerModelsKnown / records, one array per looked-up branch; no records = no writer
  * line self-reviews). A Review that would wait on a Claude writer runs on direct claude instead when
- * claudeCrossRoute allows it (route.claudeCross = { reviewer, mode: "cross" | "self", model, writers }); null/omitted = never.
+ * crossLineRoute (family claude) allows it (route.claudeCross = { reviewer, mode: "cross" | "self", model, writers }); null/omitted = never.
  * A refused Claude pin keeps reviewWaits.kind "pinned" with `crossReason` (idea-2217: names the free lines); an unpinned
  * wait whose records disagree carries crossReason ambiguous-scope (rn-3a89ae2c810d M1).
+ * `crossLines` (B3): { [family]: { models, modelsKnown, records } } for every writer family (claudeCross = its claude entry
+ * when omitted): a Review that would wait runs on that family's own provider on a line crossLineVerdict allows, once every
+ * other review-chain family is capped (route.crossLine = { family, reviewer, mode, model, writers }). `writersUnresolved`:
+ * some writer run's family is unknown (resolveWriterFamilies unresolved): no cross-line route for any family.
  * `armModel` (X2): the model an arm pins on its own provider (exp6-arm armModel, e.g. carbon -> gemini-4-carbon). It
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any}} [opts]
+ * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null } = {}) {
+export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -282,14 +286,23 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
     // used, when gemini and opencode are both hard-capped (review-writer.mjs claudeCrossVerdict).
     // idea-2217: or, when no line is free of the writers (or the models are unknown), the same line (binding self-review).
-    if (reviewWaits && claudeCross) {
-      const cross = claudeCrossRoute({ writers, claudeCross, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
-      if (cross?.refused) {
-        reviewWaits = { ...reviewWaits, crossReason: cross.refused };
-      } else if (cross) {
-        route = cross;
-        reviewWaits = null;
+    // B3: the same for ANY writer family with line data (`crossLines`): its own model lines, once every other review-chain
+    // family is capped (crossLineBlocker). Writer families are tried in their order; the first refusal names the hint.
+    const lineData = crossLines ?? (claudeCross ? { claude: claudeCross } : null);
+    if (reviewWaits && lineData) {
+      let refused = "";
+      for (const family of writers) {
+        if (!lineData[family]) continue;
+        const cross = crossLineRoute({ family, data: lineData[family], writers, writersUnresolved, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
+        if (cross?.refused) {
+          refused = refused || cross.refused;
+        } else if (cross) {
+          route = cross;
+          reviewWaits = null;
+          break;
+        }
       }
+      if (reviewWaits && refused) reviewWaits = { ...reviewWaits, crossReason: refused };
     }
     const skipped = order0.some((p) => writerRoute.has(routeProviderFamily(p)));
     route = { ...route, writerFamilies: [...writers], ...(skipped ? { writerSkip: label } : {}) };
@@ -328,31 +341,36 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
  * judges each with the stakes, so Opus+Sonnet+unknown at normal stakes self-reviews on Haiku (the free line) instead of waiting.
  * A pin to the claude family keeps its model (judged the same way: a pinned writer line refuses while another line is
  * free, with `reason` for the hint); a pin to any other family never gets here as claude. A capped claude = null.
- * @returns {any} the route, or null; a refused pin returns { refused: <claudeCrossVerdict reason> }
+ * @returns {any} the route, or null; a refused pin returns { refused: <crossLineVerdict reason> }
  */
-function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
+function crossLineRoute({ family, data, writers, writersUnresolved = false, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
   const pre = {
+    family,
     writers,
-    writerModels: claudeCross.models ?? [],
-    ...(Array.isArray(claudeCross.records) ? { records: claudeCross.records } : {}),
-    writerModelsKnown: claudeCross.modelsKnown === true,
+    writersUnresolved,
+    writerModels: data.models ?? [],
+    ...(Array.isArray(data.records) ? { records: data.records } : {}),
+    writerModelsKnown: data.modelsKnown === true,
     caps,
     stakes,
   };
-  if (claudeCrossBlocker(pre)) return null;
-  if (explicit && reviewFamilyOf(ovProvider, ovModel) !== "claude") return null;
+  if (crossLineBlocker(pre)) return null;
+  if (explicit && reviewFamilyOf(ovProvider, ovModel) !== family) return null;
+  // B3: the family's own provider route (claude -> direct claude, gemini -> antigravity-cli, deepseek -> opencode, codex).
+  const provider = crossLineProviderOf(family);
+  if (!provider) return null;
   const picks = [];
   if (explicit && ovModel) picks.push(ovModel);
   else {
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
     for (const t of [first, "top", "mid", "cheap"]) {
-      const m = rungs?.claude?.[t]?.model;
+      const m = rungs?.[provider]?.[t]?.model;
       if (m && !picks.includes(m)) picks.push(m);
     }
   }
   const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];
   const recordLines = (pre.records ?? []).flat();
-  const judged = picks.map((m) => ({ m, v: claudeCrossVerdict({ ...pre, reviewerModel: m }) }));
+  const judged = picks.map((m) => ({ m, v: crossLineVerdict({ ...pre, reviewerModel: m }) }));
   const cross = judged.find((j) => j.v.mode === "cross");
   // Self: prefer a line no known writer used, then one the branch record did not use, else the first (the stakes' rung).
   // The verdict already keeps tierA off Haiku (L3), and Haiku is fair at other stakes (M2: Opus+Sonnet+unknown never waits).
@@ -366,12 +384,14 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
     const ambiguous = judged.find((j) => j.v.reason.startsWith("ambiguous-scope"));
     return ambiguous ? { refused: ambiguous.v.reason } : null;
   }
-  const crossTable = { ...table, [found.key]: { ...table[found.key], providers: ["claude"] } };
-  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider: "claude", model } }, { roles: crossTable });
-  if (!route?.provider || route.capped || route.provider !== "claude") return null;
-  const v = claudeCrossVerdict({ ...pre, reviewerModel: route.model });
+  const crossTable = { ...table, [found.key]: { ...table[found.key], providers: [provider] } };
+  const route = resolveRoute({ ...base, ...(family === "claude" ? { directClaude: true } : {}), explicit: { provider, model } }, { roles: crossTable });
+  if (!route?.provider || route.capped || route.provider !== provider) return null;
+  const v = crossLineVerdict({ ...pre, reviewerModel: route.model });
   if (!v.ok) return null;
-  return { ...route, claudeCross: { reviewer: v.reviewer, mode: v.mode, model: route.model, writers: [...knownLines] } };
+  const info = { reviewer: v.reviewer, mode: v.mode, model: route.model, writers: [...knownLines] };
+  // route.crossLine (B3, any family) + route.claudeCross (the idea-1798 shape, claude only).
+  return { ...route, crossLine: { family, ...info }, ...(family === "claude" ? { claudeCross: info } : {}) };
 }
 
 /**
