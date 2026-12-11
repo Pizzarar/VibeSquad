@@ -229,3 +229,58 @@ test("decision 1 scratchDirt: build-output dirs are not entered (no scan-capped)
     writeFileSync(join(cloneOf(origin, join(self, "a", "repo")), "README.md"), "changed\n");
     assert.equal(scratchDirt(self).reason, "dirty");
   }));
+
+test("L1 readScratchRecords: the raw project and unit must equal the dir and file names, not just after cleaning", () =>
+  withTmp(async (tmp) => {
+    const { recordScratch, readScratchRecords, sweepScratch } = await import("../server/managed-scratch.mjs");
+    const root = join(tmp, "scratch");
+    recordScratch(root, { host: "mediapp", project: "P", unit: "u", branch: "u", repoRoot: tmp, now: OLD });
+    const dir = join(root, ".registry", "mediapp", "P");
+    const base = { host: "mediapp", branch: "b", repoRoot: tmp, path: null, createdAt: new Date(OLD).toISOString() };
+    writeFileSync(join(dir, "v.json"), JSON.stringify({ ...base, project: "P/", unit: "v" })); // cleans to P
+    writeFileSync(join(dir, "w.json"), JSON.stringify({ ...base, project: "P", unit: "w.git" })); // cleans to w
+    writeFileSync(join(dir, "x.json"), JSON.stringify({ ...base, host: "MediaPP", project: "P", unit: "x" }));
+    const by = Object.fromEntries(readScratchRecords(root).map((r) => [r.unit, r]));
+    assert.equal(by.u.error, undefined);
+    for (const k of ["v", "w", "x"]) assert.match(by[k].error, /does not match its file name/, k);
+    const res = sweepScratch({ root, now: NOW, liveCwds: [], worktreeRoot: join(tmp, "none") });
+    for (const r of res.results.filter((x) => x.unit !== "u")) assert.equal(r.reason, "record-unreadable");
+  }));
+
+test("L3 case collisions on a remote host: recordScratch refuses the second spelling; the sweep keeps colliding records", () =>
+  withTmp(async (tmp) => {
+    const { recordScratch, sweepScratch } = await import("../server/managed-scratch.mjs");
+    const root = join(tmp, "scratch");
+    const rec = (host, project, unit) => recordScratch(root, { host, project, unit, branch: unit, repoRoot: tmp, now: OLD });
+    rec("mediapp", "Proj", "unit-a");
+    assert.throws(() => rec("mediapp", "proj", "unit-b"), /differs only in case from the recorded Proj/);
+    assert.throws(() => rec("mediapp", "Proj", "Unit-A"), /differs only in case from the recorded Proj\/unit-a/);
+    rec("mediapp", "Proj", "unit-a"); // the same spelling again is fine
+    rec("mediapp", "Proj", "unit-b");
+    rec("otherhost", "proj", "Unit-A"); // another host is another namespace
+    rec("local", "proj", "Unit-A"); // forge is case-sensitive
+    // Records that collide anyway (written before this check): both kept.
+    const base = { host: "mediapp", branch: "x", repoRoot: tmp, path: null, createdAt: new Date(OLD).toISOString() };
+    mkdirSync(join(root, ".registry", "mediapp", "proj"), { recursive: true });
+    writeFileSync(join(root, ".registry", "mediapp", "proj", "unit-b.json"), JSON.stringify({ ...base, project: "proj", unit: "unit-b" }));
+    const res = sweepScratch({ root, now: NOW, liveCwds: [], worktreeRoot: join(tmp, "none") });
+    const reasons = Object.fromEntries(res.results.map((r) => [`${r.host}/${r.project}/${r.unit}`, r.reason]));
+    assert.equal(reasons["mediapp/Proj/unit-b"], "case-collision");
+    assert.equal(reasons["mediapp/proj/unit-b"], "case-collision");
+    assert.notEqual(reasons["mediapp/Proj/unit-a"], "case-collision");
+    assert.ok(!res.remote.some((c) => c.unit === "unit-b"), "never handed to the remote phase");
+  }));
+
+test("L3 createRemoteScratch: a case-only clash is refused before the remote dir is made", () =>
+  withTmp(async (tmp) => {
+    const { createRemoteScratch, recordScratch } = await import("../server/managed-scratch.mjs");
+    const root = join(tmp, "scratch");
+    recordScratch(root, { host: "mediapp", project: "Proj", unit: "unit-a", branch: "unit-a", repoRoot: tmp, now: OLD });
+    let calls = 0;
+    const runPs = async () => {
+      calls++;
+      return { exitCode: 0, stdout: "VS-SCRATCH PATH C:\\Users\\u\\vs-scratch\\proj\\unit-a\r\n" };
+    };
+    await assert.rejects(createRemoteScratch({ root, host: "mediapp", project: "proj", unit: "unit-a", branch: "unit-a", repoRoot: tmp, runPs }), /differs only in case/);
+    assert.equal(calls, 0, "no remote call");
+  }));

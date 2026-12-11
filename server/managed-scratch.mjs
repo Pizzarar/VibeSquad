@@ -159,6 +159,11 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
   const p = scratchNameOf(project, "project");
   const u = scratchNameOf(unit, "unit");
   const rootR = realRoot(root);
+  // L3: a remote host (Windows) folds case, so `P/a` and `p/A` would be one dir there: refuse the second spelling.
+  if (h !== LOCAL_HOST) {
+    const clash = caseClash(join(rootR, SCRATCH_REGISTRY_DIR, h), p, u);
+    if (clash) throw new Error(`scratch ${p}/${u} on ${h} differs only in case from the recorded ${clash}; use that name`);
+  }
   const dir = ensureRealDir(ensureRealDir(ensureRealDir(rootR, SCRATCH_REGISTRY_DIR), h), p);
   const file = join(dir, `${u}.json`);
   let prev = null;
@@ -186,6 +191,37 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
   return rec;
 }
 
+/** L3: an existing `<project>` or `<project>/<unit>` under a host's registry dir equal to p / u ignoring case only. */
+function caseClash(hostDir, p, u) {
+  const names = (d, pick) => {
+    try {
+      return readdirSync(d, { withFileTypes: true }).filter(pick).map((x) => x.name);
+    } catch {
+      return [];
+    }
+  };
+  for (const proj of names(hostDir, (x) => x.isDirectory())) {
+    if (proj.toLowerCase() !== p.toLowerCase()) continue;
+    if (proj !== p) return proj;
+    for (const f of names(join(hostDir, proj), (x) => x.isFile() && x.name.endsWith(".json"))) {
+      const unit = f.slice(0, -5);
+      if (unit !== u && unit.toLowerCase() === u.toLowerCase()) return `${proj}/${unit}`;
+    }
+  }
+  return null;
+}
+
+/** L3: keys (`host/project/unit`, lower case) held by more than one remote record once case is ignored. */
+function remoteCaseCollisions(records) {
+  const seen = new Map();
+  for (const r of records) {
+    if (r.host === LOCAL_HOST) continue;
+    const k = `${r.host}/${r.project}/${r.unit}`.toLowerCase();
+    seen.set(k, (seen.get(k) ?? 0) + 1);
+  }
+  return new Set([...seen].filter(([, n]) => n > 1).map(([k]) => k));
+}
+
 /** Every record under `<root>/.registry` (no link followed). A record that does not parse or validate has `error`. */
 export function readScratchRecords(root = resolveManagedScratchRoot()) {
   const out = [];
@@ -210,8 +246,12 @@ export function readScratchRecords(root = resolveManagedScratchRoot()) {
           rec = JSON.parse(readFileSync(file, "utf8"));
           const ok =
             rec &&
+            // L1: the raw fields must be the file and dir names exactly (not just after cleaning)
+            rec.host === h.name &&
             hostKey(rec.host) === h.name &&
+            rec.project === p.name &&
             scratchNameOf(rec.project, "project") === p.name &&
+            rec.unit === f.name.slice(0, -5) &&
             scratchNameOf(rec.unit, "unit") === f.name.slice(0, -5) &&
             typeof rec.branch === "string" &&
             rec.branch;
@@ -324,6 +364,9 @@ export async function createRemoteScratch({ root = resolveManagedScratchRoot(), 
   const h = hostKey(host);
   const p = scratchNameOf(project, "project");
   const u = scratchNameOf(unit, "unit");
+  // L3: refuse a case-only clash before the remote dir exists (recordScratch would refuse it after)
+  const clash = h === LOCAL_HOST || !existsSync(resolve(root)) ? null : caseClash(join(realRoot(root), SCRATCH_REGISTRY_DIR, h), p, u);
+  if (clash) throw new Error(`scratch ${p}/${u} on ${h} differs only in case from the recorded ${clash}; use that name`);
   const res = await runPs(h, buildRemoteScratchCreateScript(p, u), { timeoutSec: 120 });
   const line = String(res?.stdout ?? "")
     .split(/\r?\n/)
@@ -695,6 +738,7 @@ export function sweepScratch({
   const remote = [];
   const trashPurged = apply && liveKnown ? purgeTrash(rootR) : 0;
   let records = readScratchRecords(rootR);
+  const collisions = remoteCaseCollisions(records); // over every record, before `only` narrows them
   if (only) records = records.filter((r) => !r.error && only(r));
   for (const rec of records) {
     if (heartbeat) heartbeat();
@@ -705,6 +749,7 @@ export function sweepScratch({
     function judge() {
       if (rec.error) return keep("record-unreadable");
       const isLocal = rec.host === LOCAL_HOST;
+      if (!isLocal && collisions.has(`${rec.host}/${rec.project}/${rec.unit}`.toLowerCase())) return keep("case-collision");
       let real = null;
       if (isLocal) {
         const expect = join(rootR, rec.project, rec.unit);
