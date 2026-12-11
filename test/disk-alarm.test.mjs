@@ -311,6 +311,22 @@ test("mediapp is probed at most every 30 min, alarms once with its dirs, and ski
   t += 30 * MIN; await tick();
   const needs = logs.filter((l) => l.type === "needs-you");
   assert.equal(needs.length, 1);
-  assert.equal(needs[0].text, "Disk low on mediapp C:: 100.0 GB free (10%). Biggest: drat-build 300G");
+  assert.equal(needs[0].text, "Disk low on mediapp C: 100.0 GB free (10%). Biggest: drat-build 300G");
   assert.deepEqual(wants.slice(-2), [true, false]); // no walk while the episode is already raised
+});
+
+test("two volumes crossing in one tick walk the dirs once", async () => {
+  let walks = 0;
+  const logs = [];
+  const alarm = createDiskAlarm({
+    platform: "linux",
+    targets: ["/a", "/b"],
+    volumeKey: async (p) => `dev:${p}`,
+    stat: async () => ({ total: 1000 * G, free: 100 * G }),
+    top: async () => { walks++; return [{ name: "drat-build", bytes: 300 * G }]; },
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  await alarm.tick();
+  assert.equal(logs.filter((l) => l.type === "needs-you" && l.text.endsWith("Biggest: drat-build 300G")).length, 2);
+  assert.equal(walks, 1);
 });

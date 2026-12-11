@@ -1,7 +1,6 @@
 // Forge audit R16: off win32 volumes are keyed by stat.dev (not drive letter / path root) and the sanctuary is a target.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { tmpdir } from "node:os";
 import { createDiskAlarm, defaultTargets, defaultVolumeKey } from "../server/disk-alarm.mjs";
 
 const GB = 1024 ** 3;
@@ -38,10 +37,11 @@ test("posix: unresolvable path falls back to the path root; win32 keeps the driv
 });
 
 test("defaultTargets adds the sanctuary root off win32 only", () => {
-  const env = { VIBESQUAD_WORKTREES_DIR: "/srv/wt", LOCALAPPDATA: "" };
+  const env = { VIBESQUAD_WORKTREES_DIR: "/srv/wt", LOCALAPPDATA: "", TMPDIR: "/home/u/.cache/vibesquad-tmp" };
   const linux = defaultTargets("/repo", { platform: "linux", env });
   assert.ok(linux.some((t) => t.replaceAll("\\", "/").endsWith("/srv/wt")));
-  assert.ok(linux.includes(tmpdir()), "/tmp is watched");
+  assert.ok(linux.includes("/home/u/.cache/vibesquad-tmp"), "the injected TMPDIR is watched");
+  assert.ok(linux.includes("/tmp"), "/tmp is watched even when TMPDIR points elsewhere");
   assert.equal(defaultTargets("/repo", { platform: "win32", env }).length, 2);
 });
 

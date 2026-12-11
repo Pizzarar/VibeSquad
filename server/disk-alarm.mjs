@@ -2,14 +2,14 @@
 // sanctuary/runtime (%LOCALAPPDATA%) and the projects drive. Logs a `metric` 'disk-free drive=<X> free=<GB> pct=<n>' (at most hourly unless pct
 // moves >2 points), and raises ONE needs-you to the Squad Overlord per episode when free < 20%; re-arms once free recovers above 25%.
 // Inodes (PLAN_INBOX_1211A B): each volume with an inode table is also alarmed on free inode %, same threshold and re-arm;
-// off win32 the tmpdir (/tmp tmpfs) is a target.
+// off win32 the tmpdir and the literal /tmp (tmpfs) are targets.
 // The needs-you names the biggest dirs under the managed roots (<project>/<unit> of the worktree sanctuary and its
 // `scratch` sibling): sampled and time-capped, walked only when an alarm is about to be raised.
 // mediapp (Windows, no inodes) is probed over `vs remote` at most every 30 min; a busy slot or offline host is a skip.
 // Same shape as idle-lane-kick.mjs: setInterval tick, errors caught, VS_DISK_ALARM=0 opts out. All I/O injectable for tests.
 import { lstat, readdir, stat as fsStat, statfs } from "node:fs/promises";
 import { dirname, join, parse, resolve } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { primaryProjectsDir } from "./brief-path.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
@@ -77,11 +77,12 @@ export async function defaultVolumeKey(p, platform = process.platform, probe = f
 }
 
 export function defaultTargets(rootDir, { platform = process.platform, env = process.env } = {}) {
-  const local = env.LOCALAPPDATA || homedir();
+  const local = env.LOCALAPPDATA || env.HOME || homedir();
   const base = [local, primaryProjectsDir(rootDir)];
   // Off win32 the sanctuary is not under LOCALAPPDATA, so it can sit on its own volume: watch it explicitly.
-  // /tmp is often its own tmpfs with a small inode table (idea-1636).
-  return platform === "win32" ? base : [...base, resolveManagedWorktreeRoot(env), tmpdir()];
+  // /tmp is often its own tmpfs with a small inode table (idea-1636). Named literally: the server's TMPDIR may point
+  // elsewhere (scripts/forge-bootstrap.sh); the device-id dedupe drops the overlap.
+  return platform === "win32" ? base : [...base, resolveManagedWorktreeRoot(env), env.TMPDIR || "/tmp", "/tmp"];
 }
 
 /** Roots VS owns on this host: the worktree sanctuary and the `scratch` sibling under the same managed base. */
@@ -266,7 +267,7 @@ export function createDiskAlarm({
     }
     const worst = Math.min(pct, ipct ?? 100); // blocks OR inodes: either one crossing opens (or holds) the episode
     if (!st.alarmed && worst < DISK_LOW_PCT) {
-      const head = `Disk low on ${drive}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
+      const head = `Disk low on ${drive.replace(/:$/, "")}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
       let dirs = [];
       try {
         dirs = (await topDirs?.()) ?? [];
@@ -285,6 +286,8 @@ export function createDiskAlarm({
   async function tick() {
     const results = [];
     const seen = new Set();
+    let walked; // one walk per tick: every volume that crosses shares the same managed roots
+    const topOnce = top && (() => (walked ??= top()));
     for (const p of targets ?? defaultTargets(rootDir, { platform })) {
       if (!shouldRun()) return results;
       const drive = platform === "win32" ? driveOf(p) : await volumeKey(p);
@@ -300,7 +303,7 @@ export function createDiskAlarm({
       }
       if (!shouldRun()) return results;
       if (!(s.total > 0)) continue;
-      const r = await judge(drive, drive, s, top);
+      const r = await judge(drive, drive, s, topOnce);
       if (!r) return results;
       results.push(r);
     }
