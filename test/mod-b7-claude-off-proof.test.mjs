@@ -4,8 +4,8 @@
 // qwen, llama, the custom family) gets a non-Claude reviewer from another family or a reasoned wait. Fakes only: the echo agent is
 // test/fixtures/fake-echo-acp.mjs (a real child over stdio), no provider is called live. Temp under ~/.cache/vs-test-tmp/mod-b7.
 //
-// mod-pool-caps note: that branch changes crossLineProviderOf so qwen/llama work gets its own pool back once every chain family is
-// capped. The cells marked POOL-CAPS below accept either answer (wait, or a same-pool cross-line reviewer); update them there.
+// mod-pool-caps (merged 20934efe): qwen/llama work falls back to its own pool once every chain family is capped, but only when the
+// caller passes the writer line info (crossLines). The matrix passes none, so those cells still wait; the last test asserts the pool review.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -214,4 +214,31 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
   // Echo work is never reviewed by the echo provider, and echo is no reviewer in any chain.
   assert.equal(matrix.some((m) => m.includes("-> echo-acp")), false);
   if (process.env.B7_PRINT) console.log(matrix.join("\n"));
+}));
+
+// mod-pool-caps (merged 20934efe): once every Review-chain family is capped (Claude off included), qwen/llama work reviews on
+// its own pool (same family, different model line); the local line never reviews at tierA; no line info = still a reasoned wait.
+test("B7 qwen/llama own-family review on the pool when the whole chain is down; tierA never on the local line", proofEnv((e) => {
+  const caps = [...cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }), "antigravity-cli", "opencode"];
+  for (const [family, , mid] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
+    const lines = (models, records) => ({ [family]: { models, records, modelsKnown: true } });
+    const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], caps, ...opts });
+    const midLine = reviewFamilyOf("opencode", mid) === family ? (family === "qwen" ? "plus" : "maverick") : "";
+    // Local-written scope: hosted mid line reviews, at normal and tierA, on the opencode runner, never Claude.
+    for (const stakes of [undefined, "tierA-invariant"]) {
+      const r = review({ stakes, crossLines: lines(["local"], [["local"]]) });
+      assert.equal(r.reviewWaits, undefined, `${family} ${stakes}`);
+      assert.equal(r.profile.provider, "opencode");
+      assert.equal(r.profile.model, mid);
+      assert.equal(r.route.crossLine.mode, "cross");
+      assert.equal(reviewFamilyOf(r.profile.provider, r.profile.model), family, "same family, other line");
+    }
+    // Written on both lines at tierA: self-review on the hosted line, the local line is refused.
+    const both = review({ stakes: "tierA-invariant", crossLines: lines([midLine, "local"], [[midLine, "local"]]) });
+    assert.equal(both.profile.model, mid);
+    assert.equal(both.route.crossLine.mode, "self");
+    // No line information: a reasoned wait, not a guess.
+    const none = review({});
+    assert.ok(none.reviewWaits?.waitingOn.length > 0, `${family} waits with a reason`);
+  }
 }));
