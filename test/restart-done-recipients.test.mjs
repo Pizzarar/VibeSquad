@@ -1,0 +1,273 @@
+// idea-1856: who a finished restart request tells. (a) a requester with a `vs watch --restart` set (armed, or fired since the
+// request was created) gets no close notice: the watch pings it. (b) leads the restart script's own done broadcast reached
+// (doneBroadcast.sent in restart-<ts>.json -> req.result.doneBroadcastLeads) are not told twice. (c) a requester that
+// aborted the request itself is not told about its own abort. (d) a quiet (never prompted) lead gets nothing at all, while
+// a prompted lead on the same request gets exactly one close line.
+import "./setup/hermetic.mjs";
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  abortRestartRequest,
+  createRestartRequest,
+  createRestartRequestLoop,
+  readRestartRequest,
+  requesterHasRestartWatch,
+  stepRequest,
+} from "../server/restart-request.mjs";
+
+const dirs = [];
+after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+const tmp = () => { const d = mkdtempSync(path.join(os.tmpdir(), "vs-1856-")); dirs.push(d); return d; };
+
+const TEAMS = [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }, { id: "bug-chaser" }, { id: "ui" }] }];
+const T0 = Date.parse("2026-12-11T10:00:00.000Z");
+const MIN = 60_000;
+const TIP = "abc1234def";
+const ag = (id, lane, role = "lead", extra = {}) => ({
+  id,
+  title: `${id} · t`,
+  status: "idle",
+  cwd: "",
+  labels: { team: "vibesquad", lane, role, ...extra },
+  createdAt: "2026-12-11T00:00:00Z",
+});
+const OVE = ag("rn-ove", "vibesquad");
+const BUG = ag("rn-bug", "bug-chaser");
+const UI = ag("rn-ui", "ui");
+const W_BUG = ag("rn-w-bug", "bug-chaser", "worker", { "vs.parent": "rn-bug" });
+const W_UI = ag("rn-w-ui", "ui", "worker", { "vs.parent": "rn-ui" });
+const shells = (...ids) => ({ ids, work: Object.fromEntries(ids.map((id, n) => [id, [{ pid: 500 + n, cmd: "npm test" }]])) });
+const NO_HELD = () => ({ ids: [], work: {} });
+
+function writeResult(home, startMs, rec) {
+  const at = new Date(startMs).toISOString();
+  writeFileSync(path.join(home, `restart-${at.replace(/[:.]/g, "-")}.json`), JSON.stringify({ startedAt: at, finishedAt: at, dryRun: false, errors: [], ...rec }));
+}
+
+function writeWatches(home, sets) {
+  writeFileSync(path.join(home, "watches.json"), JSON.stringify({ version: 1, sets }));
+}
+const restartSet = (owner, extra = {}) => ({
+  id: `ws-${owner}-${Math.random().toString(36).slice(2, 8)}`,
+  owner,
+  team: "vibesquad",
+  lane: "vibesquad",
+  createdAt: new Date(T0).toISOString(),
+  stallMin: 15,
+  items: [{ kind: "restart", ref: "next", state: "pending", since: new Date(T0).toISOString() }],
+  pings: [],
+  ...extra,
+});
+
+/** A server loop over `home` with fake runner/vs calls. `requesterWatch` left undefined uses the real watches.json reader. */
+function world(home, { agents = [OVE, BUG, UI, W_BUG], held = shells("rn-w-bug"), requesterWatch } = {}) {
+  const w = { now: T0, agents, held, calls: [], fires: 0 };
+  w.loop = () => createRestartRequestLoop({
+    home,
+    teams: () => TEAMS,
+    now: () => w.now,
+    listAgents: async () => w.agents,
+    heldList: async () => w.held,
+    runVs: async (args) => { w.calls.push(args); return { ok: true }; },
+    fire: async () => { w.fires++; return { ok: true }; },
+    stampOf: () => null,
+    ...(requesterWatch ? { requesterWatch } : {}),
+  });
+  w.sends = () => w.calls.filter((c) => c[0] === "send");
+  w.logs = () => w.calls.filter((c) => c[0] === "log").map((c) => c[2]);
+  return w;
+}
+
+const request = (home, extra = {}) => createRestartRequest(home, {
+  tip: TIP,
+  requestedBy: "rn-ove",
+  team: "vibesquad",
+  lane: "vibesquad",
+  needs: "server-restart",
+  urgent: true,
+  now: T0,
+  ...extra,
+});
+
+/** Drive a request with BUG prompted (it holds a suite) to firing, then to done with `result`. Returns the sends after the asks. */
+async function runToDone(w, home, result = {}) {
+  const loop = w.loop();
+  assert.equal((await loop.tick()).state, "draining");
+  w.held = NO_HELD(); // the suite finishes: BUG is auto-drained after its prompt
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "firing");
+  const asks = w.sends().length;
+  writeResult(home, w.now, { ok: true, ...result });
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "done");
+  w.now += MIN;
+  await loop.tick(); // idempotent: a later tick sends nothing more
+  return w.sends().slice(asks);
+}
+
+// ---- (a) requester with a --restart watch ----------------------------------------------------------------------------
+
+test("idea-1856 (a): requesterHasRestartWatch: armed or fired-since-request restart sets count; old, cancelled, other-owner and non-restart sets do not", () => {
+  const home = tmp();
+  const req = { requestedBy: "rn-ove", createdAt: new Date(T0).toISOString() };
+  assert.equal(requesterHasRestartWatch(req, { home }), false, "no watches.json");
+
+  writeWatches(home, [restartSet("rn-ove")]);
+  assert.equal(requesterHasRestartWatch(req, { home }), true, "armed restart watch");
+
+  writeWatches(home, [restartSet("rn-ove", { firedAt: new Date(T0 + 5 * MIN).toISOString() })]);
+  assert.equal(requesterHasRestartWatch(req, { home }), true, "fired after the request was created");
+
+  writeWatches(home, [restartSet("rn-ove", { firedAt: new Date(T0 - 5 * MIN).toISOString() })]);
+  assert.equal(requesterHasRestartWatch(req, { home }), false, "fired for an earlier restart");
+
+  writeWatches(home, [restartSet("rn-ove", { cancelledAt: new Date(T0 + MIN).toISOString() })]);
+  assert.equal(requesterHasRestartWatch(req, { home }), false, "cancelled");
+
+  writeWatches(home, [restartSet("rn-bug")]);
+  assert.equal(requesterHasRestartWatch(req, { home }), false, "someone else's watch");
+
+  writeWatches(home, [restartSet("rn-ove", { items: [{ kind: "agent", ref: "rn-w-bug", state: "pending", since: new Date(T0).toISOString() }] })]);
+  assert.equal(requesterHasRestartWatch(req, { home }), false, "no restart item");
+
+  writeWatches(home, [restartSet("owner")]);
+  assert.equal(requesterHasRestartWatch({ ...req, requestedBy: "owner" }, { home }), false, "the owner is never an agent requester");
+
+  writeFileSync(path.join(home, "watches.json"), "{not json");
+  assert.equal(requesterHasRestartWatch(req, { home }), false, "unreadable registry fails open to 'not watched'");
+});
+
+test("idea-1856 (a): a requester with an armed --restart watch (real watches.json) gets no close notice; the prompted lead still gets one", async () => {
+  const home = tmp();
+  writeWatches(home, [restartSet("rn-ove")]);
+  const w = world(home);
+  request(home);
+  const closes = await runToDone(w, home);
+  assert.deepEqual(closes.map((c) => c[1]), ["rn-bug"], "requester skipped: its watch pings it");
+  assert.equal(readRestartRequest(home).wake.requester, undefined);
+});
+
+test("idea-1856 (a): a requester whose --restart watch already fired for this request gets no close notice (injected requesterWatch)", async () => {
+  const home = tmp();
+  const seen = [];
+  const w = world(home, { requesterWatch: (req) => { seen.push(req.requestedBy); return true; } });
+  request(home);
+  const closes = await runToDone(w, home);
+  assert.deepEqual(closes.map((c) => c[1]), ["rn-bug"]);
+  assert.deepEqual(seen, ["rn-ove"], "read once, at close");
+});
+
+test("idea-1856 (a) control: with no restart watch the requester gets its own outcome line, without 'lift your hold'", async () => {
+  const home = tmp();
+  writeWatches(home, [restartSet("rn-ove", { firedAt: new Date(T0 - MIN).toISOString() })]); // an old restart's watch
+  const w = world(home);
+  request(home);
+  const closes = await runToDone(w, home);
+  assert.deepEqual(closes.map((c) => c[1]), ["rn-bug", "rn-ove"]);
+  assert.match(closes[1][2], /^restart-done: the VS restart finished .*You requested it; there is no hold to lift\.$/);
+  assert.doesNotMatch(closes[1][2], /Lift your/i);
+  assert.equal(readRestartRequest(home).wake.requester, "rn-ove");
+});
+
+// ---- (b) doneBroadcastLeads dedupe ------------------------------------------------------------------------------------
+
+test("idea-1856 (b): leads the restart script's done broadcast reached are skipped 'told by vs restart'; the others are woken once", async () => {
+  const home = tmp();
+  const w = world(home, { agents: [OVE, BUG, UI, W_BUG, W_UI], held: shells("rn-w-bug", "rn-w-ui") });
+  const { id } = request(home, { requestedBy: "owner" });
+  const closes = await runToDone(w, home, {
+    doneBroadcast: { sent: [{ leadId: "rn-bug", ok: true }, { leadId: "rn-ui", ok: false, error: "busy" }, { ok: true }] },
+  });
+  assert.deepEqual(closes.map((c) => c[1]), ["rn-ui"], "BUG was told by vs restart; UI's broadcast send failed so the request tells it");
+  assert.match(closes[0][2], /^restart-done: .*Lift your background-suite hold/);
+  const req = readRestartRequest(home);
+  assert.deepEqual(req.result.doneBroadcastLeads, ["rn-bug"], "only ok sends with a leadId are kept");
+  assert.deepEqual(req.wake.woken, ["rn-ui"]);
+  // OVE is a lead too here (the owner requested): asked, auto-drained without a prompt.
+  assert.deepEqual(req.wake.skipped, [{ leadId: "rn-ove", reason: "not asked" }, { leadId: "rn-bug", reason: "told by vs restart" }]);
+  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 1, skipped 2: 1 not asked, 1 told by vs restart]`), w.logs().join("\n"));
+});
+
+test("idea-1856 (b): a requester the done broadcast already reached is not told again", async () => {
+  const home = tmp();
+  const w = world(home, { requesterWatch: () => false });
+  request(home);
+  const closes = await runToDone(w, home, { doneBroadcast: { sent: [{ leadId: "rn-ove", ok: true }] } });
+  assert.deepEqual(closes.map((c) => c[1]), ["rn-bug"]);
+});
+
+// ---- (c) requester self-abort -----------------------------------------------------------------------------------------
+
+test("idea-1856 (c): a requester that aborted its own request is not told; the prompted lead is", async () => {
+  const home = tmp();
+  const w = world(home, { requesterWatch: () => false });
+  request(home);
+  const loop = w.loop();
+  assert.equal((await loop.tick()).state, "draining");
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-bug"]);
+  abortRestartRequest(home, { by: "rn-ove", reason: "superseded", now: w.now + MIN });
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "aborted");
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]), ["rn-bug"], "no self-notice to rn-ove");
+  assert.equal(readRestartRequest(home).wake.requester, undefined);
+});
+
+test("idea-1856 (c): self-abort forms (manual, bare, script control) skip the requester; another aborter or a lookalike id does not", () => {
+  const at = new Date(T0).toISOString();
+  const close = (abortReason) => stepRequest({
+    id: "rr-c",
+    tip: TIP,
+    requestedBy: "rn-ove",
+    createdAt: at,
+    state: "aborted",
+    abortReason,
+    asked: { "rn-bug": { team: "vibesquad", lane: "bug-chaser", askedAt: at, promptedAt: at } },
+    drained: {},
+    gone: {},
+  }, { now: T0 + MIN, leads: [{ leadId: "rn-bug", team: "vibesquad", lane: "bug-chaser" }] }).filter((a) => a.kind === "send").map((a) => a.leadId);
+
+  assert.deepEqual(close("aborted by rn-ove"), ["rn-bug"]);
+  assert.deepEqual(close("aborted by rn-ove: superseded"), ["rn-bug"]);
+  assert.deepEqual(close("vs restart abort by rn-ove while the restart waited for runner idle; nothing was stopped"), ["rn-bug"]);
+  assert.deepEqual(close("aborted by owner: not now"), ["rn-bug", "rn-ove"], "someone else aborted: the requester is told");
+  assert.deepEqual(close("aborted by rn-ove2"), ["rn-bug", "rn-ove"], "a different agent whose id starts with the requester's");
+  assert.deepEqual(close("the restart failed: boom"), ["rn-bug", "rn-ove"], "a failure is news to the requester");
+});
+
+// ---- (d) quiet vs prompted on one request -----------------------------------------------------------------------------
+
+test("idea-1856 (d): a quiet lead gets nothing for the whole request; the prompted lead gets its ask and exactly one close line", async () => {
+  for (const outcome of ["done", "aborted"]) {
+    const home = tmp();
+    const w = world(home); // UI holds nothing (quiet, auto-drained); BUG holds a suite (prompted)
+    const { id } = request(home, { requestedBy: "owner" });
+    const loop = w.loop();
+    assert.equal((await loop.tick()).state, "draining");
+    assert.ok(readRestartRequest(home).asked["rn-ui"].quiet, "UI was never prompted");
+    if (outcome === "done") {
+      w.held = NO_HELD();
+      w.now += MIN;
+      assert.equal((await loop.tick()).state, "firing");
+      writeResult(home, w.now, { ok: true });
+    } else {
+      abortRestartRequest(home, { by: "owner", reason: "not now", now: w.now + MIN });
+    }
+    w.now += MIN;
+    assert.equal((await loop.tick()).state, outcome);
+    w.now += MIN;
+    await loop.tick();
+
+    // OVE is a quiet lead too here (the owner requested, OVE's lane holds nothing).
+    assert.ok(readRestartRequest(home).asked["rn-ove"].quiet);
+    for (const q of ["rn-ui", "rn-ove"]) assert.deepEqual(w.sends().filter((c) => c[1] === q), [], `${outcome}: quiet ${q} is never sent anything`);
+    const bug = w.sends().filter((c) => c[1] === "rn-bug").map((c) => c[2]);
+    assert.equal(bug.length, 2, `${outcome}: BUG gets the ask and one close line: ${bug.join(" | ")}`);
+    assert.match(bug[1], outcome === "done" ? /^restart-done: / : /was aborted: aborted by owner: not now/);
+    assert.equal(w.sends().length, 2, "nothing else was sent (owner requested)");
+    const tag = "[woken 1, skipped 2: 2 not asked]";
+    assert.ok(w.logs().some((t) => t.includes(id) && t.includes(tag)), w.logs().join("\n"));
+  }
+});
