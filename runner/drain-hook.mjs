@@ -111,14 +111,22 @@ export function readDrain(file, warn = (m) => process.stderr.write(`${m}\n`)) {
   }
 }
 
+/** The drain in force for `file` now (unexpired, its request not lifted), else null. Shared by this hook and the ACP shell gate
+ *  (runner/shell-gate-check.mjs), so both see the same drain. */
+export function activeDrain(file, now = Date.now()) {
+  const drain = file && file !== '-' ? readDrain(file) : null;
+  if (!drain || !Number.isFinite(drain.until) || now >= drain.until) return null;
+  return requestDrainLifted(drain, readRequestDoc(requestFileFor(file))) ? null : drain;
+}
+
 const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
 if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.argv[1])) {
   const argv = process.argv.slice(2);
   const gitGuard = argv.includes('--git-guard');
   const drainPath = argv.find((a) => !a.startsWith('--')) ?? '';
-  const drain = drainPath && drainPath !== '-' ? readDrain(drainPath) : null;
   // idea-673: a request drain whose request already ended (or was replaced) is lifted here, before the server's next tick.
-  const draining = Boolean(drain && Number.isFinite(drain.until) && Date.now() < drain.until) && !requestDrainLifted(drain, readRequestDoc(requestFileFor(drainPath)));
+  const drain = activeDrain(drainPath);
+  const draining = Boolean(drain);
   if (!draining && !gitGuard) process.exit(0); // the common case for leads/Buddies: no stdin read at all
   let raw = '';
   process.stdin.setEncoding('utf8');

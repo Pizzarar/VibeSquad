@@ -3,10 +3,13 @@
 //   Claude  -> the PreToolUse hook (runner/drain-hook.mjs --git-guard, workers only) calls hookRuleRefusal.
 //   any ACP -> the PATH gate (runner/git-shim/mkdir -> runner/cmd-guard-check.mjs) calls argvRuleRefusal. R6 has no PATH gate: a
 //              `sleep` shim runs for the worker's whole process tree, so it cannot tell an agent's wait from a test's dummy child.
+//              R6 and the restart-drain background refusal reach ACP through the $SHELL gate instead (runner/shell-shim/bash ->
+//              runner/shell-gate-check.mjs -> shellCommandRefusal): it judges only the agent's own top-level command.
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
+import { drainHookDecision } from './drain-hook.mjs';
 
 /** R6: a foreground `sleep` this long (seconds) is a wait, not a pause. Waiting is `vs wait <id> --timeout` / `vs watch add`. */
 export const WAIT_SLEEP_MAX_S = 30;
@@ -87,6 +90,16 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') return null;
   return scratchCommandRefusal(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' }) ?? pollCommandRefusal(command);
+}
+
+/**
+ * The ACP $SHELL gate's decision for the command string an ACP agent hands its shell (`$SHELL -c <command>`), judged once at
+ * depth 0: during an open restart `drain` (activeDrain), a command that backgrounds itself is refused for every role (the Claude
+ * hook's drainHookDecision on the same text); a worker's long sleep / poll loop is refused (R6, pollCommandRefusal).
+ */
+export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now() } = {}) {
+  const tool = { tool_name: 'Bash', tool_input: { command: String(command ?? '') } };
+  return drainHookDecision(tool, drain, now) ?? (worker ? pollCommandRefusal(command) : null);
 }
 
 /** The PATH gate's decision for one command (`mkdir`) and its argv. */

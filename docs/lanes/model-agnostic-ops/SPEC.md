@@ -10,6 +10,7 @@ skipped by loosely-following ACP providers (opencode, agy, codex). A rule that m
 | --- | --- | --- |
 | Claude PreToolUse hook (workers) | claude only | `runner/drain-hook.mjs --git-guard`, installed by `runner/adapters/claude.mjs` |
 | Worker PATH shim dir | every provider, any shell the agent spawns (not an absolute `/bin/x`, not a rewritten PATH) | `runner/git-shim/{git,mkdir}`, put first on PATH by `applyGitShim` (`runner/git-guard.mjs`) from `runner/runner.mjs agentEnv` |
+| ACP `$SHELL` gate (acp-mid-turn-drain-gate) | ACP agents (opencode, agy, codex, custom) whose provider runs tool commands as `$SHELL -c <cmd>`; only the agent's own top-level command (`VS_SHELL_GATE=1` passes every descendant through) | `runner/shell-shim/bash` -> `runner/shell-gate-check.mjs` -> `shellCommandRefusal`; set by `applyShellGate` (`runner/shell-gate.mjs`) from `runner/adapters/acp.mjs` start (workers, plus every role when the runner has a drain file). Not on PATH; `agentEnv` strips an inherited one |
 | The guarded script/CLI/server refuses by itself | every provider, no bypass short of editing the tool | `cli/vs.mjs` (role checks), `server/release.mjs`, `scripts/sign-windows.mjs`, `.githooks/*` + `server/push-guard.mjs` |
 
 New in B4: the shared pure checks in `runner/rule-gates.mjs` (called by the hook AND by the shims through
@@ -29,9 +30,9 @@ New in B4: the shared pure checks in `runner/rule-gates.mjs` (called by the hook
 | R2/R7 re-check git state before commit/push/merge, fetch at most hourly | advice | cost rule; the commit/merge/push themselves are gated (see R17, merge verdict) |
 | R3 images: no re-reads, right-sized screenshots | advice | provider tool layer |
 | R4 large files: grep first, offset/limit | advice | provider tool layer (Claude Read already caps) |
-| **R6 waiting: no sleep/poll loops** | **gate (B4)** | Claude: `hookRuleRefusal` -> `pollCommandRefusal` (`runner/rule-gates.mjs`): `sleep >= 30s` anywhere, or `sleep >= 3s` inside while/until/for. Hook-only (Claude); loops are scoped to the `while/until/for ... done` body. There is deliberately NO PATH `sleep` shim: it runs for the worker's whole process tree, so it cannot tell an agent's wait from a test's dummy child (it broke proc-groups, git-spawn, worktree-sweep and win-git-runner tests, Review-Opus rn-2e3652ef40f4). ACP R6 coverage moves to follow-up task `acp-mid-turn-drain-gate` (top-level agent commands only) |
+| **R6 waiting: no sleep/poll loops** | **gate (B4)** | Claude: `hookRuleRefusal` -> `pollCommandRefusal` (`runner/rule-gates.mjs`): `sleep >= 30s` anywhere, or `sleep >= 3s` inside while/until/for. Hook-only (Claude); loops are scoped to the `while/until/for ... done` body. There is deliberately NO PATH `sleep` shim: it runs for the worker's whole process tree, so it cannot tell an agent's wait from a test's dummy child (it broke proc-groups, git-spawn, worktree-sweep and win-git-runner tests, Review-Opus rn-2e3652ef40f4). ACP (acp-mid-turn-drain-gate): the `$SHELL` gate runs the same `pollCommandRefusal` (via `shellCommandRefusal`) on the command an ACP worker hands its shell, depth 0 only, so a test's `sleep 45` child passes (`test/acp-shell-gate.test.mjs`). ACP gaps: see Workarounds |
 | R6 leads/Buddies wait with `vs watch add` | enforceable | the shim and hook are worker-only; extend to leads = put the shim dir on lead PATH too (Overlord wake loops are legitimate; needs the owner's call) |
-| R6 workers: no background shell / Monitor then end turn | **gate (partial)** | Runner `_drainRefusesHold` + turn-end park hold; Claude `drain-hook.mjs` refuses `run_in_background` during a drain only. ACP mid-turn: workaround below |
+| R6 workers: no background shell / Monitor then end turn | **gate (partial)** | Runner `_drainRefusesHold` + turn-end park hold; Claude `drain-hook.mjs` refuses `run_in_background` during a drain only. ACP mid-turn (acp-mid-turn-drain-gate): the `$SHELL` gate refuses a command that backgrounds itself (`&`, nohup, setsid, disown: `selfBackgrounds`) while `drain.json` is active (`activeDrain`, the hook's own read), every role. A provider-native async run (agy `WaitMsBeforeAsync`) is still turn-end only: see Workarounds |
 | R8 worktrees via `vs worktree create`, `@lane` handles | **gate (partial)** | `server/team-worktrees.mjs` sanctuary; loose dirs refused by R19 gate. `git worktree add` by hand in a sibling folder: enforceable by judging `git worktree add <path>` in `runner/git-guard.mjs` (out of scope: "no new git gate") |
 | R9 owner shorthand decoding, queue split | advice | |
 | **R10 releases: only the Release Desk** | **gate (B4)** | `server/release-gate.mjs` `releaseRefusal`, called first in `server/release.mjs` and `scripts/sign-windows.mjs` (not `--check`): any agent (`VS_AGENT_ID` set, every provider) outside lane `release-desk` exits 3. Tag/publish by raw `git tag`/`gh release`: `server/push-guard.mjs` tag guard + `test/release-tag-guard.test.mjs` cover tags; `gh release create` is not gated (enforceable: PATH shim for `gh`) |
@@ -64,8 +65,22 @@ Prompt lines: see "Open" (the shrink to a one-line pointer waits on B1, which ow
 
 ## Workarounds and follow-ups (R11)
 
-- **ACP mid-turn drain veto** (`runner/adapters/acp.mjs` ~:440 note): ACP has no PreToolUse equivalent, so a restart drain is enforced only at turn end (`Runner._drainRefusesHold`). The same gap blocks hook-side `run_in_background` and loop detection for ACP. Follow-up queued: `vs task set acp-mid-turn-drain-gate` in `docs/lanes/model-agnostic-ops/TASKS.json` ("ACP mid-turn drain via git-shim-style PATH gate for background shells"; there is no `vs task add`) (a PATH shim for `nohup`/`setsid`/`disown` plus a shell-wrapper `$SHELL` shim that sees `&`, reading `drain.json` like `runner/drain-hook.mjs`).
-- R6 sleep/poll waits from ACP agents: no gate (no PATH `sleep` shim, see the R6 row). Same follow-up task `acp-mid-turn-drain-gate`, top-level agent commands only.
+- **ACP mid-turn drain veto + R6** (shipped in acp-mid-turn-drain-gate): option (b), a `$SHELL` wrapper judged once at depth 0. Why not (a)
+  `session/request_permission`: providers ask only when their own policy says so (opencode's bash is allow-by-default, agy auto-runs
+  with `allowAutoRunCommands`), and the params carry a title, not a guaranteed `rawInput`, so there is no command to judge on most
+  calls. Why not (c) PATH `nohup`/`setsid`/`disown` shims: they act on the whole process tree (the B4 `sleep` shim lesson) and miss
+  `cmd &`, which only the shell-string check sees. opencode (verified in its v2.3.2 bundle) runs `$SHELL -c <cmd>` when `$SHELL` is an
+  absolute file, else `bash` from PATH. Fail mode: a check that cannot run ALLOWS with a stderr warning (failing closed would refuse
+  every command the agent runs); the turn-end `Runner._drainRefusesHold` stays as the backstop. Gaps (named follow-ups, for the lead to queue):
+  - `acp-shell-gate-agy-verify`: agy's `run_command` shell launch is unverified live (its binary has `SHELL` lookups but also a PTY
+    `LocalTerminal`; commands typed into a persistent terminal never reach `$SHELL -c`). agy has a native `PreToolUse` hook
+    (`hooks.json`, matcher `run_command`, deny = exit 0 + `{"decision":"deny"}`): the stronger agy gate if the live probe shows a miss.
+  - `acp-shell-gate-codex`: codex(-acp) is not installed here, so its shell launch is unverified; codex is believed to take the user
+    shell from the passwd entry (or run `bash -lc` from PATH), not `$SHELL`, which would skip this gate. Verify on the first codex login.
+  - Provider-native async/background flags (agy `WaitMsBeforeAsync`, `Blocking:false`) look like a plain foreground command to the
+    shell: drain veto stays turn-end only for those (`_drainRefusesHold`).
+  - An agent command that exports `VS_SHELL_GATE=1` into a provider that captures its env, or that runs `/bin/bash -c` itself, skips the
+    gate (accident guard, not a sandbox). win32: no gate (POSIX sh shim, same as `runner/git-shim`).
 - Gaps that stay: absolute paths (`/bin/mkdir`), rewritten PATH, provider-native file tools (the same limits as the git shim; accident guard, not a sandbox). win32 has no shims (POSIX sh).
 
 ## Open

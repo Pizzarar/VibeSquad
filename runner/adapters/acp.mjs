@@ -9,6 +9,8 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { localRouteOf, localRouteOpencodeConfig } from '../../server/provider-registry.mjs';
+import { isWorkerAgent } from '../git-guard.mjs';
+import { applyShellGate } from '../shell-gate.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -195,7 +197,7 @@ export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = rea
   return files.some((f) => key.test(readText(f)));
 }
 
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved } = {}) {
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
   const def = ACP_PROVIDERS[PROVIDER_ALIASES[provider] ?? provider];
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -208,6 +210,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
+      // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
+      // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
+      if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate: Boolean(drainFile) || isWorkerAgent(meta, env), drainFile });
       const child = spawnNoShell(command, args, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
@@ -499,16 +504,15 @@ export function acpMcpServer(spec, env = {}) {
   return { name: spec.name, command: spec.command, args: spec.args, env: list };
 }
 
-// Restart drain (Runner.setDrain / setRequestDrain): the mid-turn refusal is Claude-only. Claude Code's --settings
-// PreToolUse hook (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) blocks a NEW run_in_background
-// Bash/PowerShell before it runs. ACP providers (opencode, antigravity-cli/agy, codex) have no PreToolUse equivalent:
-// their native shell tools run as the agent's own child processes and surface to the client only as `tool_call` session
-// updates, which this adapter observes (line ~141) rather than approves — there is no client-side point to veto a
-// background shell before it starts. The `session/request_permission` path (permissionOutcome below) auto-approves, and
-// its params carry the tool's title/id, not its input, so it could not detect a run_in_background launch even if the
-// drain state were wired in here. For these providers the drain is therefore enforced only at turn end:
-// Runner._drainRefusesHold stops background shells started after the drain began and tells the agent why on its next
-// input. Closing the mid-turn gap would need a protocol change in ACP (or per-provider hooks outside it), out of scope.
+// Restart drain (Runner.setDrain / setRequestDrain) and R6 mid-turn: Claude Code's --settings PreToolUse hook
+// (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) refuses before a tool runs. ACP providers have no PreToolUse
+// equivalent, and `session/request_permission` (permissionOutcome below) is sent only when the provider's own policy asks, with a
+// title rather than a guaranteed command, so it cannot veto. Instead start() points $SHELL at the shell gate
+// (runner/shell-gate.mjs applyShellGate, acp-mid-turn-drain-gate): each command the agent hands `$SHELL -c` is judged once, at
+// depth 0, by the hook's own checks (a self-backgrounding command during a drain; a worker's long sleep / poll loop). A
+// provider-native async run (no `&` in the text) and providers that ignore $SHELL stay turn-end only: Runner._drainRefusesHold
+// stops background shells started after the drain began and tells the agent why on its next input
+// (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
 function permissionOutcome(params, mode) {
