@@ -8,7 +8,7 @@
 import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_TOP_MODEL } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork } from "./provider-failover.mjs";
-import { ROUTE_POOLS } from "./provider-registry.mjs";
+import { ROUTE_POOLS, poolOfRun } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -425,6 +425,9 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
   let softReason = null;
   if (exProvider || (modelFam && (rungs[modelFam] || order.includes(modelFam)))) {
     provider = exProvider ? routeProviderFamily(exProvider) || exProvider : modelFam;
+    // qwen-llama-pool-caps: a pin of the pool's runner with a Qwen / Llama id ("opencode" + "qwen/...") is that pool's
+    // spawn: its own cap key (opencode-qwen / opencode-llama), so a pool cap stops the pin and a DeepSeek cap does not.
+    if (exProvider && exModel) provider = poolOfRun(provider, exModel) || provider;
     if (capped.has(provider)) reasons.push("explicit-capped");
   } else {
     // C fu1 L4: while the soft line is in play (a family on the walk is past soft, under hard), a family with a known
@@ -482,7 +485,8 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
   } else {
     const rung = rungs[provider]?.[tier] ?? {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
-    const roleMode = roleDef?.modes?.[provider] ?? (provider === AGY_CLAUDE_FAMILY ? roleDef?.modes?.[AGY_POOL.runner] : undefined) ?? {};
+    // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
+    const roleMode = roleDef?.modes?.[provider] ?? (ROUTE_POOLS[provider] ? roleDef?.modes?.[ROUTE_POOLS[provider].runner] : undefined) ?? {};
     model = rung.model;
     effort = rung.effort ?? roleMode.effort;
     modeId = roleMode.modeId;

@@ -6,7 +6,7 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -212,7 +212,8 @@ export function normalizeProviderFamily(providerId) {
 
 /**
  * R10: the quota/cap family a spawn draws on, from its runner provider AND model. antigravity-cli running a Claude id
- * is agy-claude (its own pool and cap key); anything else is normalizeProviderFamily(provider). Use it wherever a live
+ * is agy-claude (its own pool and cap key); opencode running a Qwen / Llama id is opencode-qwen / opencode-llama (poolOfRun);
+ * anything else is normalizeProviderFamily(provider). Use it wherever a live
  * agent's provider is turned into a cap key (upstream exits, respawns, caller-model checks).
  */
 export function spawnFamily(provider, model) {
@@ -221,7 +222,9 @@ export function spawnFamily(provider, model) {
   // A "provider/model" string ("antigravity-cli/claude-opus-5-5-high") carries the model when none is passed.
   const m = model || (typeof provider === "string" && provider.includes("/") ? provider.slice(provider.indexOf("/") + 1) : "");
   if (fam === ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner && isAgyClaudeModel(m)) return AGY_CLAUDE_FAMILY;
-  return fam;
+  // qwen-llama-pool-caps: opencode running a Qwen / Llama id draws on its own pool (opencode-qwen / opencode-llama), so an
+  // upstream failure caps that pool, never the DeepSeek key (`opencode`), and a DeepSeek cap never stops a Qwen run.
+  return poolOfRun(fam, m) || fam;
 }
 
 /**

@@ -103,7 +103,9 @@ export function lifecycleRoleOf(key) {
  * @returns {string[]}
  */
 export function cappedFamilies(usageList, extra = [], opts = {}) {
-  const fams = new Set(ROUTE_FAMILIES);
+  // qwen-llama-pool-caps: every route pool's own cap too (opencode-qwen / opencode-llama), so a pin or cross-line route
+  // onto a capped pool sees it. No role chain walks them, so the soft / unknown lists below need not name them.
+  const fams = new Set([...ROUTE_FAMILIES, ...Object.keys(ROUTE_POOLS)]);
   for (const e of extra) {
     const f = routeProviderFamily(e);
     if (f) fams.add(f);
@@ -317,7 +319,8 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   }
   const def = found.role;
   // agy-claude runs on the antigravity-cli runner with that provider's mode set (unless a stored role names its own).
-  const mode = def.modes?.[route.provider] ?? (route.provider === AGY_CLAUDE_FAMILY ? def.modes?.["antigravity-cli"] : undefined) ?? {};
+  // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
+  const mode = def.modes?.[route.provider] ?? (ROUTE_POOLS[route.provider] ? def.modes?.[runnerProviderOf(route.provider)] : undefined) ?? {};
   const profile = {
     name: roleProfileLabel(found.key, table),
     role: lifecycleRoleOf(found.key),

@@ -101,7 +101,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { crossLineProviderOf } from "../provider-registry.mjs";
+import { ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -2859,7 +2859,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ? [
                   ...new Set([
                     ...(onWriter ? [] : [routeProviderFamily(matchedProfile.provider)].filter(Boolean)),
-                    ...cappedFamilies(usageList, [provider]).filter((f) => f !== AGY_CLAUDE_FAMILY && !writerRoute.has(f)),
+                    ...cappedFamilies(usageList, [provider]).filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
                   ]),
                 ]
               : [];
@@ -3100,7 +3100,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const finalFamily = spawnFamily(String(next.provider ?? provider), next.model ?? rawModel);
           // Bare Claude ids inherited by an antigravity-cli (Gemini) spawn are foreign (dropped below), not agy-claude:
           // only a suffixed agy-claude id (modelFamily === "agy-claude") marks the caller itself as agy-claude.
-          const callerFamily = modelFamily === AGY_CLAUDE_FAMILY ? spawnFamily(provider, rawModel) : normalizeProviderFamily(provider);
+          // qwen-llama-pool-caps: a caller's opencode + Qwen / Llama id is that pool (finalFamily reads it so too).
+          const callerFamily =
+            modelFamily === AGY_CLAUDE_FAMILY || poolOfRun(normalizeProviderFamily(provider), rawModel) ? spawnFamily(provider, rawModel) : normalizeProviderFamily(provider);
           const sameProvider = finalFamily === callerFamily;
           // A model id of another provider's family (e.g. a claude model inherited by a Gemini partner) is not usable here, so not explicit.
           // An override route also drops any other ladder family's model (deepseek on claude, r2 rn-a5cd265243b5 L1): the
