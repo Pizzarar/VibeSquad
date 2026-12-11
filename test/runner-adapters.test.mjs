@@ -9,7 +9,7 @@ import path from 'node:path';
 import { Runner, defaultAdapters } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { RunnerBackend, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
-import { ACP_PROVIDERS, createAcpAdapter, pickModel, parseAcpUsage } from '../runner/adapters/acp.mjs';
+import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, pickModel, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
@@ -893,4 +893,12 @@ test('pricing: gpt-5.x ids price (exact, variant suffix, provider prefix); unkno
     assert.ok(Math.abs(c - 11.25) < 1e-9, m);
   }
   assert.equal(estimateCostUsd('gpt-4o', { inputTokens: 1 }), null);
+});
+
+// B5 r1 M1: launcher uses the codex-acp bin when it resolves, else npx -y <pkg>.
+test('codexAcpLaunch: bin on PATH wins, else npx -y package', () => {
+  const bin = codexAcpLaunch({ resolveImpl: (c) => { if (c !== 'codex-acp') throw new Error('no'); return { file: '/bin/codex-acp', args: [] }; } });
+  assert.equal(bin.via, 'bin'); assert.equal(bin.resolved.file, '/bin/codex-acp');
+  const npx = codexAcpLaunch({ resolveImpl: () => { throw new Error('no'); } });
+  assert.equal(npx.via, 'npx'); assert.deepEqual(npx.args, ['-y', '@zed-industries/codex-acp']);
 });

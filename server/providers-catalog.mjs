@@ -13,7 +13,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACP_PROVIDERS, PROVIDER_ALIASES } from "../runner/adapters/acp.mjs";
+import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
 import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS } from "./provider-registry.mjs";
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // runner.mjs is import-safe here: it (and its deps — adapters, log, limits) only declare factories/constants, no
@@ -64,8 +64,23 @@ function runVersion(file, args, execImpl) {
   });
 }
 
+// M1: codex is probed with the exact command the launcher uses (codexAcpLaunch). The npx fallback must never download:
+// `--no-install --offline` only succeeds when the package is already in the npm cache.
+async function probeCodex({ execImpl, resolveImpl }) {
+  const l = codexAcpLaunch({ resolveImpl });
+  if (l.via === "bin") {
+    const v = await runVersion(l.resolved.file, l.resolved.args, execImpl);
+    return v.ok ? { provider: "codex", available: true, version: v.version } : { provider: "codex", available: false, error: v.error };
+  }
+  const hint = `codex-acp not installed (npm i -g ${CODEX_ACP_PACKAGE})`;
+  if (!l.resolved) return { provider: "codex", available: false, error: hint };
+  const v = await runVersion(l.resolved.file, [...l.resolved.args, "--no-install", "--offline", CODEX_ACP_PACKAGE], execImpl);
+  return v.ok ? { provider: "codex", available: true, version: v.version } : { provider: "codex", available: false, error: hint };
+}
+
 async function probeOne(provider, { execImpl, resolveImpl }) {
   probeRuns++;
+  if (provider === "codex") return probeCodex({ execImpl, resolveImpl });
   let r;
   try {
     r = resolveImpl(PROBE_COMMANDS[provider]);

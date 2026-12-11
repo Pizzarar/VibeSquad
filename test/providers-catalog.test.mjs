@@ -4204,3 +4204,28 @@ test('probe: codex available iff codex-acp resolves (bare codex alone is not eno
   assert.equal((await run(['codex-acp'])).available, true);
   assert.equal((await run(['codex'])).available, false);
 });
+
+// B5 r1 M1: probe and launcher share one resolution (codexAcpLaunch). npx-only probes are offline (--no-install --offline).
+test('probe codex: bin on PATH / npx cached / npx not cached / bare codex only', async () => {
+  const calls = [];
+  const run = async (present, cached) => {
+    clearProbeCache(); calls.length = 0;
+    const r = (cmd) => { if (!present.includes(cmd)) throw new Error('nope'); return { file: `/bin/${cmd}`, args: [] }; };
+    const exec = (file, args, o, cb) => { calls.push([file, ...args]); if (file.endsWith('npx') || args.includes('--no-install')) return cached ? cb(null, '0.9.1\n') : cb(new Error('npx canceled')); return cb(null, '1.0.0\n'); };
+    const out = await probeProviders({ refresh: true, execImpl: exec, resolveImpl: r });
+    return out.find((p) => p.provider === 'codex');
+  };
+  const bin = await run(['codex-acp', 'npx'], false);
+  assert.equal(bin.available, true);
+  assert.ok(calls.some((c) => c[0] === '/bin/codex-acp'));
+  assert.ok(!calls.some((c) => c.includes('--no-install')), 'bin path never touches npx');
+  const hit = await run(['npx'], true);
+  assert.equal(hit.available, true);
+  assert.ok(calls.some((c) => c.includes('--no-install') && c.includes('--offline') && !c.includes('-y')), `offline probe: ${JSON.stringify(calls)}`);
+  const miss = await run(['npx'], false);
+  assert.equal(miss.available, false);
+  assert.match(miss.error, /not installed/);
+  const bare = await run(['codex'], true);
+  assert.equal(bare.available, false);
+  assert.match(bare.error, /not installed/);
+});

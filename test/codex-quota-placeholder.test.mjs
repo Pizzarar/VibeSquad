@@ -12,3 +12,12 @@ test('codex plan-limit placeholder: generic TTL, codex family only; Claude wordi
   assert.deepEqual(c.families, ['claude']);
   assert.equal(codexQuotaOf('all good'), null);
 });
+
+// B5 r1 L1: a Claude run's "Upgrade to Pro" notice stays a Claude cap (family passed in); L2: tool-name mentions are not a cap.
+test('codex placeholder: claude run keeps its cap; codex tool-name mention is no quota', () => {
+  const msg = "You've reached your usage limit. Upgrade to Pro for more.";
+  assert.deepEqual(providerFaultOf({ type: 'error', message: msg }, { family: 'claude' })?.families ?? null, ['claude']);
+  assert.deepEqual(providerFaultOf({ type: 'error', message: msg }, { family: 'codex' }).families, [...CODEX_QUOTA_FAMILIES]);
+  assert.equal(codexQuotaOf('rate limit reached while calling codex-review tool'), null);
+  assert.equal(providerFaultOf({ type: 'error', message: 'rate limit reached while calling codex-review tool' }, { family: 'codex' }), null);
+});
