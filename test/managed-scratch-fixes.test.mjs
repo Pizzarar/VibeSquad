@@ -304,3 +304,34 @@ test("review L1 cli: the cwd's branch goes to a scratch record only when the cwd
     const own = run(["scratch", "create", "--json"]);
     assert.deepEqual([own.project, own.unit, own.branch], ["repoA", "u1", "feat-x"]);
   }));
+
+test("review L2 scratchDirt: a bare or mirror repo anywhere in the unit (also as a build-output dir) keeps it; a checkout's own .git does not count", () =>
+  withTmp((tmp) => {
+    const origin = join(tmp, "origin");
+    initRepo(origin);
+    const unit = (name) => {
+      const d = join(tmp, name);
+      mkdirSync(d, { recursive: true });
+      return d;
+    };
+    const bare = unit("u-bare");
+    git(["clone", "-q", "--bare", origin, join(bare, "a", "b", "repo.git")], tmp);
+    assert.deepEqual(scratchDirt(bare), { dirty: true, reason: "bare-repo" });
+    const mirror = unit("u-mirror");
+    git(["clone", "-q", "--mirror", origin, join(mirror, "m.git")], tmp);
+    assert.equal(scratchDirt(mirror).reason, "bare-repo");
+    // The unit dir itself a bare repo.
+    const self = join(tmp, "u-self");
+    git(["clone", "-q", "--bare", origin, self], tmp);
+    assert.equal(scratchDirt(self).reason, "bare-repo");
+    // A build-output dir that is itself a bare repo (never entered, but its shape is checked).
+    const inBuild = unit("u-in-build");
+    git(["clone", "-q", "--bare", origin, join(inBuild, "build")], tmp);
+    assert.equal(scratchDirt(inBuild).reason, "bare-repo");
+    // A clean clone (its .git has HEAD/objects/refs) is still clean, and so is a dir with only part of the shape.
+    const clean = unit("u-clean");
+    cloneOf(origin, join(clean, "repo"));
+    mkdirSync(join(clean, "half", "objects"), { recursive: true });
+    writeFileSync(join(clean, "half", "HEAD"), "ref: refs/heads/master\n");
+    assert.deepEqual(scratchDirt(clean), { dirty: false, reason: null });
+  }));

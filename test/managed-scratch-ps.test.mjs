@@ -217,6 +217,27 @@ test("decision 1 Get-VsDirt (pwsh): build-output dirs are not entered (no scan-c
     assert.equal(rows.get("P/deeper")?.action, "would-remove", "a clone below node_modules/<pkg> is not read");
   }));
 
+test("review L2 Get-VsDirt (pwsh): a bare or mirror repo keeps the unit (nested, as the unit dir, as a build-output dir); a clean clone does not", { skip: NO_PWSH }, () =>
+  withHome((h) => {
+    const origin = join(h.tmp, "origin");
+    initRepo(origin);
+    const bare = managedUnit(h.scratch, "P", "bare");
+    git(["clone", "-q", "--bare", origin, join(bare, "a", "repo.git")], h.tmp);
+    const mirror = managedUnit(h.scratch, "P", "mirror");
+    git(["clone", "-q", "--mirror", origin, join(mirror, "m.git")], h.tmp);
+    git(["clone", "-q", "--bare", origin, join(h.scratch, "P", "self")], h.tmp);
+    const inBuild = managedUnit(h.scratch, "P", "in-build");
+    git(["clone", "-q", "--bare", origin, join(inBuild, "build")], h.tmp);
+    const clean = managedUnit(h.scratch, "P", "clean");
+    cloneOf(origin, join(clean, "repo"));
+    const units = ["bare", "mirror", "self", "in-build", "clean"].map((unit) => ({ project: "P", unit }));
+    const res = runPacked(buildRemoteScratchSweepScript(units), h);
+    assert.equal(res.exitCode, 0, res.stderr);
+    const rows = parseRemoteScratchLines(res.stdout);
+    for (const u of ["bare", "mirror", "self", "in-build"]) assert.deepEqual([rows.get(`P/${u}`)?.action, rows.get(`P/${u}`)?.reason], ["kept", "bare-repo"], u);
+    assert.equal(rows.get("P/clean")?.action, "would-remove", JSON.stringify(rows.get("P/clean")));
+  }));
+
 test("M2 pwsh create: makes and marks the unit dir, is idempotent, refuses a linked unit dir", { skip: NO_PWSH }, () =>
   withHome((h) => {
     const first = runPacked(buildRemoteScratchCreateScript("P", "new-unit"), h);

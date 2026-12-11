@@ -537,8 +537,29 @@ export function defaultHoldersOf(dir, { platform = process.platform } = {}) {
  * (non build-output) changes, commits on no remote (branches and HEAD, so a detached HEAD counts) or a stash makes the
  * dir dirty. Fails closed: an unreadable dir, a git error, or more than `maxDirs` dirs (the scan was cut off) is dirty too.
  * Dirs named in SCRATCH_DIRT_SHALLOW_DIRS (below the unit dir) are only checked for a `.git` directly inside, not entered.
- * Returns { dirty, reason } (reason dirty | unpushed | stashed | unreadable | scan-capped). Same rules as Get-VsDirt.
+ * A bare or mirror repo (or any other git dir outside a checkout: HEAD, objects and refs, no .git) keeps the unit
+ * outright ("bare-repo"): its refs have no remote-tracking side to compare with, so its commits may exist nowhere else.
+ * Returns { dirty, reason } (reason dirty | unpushed | stashed | unreadable | scan-capped | bare-repo). Same rules as Get-VsDirt.
  */
+/** A git dir's shape (bare/mirror clone, --separate-git-dir): HEAD, objects and refs all there (any type: when unsure, keep). */
+const GIT_DIR_SHAPE = ["HEAD", "objects", "refs"];
+function isBareGitDirEnts(ents) {
+  const names = new Set(ents.map((e) => e.name));
+  return GIT_DIR_SHAPE.every((n) => names.has(n));
+}
+/** isBareGitDirEnts by lstat (no listing), for build-output dirs that are never read; throws on errors other than missing. */
+function isBareGitDirAt(dir) {
+  return GIT_DIR_SHAPE.every((n) => {
+    try {
+      lstatSync(join(dir, n));
+      return true;
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return false;
+      throw err;
+    }
+  });
+}
+
 export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_DIRS } = {}) {
   const repos = [];
   const stack = [dir];
@@ -553,6 +574,7 @@ export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_
       return { dirty: true, reason: "unreadable" }; // L2: an unreadable subdir is not known to be clean
     }
     if (ents.some((e) => e.name === ".git")) repos.push(d);
+    else if (isBareGitDirEnts(ents)) return { dirty: true, reason: "bare-repo" }; // review rn-7d380052aabd L2
     for (const e of ents) {
       if (!e.isDirectory() || e.isSymbolicLink() || e.name === ".git") continue;
       const sub = join(d, e.name);
@@ -560,12 +582,19 @@ export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_
         stack.push(sub);
         continue;
       }
-      // a build-output dir: a `.git` directly inside is a checkout to judge; nothing deeper is read
+      // a build-output dir: a `.git` directly inside is a checkout to judge (or the dir is itself a bare repo); nothing deeper is read
       try {
         lstatSync(join(sub, ".git"));
         repos.push(sub);
       } catch (err) {
         if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return { dirty: true, reason: "unreadable" };
+        let bare;
+        try {
+          bare = isBareGitDirAt(sub);
+        } catch {
+          return { dirty: true, reason: "unreadable" };
+        }
+        if (bare) return { dirty: true, reason: "bare-repo" };
       }
     }
   }
@@ -847,8 +876,12 @@ const PS_MEASURE = `function Measure-VsSize([string]$SizeDir){$sizeCount=0;$size
 // untracked changes, commits on no remote (branches and HEAD, so a detached HEAD counts) and a stash. core.longpaths=true
 // so a long untracked path does not read as clean. Returns the keep reason, or $null when clean. Dirs named in
 // SCRATCH_DIRT_SHALLOW_DIRS (case-insensitive) are only checked for a `.git` directly inside (Test-VsRepoDirt), never entered.
+// Test-VsRepoDirt runs on every dir it reaches: no .git returns $null, unless the dir is a git dir (bare/mirror clone:
+// HEAD, objects and refs), which keeps the unit as 'bare-repo'.
 const PS_DIRT = [
   "function Test-VsRepoDirt([string]$RepoDir){",
+  // review rn-7d380052aabd L2: no .git = not a checkout; HEAD, objects and refs there = a git dir (bare/mirror clone), kept
+  "if(-not(Test-Path -LiteralPath (Join-Path $RepoDir '.git'))){if((Test-Path -LiteralPath (Join-Path $RepoDir 'HEAD')) -and (Test-Path -LiteralPath (Join-Path $RepoDir 'objects')) -and (Test-Path -LiteralPath (Join-Path $RepoDir 'refs'))){return 'bare-repo'};return $null}",
   "if(-not(Get-Command git -ErrorAction SilentlyContinue)){return 'unreadable'}",
   "$repoOut=& git -c core.longpaths=true -C $RepoDir status --porcelain 2>$null",
   "if($LASTEXITCODE -ne 0){return 'unreadable'}",
@@ -874,14 +907,14 @@ const PS_DIRT = [
   "$dirtCur=$dirtQueue.Dequeue()",
   "$dirtSeen++",
   `if($dirtSeen -gt ${SCRATCH_DIRT_MAX_DIRS}){return 'scan-capped'}`,
-  "if(Test-Path -LiteralPath (Join-Path $dirtCur '.git')){$dirtWhy=Test-VsRepoDirt $dirtCur;if($dirtWhy){return $dirtWhy}}",
+  "$dirtWhy=Test-VsRepoDirt $dirtCur;if($dirtWhy){return $dirtWhy}",
   "try{$dirtSubs=[IO.Directory]::GetDirectories($dirtCur)}catch{return 'unreadable'}",
   "foreach($dirtSub in $dirtSubs){",
   "$dirtName=[IO.Path]::GetFileName($dirtSub)",
   "if($dirtName -eq '.git'){continue}",
   "if(Test-VsLink $dirtSub){continue}",
   // a build-output dir: only a `.git` directly inside counts; it is never entered
-  "if($dirtShallow -contains $dirtName){try{$dirtHits=@([IO.Directory]::GetFileSystemEntries($dirtSub,'.git'))}catch{return 'unreadable'};if($dirtHits.Count -gt 0){$dirtWhy=Test-VsRepoDirt $dirtSub;if($dirtWhy){return $dirtWhy}};continue}",
+  "if($dirtShallow -contains $dirtName){try{$null=[IO.Directory]::GetFileSystemEntries($dirtSub,'.git')}catch{return 'unreadable'};$dirtWhy=Test-VsRepoDirt $dirtSub;if($dirtWhy){return $dirtWhy};continue}",
   "$dirtQueue.Enqueue($dirtSub)",
   "}",
   "}",
