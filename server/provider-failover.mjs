@@ -336,21 +336,30 @@ export function readDisabledList(opts = {}) {
  * custom-provider-family-rows: `providers.custom: [{ id, family?, label?, models? }]` in profiles.json, the custom / fake ACP
  * providers the registry gives a family row (provider-registry.mjs customProviders). Same file, test isolation and cache
  * rules as providers.disabled above. Returns the same array while the file is unchanged (the registry memoizes on it).
+ * r1 (rn-4ce9e688b6a3 L4): the file is stat'ed at most once per CUSTOM_RECHECK_MS per path (canonicalFamily / isKnownProvider
+ * read it on every unknown name); resetDisabledCache forces a re-read.
  */
-const customCache = new Map(); // path -> { sig, list }
+const CUSTOM_RECHECK_MS = 2000;
+const customCache = new Map(); // path -> { sig, list, at }
 export function readCustomProviderList(opts = {}) {
   if (underTestRunner() && !(opts.profilesPath || process.env.VIBESQUAD_PROFILES_PATH)) return [];
   const path = profilesFilePath(opts);
+  const hit = customCache.get(path);
+  const now = Date.now();
+  if (hit && now - hit.at < CUSTOM_RECHECK_MS) return hit.list;
   if (isForbiddenRealHome(dirname(path))) return [];
   let sig;
   try {
     const st = statSync(path);
     sig = `${st.mtimeMs}:${st.size}`;
   } catch {
+    customCache.set(path, { sig: "", list: [], at: now });
     return [];
   }
-  const hit = customCache.get(path);
-  if (hit && hit.sig === sig) return hit.list;
+  if (hit && hit.sig === sig) {
+    hit.at = now;
+    return hit.list;
+  }
   let list = [];
   try {
     const raw = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
@@ -359,7 +368,7 @@ export function readCustomProviderList(opts = {}) {
   } catch {
     list = [];
   }
-  customCache.set(path, { sig, list });
+  customCache.set(path, { sig, list, at: now });
   return list;
 }
 setCustomProviderLoader(() => readCustomProviderList());

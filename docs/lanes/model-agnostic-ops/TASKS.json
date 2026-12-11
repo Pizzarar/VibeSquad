@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T19:17:04.788Z",
+  "updatedAt": "2026-12-11T19:56:27.000Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -24,15 +24,15 @@
       "id": "agy-gpt-codex-family",
       "goal": "reviewFamilyOf(antigravity-cli, gpt-*) -> codex; change test/review-writer-family.test.mjs:83 to codex (Bug13 ok 12-11); drop B3 agy-GPT writer workaround",
       "files": [],
-      "doneCheck": "",
-      "status": "todo"
+      "doneCheck": "test/review-writer-family.test.mjs:83 codex; test/mod-b6-families.test.mjs",
+      "status": "done"
     },
     {
       "id": "custom-provider-family-rows",
       "goal": "registered custom/fake providers carry a family row so their writer runs resolve (B7 fake-ACP proof depends on it)",
       "files": [],
-      "doneCheck": "",
-      "status": "todo"
+      "doneCheck": "test/mod-b6-families.test.mjs custom-provider-family-rows + r1 M1 tests (custom ids never re-resolve a built-in name; a declared built-in family is a fail-closed claim)",
+      "status": "done"
     },
     {
       "id": "b4-prompt-shrink",

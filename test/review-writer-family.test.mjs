@@ -80,7 +80,7 @@ test("reviewFamilyOf maps providers, route families and model ids to review fami
   assert.equal(reviewFamilyOf("deepseek"), "deepseek");
   assert.equal(reviewFamilyOf("", "claude-haiku-5-5"), "claude");
   assert.equal(reviewFamilyOf("claude-sonnet-5-5"), "claude");
-  assert.equal(reviewFamilyOf("antigravity-cli", "gpt-6"), "codex", "agy GPT pool is neither review family");
+  assert.equal(reviewFamilyOf("antigravity-cli", "gpt-6"), "codex", "a GPT id on agy is codex by lineage (agy-gpt-codex-family)");
   assert.equal(reviewFamilyOf(""), "");
   assert.equal(reviewFamilyOf("nonsense-provider"), "");
   assert.deepEqual(routeFamiliesOf("claude"), ["claude", "agy-claude"]);

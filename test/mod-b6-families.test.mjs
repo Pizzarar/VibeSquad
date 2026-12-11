@@ -6,7 +6,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -20,14 +20,22 @@ import {
   QWEN_MID_MODEL,
 } from "../server/model-ids.mjs";
 import {
+  CAP_KIN_TABLE,
+  LOCAL_MODEL_ROUTES,
+  MODEL_FAMILIES,
+  PROVIDERS,
+  REVIEW_FAMILY_IDS,
   ROLE_PROVIDER_CHAINS,
   ROUTE_POOLS,
+  builtinNameUse,
   canonicalFamily,
+  capAliasRoute,
   clearCustomProviders,
   crossLineProviderOf,
   customProviders,
   familyLines,
   isKnownProvider,
+  lineageOfModel,
   localRouteOf,
   localRouteOpencodeConfig,
   modelLineOf,
@@ -35,12 +43,12 @@ import {
   routesOfFamily,
   servedFamilies,
 } from "../server/provider-registry.mjs";
-import { resetDisabledCache } from "../server/provider-failover.mjs";
+import { normalizeProviderFamily, readCustomProviderList, resetDisabledCache, spawnFamily } from "../server/provider-failover.mjs";
 import { crossLineVerdict, reviewFamilyOf, writerFamiliesFromAgents, writerFamiliesOfRun } from "../server/review-writer.mjs";
 import { roleSpawnProfile, runnerProviderOf } from "../server/spawn-route.mjs";
 import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
-import { createAcpAdapter, localRouteEnv } from "../runner/adapters/acp.mjs";
+import { createAcpAdapter, localRouteEnv, ownerConfigsLocalRoute } from "../runner/adapters/acp.mjs";
 import { Runner } from "../runner/runner.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -245,7 +253,9 @@ test("custom-provider-family-rows: registered provider resolves its own family; 
   assert.deepEqual(familyLines("echo-acp").lines, [], "a custom-only family has no lines");
   assert.equal(reviewFamilyOf("echo-acp", "echo-1"), "echo-acp");
   assert.equal(reviewFamilyOf("echo-acp/echo-1"), "echo-acp");
-  assert.equal(reviewFamilyOf("echo-acp", "gpt-5.4"), "codex", "a known lineage still wins");
+  // r1 (rn-4ce9e688b6a3 M1): a known lineage on a custom provider is unknown (fails closed on the lineage, unresolved).
+  assert.equal(reviewFamilyOf("echo-acp", "gpt-5.4"), "");
+  assert.deepEqual(writerFamiliesOfRun({ provider: "echo-acp", model: "gpt-5.4" }), { families: ["codex"], unresolved: true });
   const run = { provider: "echo-acp", model: "echo-1", cwd: "/home/u/.vibesquad/worktrees/VibeSquad/echo-unit", title: "Implement", labels: { role: "worker", profile: "Implement" } };
   assert.deepEqual(writerFamiliesOfRun(run), { families: ["echo-acp"], unresolved: false });
   assert.deepEqual(writerFamiliesFromAgents("echo-unit", [run]), ["echo-acp"]);
@@ -256,11 +266,12 @@ test("custom-provider-family-rows: registered provider resolves its own family; 
   // Every Review-chain family capped: a line-less custom family waits (no same-family review), never self-grants.
   const all = roleSpawnProfile("Review", { writerFamilies: ["echo-acp"], caps: ["claude", "agy-claude", "antigravity-cli", "opencode"] });
   assert.ok(all.reviewWaits || reviewFamilyOf(all.route.provider, all.profile.model) !== "echo-acp");
-  // A declared family is honoured (a known family alias reads as that family).
+  // r1 (rn-4ce9e688b6a3 M1): a declared built-in family is a claim, never taken: own family + claim, unresolved.
   registerCustomProvider({ id: "my-gem", family: "google" });
-  assert.equal(reviewFamilyOf("my-gem", "x"), "gemini");
+  assert.equal(reviewFamilyOf("my-gem", "x"), "");
+  assert.deepEqual(writerFamiliesOfRun({ provider: "my-gem", model: "x" }), { families: ["my-gem", "gemini"], unresolved: true });
   registerCustomProvider({ id: "my-qwen-cli", family: "qwen" });
-  assert.deepEqual(writerFamiliesOfRun({ provider: "my-qwen-cli", model: "q" }), { families: ["qwen"], unresolved: false });
+  assert.deepEqual(writerFamiliesOfRun({ provider: "my-qwen-cli", model: "q" }), { families: ["my-qwen-cli", "qwen"], unresolved: true });
   // Unregistered = unchanged fail-closed (every family, unresolved).
   assert.equal(writerFamiliesOfRun({ provider: "mystery-cli", model: "m" }).unresolved, true);
 });
@@ -279,7 +290,8 @@ test("custom-provider-family-rows: loaded from profiles.json providers.custom (V
   resetDisabledCache();
   assert.deepEqual([...customProviders().keys()].sort(), ["fake-acp", "wrapped-llama"]);
   assert.equal(reviewFamilyOf("fake-acp", "f-1"), "fake-acp");
-  assert.equal(reviewFamilyOf("wrapped-llama", "w"), "llama");
+  assert.equal(reviewFamilyOf("wrapped-llama", "w"), "", "a declared built-in family is a claim (r1 M1)");
+  assert.deepEqual(writerFamiliesOfRun({ provider: "wrapped-llama", model: "w" }), { families: ["wrapped-llama", "llama"], unresolved: true });
   assert.deepEqual(writerFamiliesFromAgents("fake-unit", [{ provider: "fake-acp", model: "f-1", cwd: "/home/u/.vibesquad/worktrees/VibeSquad/fake-unit", title: "Implement", labels: { role: "worker", profile: "Implement" } }]), ["fake-acp"]);
   const r = roleSpawnProfile("Review", { writerFamilies: ["fake-acp"] });
   assert.equal(r.reviewWaits, undefined);
@@ -288,6 +300,267 @@ test("custom-provider-family-rows: loaded from profiles.json providers.custom (V
   resetDisabledCache();
   assert.equal(isKnownProvider("fake-acp"), false);
   assert.equal(reviewFamilyOf("fake-acp", "f-1"), "");
+});
+
+// ------------------------------------------------------------------------------------------------ r1 (rn-4ce9e688b6a3 M1)
+// Names come from the registry tables (so a new alias, route name, pool key, cap alias or model row joins the corpus by
+// itself), plus suffixed probes of every family id / prefix (lineage patterns) and the review's accepted list. What a name
+// "means" is read from the resolver itself (reviewFamilyOf, normalizeProviderFamily, spawnFamily, canonicalFamily, ...),
+// never from builtinNameUse, so the test checks the registration guard against resolution, not against itself.
+const nameCorpus = () => {
+  const out = new Set();
+  const add = (x) => {
+    const n = String(x ?? "").trim().toLowerCase();
+    if (n) out.add(n);
+  };
+  const probe = (x) => {
+    add(x);
+    for (const sfx of ["-x", "9", ".1", "_x", "x"]) add(`${x}${sfx}`);
+  };
+  for (const [id, f] of Object.entries(MODEL_FAMILIES)) {
+    probe(id);
+    for (const a of f.aliases ?? []) probe(a);
+    for (const r of f.routes ?? []) add(r);
+    for (const l of f.lines ?? []) probe(l);
+  }
+  for (const [id, p] of Object.entries(PROVIDERS)) {
+    probe(id);
+    add(p.cli);
+    for (const r of p.routeNames ?? []) probe(r);
+    for (const r of p.routePrefixes ?? []) {
+      add(r);
+      add(r.replace(/-$/, ""));
+      add(`${r}x`);
+    }
+    for (const r of p.capAliases ?? []) probe(r);
+    for (const m of p.models ?? []) add(m.id);
+  }
+  for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
+    probe(id);
+    for (const k of pool.keys) add(k);
+  }
+  for (const k of Object.keys(CAP_KIN_TABLE)) add(k);
+  for (const id of Object.keys(LOCAL_MODEL_ROUTES)) probe(id);
+  // rn-4ce9e688b6a3's accepted list, plus lineage spellings and controls that must stay registrable.
+  for (const x of ["google", "deepseek", "openai", "gpt", "qwen", "llama", "meta-llama", "fable", "gpt-6", "ollama", "agy", "meta-llama-4", "llama3", "qwen3", "codex-acp", "sonnet", "opus", "haiku", "fable-5-2", "echo-acp", "mybot", "acme-cli"]) add(x);
+  return [...out];
+};
+const SLUG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const snapshot = (n) =>
+  JSON.stringify([
+    reviewFamilyOf(n),
+    reviewFamilyOf("", n),
+    reviewFamilyOf(n, "m-1"),
+    writerFamiliesOfRun({ provider: n }),
+    writerFamiliesOfRun({ provider: n, model: "m-1" }),
+    writerFamiliesOfRun({ provider: "", model: n }),
+    normalizeProviderFamily(n),
+    spawnFamily(n, ""),
+    canonicalFamily(n),
+    routesOfFamily(n),
+    familyLines(n),
+    capAliasRoute(n),
+    isKnownProvider(n),
+    servedFamilies(n),
+    lineageOfModel(n),
+  ]);
+/** Whether the built-in resolution (no custom providers registered) reads `n` as anything at all. */
+const builtinReads = (n) => {
+  const route = normalizeProviderFamily(n);
+  return Boolean(
+    reviewFamilyOf(n) ||
+      reviewFamilyOf("", n) ||
+      route !== n ||
+      spawnFamily(n, "") !== n ||
+      isKnownProvider(route) ||
+      ROUTE_POOLS[route] ||
+      canonicalFamily(n) ||
+      lineageOfModel(n) ||
+      capAliasRoute(n) ||
+      localRouteOf(`${n}/x`) ||
+      Object.values(PROVIDERS).some((p) => p.cli === n || p.models.some((m) => m.id.toLowerCase() === n)),
+  );
+};
+
+test("r1 M1: a custom id the built-in resolution reads is refused; an accepted one re-resolves no other name", (t) => {
+  t.after(() => clearCustomProviders());
+  clearCustomProviders();
+  const corpus = nameCorpus();
+  const base = new Map(corpus.map((n) => [n, snapshot(n)]));
+  let refused = 0;
+  let accepted = 0;
+  for (const n of corpus) {
+    const reads = builtinReads(n);
+    // The registry's guard and the resolver agree on every name (no hand list in between).
+    if (SLUG.test(n)) assert.equal(Boolean(builtinNameUse(n)), reads, `builtinNameUse(${n}) vs the resolver`);
+    for (const family of ["claude", "gemini", "google", "gpt-6", "antigravity-cli", "ollama", `${n}-fam`, ""]) {
+      clearCustomProviders();
+      const r = registerCustomProvider({ id: n, family });
+      if (reads || !SLUG.test(n)) {
+        assert.equal(r, null, `${n} (family ${family}) is read by the built-in resolution: refused`);
+        assert.equal(customProviders().size, 0);
+        assert.equal(snapshot(n), base.get(n), `${n} unchanged`);
+        refused++;
+        continue;
+      }
+      accepted++;
+      assert.ok(r, `${n} is free: registrable`);
+      // A custom provider never resolves to a built-in family, whatever it declared.
+      for (const m of ["", "m-1", "claude-opus-5-5", "gpt-5.4", "gemini-4-neon"]) {
+        const f = reviewFamilyOf(n, m);
+        assert.ok(!REVIEW_FAMILY_IDS.includes(f), `${n} ${m} -> ${f}`);
+        const w = writerFamiliesOfRun({ provider: n, model: m });
+        if (w.families.some((x) => REVIEW_FAMILY_IDS.includes(x))) assert.equal(w.unresolved, true, `${n} ${m}: a built-in family only as a fail-closed maybe`);
+      }
+      assert.deepEqual(familyLines(r.family).lines, [], "a custom family has no lines");
+      for (const o of corpus) if (o !== n && o !== r.family) assert.equal(snapshot(o), base.get(o), `registering ${n} (family ${family}) changed ${o}`);
+    }
+  }
+  clearCustomProviders();
+  assert.ok(refused > 200 && accepted > 20, `corpus covers both sides (refused ${refused}, accepted ${accepted})`);
+  for (const n of corpus) assert.equal(snapshot(n), base.get(n), `${n} back to built-in after clear`);
+});
+
+test("r1 M1: the review's flips stay put (registered and loaded from profiles.json)", (t) => {
+  // [id, declared family, built-in review family it must keep]
+  const FLIPS = [
+    ["google", "claude", "gemini"],
+    ["deepseek", "gemini", "deepseek"],
+    ["openai", "gemini", "codex"],
+    ["qwen", "claude", "qwen"],
+    ["gpt", "claude", "codex"],
+    ["llama", "gemini", "llama"],
+    ["meta-llama", "claude", "llama"],
+    ["fable", "gemini", "claude"],
+    ["gpt-6", "claude", "codex"],
+    ["ollama", "claude", ""],
+    ["agy", "claude", ""],
+  ];
+  const check = () => {
+    for (const [id, , fam] of FLIPS) {
+      assert.equal(isKnownProvider(id), false, id);
+      assert.equal(reviewFamilyOf(id), fam, id);
+      assert.deepEqual(writerFamiliesOfRun({ provider: id, model: "" }).families, fam ? [fam] : [...REVIEW_FAMILY_IDS], id);
+    }
+  };
+  t.after(() => clearCustomProviders());
+  for (const [id, family] of FLIPS) assert.equal(registerCustomProvider({ id, family }), null, id);
+  check();
+  const dir = tmp();
+  const p = join(dir, "profiles.json");
+  const prev = process.env.VIBESQUAD_PROFILES_PATH;
+  process.env.VIBESQUAD_PROFILES_PATH = p;
+  t.after(() => {
+    if (prev === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
+    else process.env.VIBESQUAD_PROFILES_PATH = prev;
+    resetDisabledCache();
+  });
+  writeFileSync(p, JSON.stringify({ version: 1, profiles: [], providers: { custom: FLIPS.map(([id, family]) => ({ id, family })) } }), "utf8");
+  resetDisabledCache();
+  assert.deepEqual([...customProviders().keys()], []);
+  check();
+});
+
+test("r1 M1: a declared built-in family is a claim, never taken: no Claude cross-line / self-review fed or granted", (t) => {
+  t.after(() => clearCustomProviders());
+  const ALL_CAPPED = ["antigravity-cli", "opencode", "codex", "agy-claude", "claude"];
+  const c = registerCustomProvider({ id: "wrap-claude", family: "claude" });
+  assert.deepEqual([c.family, c.claim], ["wrap-claude", "claude"]);
+  assert.equal(canonicalFamily("wrap-claude"), "wrap-claude");
+  assert.deepEqual(familyLines("wrap-claude").lines, []);
+  // As a writer: never claude; the claim makes it a fail-closed maybe-claude (unresolved), which blocks every grant.
+  for (const m of ["", "w-1", "claude-opus-5-5", "claude-sonnet-5-5"]) {
+    assert.equal(reviewFamilyOf("wrap-claude", m), "", m);
+    const w = writerFamiliesOfRun({ provider: "wrap-claude", model: m });
+    assert.equal(w.unresolved, true, m);
+    assert.ok(w.families.includes("claude"), m);
+    for (const reviewerModel of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]) {
+      for (const stakes of ["", "normal", "tierA-invariant"]) {
+        const v = crossLineVerdict({ family: "claude", reviewerModel, stakes, writers: w.families, writersUnresolved: w.unresolved, writerModels: [], records: [], writerModelsKnown: false, caps: ALL_CAPPED });
+        assert.equal(v.ok, false, `${m} reviewed by ${reviewerModel} ${stakes}`);
+        assert.equal(v.reason, "writer-family-unknown");
+      }
+    }
+  }
+  // An unclaimed custom provider running a Claude id is not a Claude writer line either (fails closed on its lineage).
+  registerCustomProvider({ id: "echo-acp" });
+  const e = writerFamiliesOfRun({ provider: "echo-acp", model: "claude-opus-5-5" });
+  assert.deepEqual(e, { families: ["claude"], unresolved: true });
+  assert.equal(crossLineVerdict({ family: "claude", reviewerModel: "claude-sonnet-5-5", writers: e.families, writersUnresolved: true, writerModels: ["opus"], records: [["opus"]], writerModelsKnown: true, caps: ALL_CAPPED }).reason, "writer-family-unknown");
+  // As a reviewer: a custom provider never lands as a Claude (or any built-in family) reviewer, and on a scope its claim
+  // wrote it is in the maybe-set the final invariant refuses (agent-duties finalMaybeWriter).
+  for (const m of ["", "claude-opus-5-5", "claude-haiku-5-5"]) {
+    assert.equal(reviewFamilyOf("wrap-claude", m), "");
+    assert.ok(writerFamiliesOfRun({ provider: "wrap-claude", model: m }).families.includes("claude"));
+  }
+  // The Review route for a maybe-claude writer never picks claude (or the wrapper).
+  const r = roleSpawnProfile("Review", { writerFamilies: ["wrap-claude", "claude"] });
+  assert.ok(r.reviewWaits || !["claude", "wrap-claude"].includes(reviewFamilyOf(r.route.provider, r.profile.model)));
+  assert.equal(r.route?.crossLine, undefined);
+  // Every other family capped: waits, no claude-cross / self-review.
+  const all = roleSpawnProfile("Review", { writerFamilies: ["wrap-claude", "claude"], writersUnresolved: true, caps: ["antigravity-cli", "opencode", "codex"] });
+  assert.equal(all.route?.crossLine, undefined);
+  assert.equal(all.route?.claudeCross, undefined);
+  // A model row claim: only that row (and bare / unlisted runs) fail closed; an unclaimed row keeps the custom family.
+  registerCustomProvider({ id: "multi-cli", family: "acme", models: [{ id: "m-c", family: "claude" }, "m-x"] });
+  assert.equal(reviewFamilyOf("multi-cli", "m-x"), "acme");
+  assert.equal(reviewFamilyOf("multi-cli", "m-c"), "");
+  assert.equal(reviewFamilyOf("multi-cli"), "");
+  assert.deepEqual(writerFamiliesOfRun({ provider: "multi-cli", model: "m-c" }), { families: ["acme", "claude"], unresolved: true });
+  // A shared new family: routes = every provider naming it; a reserved family-less name ("ollama") falls back to the id.
+  registerCustomProvider({ id: "acme-2", family: "acme" });
+  assert.deepEqual(routesOfFamily("acme"), ["multi-cli", "acme-2"]);
+  const o = registerCustomProvider({ id: "wrap-ollama", family: "ollama" });
+  assert.deepEqual([o.family, o.claim], ["wrap-ollama", ""]);
+  const g = registerCustomProvider({ id: "wrap-agy", family: "agy" });
+  assert.deepEqual([g.family, g.claim], ["wrap-agy", "gemini"], "the agy CLI name claims its provider's family");
+});
+
+test("r1 L3: an owner's opencode config that defines the local route is used as written", () => {
+  const dir = tmp();
+  const repo = join(dir, "repo");
+  const sub = join(repo, "a", "b");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  mkdirSync(sub, { recursive: true });
+  const env = { PATH: "/bin" };
+  assert.equal(ownerConfigsLocalRoute("ollama", env, sub), false);
+  assert.ok(localRouteEnv(true, QWEN_LOCAL_MODEL, env, { cwd: sub }).OPENCODE_CONFIG_CONTENT, "no owner block: injected");
+  writeFileSync(join(repo, "opencode.jsonc"), '{\n  // mine\n  "provider": { "ollama" : { "options": { "baseURL": "http://gpu:11434/v1" } } }\n}\n', "utf8");
+  assert.equal(ownerConfigsLocalRoute("ollama", env, sub), true, "project config found walking up to the git root");
+  assert.equal(localRouteEnv(true, QWEN_LOCAL_MODEL, env, { cwd: sub }), env, "owner block wins: nothing injected");
+  // Above the git root is not the project's.
+  assert.equal(ownerConfigsLocalRoute("ollama", env, dir), false);
+  // Global config (XDG / HOME of the env passed, never the real home).
+  const home = join(dir, "home");
+  mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+  writeFileSync(join(home, ".config", "opencode", "opencode.json"), JSON.stringify({ provider: { ollama: { npm: "ollama-ai-provider" } } }), "utf8");
+  assert.equal(localRouteEnv(true, LLAMA_LOCAL_MODEL, { HOME: home }).OPENCODE_CONFIG_CONTENT, undefined);
+  // VS_OLLAMA_BASE_URL is an explicit ask: injected even over the owner's block.
+  const ex = localRouteEnv(true, LLAMA_LOCAL_MODEL, { HOME: home, VS_OLLAMA_BASE_URL: "http://gpu-box:11434/v1" });
+  assert.equal(JSON.parse(ex.OPENCODE_CONFIG_CONTENT).provider.ollama.options.baseURL, "http://gpu-box:11434/v1");
+  const cfgFile = join(dir, "explicit.json");
+  writeFileSync(cfgFile, '{"provider":{"ollama":{}}}', "utf8");
+  assert.equal(ownerConfigsLocalRoute("ollama", { OPENCODE_CONFIG: cfgFile }), true);
+});
+
+test("r1 L4: providers.custom is re-stat'ed at most every 2 s; resetDisabledCache forces a re-read", (t) => {
+  const dir = tmp();
+  const p = join(dir, "profiles.json");
+  const prev = process.env.VIBESQUAD_PROFILES_PATH;
+  process.env.VIBESQUAD_PROFILES_PATH = p;
+  t.after(() => {
+    if (prev === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
+    else process.env.VIBESQUAD_PROFILES_PATH = prev;
+    resetDisabledCache();
+  });
+  writeFileSync(p, JSON.stringify({ providers: { custom: [{ id: "fake-a" }] } }), "utf8");
+  resetDisabledCache();
+  const first = readCustomProviderList();
+  assert.deepEqual(first.map((e) => e.id), ["fake-a"]);
+  writeFileSync(p, JSON.stringify({ providers: { custom: [{ id: "fake-b" }, { id: "fake-c" }] } }), "utf8");
+  assert.equal(readCustomProviderList(), first, "inside the window: the cached list, no stat");
+  resetDisabledCache();
+  assert.deepEqual(readCustomProviderList().map((e) => e.id), ["fake-b", "fake-c"]);
 });
 
 test("B6 `vs profiles --roles` lists the Qwen / Llama ladder rows", () => {

@@ -2,13 +2,13 @@
 // command + args (ACP_PROVIDERS) and in how its model ids are spelled (pickModel).
 import path from 'node:path';
 import os from 'node:os';
-import { existsSync, openSync, fstatSync, readSync, closeSync, statSync } from 'node:fs';
+import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOpencodeConfig } from '../../server/provider-registry.mjs';
+import { localRouteOf, localRouteOpencodeConfig } from '../../server/provider-registry.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -148,13 +148,51 @@ export const UPSTREAM_FAILURE_RE = /internal (service )?(error|failure)|service 
  * only knows from config: pass it inline (OPENCODE_CONFIG_CONTENT, base URL from VS_OLLAMA_BASE_URL, registry
  * localRouteOpencodeConfig). Returns `env` unchanged when not opencode, not a local model, or the caller already set the
  * variable (an owner's own config wins). `env` undefined = the inherited process env, copied before adding the key.
+ * r1 (rn-4ce9e688b6a3 L3): inline config outranks opencode.json, so the default base URL would override an owner's own
+ * `provider.<route>` block. When the owner's opencode config files define that route (ownerConfigsLocalRoute) and
+ * VS_OLLAMA_BASE_URL is unset, nothing is injected: their block is used as written. VS_OLLAMA_BASE_URL set = an explicit ask.
  */
-export function localRouteEnv(isOpencode, model, env) {
+export function localRouteEnv(isOpencode, model, env, { cwd = '', readText = readTextOrEmpty } = {}) {
   if (!isOpencode) return env;
   const base = env ?? process.env;
   if (String(base.OPENCODE_CONFIG_CONTENT ?? '').trim()) return env;
   const cfg = localRouteOpencodeConfig(model, base);
-  return cfg ? { ...base, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg) } : env;
+  if (!cfg) return env;
+  const [route] = Object.keys(cfg.provider);
+  const explicitUrl = String(base[localRouteOf(model)?.baseUrlEnv ?? ''] ?? '').trim();
+  if (!explicitUrl && ownerConfigsLocalRoute(route, base, cwd, readText)) return env;
+  return { ...base, OPENCODE_CONFIG_CONTENT: JSON.stringify(cfg) };
+}
+
+function readTextOrEmpty(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Whether one of opencode's own config files names a `"<route>":` key (a provider block of its own): OPENCODE_CONFIG,
+ * the global config dir (XDG_CONFIG_HOME or HOME/.config of `env`, never the real home when `env` has neither), and
+ * opencode.json / opencode.jsonc from `cwd` up to its git root. A text test (the files may be JSONC).
+ */
+export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = readTextOrEmpty) {
+  const files = [];
+  if (String(env.OPENCODE_CONFIG ?? '').trim()) files.push(String(env.OPENCODE_CONFIG).trim());
+  const xdg = String(env.XDG_CONFIG_HOME ?? '').trim() || (String(env.HOME ?? '').trim() ? path.join(String(env.HOME).trim(), '.config') : '');
+  if (xdg) for (const f of ['opencode.json', 'opencode.jsonc', 'config.json']) files.push(path.join(xdg, 'opencode', f));
+  let dir = cwd ? path.resolve(cwd) : '';
+  for (let i = 0; dir && i < 32; i++) {
+    files.push(path.join(dir, 'opencode.json'), path.join(dir, 'opencode.jsonc'));
+    if (existsSync(path.join(dir, '.git'))) break;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  const esc = route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const key = new RegExp(`"${esc}"\\s*:`);
+  return files.some((f) => key.test(readText(f)));
 }
 
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved } = {}) {
@@ -169,7 +207,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
-      env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env);
+      env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       const child = spawnNoShell(command, args, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();

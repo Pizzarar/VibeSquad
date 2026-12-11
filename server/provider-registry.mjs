@@ -268,11 +268,18 @@ const FAMILY_BY_NAME = (() => {
 // custom-provider-family-rows (B6, lane model-agnostic-ops): a registered custom or fake ACP provider (profiles.json
 // `providers.custom`, read by provider-failover.mjs's loader, or registerCustomProvider) gets a family row, so its writer
 // runs resolve a family and their reviews route cross-family instead of waiting (an unknown provider = every family).
-// Family = the entry's `family` when declared (a known family or alias reads as that family; any other name is a new
-// family), else the provider's own id. A custom-only family has no lines (no cross-line review: it waits only when every
-// Review-chain family is capped) and its routes are its providers' ids. A model id of a known lineage still wins (a custom
-// wrapper running a GPT id wrote GPT work). An id that is a built-in provider, route pool or provider spelling is ignored.
-
+// r1 (rn-4ce9e688b6a3 M1): a custom provider only ADDS names; it never re-resolves one the built-in tables already read.
+//   - Its id must be a name the built-in resolution says nothing about (builtinNameUse): not a family id or alias, provider
+//     id or spelling, route pool id or key, cap alias, model lineage, built-in model id, provider CLI or local route.
+//   - Its family is its own: the declared `family` when that is a new name (several custom providers may share one), else
+//     the provider's id. A custom family has no lines, so it never reviews itself (no cross-line grant).
+//   - A declared built-in family ("claude", "google", "gpt-6", "antigravity-cli") is never taken: it cannot be verified, and
+//     honouring it would let a wrapper count as that family's writer or reviewer (feeding or granting a cross-line /
+//     claude-cross self-review). It is kept as a CLAIM: the provider's runs (or that model row's) resolve to "" (unknown),
+//     so writerFamiliesOfRun fails closed on { own family + claim } with unresolved = true (no cross-line grant anywhere),
+//     and a Review landing on it is refused when the claim wrote the scope (the final invariant's maybe-family test).
+//   - A model id of a known lineage on a custom provider ("gpt-5.4" on a wrapper) is likewise "" (fails closed on its
+//     lineage, unresolved): a custom run never resolves to a built-in family, so it never counts as one's model line.
 const NO_ENTRIES = Object.freeze([]);
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const explicitCustom = new Map(); // id -> raw entry (registerCustomProvider)
@@ -281,24 +288,47 @@ let customMemo = { key: null, explicitRev: -1, map: new Map(), families: new Map
 let explicitRev = 0;
 
 const builtinFamily = (name) => FAMILY_BY_NAME.get(String(name ?? "").trim().toLowerCase()) ?? "";
-const isBuiltinProviderName = (id) => Boolean(PROVIDERS[id] || ROUTE_POOLS[id] || providerOfRouteName(id) || poolOfKey(id));
+// Names the runners and the local route read that resolve to no family by themselves ("agy", "codex-acp", "ollama").
+const BUILTIN_CLI_PROVIDER = new Map(Object.entries(PROVIDERS).map(([id, p]) => [p.cli, id]));
+const BUILTIN_MODEL_IDS = new Set(Object.values(PROVIDERS).flatMap((p) => p.models.map((r) => r.id.toLowerCase())));
+
+/**
+ * r1 (rn-4ce9e688b6a3 M1): what the built-in resolution reads `name` as, custom providers ignored: { family, route } through
+ * the same lookups reviewFamilyOf / normalizeProviderFamily / spawnFamily / capAliasRoute / localRouteOf use, or null when
+ * it reads nothing. family = the built-in family it resolves to ("" for a name that is reserved but family-less: a
+ * multi-family local route). Data-driven: a new alias, route name, pool key, cap alias or lineage pattern is covered as soon
+ * as it is in the tables above.
+ */
+export function builtinNameUse(name) {
+  const n = String(name ?? "").trim().toLowerCase();
+  if (!n) return null;
+  const route = (PROVIDERS[n] ? n : "") || poolOfKey(n) || providerOfRouteName(n) || capAliasRoute(n) || BUILTIN_CLI_PROVIDER.get(n) || "";
+  const family = builtinFamily(n) || ROUTE_POOLS[route]?.family || PROVIDERS[route]?.family || lineageOfModel(n) || "";
+  if (family || route || BUILTIN_MODEL_IDS.has(n) || LOCAL_MODEL_ROUTES[n] || LOCAL_ROUTE_RE.test(n)) return { family, route };
+  return null;
+}
 
 function normalizeCustomEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const id = String(raw.id ?? "").trim().toLowerCase();
-  if (!SLUG_RE.test(id) || isBuiltinProviderName(id)) return null;
+  if (!SLUG_RE.test(id) || builtinNameUse(id)) return null;
+  // A new family name, else "" (a reserved name is never a custom family); a built-in family named = a claim.
+  const famOf = (name) => (SLUG_RE.test(name) && !builtinNameUse(name) ? name : "");
+  const claimOf = (name) => (name ? builtinNameUse(name)?.family ?? "" : "");
   const declared = String(raw.family ?? "").trim().toLowerCase();
-  const famOf = (name) => builtinFamily(name) || (SLUG_RE.test(name) ? name : "");
-  const family = (declared && famOf(declared)) || builtinFamily(id) || id;
+  const family = famOf(declared) || id;
+  const claim = claimOf(declared);
   const models = [];
   for (const m of Array.isArray(raw.models) ? raw.models : []) {
     const mid = String(typeof m === "string" ? m : m?.id ?? "").trim();
     if (!mid) continue;
-    const mf = typeof m === "object" && m?.family ? famOf(String(m.family).trim().toLowerCase()) : "";
-    models.push({ id: mid, family: mf || family });
+    const mf = typeof m === "object" && m?.family ? String(m.family).trim().toLowerCase() : "";
+    const mc = claimOf(mf) || claim;
+    models.push({ id: mid, family: famOf(mf) || family, ...(mc ? { claim: mc } : {}) });
   }
+  const claims = [...new Set([claim, ...models.map((r) => r.claim ?? "")].filter(Boolean))];
   const label = String(raw.label ?? "").trim() || id;
-  return { id, family, label, models, custom: true };
+  return { id, family, label, models, claim, claims, custom: true };
 }
 
 /** Register (or replace) a custom provider entry in this process: { id, family?, label?, models? }. Returns it normalized, or null. */
@@ -342,7 +372,7 @@ export function customProviders() {
   const families = new Map();
   for (const c of map.values()) {
     for (const fam of [c.family, ...c.models.map((m) => m.family)]) {
-      if (builtinFamily(fam)) continue;
+      if (builtinNameUse(fam)) continue; // never (normalizeCustomEntry keeps custom families off built-in names)
       const f = families.get(fam) ?? { label: fam === c.id ? c.label : fam, routes: [] };
       if (fam === c.family && !f.routes.includes(c.id)) f.routes.push(c.id);
       families.set(fam, f);
@@ -389,7 +419,8 @@ export function servedFamilies(providerOrPool) {
   if (pool) return [pool.family];
   const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
-  return [...new Set([p.family, ...p.models.map((r) => r.family), ...(p.lineages ?? [])])];
+  // r1: a custom provider's claims (built-in families it named) are families it may serve (fail-closed set).
+  return [...new Set([p.family, ...p.models.map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
 }
 
 /**
@@ -417,13 +448,19 @@ export function familyOfProviderModel(provider, model = "") {
   // B6: opencode serves deepseek + qwen + llama; an id of no known lineage keeps its pre-B6 family (unknownModelFamily).
   return served.length === 1 ? p.family : (p.unknownModelFamily ?? "");
 }
-/** custom-provider-family-rows: a custom provider's run: a known lineage wins, else its model row, else its family. */
+/**
+ * custom-provider-family-rows: a custom provider's run: its model row's family, else its own family. r1 (rn-4ce9e688b6a3
+ * M1): "" (unknown, fails closed) for a model of a known lineage, a model row that claims a built-in family, and a bare or
+ * unlisted-model run of a provider with any claim: a custom run never resolves to a built-in family.
+ */
 function customFamilyOfModel(provider, model) {
   const c = customProviders().get(String(provider ?? "").trim().toLowerCase());
   if (!c) return "";
-  const m = String(model ?? "").trim();
-  if (!m) return c.family;
-  return lineageOfModel(m) || c.models.find((r) => r.id.toLowerCase() === m.toLowerCase())?.family || c.family;
+  const m = String(model ?? "").trim().toLowerCase();
+  if (m && lineageOfModel(m)) return "";
+  const row = m ? c.models.find((r) => r.id.toLowerCase() === m) : null;
+  if (row) return row.claim ? "" : row.family;
+  return c.claims.length ? "" : c.family; // a bare or unlisted run of a provider that claims a family may be that family
 }
 
 /**
