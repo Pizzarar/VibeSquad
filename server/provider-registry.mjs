@@ -37,10 +37,12 @@ export const MODEL_FAMILIES = deepFreeze({
     match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/,
     routes: ["claude", AGY_CLAUDE_FAMILY],
     // B3 cross-line (idea-1798/2217): model lines told apart; reviewLines = the lines a self-review needs all of (Fable never
-    // rides a ladder rung); weakest = the line tierA never lands on.
+    // rides a ladder rung); weakest = the review line tierA drops. At tierA a reviewer must be on a tierA review line or a
+    // tierAArms line (rn-f91a6592780e M1): Fable kept its pre-B3 tierA grant (it is stronger than every rung).
     lines: ["opus", "sonnet", "haiku", "fable"],
     reviewLines: ["opus", "sonnet", "haiku"],
     weakest: "haiku",
+    tierAArms: ["fable"],
   },
   gemini: {
     label: "Gemini",
@@ -261,11 +263,11 @@ export function modelLineOf(family, model) {
   return f.defaultLine ?? "";
 }
 
-/** B3: { lines, reviewLines, weakest } of a family (empty when it has none: no cross-line review). */
+/** B3: { lines, reviewLines, weakest, tierAArms } of a family (empty when it has none: no cross-line review). */
 export function familyLines(family) {
   const id = canonicalFamily(family);
   const f = id ? MODEL_FAMILIES[id] : null;
-  return { lines: [...(f?.lines ?? [])], reviewLines: [...(f?.reviewLines ?? [])], weakest: f?.weakest ?? "" };
+  return { lines: [...(f?.lines ?? [])], reviewLines: [...(f?.reviewLines ?? [])], weakest: f?.weakest ?? "", tierAArms: [...(f?.tierAArms ?? [])] };
 }
 
 /** B3: the provider route a family's cross-line review runs on (its first route that is a provider id); "" when none. */

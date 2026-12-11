@@ -142,6 +142,36 @@ test("B3 tierA never lands on the weakest line for gemini, deepseek and codex (a
   }
 });
 
+test("B3 tierA: only a tierA review line (or a tierAArms line) reviews; codex nano, gemini carbon/argon refused (rn-f91a6592780e M1)", () => {
+  // [family, reviewer model, writer lines, tierA ok?]; normal stakes grant every row as before (cross: no writer used the line).
+  const rows = [
+    ["codex", "gpt-5.4-nano", ["pro"], false],
+    ["codex", "gpt-5.4-mini", ["pro"], false],
+    ["codex", "gpt-5.4", ["pro"], true],
+    ["gemini", "gemini-3-carbon", ["neon"], false],
+    ["gemini", "gemini-3.5-argon", ["neon"], false],
+    ["gemini", "gemini-3.8-flash", ["neon"], false],
+    ["deepseek", "deepseek/deepseek-flash", ["pro"], false],
+    // Claude: decisions as before B3 (haiku refused; fable kept its old tierA grant).
+    ["claude", "claude-haiku-5-5", ["sonnet"], false],
+    ["claude", "claude-fable-5-1", ["sonnet"], true],
+    ["claude", "claude-opus-5-5", ["sonnet"], true],
+  ];
+  for (const [fam, model, writers, tierAOk] of rows) {
+    const caps = capsOf(CHAIN_FAMS.filter((f) => f !== fam));
+    const base = { family: fam, writers: [fam], caps, writerModels: writers, records: [writers], writerModelsKnown: true, reviewerModel: model };
+    const line = crossLineVerdict({ ...base, stakes: "" }).reviewer;
+    for (const stakes of ["tierA-invariant", "tierA-security"]) {
+      const v = crossLineVerdict({ ...base, stakes });
+      assert.deepEqual([v.ok, v.reason, v.mode], tierAOk ? [true, "", "cross"] : [false, `tierA-no-${line}`, ""], `${fam} ${model} ${stakes}`);
+    }
+    for (const stakes of ["", "mechanical"]) {
+      const v = crossLineVerdict({ ...base, stakes });
+      assert.deepEqual([v.ok, v.mode], [true, "cross"], `${fam} ${model} ${stakes || "normal"}`);
+    }
+  }
+});
+
 test("B3 fail closed: unresolved writer runs and line-less families never get a same-family review", () => {
   // agy's GPT pool resolves to "" but counts as codex by lineage; an unknown provider counts as every family.
   assert.deepEqual(writerFamiliesOfRun({ provider: "antigravity-cli", model: "gpt-6" }), { families: ["codex"], unresolved: true });
@@ -215,7 +245,11 @@ function commit(cwd, name, ms) {
   return git(cwd, ["rev-parse", "HEAD"]);
 }
 
-test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cross-line reviewer, family label, metric, one card", async () => {
+/**
+ * Hook fixture: one closed writer run (`writer`) that committed on branch UNIT; claude (+ agy-claude) and opencode hard-capped,
+ * antigravity-cli up. fn gets { create(req) -> config/labels or the thrown refusal, created(agent), cards, logs, metrics(), repo, tip }.
+ */
+async function withHook(writer, fn) {
   const dir = mkdtempSync(join(tmpdir(), "vs-b3-route-"));
   const vsHome = join(dir, ".vibesquad");
   mkdirSync(vsHome, { recursive: true });
@@ -229,6 +263,7 @@ test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cr
   const on = new Map();
   const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: (n, fn) => (on.set(n, fn), () => on.delete(n)) };
   const cards = [];
+  const logs = [];
   const usage = [
     { id: "claude", status: "exhausted", usedPct: 100 },
     { id: "agy-claude", status: "exhausted", usedPct: 100 },
@@ -236,6 +271,15 @@ test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cr
     { id: "antigravity-cli", status: "ok", usedPct: 10, remainingPct: 90 },
   ];
   const stop = createPlugin({ usageProviders: () => usage, cappedProviders: { claude: { capped: true }, opencode: { capped: true } }, log: () => {}, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) })(server);
+  // The hook's own log() (legacy-review-* lines) writes "[vibesquad] <msg>" to console.log / console.error.
+  const keep = { log: console.log, error: console.error };
+  const grab = (orig) => (...a) => {
+    const t = a.map(String).join(" ");
+    if (t.startsWith("[vibesquad] ")) logs.push(t.slice(12));
+    else orig(...a);
+  };
+  console.log = grab(keep.log);
+  console.error = grab(keep.error);
   try {
     const repo = join(dir, "worktrees", UNIT);
     mkdirSync(repo, { recursive: true });
@@ -255,7 +299,7 @@ test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cr
         { ts: T0 + 10 * MIN, type: "turn_done" },
       ].map((l) => JSON.stringify(l)).join("\n"),
     );
-    const agents = [{ id: "rn-b3-gem", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, status: "closed", title: "Impl", labels: { role: "worker", branch: UNIT } }];
+    const agents = [{ id: "rn-b3-gem", ...writer, cwd: repo, status: "closed", title: "Impl", labels: { role: "worker", branch: UNIT } }];
     const paseo = {
       agents: {
         list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
@@ -269,28 +313,98 @@ test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cr
     } catch {
       // only the stored client matters
     }
-    const req = { config: { title: "Rev", cwd: repo, provider: "antigravity-cli" }, prompt: "review this diff", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Review" } };
-    const out = (await before.get("agent.create")({ request: req })) ?? req;
-    assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
-    assert.equal(out.config.model, "gemini-3.8-flash");
-    const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
-    assert.equal(stamp, `reviewer=flash mode=cross model=gemini-3.8-flash writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+    const create = async (config, labels) => {
+      const req = { config: { title: "Rev", cwd: repo, ...config }, prompt: "review this diff", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...labels } };
+      try {
+        return (await before.get("agent.create")({ request: req })) ?? req;
+      } catch (e) {
+        return { refused: e };
+      }
+    };
+    const created = (agent) => on.get("agent.created")?.({ agent }, { paseo });
     const logFile = join(vsHome, "teams", "vibesquad", "log.jsonl");
-    const metrics = existsSync(logFile) ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric").map((e) => e.text) : [];
-    assert.ok(metrics.includes(`review-writer: cross-line family=gemini mode=cross reviewer=flash(gemini-3.8-flash) writers=neon scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), metrics.join("\n"));
-    const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-3.8-flash", cwd: repo, title: "Rev", labels: out.labels };
-    await on.get("agent.created")?.({ agent: reviewer }, { paseo });
-    await on.get("agent.created")?.({ agent: reviewer }, { paseo });
-    // A Claude agent carrying the gemini label queues nothing (the reviewer must be of the label's family).
-    await on.get("agent.created")?.({ agent: { ...reviewer, id: "rn-b3-cl", provider: "claude", model: "claude-opus-5-5" } }, { paseo });
-    assert.equal(cards.length, 1, JSON.stringify(cards));
-    assert.equal(cards[0].scope.source, "cross-line");
-    assert.deepEqual(cards[0].scope.meta.crossLine, { family: "gemini", branch: UNIT, tip, reviewerId: "rn-b3-rev", reviewer: "flash", mode: "cross", writers: ["neon"] });
-    assert.match(cards[0].body.ideas[0], /^Cross-family spot-check after merge \(B3 Gemini cross-line\)/);
+    const metrics = () => (existsSync(logFile) ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric").map((e) => e.text) : []);
+    await fn({ create, created, cards, logs, metrics, repo, tip });
   } finally {
+    console.log = keep.log;
+    console.error = keep.error;
     stop?.();
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
     rmSync(dir, { recursive: true, force: true });
   }
+}
+const GEM_NEON = { provider: "antigravity-cli", model: "gemini-4-neon" };
+
+test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cross-line reviewer, family label, metric, one card", async () => {
+  await withHook(GEM_NEON, async ({ create, created, cards, metrics, repo, tip }) => {
+    const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
+    assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
+    assert.equal(out.config.model, "gemini-3.8-flash");
+    const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
+    assert.equal(stamp, `reviewer=flash mode=cross model=gemini-3.8-flash writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+    const m = metrics();
+    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=flash(gemini-3.8-flash) writers=neon scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), m.join("\n"));
+    const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-3.8-flash", cwd: repo, title: "Rev", labels: out.labels };
+    await created(reviewer);
+    await created(reviewer);
+    // A Claude agent carrying the gemini label queues nothing (the reviewer must be of the label's family).
+    await created({ ...reviewer, id: "rn-b3-cl", provider: "claude", model: "claude-opus-5-5" });
+    assert.equal(cards.length, 1, JSON.stringify(cards));
+    assert.equal(cards[0].scope.source, "cross-line");
+    assert.deepEqual(cards[0].scope.meta.crossLine, { family: "gemini", branch: UNIT, tip, reviewerId: "rn-b3-rev", reviewer: "flash", mode: "cross", writers: ["neon"] });
+    assert.match(cards[0].body.ideas[0], /^Cross-family spot-check after merge \(B3 Gemini cross-line\)/);
+  });
+});
+
+// rn-f91a6592780e m4: the non-Claude old-name paths (agent-duties idea-1517 block) and the unresolved-reviewer refusal.
+
+test("B3 hook old name: Review - Sonnet (claude capped) on a Gemini-written branch -> Gemini cross-line route, legacy-review-cross-line", async () => {
+  await withHook(GEM_NEON, async ({ create, logs, tip }) => {
+    const out = await create({ provider: "claude", model: "claude-sonnet-5-5" }, { profile: "Review - Sonnet" });
+    assert.equal(out.refused, undefined, String(out.refused?.message));
+    assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
+    assert.equal(out.config.model, "gemini-3.8-flash");
+    assert.ok(logs.some((l) => /^legacy-review-cross-line: family=gemini Review - Sonnet -> .* model=gemini-3\.8-flash mode=cross$/.test(l)), logs.join("\n"));
+    assert.ok(!logs.some((l) => l.startsWith("legacy-review-claude-cross:")), logs.join("\n"));
+    assert.equal(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), `reviewer=flash mode=cross model=gemini-3.8-flash writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+  });
+});
+
+test("B3 hook old name: Review - Gemini (Neon) on a Flash-written branch stays a pin (crossLegacy); on a Neon-written one it is refused", async () => {
+  await withHook({ provider: "antigravity-cli", model: "gemini-3.8-flash" }, async ({ create, logs, tip }) => {
+    const out = await create({ provider: "antigravity-cli", model: "gemini-4-neon" }, { profile: "Review - Gemini" });
+    assert.equal(out.refused, undefined, String(out.refused?.message));
+    assert.equal(out.config.provider, "antigravity-cli");
+    assert.equal(out.config.model, "gemini-4-neon");
+    assert.ok(!logs.some((l) => l.startsWith("legacy-review-")), logs.join("\n"));
+    assert.equal(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), `reviewer=neon mode=cross model=gemini-4-neon writers=flash scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+  });
+  await withHook(GEM_NEON, async ({ create, metrics }) => {
+    const out = await create({ provider: "antigravity-cli", model: "gemini-4-neon" }, { profile: "Review - Gemini" });
+    assert.ok(out.refused, JSON.stringify(out.config ?? out));
+    assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY");
+    assert.match(out.refused.message, /pin a Gemini line no writer used \(flash\), or unpin\.$/);
+    assert.ok(metrics().some((m) => /^review-writer: refused Review - Gemini writer=gemini .* legacy=Review - Gemini pinned$/.test(m)), metrics().join("\n"));
+  });
+});
+
+test("B3 hook final check: a pinned reviewer of unresolved family that may be the writer's is refused (finalMaybeWriter)", async () => {
+  // An unregistered provider may be any family (gemini included); agy's GPT pool may be codex (a codex writer).
+  for (const [writer, pin, maybe] of [
+    [GEM_NEON, { provider: "mystery-cli", model: "m-1" }, "gemini"],
+    [{ provider: "codex", model: "gpt-5.4-pro" }, { provider: "antigravity-cli", model: "gpt-6" }, "codex"],
+  ]) {
+    await withHook(writer, async ({ create, metrics }) => {
+      const out = await create(pin, { profile: "Review", "profile-override": "1" });
+      assert.ok(out.refused, `${maybe}: ${JSON.stringify(out.config ?? out)}`);
+      assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY", maybe);
+      assert.ok(metrics().some((m) => m.includes(" reviewer-family-unknown maybe=") && m.split("maybe=")[1].split(" ")[0].split("+").includes(maybe)), `${maybe}\n${metrics().join("\n")}`);
+    });
+  }
+  // agy's GPT pool may only be codex: on a Gemini-written branch the final check does not refuse it as a maybe-writer.
+  await withHook(GEM_NEON, async ({ create, metrics }) => {
+    await create({ provider: "antigravity-cli", model: "gpt-6" }, { profile: "Review", "profile-override": "1" });
+    assert.ok(!metrics().some((m) => m.includes("reviewer-family-unknown")), metrics().join("\n"));
+  });
 });

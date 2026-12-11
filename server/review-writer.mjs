@@ -151,6 +151,8 @@ export function writerFamiliesOfRun(a) {
   const model = modelOfRun(a);
   if (!provider && !model) return { families: [], unresolved: false };
   const lin = lineageOfModel(model);
+  // Intended, stricter than pre-B3 (rn-f91a6592780e m3): a Claude branch with an agy GPT run gets no claude cross-line grant
+  // (writer-family-unknown) until agy-gpt-codex-family resolves agy GPT to codex.
   if (lin) return { families: [lin], unresolved: true };
   const route = normalizeProviderFamily(provider);
   const served = route ? servedFamilies(route) : [];
@@ -663,8 +665,11 @@ export const CLAUDE_REVIEW_LINES = Object.freeze(familyLines("claude").reviewLin
 /** B3: the review lines of `family` a Review at these stakes may land on (tierA never lands on the family's weakest line). */
 export function familyReviewLines(family, stakes) {
   const { reviewLines, weakest } = familyLines(family);
+  return isTierAStakes(stakes) ? reviewLines.filter((l) => l !== weakest) : reviewLines;
+}
+function isTierAStakes(stakes) {
   const s = normalizeStakes(stakes);
-  return s === "tierA-security" || s === "tierA-invariant" ? reviewLines.filter((l) => l !== weakest) : reviewLines;
+  return s === "tierA-security" || s === "tierA-invariant";
 }
 /** idea-2217 L3: the Claude lines a Review at these stakes may land on (tierA never lands on Haiku). */
 export function claudeReviewLines(stakes) {
@@ -781,7 +786,9 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
 
 /**
  * B3: whether a `family` reviewer on `reviewerModel` may review this `family`-written scope (cross-line / idea-2217 self).
- * Same contract and rules as claudeCrossVerdict (below), with the family's own lines; reason tierA-no-<weakest line>.
+ * Same contract and rules as claudeCrossVerdict (below), with the family's own lines. At tierA the reviewer's line must be
+ * a tierA review line (familyReviewLines) or one of the family's tierAArms (Claude Fable, its pre-B3 grant), else
+ * tierA-no-<line> (rn-f91a6592780e M1: codex nano, gemini carbon/argon are refused, not just the weakest review line).
  * @param {{family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self", family: string}}
  */
@@ -793,10 +800,10 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
   const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });
   if (blocker) return no(blocker);
   if (!reviewer) return no("reviewer-model-unknown");
-  const { lines: familyLineIds, weakest } = familyLines(fam);
+  const { lines: familyLineIds, tierAArms } = familyLines(fam);
   const lines = familyReviewLines(fam, stakes);
   if (!lines.length) return no("reviewer-model-unknown"); // a family with no review lines never reviews itself
-  if (reviewer === weakest && !lines.includes(weakest)) return no(`tierA-no-${weakest}`);
+  if (isTierAStakes(stakes) && !lines.includes(reviewer) && !tierAArms.includes(reviewer)) return no(`tierA-no-${reviewer}`);
   const lineList = (xs) => (Array.isArray(xs) ? xs.filter((m) => familyLineIds.includes(m)) : []);
   // rn-3a89ae2c810d M1: each looked-up branch's record on its own (resolveWriterFamilies records); never merged.
   const records = Array.isArray(pre.records) ? pre.records.map(lineList) : null;
