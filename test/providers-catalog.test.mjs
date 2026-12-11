@@ -1686,13 +1686,59 @@ test('usa-10: floor splits spend into clean vs rework/loops/fix/restart buckets'
   };
   const u = getUsage({ home, git, laneCodes: { usa: 'usage' } });
   const f = u.floor;
-  assert.equal(f.reworkCostUsd, 2, 'unit-rework (r2) cost 2');
+  assert.equal(f.reworkCostUsd, 1, 'unit-rework (r2) cost 2: only the extra round (half) is rework');
   assert.equal(f.loopAndAbandonedCostUsd, 3, 'loop worker cost 3');
   assert.equal(f.fixAfterMergeCostUsd, 0);
   assert.equal(f.restartOverheadCostUsd, 0);
-  assert.equal(f.cleanCostUsd, 1, 'total 6 - 2 - 3');
-  assert.equal(f.cleanShare, 0.17);
-  assert.equal(f.wasteShare, 0.83);
+  assert.equal(f.cleanCostUsd, 2, 'total 6 - 1 - 3');
+  assert.equal(f.cleanShare, 0.33);
+  assert.equal(f.wasteShare, 0.67);
+});
+
+test('usa-79: floor books only overhead — successor catch-up (not lifetime), extra review rounds (not whole unit), loop turns past threshold on merged work', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 10, 3, 12);
+  const worker = (id, unit, turns, cost, profile = 'Implement - Sonnet') => writeAgent(home, id, [
+    { ts: T0, type: 'created', provider: 'claude', model: 'm', cwd: '/worktrees/' + unit, meta: { lane: 'usage', role: 'worker', profile } },
+    ...Array.from({ length: turns }, (_, i) => ({ ts: T0 + 1000, type: 'turn_done', costUsd: cost * (i + 1) })), // costUsd is cumulative
+  ]);
+  worker('rn-rw', 'unit-rw', 1, 4); // merged at review r2: 2 of 4 is the extra round
+  worker('rn-rwrev', 'unit-rw', 1, 2, 'Review - Gemini'); // its reviewer: re-review half = 1
+  worker('rn-loopm', 'unit-loopm', LOOP_TURN_THRESHOLD + 1, 1); // merged loop implementer: only 1 turn past threshold of 41 -> $1
+  worker('rn-loopa', 'unit-nowhere', LOOP_TURN_THRESHOLD + 1, 1); // never merged: whole 41
+  // lead: first lead is clean, successor (vs.handoff-from) runs 12 turns at $1: only the 10 catch-up turns are overhead
+  writeAgent(home, 'rn-lead', [
+    { ts: T0, type: 'created', provider: 'claude', model: 'm', meta: { lane: 'usage', role: 'lead' } },
+    { ts: T0 + 1, type: 'turn_done', costUsd: 1 },
+  ]);
+  writeAgent(home, 'rn-succ', [
+    { ts: T0, type: 'created', provider: 'claude', model: 'm', meta: { lane: 'usage', role: 'lead', labels: { 'vs.handoff-from': 'rn-lead' } } },
+    { ts: T0 + 1, type: 'input', text: 'continue' },
+    ...Array.from({ length: 12 }, (_, i) => ({ ts: T0 + 2 + i, type: 'turn_done', costUsd: i + 1 })),
+  ]);
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return 'm2\n';
+    if (args[0] === 'log') return [
+      L('m2', 'm1 b2', sec(T0 + 200000), "Merge branch 'unit-loopm' (@usa)"),
+      L('b2', 'm1', sec(T0 + 190000), 'feat (@usa)'),
+      L('m1', 'a1 b1', sec(T0 + 100000), "Merge branch 'unit-rw' (@usa)"),
+      L('b1', 'a1', sec(T0 + 90000), 'feat (@usa) review r2'),
+      L('a1', 'root', sec(T0), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const u = getUsage({ home, git, laneCodes: { usa: 'usage' } });
+  const f = u.floor;
+  const rw = u.merged.units.find((x) => x.unit === 'unit-rw');
+  assert.equal(rw.reviewRounds, 2);
+  assert.equal(f.reworkCostUsd, 3, '4 x 1/2 implementer + 2 x 1/2 reviewer, not the whole unit');
+  assert.equal(f.loopAndAbandonedCostUsd, 41 + 1, 'abandoned whole (41) + merged loop only 1 turn past threshold');
+  assert.equal(f.restartOverheadCostUsd, 10, 'successor catch-up cap (10 turns), not its 12-turn lifetime');
+  assert.equal(f.fixAfterMergeCostUsd, 0);
+  const total = u.totals.costUsd;
+  assert.equal(Math.round((f.cleanCostUsd + f.reworkCostUsd + f.loopAndAbandonedCostUsd + f.fixAfterMergeCostUsd + f.restartOverheadCostUsd) * 1e6) / 1e6, Math.round(total * 1e6) / 1e6, 'clean + buckets === total');
 });
 
 test('usa-10: review records store kpis and the prompt grades prior recommendations against KPI deltas', async () => {
