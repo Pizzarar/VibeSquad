@@ -1310,3 +1310,113 @@ test(
     assert.equal(cards.length, 0);
   }),
 );
+
+// ---- rn-db2035b45de2 (Tier A review of idea-2217): labels and stray records only narrow a self-review grant.
+const rnRun = (id, model) => ({
+  ...implRun("claude", model, { unit: UNIT }),
+  id,
+  status: "idle",
+  createdAt: "2026-12-11T00:00:00Z",
+  updatedAt: "2026-12-11T01:00:00Z",
+});
+const rnEvidence = async () => ({
+  commits: [{ sha: "a".repeat(40), authorMs: Date.parse("2026-12-11T00:30:00Z"), commitMs: Date.parse("2026-12-11T00:30:00Z"), merge: false, inScope: true }],
+  activity: {},
+});
+const rnResolve = (labels, agents) => resolveWriterFamilies({ labels: { unit: UNIT, ...labels }, cwd: CWD, agents, evidence: rnEvidence });
+const rnJudge = (w, model, stakes = "tierA-security") =>
+  claudeCrossVerdict({ writers: w.families, writerModels: w.writerModels, recordModels: w.recordModels, writerModelsKnown: w.writerModelsKnown, caps: BOTH, stakes, reviewerModel: model });
+const rnRoute = (w, stakes, override) =>
+  roleSpawnProfile("Review", {
+    writerFamilies: w.families,
+    claudeCross: { models: w.writerModels, recordModels: w.recordModels, modelsKnown: w.writerModelsKnown },
+    caps: BOTH,
+    stakes,
+    ...(override ? { override } : {}),
+  });
+const OPUS_PIN = { provider: "claude", model: "claude-opus-5-5" };
+
+test("rn-db2035b45de2 M1: an Opus-only branch + label writer=sonnet+haiku -> pinned Opus refused; unpinned routes to a free non-writer, never Opus self", async () => {
+  const w = await rnResolve({ writer: "claude-sonnet-5-5+claude-haiku-5-5" }, [rnRun("w1", "claude-opus-5-5")]);
+  assert.deepEqual([w.writerModels, w.recordModels, w.writerModelsKnown], [["opus", "sonnet", "haiku"], ["opus"], true]);
+  for (const stakes of ["tierA-security", "tierA-invariant", "normal"]) {
+    const free = stakes === "normal" ? "sonnet+haiku" : "sonnet";
+    assert.deepEqual([rnJudge(w, "claude-opus-5-5", stakes).ok, rnJudge(w, "claude-opus-5-5", stakes).reason], [false, `same-model:opus free=${free}`], stakes);
+    const pinned = rnRoute(w, stakes, OPUS_PIN);
+    assert.equal(pinned.reviewWaits?.kind, "pinned", stakes);
+    assert.equal(pinned.reviewWaits?.crossReason, `same-model:opus free=${free}`, stakes);
+    const r = rnRoute(w, stakes);
+    assert.equal(r.reviewWaits, undefined, stakes);
+    assert.notEqual(r.route.claudeCross.reviewer, "opus", stakes);
+    // The label still narrows: the label-named lines are not cross grants any more, only binding self-reviews.
+    assert.equal(r.route.claudeCross.mode, "self", stakes);
+  }
+  // tierA: Sonnet (the record's free line), never Haiku.
+  assert.equal(rnRoute(w, "tierA-security").route.claudeCross.reviewer, "sonnet");
+  // Control: without the label, the same branch gets a Sonnet cross review and the Opus pin is refused alike.
+  const bare = await rnResolve({}, [rnRun("w1", "claude-opus-5-5")]);
+  assert.deepEqual([rnRoute(bare, "tierA-security").route.claudeCross.reviewer, rnRoute(bare, "tierA-security").route.claudeCross.mode], ["sonnet", "cross"]);
+  // A label naming one line narrows that line only while another line is free of every writer (normal: Haiku cross).
+  const g = await rnResolve({ writer: "claude-sonnet-5-5" }, [rnRun("w1", "claude-opus-5-5")]);
+  assert.equal(rnJudge(g, "claude-sonnet-5-5", "normal").reason, "same-model:sonnet free=haiku");
+  assert.deepEqual([rnRoute(g, "normal").route.claudeCross.reviewer, rnRoute(g, "normal").route.claudeCross.mode], ["haiku", "cross"]);
+  // At tierA (no Haiku) every tierA line is a known writer: Sonnet self, still not Opus.
+  assert.deepEqual([rnRoute(g, "tierA-security").route.claudeCross.reviewer, rnRoute(g, "tierA-security").route.claudeCross.mode], ["sonnet", "self"]);
+  // A record missing entirely (an old caller) never lets a writer line self-review.
+  assert.equal(claudeCrossVerdict({ writers: ["claude"], writerModels: ["opus", "sonnet"], writerModelsKnown: true, caps: BOTH, stakes: "tierA-security", reviewerModel: "claude-opus-5-5" }).reason, "writer-record-unknown");
+});
+
+test("rn-db2035b45de2 M1: a `branch` label naming another branch's record narrows but never frees a line of the reviewed branch", async () => {
+  const other = { ...rnRun("w-other", "claude-sonnet-5-5"), cwd: "/home/u/.vibesquad/worktrees/VibeSquad/unit-other", labels: { role: "worker", profile: "Implement", unit: "unit-other" } };
+  const w = await rnResolve({ branch: "unit-other" }, [rnRun("w1", "claude-opus-5-5"), other]);
+  assert.deepEqual([w.recordModels, w.tipBranch], [["opus"], UNIT]);
+  assert.ok(w.writerModels.includes("sonnet"));
+  assert.equal(rnJudge(w, "claude-opus-5-5").reason, "same-model:opus free=sonnet");
+  assert.equal(rnRoute(w, "tierA-security", OPUS_PIN).reviewWaits?.kind, "pinned");
+  assert.deepEqual([rnRoute(w, "tierA-security").route.claudeCross.reviewer, rnRoute(w, "tierA-security").route.claudeCross.mode], ["sonnet", "self"]);
+});
+
+test("rn-db2035b45de2 M2: a partial record (stray branch label, or an Opus run + a Claude run of unknown model) still refuses a pinned Opus while Sonnet is free", async () => {
+  for (const [why, labels, agents] of [
+    ["stray branch label", { branch: "nope" }, [rnRun("w1", "claude-opus-5-5")]],
+    ["opus + unknown-model run", {}, [rnRun("w1", "claude-opus-5-5"), rnRun("w2", "")]],
+  ]) {
+    const w = await rnResolve(labels, agents);
+    assert.deepEqual([w.recordModels, w.writerModelsKnown], [["opus"], false], why);
+    assert.deepEqual([rnJudge(w, "claude-opus-5-5").ok, rnJudge(w, "claude-opus-5-5").reason], [false, "same-model:opus free=sonnet"], why);
+    assert.deepEqual([rnJudge(w, "claude-sonnet-5-5").ok, rnJudge(w, "claude-sonnet-5-5").mode], [true, "self"], why);
+    const pinned = rnRoute(w, "tierA-security", OPUS_PIN);
+    assert.equal(pinned.reviewWaits?.crossReason, "same-model:opus free=sonnet", why);
+    const r = rnRoute(w, "tierA-security");
+    assert.deepEqual([r.reviewWaits, r.route.claudeCross.reviewer, r.route.claudeCross.mode], [undefined, "sonnet", "self"], why);
+  }
+});
+
+test("rn-db2035b45de2 M2 + L3: Opus + Sonnet + an unknown-model run never waits; normal -> Haiku self (the free line), tierA -> Opus self", async () => {
+  const w = await rnResolve({}, [rnRun("w1", "claude-opus-5-5"), rnRun("w2", "claude-sonnet-5-5"), rnRun("w3", "")]);
+  assert.deepEqual([w.recordModels.sort(), w.writerModelsKnown], [["opus", "sonnet"], false]);
+  for (const [stakes, line] of [["normal", "haiku"], ["mechanical", "haiku"], ["tierA-security", "opus"], ["tierA-invariant", "opus"]]) {
+    const r = rnRoute(w, stakes);
+    assert.equal(r.reviewWaits, undefined, stakes);
+    assert.deepEqual([r.route.provider, r.route.claudeCross.reviewer, r.route.claudeCross.mode], ["claude", line, "self"], stakes);
+  }
+  // Normal: the recorded writer lines yield to Haiku; tierA: no free tierA line, so either may self-review.
+  assert.equal(rnJudge(w, "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
+  assert.equal(rnJudge(w, "claude-opus-5-5").mode, "self");
+});
+
+test("rn-db2035b45de2 L3: tierA never lands on Haiku (pinned or routed); normal and mechanical may use Haiku cross", async () => {
+  const w = await rnResolve({}, [rnRun("w1", "claude-opus-5-5"), rnRun("w2", "claude-sonnet-5-5")]);
+  assert.equal(w.writerModelsKnown, true);
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    assert.equal(rnJudge(w, "claude-haiku-5-5", stakes).reason, "tierA-no-haiku", stakes);
+    const pinned = rnRoute(w, stakes, { provider: "claude", model: "claude-haiku-5-5" });
+    assert.equal(pinned.reviewWaits?.crossReason, "tierA-no-haiku", stakes);
+    const r = rnRoute(w, stakes);
+    assert.deepEqual([r.route.claudeCross.reviewer, r.route.claudeCross.mode, r.route.model], ["opus", "self", "claude-opus-5-5"], stakes);
+  }
+  for (const stakes of ["normal", "mechanical"]) {
+    assert.deepEqual([rnJudge(w, "claude-haiku-5-5", stakes).ok, rnJudge(w, "claude-haiku-5-5", stakes).mode], [true, "cross"], stakes);
+    assert.deepEqual([rnRoute(w, stakes).route.claudeCross.reviewer, rnRoute(w, stakes).route.claudeCross.mode], ["haiku", "cross"], stakes);
+  }
+});
