@@ -170,7 +170,8 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * `directClaude` (R10): the walk skips agy-claude (resolveRoute), so the route is exactly the pre-R10 one.
  * `claudeCross` (idea-1798): { models, modelsKnown } = the Claude writer model lines of the reviewed scope (resolveWriterFamilies
  * writerModels / writerModelsKnown). A Review that would wait on a Claude writer runs on direct claude instead when
- * claudeCrossRoute allows it (route.claudeCross = { reviewer, model, writers }); null/omitted = never.
+ * claudeCrossRoute allows it (route.claudeCross = { reviewer, mode: "cross" | "self", model, writers }); null/omitted = never.
+ * A refused Claude pin keeps reviewWaits.kind "pinned" with `crossReason` (idea-2217: names the free lines).
  * `armModel` (X2): the model an arm pins on its own provider (exp6-arm armModel, e.g. carbon -> gemini-4-carbon). It
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
@@ -274,9 +275,12 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
     // used, when gemini and opencode are both hard-capped (review-writer.mjs claudeCrossVerdict).
+    // idea-2217: or, when no line is free of the writers (or the models are unknown), the same line (binding self-review).
     if (reviewWaits && claudeCross) {
       const cross = claudeCrossRoute({ writers, claudeCross, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
-      if (cross) {
+      if (cross?.refused) {
+        reviewWaits = { ...reviewWaits, crossReason: cross.refused };
+      } else if (cross) {
         route = cross;
         reviewWaits = null;
       }
@@ -312,9 +316,12 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
 /**
  * idea-1798: the direct-claude route a claude-cross Review runs on, or null (not allowed: the review waits as before).
  * Model = the first Claude tier-ladder rung no Claude writer used, tried in order: the rung the stakes / Review tier pick,
- * then top, then mid (cheap/Haiku only when the stakes pick it: the ladder never sends a normal or tierA Review to Haiku).
- * A pin to the claude family keeps its model (judged the same way); a pin to any other family never gets here as claude.
- * A capped claude = null (the review still waits).
+ * then top, then mid, then cheap (idea-2217: Haiku as a last cross line beats a self-review).
+ * idea-2217: no cross line (every review line wrote, or the writer models are unknown) = a self-review: the first of those
+ * rungs whose line no KNOWN writer used, else the stakes' own rung (tierA = top = Opus). claudeCrossVerdict judges each.
+ * A pin to the claude family keeps its model (judged the same way: a pinned writer line refuses while another line is
+ * free, with `reason` for the hint); a pin to any other family never gets here as claude. A capped claude = null.
+ * @returns {any} the route, or null; a refused pin returns { refused: <claudeCrossVerdict reason> }
  */
 function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs, base, table, found, explicit, ovProvider, ovModel }) {
   const pre = { writers, writerModels: claudeCross.models ?? [], writerModelsKnown: claudeCross.modelsKnown === true, caps };
@@ -324,19 +331,25 @@ function claudeCrossRoute({ writers, claudeCross, caps, stakes, roleTier, rungs,
   if (explicit && ovModel) picks.push(ovModel);
   else {
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
-    for (const t of [first, "top", "mid"]) {
+    for (const t of [first, "top", "mid", "cheap"]) {
       const m = rungs?.claude?.[t]?.model;
       if (m && !picks.includes(m)) picks.push(m);
     }
   }
-  const model = picks.find((m) => claudeCrossVerdict({ ...pre, reviewerModel: m }).ok);
-  if (!model) return null;
+  const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];
+  const judged = picks.map((m) => ({ m, v: claudeCrossVerdict({ ...pre, reviewerModel: m }) }));
+  const cross = judged.find((j) => j.v.mode === "cross");
+  // Self: prefer a line no known writer used (unknown-model scopes), but never Haiku unless the stakes picked it.
+  const selfOk = judged.filter((j, i) => j.v.mode === "self" && (i === 0 || j.v.reviewer !== "haiku"));
+  const self = selfOk.find((j) => !knownLines.includes(j.v.reviewer)) ?? selfOk[0];
+  const model = (cross ?? self)?.m;
+  if (!model) return explicit && judged[0] ? { refused: judged[0].v.reason } : null;
   const crossTable = { ...table, [found.key]: { ...table[found.key], providers: ["claude"] } };
   const route = resolveRoute({ ...base, directClaude: true, explicit: { provider: "claude", model } }, { roles: crossTable });
   if (!route?.provider || route.capped || route.provider !== "claude") return null;
   const v = claudeCrossVerdict({ ...pre, reviewerModel: route.model });
   if (!v.ok) return null;
-  return { ...route, claudeCross: { reviewer: v.reviewer, model: route.model, writers: [...pre.writerModels] } };
+  return { ...route, claudeCross: { reviewer: v.reviewer, mode: v.mode, model: route.model, writers: [...knownLines] } };
 }
 
 /**

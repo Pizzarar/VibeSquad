@@ -2106,7 +2106,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (reviewFamilyOf(agent?.provider ?? (me as any)?.provider, agent?.model ?? labels["vs.model"] ?? labels.model) !== "claude") return;
       claudeCrossQueued.add(id);
       const where = teamOf(labels, cwd);
-      const text = claudeCrossSpotCheckText({ branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, writers: info.writers });
+      const text = claudeCrossSpotCheckText({ branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers });
       try {
         const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
         await add(
@@ -2115,10 +2115,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...(where?.team ? { teamId: where.team } : {}),
             ...(where?.lane ? { laneId: where.lane } : {}),
             source: "claude-cross",
-            meta: { claudeCross: { branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, writers: info.writers } },
+            meta: { claudeCross: { branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers } },
           },
         );
-        logProfileMetric(labels, cwd, `review-writer: claude-cross spot-check queued reviewer=${id} branch=${info.branch} tip=${info.tip || "unknown"}`, [id]);
+        logProfileMetric(labels, cwd, `review-writer: claude-cross spot-check queued reviewer=${id} mode=${info.mode} branch=${info.branch} tip=${info.tip || "unknown"}`, [id]);
       } catch (err) {
         log(`claude-cross spot-check queue failed for ${id}: ${err}`);
         logProfileMetric(labels, cwd, `review-writer: claude-cross spot-check NOT queued reviewer=${id} branch=${info.branch} tip=${info.tip || "unknown"}: ${String((err as any)?.message ?? err).slice(0, 160)}`, [id]);
@@ -2576,16 +2576,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-1798 claude-cross: a Claude reviewer on a Claude-written scope only on a model line no Claude writer used, and
         // only while gemini and opencode are both hard-capped (the same cappedFamilies the role route judges). Every Review
         // path (role route, old-name failover, the final invariant below) asks this one test with the model it would run.
+        // idea-2217: same test, now also true for a binding self-review (mode=self) when no Claude line is free of the writers
+        // or the writer models are unknown; caps still need gemini AND opencode positively capped (unreadable = uncapped).
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
-        const claudeCrossOk = (model: string) =>
-          Boolean(reviewWriter) &&
+        const claudeCrossJudge = (model: string) =>
           claudeCrossVerdict({
             writers: reviewWriter!.families,
             writerModels: reviewWriter!.writerModels ?? [],
             writerModelsKnown: reviewWriter!.writerModelsKnown === true,
             caps: crossCaps,
             reviewerModel: model,
-          }).ok;
+          });
+        const claudeCrossOk = (model: string) => Boolean(reviewWriter) && claudeCrossJudge(model).ok;
+        /** idea-2217: why a Claude reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
+        const claudeCrossWhy = (model: string) =>
+          reviewWriter?.families.includes("claude") && reviewFamilyOf("claude", model) === "claude" ? claudeCrossJudge(model).reason : "";
         if (requestedProfileName && !profileMatch?.explicit) {
           const roles = liveRoles(loadStoredProfiles());
           if (roleNameHit(requestedProfileName, roles)) {
@@ -2613,7 +2618,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 resets[f] = familyResetIso(f, { usageList, capMap });
                 details[f] = familyCapDetail(f, { usageList, capMap });
               }
-              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned, details });
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "" });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
@@ -2804,7 +2809,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               resets[f] = familyResetIso(f, { usageList, capMap });
               details[f] = familyCapDetail(f, { usageList, capMap });
             }
-            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name, details });
+            const crossReason = !capped && landed === "claude" ? claudeCrossWhy(String(matchedProfile.model ?? "")) : "";
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${waitingOn.join("+") || "none"}` : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3456,6 +3462,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             const info = {
               reviewer: v.reviewer,
+              // idea-2217: mode=self = a binding same-model review (every review line wrote, or the writer models are unknown).
+              mode: v.mode,
               model: finalModel,
               writers: reviewWriter.writerModels ?? [],
               scope: reviewWriter.scope ? (reviewWriter.scope.includes("range") ? "range" : reviewWriter.scope) : "branch",
@@ -3472,7 +3480,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           } else if (finalFam && reviewWriter.families.includes(finalFam)) {
             const pinned = [String(next.provider ?? provider ?? ""), String(next.model ?? "")].filter(Boolean).join("/") || finalFam;
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned });
+            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: finalFam === "claude" ? claudeCrossWhy(finalModel) : "" });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
