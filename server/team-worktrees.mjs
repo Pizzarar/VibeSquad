@@ -341,6 +341,16 @@ export function resolveManagedWorktreeRoot(env = process.env) {
 }
 
 /**
+ * idea-2040 (PLAN_INBOX_1211A block A): the managed scratch root, a sibling of the worktree sanctuary under the same managed
+ * base (`~/.vibesquad/scratch`, `%LOCALAPPDATA%\VibeSquad\scratch`). Unit scratch lives at `<root>/<project>/<unit>`
+ * (server/managed-scratch.mjs). VIBESQUAD_SCRATCH_DIR (when set) wins.
+ */
+export function resolveManagedScratchRoot(env = process.env) {
+  if (env.VIBESQUAD_SCRATCH_DIR) return resolve(env.VIBESQUAD_SCRATCH_DIR);
+  return resolve(dirname(resolveManagedWorktreeRoot(env)), "scratch");
+}
+
+/**
  * The managed sanctuary path for a repo + branch/unit, e.g.
  * `%LOCALAPPDATA%\VibeSquad\worktrees\main-project\bug-chaser-unit-1`.
  */
@@ -1038,6 +1048,29 @@ export function worktreeHasOwnCommit(wtPath) {
   return false;
 }
 
+/**
+ * idea-2040: did anyone ever commit on `branch`? Read from the branch's own reflog (`<common dir>/logs/refs/heads/<branch>`,
+ * written by a commit in any worktree): the same entries as worktreeHasOwnCommit. A branch created at origin/main and never
+ * committed on is "merged" by ancestry alone, so the scratch sweep needs this. Unreadable: null (callers keep).
+ */
+export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) {
+  const b = String(branch ?? "");
+  if (!b || b.split("/").some((seg) => !seg || seg === "." || seg === "..")) return null;
+  const common = tryGit(git, ["rev-parse", "--git-common-dir"], repoRoot)?.trim();
+  if (!common) return null;
+  let text;
+  try {
+    text = readFileSync(resolve(repoRoot, common, "logs", "refs", "heads", ...b.split("/")), "utf8");
+  } catch {
+    return null;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab >= 0 && ownCommitEntry(line.slice(tab + 1).trim())) return true;
+  }
+  return false;
+}
+
 /** True when some cwd in `cwds` is `wtPath` or inside it. Conservative: a cwd that cannot be resolved yet
  *  (realpath fails) but is lexically inside still holds the tree, so a live agent's worktree is never removed. */
 export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && (isInside(c, wtPath) || lexInside(c, wtPath)));
@@ -1139,7 +1172,7 @@ function checkDeadline(deadline) {
  * (between a readdir and the descent into a child) resolves outside, so the walk aborts (throws EESCAPE) instead of
  * following it. `onListed(abs, names)` is a test seam called right after each readdir.
  */
-function removeTreeNoFollow(abs, wtRoot, onListed, deadline = Infinity) {
+export function removeTreeNoFollow(abs, wtRoot, onListed, deadline = Infinity) {
   checkDeadline(deadline);
   abs = toLongPath(abs);
   assertRealInside(dirname(abs), wtRoot);
@@ -1686,16 +1719,40 @@ export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot()) {
  * Returns { root, apply, repos: [sweep result + name], orphans, dangling, summary }.
  */
 export function sweepAllRepos(opts = {}) {
-  const { root = resolveManagedWorktreeRoot(), apply = false } = opts;
-  if (!apply) return sweepAllReposUnlocked(opts);
+  const { root = resolveManagedWorktreeRoot(), apply = false, scratchSweep = null } = opts;
+  // idea-2040: `scratchSweep({ heartbeat })` (managed-scratch.mjs sweepScratch) runs after the worktrees, inside the same
+  // lock, so a unit's worktree and its scratch are judged in one pass; its result is `scratch` on the report.
+  const withScratch = (res, heartbeat) => {
+    if (typeof scratchSweep !== "function") return res;
+    let scratch;
+    try {
+      scratch = scratchSweep({ heartbeat });
+    } catch (e) {
+      scratch = { error: String(e?.message ?? e), results: [], remote: [] };
+    }
+    return { ...res, scratch, summary: { ...res.summary, scratch: scratchSummary(scratch) } };
+  };
+  if (!apply) return withScratch(sweepAllReposUnlocked(opts), null);
   // One remover at a time across processes (the auto-sweep holds the same lock).
   const release = acquireSweepLock(root);
   if (!release) return { root: resolve(root), apply, busy: true, repos: [], orphans: [], dangling: [], summary: {} };
   try {
-    return sweepAllReposUnlocked({ ...opts, heartbeat: release.beat });
+    return withScratch(sweepAllReposUnlocked({ ...opts, heartbeat: release.beat }), release.beat);
   } finally {
     release();
   }
+}
+
+/** idea-2040: { remove, bytes, kept: { reason: n } } of a scratch sweep's results (would-remove / removed / trashed count). */
+export function scratchSummary(scratch) {
+  const s = { remove: 0, bytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
+  for (const x of scratch?.results ?? []) {
+    if (x.action === "would-remove" || x.action === "removed" || x.action === "trashed") {
+      s.remove++;
+      s.bytes += x.bytes ?? 0;
+    } else if (x.action === "kept") s.kept[x.reason] = (s.kept[x.reason] ?? 0) + 1;
+  }
+  return s;
 }
 
 function sweepAllReposUnlocked({ root = resolveManagedWorktreeRoot(), apply = false, liveCwds, git = defaultGit, sizes = false, repoFilter = null, ...rest } = {}) {

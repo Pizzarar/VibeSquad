@@ -1,0 +1,914 @@
+// idea-2040 block A (docs/PLAN_INBOX_1211A.md): managed scratch keyed by unit, swept after the unit's branch merges.
+// Layout: `<scratch root>/<project>/<unit>` on forge (resolveManagedScratchRoot: a sibling of the worktree sanctuary) and
+// `%USERPROFILE%\vs-scratch\<project>\<unit>` on a remote host (mediapp, through `vs remote`). Every unit dir has a record
+// on forge, `<root>/.registry/<host>/<project>/<unit>.json` { host, project, unit, branch, repoRoot, path, createdAt }, so the
+// sweep can tell whether its branch merged. A project dir carries SCRATCH_MANAGED_MARKER (list only shows marked projects;
+// the remote weekly prune skips them).
+// Sweep invariants (Tier A, same as W1): dry run unless apply; apply only with a readable live-cwd set and under the sanctuary
+// sweep lock (the caller holds it: sweepAllRepos / AUTOSWEEP_HEAVY.sweep / sweepRemoteScratch's caller). A unit dir is removed
+// only when its branch resolves, is merged into the repo's default refs (mergedStatus), has a commit of its own (branch
+// reflog), has no linked worktree left (W1 judged the unit done), is older than the fresh grace, holds no git checkout with
+// uncommitted or unpushed work, has no `.vs-keep`, no live agent cwd inside, and no open process handle (Linux: /proc scan;
+// Windows: the rename into `.trash` fails on an open handle; elsewhere unknown = kept). Anything unknown keeps the dir.
+// Paths: the dir must sit exactly at `<root>/<project>/<unit>` with no symlink/junction in the chain (realpath == lexical
+// path); a record or name with `..` is refused. Removal renames into `<root>/.trash` first, then deletes without following
+// links (removeTreeNoFollow).
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { MAX_WIN_CMD_LEN, SCRATCH_MANAGED_MARKER, buildPsWrapper, encodePowerShell, scratchNameOf } from "../cli/remote.mjs";
+import {
+  FRESH_GRACE_MS,
+  branchHasOwnCommit,
+  cwdHoldsWorktree,
+  defaultGit,
+  detectDefaultBranch,
+  listRepoWorktrees,
+  mergedStatus,
+  normPath,
+  removeTreeNoFollow,
+  resolveManagedScratchRoot,
+  worktreeDirt,
+} from "./team-worktrees.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
+
+export { resolveManagedScratchRoot, SCRATCH_MANAGED_MARKER, scratchNameOf };
+
+export const SCRATCH_REGISTRY_DIR = ".registry";
+export const SCRATCH_TRASH_DIR = ".trash";
+/** A unit dir holding this file is never swept ("pinned"). */
+export const SCRATCH_KEEP_MARKER = ".vs-keep";
+export const LOCAL_HOST = "local";
+/** Size walk caps (list + sweep): a 300 GB cargo target/ is reported as ">= N" instead of walked to the end. */
+export const SCRATCH_SIZE_MAX_ENTRIES = 200_000;
+export const SCRATCH_SIZE_MAX_MS = 5_000;
+/** Remote scripts: units per `vs remote` call, and the per-call timeout. */
+export const REMOTE_SCRATCH_BATCH = 6;
+export const REMOTE_SCRATCH_TIMEOUT_SEC = 300;
+const GIT_SCAN_MAX_DIRS = 2_000;
+const PROTECTED = new Set(["main", "master"]);
+const HOST_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+const hostKey = (host) => {
+  const h = String(host ?? LOCAL_HOST).trim().toLowerCase();
+  if (!HOST_RE.test(h)) throw new Error(`refused scratch host "${host}"`);
+  return h;
+};
+const keyOf = (p) => normPath(p) ?? resolve(String(p));
+const errCode = (e) => e?.code ?? "error";
+
+// ── paths ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Real dir at `parent/name`, created when missing; throws EESCAPE when it is a symlink/junction or not a directory. */
+function ensureRealDir(parent, name) {
+  const p = join(parent, name);
+  let st;
+  try {
+    st = lstatSync(p);
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+    try {
+      mkdirSync(p);
+    } catch (e2) {
+      if (e2?.code !== "EEXIST") throw e2;
+    }
+    st = lstatSync(p);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw Object.assign(new Error(`refused: ${p} is a link or not a directory`), { code: "EESCAPE" });
+  return p;
+}
+
+/** The scratch root, created, as a real path. */
+function realRoot(root) {
+  mkdirSync(resolve(root), { recursive: true });
+  return realpathSync.native(resolve(root));
+}
+
+/**
+ * idea-2040: `p` as a managed unit dir, or throws (code EESCAPE): no `..` segment in the input, and its realpath must be
+ * exactly `<real root>/<project>/<unit>` with no link in the chain (realpath == lexical path), neither segment hidden
+ * (`.registry`, `.trash`). Missing path: code ENOENT. Returns { real, project, unit }.
+ */
+export function assertManagedScratchPath(p, root = resolveManagedScratchRoot()) {
+  const raw = String(p ?? "");
+  const escape = (why) => Object.assign(new Error(`refused scratch path ${raw}: ${why}`), { code: "EESCAPE" });
+  if (!raw || raw.split(/[\\/]+/).includes("..")) throw escape("contains ..");
+  let rootReal;
+  try {
+    rootReal = realpathSync.native(resolve(root));
+  } catch {
+    throw escape("scratch root unresolvable");
+  }
+  const lex = resolve(raw);
+  let real;
+  try {
+    real = realpathSync.native(lex);
+  } catch (e) {
+    if (e?.code === "ENOENT") throw Object.assign(new Error(`scratch path missing: ${raw}`), { code: "ENOENT" });
+    throw escape("unresolvable");
+  }
+  const rel = relative(rootReal, real);
+  const segs = rel.split(sep);
+  if (!rel || rel.startsWith("..") || segs.length !== 2 || segs.some((s) => !s || s.startsWith("."))) throw escape("not <root>/<project>/<unit>");
+  // The lexical path must name the same place relative to the root (via the real root or the given root): a link anywhere
+  // under the root makes the realpath differ from it.
+  const lexRels = [relative(rootReal, lex), relative(resolve(root), lex)];
+  if (!lexRels.includes(rel)) throw escape("a link in the path");
+  for (const q of [join(rootReal, segs[0]), real]) {
+    if (lstatSync(q).isSymbolicLink()) throw escape("a link in the path");
+  }
+  return { real, project: segs[0], unit: segs[1] };
+}
+
+// ── registry ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+function registryFile(root, host, project, unit) {
+  return join(resolve(root), SCRATCH_REGISTRY_DIR, hostKey(host), scratchNameOf(project, "project"), `${scratchNameOf(unit, "unit")}.json`);
+}
+
+function writeJsonAtomic(file, obj) {
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { flag: "wx" });
+  try {
+    renameSync(tmp, file);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw e;
+  }
+}
+
+/**
+ * Record unit -> branch (idempotent). An existing record keeps its createdAt; a different branch for the same unit throws
+ * (one unit, one branch). Returns the record.
+ */
+export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, repoRoot, path, agentId = null, now = Date.now() }) {
+  const h = hostKey(host);
+  const p = scratchNameOf(project, "project");
+  const u = scratchNameOf(unit, "unit");
+  const rootR = realRoot(root);
+  const dir = ensureRealDir(ensureRealDir(ensureRealDir(rootR, SCRATCH_REGISTRY_DIR), h), p);
+  const file = join(dir, `${u}.json`);
+  let prev = null;
+  try {
+    prev = JSON.parse(readFileSync(file, "utf8"));
+  } catch {}
+  const b = String(branch ?? "").trim() || u;
+  if (prev?.branch && prev.branch !== b) throw new Error(`scratch ${p}/${u} on ${h} already records branch ${prev.branch} (asked ${b})`);
+  const rec = {
+    host: h,
+    project: p,
+    unit: u,
+    branch: b,
+    repoRoot: prev?.repoRoot ?? (repoRoot ? resolve(repoRoot) : null),
+    path: path ?? prev?.path ?? null,
+    createdAt: prev?.createdAt ?? new Date(now).toISOString(),
+    createdBy: prev?.createdBy ?? agentId ?? null,
+  };
+  if (!prev || JSON.stringify(prev) !== JSON.stringify(rec)) writeJsonAtomic(file, rec);
+  return rec;
+}
+
+/** Every record under `<root>/.registry` (no link followed). A record that does not parse or validate has `error`. */
+export function readScratchRecords(root = resolveManagedScratchRoot()) {
+  const out = [];
+  const reg = join(resolve(root), SCRATCH_REGISTRY_DIR);
+  const dirs = (d) => {
+    try {
+      return readdirSync(d, { withFileTypes: true }).filter((x) => x.isDirectory() && !x.isSymbolicLink());
+    } catch {
+      return [];
+    }
+  };
+  for (const h of dirs(reg)) {
+    for (const p of dirs(join(reg, h.name))) {
+      let files = [];
+      try {
+        files = readdirSync(join(reg, h.name, p.name), { withFileTypes: true }).filter((x) => x.isFile() && x.name.endsWith(".json"));
+      } catch {}
+      for (const f of files) {
+        const file = join(reg, h.name, p.name, f.name);
+        let rec;
+        try {
+          rec = JSON.parse(readFileSync(file, "utf8"));
+          const ok =
+            rec &&
+            hostKey(rec.host) === h.name &&
+            scratchNameOf(rec.project, "project") === p.name &&
+            scratchNameOf(rec.unit, "unit") === f.name.slice(0, -5) &&
+            typeof rec.branch === "string" &&
+            rec.branch;
+          if (!ok) throw new Error("record does not match its file name");
+          out.push({ ...rec, file });
+        } catch (e) {
+          out.push({ host: h.name, project: p.name, unit: f.name.slice(0, -5), file, error: String(e?.message ?? e) });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function dropRecord(rec) {
+  try {
+    if (rec?.file) unlinkSync(rec.file);
+  } catch {}
+}
+
+// ── create ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * `vs scratch create <unit>` on forge: makes `<root>/<project>/<unit>` (real dirs only, the project marked) and records
+ * unit -> branch. Idempotent. Returns { host, project, unit, branch, path, created }.
+ */
+export function createLocalScratch({ root = resolveManagedScratchRoot(), project, unit, branch, repoRoot, agentId = null, now = Date.now() }) {
+  const p = scratchNameOf(project, "project");
+  const u = scratchNameOf(unit, "unit");
+  const rootR = realRoot(root);
+  const projDir = ensureRealDir(rootR, p);
+  const mark = join(projDir, SCRATCH_MANAGED_MARKER);
+  if (!existsSync(mark)) writeFileSync(mark, "idea-2040\n");
+  const created = !existsSync(join(projDir, u));
+  const dir = ensureRealDir(projDir, u);
+  assertManagedScratchPath(dir, rootR);
+  const rec = recordScratch(rootR, { host: LOCAL_HOST, project: p, unit: u, branch, repoRoot, path: dir, agentId, now });
+  return { host: LOCAL_HOST, project: p, unit: u, branch: rec.branch, path: dir, created };
+}
+
+const PS_HEAD = [
+  "$ErrorActionPreference='Stop'",
+  "$r=[IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'vs-scratch')).TrimEnd('\\')",
+  "function Rp($x){((Get-Item -LiteralPath $x -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0}",
+];
+
+/** PowerShell: make (idempotent) and mark `vs-scratch\<project>\<unit>`; prints `VS-SCRATCH PATH <full>` or `VS-SCRATCH ESCAPE`. */
+export function buildRemoteScratchCreateScript(project, unit) {
+  const p = scratchNameOf(project, "project");
+  const u = scratchNameOf(unit, "unit");
+  return [
+    ...PS_HEAD,
+    "if(-not(Test-Path -LiteralPath $r)){New-Item -ItemType Directory -Path $r|Out-Null}",
+    `$p=Join-Path $r '${p}';$u=Join-Path $p '${u}'`,
+    "foreach($d in @($p,$u)){if(Test-Path -LiteralPath $d){if(Rp $d){'VS-SCRATCH ESCAPE';exit 3}}else{New-Item -ItemType Directory -Path $d|Out-Null}}",
+    `$m=Join-Path $p '${SCRATCH_MANAGED_MARKER}';if(-not(Test-Path -LiteralPath $m)){Set-Content -LiteralPath $m -Value 'idea-2040' -Encoding Ascii}`,
+    "'VS-SCRATCH PATH '+[IO.Path]::GetFullPath($u)",
+  ].join("\n");
+}
+
+const VS_CLI = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
+
+/**
+ * Default remote runner: `vs remote <host> --ps --timeout <s> -- <script>` as a child process (its own slot lock, retry and
+ * output masking; never this process's signal handlers). Resolves { exitCode, stdout, stderr }.
+ */
+export function defaultRunRemotePs(host, script, { timeoutSec = REMOTE_SCRATCH_TIMEOUT_SEC, env = process.env } = {}) {
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [VS_CLI, "remote", host, "--ps", "--timeout", String(timeoutSec), "--", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+      windowsHide: true,
+    });
+    const out = [];
+    const err = [];
+    child.stdout.on("data", (c) => out.push(c));
+    child.stderr.on("data", (c) => err.push(c));
+    child.once("error", (e) => done({ exitCode: 255, stdout: "", stderr: String(e?.message ?? e) }));
+    child.once("close", (code) => done({ exitCode: code ?? 1, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") }));
+  });
+}
+
+/** True when the script still fits Windows' command-line limit once wrapped and encoded by `vs remote --ps`. */
+export function remoteScriptFits(script) {
+  const wrapped = buildPsWrapper(script, { pidFileName: "vs-remote-0000000000000000.pid", startMarker: "__VS_REMOTE_START_0000000000000000__" });
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(wrapped)}`.length <= MAX_WIN_CMD_LEN;
+}
+
+/** `vs scratch create <unit> --host <h>`: makes the remote dir through vs remote, then records it on forge. */
+export async function createRemoteScratch({ root = resolveManagedScratchRoot(), host, project, unit, branch, repoRoot, agentId = null, now = Date.now(), runPs = defaultRunRemotePs }) {
+  const h = hostKey(host);
+  const p = scratchNameOf(project, "project");
+  const u = scratchNameOf(unit, "unit");
+  const res = await runPs(h, buildRemoteScratchCreateScript(p, u), { timeoutSec: 120 });
+  const line = String(res?.stdout ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.startsWith("VS-SCRATCH "));
+  if (res?.exitCode !== 0 || !line?.startsWith("VS-SCRATCH PATH ")) {
+    const why = line === "VS-SCRATCH ESCAPE" ? "a junction/link in the remote path" : res?.exitCode === 75 ? `${h} is busy (exit 75)` : `exit ${res?.exitCode}`;
+    throw new Error(`vs scratch create on ${h} failed: ${why}${res?.stderr ? `: ${String(res.stderr).trim().split(/\r?\n/)[0]}` : ""}`);
+  }
+  const path = line.slice("VS-SCRATCH PATH ".length);
+  const rec = recordScratch(root, { host: h, project: p, unit: u, branch, repoRoot, path, agentId, now });
+  return { host: h, project: p, unit: u, branch: rec.branch, path, created: true };
+}
+
+/**
+ * `vs remote --scratch` keyed by unit: an explicit unit (and project), else the managed worktree the cwd sits in
+ * (`<worktree root>/<project>/<unit>/...`). Null when neither applies (the legacy agent-id dir).
+ */
+export function inferScratchKey({ cwd = process.cwd(), unit, project, worktreeRoot, mainCheckout = null } = {}) {
+  if (unit) {
+    let p = project;
+    if (!p && mainCheckout) p = basename(mainCheckout);
+    if (!p) {
+      const k = inferScratchKey({ cwd, worktreeRoot });
+      p = k?.project;
+    }
+    if (!p) return null;
+    return { project: scratchNameOf(p, "project"), unit: scratchNameOf(unit, "unit") };
+  }
+  if (!worktreeRoot) return null;
+  let rootR;
+  let cwdR;
+  try {
+    rootR = realpathSync.native(resolve(worktreeRoot));
+    cwdR = realpathSync.native(resolve(cwd));
+  } catch {
+    return null;
+  }
+  const rel = relative(rootR, cwdR);
+  if (!rel || rel.startsWith("..")) return null;
+  const [p, u] = rel.split(sep);
+  if (!p || !u) return null;
+  try {
+    return { project: scratchNameOf(project ?? p, "project"), unit: scratchNameOf(u, "unit") };
+  } catch {
+    return null;
+  }
+}
+
+// ── size ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Bytes under `abs` (never following links), capped by entries and time: { bytes, capped }. */
+export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, maxMs = SCRATCH_SIZE_MAX_MS, clock = Date.now } = {}) {
+  const t0 = clock();
+  let bytes = 0;
+  let seen = 0;
+  const stack = [abs];
+  while (stack.length) {
+    if (++seen > maxEntries || clock() - t0 > maxMs) return { bytes, capped: true };
+    const p = stack.pop();
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      try {
+        for (const name of readdirSync(p)) stack.push(join(p, name));
+      } catch {}
+    } else bytes += st.size;
+  }
+  return { bytes, capped: false };
+}
+
+export function formatBytes(n) {
+  const v = Number(n) || 0;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let x = v;
+  while (x >= 1024 && i < units.length - 1) {
+    x /= 1024;
+    i++;
+  }
+  return i === 0 ? `${v} B` : `${x.toFixed(1)} ${units[i]}`;
+}
+
+// ── open handles, dirt ───────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Linux: pids whose cwd, root, exe or an open fd is `dir` or inside it (scans /proc). Null when /proc cannot be read
+ * (unknown: the caller keeps the dir). Other users' processes that cannot be read are skipped.
+ */
+export function procHoldersOf(dir, { procRoot = "/proc" } = {}) {
+  let pids;
+  try {
+    pids = readdirSync(procRoot).filter((n) => /^\d+$/.test(n));
+  } catch {
+    return null;
+  }
+  const d = String(dir).replace(/\/+$/, "");
+  const hit = (t) => t === d || t.startsWith(d + "/");
+  const out = [];
+  for (const pid of pids) {
+    const base = join(procRoot, pid);
+    let held = false;
+    for (const l of ["cwd", "root", "exe"]) {
+      try {
+        if (hit(readlinkSync(join(base, l)))) held = true;
+      } catch {}
+    }
+    if (!held) {
+      let fds = [];
+      try {
+        fds = readdirSync(join(base, "fd"));
+      } catch {}
+      for (const fd of fds) {
+        try {
+          if (hit(readlinkSync(join(base, "fd", fd)))) {
+            held = true;
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (held) out.push(Number(pid));
+  }
+  return out;
+}
+
+/** Default open-handle probe: Linux /proc scan; Windows [] (the rename into .trash fails on an open handle); else null. */
+export function defaultHoldersOf(dir, { platform = process.platform } = {}) {
+  if (platform === "linux") return procHoldersOf(dir);
+  if (platform === "win32") return [];
+  return null;
+}
+
+/**
+ * Git checkouts in the unit dir (the dir itself and two levels down, links never followed): any with uncommitted
+ * (non build-output) changes or commits on no remote makes the dir dirty. Returns { dirty, reason } (reason dirty |
+ * unpushed | unreadable).
+ */
+export function scratchDirt(dir, { git = defaultGit } = {}) {
+  const repos = [];
+  let scanned = 0;
+  const walk = (d, depth) => {
+    if (++scanned > GIT_SCAN_MAX_DIRS) throw Object.assign(new Error("too many dirs"), { code: "ETOOMANY" });
+    let ents;
+    try {
+      ents = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    if (ents.some((e) => e.name === ".git")) repos.push(d);
+    if (depth >= 2) return;
+    for (const e of ents) if (e.isDirectory() && !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules" && e.name !== "target") walk(join(d, e.name), depth + 1);
+  };
+  try {
+    walk(dir, 0);
+  } catch {
+    return { dirty: true, reason: "unreadable" };
+  }
+  for (const r of repos) {
+    const dirt = worktreeDirt(r, { git });
+    if (dirt.error) return { dirty: true, reason: "unreadable" };
+    if (!dirt.clean) return { dirty: true, reason: "dirty" };
+    let ahead;
+    try {
+      ahead = String(git(["log", "--branches", "--not", "--remotes", "--max-count=1", "--format=%H"], r) ?? "").trim();
+    } catch {
+      return { dirty: true, reason: "unreadable" };
+    }
+    if (ahead) return { dirty: true, reason: "unpushed" };
+  }
+  return { dirty: false, reason: null };
+}
+
+// ── merged state ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+function repoContext(cache, repoRoot, git) {
+  const key = keyOf(repoRoot);
+  if (cache.has(key)) return cache.get(key);
+  let ctx;
+  if (!repoRoot || !existsSync(repoRoot)) ctx = { error: "repo-unknown" };
+  else {
+    let def;
+    try {
+      def = detectDefaultBranch(repoRoot, { git });
+    } catch {
+      def = { name: null, refs: [] };
+    }
+    let worktrees = null;
+    try {
+      worktrees = listRepoWorktrees(repoRoot, { git });
+    } catch {}
+    ctx = { def, worktrees, treeCache: new Map() };
+  }
+  cache.set(key, ctx);
+  return ctx;
+}
+
+function branchTip(repoRoot, branch, git) {
+  for (const ref of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
+    try {
+      const sha = String(git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], repoRoot) ?? "").trim();
+      if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Forge-side merged judgement of a record: { merged: true | false | null, how, tip, reason }. null = unknown (kept): repo
+ * gone, no default branch, the default branch itself, branch missing (deleted after merge counts as unknown: fail closed).
+ */
+export function scratchMergedState(rec, { git = defaultGit, cache = new Map() } = {}) {
+  if (!rec?.repoRoot || !rec?.branch) return { merged: null, reason: "merged-unknown" };
+  const ctx = repoContext(cache, rec.repoRoot, git);
+  if (ctx.error) return { merged: null, reason: ctx.error };
+  if (!ctx.def.refs.length) return { merged: null, reason: "no-default-branch" };
+  if (PROTECTED.has(rec.branch.toLowerCase()) || rec.branch === ctx.def.name) return { merged: null, reason: "default-branch" };
+  const tip = branchTip(rec.repoRoot, rec.branch, git);
+  if (!tip) return { merged: null, reason: "branch-missing" };
+  const m = mergedStatus(rec.repoRoot, tip, ctx.def.refs, { git, treeCache: ctx.treeCache });
+  return { merged: m.merged, how: m.how, tip, reason: m.merged ? null : "unmerged", ctx };
+}
+
+// ── sweep ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const createdAtMs = (rec) => {
+  const t = Date.parse(String(rec?.createdAt ?? ""));
+  return Number.isFinite(t) ? t : NaN;
+};
+
+/** Delete leftovers in `<root>/.trash` (each was renamed there only after passing every check). Apply only. */
+function purgeTrash(rootR) {
+  const trash = join(rootR, SCRATCH_TRASH_DIR);
+  let st;
+  try {
+    st = lstatSync(trash);
+  } catch {
+    return 0;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return 0;
+  const trashKey = normPath(trash);
+  let n = 0;
+  for (const name of readdirSync(trash)) {
+    try {
+      removeTreeNoFollow(join(trash, name), trashKey);
+      n++;
+    } catch {}
+  }
+  return n;
+}
+
+/** Rename into .trash (fails on an open handle on Windows), then delete without following links. */
+function removeLocalUnit(real, rootR, project, unit) {
+  let trash;
+  try {
+    trash = ensureRealDir(rootR, SCRATCH_TRASH_DIR);
+  } catch (e) {
+    return { action: "kept", reason: `trash-unusable (${errCode(e)})` };
+  }
+  const dest = join(trash, `${project}--${unit}--${Date.now()}-${randomUUID().slice(0, 8)}`);
+  try {
+    renameSync(real, dest);
+  } catch (e) {
+    const c = errCode(e);
+    return { action: "kept", reason: c === "EBUSY" || c === "EPERM" || c === "EACCES" ? "open-handle" : `rename-failed (${c})` };
+  }
+  try {
+    removeTreeNoFollow(dest, normPath(trash));
+  } catch (e) {
+    return { action: "trashed", reason: `trash-partial (${errCode(e)})` };
+  }
+  return { action: "removed", reason: null };
+}
+
+/**
+ * Sweep managed scratch (idea-2040). The caller holds the sanctuary sweep lock on apply. Options:
+ *   root            scratch root (resolveManagedScratchRoot()).
+ *   apply           false (default): report only.
+ *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
+ *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
+ *   refreshLiveCwds optional () => cwds | null, re-read right before each removal (null/throw keeps it).
+ *   heartbeat       optional sweep-lock beat; false before a removal keeps it ("sweep-lock-lost").
+ *   holdersOf       (realDir) => pids[] | null (defaultHoldersOf); a hit keeps ("open-handle"), null keeps ("open-handle-unknown").
+ *   sizeOf          (realDir) => { bytes, capped } (scratchDirBytes).
+ *   freshGraceMs    a record younger than this is kept ("fresh"), FRESH_GRACE_MS.
+ * Returns { root, apply, results, remote, trashPurged }: `results` judge forge dirs (and remote records that failed a
+ * forge-side check); `remote` lists remote records that passed every forge-side check, for sweepRemoteScratch.
+ */
+export function sweepScratch({
+  root = resolveManagedScratchRoot(),
+  apply = false,
+  liveCwds,
+  git = defaultGit,
+  only = null,
+  refreshLiveCwds = null,
+  heartbeat = null,
+  holdersOf = defaultHoldersOf,
+  sizeOf = (d) => scratchDirBytes(d),
+  freshGraceMs = FRESH_GRACE_MS,
+  now = Date.now(),
+} = {}) {
+  const rootAbs = resolve(root);
+  if (isForbiddenRealHome(rootAbs)) return { root: rootAbs, apply, skipped: "test-real-home", results: [], remote: [], trashPurged: 0 };
+  if (!existsSync(rootAbs)) return { root: rootAbs, apply, results: [], remote: [], trashPurged: 0 };
+  const rootR = realpathSync.native(rootAbs);
+  const liveKnown = Array.isArray(liveCwds);
+  const cache = new Map();
+  const results = [];
+  const remote = [];
+  const trashPurged = apply && liveKnown ? purgeTrash(rootR) : 0;
+  let records = readScratchRecords(rootR);
+  if (only) records = records.filter((r) => !r.error && only(r));
+  for (const rec of records) {
+    if (heartbeat) heartbeat();
+    const r = { host: rec.host, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, path: rec.path ?? null };
+    results.push(r);
+    const keep = (reason) => Object.assign(r, { action: "kept", reason });
+    judge();
+    function judge() {
+      if (rec.error) return keep("record-unreadable");
+      const isLocal = rec.host === LOCAL_HOST;
+      let real = null;
+      if (isLocal) {
+        const expect = join(rootR, rec.project, rec.unit);
+        try {
+          real = assertManagedScratchPath(expect, rootR).real;
+        } catch (e) {
+          if (e?.code === "ENOENT") {
+            // The dir is gone (removed by hand): only the record is left. Dropped on apply.
+            Object.assign(r, { action: "gone", reason: null });
+            if (apply && liveKnown) dropRecord(rec);
+            return;
+          }
+          return keep("escape");
+        }
+        r.path = real;
+        Object.assign(r, sizeOf(real));
+        if (liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
+      }
+      const t = createdAtMs(rec);
+      if (!Number.isFinite(t) || now - t < freshGraceMs) return keep("fresh");
+      const m = scratchMergedState(rec, { git, cache });
+      Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
+      if (m.merged !== true) return keep(m.reason ?? "unmerged");
+      // A branch never committed on (created at the default tip) is "merged" by ancestry alone: not done.
+      if (branchHasOwnCommit(rec.repoRoot, rec.branch, { git }) !== true) return keep("no-own-commit");
+      // W1 keeps a unit's worktree until it is merged, clean and free of live/held cwds: while it stands, so does its scratch.
+      const wts = m.ctx?.worktrees;
+      if (!Array.isArray(wts)) return keep("worktrees-unknown");
+      if (wts.some((w) => w.branch === rec.branch)) return keep("worktree-present");
+      if (!isLocal) {
+        // Pinned/dirty/open-handle and the removal itself are judged on the host (sweepRemoteScratch).
+        Object.assign(r, { action: "remote-check", reason: null });
+        remote.push({ ...rec });
+        return;
+      }
+      if (existsSync(join(real, SCRATCH_KEEP_MARKER))) return keep("pinned");
+      const dirt = scratchDirt(real, { git });
+      if (dirt.dirty) return keep(dirt.reason);
+      if (!apply) {
+        r.action = "would-remove";
+        if (!liveKnown) r.liveCheck = "unknown";
+        return;
+      }
+      if (!liveKnown) return keep("live-cwd-unknown");
+      if (heartbeat && !heartbeat()) return keep("sweep-lock-lost");
+      if (refreshLiveCwds) {
+        let fresh;
+        try {
+          fresh = refreshLiveCwds();
+        } catch {
+          fresh = null;
+        }
+        if (!Array.isArray(fresh)) return keep("live-cwd-unknown");
+        if (cwdHoldsWorktree(real, fresh)) return keep("live-cwd");
+      }
+      let holders;
+      try {
+        holders = holdersOf(real);
+      } catch {
+        holders = null;
+      }
+      if (!Array.isArray(holders)) return keep("open-handle-unknown");
+      if (holders.length) {
+        r.holders = holders.slice(0, 5);
+        return keep("open-handle");
+      }
+      // Re-check the path right before the rename: a link swapped in since the first check refuses the removal.
+      try {
+        assertManagedScratchPath(real, rootR);
+      } catch {
+        return keep("escape");
+      }
+      const res = removeLocalUnit(real, rootR, rec.project, rec.unit);
+      Object.assign(r, res);
+      if (res.action !== "kept") dropRecord(rec);
+    }
+  }
+  return { root: rootR, apply, results, remote, trashPurged };
+}
+
+/** PowerShell for one host: per unit, check (pinned, dirty, escape, open handle) and size; with `apply`, rename + delete. */
+export function buildRemoteScratchSweepScript(units, { apply = false } = {}) {
+  const list = units.map((x) => `@('${scratchNameOf(x.project, "project")}','${scratchNameOf(x.unit, "unit")}')`).join(",");
+  // Compact on purpose: wrapped + UTF-16 base64 it must stay under MAX_WIN_CMD_LEN (remoteScriptFits). O reads $p $u $B $C
+  // from the loop's scope (PowerShell dynamic scoping).
+  return [
+    ...PS_HEAD,
+    `$A=${apply ? 1 : 0};$D=[IO.Directory];$Q='Collections.Generic.Queue[string]'`,
+    "function O($a,$w){'VS-SCRATCH '+(@{project=$p;unit=$u;action=$a;reason=$w;bytes=$B;capped=$C}|ConvertTo-Json -Compress)}",
+    `function Sz($d){$n=0;$b=0;$q=New-Object $Q;$q.Enqueue($d);while($q.Count){$c=$q.Dequeue();foreach($f in $D::GetFiles($c)){$n++;$b+=(New-Object IO.FileInfo $f).Length;if($n -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return $b,$true}};foreach($s in $D::GetDirectories($c)){if(-not(Rp $s)){$q.Enqueue($s)}}};$b,$false}`,
+    "function Dt($d){$ErrorActionPreference='Continue';$g=Get-Command git -EA 0;foreach($c in @($d)+$D::GetDirectories($d)){if(Test-Path -LP (Join-Path $c '.git')){if(-not $g){return 'unreadable'};$s=git -C $c status --porcelain 2>$null;if($LASTEXITCODE){return 'unreadable'};if($s){return 'dirty'};$l=git -C $c log --branches --not --remotes -1 --format=%H 2>$null;if($LASTEXITCODE){return 'unreadable'};if($l){return 'unpushed'}}}}",
+    `foreach($x in @(${list})){$p=$x[0];$u=$x[1];$B=0;$C=$false;$pd=Join-Path $r $p;$d=Join-Path $pd $u;try{`,
+    "if(-not(Test-Path -LP $d)){O 'gone';continue}",
+    "$f=[IO.Path]::GetFullPath($d);if((Rp $pd) -or (Rp $d) -or -not $f.StartsWith($r+'\\',5)){O 'kept' 'escape';continue}",
+    `if(-not(Test-Path -LP (Join-Path $pd '${SCRATCH_MANAGED_MARKER}'))){O 'kept' 'unmanaged';continue}`,
+    "$B,$C=Sz $f",
+    `if(Test-Path -LP (Join-Path $f '${SCRATCH_KEEP_MARKER}')){O 'kept' 'pinned';continue}`,
+    "$w=Dt $f;if($w){O 'kept' $w;continue}",
+    "if(-not $A){O 'would-remove';continue}",
+    `$t=Join-Path $r '${SCRATCH_TRASH_DIR}';if(-not(Test-Path -LP $t)){$null=$D::CreateDirectory($t)};if(Rp $t){O 'kept' 'trash-unusable';continue}`,
+    "$y=Join-Path $t ($p+'--'+$u+'--'+[guid]::NewGuid().ToString('N').Substring(0,8))",
+    "try{$D::Move($f,$y)}catch{O 'kept' 'open-handle';continue}",
+    "try{$q=New-Object $Q;$q.Enqueue($y);while($q.Count){$c=$q.Dequeue();foreach($g in $D::GetFiles($c)){[IO.File]::SetAttributes($g,'Normal')};foreach($s in $D::GetDirectories($c)){if(Rp $s){$D::Delete($s,$false)}else{$q.Enqueue($s)}}};$D::Delete($y,$true);O 'removed'}catch{O 'trashed' 'trash-partial'}",
+    "}catch{O 'kept' 'remote-error'}}",
+  ].join("\n");
+}
+
+/** Parse `VS-SCRATCH {json}` lines into Map("<project>/<unit>" -> row). */
+export function parseRemoteScratchLines(stdout) {
+  const out = new Map();
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s.startsWith("VS-SCRATCH {")) continue;
+    try {
+      const o = JSON.parse(s.slice("VS-SCRATCH ".length));
+      if (o && typeof o.project === "string" && typeof o.unit === "string") out.set(`${o.project}/${o.unit}`, o);
+    } catch {}
+  }
+  return out;
+}
+
+function batches(units, make) {
+  const out = [];
+  let cur = [];
+  for (const u of units) {
+    const next = [...cur, u];
+    if (cur.length && (next.length > REMOTE_SCRATCH_BATCH || !remoteScriptFits(make(next)))) {
+      out.push(cur);
+      cur = [u];
+    } else cur = next;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+/**
+ * The remote half of a sweep (idea-2040): `candidates` are remote records that passed every forge-side check
+ * (sweepScratch().remote). One `vs remote` call per batch per host; the host re-checks the path (no junction, inside
+ * vs-scratch, marked project), pinned, dirty/unpushed clones and an open handle (the rename fails), then removes on apply.
+ * A busy or unreachable host keeps every unit of the batch. The caller holds the sweep lock on apply. Async.
+ */
+export async function sweepRemoteScratch({ candidates = [], apply = false, runPs = defaultRunRemotePs, heartbeat = null } = {}) {
+  const results = [];
+  const byHost = new Map();
+  for (const c of candidates) {
+    if (!byHost.has(c.host)) byHost.set(c.host, []);
+    byHost.get(c.host).push(c);
+  }
+  for (const [host, recs] of byHost) {
+    for (const batch of batches(recs, (b) => buildRemoteScratchSweepScript(b, { apply }))) {
+      const base = (rec) => ({ host, project: rec.project, unit: rec.unit, branch: rec.branch, path: rec.path ?? null, merged: true });
+      if (apply && heartbeat && !heartbeat()) {
+        for (const rec of batch) results.push({ ...base(rec), action: "kept", reason: "sweep-lock-lost" });
+        continue;
+      }
+      let res;
+      try {
+        res = await runPs(host, buildRemoteScratchSweepScript(batch, { apply }), { timeoutSec: REMOTE_SCRATCH_TIMEOUT_SEC });
+      } catch {
+        res = { exitCode: 255, stdout: "" };
+      }
+      const rows = parseRemoteScratchLines(res?.stdout);
+      for (const rec of batch) {
+        const row = rows.get(`${rec.project}/${rec.unit}`);
+        if (!row) {
+          results.push({ ...base(rec), action: "kept", reason: res?.exitCode === 75 ? "remote-busy" : "remote-unreachable" });
+          continue;
+        }
+        const r = { ...base(rec), action: row.action, reason: row.reason ?? null, bytes: Number(row.bytes) || 0, capped: Boolean(row.capped) };
+        if (!apply && (r.action === "removed" || r.action === "trashed")) Object.assign(r, { action: "kept", reason: "unexpected-remote-removal" });
+        if (apply && (r.action === "removed" || r.action === "trashed" || r.action === "gone")) dropRecord(rec);
+        results.push(r);
+      }
+    }
+  }
+  return { apply, results };
+}
+
+// ── list ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * `vs scratch list` (forge): every record plus unregistered unit dirs of marked projects, with size (capped walk) and
+ * merged state (true | false | null = unknown). Sorted biggest first.
+ */
+export function listLocalScratch({ root = resolveManagedScratchRoot(), git = defaultGit, sizeOf = (d) => scratchDirBytes(d), merged = true } = {}) {
+  const rootAbs = resolve(root);
+  if (!existsSync(rootAbs)) return [];
+  const rootR = realpathSync.native(rootAbs);
+  const cache = new Map();
+  const rows = [];
+  const seen = new Set();
+  for (const rec of readScratchRecords(rootR)) {
+    if (rec.host !== LOCAL_HOST) continue;
+    const row = { host: LOCAL_HOST, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, registered: !rec.error, path: join(rootR, rec.project, rec.unit) };
+    seen.add(`${rec.project}/${rec.unit}`);
+    try {
+      row.path = assertManagedScratchPath(row.path, rootR).real;
+      Object.assign(row, sizeOf(row.path));
+    } catch (e) {
+      row.state = e?.code === "ENOENT" ? "missing" : "escape";
+    }
+    if (rec.error) row.state = "record-unreadable";
+    else if (merged) {
+      const m = scratchMergedState(rec, { git, cache });
+      Object.assign(row, { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) });
+    }
+    rows.push(row);
+  }
+  let projects = [];
+  try {
+    projects = readdirSync(rootR, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink() && !d.name.startsWith("."));
+  } catch {}
+  for (const p of projects) {
+    if (!existsSync(join(rootR, p.name, SCRATCH_MANAGED_MARKER))) continue;
+    let units = [];
+    try {
+      units = readdirSync(join(rootR, p.name), { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith("."));
+    } catch {}
+    for (const u of units) {
+      if (seen.has(`${p.name}/${u.name}`)) continue;
+      const path = join(rootR, p.name, u.name);
+      const row = { host: LOCAL_HOST, project: p.name, unit: u.name, branch: null, registered: false, path, merged: null, mergedNote: "unregistered" };
+      if (u.isSymbolicLink()) row.state = "escape";
+      else Object.assign(row, sizeOf(path));
+      rows.push(row);
+    }
+  }
+  return rows.sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0));
+}
+
+/** PowerShell: list every unit dir of marked projects under vs-scratch with its capped size. */
+export function buildRemoteScratchListScript() {
+  return [
+    ...PS_HEAD,
+    "function O($p,$u,$a,$w,$b,$c){'VS-SCRATCH '+(@{project=$p;unit=$u;action=$a;reason=$w;bytes=$b;capped=$c}|ConvertTo-Json -Compress)}",
+    `function Sz($d){$n=0;$b=0;$q=New-Object Collections.Generic.Queue[string];$q.Enqueue($d);while($q.Count){$c=$q.Dequeue();foreach($f in [IO.Directory]::GetFiles($c)){$n++;$b+=(New-Object IO.FileInfo $f).Length;if($n -gt ${SCRATCH_SIZE_MAX_ENTRIES}){return @($b,$true)}};foreach($s in [IO.Directory]::GetDirectories($c)){if(-not(Rp $s)){$q.Enqueue($s)}}};@($b,$false)}`,
+    "if(-not(Test-Path -LiteralPath $r)){exit 0}",
+    `foreach($pd in [IO.Directory]::GetDirectories($r)){if(-not(Test-Path -LiteralPath (Join-Path $pd '${SCRATCH_MANAGED_MARKER}'))){continue};$p=Split-Path $pd -Leaf;foreach($d in [IO.Directory]::GetDirectories($pd)){$u=Split-Path $d -Leaf;if(Rp $d){O $p $u 'listed' 'escape' 0 $false;continue};$z=Sz $d;O $p $u 'listed' $null $z[0] $z[1]}}`,
+  ].join("\n");
+}
+
+/** `vs scratch list --host <h>`: the host's unit dirs joined with forge records (branch, merged state). Async. */
+export async function listRemoteScratch({ root = resolveManagedScratchRoot(), host, git = defaultGit, runPs = defaultRunRemotePs, merged = true } = {}) {
+  const h = hostKey(host);
+  const res = await runPs(h, buildRemoteScratchListScript(), { timeoutSec: REMOTE_SCRATCH_TIMEOUT_SEC });
+  if (res?.exitCode !== 0) throw new Error(`vs scratch list on ${h} failed: ${res?.exitCode === 75 ? "host busy (exit 75)" : `exit ${res?.exitCode}`}`);
+  const rows = parseRemoteScratchLines(res.stdout);
+  const recs = existsSync(resolve(root)) ? readScratchRecords(resolve(root)).filter((r) => r.host === h) : [];
+  const cache = new Map();
+  const out = [];
+  const seen = new Set();
+  for (const rec of recs) {
+    const key = `${rec.project}/${rec.unit}`;
+    seen.add(key);
+    const row = rows.get(key);
+    const o = { host: h, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, registered: !rec.error, path: rec.path ?? null, bytes: Number(row?.bytes) || 0, capped: Boolean(row?.capped) };
+    if (!row) o.state = "missing";
+    else if (row.reason) o.state = row.reason;
+    if (!rec.error && merged) {
+      const m = scratchMergedState(rec, { git, cache });
+      Object.assign(o, { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) });
+    }
+    out.push(o);
+  }
+  for (const [key, row] of rows) {
+    if (seen.has(key)) continue;
+    out.push({ host: h, project: row.project, unit: row.unit, branch: null, registered: false, path: null, bytes: Number(row.bytes) || 0, capped: Boolean(row.capped), merged: null, mergedNote: "unregistered", ...(row.reason ? { state: row.reason } : {}) });
+  }
+  return out.sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0));
+}
+
+/** Text table for `vs scratch list`: one line per unit dir, biggest first. */
+export function formatScratchList(rows) {
+  if (!rows.length) return "(no managed scratch)\n";
+  const lines = rows.map((r) => {
+    const size = `${r.capped ? ">=" : ""}${formatBytes(r.bytes ?? 0)}`;
+    const merged = r.merged === true ? `merged(${r.mergedBy ?? "?"})` : r.merged === false ? "unmerged" : `unknown(${r.mergedNote ?? "?"})`;
+    const extra = r.state ? ` [${r.state}]` : "";
+    return `${size.padStart(12)}  ${r.host.padEnd(8)} ${`${r.project}/${r.unit}`.padEnd(40)} ${String(r.branch ?? "-").padEnd(32)} ${merged}${extra}`;
+  });
+  return lines.join("\n") + "\n";
+}
+
+/** Branch tip shas of records (for the auto-sweep's merged-parent candidate match). */
+export function scratchCandidateFilter({ repoRoot, heads, names, git = defaultGit }) {
+  const repoKey = keyOf(repoRoot);
+  return (rec) => {
+    if (!rec?.repoRoot || keyOf(rec.repoRoot) !== repoKey) return false;
+    if (names.has(rec.branch)) return true;
+    const tip = branchTip(rec.repoRoot, rec.branch, git);
+    return Boolean(tip && heads.has(tip));
+  };
+}
+
+export const _test = { ensureRealDir, registryFile };
