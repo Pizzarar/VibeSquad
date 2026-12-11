@@ -1,6 +1,8 @@
-// idea-1407: after a machine-wide restart (done or failed/refused), every lead drained for that request — logged
-// drained, auto-drained leads that are alive after the restart, and deadline laggards — gets an idempotent wake.
-// Dead/archived leads are not resurrected; they are reported in restart-done's woken/skipped counts with reasons.
+// idea-1407: after a machine-wide restart (done or failed/refused), every lead the request asked to hold that is still alive
+// gets an idempotent wake (prompted leads, laggards that were prompted, leads that logged their own drain). Dead/archived
+// leads are not resurrected; they are reported in restart-done's woken/skipped counts with reasons.
+// idea-1856: a lead auto-drained or held off without ever being prompted (quiet) held nothing: no prompt, the log line only
+// (counted "not asked"). The requester is told the outcome once, without "lift your hold".
 import "./setup/hermetic.mjs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -43,6 +45,10 @@ const OPS = ag("rn-ops", "vibesquad", "ops");
 const OTH = ag("rn-oth", "other", "other");
 const W_UI = ag("rn-w-ui", "vibesquad", "ui", "worker", { "vs.parent": "rn-ui" });
 const W_ADE = ag("rn-w-ade", "vibesquad", "ade", "worker", { "vs.parent": "rn-ade" });
+const W_BUG = ag("rn-w-bug", "vibesquad", "bug-chaser", "worker", { "vs.parent": "rn-bug" });
+const W_OPS = ag("rn-w-ops", "vibesquad", "ops", "worker", { "vs.parent": "rn-ops" });
+const W_OTH = ag("rn-w-oth", "other", "other", "worker", { "vs.parent": "rn-oth" });
+const shells = (...ids) => ({ ids, work: Object.fromEntries(ids.map((id, n) => [id, [{ pid: 300 + n, cmd: "npm test" }]])) });
 const NO_HELD = () => ({ ids: [], work: {} });
 
 function logLine(home, team, agent, text, ms) {
@@ -91,37 +97,41 @@ const request = (home, extra = {}) => createRestartRequest(home, {
   ...extra,
 });
 
-test("idea-1407: auto-drained leads alive after restart are woken (including other Squads); archived after restart are skipped", async () => {
+test("idea-1407 x idea-1856: prompted leads alive after restart are woken (including other Squads); archived skipped; never-prompted not woken", async () => {
   const home = tmp();
-  // BUG, OPS, OTH have no held work -> auto-drained (quiet: true).
-  const w = world(home, { agents: [OVE, BUG, OPS, OTH], held: NO_HELD() });
+  // BUG, OPS, OTH hold a suite -> prompted; UI holds nothing -> auto-drained without a prompt (quiet).
+  const w = world(home, { agents: [OVE, BUG, UI, OPS, OTH, W_BUG, W_OPS, W_OTH], held: shells("rn-w-bug", "rn-w-ops", "rn-w-oth") });
   const { id } = request(home);
   const loop = w.loop();
 
+  assert.equal((await loop.tick()).state, "draining");
+  assert.deepEqual(w.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ops", "rn-oth"], "only the holding lanes are asked");
+  w.held = NO_HELD(); // the suites finish: the prompted leads are auto-drained without a turn
+  w.now += MIN;
   assert.equal((await loop.tick()).state, "firing");
   assert.equal(w.fires, 1);
-  assert.equal(w.sends().length, 0, "auto-drained leads got no drain prompt");
+  const asks = w.sends().length;
 
-  // After restart, OPS was archived (no longer in live agents), while BUG and OTH are alive.
-  w.agents = [OVE, BUG, OTH];
+  // After restart, OPS was archived (no longer in live agents), while BUG, UI and OTH are alive.
+  w.agents = [OVE, BUG, UI, OTH];
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
 
-  const wakes = w.sends();
-  assert.deepEqual(wakes.map((c) => c[1]).sort(), ["rn-bug", "rn-oth"], "alive auto-drained leads across Squads are woken; archived OPS is not");
-  assert.ok(wakes.every((c) => /^restart-done: /.test(c[2])));
+  const wakes = w.sends().slice(asks).filter((c) => c[1] !== "rn-ove");
+  assert.deepEqual(wakes.map((c) => c[1]).sort(), ["rn-bug", "rn-oth"], "alive prompted leads across Squads are woken; archived OPS and never-prompted UI are not");
+  assert.ok(wakes.every((c) => /^restart-done: .*Lift your background-suite hold/.test(c[2])));
   assert.ok(
-    w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 1: 1 archived]`),
+    w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 2: 1 not asked, 1 archived]`),
     w.logs().join("\n"),
   );
   const req = readRestartRequest(home);
   assert.deepEqual(req.wake.woken.sort(), ["rn-bug", "rn-oth"]);
-  assert.deepEqual(req.wake.skipped, [{ leadId: "rn-ops", reason: "archived" }]);
-  assert.match(formatRequestStatus(req, w.now), /wake: 2 woken, 1 skipped \(1 archived\)/);
+  assert.deepEqual(req.wake.skipped, [{ leadId: "rn-ui", reason: "not asked" }, { leadId: "rn-ops", reason: "archived" }]);
+  assert.match(formatRequestStatus(req, w.now), /wake: 2 woken, 2 skipped \(1 not asked, 1 archived\)/);
 });
 
-test("idea-1407: deadline laggards (both prompted and unprobed-holdoff) are woken after a successful restart", async () => {
+test("idea-1407 x idea-1856: prompted deadline laggards are woken (the held-off one is asked past its grace); never-prompted leads are not", async () => {
   const home = tmp();
   // UI has a real shell (prompted), ADE has an unprobed holder (holdoff + quiet: true), BUG is auto-drained.
   const w = world(home, {
@@ -138,32 +148,31 @@ test("idea-1407: deadline laggards (both prompted and unprobed-holdoff) are woke
   assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ui"], "only UI was prompted; BUG auto-drained, ADE held off");
   assert.ok(readRestartRequest(home).asked["rn-ade"].holdoff && readRestartRequest(home).asked["rn-ade"].quiet);
 
-  // Deadline passes before UI drains and while ADE is still in holdoff (both are deadline laggards).
-  // Advance to T0 + 30s with ADE still inside UNPROBED_ASK_GRACE_MS (60s) by shifting ADE's holdoff or checking asks before done.
+  // The deadline passes before UI drains and while ADE is still held off (both are deadline laggards).
   w.now = T0 + 2 * MIN;
   assert.equal((await loop.tick()).state, "firing");
   assert.equal(readRestartRequest(home).readyReason, "deadline");
   const asksCount = w.sends().length;
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ui", "rn-ade"], "ADE's ask went out once its probe grace ran out");
 
-  // Restart succeeds; all three leads are alive after the restart.
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
 
   const wakes = w.sends().slice(asksCount);
-  assert.deepEqual(wakes.map((c) => c[1]).sort(), ["rn-ade", "rn-bug", "rn-ui"], "logged/auto-drained and both laggards get woken");
-  assert.ok(wakes.every((c) => /^restart-done: /.test(c[2])));
+  assert.deepEqual(wakes.map((c) => c[1]), ["rn-ui", "rn-ade", "rn-ove"], "both prompted laggards, then the requester; auto-drained BUG not woken");
+  assert.ok(wakes.slice(0, 2).every((c) => /^restart-done: .*Lift your background-suite hold/.test(c[2])));
   assert.ok(
-    w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 3, skipped 0]`),
+    w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 1: 1 not asked]`),
     w.logs().join("\n"),
   );
 
-  // Also verify a holdoff laggard that STILL has quiet:true at done time (never prompted) is woken.
+  // A holdoff laggard that STILL has quiet:true at done time (never prompted) gets no prompt.
   const at = new Date(T0).toISOString();
   const holdoffReq = {
     id: "rr-holdoff-lag",
     tip: TIP,
-    requestedBy: "rn-ove",
+    requestedBy: "owner",
     createdAt: at,
     deadline: new Date(T0 + 30_000).toISOString(),
     state: "done",
@@ -175,19 +184,21 @@ test("idea-1407: deadline laggards (both prompted and unprobed-holdoff) are woke
     now: T0 + MIN,
     leads: [{ leadId: "rn-ade", team: "vibesquad", lane: "ade" }],
   });
-  assert.deepEqual(hActs.filter((a) => a.kind === "send").map((a) => a.leadId), ["rn-ade"], "quiet holdoff laggard is woken");
+  assert.deepEqual(hActs.filter((a) => a.kind === "send"), [], "quiet holdoff laggard is not woken (owner requested: no requester send)");
+  assert.equal(hActs.filter((a) => a.kind === "log").length, 1, "the team-log line stays");
 });
 
 test("idea-1407: lead dead before the restart and still archived after it is not resurrected, only reported", async () => {
   const home = tmp();
   const w = world(home, {
-    agents: [OVE, BUG, UI, W_UI],
-    held: { ids: ["rn-w-ui"], work: { "rn-w-ui": [{ pid: 202, cmd: "npm test" }] } },
+    agents: [OVE, BUG, UI, W_UI, W_BUG],
+    held: shells("rn-w-ui", "rn-w-bug"),
   });
   const { id } = request(home);
   const loop = w.loop();
 
   assert.equal((await loop.tick()).state, "draining");
+  assert.deepEqual(w.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"]);
   // BUG dies/is archived before the restart fires; UI logs drained and finishes its suite.
   w.agents = [OVE, UI, W_UI];
   w.held = NO_HELD();
@@ -201,8 +212,8 @@ test("idea-1407: lead dead before the restart and still archived after it is not
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
 
-  const wakes = w.sends().slice(1);
-  assert.deepEqual(wakes.map((c) => c[1]), ["rn-ui"], "dead-and-archived rn-bug is NOT resurrected");
+  const wakes = w.sends().slice(2);
+  assert.deepEqual(wakes.map((c) => c[1]), ["rn-ui", "rn-ove"], "dead-and-archived rn-bug is NOT resurrected");
   assert.ok(
     w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 1, skipped 1: 1 gone]`),
     w.logs().join("\n"),
@@ -213,10 +224,14 @@ test("idea-1407: lead dead before the restart and still archived after it is not
 
 test("idea-1407: wake is idempotent across repeated ticks, stepRequest re-calls, and handoff deduplication (no double wake)", async () => {
   const home = tmp();
-  const w = world(home, { agents: [OVE, BUG, UI], held: NO_HELD() });
+  const w = world(home, { agents: [OVE, BUG, UI, W_BUG], held: shells("rn-w-bug") });
   request(home);
   const loop = w.loop();
 
+  assert.equal((await loop.tick()).state, "draining");
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-bug"]);
+  w.held = NO_HELD();
+  w.now += MIN;
   assert.equal((await loop.tick()).state, "firing");
   // BUG hands off to BUG2 during the restart (BUG2 was not in req.asked; BUG was).
   const BUG2 = ag("rn-bug2", "vibesquad", "bug-chaser");
@@ -225,7 +240,7 @@ test("idea-1407: wake is idempotent across repeated ticks, stepRequest re-calls,
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
 
-  assert.deepEqual(w.sends().map((c) => c[1]).sort(), ["rn-bug2", "rn-ui"], "BUG routed to live successor BUG2 once");
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-bug2", "rn-ove"], "BUG routed to live successor BUG2 once; never-prompted UI not woken");
   const afterDoneCalls = w.calls.length;
 
   // Repeated ticks and direct stepRequest re-calls never double-wake.
@@ -242,13 +257,13 @@ test("idea-1407: wake is idempotent across repeated ticks, stepRequest re-calls,
   const handoffReq = {
     id: "rr-dedup",
     tip: TIP,
-    requestedBy: "rn-ove",
+    requestedBy: "owner",
     createdAt: at,
     deadline: new Date(T0 + 30 * MIN).toISOString(),
     state: "done",
     asked: {
-      "rn-bug": { team: "vibesquad", lane: "bug-chaser", askedAt: at, auto: at, quiet: true },
-      "rn-bug2": { team: "vibesquad", lane: "bug-chaser", askedAt: at, auto: at, quiet: true },
+      "rn-bug": { team: "vibesquad", lane: "bug-chaser", askedAt: at, promptedAt: at, auto: at },
+      "rn-bug2": { team: "vibesquad", lane: "bug-chaser", askedAt: at, promptedAt: at, auto: at },
     },
     drained: { "rn-bug": at, "rn-bug2": at },
     gone: {},
@@ -261,48 +276,58 @@ test("idea-1407: wake is idempotent across repeated ticks, stepRequest re-calls,
   assert.deepEqual(handoffReq.wake.skipped, [{ leadId: "rn-bug", reason: "superseded" }]);
 });
 
-test("idea-1407: failed or refused restart wakes all live drained/auto-drained leads with a FAILED note", async () => {
+test("idea-1407 x idea-1856: failed or refused restart wakes the prompted leads with a FAILED note, never the never-prompted ones", async () => {
+  const start = async (w) => {
+    request(w.home, w.extra);
+    const l = w.loop();
+    assert.equal((await l.tick()).state, "draining");
+    w.held = NO_HELD();
+    w.now += MIN;
+    return l;
+  };
   // 1) Launch refused
   const home1 = tmp();
-  const w1 = world(home1, { agents: [OVE, BUG, UI], held: NO_HELD(), fireResult: { ok: false, error: "refused: drain guard" } });
-  request(home1);
-  const l1 = w1.loop();
+  const w1 = Object.assign(world(home1, { agents: [OVE, BUG, UI, W_UI], held: shells("rn-w-ui"), fireResult: { ok: false, error: "refused: drain guard" } }), { home: home1 });
+  const l1 = await start(w1);
   assert.equal((await l1.tick()).state, "firing");
   w1.now += MIN;
   assert.equal((await l1.tick()).state, "aborted");
-  assert.deepEqual(w1.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "auto-drained leads woken on refused launch");
-  assert.ok(w1.sends().every((c) => /FAILED/.test(c[2]) && /lift your background-suite hold/.test(c[2])), JSON.stringify(w1.sends()));
+  const s1 = w1.sends().slice(1);
+  assert.deepEqual(s1.map((c) => c[1]), ["rn-ui", "rn-ove"], "prompted UI and the requester; auto-drained BUG not woken");
+  assert.match(s1[0][2], /FAILED.*lift your background-suite hold/);
+  assert.match(s1[1][2], /^Restart request rr-\S+ \(tip [^)]+\), which you requested, FAILED: vs restart did not launch.*No restart is pending from it\.$/);
+  assert.doesNotMatch(s1[1][2], /lift/i);
 
   // 2) Restart result ok:false (failed)
   const home2 = tmp();
-  const w2 = world(home2, { agents: [OVE, BUG, UI], held: NO_HELD() });
-  request(home2);
-  const l2 = w2.loop();
+  const w2 = Object.assign(world(home2, { agents: [OVE, BUG, UI, W_UI], held: shells("rn-w-ui") }), { home: home2 });
+  const l2 = await start(w2);
   assert.equal((await l2.tick()).state, "firing");
   writeResult(home2, w2.now, { ok: false, errors: ["runner did not come back"] });
   w2.now += MIN;
   assert.equal((await l2.tick()).state, "aborted");
-  assert.deepEqual(w2.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "auto-drained leads woken on failed restart");
-  assert.ok(w2.sends().every((c) => /FAILED/.test(c[2]) && /runner did not come back/.test(c[2])), JSON.stringify(w2.sends()));
+  const s2 = w2.sends().slice(1);
+  assert.deepEqual(s2.map((c) => c[1]), ["rn-ui", "rn-ove"], "prompted UI and the requester on a failed restart");
+  assert.ok(s2.every((c) => /FAILED/.test(c[2]) && /runner did not come back/.test(c[2])), JSON.stringify(s2));
 
-  // 3) Pre-fire sync refused (--needs build)
+  // 3) Pre-fire sync refused (--needs build): the requester gets its needs-you, not a second close notice.
   const home3 = tmp();
-  const w3 = world(home3, {
-    agents: [OVE, BUG, UI],
-    held: NO_HELD(),
+  const w3 = Object.assign(world(home3, {
+    agents: [OVE, BUG, UI, W_UI],
+    held: shells("rn-w-ui"),
     syncResult: { ok: false, reason: "dirty working tree" },
     stamp: { commit: "11111112222222" },
-  });
-  request(home3, { needs: "build,server-restart" });
-  const l3 = w3.loop();
+  }), { home: home3, extra: { needs: "build,server-restart" } });
+  const l3 = await start(w3);
   assert.equal((await l3.tick()).state, "firing"); // stepRequest -> firing, then sync refusal aborts inside the same tick
   assert.equal(readRestartRequest(home3).state, "aborted");
-  const leadSends = w3.sends().filter((c) => c[1] !== "rn-ove");
-  assert.deepEqual(leadSends.map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "auto-drained leads woken on sync refusal");
-  assert.ok(leadSends.every((c) => /restart-done FAILED/.test(c[2])), JSON.stringify(leadSends));
+  const s3 = w3.sends().slice(1);
+  assert.deepEqual(s3.filter((c) => c[1] !== "rn-ove").map((c) => c[1]), ["rn-ui"], "only the prompted lead gets the FAILED note");
+  assert.ok(/restart-done FAILED/.test(s3.find((c) => c[1] === "rn-ui")[2]));
+  assert.equal(s3.filter((c) => c[1] === "rn-ove").length, 1, "the requester is told once (its needs-you)");
 });
 
-test("idea-1407: old-format on-disk request docs (queued and firing with quiet:true) still parse and wake live leads", async () => {
+test("idea-1407 x idea-1856: old-format on-disk request docs (firing with quiet:true) still parse; only prompted live leads are woken", async () => {
   const home = tmp();
   const at = "2026-12-01T10:00:00.000Z";
   const oldFiring = {
@@ -327,8 +352,9 @@ test("idea-1407: old-format on-disk request docs (queued and firing with quiet:t
       asked: {
         "rn-bug": { team: "vibesquad", lane: "bug-chaser", title: "bug", askedAt: at, quiet: true, auto: at },
         "rn-ops": { team: "vibesquad", lane: "ops", title: "ops", askedAt: at, quiet: true, auto: at },
+        "rn-ui": { team: "vibesquad", lane: "ui", title: "ui", askedAt: at, sentAt: at },
       },
-      drained: { "rn-bug": at, "rn-ops": at },
+      drained: { "rn-bug": at, "rn-ops": at, "rn-ui": at },
       gone: {},
       held: { at, byLead: {}, unresolved: [], gone: [] },
       events: [],
@@ -341,12 +367,12 @@ test("idea-1407: old-format on-disk request docs (queued and firing with quiet:t
   assert.equal(parsed.id, "rr-20261201100000-old1");
   assert.equal(parsed.wake, undefined);
 
-  // After restart: rn-bug is alive, rn-ops is archived.
-  const w = world(home, { agents: [OVE, BUG] });
+  // After restart: rn-bug and rn-ui are alive, rn-ops is archived.
+  const w = world(home, { agents: [OVE, BUG, UI] });
   w.now = Date.parse("2026-12-01T10:03:00.000Z");
   writeResult(home, Date.parse("2026-12-01T10:02:00.000Z"), { ok: true });
   const loop = w.loop();
   assert.equal((await loop.tick()).state, "done");
-  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-bug"], "old-format quiet:true auto-drained lead woken when alive; archived skipped");
-  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request rr-20261201100000-old1) [woken 1, skipped 1: 1 archived]`));
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ui", "rn-ove"], "old-format prompted lead woken; quiet auto-drained leads are not");
+  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request rr-20261201100000-old1) [woken 1, skipped 2: 2 not asked]`), w.logs().join("\n"));
 });

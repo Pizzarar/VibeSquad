@@ -64,7 +64,7 @@ function world(home, { agents = [OVE, BUG, UI], held = null, heldList = null, li
 }
 const request = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, ...extra }); // idea-674: the immediate path (non-urgent queues for a window)
 
-test("idea-402 / idea-1407: leads whose lanes hold nothing are auto-drained without a prompt, and woken by restart-done when alive after restart", async () => {
+test("idea-402 / idea-1856: leads whose lanes hold nothing are auto-drained without a prompt, and get no restart-done prompt (log line only)", async () => {
   const home = tmp();
   const w = world(home, { held: NO_HELD() });
   const { id } = request(home);
@@ -79,12 +79,12 @@ test("idea-402 / idea-1407: leads whose lanes hold nothing are auto-drained with
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   assert.equal((await loop.tick()).state, "done");
-  assert.deepEqual(w.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "idea-1407: live auto-drained leads are woken by restart-done");
-  assert.match(w.sends()[0][2], /^restart-done: /);
-  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 2, skipped 0]`), w.logs().join("\n"));
+  assert.deepEqual(w.sends().map((c) => c[1]), ["rn-ove"], "idea-1856: never-prompted auto-drained leads get no prompt; only the requester is told");
+  assert.doesNotMatch(w.sends()[0][2], /Lift your/);
+  assert.ok(w.logs().includes(`restart-done ${TIP} (restart-request ${id}) [woken 0, skipped 2: 2 not asked]`), w.logs().join("\n"));
 });
 
-test("idea-402 / idea-1407: an aborted request wakes all live leads (prompted and auto-drained)", async () => {
+test("idea-402 / idea-1856: an aborted request wakes only the prompted lead (the requester aborted it itself)", async () => {
   const home = tmp();
   const w = world(home, { agents: [OVE, BUG, UI, W1], held: { ids: ["rn-w1"], work: SUITE } });
   request(home);
@@ -94,8 +94,8 @@ test("idea-402 / idea-1407: an aborted request wakes all live leads (prompted an
   assert.match(w.sends()[0][2], /rn-w1 \(pid 4242: bash tools\/run_suite\.sh --full\)/, "the ask names the held work");
   abortRestartRequest(home, { by: "rn-ove", reason: "superseded", now: T0 + MIN });
   await loop.tick();
-  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "the abort notice wakes both live leads");
-  assert.ok(w.logs().some((t) => /aborted: aborted by rn-ove.*\[woken 2, skipped 0\]/.test(t)), w.logs().join("\n"));
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]), ["rn-ui"], "the abort notice wakes the prompted lead only");
+  assert.ok(w.logs().some((t) => /aborted: aborted by rn-ove.*\[woken 1, skipped 1: 1 not asked\]/.test(t)), w.logs().join("\n"));
 });
 
 test("idea-402 fail safe: an unreadable held list auto-drains nobody (every lead asked)", async () => {
@@ -167,8 +167,8 @@ test("idea-402: a prompted lead whose work finishes is auto-drained without a tu
   writeResult(home, w.now, { ok: true });
   w.now += MIN;
   await loop.tick();
-  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "restart-done wakes both rn-ui and auto-drained rn-bug");
-  assert.match(w.sends()[1][2], /^restart-done: /);
+  assert.deepEqual(w.sends().slice(1).map((c) => c[1]).sort(), ["rn-ove", "rn-ui"], "restart-done wakes prompted rn-ui (and the requester), not never-prompted rn-bug");
+  assert.match(w.sends()[1][2], /^restart-done: .*Lift your background-suite hold/);
 });
 
 test("idea-402: auto drains need this tick's held list to fire; an auto-drained lane that gains real shells is asked", async () => {
@@ -266,7 +266,7 @@ test("idea-604: a lane whose only holder has no shell listed yet is not asked at
   writeResult(home3, w3.now, { ok: true });
   w3.now += MIN;
   await l3.tick();
-  assert.deepEqual(w3.sends().map((c) => c[1]).sort(), ["rn-bug", "rn-ui"], "restart-done wakes both live leads, no ask");
+  assert.deepEqual(w3.sends().map((c) => c[1]).sort(), ["rn-ove", "rn-ui"], "restart-done wakes the self-drained lead (and the requester), not never-prompted rn-bug; no ask");
 });
 
 // Bug36 M1: a held shell whose owner is in no agent list (spawned since the list, or the archived list failed) is of unknown

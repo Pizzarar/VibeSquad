@@ -48,6 +48,7 @@ import { DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted,
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
+import { listWatches } from "./watch-sets.mjs";
 
 export const REQUEST_FILE = "restart-request.json";
 export const STATES = Object.freeze(["queued", "requested", "draining", "ready", "firing", "done", "aborted"]);
@@ -1171,6 +1172,23 @@ export function runVsAsync(args, { env = process.env, timeoutMs = 60_000, exec =
     .catch((err) => ({ ok: false, error: String(err?.message ?? err).slice(0, 300) }));
 }
 
+/**
+ * idea-1856: true when `req.requestedBy` (an agent) owns a watch set with a `restart` item that is armed now or fired at or
+ * after the request was created: that watch pings it when the restart lands, so the request's close notice would be a
+ * second prompt for the same news (Bug13, 12-11 21:10Z). false for the owner, no requester, or an unreadable registry.
+ */
+export function requesterHasRestartWatch(req, { home } = {}) {
+  const by = String(req?.requestedBy ?? "");
+  if (!by || by === "owner") return false;
+  const since = Date.parse(req?.createdAt ?? "") || 0;
+  try {
+    return listWatches({ owner: by, all: true }, { home }).some((w) => !w.cancelledAt && (w.items ?? []).some((i) => i?.kind === "restart") &&
+      (!w.firedAt || (Date.parse(w.firedAt) || 0) >= since));
+  } catch {
+    return false;
+  }
+}
+
 /** idea-695: `vs restart` args for a request's fire: `--requester <id>` when an agent (not the owner) requested it. */
 export function fireArgs(req) {
   const by = String(req?.requestedBy ?? "");
@@ -1206,6 +1224,9 @@ export function createRestartRequestLoop({
   drain = null,
   // idea-653: the firing request's script progress (readRestartProgress); a test seam for the pid check.
   progressOf = (req) => readRestartProgress(home, req),
+  // idea-1856: does the request's requester have its own `vs watch --restart` (armed, or fired since the request)? Then the
+  // watch pings it and the close notice skips it. Fail open to "not watched" (it gets the notice) on an unreadable registry.
+  requesterWatch = (req) => requesterHasRestartWatch(req, { home }),
 } = {}) {
   let busy = null;
   // The request id this process last set the runner drain for; null once released. `undefined` at start: an earlier server
@@ -1288,6 +1309,7 @@ export function createRestartRequestLoop({
     }
     let progress = null;
     let stamp = null;
+    let requesterWatched = false;
     if (!open) {
       let willClose = TERMINAL.has(cur.state);
       if (cur.state === "firing") {
@@ -1299,6 +1321,7 @@ export function createRestartRequestLoop({
         willClose = Boolean((cur.launch && cur.launch.ok === false) || hasResult || (progress && progress.alive === false) || (now() - fired > FIRING_TIMEOUT_MS));
       }
       if (willClose) {
+        try { requesterWatched = Boolean(requesterWatch(cur)); } catch { requesterWatched = false; }
         // idea-1407: read post-restart live leads once before closing so auto-drained/laggard leads alive after the
         // restart are woken, while dead/archived leads are skipped (not resurrected) and reported.
         let agents = null;
@@ -1313,7 +1336,7 @@ export function createRestartRequestLoop({
     }
     const { req, actions } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
-      return { req: doc.current, actions: stepRequest(doc.current, { now: now(), leads, drained, held, results, asleep, verdicts, progress, stamp }) };
+      return { req: doc.current, actions: stepRequest(doc.current, { now: now(), leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched }) };
     });
     if (open && due) scanned = { id: cur.id, at: scanAt };
     // The drain follows the stepped state (requestHoldsDrain): held while the request is open and until its vs restart
