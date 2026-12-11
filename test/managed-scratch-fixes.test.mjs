@@ -4,7 +4,7 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -335,4 +335,99 @@ test("review L2 scratchDirt: a bare or mirror repo anywhere in the unit (also as
     mkdirSync(join(clean, "half", "objects"), { recursive: true });
     writeFileSync(join(clean, "half", "HEAD"), "ref: refs/heads/master\n");
     assert.deepEqual(scratchDirt(clean), { dirty: false, reason: null });
+  }));
+
+test("review L3 sweepScratch: worktree present is checked again right before removal, from a fresh worktree list (with or without a roster refresh)", () =>
+  withTmp(async (tmp) => {
+    const { createLocalScratch, sweepScratch } = await import("../server/managed-scratch.mjs");
+    const repo = join(tmp, "repo");
+    const elsewhere = join(tmp, "elsewhere");
+    const wtRoot = join(tmp, "sanctuary");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    for (const u of ["u-listed", "u-path", "u-done"]) {
+      mergedUnit(repo, join(elsewhere, `${u}-first`), u);
+      createLocalScratch({ root, project: "P", unit: u, branch: u, repoRoot: repo, now: OLD });
+    }
+    const common = { root, now: NOW, freshGraceMs: 3600_000, liveCwds: [], worktreeRoot: wtRoot, holdersOf: () => [] };
+    // The window between the first judgement and the removal: the roster refresh is the last hook before the re-check.
+    const listed = byUnit(
+      sweepScratch({
+        ...common,
+        apply: true,
+        only: (r) => r.unit === "u-listed",
+        refreshLiveCwds: () => {
+          git(["worktree", "add", "-q", join(elsewhere, "u-listed-again"), "u-listed"], repo); // back on its branch, not in the sanctuary
+          return [];
+        },
+      }),
+    );
+    assert.equal(listed["u-listed"].reason, "worktree-present", "a worktree on the branch, listed only after the first read, keeps it");
+    // No roster refresh: the sweep-lock beat right before the removal is the hook; the unit's sanctuary path reappears.
+    let beats = 0;
+    const path = byUnit(
+      sweepScratch({
+        ...common,
+        apply: true,
+        only: (r) => r.unit === "u-path",
+        heartbeat: () => {
+          if (++beats === 2) mkdirSync(join(wtRoot, "P", "u-path"), { recursive: true });
+          return true;
+        },
+      }),
+    );
+    assert.equal(beats, 2);
+    assert.equal(path["u-path"].reason, "worktree-present", "the sanctuary path re-created after the first check keeps it");
+    // A worktree list that cannot be read right before removal keeps it.
+    let calls = 0;
+    const gitFailsLate = (args, cwd) => {
+      if (args.includes("worktree") && ++calls > 1) throw new Error("boom");
+      return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    };
+    const unknown = byUnit(sweepScratch({ ...common, apply: true, git: gitFailsLate, only: (r) => r.unit === "u-done" }));
+    assert.equal(unknown["u-done"].reason, "worktrees-unknown");
+    // Control: nothing changed in the window, so the done unit is removed.
+    const done = byUnit(sweepScratch({ ...common, apply: true, only: (r) => r.unit === "u-done", refreshLiveCwds: () => [] }));
+    assert.equal(done["u-done"].action, "removed", JSON.stringify(done["u-done"]));
+  }));
+
+test("review L3 auto-sweep: forge scratch removal re-reads the roster right before it (readRoster); no reader or an unreadable roster keeps it", () =>
+  withTmp(async (tmp) => {
+    const { createLocalScratch } = await import("../server/managed-scratch.mjs");
+    const { createWorktreeAutoSweep } = await import("../server/worktree-autosweep.mjs");
+    const run = async (unit, readRoster) => {
+      const repo = join(tmp, unit, "repo");
+      const sanct = join(tmp, unit, "sanct");
+      const root = join(tmp, unit, "scratch");
+      initRepo(repo);
+      const wt = join(sanct, "repo", unit);
+      git(["worktree", "add", "-q", "-b", unit, wt], repo);
+      writeFileSync(join(wt, "a.txt"), "a\n");
+      git(["add", "."], wt);
+      git(["commit", "-q", "-m", "a"], wt);
+      const dir = createLocalScratch({ root, project: "repo", unit, branch: unit, repoRoot: repo, now: OLD }).path;
+      const agents = [{ id: "w", cwd: tmp, status: "idle" }];
+      const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, apply: true, listAgents: async () => agents, log: () => {}, now: () => NOW, readRoster: readRoster && (() => readRoster(dir)) });
+      await sweep.tick(); // baseline
+      git(["merge", "-q", "--no-ff", "-m", `Merge branch '${unit}'`, unit], repo);
+      const res = await sweep.tick();
+      assert.equal(res.results.find((r) => r.branch === unit).action, "removed", "the worktree goes first");
+      return { row: res.scratch.find((r) => r.host === "local" && r.unit === unit), exists: existsSync(dir) };
+    };
+    // An agent that cd'd into the scratch after the tick's roster read: only the fresh read sees it.
+    const late = await run("u-late", (dir) => [{ id: "w", cwd: tmp, status: "idle" }, { id: "late", cwd: join(dir, "sub"), status: "running" }]);
+    assert.deepEqual([late.row?.action, late.row?.reason, late.exists], ["kept", "live-cwd", true]);
+    const none = await run("u-none", null);
+    assert.deepEqual([none.row?.action, none.row?.reason, none.exists], ["kept", "live-cwd-unknown", true]);
+    const empty = await run("u-empty", () => []);
+    assert.deepEqual([empty.row?.reason, empty.exists], ["live-cwd-unknown", true]);
+    const ok = await run("u-ok", () => [{ id: "w", cwd: tmp, status: "idle" }]);
+    assert.deepEqual([ok.row?.action, ok.exists], ["removed", false]);
+  }));
+
+test("review L3 worker: a sweep step with refreshRoster loads the sync roster reader and still runs", () =>
+  withTmp(async (tmp) => {
+    const { runHeavyInWorker } = await import("../server/worktree-autosweep.mjs");
+    const res = await runHeavyInWorker("sweep", { root: tmp, groups: [], liveCwds: [], holdCwds: [], apply: false, now: NOW, scratchRoot: join(tmp, "scratch"), refreshRoster: true });
+    assert.deepEqual(res, { results: [] });
   }));

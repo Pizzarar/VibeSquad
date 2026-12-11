@@ -730,7 +730,8 @@ function removeLocalUnit(real, rootR, project, unit) {
  *   apply           false (default): report only.
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
- *   refreshLiveCwds optional () => cwds | null, re-read right before each removal (null/throw keeps it).
+ *   refreshLiveCwds optional () => cwds | null, re-read right before each removal (null/throw keeps it). The repo's
+ *                   worktree list and the unit's sanctuary path are re-checked there too, with or without it.
  *   heartbeat       optional sweep-lock beat; false before a removal keeps it ("sweep-lock-lost").
  *   holdersOf       (realDir) => pids[] | null (defaultHoldersOf); a hit keeps ("open-handle"), null keeps ("open-handle-unknown").
  *   sizeOf          (realDir) => { bytes, capped } (scratchDirBytes).
@@ -843,6 +844,16 @@ export function sweepScratch({
         if (!Array.isArray(fresh)) return keep("live-cwd-unknown");
         if (cwdHoldsWorktree(real, fresh) || (unitWt && cwdHoldsWorktree(unitWt, fresh))) return keep("live-cwd");
       }
+      // Review rn-7d380052aabd L3: "worktree present" again right before removal, from a fresh worktree list (the one
+      // above was read once per repo, before the worktree sweep and the other records): a unit re-created since keeps it.
+      let wtsNow;
+      try {
+        wtsNow = listRepoWorktrees(rec.repoRoot, { git });
+      } catch {
+        wtsNow = null;
+      }
+      if (!Array.isArray(wtsNow)) return keep("worktrees-unknown");
+      if (wtsNow.some(atUnit) || (unitWt && existsSync(unitWt))) return keep("worktree-present");
       let holders;
       try {
         holders = holdersOf(real);

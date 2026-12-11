@@ -405,7 +405,7 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const dryLogs = [];
     const logs = [];
     const dry = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now: () => NOW });
-    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, log: (t) => logs.push(t), now: () => NOW });
+    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t), now: () => NOW });
     await dry.tick();
     await sweep.tick(); // baselines
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u-auto'", "u-auto"], repo);
