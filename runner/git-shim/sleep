@@ -1,0 +1,28 @@
+#!/bin/sh
+# VibeSquad worker rule gate R6 (B4): no sleep-waits. runner/git-guard.mjs applyGitShim puts this dir first on every role=worker
+# agent's PATH, for every provider. A sleep of plain integer seconds under 30 (the common case) execs the real sleep at once;
+# anything else goes to runner/cmd-guard-check.mjs (suffixes, fractions, inf, a total of 30s or more is refused: wait with
+# `vs wait <id> --timeout`). Refusal, node missing or a crash refuse the sleep (fail closed).
+real=
+oldifs=$IFS
+IFS=:
+set -f
+for d in $PATH; do
+  case $d in ''|*/git-shim|*/git-shim/) continue ;; esac
+  if [ -x "$d/sleep" ] && [ ! -d "$d/sleep" ] && ! [ "$d/sleep" -ef "$0" ]; then real=$d/sleep; break; fi
+done
+set +f
+IFS=$oldifs
+if [ -z "$real" ]; then echo "vs rule-gate: no real sleep found on PATH after the worker shim" >&2; exit 127; fi
+
+if [ "$#" -eq 1 ]; then
+  case $1 in [0-9]|[12][0-9]) exec "$real" "$@" ;; esac
+fi
+
+NODE_OPTIONS= "${VS_GIT_GUARD_NODE:-node}" "${0%/*}/../cmd-guard-check.mjs" sleep "$@"
+rc=$?
+[ "$rc" -eq 0 ] && exec "$real" "$@"
+if [ "$rc" -ne 77 ]; then
+  echo "vs rule-gate: the sleep check could not run (exit $rc, node=${VS_GIT_GUARD_NODE:-node}); refusing to be safe: sleep $*" >&2
+fi
+exit 1

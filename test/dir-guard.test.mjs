@@ -1,12 +1,13 @@
-// idea-2040 C: the warn-once, never-block guard for dirs created outside the managed roots (runner/dir-guard.mjs).
+// R19 gate (idea-2040 C, refusing since model-agnostic-ops B4) for dirs created outside the managed roots (runner/dir-guard.mjs).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, existsSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { dirGuardWarning, dirsCreatedBy, isManagedDir } from "../runner/dir-guard.mjs";
+import { dirsCreatedBy, isManagedDir } from "../runner/dir-guard.mjs";
+import { hookRuleRefusal } from "../runner/rule-gates.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "vs-dirguard-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -19,7 +20,7 @@ mkdirSync(join(repo, "src"), { recursive: true });
 mkdirSync(tmp);
 const env = { HOME: home, TMPDIR: tmp, VIBESQUAD_WORKTREES_DIR: join(root, "base", "worktrees") };
 const made = (command, cwd = repo) => dirsCreatedBy(command, { cwd, env });
-const call = (command, agent, cwd = repo) => dirGuardWarning({ tool_name: "Bash", cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent } });
+const call = (command, agent, cwd = repo, tool_name = "Bash") => hookRuleRefusal({ tool_name, cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent } });
 
 test("mkdir / git clone / cp -r targets are found, following cd", () => {
   assert.deepEqual(made("mkdir -p -m 755 a b/c"), [join(repo, "a"), join(repo, "b/c")]);
@@ -44,12 +45,12 @@ test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that r
   assert.equal(isManagedDir(join(home, ".cache", "sb-foo"), { env }), false);
   const mine = join(testTmp, "u1");
   mkdirSync(mine, { recursive: true });
-  const warn = (command, TMPDIR, agent) => dirGuardWarning({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: { ...env, TMPDIR, VS_AGENT_ID: agent } });
+  const warn = (command, TMPDIR, agent) => hookRuleRefusal({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: { ...env, TMPDIR, VS_AGENT_ID: agent } });
   assert.equal(warn('mkdir "$TMPDIR/abc"', mine, "rn-tt1"), null);
   const link = join(root, "tmplink");
   symlinkSync(mine, link, "junction");
   assert.equal(warn('mkdir "$TMPDIR/abc"', link, "rn-tt2"), null, "a symlinked TMPDIR resolving under the test temp root");
-  assert.match(warn('mkdir "$TMPDIR/abc"', tmp, "rn-tt3"), /vs dir-guard/, "any other TMPDIR still warns");
+  assert.match(warn('mkdir "$TMPDIR/abc"', tmp, "rn-tt3"), /vs dir-guard: refused/, "any other TMPDIR still refuses");
 });
 
 test("a symlink inside a managed root is judged by where it points", () => {
@@ -58,7 +59,7 @@ test("a symlink inside a managed root is judged by where it points", () => {
     const link = join(base, "lnk");
     symlinkSync(process.platform === "win32" ? tmp : "/tmp", link, "junction");
     assert.equal(isManagedDir(join(link, "escaped", "deep"), { env }), false, base);
-    assert.match(call(`mkdir ${link}/escaped`, `rn-lnk${i}`), /vs dir-guard/, base);
+    assert.match(call(`mkdir ${link}/escaped`, `rn-lnk${i}`), /vs dir-guard: refused/, base);
     rmSync(link);
   }
   const into = join(root, "into-scratch");
@@ -66,54 +67,23 @@ test("a symlink inside a managed root is judged by where it points", () => {
   assert.equal(isManagedDir(join(into, "x"), { env }), true, "a link that points into a managed root is fine");
 });
 
-test("warns once per agent, and only about unmanaged dirs", () => {
+test("refuses only unmanaged dirs (no warn-once marker any more)", () => {
   assert.equal(call("mkdir -p newdir", "rn-a"), null);
-  assert.match(call(`mkdir ${tmp}/loose`, "rn-a"), /warning only.*vs scratch create/s);
-  assert.equal(call(`mkdir ${tmp}/loose2`, "rn-a"), null, "second time silent");
-  assert.match(call(`git clone url ${home}/c`, "rn-b"), /vs dir-guard/);
-  assert.equal(dirGuardWarning({ tool_name: "Read", tool_input: { command: `mkdir ${tmp}/z` } }, { env }), null);
+  for (let i = 0; i < 2; i++) assert.match(call(`mkdir ${tmp}/loose`, "rn-a"), /refused.*vs scratch create/s, "every time, not once");
+  assert.match(call(`git clone url ${home}/c`, "rn-b"), /vs dir-guard: refused/);
+  assert.equal(call(`mkdir ${tmp}/z`, "rn-a", repo, "Read"), null);
 });
 
-test("markers: older than 7 days are pruned when a new one is written", () => {
-  const dir = join(root, "base", "dir-guard");
-  mkdirSync(dir, { recursive: true });
-  const age = (name, days) => {
-    const file = join(dir, name);
-    writeFileSync(file, "");
-    const at = new Date(Date.now() - days * 86_400_000);
-    utimesSync(file, at, at);
-    return file;
-  };
-  const old = age("rn-old", 8);
-  const recent = age("rn-recent", 6);
-  assert.match(call(`mkdir ${tmp}/p`, "rn-prune"), /vs dir-guard/);
-  assert.equal(existsSync(old), false);
-  assert.equal(existsSync(recent), true);
-  assert.equal(existsSync(join(dir, "rn-prune")), true);
-});
-
-test("markers: when one cannot be written, say nothing rather than warn on every call", () => {
-  // The marker dir's parent is a file, so mkdir fails with an error other than EEXIST on the marker.
-  const blocked = join(root, "blocked");
-  writeFileSync(blocked, "");
-  const bad = { ...env, VIBESQUAD_WORKTREES_DIR: join(blocked, "worktrees"), VS_AGENT_ID: "rn-blocked" };
-  for (let i = 0; i < 2; i++) {
-    assert.equal(dirGuardWarning({ tool_name: "Bash", cwd: repo, tool_input: { command: `mkdir ${tmp}/q` } }, { env: bad }), null);
-  }
-});
-
-test("hook: a worker gets context and exit 0 (never blocked); without --git-guard nothing is said", () => {
+test("hook: a worker is refused (exit 2); without --git-guard nothing is said", () => {
   const hook = fileURLToPath(new URL("../runner/drain-hook.mjs", import.meta.url));
   const input = JSON.stringify({ tool_name: "Bash", cwd: repo, tool_input: { command: `mkdir ${tmp}/hooked` } });
   const run = (...flags) => spawnSync(process.execPath, [hook, "-", ...flags], { input, env: { ...env, PATH: process.env.PATH, VS_AGENT_ID: "rn-hook" }, encoding: "utf8" });
   const quiet = run();
   assert.equal(quiet.status, 0);
   assert.equal(quiet.stdout, "");
-  const first = run("--git-guard");
-  assert.equal(first.status, 0, first.stderr);
-  const out = JSON.parse(first.stdout).hookSpecificOutput;
-  assert.equal(out.hookEventName, "PreToolUse");
-  assert.match(out.additionalContext, /hooked/);
-  assert.equal(out.permissionDecision, undefined);
-  assert.equal(run("--git-guard").stdout, "");
+  for (let i = 0; i < 2; i++) {
+    const r = run("--git-guard");
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /hooked.*outside the managed roots/s);
+  }
 });

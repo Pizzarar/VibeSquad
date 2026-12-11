@@ -1,17 +1,17 @@
-// idea-2040 C warn-guard (docs/PLAN_INBOX_1211A.md): when a worker's Bash/PowerShell call is about to create a dir outside
-// the managed roots (mkdir, git clone, cp -r targets), the PreToolUse hook (runner/drain-hook.mjs, workers only) adds ONE
-// warning per agent to the context. It never blocks, and anything it cannot resolve (a dynamic path) is ignored.
+// R19 scratch gate (idea-2040 C, hardened to a refusal by docs/lanes/model-agnostic-ops/SPEC.md B4): when a worker's Bash/PowerShell
+// call is about to create a dir outside the managed roots (mkdir, git clone, cp -r targets), it is refused: by the Claude
+// PreToolUse hook (runner/drain-hook.mjs, workers only) and, for every other provider, by the PATH shim (runner/git-shim/mkdir)
+// through runner/rule-gates.mjs. Anything it cannot resolve (a dynamic path) is ignored.
 // Allowed: the managed worktree / scratch / cache roots, the test temp root ~/.cache/vs-test-tmp (and a $TMPDIR that resolves
 // under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git checkout that is not under the temp dir
 // (project work, not scratch). A target that already exists creates nothing.
-import { mkdirSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from '../server/team-worktrees.mjs';
 
-const MAYBE = /\b(mkdir|md|clone|cp|copy-item|new-item)\b/i;
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
 const WRAPPERS = new Set(['sudo', 'env', 'nice', 'time', 'nohup', 'command', 'exec', 'then', 'else', 'do', '{', '!']);
 const CD = new Set(['cd', 'pushd', 'set-location', 'push-location']);
@@ -128,42 +128,9 @@ export function isManagedDir(target, { env = process.env } = {}) {
   return false;
 }
 
-const MARKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
-/** Best effort: drop markers of agents warned more than 7 days ago. */
-function pruneMarkers(dir) {
-  try {
-    const cutoff = Date.now() - MARKER_TTL_MS;
-    for (const name of readdirSync(dir)) {
-      const file = path.join(dir, name);
-      try { if (statSync(file).mtimeMs < cutoff) unlinkSync(file); } catch { /* raced or not a file */ }
-    }
-  } catch { /* unreadable dir */ }
-}
-
-/** Records that `agentId` was warned; false when it already was, or when that cannot be recorded (never warn every call). */
-function claimWarning(agentId, env) {
-  const dir = path.join(path.dirname(resolveManagedWorktreeRoot(env)), 'dir-guard');
-  try {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, String(agentId).replace(/[^A-Za-z0-9_-]/g, '_')), '', { flag: 'wx' });
-  } catch {
-    return false;
-  }
-  pruneMarkers(dir);
-  return true;
-}
-
-/** Hook decision: the warning text for this call (once per agent), else null. */
-export function dirGuardWarning(input, { env = process.env } = {}) {
-  const tool = input?.tool_name;
-  if (tool !== 'Bash' && tool !== 'PowerShell') return null;
-  const command = input?.tool_input?.command;
-  if (typeof command !== 'string' || !MAYBE.test(command)) return null;
-  const bad = dirsCreatedBy(command, { cwd: input?.cwd || process.cwd(), env, powershell: tool === 'PowerShell' })
-    .find((p) => !isManagedDir(p, { env }));
-  if (!bad || !claimWarning(env.VS_AGENT_ID || 'unknown', env)) return null;
-  return `vs dir-guard (warning only, the command still runs; shown once): this creates ${bad} outside the managed roots. ` +
+/** The refusal text for a command that would create `dir` outside the managed roots (R19). */
+export function dirGuardRefusal(dir) {
+  return `vs dir-guard: refused: this creates ${dir} outside the managed roots. ` +
     'Scratch, clones and copies belong under the path `vs scratch create <unit>` prints (team rule R19), where they are swept after the merge; ' +
     'test temp (TMPDIR) belongs under ~/.cache/vs-test-tmp. Never /tmp or loose folders.';
 }

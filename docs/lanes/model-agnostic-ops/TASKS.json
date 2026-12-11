@@ -1,0 +1,17 @@
+{
+  "laneId": "model-agnostic-ops",
+  "updatedAt": "2026-12-11T18:29:53.778Z",
+  "units": [
+    {
+      "id": "acp-mid-turn-drain-gate",
+      "goal": "ACP mid-turn drain via git-shim-style PATH gate for background shells (workaround follow-up from B4: acp.mjs ~:440 drain veto stays turn-end only)",
+      "files": [
+        "runner/adapters/acp.mjs",
+        "runner/git-shim",
+        "runner/drain-hook.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    }
+  ]
+}

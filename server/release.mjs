@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseRefusal } from "./release-gate.mjs";
 import { detachUpdaterKeyPassword, readCredentialOrThrow, resolveUpdaterKeyPassword, withoutUpdaterKeyPassword } from "./secrets.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
@@ -602,6 +603,12 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
+  // R10 gate (model-agnostic-ops B4): an agent outside the Release Desk lane never runs this, whatever its provider.
+  const refused = releaseRefusal(process.env, "server/release.mjs");
+  if (refused) {
+    console.error(refused);
+    process.exit(3);
+  }
   // Validate arguments before any side effect (env detach, version bump, git, signing).
   let parsed;
   try {

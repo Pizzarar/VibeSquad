@@ -93,7 +93,7 @@ if (a.includes("/dmdf") || a.includes("/pa")) {
       );
       writeFileSync(join(dir, "metadata.json"), JSON.stringify({ Endpoint: "e", CodeSigningAccountName: "a", CertificateProfileName: "p" }));
       writeFileSync(join(dir, "dlib.dll"), "");
-      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== UPDATER_PW && !/^AZURE_|^VS_SIGN/i.test(k) && k.toUpperCase() !== "NODE_OPTIONS"));
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== UPDATER_PW && !/^AZURE_|^VS_SIGN|^VS_AGENT_ID$/i.test(k) && k.toUpperCase() !== "NODE_OPTIONS"));
       Object.assign(env, {
         [UPDATER_PW]: "dummy-updater-pw",
         NODE_OPTIONS: `--require "${preload.replaceAll("\\", "/")}"`,
