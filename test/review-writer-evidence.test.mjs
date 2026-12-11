@@ -43,7 +43,7 @@ const commit = (sha, ms, extra = {}) => ({ sha, authorMs: ms, commitMs: ms, merg
 const act = (startMs, endMs, writeMs = []) => ({ startMs, endMs, writeMs });
 const ids = (r) => r.runs.map((a) => a.id).sort();
 /** resolveWriterFamilies' family fields only (idea-1798 adds writerModels / writerModelsKnown / tips, asserted separately). */
-const core = ({ writerModels, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
+const core = ({ writerModels, records, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
 
 
 // ---- writerRunsByEvidence / resolveWriterFamilies (pure, evidence handed in)

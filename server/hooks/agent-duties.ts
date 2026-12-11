@@ -91,7 +91,6 @@ import {
   claudeCrossMetricText,
   claudeCrossSpotCheckText,
   claudeCrossVerdict,
-  claudeModelKeyOf,
   parseClaudeCrossLabel,
   familyResetIso,
   familyCapDetail,
@@ -2106,7 +2105,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (reviewFamilyOf(agent?.provider ?? (me as any)?.provider, agent?.model ?? labels["vs.model"] ?? labels.model) !== "claude") return;
       claudeCrossQueued.add(id);
       const where = teamOf(labels, cwd);
-      const text = claudeCrossSpotCheckText({ branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, writers: info.writers });
+      const text = claudeCrossSpotCheckText({ branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers });
       try {
         const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
         await add(
@@ -2115,10 +2114,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...(where?.team ? { teamId: where.team } : {}),
             ...(where?.lane ? { laneId: where.lane } : {}),
             source: "claude-cross",
-            meta: { claudeCross: { branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, writers: info.writers } },
+            meta: { claudeCross: { branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers } },
           },
         );
-        logProfileMetric(labels, cwd, `review-writer: claude-cross spot-check queued reviewer=${id} branch=${info.branch} tip=${info.tip || "unknown"}`, [id]);
+        logProfileMetric(labels, cwd, `review-writer: claude-cross spot-check queued reviewer=${id} mode=${info.mode} branch=${info.branch} tip=${info.tip || "unknown"}`, [id]);
       } catch (err) {
         log(`claude-cross spot-check queue failed for ${id}: ${err}`);
         logProfileMetric(labels, cwd, `review-writer: claude-cross spot-check NOT queued reviewer=${id} branch=${info.branch} tip=${info.tip || "unknown"}: ${String((err as any)?.message ?? err).slice(0, 160)}`, [id]);
@@ -2539,6 +2538,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           tipBranch?: string;
           scope?: string;
           writerModels?: string[];
+          records?: string[][];
           writerModelsKnown?: boolean;
           tips?: Record<string, string>;
         } | null = null;
@@ -2568,6 +2568,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             tipBranch: got.tipBranch,
             scope: got.scope,
             writerModels: got.writerModels ?? [],
+            records: got.records ?? [],
             writerModelsKnown: got.writerModelsKnown === true,
             tips: got.tips ?? {},
           };
@@ -2576,22 +2577,40 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-1798 claude-cross: a Claude reviewer on a Claude-written scope only on a model line no Claude writer used, and
         // only while gemini and opencode are both hard-capped (the same cappedFamilies the role route judges). Every Review
         // path (role route, old-name failover, the final invariant below) asks this one test with the model it would run.
+        // idea-2217: same test, now also true for a binding self-review (mode=self) when no Claude line is free of the writers
+        // or the writer models are unknown; caps still need gemini AND opencode positively capped (unreadable = uncapped).
+        // rn-db2035b45de2: free lines judge by the records (labels only narrow) and the stakes (tierA never lands on Haiku).
+        // rn-3a89ae2c810d M1: each looked-up branch's record on its own (records, never pooled): a recorded line self-reviews
+        // only when every record showing it covers the review lines; disagreeing records wait (ambiguous-scope).
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
-        const claudeCrossOk = (model: string) =>
-          Boolean(reviewWriter) &&
+        const claudeCrossJudge = (model: string) =>
           claudeCrossVerdict({
             writers: reviewWriter!.families,
             writerModels: reviewWriter!.writerModels ?? [],
+            records: reviewWriter!.records ?? [],
             writerModelsKnown: reviewWriter!.writerModelsKnown === true,
             caps: crossCaps,
+            stakes: stakesRaw,
             reviewerModel: model,
-          }).ok;
+          });
+        const claudeCrossArg = () =>
+          reviewWriter
+            ? {
+                models: reviewWriter.writerModels ?? [],
+                records: reviewWriter.records ?? [],
+                modelsKnown: reviewWriter.writerModelsKnown === true,
+              }
+            : null;
+        const claudeCrossOk = (model: string) => Boolean(reviewWriter) && claudeCrossJudge(model).ok;
+        /** idea-2217: why a Claude reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
+        const claudeCrossWhy = (model: string) =>
+          reviewWriter?.families.includes("claude") && reviewFamilyOf("claude", model) === "claude" ? claudeCrossJudge(model).reason : "";
         if (requestedProfileName && !profileMatch?.explicit) {
           const roles = liveRoles(loadStoredProfiles());
           if (roleNameHit(requestedProfileName, roles)) {
             const args = {
               writerFamilies: reviewWriter?.families ?? [],
-              claudeCross: reviewWriter ? { models: reviewWriter.writerModels ?? [], modelsKnown: reviewWriter.writerModelsKnown === true } : null,
+              claudeCross: claudeCrossArg(),
               stakes: stakesRaw,
               kind: kindRaw,
               caps: cappedFamilies(usageList, [provider]),
@@ -2613,7 +2632,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 resets[f] = familyResetIso(f, { usageList, capMap });
                 details[f] = familyCapDetail(f, { usageList, capMap });
               }
-              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned, details });
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "" });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
@@ -2665,11 +2684,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
           }
         }
-        if (roleRoute) {
-          matchedProfile = roleRoute.profile as StoredProfile;
+        const applyRoleRoute = (hit: NonNullable<typeof roleRoute>) => {
+          matchedProfile = hit.profile as StoredProfile;
           profileMatch = { profile: matchedProfile, explicit: true };
           // Role-name spawns carry profile=<Role> (old names keep their old name during the window).
-          const roleName = String(roleRoute.profile.name);
+          const roleName = String(hit.profile.name);
           if (nextReqLabels?.profile) nextReqLabels.profile = roleName;
           if (config?.labels?.profile && config.labels.profile !== roleName) {
             next.labels = { ...(next.labels ?? config.labels), profile: roleName };
@@ -2677,7 +2696,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           // Every carrier says the role, also when the role came by config.profile / env VS_PROFILE only (as failover relabels).
           reqLabels.profile = roleName;
-        }
+        };
+        if (roleRoute) applyRoleRoute(roleRoute);
 
         /** idea-1517 M3: an old review name whose own (non-writer) family is hard-capped with no non-writer family left. */
         let legacyReviewHardCapped = "";
@@ -2732,18 +2752,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               role: matchedProfile.name,
               ...(writerFams.length
                 ? {
-                    skipCandidate: (c: any) => {
-                      const fam = reviewFamilyOf(c?.provider, c?.model);
-                      // idea-1798: a Claude candidate on a model line no Claude writer used, while gemini + opencode are capped.
-                      // Only a Review-role profile, never Haiku (the role route uses Haiku only when the stakes pick it; an
-                      // old-name failover has no stakes pick): an old review name never fails over into the cheap check profile.
-                      const cross =
-                        fam === "claude" &&
-                        isReviewRole(String(c?.name ?? "")) &&
-                        claudeModelKeyOf(String(c?.model ?? "")) !== "haiku" &&
-                        claudeCrossOk(String(c?.model ?? ""));
-                      return writerFams.includes(fam) && !cross;
-                    },
+                    // rn-db2035b45de2 L5: never a writer-family candidate. A Claude-written scope with gemini + opencode
+                    // capped then finds none and takes the Review role's claude-cross route below (the same line a
+                    // `Review` spawn gets: tierA = Opus, never Haiku), not whichever old Claude Review profile the chain
+                    // lists first.
+                    skipCandidate: (c: any) => writerFams.includes(reviewFamilyOf(c?.provider, c?.model)),
                   }
                 : {}),
             });
@@ -2779,7 +2792,34 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const landed = reviewFamilyOf(matchedProfile.provider, matchedProfile.model);
           const crossLegacy = landed === "claude" && claudeCrossOk(String(matchedProfile.model ?? ""));
           const onWriter = Boolean(landed) && reviewWriter.families.includes(landed) && !crossLegacy;
-          if (onWriter || legacyReviewHardCapped) {
+          // rn-db2035b45de2 L5: an old non-Claude review name that would wait on a Claude-written scope runs the Review role's
+          // claude-cross route (a cross line first, else a self-review on the stakes' rung; tierA never Haiku), so it agrees
+          // with a `Review` spawn. A Claude old review name (the Sonnet one) stays a pin: its own line, or refused naming the free
+          // lines, as a pinned role spawn is.
+          let legacyCross: typeof roleRoute = null;
+          if ((onWriter || legacyReviewHardCapped) && landed !== "claude" && reviewWriter.families.includes("claude")) {
+            const hit: any = roleSpawnProfile("Review", {
+              writerFamilies: reviewWriter.families,
+              claudeCross: claudeCrossArg(),
+              stakes: stakesRaw,
+              kind: kindRaw,
+              caps: cappedFamilies(usageList, [provider]),
+              softCaps: softCappedFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
+              unknown: unknownQuotaFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
+              roles: liveRoles(loadStoredProfiles()),
+            });
+            if (hit && !hit.reviewWaits && hit.route?.claudeCross && claudeCrossOk(String(hit.route.model ?? ""))) legacyCross = hit;
+          }
+          if (legacyCross) {
+            roleRoute = legacyCross;
+            legacyRerouted = true;
+            applyRoleRoute(legacyCross);
+            const at = Date.now();
+            const label = String(legacyCross.profile.name);
+            failoverSpawns.set(`${title}::${cwd}`, { profile: label, at });
+            if (reqAgentId) failoverSpawns.set(reqAgentId, { profile: label, at });
+            log(`legacy-review-claude-cross: ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${legacyCross.route.claudeCross.mode}`);
+          } else if (onWriter || legacyReviewHardCapped) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
             const ownOver = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
               stakes: stakesRaw,
@@ -2804,7 +2844,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               resets[f] = familyResetIso(f, { usageList, capMap });
               details[f] = familyCapDetail(f, { usageList, capMap });
             }
-            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name, details });
+            const crossReason = !capped && landed === "claude" ? claudeCrossWhy(String(matchedProfile.model ?? "")) : "";
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${waitingOn.join("+") || "none"}` : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3438,13 +3479,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const finalModel = finalPm.model || String(next.model ?? "");
           if (finalFam === "claude" && reviewWriter.families.includes("claude") && claudeCrossOk(finalModel)) {
             // idea-1798 claude-cross: allowed. Metric line now; the Gemini spot-check is queued once the reviewer has an id.
-            const v = claudeCrossVerdict({
-              writers: reviewWriter.families,
-              writerModels: reviewWriter.writerModels ?? [],
-              writerModelsKnown: reviewWriter.writerModelsKnown === true,
-              caps: crossCaps,
-              reviewerModel: finalModel,
-            });
+            const v = claudeCrossJudge(finalModel);
             // rn-3420d9683a8e M5: the spot-check targets the branch the reviewer reads (its worktree), not a branch label.
             const tipBranch = String(reviewWriter.tipBranch || reviewWriter.branch || "");
             const tips = reviewWriter.tips ?? {};
@@ -3456,6 +3491,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             const info = {
               reviewer: v.reviewer,
+              // idea-2217: mode=self = a binding same-model review (every review line wrote, or the writer models are unknown).
+              mode: v.mode,
               model: finalModel,
               writers: reviewWriter.writerModels ?? [],
               scope: reviewWriter.scope ? (reviewWriter.scope.includes("range") ? "range" : reviewWriter.scope) : "branch",
@@ -3472,7 +3509,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           } else if (finalFam && reviewWriter.families.includes(finalFam)) {
             const pinned = [String(next.provider ?? provider ?? ""), String(next.model ?? "")].filter(Boolean).join("/") || finalFam;
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned });
+            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: finalFam === "claude" ? claudeCrossWhy(finalModel) : "" });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }

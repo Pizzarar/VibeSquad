@@ -1,8 +1,9 @@
 // idea-1517 (@per PLAN_PER_REVIEW_FAMILY_1206 V1): Review routing never fails over into the writer's provider family.
-// Rule text (server/profiles.mjs:137): "Review on a different provider family than the writer ... If that reviewer is
-// capped, the block waits (the same family can't review its own work)." A same-family review is void, so routing one is
+// Rule text (server/profiles.mjs:138): "Review on a different provider family than the writer ... If that reviewer is
+// capped, the block waits, unless every other review family is capped too." A same-family review is void, so routing one is
 // a wasted run: the Review chain drops the writer's family, and when every other family is capped the spawn refuses with
-// "review waits: <family> capped until <reset>".
+// "review waits: <family> capped until <reset>". idea-1798/2217: a Claude-written scope is the exception once gemini and
+// opencode are both capped (claude-cross, then a binding Claude self-review; see claudeCrossVerdict).
 //
 // Pure helpers (no file or network reads). Writer family sources (UNION, never either/or):
 //   (a) an explicit label on the Review spawn: `writerFamily` / `writer-family` / `writer` (a family, provider or model id);
@@ -16,6 +17,7 @@ import path from "node:path";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
+import { normalizeStakes } from "./stakes-ladder.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
 export const WRITER_FAMILY_LABEL = "vs.writer-family";
@@ -606,13 +608,48 @@ export function writerFamiliesFromAgents(branch, agents, evidence = null) {
 //       lines), and
 //   (2) gemini (route family antigravity-cli) AND opencode are both hard-capped right now (the hook's cappedFamilies).
 // Writer models come from the same branch record as the writer families (branchWriterRuns, judged by writerRunsByEvidence).
-// Fail closed: no Claude writer run in the branch record, or any Claude writer run whose model is unknown = not allowed.
+// Fail closed: no Claude writer run in the branch record, or any Claude writer run whose model is unknown = no cross grant.
 // Security (tierA): caller labels only ADD writer models (a label naming a Claude model adds that line); a label can never
-// stand in for the branch record, so a forged writer label on a branch with no recorded Claude writer unlocks nothing.
+// stand in for the branch record, so a forged writer label never earns a cross grant. idea-2217 (rn-db2035b45de2 L4): at
+// caps, a `writer=claude` label on a branch with no recorded Claude writer earns at most a self-review (mode=self, audited by
+// the label/metric token and the spot-check card): that is no more than the unlabelled spawn, whose unknown writer family
+// already routes to any family. rn-3a89ae2c810d M1: a self grant on a line some looked-up record shows needs EVERY record
+// showing that line to cover the review lines by itself; records are never pooled and label-only lines never count. So no
+// label (writer=, branch=, unit=) and no cwd worktree ever grants a recorded line: a `writer` label only narrows (a refusal,
+// a wait, another pick, or a record-allowed grant marked mode=self), and an extra record a `branch` / `unit` label or the
+// cwd worktree pulls in is one more record that must cover by itself: it can only refuse a line it shows (see
+// claudeCrossVerdict).
+//
+// idea-2217 (owner rule 12-11, via Rif3/EFI: "models can self review when caps are met"): with (2) met, a Claude-written
+// scope's review never waits. A model line no Claude writer used still wins (mode=cross). When every review line (Opus,
+// Sonnet, Haiku) wrote, or the writer models are unknown, the same line may review (mode=self, binding, audited by the
+// label/metric token and the same Gemini spot-check card). A known writer line is never a self reviewer while another line
+// is free (reason same-model:<line> free=<lines>), pinned or not.
+// rn-db2035b45de2 M1/M2: "free" = a review line a record showing the reviewer's line did not use, judged even when the
+// record is partial (known=false). rn-3a89ae2c810d M1: every looked-up record (each `branch` / `unit` label's branch and
+// the cwd worktree, resolveWriterFamilies records) is judged ON ITS OWN: a recorded line self-reviews only when each record
+// showing it holds every review line; records that disagree refuse (ambiguous-scope: fix the labels), so the review waits.
+// The cwd worktree is not special (tipBranch is only the spot-check target): run from an empty worktree, the same labels
+// get the same grants (it adds no record; it only marks the record partial, so a cross grant is marked self), and no
+// `branch` / `unit` label or worktree record can grant a recorded line. A label-only line is a self reviewer only once no line is
+// free of every known writer, and the records alone already leave that line free; a label never frees a line nor fills
+// "no line is free".
+// L3 (lead 12-11): tierA (tierA-security, tierA-invariant) never lands on Haiku: its review lines are Opus and Sonnet, so
+// Opus+Sonnet writers get an Opus self-review (the stakes' rung), never a Haiku cross; normal/mechanical keep Haiku.
+// Fail closed: (2) needs both families positively capped in the live list; an unreadable or empty list = uncapped = today.
+// Claude only: a Gemini or DeepSeek writer is never reviewed by its own family under this rule (writer-not-claude).
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** Claude model lines claude-cross tells apart. */
 export const CLAUDE_MODEL_LINES = Object.freeze(["opus", "sonnet", "haiku", "fable"]);
+/** idea-2217: the lines a self-review needs all of as known writers before a known writer line may review (Fable never
+ * rides a ladder rung, so it is never the free line a self-review must yield to). */
+export const CLAUDE_REVIEW_LINES = Object.freeze(["opus", "sonnet", "haiku"]);
+/** idea-2217 L3: the Claude lines a Review at these stakes may land on (tierA never lands on Haiku). */
+export function claudeReviewLines(stakes) {
+  const s = normalizeStakes(stakes);
+  return s === "tierA-security" || s === "tierA-invariant" ? ["opus", "sonnet"] : [...CLAUDE_REVIEW_LINES];
+}
 /** Route families that must both be hard-capped before a Claude reviewer may review Claude-written work. */
 export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(["antigravity-cli", "opencode"]);
 
@@ -670,33 +707,78 @@ function capRouteFamilies(caps) {
 
 /**
  * The preconditions of claude-cross that do not depend on the reviewer: "" when met, else the reason it is not allowed
- * (writer-not-claude | writer-model-unknown | uncapped:<family>).
+ * (writer-not-claude | uncapped:<family>). idea-2217: unknown writer models no longer block (they make it a self-review).
  * @param {{writers?: string[], writerModels?: string[], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
-export function claudeCrossBlocker({ writers = [], writerModels = [], writerModelsKnown = false, caps = [] } = {}) {
+export function claudeCrossBlocker({ writers = [], caps = [] } = {}) {
   if (!Array.isArray(writers) || !writers.includes("claude")) return "writer-not-claude";
-  if (writerModelsKnown !== true || !Array.isArray(writerModels) || !writerModels.length) return "writer-model-unknown";
-  if (writerModels.some((m) => !CLAUDE_MODEL_LINES.includes(m))) return "writer-model-unknown";
   const capped = capRouteFamilies(caps);
   const open = CLAUDE_CROSS_CAP_FAMILIES.filter((f) => !capped.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
   return "";
 }
 
+/** Whether every Claude writer model line of the scope is known (the idea-1798 cross test needs it; else self only). */
+export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown = false } = {}) {
+  return (
+    writerModelsKnown === true &&
+    Array.isArray(writerModels) &&
+    writerModels.length > 0 &&
+    writerModels.every((m) => CLAUDE_MODEL_LINES.includes(m))
+  );
+}
+
 /**
- * Whether a Claude reviewer on `reviewerModel` may review this Claude-written scope (claude-cross).
- * { ok, reason, reviewer } (reviewer = the reviewer's model line; reason "" when ok, else claudeCrossBlocker's reason,
- * reviewer-model-unknown or same-model:<line>).
- * @param {{reviewerModel?: string, writers?: string[], writerModels?: string[], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
- * @returns {{ok: boolean, reason: string, reviewer: string}}
+ * Whether a Claude reviewer on `reviewerModel` may review this Claude-written scope (claude-cross / idea-2217 self).
+ * { ok, reason, reviewer, mode } (reviewer = the reviewer's model line; mode "cross" = a line no Claude writer used,
+ * "self" = the line may have written it, "" when refused; reason "" when ok, else claudeCrossBlocker's reason,
+ * reviewer-model-unknown, tierA-no-haiku, writer-record-unknown or same-model:<line> free=<lines>).
+ * `writerModels` = every known writer line (the branch records UNION labels); `records` = each looked-up branch's own
+ * recorded Claude lines, one array per branch (resolveWriterFamilies records; labels never add to them). `stakes` picks
+ * the review lines (claudeReviewLines). Self rules (rn-db2035b45de2, rn-fc0f1eebfb29, rn-3a89ae2c810d):
+ *   - a line no known writer used (only when the record is partial): self;
+ *   - a line some record shows: self only when EVERY record that shows it holds every review line by itself (never a
+ *     union of records; label-only lines never count). Records that disagree = refused (ambiguous-scope), the review waits;
+ *   - a label-only writer line: self only when every review line is in writerModels (the records alone already leave
+ *     that line free, so the label only refuses it or marks the grant mode=self; it never turns a refusal into a grant).
+ * Fail closed: no `records` array = a writer line never self-reviews.
+ * @param {{reviewerModel?: string, stakes?: string, writers?: string[], writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self"}}
  */
-export function claudeCrossVerdict({ reviewerModel = "", ...pre } = {}) {
+export function claudeCrossVerdict({ reviewerModel = "", stakes = "", ...pre } = {}) {
   const blocker = claudeCrossBlocker(pre);
   const reviewer = claudeModelKeyOf(reviewerModel);
-  if (blocker) return { ok: false, reason: blocker, reviewer };
-  if (!reviewer) return { ok: false, reason: "reviewer-model-unknown", reviewer };
-  if ((pre.writerModels ?? []).includes(reviewer)) return { ok: false, reason: `same-model:${reviewer}`, reviewer };
-  return { ok: true, reason: "", reviewer };
+  const no = (reason) => ({ ok: false, reason, reviewer, mode: /** @type {""} */ ("") });
+  const yes = (mode) => ({ ok: true, reason: "", reviewer, mode });
+  if (blocker) return no(blocker);
+  if (!reviewer) return no("reviewer-model-unknown");
+  const lines = claudeReviewLines(stakes);
+  if (reviewer === "haiku" && !lines.includes("haiku")) return no("tierA-no-haiku");
+  const lineList = (xs) => (Array.isArray(xs) ? xs.filter((m) => CLAUDE_MODEL_LINES.includes(m)) : []);
+  // rn-3a89ae2c810d M1: each looked-up branch's record on its own (resolveWriterFamilies records); never merged.
+  const records = Array.isArray(pre.records) ? pre.records.map(lineList) : null;
+  const recorded = [...new Set((records ?? []).flat())];
+  const all = [...new Set([...lineList(pre.writerModels), ...recorded])];
+  if (claudeWriterModelsKnown(pre) && !all.includes(reviewer)) return yes("cross");
+  // A line no known writer used, on a partial record: the unknown writer may be it, so a binding self-review.
+  if (!all.includes(reviewer)) return yes("self");
+  if (!records) return no("writer-record-unknown");
+  const mine = records.filter((r) => r.includes(reviewer));
+  // A label-only writer line (no record shows it): the records alone already leave it free (cross or partial-record
+  // self), so the label may only refuse it while a line is free of every known writer, or mark its grant mode=self.
+  if (!mine.length) {
+    const free = lines.filter((l) => !all.includes(l));
+    return free.length ? no(`same-model:${reviewer} free=${free.join("+")}`) : yes("self");
+  }
+  // rn-3a89ae2c810d M1: a recorded line self-reviews only when EVERY looked-up record that shows it covers every review
+  // line by itself. Coverage is never pooled from several records, and label-only lines never count, so neither a
+  // `branch` / `unit` label nor the worktree the Review runs in can fill "no line is free" with an unrelated record.
+  const gaps = lines.filter((l) => mine.some((r) => !r.includes(l)));
+  if (!gaps.length) return yes("self");
+  const free = lines.filter((l) => !recorded.includes(l));
+  if (free.length) return no(`same-model:${reviewer} free=${free.join("+")}`);
+  // Every gap line is in some other record: the records disagree on who wrote the scope; wait rather than guess.
+  return no(`ambiguous-scope: records disagree (${reviewer} recorded without ${gaps.join("+")}); fix branch/unit labels`);
 }
 
 /**
@@ -706,13 +788,16 @@ export function claudeCrossVerdict({ reviewerModel = "", ...pre } = {}) {
  */
 export const CLAUDE_CROSS_LABEL = "vs.claude-cross";
 
+/** idea-2217: the claude-cross mode token ("self" only when said; anything else is "cross", the idea-1798 grant). */
+const crossMode = (mode) => (mode === "self" ? "self" : "cross");
+
 /**
- * CLAUDE_CROSS_LABEL value: `reviewer=<line> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`.
- * @param {{reviewer?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
+ * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`.
+ * @param {{reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
-export function claudeCrossLabelText({ reviewer = "", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+export function claudeCrossLabelText({ reviewer = "", mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
   const v = (x) => String(x ?? "").replace(/\s+/g, "") || "?";
-  return `reviewer=${v(reviewer)} model=${v(model)} writers=${v(writers.join("+"))} scope=${v(scope || "branch")} branch=${v(branch)} tip=${v(tip || "unknown")}`;
+  return `reviewer=${v(reviewer)} mode=${crossMode(mode)} model=${v(model)} writers=${v(writers.join("+"))} scope=${v(scope || "branch")} branch=${v(branch)} tip=${v(tip || "unknown")}`;
 }
 
 /** Parse a CLAUDE_CROSS_LABEL value; null when it is not one. */
@@ -725,6 +810,7 @@ export function parseClaudeCrossLabel(raw) {
   if (!out.reviewer || !out.branch) return null;
   return {
     reviewer: out.reviewer,
+    mode: crossMode(out.mode),
     model: out.model === "?" ? "" : out.model ?? "",
     writers: String(out.writers ?? "").split("+").filter((w) => w && w !== "?"),
     scope: out.scope ?? "",
@@ -734,24 +820,25 @@ export function parseClaudeCrossLabel(raw) {
 }
 
 /**
- * The `review-writer: claude-cross ...` metric line.
- * @param {{reviewer?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
+ * The `review-writer: claude-cross mode=<cross|self> ...` metric line (idea-2217: mode=self = a same-model review).
+ * @param {{reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
-export function claudeCrossMetricText({ reviewer, model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+export function claudeCrossMetricText({ reviewer, mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
   return (
-    `review-writer: claude-cross reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
+    `review-writer: claude-cross mode=${crossMode(mode)} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
     ` scope=${scope || "branch"} caps=gemini,opencode branch=${branch || "?"} tip=${tip || "unknown"}`
   );
 }
 
 /**
  * The inbox card text that queues a Gemini spot-check of a claude-cross reviewed branch for after merge.
- * @param {{branch?: string, tip?: string, reviewerId?: string, reviewer?: string, writers?: string[]}} [info]
+ * @param {{branch?: string, tip?: string, reviewerId?: string, reviewer?: string, mode?: string, writers?: string[]}} [info]
  */
-export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "", reviewer = "", writers = [] } = {}) {
+export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
+  const self = crossMode(mode) === "self";
   return (
-    `Gemini spot-check after merge (idea-1798 claude-cross): branch ${branch || "?"} tip ${tip || "unknown"} was reviewed by ` +
-    `${reviewerId || "?"} (Claude ${reviewer || "?"}) on ${writers.join("+") || "?"}-written work while gemini and opencode ` +
+    `Gemini spot-check after merge (${self ? "idea-2217 claude self-review" : "idea-1798 claude-cross"}): branch ${branch || "?"} tip ${tip || "unknown"} was reviewed by ` +
+    `${reviewerId || "?"} (Claude ${reviewer || "?"}${self ? ", same model line may have written it" : ""}) on ${writers.join("+") || "?"}-written work while gemini and opencode ` +
     `were capped. Once gemini's cap clears, spawn Review (Gemini) on ${tip || branch || "the merge"} and log its verdict.`
   );
 }
@@ -771,7 +858,12 @@ export function claudeCrossSpotCheckText({ branch = "", tip = "", reviewerId = "
  * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or
  * returns null, or any writerRunsByEvidence fallback (an unexplained commit above all) = a writer whose model nobody knows.
  * `tipBranch`: the spawn cwd's worktree branch, else `branch` (the claude-cross spot-check target).
- * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], writerModelsKnown: boolean, tips: Record<string, string>}>}
+ * `records` (rn-3a89ae2c810d M1): one entry per looked-up branch (the `branch` / `unit` labels and the cwd worktree) whose
+ * judged writer runs include a Claude run of known line: that branch's Claude lines alone (no labels, never merged). What
+ * claudeCrossVerdict judges a recorded line's self-review by. The cwd worktree is just one more looked-up branch: with no
+ * run of its own it adds no record (it only makes writerModelsKnown false: a cross grant becomes a binding self), and its
+ * own record can only add refusals, so the grant never depends on which worktree the Review runs in.
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
@@ -782,6 +874,10 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   let fromBranch = [];
   // idea-1798: Claude writer model lines of the same runs (branch record only), and each branch's tip from the evidence.
   const branchModels = [];
+  // rn-3a89ae2c810d M1: each looked-up branch's own record (its judged Claude writer lines, no labels), kept apart:
+  // claudeCrossVerdict needs every record showing a line to cover the review lines by itself, never a merge of records.
+  const records = [];
+  const tipBranch = worktreeNameOfCwd(cwd) || branch;
   let unknownModels = 0;
   // rn-3420d9683a8e M5: every branch looked up must itself record a Claude writer run. A branch with none (no run at all,
   // or Gemini runs only while a label says Claude wrote) has an unrecorded Claude writer whose model line nobody knows; a
@@ -825,6 +921,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
       if (!cm.claudeRuns) everyBranchHasClaude = false;
       unknownModels += cm.unknown;
       for (const m of cm.models) if (!branchModels.includes(m)) branchModels.push(m);
+      if (cm.models.length) records.push([...cm.models]);
     }
   }
   const families = [...fromBranch];
@@ -834,9 +931,8 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence } = 
   const writerModels = [...branchModels];
   for (const m of explicitWriterModels(labels)) if (!writerModels.includes(m)) writerModels.push(m);
   const writerModelsKnown = everyBranchHasClaude && everyBranchExplained && unknownModels === 0;
-  // The branch the Review actually reads (its worktree), else the first branch label: the spot-check card's target.
-  const tipBranch = worktreeNameOfCwd(cwd) || branch;
-  const out = { families, source, branch, tipBranch, writerModels, writerModelsKnown, tips };
+  // tipBranch (above) = the branch the Review actually reads: the spot-check card's target (never a verdict input).
+  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 
@@ -926,18 +1022,30 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
 
 /**
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
- * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>}} [opts]
+ * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
+ * free lines in the hint.
+ * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string}} [opts]
  */
-export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "", details = {} } = {}) {
+export function formatReviewWaits({ writer, waitingOn = [], resets = {}, pinned = "", details = {}, crossReason = "" } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
-  const rule = `the same family can't review its own work (writer=${w}; profiles.mjs Review rule)`;
+  // idea-2217: same-family Claude review is allowed only once gemini and opencode are both capped (claude-cross / self).
+  const rule = `the same family reviews its own work only when every other review family is capped (writer=${w}; profiles.mjs Review rule)`;
+  // rn-3a89ae2c810d M1: the looked-up writer records disagree (claudeCrossVerdict ambiguous-scope).
+  const ambiguous = String(crossReason ?? "").startsWith("ambiguous-scope");
   if (pinned) {
-    return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. Unpin, or pin another family.`;
+    const freeHint = /free=([a-z+]+)/.exec(String(crossReason ?? ""))?.[1];
+    const tail = freeHint
+      ? `pin a Claude line no writer used (${freeHint.split("+").join(" or ")}), or unpin`
+      : ambiguous
+        ? `Claude self-review refused: ${crossReason}`
+        : "Unpin, or pin another family";
+    return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`;
   }
   const parts = waitingOn.length
     ? waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`)
     : ["no other review family in the Review chain"];
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
   const hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
-  return `review waits: ${parts.join(", ")}; ${rule}. No same-family substitute; ${hint}.`;
+  const why = ambiguous ? ` Claude self-review refused: ${crossReason}.` : "";
+  return `review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`;
 }

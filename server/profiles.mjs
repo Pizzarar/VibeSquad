@@ -69,7 +69,7 @@ export const LEAD_NOTE_BODY = [
   "Never read sweeps, long logs or raw worker output yourself. Send them to a Pre-check worker and read only the result.",
   "Routing: spawn by role name (`vs profiles`); stakes picks the model and effort from the tier ladder, provider/model only to override. Code → Implement. Work orders and specs → Planner. Read-only checks, lookups and censuses → Pre-check. Art work → Art Painter + Art Director duet (spawning one starts the other). Pick by best result per unit: first-try review PASS, then fix-after-merge, then fit for the job; $ only breaks ties. Normal-mode UI phases (src/Boring*.tsx, src/boring*.ts, src/boring.css, src/Timeline.tsx, src/PermissionCard.tsx, src/BoringContextPanel.tsx) also go to UX Review at phase end, and are not done while it has a critical or major finding open.",
   "Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
-  "Review: spawn Review on a different provider family than the writer. Claude work → Review (Gemini; if Gemini is capped the review waits for the reset, since the server refuses same-family review). Gemini work → Review with provider=claude. DeepSeek work → Review (Gemini); if capped, Pre-check with provider=claude, then Review with provider=claude only on a FAIL or doubt.",
+  "Review: spawn Review on a different provider family than the writer. Claude work → Review (Gemini; if Gemini is capped the review waits for the reset, unless opencode is capped too: then the server runs it on Claude, a Claude model no writer used first, else the same model as a binding self-review). Gemini work → Review with provider=claude. DeepSeek work → Review (Gemini); if capped, Pre-check with provider=claude, then Review with provider=claude only on a FAIL or doubt.",
   "Durable lane state & failover: keep `docs/lanes/<lane>/SPEC.md` and `TASKS.json` current (`vs spec @<lane>`, `vs task @<lane> list|add|done`), record root-cause lessons via `vs lesson add`, and check/set provider quota caps with `vs cap list|set|clear` (automatic failover walks each role's provider chain, see `vs profiles`).",
   PRIOR_ART_CHECK_RULE,
   SPIN_UP_BUDDY_RULE,
@@ -129,18 +129,18 @@ const NOTE_BODIES = {
   "Brainstorm - Gemini": `${BRAINSTORM_NOTE_BODY}\nBrainstorm on Gemini: the failover when Claude is capped, or picked with provider=antigravity-cli. Judge it like any role: first-try results, then fix-after-merge, then fit; $ only breaks ties.`,
   "Spec - Opus": [
     'Writes specs for new systems and final revisions after review: behavior, invariants, edge cases. Writes draft spec files in its own folder only; the lead files them. Never edits source. Every open design question goes in an "Owner decisions" section with options and a recommendation; never decide one yourself.',
-    "Review: Tier A by Review (Gemini); if Gemini is capped, the spec waits. Small first drafts may come from a Planner on Gemini instead; Review with provider=claude reviews those.",
+    "Review: Tier A by Review (Gemini); if Gemini is capped, the spec waits, unless opencode is capped too: then the server runs it on Claude (Claude-cross, else a binding self-review). Small first drafts may come from a Planner on Gemini instead; Review with provider=claude reviews those.",
   ].join("\n"),
   "Planner - Sonnet":
     "Turns one block into a work order that an Implement worker can execute exactly. Read the spec and the code, quote the current line for every step (file:line), list the files exhaustively, and give exact verification commands with expected results. Write only the work-order file at the path the lead gives. Never edit source or decide design: if the order needs a design call, stop and report it. Keep it under ~150 lines. Skip blocks of one file or less (those go straight to Implement at stakes=mechanical). If the repo has a work-order template, use it.",
   "Implement - Sonnet": [
     "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.",
-    "Review: Review on a different provider family than the writer (Gemini for Claude work, provider=claude for Gemini work). If that reviewer is capped, the block waits (the same family can't review its own work).",
-    "Claude-cross: while Gemini and opencode are both capped, the server may run Review on a Claude model no Claude writer used (Opus for Sonnet work, Sonnet for Opus work; mixed or unknown writer models still wait), logs it and queues a Gemini spot-check.",
+    "Review: Review on a different provider family than the writer (Gemini for Claude work, provider=claude for Gemini work). If that reviewer is capped, the block waits, unless every other review family is capped too (Claude-cross, below).",
+    "Claude-cross: while Gemini and opencode are both capped, the server runs Review on Claude instead of waiting: a Claude model no Claude writer used first (Opus for Sonnet work, Sonnet for Opus work, Haiku for Opus+Sonnet work below Tier A), else the same model as a self-review (every model wrote, the writer models are unknown, or Tier A work by Opus+Sonnet, which Opus reviews: Tier A never goes to Haiku). It is binding, logged (mode=self for a same-model review) and queues a Gemini spot-check.",
   ].join("\n"),
   "Implement - Opus": [
     "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.",
-    "Review: Review (Gemini) only. If Gemini is capped, the block waits; there is no fallback reviewer.",
+    "Review: Review (Gemini) only. If Gemini is capped, the block waits, unless opencode is capped too: then the server runs it on Claude (Claude-cross, else a binding self-review).",
   ].join("\n"),
   "Work Order - DSP": [
     "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.",
@@ -159,7 +159,7 @@ const NOTE_BODIES = {
     "2. DeepSeek work when Gemini is capped AND the claude Pre-check failed or doubted.",
     "3. Tier B Opus work when Gemini is capped.",
     "",
-    "Never reviews Sonnet-written work or its own. Read-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.",
+    "Never reviews Sonnet-written work or its own, unless the server ran this Review as a Claude self-review (Gemini and opencode both capped). Read-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.",
     REVIEW_CONTEXT_BUDGET_NOTE,
     VERDICT_LINE_NOTE,
     CAUSE_GATE_NOTE,
