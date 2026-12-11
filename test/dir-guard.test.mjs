@@ -1,7 +1,7 @@
 // idea-2040 C: the warn-once, never-block guard for dirs created outside the managed roots (runner/dir-guard.mjs).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -36,6 +36,20 @@ test("allowed: managed roots, tmpdir vs-*, inside a checkout; loose and tmp dirs
     assert.equal(isManagedDir(p, { env }), true, p);
   }
   for (const p of [join(tmp, "scratch"), join(home, "clone2"), join(root, "loose")]) assert.equal(isManagedDir(p, { env }), false, p);
+});
+
+test("R19 test temp: ~/.cache/vs-test-tmp is allowed, and so is a $TMPDIR that resolves under it", () => {
+  const testTmp = join(home, ".cache", "vs-test-tmp");
+  for (const p of [testTmp, join(testTmp, "unit", "d")]) assert.equal(isManagedDir(p, { env }), true, p);
+  assert.equal(isManagedDir(join(home, ".cache", "sb-foo"), { env }), false);
+  const mine = join(testTmp, "u1");
+  mkdirSync(mine, { recursive: true });
+  const warn = (command, TMPDIR, agent) => dirGuardWarning({ tool_name: "Bash", cwd: repo, tool_input: { command } }, { env: { ...env, TMPDIR, VS_AGENT_ID: agent } });
+  assert.equal(warn('mkdir "$TMPDIR/abc"', mine, "rn-tt1"), null);
+  const link = join(root, "tmplink");
+  symlinkSync(mine, link, "junction");
+  assert.equal(warn('mkdir "$TMPDIR/abc"', link, "rn-tt2"), null, "a symlinked TMPDIR resolving under the test temp root");
+  assert.match(warn('mkdir "$TMPDIR/abc"', tmp, "rn-tt3"), /vs dir-guard/, "any other TMPDIR still warns");
 });
 
 test("warns once per agent, and only about unmanaged dirs", () => {

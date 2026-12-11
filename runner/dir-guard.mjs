@@ -1,9 +1,10 @@
 // idea-2040 C warn-guard (docs/PLAN_INBOX_1211A.md): when a worker's Bash/PowerShell call is about to create a dir outside
 // the managed roots (mkdir, git clone, cp -r targets), the PreToolUse hook (runner/drain-hook.mjs, workers only) adds ONE
 // warning per agent to the context. It never blocks, and anything it cannot resolve (a dynamic path) is ignored.
-// Allowed: the managed worktree / scratch / cache roots, the VS temp area (os.tmpdir()/vs-*), and inside a git checkout
-// that is not under the temp dir (project work, not scratch). A target that already exists creates nothing.
-import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+// Allowed: the managed worktree / scratch / cache roots, the test temp root ~/.cache/vs-test-tmp (and a $TMPDIR that resolves
+// under it; team rule R19), the VS temp area (os.tmpdir()/vs-*), and inside a git checkout that is not under the temp dir
+// (project work, not scratch). A target that already exists creates nothing.
+import { mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
@@ -101,10 +102,19 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
   return out;
 }
 
+const real = (p) => { try { return realpathSync(p); } catch { return path.resolve(p); } };
+
+/** R19 test temp: ~/.cache/vs-test-tmp, plus $TMPDIR when it resolves (symlinks followed) under it. */
+function testTempRoots(env) {
+  const root = path.join(path.resolve(env.HOME || os.homedir()), '.cache', 'vs-test-tmp');
+  const tmp = env.TMPDIR ? path.resolve(msysToWin(env.TMPDIR)) : null;
+  return tmp && within(real(tmp), real(root)) ? [root, tmp] : [root];
+}
+
 /** True when a new dir at `target` is in a place scratch or project work belongs. */
 export function isManagedDir(target, { env = process.env } = {}) {
   const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env)];
-  if (roots.some((r) => within(target, r))) return true;
+  if ([...roots, ...testTempRoots(env)].some((r) => within(target, r))) return true;
   const temps = scratchRootsOf(env);
   const temp = temps.find((r) => within(target, r));
   if (temp) return path.relative(temp, target).split(path.sep)[0].startsWith('vs-');
@@ -137,6 +147,6 @@ export function dirGuardWarning(input, { env = process.env } = {}) {
     .find((p) => !isManagedDir(p, { env }));
   if (!bad || !claimWarning(env.VS_AGENT_ID || 'unknown', env)) return null;
   return `vs dir-guard (warning only, the command still runs; shown once): this creates ${bad} outside the managed roots. ` +
-    'Scratch, clones and copies belong under the path `vs scratch create <unit>` prints (team rule R19), where they are swept after the merge. ' +
-    'Never /tmp or loose folders.';
+    'Scratch, clones and copies belong under the path `vs scratch create <unit>` prints (team rule R19), where they are swept after the merge; ' +
+    'test temp (TMPDIR) belongs under ~/.cache/vs-test-tmp. Never /tmp or loose folders.';
 }
