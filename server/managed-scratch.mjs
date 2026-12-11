@@ -372,6 +372,33 @@ export function inferScratchKey({ cwd = process.cwd(), unit, project, worktreeRo
   }
 }
 
+/**
+ * M1: the repo a scratch record names (the sweep reads its default branch). The cwd's repo only when its folder name is the
+ * project; else the one sanctuary repo of that name (discoverSanctuaryRepos().repos); else null (the sweep keeps the dir:
+ * repo-unknown). Never the VibeSquad checkout by default, and never a repo of another project.
+ */
+export function scratchRepoRootFor({ project, cwdRepoRoot = null, sanctuaryRepos = [] } = {}) {
+  const nameOf = (p) => {
+    try {
+      return scratchNameOf(basename(resolve(String(p))), "project");
+    } catch {
+      return null;
+    }
+  };
+  let want;
+  try {
+    want = scratchNameOf(project, "project");
+  } catch {
+    return null;
+  }
+  if (cwdRepoRoot && nameOf(cwdRepoRoot) === want) return resolve(cwdRepoRoot);
+  const hits = new Map();
+  for (const r of sanctuaryRepos ?? []) {
+    if (r?.repoRoot && nameOf(r.repoRoot) === want) hits.set(keyOf(r.repoRoot), resolve(r.repoRoot));
+  }
+  return hits.size === 1 ? [...hits.values()][0] : null;
+}
+
 // ── size ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Bytes under `abs` (never following links), capped by entries and time: { bytes, capped }. */

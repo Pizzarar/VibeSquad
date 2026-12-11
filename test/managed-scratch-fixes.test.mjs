@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { scratchDirt } from "../server/managed-scratch.mjs";
+import { scratchDirt, scratchRepoRootFor } from "../server/managed-scratch.mjs";
 
 const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 }).trim();
 
@@ -177,3 +177,21 @@ test("H4 record: onBranchChange update moves the record to the branch in use and
     const res = sweepScratch({ root, now: NOW + 60_000, freshGraceMs: 3600_000, liveCwds: [], worktreeRoot: join(tmp, "none") });
     assert.equal(res.results[0].reason, "fresh", "the move restarts the fresh grace");
   }));
+
+test("M1 scratchRepoRootFor: the cwd repo only when named for the project, else the one sanctuary repo of that name, else null", () => {
+  const proj = (p) => ({ repoRoot: p, name: p.split("/").pop() });
+  // cwd repo named for the project: used
+  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: "/r/Game", sanctuaryRepos: [proj("/x/Game")] }), "/r/Game");
+  // --project names another project than the cwd repo: never the cwd repo; the sanctuary repo of that name
+  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: "/r/VibeSquad", sanctuaryRepos: [proj("/r/VibeSquad"), proj("/p/Game")] }), "/p/Game");
+  // cwd not a repo, no sanctuary repo of that name: null (kept), not VibeSquad's own checkout
+  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: null, sanctuaryRepos: [proj("/r/VibeSquad")] }), null);
+  // two sanctuary repos share the name: ambiguous, null
+  assert.equal(scratchRepoRootFor({ project: "Game", sanctuaryRepos: [proj("/a/Game"), proj("/b/Game")] }), null);
+  // the same repo listed twice is one hit
+  assert.equal(scratchRepoRootFor({ project: "Game", sanctuaryRepos: [proj("/a/Game"), proj("/a/Game")] }), "/a/Game");
+  // a bad project name: null
+  assert.equal(scratchRepoRootFor({ project: "../x", cwdRepoRoot: "/r/x" }), null);
+  // case differs: not the same project
+  assert.equal(scratchRepoRootFor({ project: "game", cwdRepoRoot: "/r/Game" }), null);
+});

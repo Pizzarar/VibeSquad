@@ -77,6 +77,7 @@ import {
 } from "../server/lane-spec.mjs";
 import {
   createManagedWorktree,
+  discoverSanctuaryRepos,
   resolveWorktreeBase,
   sweepAllRepos,
   throttledLiveCwds,
@@ -103,6 +104,7 @@ import {
   readScratchRecords,
   recordScratch,
   resolveManagedScratchRoot,
+  scratchRepoRootFor,
   sweepRemoteScratchPhase,
   sweepScratch,
 } from "../server/managed-scratch.mjs";
@@ -3869,18 +3871,22 @@ async function commandScratch(flags) {
   if (sub === "create") {
     const cwd = process.cwd();
     const cwdIsRepo = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8" }).status === 0;
-    const repoRoot = cwdIsRepo ? resolveMainCheckout(cwd) : resolveMainCheckout(path.resolve(import.meta.dirname, ".."));
+    // M1: the project comes from --project, else the cwd's repo, else the managed worktree the cwd is in (never VibeSquad's
+    // own checkout); the recorded repo is the one named for that project (scratchRepoRootFor), or null (kept).
+    const cwdRepoRoot = cwdIsRepo ? resolveMainCheckout(cwd) : null;
     const fromCwd = inferScratchKey({ cwd, worktreeRoot: resolveManagedWorktreeRoot() });
     const unit = flags._[1] ?? fromCwd?.unit;
     if (!unit) throw new Error("usage: vs scratch create <unit> [--host <h>] [--branch <b>] [--project <p>] [--json] (no unit given and the cwd is not in a managed worktree)");
-    const key = inferScratchKey({ cwd, unit: String(unit), project: flags.project ? String(flags.project) : undefined, mainCheckout: repoRoot });
+    const key = inferScratchKey({ cwd, unit: String(unit), project: flags.project ? String(flags.project) : undefined, mainCheckout: cwdRepoRoot, worktreeRoot: resolveManagedWorktreeRoot() });
     if (!key) throw new Error("vs scratch create: could not work out the project; pass --project <p>");
+    const repoRoot = scratchRepoRootForCli(key.project, cwdRepoRoot);
     let branch = flags.branch ? String(flags.branch).trim() : "";
     if (!branch && fromCwd && fromCwd.unit === key.unit) {
       const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
       if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") branch = b.stdout.trim();
     }
     const base = { root, project: key.project, unit: key.unit, branch: branch || key.unit, repoRoot, agentId: process.env.VS_AGENT_ID || null };
+    if (!repoRoot) process.stderr.write(`Warning: no repo named ${key.project} found (cwd or worktree sanctuary); the scratch is recorded without one and the sweep keeps it.\n`);
     const res = isLocal ? createLocalScratch(base) : await createRemoteScratch({ ...base, host });
     process.stdout.write(flags.json ? JSON.stringify(res, null, 2) + "\n" : res.path + "\n");
     return 0;
@@ -3898,15 +3904,24 @@ async function commandScratch(flags) {
  * forge so the merged-unit sweep can judge it. No key: the legacy agent-id dir. A record that cannot be written only warns
  * (the dir stays unregistered, which the sweep never removes).
  */
+/** M1: the repo a scratch record names: the cwd's repo only when named for the project, else the sanctuary repo of that name, else null. */
+function scratchRepoRootForCli(project, cwdRepoRoot) {
+  let sanctuaryRepos = [];
+  try {
+    sanctuaryRepos = discoverSanctuaryRepos(resolveManagedWorktreeRoot()).repos;
+  } catch {}
+  return scratchRepoRootFor({ project, cwdRepoRoot, sanctuaryRepos });
+}
+
 function remoteScratchKey(opts) {
   if (!opts.scratch || opts.gui || opts.status) return null;
   const cwd = process.cwd();
   const cwdIsRepo = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8" }).status === 0;
-  const repoRoot = cwdIsRepo ? resolveMainCheckout(cwd) : null;
+  const cwdRepoRoot = cwdIsRepo ? resolveMainCheckout(cwd) : null;
   const fromCwd = inferScratchKey({ cwd, worktreeRoot: resolveManagedWorktreeRoot() });
   let key = null;
   try {
-    key = opts.scratchUnit ? inferScratchKey({ cwd, unit: opts.scratchUnit, project: opts.scratchProject, mainCheckout: repoRoot, worktreeRoot: resolveManagedWorktreeRoot() }) : fromCwd && opts.scratchProject ? { ...fromCwd, project: opts.scratchProject } : fromCwd;
+    key = opts.scratchUnit ? inferScratchKey({ cwd, unit: opts.scratchUnit, project: opts.scratchProject, mainCheckout: cwdRepoRoot, worktreeRoot: resolveManagedWorktreeRoot() }) : fromCwd && opts.scratchProject ? { ...fromCwd, project: opts.scratchProject } : fromCwd;
   } catch (e) {
     throw new Error(`vs remote --scratch: ${e.message}`);
   }
@@ -3914,6 +3929,7 @@ function remoteScratchKey(opts) {
     if (opts.scratchUnit) throw new Error("vs remote --scratch --unit: could not work out the project; pass --project <p>");
     return null;
   }
+  const repoRoot = scratchRepoRootForCli(key.project, cwdRepoRoot);
   let branch = key.unit;
   let branchKnown = false; // read from the unit's own worktree, not the unit-name fallback
   if (fromCwd && fromCwd.unit === key.unit && cwdIsRepo) {
