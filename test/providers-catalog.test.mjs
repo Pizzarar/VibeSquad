@@ -1816,7 +1816,7 @@ test('usa-15 / usa-19: runUsageReview routes deduped bullets to the perfection i
 
   const cards = readInboxCards(home).filter((c) => c.laneId === 'perfection');
   assert.equal(cards.length, 3, 'seed + 2 routed');
-  assert.equal(cards.filter((c) => c.text === 'Route implementation to Gemini').length, 1, 'seed not duplicated');
+  assert.equal(cards.filter((c) => c.text.split('\n')[0] === 'Route implementation to Gemini').length, 1, 'seed not duplicated');
   assert.ok(cards.some((c) => c.text === 'Cache tool results to cut re-fetching' && c.source === 'usage-review:opus'));
   assert.ok(cards.some((c) => c.text === 'Reduce review rounds by pre-checking the plan' && c.source === 'usage-review:gemini'));
   assert.equal(readInboxCards(home).filter((c) => c.laneId === 'bug-chaser').length, 0, 'nothing routed to bug-chaser');
@@ -4024,4 +4024,125 @@ test('usa-76: runUsageReview persists kpisSinceLast on review records (null on f
     fixAfterMergeRate: 1,
     unitsMerged: 1,
   });
+});
+
+// ---------------------------------------------------------------- idea-1884: dedupe usage-review bullets against any lane
+
+const HAIKU_1588 = '`[engine-bug] Review/Check-Haiku spawns end error_during_execution; Check-Haiku isn\'t an active profile -> profile resolver/spawn -> fewer dead runs -> 10 recent errors, 4 Check-Haiku`';
+const HAIKU_1844 = '`[engine-bug] Check - Haiku spawns fail with error_during_execution; drop the stale profile from routing -> profile "Check - Haiku" -> no wasted spawns -> 4 of last 10 agent errors; not in Active profiles`';
+const HAIKU_1882 = '`[engine-bug] trace why "Check - Haiku" still spawns when it is not in Active profiles; stop it or remap it -> profile resolver / provider-failover.mjs -> no orphan-profile runs -> 4/10 recent agent errors are Check - Haiku`';
+const root1884 = path.resolve(import.meta.dirname, '..');
+const reply1884 = (bullets) => async () => (bullets.length
+  ? { ok: true, text: ['Grade: KPIs steady.', ...bullets.map((b) => `- ${b}`)].join('\n'), ms: 1 }
+  : { ok: false, error: 'quota', ms: 1 });
+// `day` = days from now, so a later review is a new sighting of a card seeded today.
+const run1884 = (home, { opus = [], gemini = [], day = 0 }) => runUsageReview({
+  home, trigger: 'manual', usage: { totals: { turns: 2 } }, runOpus: reply1884(opus), runGemini: reply1884(gemini),
+  now: () => Date.now() + day * 86_400_000,
+});
+const review1884 = (home, ...opus) => run1884(home, { opus });
+const seed1884 = (home, text, laneId = 'bug-chaser') =>
+  addInboxCards({ ideas: [text], laneId, teamId: 'vibesquad', source: 'seed', baseHome: home }, root1884).added[0].id;
+
+test('idea-1884: the three Check-Haiku wordings file once and count the repeats on that card', async () => {
+  const home = tmp();
+  const first = await review1884(home, HAIKU_1588);
+  assert.equal(first.sentCardIds.length, 1);
+  const [id] = first.sentCardIds;
+  assert.equal(readInboxCards(home)[0].laneId, 'bug-chaser', 'a backtick-wrapped [engine-bug] tag still routes to the bug lane');
+  const prev = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = home;
+  try {
+    assert.deepEqual((await run1884(home, { opus: [HAIKU_1844], day: 1 })).sentCardIds, []);
+    assert.deepEqual((await run1884(home, { opus: [HAIKU_1882], day: 2 })).sentCardIds, []);
+  } finally {
+    prev === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prev);
+  }
+  const cards = readInboxCards(home);
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].summaryNote, /^re-seen by usage review x2, last \d{4}-\d\d-\d\d \(usage-review:opus\)$/);
+  const log = fs.readFileSync(path.join(home, 'logs', 'vibesquad--perfection.jsonl'), 'utf8');
+  assert.equal(log.split(`usage-review-dedupe: matched=${id} lane=bug-chaser`).length - 1, 2);
+});
+
+test('idea-1884: an unrelated engine bug still files', async () => {
+  const home = tmp();
+  seed1884(home, HAIKU_1588);
+  const rec = await review1884(home, '`[engine-bug] wake auto-drained leads after a restart -> restart-request drain/restart-done handler -> drained leads resume -> 3 idle leads after restart`');
+  assert.equal(rec.sentCardIds.length, 1);
+});
+
+test('idea-1884: an archived match does not block a refile', async () => {
+  const home = tmp();
+  const id = seed1884(home, HAIKU_1844);
+  triageInboxCards({ action: 'archive', cardId: id, baseHome: home }, root1884);
+  assert.equal((await review1884(home, HAIKU_1882)).sentCardIds.length, 1);
+});
+
+test('idea-1884: a card bounced to another lane and handed off still dedupes', async () => {
+  const home = tmp();
+  const id = seed1884(home, HAIKU_1882, 'perfection');
+  triageInboxCards({ action: 'bounce', cardId: id, laneId: 'bug-chaser', teamId: 'vibesquad', baseHome: home }, root1884);
+  triageInboxCards({ action: 'update', cardId: id, patch: { status: 'handed-off' }, baseHome: home }, root1884);
+  const untagged = HAIKU_1844.replace('[engine-bug] ', ''); // routes to perfection, matches the bounced card
+  assert.deepEqual((await review1884(home, untagged)).sentCardIds, []);
+  assert.match(readInboxCards(home)[0].text, /\+ re-seen by usage review /);
+});
+
+const ORPHAN_1889 = '[engine-bug] block/remap orphan "Implement" profile not in Active profiles -> profile resolver -> eliminate error_during_execution -> 6/10 recent errors (10/10 with Check - Haiku)';
+const reseen1884 = (card) => card.text.split('\n').filter((l) => l.startsWith('+ re-seen by usage review '));
+
+test('idea-1884: a different finding folded into a card keeps its wording in that card\'s text', async () => {
+  const home = tmp();
+  seed1884(home, HAIKU_1588);
+  assert.deepEqual((await review1884(home, ORPHAN_1889)).sentCardIds, []);
+  const [card] = readInboxCards(home);
+  assert.match(reseen1884(card)[0], /^\+ re-seen by usage review \d{4}-\d\d-\d\d \(usage-review:opus\): \[engine-bug\] block\/remap orphan "Implement" profile/);
+  assert.match(card.summaryNote, /x1,/);
+});
+
+test('idea-1884: two differently worded matches in one run both keep their wording, as one sighting', async () => {
+  const home = tmp();
+  seed1884(home, HAIKU_1588);
+  await run1884(home, { opus: [ORPHAN_1889], gemini: [HAIKU_1844] });
+  const [card] = readInboxCards(home);
+  assert.equal(reseen1884(card).length, 2);
+  assert.match(card.summaryNote, /x1,/);
+});
+
+test('idea-1884: a same-day rerun neither bumps the count nor appends again; a later day does', async () => {
+  const home = tmp();
+  seed1884(home, HAIKU_1588);
+  await review1884(home, HAIKU_1882);
+  await review1884(home, HAIKU_1844);
+  let [card] = readInboxCards(home);
+  assert.equal(reseen1884(card).length, 1);
+  assert.match(card.summaryNote, /x1,/);
+  await run1884(home, { opus: [HAIKU_1882], day: 1 });
+  [card] = readInboxCards(home);
+  assert.equal(reseen1884(card).length, 2);
+  assert.match(card.summaryNote, /x2,/);
+});
+
+test('idea-1884: Opus and Gemini reporting one finding file one card with no repeat', async () => {
+  const home = tmp();
+  const rec = await run1884(home, { opus: [HAIKU_1882], gemini: [HAIKU_1882] });
+  assert.equal(rec.sentCardIds.length, 1);
+  const [card] = readInboxCards(home);
+  assert.equal(card.summaryNote, null);
+  assert.equal(reseen1884(card).length, 0);
+});
+
+test('idea-1884: a backtick-wrapped non-engine tag still routes to perfection', async () => {
+  const home = tmp();
+  await review1884(home, '`[cap] raise the Sonnet seat cap -> routing -> fewer queued units -> 5 queued today`');
+  assert.equal(readInboxCards(home)[0].laneId, 'perfection');
+});
+
+test('idea-1884: a handed-off card blocks a refile for 14 days only', async () => {
+  const home = tmp();
+  const id = seed1884(home, HAIKU_1882);
+  triageInboxCards({ action: 'update', cardId: id, patch: { status: 'handed-off' }, baseHome: home }, root1884);
+  assert.deepEqual((await run1884(home, { opus: [HAIKU_1844], day: 13 })).sentCardIds, []);
+  assert.equal((await run1884(home, { opus: [HAIKU_1844], day: 15 })).sentCardIds.length, 1, 'the day-13 repeat did not restart the window');
 });

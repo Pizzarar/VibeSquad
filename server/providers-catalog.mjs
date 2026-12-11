@@ -22,7 +22,7 @@ import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./prof
 import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
-import { addInboxCardsAsync, readInboxCards, significantTokenOverlap } from "./inbox.mjs";
+import { addInboxCardsAsync, readInboxCards, significantTokenOverlap, triageInboxCardsAsync } from "./inbox.mjs";
 import { BUG_LANE_FALLBACK_IDS } from "./lane-pure.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
@@ -3617,7 +3617,7 @@ const REVIEW_BULLET_LEAD_RE = /^(?:[-*•+]\s+|\d+[.)]\s+)+/;
 const REVIEW_GRADE_RE = /^grade\b|previous review|no prior review/i;
 // idea-320: the prompt asks for `[target] change -> where -> expected effect -> evidence`. `[engine-bug]` routes to the
 // @bug lane (`bug-chaser`); every other target (or no tag) routes to perfection (Workflows).
-const REVIEW_TARGET_RE = /^\s*\[([a-z][a-z-]*)\]\s*/i;
+const REVIEW_TARGET_RE = /^[\s`*]*\[([a-z][a-z-]*)\]\s*/i; // reviewers often wrap the whole bullet in backticks
 /** Lane a review bullet routes to based on its `[target]` tag. */
 function reviewBulletLane(bullet) {
   const m = String(bullet ?? "").match(REVIEW_TARGET_RE);
@@ -3660,13 +3660,83 @@ export function parseReviewBullets(text, { max = 5, maxLen = 2000 } = {}) {
   return out;
 }
 
-/** True when `text` is a near-duplicate of any `seen` text (>=3 shared significant tokens AND Jaccard >= 0.5), so distinct bugs sharing a couple of words are not merged. */
-function overlapsSeen(text, seen) {
-  for (const other of seen) {
-    const { shared, jaccard } = significantTokenOverlap(text, other);
-    if (shared >= 3 && jaccard >= 0.5) return true;
+/** Near-duplicate within the bullet's own lane: distinct bugs sharing a couple of words are not merged. */
+const isNearDuplicate = ({ shared, jaccard }) => shared >= 3 && jaccard >= 0.5;
+/** idea-1884: the same finding reworded, matched across lanes. Tuned on the real re-filed Check-Haiku cards
+ * (idea-1588/1844/1882: shared 7-19, Jaccard 0.28-0.73); the template words alone stay far below both. */
+const isSameFinding = ({ shared, jaccard }) => shared >= 7 && jaccard >= 0.27;
+/** A line recordReviewRepeat appended to a card (a triage merge may have bulleted it). */
+const REVIEW_RESEEN_LINE_RE = /^(?:- )?\+ re-seen by usage review \d{4}-\d\d-\d\d \([^)]*\): /;
+/** A handed-off card stops blocking a refile after this long: the bug has come back. */
+const REVIEW_HANDED_OFF_BLOCK_MS = 14 * 24 * 60 * 60 * 1000;
+const handedOffSince = (c) => c.handedOffAt || c.deliveredAt || c.updatedAt;
+/**
+ * A card's whole text plus each of its lines, so a merged multi-bullet card does not dilute the overlap. Appended
+ * re-seen lines are left out, so a card never drifts toward the findings folded into it.
+ */
+const cardTexts = (c) => {
+  const lines = String(c.text || "").split("\n").filter((l) => !REVIEW_RESEEN_LINE_RE.test(l));
+  return [`${c.title || ""} ${lines.join(" ")}`.trim(), ...lines].filter(Boolean);
+};
+const matchesAny = (bullet, texts, rule) => texts.some((t) => rule(significantTokenOverlap(bullet, t)));
+
+/**
+ * The existing card a bullet repeats, or null. Any non-archived, non-rejected card of the Squad (any lane: parked,
+ * accepted, bounced, recently handed off) matches on isSameFinding; open cards in the target lane also on
+ * isNearDuplicate. Alpha-tester cards never match: their text is shown back to the tester.
+ */
+function findReviewMatch(bullet, targetLane, cards, nowMs) {
+  const live = cards.filter((c) => c && c.status !== "archived" && c.status !== "rejected" && !c.testerDeviceId
+    && !(c.status === "handed-off" && nowMs - Date.parse(handedOffSince(c)) >= REVIEW_HANDED_OFF_BLOCK_MS)
+    && String(c.teamId || "vibesquad").toLowerCase() === "vibesquad");
+  const inTarget = (c) => {
+    const lane = String(c.laneId || "").toLowerCase();
+    return targetLane === "bug-chaser" ? isBugLaneId(lane) : lane === targetLane;
+  };
+  return live.find((c) => isOpenCard(c) && inTarget(c) && matchesAny(bullet, cardTexts(c), isNearDuplicate))
+    ?? live.find((c) => matchesAny(bullet, cardTexts(c), isSameFinding))
+    ?? null;
+}
+
+const REVIEW_RESEEN_RE = /\n?re-seen by usage review x(\d+), last [^\n]*/;
+
+/**
+ * Keep the repeated bullet's wording on the matched card (text, so the owning lane sees it), count the sighting and
+ * emit the `usage-review-dedupe` metric (best-effort). A sighting is one review date + source: a same-day rerun adds
+ * nothing. `sameRun` = this run already filed or counted the card, so only a differently worded bullet is appended.
+ */
+async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun }) {
+  try {
+    const current = readInboxCards(dir).find((c) => c.id === card.id);
+    if (!current) return;
+    const date = new Date(nowMs).toISOString().slice(0, 10);
+    const text = String(current.text || "");
+    const clipped = clip(bullet);
+    const known = text.split("\n").map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
+    const sighted = !sameRun && (text.includes(`re-seen by usage review ${date} (${source}): `)
+      || (current.source === source && String(current.createdAt).slice(0, 10) === date));
+    if (!sighted && !(sameRun && matchesAny(clipped, known, isNearDuplicate))) {
+      const patch = { text: `${text}\n+ re-seen by usage review ${date} (${source}): ${clipped}` };
+      if (!sameRun) {
+        const note = String(current.summaryNote || "");
+        const count = Number(note.match(REVIEW_RESEEN_RE)?.[1] ?? 0) + 1;
+        const line = `re-seen by usage review x${count}, last ${date} (${source})`;
+        const kept = note.replace(REVIEW_RESEEN_RE, "").trim();
+        patch.summaryNote = kept ? `${kept}\n${line}` : line;
+      }
+      // This write bumps updatedAt: pin the hand-off time first so the 14-day window does not restart.
+      if (current.status === "handed-off") patch.handedOffAt = handedOffSince(current);
+      await triageInboxCardsAsync({ action: "update", cardId: card.id, patch, baseHome: dir });
+    }
+    const metric = `usage-review-dedupe: matched=${card.id} lane=${card.laneId}`;
+    console.log(metric);
+    if (resolve(dir) === resolve(vibesquadHome())) {
+      const { appendVsLogEntry } = await import("./brainstorm.mjs");
+      appendVsLogEntry({ teamId: "vibesquad", laneId: "perfection", agent: "vibesquad-server", type: "metric", text: metric });
+    }
+  } catch (e) {
+    console.error(`usage-review: failed to record a repeat on ${card.id}: ${e?.message ?? e}`);
   }
-  return false;
 }
 
 /** True when an inbox card is open (status "parked" or "accepted", or legacy unset status). */
@@ -3675,42 +3745,27 @@ const isOpenCard = (c) => Boolean(c) && (!c.status || c.status === "parked" || c
 const isBugLaneId = (laneId) => BUG_LANE_FALLBACK_IDS.includes(String(laneId || "").toLowerCase());
 
 /**
- * Best-effort: parse the review's actionable bullets and enqueue them into the target lane's inbox, deduped against that
- * lane's open cards (bug-chaser includes its fallback bug lanes) and across the opus/gemini sets. Returns the enqueued card ids (never throws).
+ * Best-effort: parse the review's actionable bullets and enqueue them into the target lane's inbox. A bullet that repeats
+ * an existing card (findReviewMatch), including one filed earlier in this run, is recorded on that card instead.
+ * Returns the enqueued card ids (never throws).
  */
-async function routeReviewToInbox(opusResult, geminiResult, dir) {
+async function routeReviewToInbox(opusResult, geminiResult, dir, nowMs) {
   const sent = [];
   if (!dir || isForbiddenRealHome(dir)) return sent;
-  // idea-320 fix1: seed `seen` per target lane so a recurring [engine-bug] bullet already open in bug-chaser does not re-card.
-  const seen = new Map(); // target laneId ("bug-chaser" | "perfection") -> seen texts
-  const seenFor = (laneId) => {
-    let list = seen.get(laneId);
-    if (!list) { list = []; seen.set(laneId, list); }
-    return list;
-  };
-  for (const c of readInboxCards(dir)) {
-    if (!isOpenCard(c)) continue;
-    const laneId = String(c.laneId || "").toLowerCase();
-    const target = laneId === "perfection" ? "perfection" : isBugLaneId(laneId) ? "bug-chaser" : null;
-    if (!target) continue;
-    const text = `${c.title || ""} ${c.text || ""}`.trim();
-    if (text) seenFor(target).push(text);
-  }
+  const thisRun = new Set(); // card ids filed or counted by this run: both models reporting a finding is one sighting
   const process = async (result, source) => {
     if (!result?.ok || typeof result.text !== "string") return;
-    const byLane = new Map(); // laneId -> bullets (idea-320: [engine-bug] -> bug-chaser, else perfection)
     for (const bullet of parseReviewBullets(result.text)) {
       const laneId = reviewBulletLane(bullet);
-      if (overlapsSeen(bullet, seenFor(laneId))) continue;
-      const list = byLane.get(laneId) ?? [];
-      list.push(bullet);
-      byLane.set(laneId, list);
-      seenFor(laneId).push(bullet);
-    }
-    for (const [laneId, ideas] of byLane) {
+      const match = findReviewMatch(bullet, laneId, readInboxCards(dir), nowMs);
+      if (match) {
+        await recordReviewRepeat(match, { bullet, source, dir, nowMs, sameRun: thisRun.has(match.id) });
+        thisRun.add(match.id);
+        continue;
+      }
       try {
-        const res = await addInboxCardsAsync({ ideas, laneId, teamId: "vibesquad", source, baseHome: dir });
-        for (const c of res.added ?? []) sent.push(c.id);
+        const res = await addInboxCardsAsync({ ideas: [bullet], laneId, teamId: "vibesquad", source, baseHome: dir });
+        for (const c of res.added ?? []) { sent.push(c.id); thisRun.add(c.id); }
       } catch (e) {
         console.error(`usage-review: failed to route ${source} bullets to ${laneId} inbox: ${e?.message ?? e}`);
       }
@@ -3752,7 +3807,7 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         console.log(`usage-review: ${name} ${r?.ok ? "ok" : "failed"} ms=${r?.ms ?? 0} timeoutMs=${timeoutMs} promptChars=${prompt.length}${r?.ok ? "" : ` error=${String(r?.error ?? "").slice(0, 120)}`}`);
       }
       const dir = home || vibesquadHome();
-      const sentCardIds = await routeReviewToInbox(results[0], results[1], dir);
+      const sentCardIds = await routeReviewToInbox(results[0], results[1], dir, now());
       const record = {
         at: new Date(now()).toISOString(),
         trigger,
