@@ -89,8 +89,8 @@ export function mergesBetween(repoRoot, prev, tip, { git = defaultGit } = {}) {
  */
 export const AUTOSWEEP_HEAVY = {
   /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
-  scratchJudge({ scratchRoot, keys, now, git = defaultGit }) {
-    return judgeRemoteScratch({ root: scratchRoot, keys, now, git });
+  scratchJudge({ scratchRoot, keys, liveCwds, now, git = defaultGit }) {
+    return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git });
   },
   /** Sanctuary repos and their default branch: [{ repo: { name, repoRoot }, def: { name, refs } }]. */
   repos({ root, git = defaultGit, discover = discoverSanctuaryRepos }) {
@@ -284,6 +284,13 @@ export function createWorktreeAutoSweep({
     if (res.scratch.error) say(`scratch-autosweep error: ${res.scratch.error}`);
     if (res.scratch.remote?.length) {
       try {
+        // H4: the forge re-judge keeps a unit whose sanctuary worktree holds a live cwd; re-read the roster for it (an
+        // unreadable or empty roster keeps every remote candidate on apply).
+        let fresh = null;
+        try {
+          fresh = await listAgents();
+        } catch {}
+        const remoteLiveCwds = Array.isArray(fresh) && fresh.length ? liveAgentCwds(fresh) : null;
         const remote = await sweepRemoteScratchPhase({
           candidates: res.scratch.remote,
           apply,
@@ -291,7 +298,8 @@ export function createWorktreeAutoSweep({
           lockRoot: root,
           runPs,
           now: now(),
-          judge: (keys) => heavy("scratchJudge", { scratchRoot, keys, now: now() }),
+          liveCwds: remoteLiveCwds,
+          judge: (keys, cwds) => heavy("scratchJudge", { scratchRoot, keys, liveCwds: cwds, now: now() }),
         });
         scratch = scratch.concat(remote.results);
       } catch (e) {

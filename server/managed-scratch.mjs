@@ -149,7 +149,7 @@ function writeJsonAtomic(file, obj) {
  * Record unit -> branch (idempotent). An existing record keeps its createdAt; a different branch for the same unit throws
  * (one unit, one branch). Returns the record.
  */
-export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, repoRoot, path, agentId = null, now = Date.now() }) {
+export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, repoRoot, path, agentId = null, now = Date.now(), onBranchChange = "throw" }) {
   const h = hostKey(host);
   const p = scratchNameOf(project, "project");
   const u = scratchNameOf(unit, "unit");
@@ -161,7 +161,11 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
     prev = JSON.parse(readFileSync(file, "utf8"));
   } catch {}
   const b = String(branch ?? "").trim() || u;
-  if (prev?.branch && prev.branch !== b) throw new Error(`scratch ${p}/${u} on ${h} already records branch ${prev.branch} (asked ${b})`);
+  // idea-2040 fix H4: `vs remote --scratch` from a unit now on another branch moves the record to that branch
+  // (onBranchChange "update"): the dir is then judged by the branch in use, never by the old, merged one. `vs scratch
+  // create` keeps the strict default (throw).
+  const changed = Boolean(prev?.branch && prev.branch !== b);
+  if (changed && onBranchChange !== "update") throw new Error(`scratch ${p}/${u} on ${h} already records branch ${prev.branch} (asked ${b})`);
   const rec = {
     host: h,
     project: p,
@@ -171,6 +175,7 @@ export function recordScratch(root, { host = LOCAL_HOST, project, unit, branch, 
     path: path ?? prev?.path ?? null,
     createdAt: prev?.createdAt ?? new Date(now).toISOString(),
     createdBy: prev?.createdBy ?? agentId ?? null,
+    ...(changed ? { branchSince: new Date(now).toISOString(), previousBranches: [...new Set([...(Array.isArray(prev.previousBranches) ? prev.previousBranches : []), prev.branch])].slice(-10) } : prev?.branchSince ? { branchSince: prev.branchSince, previousBranches: prev.previousBranches ?? [] } : {}),
   };
   if (!prev || JSON.stringify(prev) !== JSON.stringify(rec)) writeJsonAtomic(file, rec);
   return rec;
@@ -553,9 +558,11 @@ export function scratchMergedState(rec, { git = defaultGit, cache = new Map() } 
 
 // ── sweep ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** The record's age anchor: createdAt, or the later branchSince when the unit moved to another branch (fresh grace again). */
 const createdAtMs = (rec) => {
-  const t = Date.parse(String(rec?.createdAt ?? ""));
-  return Number.isFinite(t) ? t : NaN;
+  const ts = [rec?.createdAt, rec?.branchSince].map((x) => Date.parse(String(x ?? ""))).filter((t) => Number.isFinite(t));
+  if (!Number.isFinite(Date.parse(String(rec?.createdAt ?? "")))) return NaN;
+  return Math.max(...ts);
 };
 
 /** Delete leftovers in `<root>/.trash` (each was renamed there only after passing every check). Apply only. */
@@ -631,7 +638,9 @@ export function sweepScratch({
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
   dryRunGoneBranches = null,
+  worktreeRoot = resolveManagedWorktreeRoot(),
 } = {}) {
+  const wtRootAbs = worktreeRoot ? resolve(worktreeRoot) : null;
   const assumeGone = !apply && dryRunGoneBranches instanceof Set ? dryRunGoneBranches : null;
   const rootAbs = resolve(root);
   if (isForbiddenRealHome(rootAbs)) return { root: rootAbs, apply, skipped: "test-real-home", results: [], remote: [], trashPurged: 0 };
@@ -671,6 +680,10 @@ export function sweepScratch({
         Object.assign(r, sizeOf(real));
         if (liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       }
+      // idea-2040 fix H4: the unit is live while a live agent's cwd is in its sanctuary worktree path, whatever branch
+      // that worktree is on now (local and remote records alike).
+      const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
+      if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
       const t = createdAtMs(rec);
       if (!Number.isFinite(t) || now - t < freshGraceMs) return keep("fresh");
       const m = scratchMergedState(rec, { git, cache });
@@ -681,7 +694,12 @@ export function sweepScratch({
       // W1 keeps a unit's worktree until it is merged, clean and free of live/held cwds: while it stands, so does its scratch.
       const wts = m.ctx?.worktrees;
       if (!Array.isArray(wts)) return keep("worktrees-unknown");
-      if (wts.some((w) => w.branch === rec.branch && !assumeGone?.has(w.branch))) return keep("worktree-present");
+      // H4: any worktree on the recorded branch, at the unit's sanctuary path or in a folder named for the unit keeps it,
+      // whatever branch it is on; so does anything left at the sanctuary path that git does not list.
+      const atUnit = (w) => w.branch === rec.branch || basename(String(w.path ?? "")) === rec.unit || (unitWt && keyOf(w.path) === keyOf(unitWt));
+      if (wts.some((w) => atUnit(w) && !(assumeGone && w.branch && assumeGone.has(w.branch)))) return keep("worktree-present");
+      const dryGone = assumeGone && wts.some((w) => unitWt && keyOf(w.path) === keyOf(unitWt) && w.branch && assumeGone.has(w.branch));
+      if (unitWt && !dryGone && existsSync(unitWt)) return keep("worktree-present");
       if (!isLocal) {
         // Pinned/dirty/open-handle and the removal itself are judged on the host (sweepRemoteScratch).
         Object.assign(r, { action: "remote-check", reason: null });
@@ -706,7 +724,7 @@ export function sweepScratch({
           fresh = null;
         }
         if (!Array.isArray(fresh)) return keep("live-cwd-unknown");
-        if (cwdHoldsWorktree(real, fresh)) return keep("live-cwd");
+        if (cwdHoldsWorktree(real, fresh) || (unitWt && cwdHoldsWorktree(unitWt, fresh))) return keep("live-cwd");
       }
       let holders;
       try {
@@ -889,18 +907,29 @@ export async function sweepRemoteScratch({ candidates = [], apply = false, runPs
 
 /**
  * Forge-side re-judgement of remote records named by `keys` ("<host>/<project>/<unit>"), report only: { results, remote }.
- * liveCwds [] is fine here: only remote records pass, and forge cwds never sit inside a remote dir. Plain data in and out.
+ * `liveCwds` (the roster's cwds) is required: a live cwd in the unit's sanctuary worktree keeps its remote dir (H4); null
+ * keeps every key ("live-cwd-unknown"). Plain data in and out.
  */
-export function judgeRemoteScratch({ root = resolveManagedScratchRoot(), keys = [], git = defaultGit, freshGraceMs = FRESH_GRACE_MS, now = Date.now(), heartbeat = null } = {}) {
+export function judgeRemoteScratch({ root = resolveManagedScratchRoot(), keys = [], liveCwds = null, git = defaultGit, freshGraceMs = FRESH_GRACE_MS, now = Date.now(), heartbeat = null, worktreeRoot = resolveManagedWorktreeRoot() } = {}) {
   const want = new Set(keys);
-  const res = sweepScratch({ root, apply: false, liveCwds: [], git, freshGraceMs, now, heartbeat, only: (r) => r.host !== LOCAL_HOST && want.has(`${r.host}/${r.project}/${r.unit}`) });
+  if (!Array.isArray(liveCwds)) {
+    return {
+      results: [...want].map((k) => {
+        const [host, project, unit] = String(k).split("/");
+        return { host, project, unit, action: "kept", reason: "live-cwd-unknown" };
+      }),
+      remote: [],
+    };
+  }
+  const res = sweepScratch({ root, apply: false, liveCwds, git, freshGraceMs, now, heartbeat, worktreeRoot, only: (r) => r.host !== LOCAL_HOST && want.has(`${r.host}/${r.project}/${r.unit}`) });
   return { results: res.results, remote: res.remote };
 }
 
 /**
  * The remote phase after a forge sweep (`vs worktree sweep`, the auto-sweep): `candidates` = sweepScratch().remote.
  * Dry run: one report call per batch, no lock. Apply: takes the sanctuary sweep lock (busy = every candidate kept),
- * re-judges the candidates on forge under it (merged, own commit, no worktree, fresh), then removes on the host. Async.
+ * re-judges the candidates on forge under it (merged, own commit, no worktree, no live cwd in the unit's worktree path,
+ * fresh), then removes on the host. Apply needs `liveCwds` (the roster's cwds): null keeps every candidate. Async.
  */
 export async function sweepRemoteScratchPhase({
   candidates = [],
@@ -913,10 +942,15 @@ export async function sweepRemoteScratchPhase({
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
   judge = null,
+  liveCwds = null,
+  worktreeRoot = resolveManagedWorktreeRoot(),
 } = {}) {
   const remote = (candidates ?? []).filter((c) => c && c.host !== LOCAL_HOST);
   if (!remote.length) return { apply, results: [] };
   if (!apply) return sweepRemoteScratch({ candidates: remote, apply: false, runPs });
+  if (!Array.isArray(liveCwds)) {
+    return { apply, results: remote.map((c) => ({ host: c.host, project: c.project, unit: c.unit, branch: c.branch ?? null, action: "kept", reason: "live-cwd-unknown" })) };
+  }
   let release = null;
   try {
     release = acquire(lockRoot);
@@ -929,7 +963,7 @@ export async function sweepRemoteScratchPhase({
     // `judge(keys)` lets the server run the forge re-check in its worker thread; default in-process (judgeRemoteScratch).
     let again = null;
     try {
-      again = judge ? await judge(keys) : judgeRemoteScratch({ root, keys, git, freshGraceMs, now, heartbeat: release.beat });
+      again = judge ? await judge(keys, liveCwds) : judgeRemoteScratch({ root, keys, liveCwds, git, freshGraceMs, now, heartbeat: release.beat, worktreeRoot });
     } catch {}
     if (!Array.isArray(again?.results) || !Array.isArray(again?.remote)) {
       return { apply, results: remote.map((c) => ({ host: c.host, project: c.project, unit: c.unit, branch: c.branch ?? null, action: "kept", reason: "rejudge-failed" })) };

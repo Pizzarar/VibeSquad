@@ -311,14 +311,14 @@ test("remote phase: apply re-takes the sweep lock (busy keeps all), re-judges on
       ran++;
       return { exitCode: 0, stdout: "" };
     };
-    const busy = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => null, runPs });
+    const busy = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => null, runPs, liveCwds: [] });
     assert.equal(busy.busy, true);
     assert.equal(busy.results[0].reason, "sweep-busy");
     const rel = Object.assign(() => {}, { beat: () => true });
-    const failed = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => rel, runPs, judge: async () => { throw new Error("worker died"); } });
+    const failed = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => rel, runPs, liveCwds: [], judge: async () => { throw new Error("worker died"); } });
     assert.equal(failed.results[0].reason, "rejudge-failed");
     // No record for the candidate any more: the forge re-judge drops it, the host is never asked.
-    const gone = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => rel, runPs });
+    const gone = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => rel, runPs, liveCwds: [] });
     assert.deepEqual(gone.results, []);
     assert.equal(ran, 0);
     const local = await sweepRemoteScratchPhase({ candidates: [{ ...cand, host: "local" }], apply: true, root, runPs });

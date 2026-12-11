@@ -100,6 +100,7 @@ import {
   inferScratchKey,
   listLocalScratch,
   listRemoteScratch,
+  readScratchRecords,
   recordScratch,
   resolveManagedScratchRoot,
   sweepRemoteScratchPhase,
@@ -3525,7 +3526,13 @@ function commandWorktree(flags) {
     return (async () => {
       if (res.scratch?.remote?.length && !res.busy) {
         if (!flags.quiet) process.stderr.write(`scratch: ${res.scratch.remote.length} remote unit dir(s) to check on host\n`);
-        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot });
+        // H4: the apply re-judge needs the roster (a live cwd in the unit's worktree keeps its remote dir); re-read it now.
+        let remoteLiveCwds = null;
+        try {
+          const agents = listRunnerAgentsSync();
+          if (agents.length) remoteLiveCwds = liveAgentCwds(agents);
+        } catch {}
+        const remote = await sweepRemoteScratchPhase({ candidates: res.scratch.remote, apply, root: scratchRoot, liveCwds: remoteLiveCwds });
         res.scratch = { ...res.scratch, remoteResults: remote.results, ...(remote.busy ? { remoteBusy: true } : {}) };
         const s = res.summary?.scratch;
         if (s) {
@@ -3908,15 +3915,22 @@ function remoteScratchKey(opts) {
     return null;
   }
   let branch = key.unit;
+  let branchKnown = false; // read from the unit's own worktree, not the unit-name fallback
   if (fromCwd && fromCwd.unit === key.unit && cwdIsRepo) {
     const b = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8" });
-    if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") branch = b.stdout.trim();
+    if (b.status === 0 && b.stdout.trim() && b.stdout.trim() !== "HEAD") {
+      branch = b.stdout.trim();
+      branchKnown = true;
+    }
   }
   try {
     const host = String(opts.host).trim().toLowerCase();
-    recordScratch(resolveManagedScratchRoot(), { host, project: key.project, unit: key.unit, branch, repoRoot, agentId: process.env.VS_AGENT_ID || null });
+    // H4: a unit now on another branch moves its record to that branch (the sweep judges the branch in use).
+    const prev = readScratchRecords(resolveManagedScratchRoot()).find((r) => !r.error && r.host === host && r.project === key.project && r.unit === key.unit);
+    const rec = recordScratch(resolveManagedScratchRoot(), { host, project: key.project, unit: key.unit, branch: branchKnown || !prev ? branch : prev.branch, repoRoot, agentId: process.env.VS_AGENT_ID || null, onBranchChange: "update" });
+    if (prev && prev.branch !== rec.branch) process.stderr.write(`scratch ${key.project}/${key.unit} on ${host}: record moved from branch ${prev.branch} to ${rec.branch}\n`);
   } catch (e) {
-    process.stderr.write(`Warning: scratch record not written (${e.message}); this dir is never swept automatically.\n`);
+    process.stderr.write(`Warning: scratch record not updated (${e.message}); an earlier record for this unit, if any, still decides when the dir is swept; with none, it is never swept automatically.\n`);
   }
   return key;
 }

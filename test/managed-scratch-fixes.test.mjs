@@ -101,3 +101,79 @@ test("H2 scratchDirt: clones at any depth, detached HEAD commits, stashes, unrea
       "unreadable",
     );
   }));
+
+/** A unit branch with one commit of its own made in a linked worktree at `wt`, merged into master, worktree removed. */
+function mergedUnit(repo, wt, branch) {
+  git(["worktree", "add", "-q", "-b", branch, wt], repo);
+  writeFileSync(join(wt, `${branch}.txt`), `${branch}\n`);
+  git(["add", "."], wt);
+  git(["commit", "-q", "-m", `edit ${branch}`], wt);
+  git(["merge", "-q", "--no-ff", "-m", `Merge branch '${branch}'`, branch], repo);
+  git(["worktree", "remove", "--force", wt], repo);
+}
+const OLD = Date.parse("2026-01-01T00:00:00Z");
+const NOW = OLD + 7 * 24 * 3600_000;
+const byUnit = (res) => Object.fromEntries(res.results.map((r) => [r.unit, r]));
+
+test("H4 sweep: a unit stays live while anything sits at its sanctuary path or a live cwd is in it, whatever the branch", () =>
+  withTmp(async (tmp) => {
+    const { createLocalScratch, judgeRemoteScratch, recordScratch, readScratchRecords, sweepRemoteScratchPhase, sweepScratch } = await import("../server/managed-scratch.mjs");
+    const repo = join(tmp, "repo");
+    const elsewhere = join(tmp, "elsewhere");
+    const wtRoot = join(tmp, "sanctuary");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    for (const u of ["u-moved", "u-cwd", "u-left", "u-done", "u-remote", "u-remote-cwd"]) mergedUnit(repo, join(elsewhere, `${u}-first`), u);
+    // u-moved: its branch merged, then the unit's sanctuary worktree came back on another (unmerged) branch.
+    git(["worktree", "add", "-q", "-b", "u-moved-r2", join(wtRoot, "P", "u-moved")], repo);
+    // u-left: something left at the sanctuary path that git does not list.
+    mkdirSync(join(wtRoot, "P", "u-left"), { recursive: true });
+    for (const u of ["u-moved", "u-cwd", "u-left", "u-done"]) createLocalScratch({ root, project: "P", unit: u, branch: u, repoRoot: repo, now: OLD });
+    for (const u of ["u-remote", "u-remote-cwd"]) recordScratch(root, { host: "mediapp", project: "P", unit: u, branch: u, repoRoot: repo, path: `C:\\vs-scratch\\P\\${u}`, now: OLD });
+    // u-cwd: a live agent's cwd is in the unit's sanctuary path (the worktree is not even there yet).
+    const liveCwds = [join(wtRoot, "P", "u-cwd", "sub"), join(wtRoot, "P", "u-remote-cwd")];
+    const common = { root, now: NOW, freshGraceMs: 3600_000, liveCwds, worktreeRoot: wtRoot, holdersOf: () => [] };
+    const res = byUnit(sweepScratch({ ...common, apply: true }));
+    assert.equal(res["u-moved"].reason, "worktree-present", "a worktree at the unit's path on another branch keeps it");
+    assert.equal(res["u-cwd"].reason, "live-cwd");
+    assert.equal(res["u-left"].reason, "worktree-present");
+    assert.equal(res["u-done"].action, "removed", "control: a done unit is still removed");
+    assert.equal(res["u-remote"].action, "remote-check");
+    assert.equal(res["u-remote-cwd"].reason, "live-cwd", "remote records see the live cwd too");
+    // A refreshed roster that now has a cwd in the unit's sanctuary path keeps it right before removal.
+    createLocalScratch({ root, project: "P", unit: "u-late", branch: "u-done", repoRoot: repo, now: OLD });
+    const late = byUnit(sweepScratch({ ...common, apply: true, only: (r) => r.unit === "u-late", refreshLiveCwds: () => [join(wtRoot, "P", "u-late")] }));
+    assert.equal(late["u-late"].reason, "live-cwd");
+
+    // Remote re-judge: no roster keeps every key; a live cwd in the unit's path keeps it; the apply phase needs a roster.
+    const keys = ["mediapp/P/u-remote", "mediapp/P/u-remote-cwd"];
+    const blind = judgeRemoteScratch({ root, keys, now: NOW, worktreeRoot: wtRoot });
+    assert.deepEqual(blind.remote, []);
+    assert.deepEqual(blind.results.map((r) => [r.unit, r.reason]), [["u-remote", "live-cwd-unknown"], ["u-remote-cwd", "live-cwd-unknown"]]);
+    const seen = judgeRemoteScratch({ root, keys, liveCwds, now: NOW, worktreeRoot: wtRoot });
+    assert.deepEqual(seen.remote.map((r) => r.unit), ["u-remote"]);
+    let ran = 0;
+    const runPs = async () => {
+      ran++;
+      return { exitCode: 0, stdout: "" };
+    };
+    const cand = readScratchRecords(root).filter((r) => r.host === "mediapp");
+    const noRoster = await sweepRemoteScratchPhase({ candidates: cand, apply: true, root, runPs, acquire: () => Object.assign(() => {}, { beat: () => true }) });
+    assert.deepEqual(noRoster.results.map((r) => r.reason), ["live-cwd-unknown", "live-cwd-unknown"]);
+    assert.equal(ran, 0, "the host is never asked without a roster");
+  }));
+
+test("H4 record: onBranchChange update moves the record to the branch in use and restarts the fresh grace; the default still refuses", () =>
+  withTmp(async (tmp) => {
+    const { recordScratch, readScratchRecords, sweepScratch } = await import("../server/managed-scratch.mjs");
+    const root = join(tmp, "scratch");
+    recordScratch(root, { host: "mediapp", project: "P", unit: "u", branch: "u", repoRoot: tmp, now: OLD });
+    assert.throws(() => recordScratch(root, { host: "mediapp", project: "P", unit: "u", branch: "u-r2", repoRoot: tmp, now: NOW }), /already records branch u/);
+    const rec = recordScratch(root, { host: "mediapp", project: "P", unit: "u", branch: "u-r2", repoRoot: tmp, now: NOW, onBranchChange: "update" });
+    assert.equal(rec.branch, "u-r2");
+    assert.deepEqual(rec.previousBranches, ["u"]);
+    assert.equal(rec.createdAt, new Date(OLD).toISOString());
+    assert.equal(readScratchRecords(root)[0].branch, "u-r2");
+    const res = sweepScratch({ root, now: NOW + 60_000, freshGraceMs: 3600_000, liveCwds: [], worktreeRoot: join(tmp, "none") });
+    assert.equal(res.results[0].reason, "fresh", "the move restarts the fresh grace");
+  }));
