@@ -6,6 +6,7 @@ dist-remote/
 src-tauri/target/
 src-tauri/gen/
 .agents/
+!runner/agy-gate/.agents/
 .worktrees/
 scratch/
 *.log

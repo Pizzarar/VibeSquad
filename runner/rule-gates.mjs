@@ -5,11 +5,13 @@
 //              `sleep` shim runs for the worker's whole process tree, so it cannot tell an agent's wait from a test's dummy child.
 //              R6 and the restart-drain background refusal reach ACP through the $SHELL gate instead (runner/shell-shim/bash ->
 //              runner/shell-gate-check.mjs -> shellCommandRefusal): it judges only the agent's own top-level command.
+//   agy     -> runs run_command in a PTY terminal, never `$SHELL -c`, so its native PreToolUse hook (runner/agy-hook.mjs, installed
+//              by the ACP adapter with --add-dir runner/agy-gate) calls the same acpGateRefusal.
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
-import { drainHookDecision } from './drain-hook.mjs';
+import { activeDrain, drainHookDecision } from './drain-hook.mjs';
 
 /** R6: a foreground `sleep` this long (seconds) is a wait, not a pause. Waiting is `vs wait <id> --timeout` / `vs watch add`. */
 export const WAIT_SLEEP_MAX_S = 30;
@@ -100,6 +102,18 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
 export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now() } = {}) {
   const tool = { tool_name: 'Bash', tool_input: { command: String(command ?? '') } };
   return drainHookDecision(tool, drain, now) ?? (worker ? pollCommandRefusal(command) : null);
+}
+
+/**
+ * shellCommandRefusal with its scope read from the env the ACP adapter built (agentEnv + applyShellGate): the drain from
+ * VS_SHELL_GATE_DRAIN (activeDrain, the Claude hook's own read), the role from VS_ROLE (like isWorkerAgent). One reader for both ACP
+ * gate points, so their scoping cannot drift: the $SHELL shim's check (runner/shell-gate-check.mjs) and agy's native PreToolUse
+ * hook (runner/agy-hook.mjs; agy runs run_command in a PTY terminal, never `$SHELL -c`).
+ */
+export function acpGateRefusal(command, { env = process.env, now = Date.now() } = {}) {
+  const drainFile = env.VS_SHELL_GATE_DRAIN;
+  const worker = String(env.VS_ROLE ?? '').trim().toLowerCase() === 'worker';
+  return shellCommandRefusal(command, { drain: drainFile ? activeDrain(drainFile, now) : null, worker, now });
 }
 
 /** The PATH gate's decision for one command (`mkdir`) and its argv. */

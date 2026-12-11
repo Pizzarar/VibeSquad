@@ -1,0 +1,16 @@
+{
+  "vibesquad-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "NODE_OPTIONS= \"${VS_SHELL_GATE_NODE:-node}\" ../../agy-hook.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
