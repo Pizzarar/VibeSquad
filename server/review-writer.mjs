@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -46,9 +46,10 @@ export function reviewFamilyOf(provider, model = "") {
   // A route pool or registry provider, under any spelling normalizeProviderFamily reads ("agy-claude", "anthropic",
   // "claude-opus-5-5", "gemini-4-neon", "codex", "antigravity-cli/<model>"): the family of the model it serves.
   const route = spawnFamily(p, m) || normalizeProviderFamily(p);
-  if (ROUTE_POOLS[route] || PROVIDER_IDS.includes(route)) {
+  // custom-provider-family-rows: a registered custom provider resolves like a built-in one (its family row).
+  if (ROUTE_POOLS[route] || PROVIDER_IDS.includes(route) || isKnownProvider(route)) {
     const slash = p.indexOf("/");
-    const inline = slash > 0 && PROVIDER_IDS.includes(p.slice(0, slash)) ? p.slice(slash + 1) : "";
+    const inline = slash > 0 && isKnownProvider(p.slice(0, slash)) ? p.slice(slash + 1) : "";
     return familyOfProviderModel(route, m || inline);
   }
   // A family name or alias ("google", "deepseek", "openai"), else a bare model id ("fable", "deepseek/deepseek-v4-pro").
@@ -139,8 +140,9 @@ const familyOfRun = (a) => reviewFamilyOf(a.provider, a.model || a.labels?.["vs.
 
 /**
  * B3: the writer families one writer run counts as: { families, unresolved }. A run whose family resolves = [it]. A run
- * that names a provider or model but resolves to "" (agy's GPT pool, an unknown model on a multi-family provider, an
- * unknown provider) fails closed: its model's lineage when known (GPT -> codex), else every family its provider serves,
+ * that names a provider or model but resolves to "" (a model of a lineage its provider has no row for, an unknown model on
+ * a multi-family provider, an unregistered provider) fails closed: its model's lineage when known (a GPT id on opencode ->
+ * codex), else every family its provider serves,
  * else every review family; `unresolved` = true, which blocks every cross-line grant (crossLineBlocker). A record with
  * neither provider nor model names no writer (unchanged).
  */
@@ -151,8 +153,6 @@ export function writerFamiliesOfRun(a) {
   const model = modelOfRun(a);
   if (!provider && !model) return { families: [], unresolved: false };
   const lin = lineageOfModel(model);
-  // Intended, stricter than pre-B3 (rn-f91a6592780e m3): a Claude branch with an agy GPT run gets no claude cross-line grant
-  // (writer-family-unknown) until agy-gpt-codex-family resolves agy GPT to codex.
   if (lin) return { families: [lin], unresolved: true };
   const route = normalizeProviderFamily(provider);
   const served = route ? servedFamilies(route) : [];

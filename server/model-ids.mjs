@@ -54,3 +54,19 @@ export const AGY_CLAUDE_SUFFIXED_RE = /^claude-(?:opus|sonnet)-.+-(?:low|medium|
 export function isAgyClaudeModel(model) {
   return typeof model === "string" && /^claude-(?:opus|sonnet)-/i.test(model.trim());
 }
+
+// B6 (docs/PLAN_MODEL_AGNOSTIC_1211.md): Qwen + Llama run on the opencode runner, hosted (mid rung, the existing opencode
+// account) or on a local OpenAI-compatible server (cheap rung, Ollama: no spend). Ids are opencode "provider/model" ids,
+// unverified live (Open item: no live spend until the owner answers; set the real ids from `opencode models` then).
+/** Route pool (registry ROUTE_POOLS) for Qwen on opencode: its own ladder slots and cap key. */
+export const OPENCODE_QWEN_POOL = "opencode-qwen";
+/** Route pool (registry ROUTE_POOLS) for Llama on opencode. */
+export const OPENCODE_LLAMA_POOL = "opencode-llama";
+/** Mid-rung hosted Qwen on opencode. */
+export const QWEN_MID_MODEL = "qwen/qwen3-coder-plus";
+/** Cheap-rung local Qwen (Ollama through opencode's OpenAI-compatible provider). */
+export const QWEN_LOCAL_MODEL = "ollama/qwen3-coder:30b";
+/** Mid-rung hosted Llama on opencode. */
+export const LLAMA_MID_MODEL = "meta-llama/llama-4-maverick";
+/** Cheap-rung local Llama (Ollama). */
+export const LLAMA_LOCAL_MODEL = "ollama/llama3.3:70b";

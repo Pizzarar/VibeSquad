@@ -15,6 +15,12 @@ import {
   GEMINI_CARBON_MODEL,
   GEMINI_CHEAP_MODEL,
   GEMINI_TOP_MODEL,
+  LLAMA_LOCAL_MODEL,
+  LLAMA_MID_MODEL,
+  OPENCODE_LLAMA_POOL,
+  OPENCODE_QWEN_POOL,
+  QWEN_LOCAL_MODEL,
+  QWEN_MID_MODEL,
 } from "./model-ids.mjs";
 
 function deepFreeze(o) {
@@ -24,6 +30,23 @@ function deepFreeze(o) {
   }
   return o;
 }
+
+/**
+ * B6: local model routes: an OpenAI-compatible server the opencode runner reaches through its own provider config
+ * (opencode.json `provider.<id>`: npm package, options.baseURL, models). A model id "<id>/<model>" ("ollama/qwen3-coder:30b")
+ * runs on it; the base URL is `baseUrlEnv` when set, else `defaultBaseUrl`. Local = no spend (pricing.mjs prices it 0).
+ * Optional: nothing routes to it unless a ladder rung or a pin names such a model.
+ */
+export const LOCAL_MODEL_ROUTES = deepFreeze({
+  ollama: {
+    runner: "opencode",
+    label: "Ollama (local)",
+    npm: "@ai-sdk/openai-compatible",
+    baseUrlEnv: "VS_OLLAMA_BASE_URL",
+    defaultBaseUrl: "http://127.0.0.1:11434/v1",
+  },
+});
+const LOCAL_ROUTE_RE = new RegExp(`^(?:${Object.keys(LOCAL_MODEL_ROUTES).join("|")})/`);
 
 /**
  * Model families (review families): who trained the model. `match` claims a bare model id (a "vendor/model" id is matched
@@ -75,10 +98,30 @@ export const MODEL_FAMILIES = deepFreeze({
     reviewLines: ["pro", "main", "mini"],
     weakest: "mini",
   },
-  // B6 adds their model rows (opencode) and route families; until then they resolve from a model id only. No lines yet:
-  // a Qwen/Llama-written scope never gets a cross-line review (fail closed: it waits).
-  qwen: { label: "Qwen", match: /^qwen/, routes: [] },
-  llama: { label: "Llama", match: /^llama/, routes: [] },
+  // B6: Qwen / Llama on opencode, hosted ("qwen/...", "meta-llama/...", any "<vendor>/" path before it) or local
+  // ("ollama/qwen3-coder:30b"). Lines = the ladder rungs (mid = hosted, cheap = local); a local id is the `local` line
+  // whatever its tag (linePatterns win over name tokens), and `local` is the weakest: a cheap row never reviews at tierA.
+  // An id naming no line (an unlisted hosted id) has no line: no cross-line grant, it may only be a self-review or wait.
+  // Their routes are their own opencode pools (ROUTE_POOLS), never `opencode` itself (that route is DeepSeek's): a Qwen
+  // writer does not take DeepSeek off the Review chain, and disabling "qwen" does not disable DeepSeek.
+  qwen: {
+    label: "Qwen",
+    match: /(?:^|\/)qwen/,
+    routes: [OPENCODE_QWEN_POOL],
+    lines: ["plus", "local"],
+    linePatterns: [["local", LOCAL_ROUTE_RE]],
+    reviewLines: ["plus", "local"],
+    weakest: "local",
+  },
+  llama: {
+    label: "Llama",
+    match: /(?:^|\/)(?:meta-)?llama/,
+    routes: [OPENCODE_LLAMA_POOL],
+    lines: ["maverick", "local"],
+    linePatterns: [["local", LOCAL_ROUTE_RE]],
+    reviewLines: ["maverick", "local"],
+    weakest: "local",
+  },
 });
 
 /**
@@ -129,7 +172,9 @@ export const PROVIDERS = deepFreeze({
     listModels: ["models"],
     // A1: Antigravity must never wait on a permission prompt.
     featureValues: { approvalPolicy: "skip" },
-    // The claude-gpt pool's GPT ids have no row: reviewFamilyOf stays "" (pinned by test/review-writer-family); B3: a writer run on it counts as codex by lineage and blocks cross-line grants (writerFamiliesOfRun).
+    // agy-gpt-codex-family (Bug13 ok 12-11): agy also serves GPT ids (its claude-gpt pool) with no fixed row: a GPT id
+    // on agy is codex by lineage (`lineages`), so a run on it resolves to codex like one on the codex provider.
+    lineages: ["codex"],
     models: [
       { id: GEMINI_TOP_MODEL, family: "gemini" },
       { id: GEMINI_CARBON_MODEL, family: "gemini" },
@@ -147,11 +192,18 @@ export const PROVIDERS = deepFreeze({
     adapter: "acp",
     label: "OpenCode",
     family: "deepseek",
+    // B6: opencode now serves three families; a model id of no known lineage still reads as DeepSeek, as before B6.
+    unknownModelFamily: "deepseek",
     capAliases: ["deepseek"],
     models: [
       { id: DEEPSEEK_TOP_MODEL, family: "deepseek" },
       { id: DEEPSEEK_CHEAP_MODEL, family: "deepseek" },
       { id: "deepseek/deepseek-v4-flash", family: "deepseek" },
+      // B6: hosted (mid) + local Ollama (cheap) Qwen and Llama.
+      { id: QWEN_MID_MODEL, family: "qwen" },
+      { id: QWEN_LOCAL_MODEL, family: "qwen" },
+      { id: LLAMA_MID_MODEL, family: "llama" },
+      { id: LLAMA_LOCAL_MODEL, family: "llama" },
     ],
     modes: [["default", "Default", ""]],
   },
@@ -164,6 +216,10 @@ export const PROVIDERS = deepFreeze({
  */
 export const ROUTE_POOLS = deepFreeze({
   [AGY_CLAUDE_FAMILY]: { runner: "antigravity-cli", family: "claude", direct: "claude", keys: ["antigravity-cli/claude-gpt"] },
+  // B6: Qwen / Llama on the opencode runner. Tier-ladder slots (mid hosted, cheap local) and cap keys of their own. No role
+  // chain walks them (no live spend until the plan's Open item is answered): a spawn reaches them only by a pin.
+  [OPENCODE_QWEN_POOL]: { runner: "opencode", family: "qwen", keys: [] },
+  [OPENCODE_LLAMA_POOL]: { runner: "opencode", family: "llama", keys: [] },
 });
 
 // Role failover chains (R1, docs/PLAN_PER_ROLES_LADDER_1125.md): role key -> provider families in hop order, the most
@@ -207,9 +263,115 @@ const FAMILY_BY_NAME = (() => {
   return m;
 })();
 
-/** A family name or alias -> the family id ("opencode" -> "deepseek", "google" -> "gemini"); "" when unknown. */
+// ------------------------------------------------------------------------------------------------ custom providers
+// custom-provider-family-rows (B6, lane model-agnostic-ops): a registered custom or fake ACP provider (profiles.json
+// `providers.custom`, read by provider-failover.mjs's loader, or registerCustomProvider) gets a family row, so its writer
+// runs resolve a family and their reviews route cross-family instead of waiting (an unknown provider = every family).
+// Family = the entry's `family` when declared (a known family or alias reads as that family; any other name is a new
+// family), else the provider's own id. A custom-only family has no lines (no cross-line review: it waits only when every
+// Review-chain family is capped) and its routes are its providers' ids. A model id of a known lineage still wins (a custom
+// wrapper running a GPT id wrote GPT work). An id that is a built-in provider, route pool or provider spelling is ignored.
+
+const NO_ENTRIES = Object.freeze([]);
+const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const explicitCustom = new Map(); // id -> raw entry (registerCustomProvider)
+let customLoader = null; // () => raw entries (provider-failover.mjs: profiles.json providers.custom)
+let customMemo = { key: null, explicitRev: -1, map: new Map(), families: new Map() };
+let explicitRev = 0;
+
+const builtinFamily = (name) => FAMILY_BY_NAME.get(String(name ?? "").trim().toLowerCase()) ?? "";
+const isBuiltinProviderName = (id) => Boolean(PROVIDERS[id] || ROUTE_POOLS[id] || providerOfRouteName(id) || poolOfKey(id));
+
+function normalizeCustomEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = String(raw.id ?? "").trim().toLowerCase();
+  if (!SLUG_RE.test(id) || isBuiltinProviderName(id)) return null;
+  const declared = String(raw.family ?? "").trim().toLowerCase();
+  const famOf = (name) => builtinFamily(name) || (SLUG_RE.test(name) ? name : "");
+  const family = (declared && famOf(declared)) || builtinFamily(id) || id;
+  const models = [];
+  for (const m of Array.isArray(raw.models) ? raw.models : []) {
+    const mid = String(typeof m === "string" ? m : m?.id ?? "").trim();
+    if (!mid) continue;
+    const mf = typeof m === "object" && m?.family ? famOf(String(m.family).trim().toLowerCase()) : "";
+    models.push({ id: mid, family: mf || family });
+  }
+  const label = String(raw.label ?? "").trim() || id;
+  return { id, family, label, models, custom: true };
+}
+
+/** Register (or replace) a custom provider entry in this process: { id, family?, label?, models? }. Returns it normalized, or null. */
+export function registerCustomProvider(entry) {
+  const n = normalizeCustomEntry(entry);
+  if (!n) return null;
+  explicitCustom.set(n.id, entry);
+  explicitRev++;
+  return customProviders().get(n.id) ?? null;
+}
+/** Drop every registerCustomProvider entry (tests). The loader's entries stay. */
+export function clearCustomProviders() {
+  explicitCustom.clear();
+  explicitRev++;
+}
+/** The source of persisted custom entries (provider-failover.mjs installs a profiles.json reader). null = none. */
+export function setCustomProviderLoader(fn) {
+  customLoader = typeof fn === "function" ? fn : null;
+  customMemo = { key: null, explicitRev: -1, map: new Map(), families: new Map() };
+}
+
+/** Custom providers: id -> { id, family, label, models, custom: true }. Registered entries win over loaded ones by id. */
+export function customProviders() {
+  let loaded = [];
+  if (customLoader) {
+    try {
+      const r = customLoader();
+      loaded = Array.isArray(r) ? r : [];
+    } catch {
+      loaded = [];
+    }
+  }
+  const key = loaded.length ? loaded : NO_ENTRIES; // the loader returns the same array while its file is unchanged
+  if (customMemo.key === key && customMemo.explicitRev === explicitRev) return customMemo.map;
+  const map = new Map();
+  for (const raw of [...loaded, ...explicitCustom.values()]) {
+    const n = normalizeCustomEntry(raw);
+    if (n) map.set(n.id, n);
+  }
+  // Custom-only families (not a built-in family): label from the first provider naming it, routes = its providers' ids.
+  const families = new Map();
+  for (const c of map.values()) {
+    for (const fam of [c.family, ...c.models.map((m) => m.family)]) {
+      if (builtinFamily(fam)) continue;
+      const f = families.get(fam) ?? { label: fam === c.id ? c.label : fam, routes: [] };
+      if (fam === c.family && !f.routes.includes(c.id)) f.routes.push(c.id);
+      families.set(fam, f);
+    }
+  }
+  customMemo = { key, explicitRev, map, families };
+  return map;
+}
+function customFamilyRow(id) {
+  if (!id) return null;
+  customProviders();
+  return customMemo.families.get(id) ?? null;
+}
+/** A built-in or custom provider id. */
+export function isKnownProvider(id) {
+  const p = String(id ?? "").trim().toLowerCase();
+  return Boolean(p && (PROVIDERS[p] || customProviders().has(p)));
+}
+
+/** A family name or alias -> the family id ("opencode" -> "deepseek", "google" -> "gemini"); a custom-only family's own id; "" when unknown. */
 export function canonicalFamily(name) {
-  return FAMILY_BY_NAME.get(String(name ?? "").trim().toLowerCase()) ?? "";
+  const hit = builtinFamily(name);
+  if (hit) return hit;
+  const n = String(name ?? "").trim().toLowerCase();
+  return n && customFamilyRow(n) ? n : "";
+}
+/** The registry row of a family (built-in, or a custom-only family's { label, routes }); null when unknown. */
+function familyRow(family) {
+  const id = canonicalFamily(family);
+  return id ? (MODEL_FAMILIES[id] ?? customFamilyRow(id)) : null;
 }
 
 /** The family a model id belongs to by lineage alone ("claude-opus-5-5", "fable", "deepseek/x", "gpt-5.5"); "" unknown. */
@@ -220,13 +382,13 @@ export function lineageOfModel(model) {
   return "";
 }
 
-/** Families a provider (or route pool) serves, from its model rows (plus its own family). */
+/** Families a provider (or route pool) serves, from its model rows, the lineages it runs without a row, and its own family. */
 export function servedFamilies(providerOrPool) {
   const pool = ROUTE_POOLS[providerOrPool];
   if (pool) return [pool.family];
-  const p = PROVIDERS[providerOrPool];
+  const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
-  return [...new Set([p.family, ...p.models.map((r) => r.family)])];
+  return [...new Set([p.family, ...p.models.map((r) => r.family), ...(p.lineages ?? [])])];
 }
 
 /**
@@ -240,12 +402,21 @@ export function familyOfProviderModel(provider, model = "") {
   const pool = ROUTE_POOLS[provider];
   if (pool) return pool.family;
   const p = PROVIDERS[provider];
-  if (!p) return "";
+  if (!p) return customFamilyOfModel(provider, model);
   if (!String(model ?? "").trim()) return p.family;
   const served = servedFamilies(provider);
   const lin = lineageOfModel(model);
   if (lin) return served.includes(lin) ? lin : "";
-  return served.length === 1 ? p.family : "";
+  // B6: opencode serves deepseek + qwen + llama; an id of no known lineage keeps its pre-B6 family (unknownModelFamily).
+  return served.length === 1 ? p.family : (p.unknownModelFamily ?? "");
+}
+/** custom-provider-family-rows: a custom provider's run: a known lineage wins, else its model row, else its family. */
+function customFamilyOfModel(provider, model) {
+  const c = customProviders().get(String(provider ?? "").trim().toLowerCase());
+  if (!c) return "";
+  const m = String(model ?? "").trim();
+  if (!m) return c.family;
+  return lineageOfModel(m) || c.models.find((r) => r.id.toLowerCase() === m.toLowerCase())?.family || c.family;
 }
 
 /**
@@ -258,6 +429,8 @@ export function modelLineOf(family, model) {
   const f = id ? MODEL_FAMILIES[id] : null;
   const m = String(model ?? "").trim().toLowerCase();
   if (!f || !m || !Array.isArray(f.lines) || !f.lines.length || lineageOfModel(m) !== id) return "";
+  // B6: a line told by the id's route, not its name ("ollama/qwen3-coder:30b" -> "local").
+  for (const [line, re] of f.linePatterns ?? []) if (re.test(m)) return line;
   const hit = new RegExp(`(?:^|[^a-z])(${f.lines.join("|")})(?=$|[^a-z])`).exec(m);
   if (hit) return hit[1];
   return f.defaultLine ?? "";
@@ -265,8 +438,7 @@ export function modelLineOf(family, model) {
 
 /** B3: { lines, reviewLines, weakest, tierAArms } of a family (empty when it has none: no cross-line review). */
 export function familyLines(family) {
-  const id = canonicalFamily(family);
-  const f = id ? MODEL_FAMILIES[id] : null;
+  const f = familyRow(family);
   return { lines: [...(f?.lines ?? [])], reviewLines: [...(f?.reviewLines ?? [])], weakest: f?.weakest ?? "", tierAArms: [...(f?.tierAArms ?? [])] };
 }
 
@@ -277,14 +449,12 @@ export function crossLineProviderOf(family) {
 
 /** The family's display label ("GPT" for codex); the id itself when unknown. */
 export function familyLabel(family) {
-  const id = canonicalFamily(family);
-  return (id && MODEL_FAMILIES[id].label) || String(family ?? "");
+  return familyRow(family)?.label || String(family ?? "");
 }
 
 /** Route families (resolveRoute order entries / cap keys) of a family or family alias; [] when unknown. */
 export function routesOfFamily(family) {
-  const id = canonicalFamily(family);
-  return id ? [...MODEL_FAMILIES[id].routes] : [];
+  return [...(familyRow(family)?.routes ?? [])];
 }
 
 /** normalizeProviderFamily's table: an exact other spelling -> provider id, and prefixes -> provider id. */
@@ -325,6 +495,26 @@ export const CAP_KIN_TABLE = (() => {
 export function providerFeatureDefaults(provider) {
   const fv = PROVIDERS[provider]?.featureValues;
   return fv ? { ...fv } : undefined;
+}
+
+/** B6: the local route a model id runs on ("ollama/qwen3-coder:30b" -> { id: "ollama", ... }); null when none. */
+export function localRouteOf(model) {
+  const m = String(model ?? "").trim().toLowerCase();
+  const id = LOCAL_ROUTE_RE.test(m) ? m.slice(0, m.indexOf("/")) : "";
+  return id ? { id, ...LOCAL_MODEL_ROUTES[id] } : null;
+}
+
+/**
+ * B6: the opencode config (OPENCODE_CONFIG_CONTENT JSON object) that points opencode's `<route>` provider at the local
+ * server for one model id: { provider: { ollama: { npm, name, options: { baseURL }, models: { "<tag>": { name } } } } }.
+ * baseURL = env[baseUrlEnv] when set, else the route's default. null when the model is not on a local route. Pure.
+ */
+export function localRouteOpencodeConfig(model, env = {}) {
+  const r = localRouteOf(model);
+  if (!r) return null;
+  const tag = String(model).trim().slice(r.id.length + 1);
+  const baseURL = String(env?.[r.baseUrlEnv] ?? "").trim() || r.defaultBaseUrl;
+  return { provider: { [r.id]: { npm: r.npm, name: r.label, options: { baseURL }, models: { [tag]: { name: tag } } } } };
 }
 
 /** Every concrete provider x model row (the unit test walks these). */
