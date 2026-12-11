@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey } from "../server/disk-alarm.mjs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots } from "../server/disk-alarm.mjs";
 
 const MIN = 60_000;
 // Volume labels: win32 keys a volume by drive letter; elsewhere by device id (dev:<id>), so the fixture maps C:/D: to two fake devices.
@@ -207,4 +210,60 @@ test("a volume with no inode table (files=0) is judged on blocks only", async ()
   assert.equal(r.ipct, null);
   assert.equal(r.raised, false);
   assert.ok(!logs[0].text.includes("inodes"), logs[0].text);
+});
+
+const G = 1024 ** 3;
+
+test("formatTop keeps five long names within 240 chars, marks partial sizes, drops dirs only when out of room", () => {
+  const dirs = [300, 40, 12.5, 2, 0.5].map((g, i) => ({ name: `unit-${i}-${"x".repeat(60)}`, bytes: g * G, partial: i === 0 }));
+  const prefix = "Disk low on dev:66306: 1234.5 GB free (19%), 100% inodes. Biggest:";
+  const text = formatTop(prefix, dirs);
+  assert.ok(text.length <= 240, `${text.length}`);
+  for (const size of ["300G+", "40G", "13G", "2.0G", "512M"]) assert.ok(text.includes(` ${size}`), `${size}: ${text}`);
+  const short = formatTop(prefix, [{ name: "a", bytes: G }, { name: "y".repeat(80), bytes: G }]);
+  assert.ok(short.length === 240 || short.includes(` a 1.0G, ${"y".repeat(80)} 1.0G`), short);
+  assert.equal(formatTop("p".repeat(215), dirs).split(", ").length, 1);
+  assert.equal(formatTop(prefix, []), null);
+});
+
+test("the needs-you names the biggest dirs; a failing walk still alarms", async () => {
+  for (const [top, want] of [
+    [async () => [{ name: "drat-build", bytes: 300 * G }], /\(10%\)\. Biggest: drat-build 300G$/],
+    [async () => { throw new Error("EACCES"); }, /\(10%\)\. Free space or move/],
+  ]) {
+    const logs = [];
+    const alarm = createDiskAlarm({ targets: ["C:\\data"], top, stat: async () => ({ total: 1000 * G, free: 100 * G }), log: async (type, text) => logs.push({ type, text }) });
+    await alarm.tick();
+    assert.match(logs.find((l) => l.type === "needs-you").text, want);
+  }
+});
+
+test("biggestDirs ranks <project>/<unit> dirs across roots, ignoring symlinks and missing roots", async () => {
+  const base = await mkdtemp(join(tmpdir(), "vs-diskalarm-"));
+  try {
+    const put = async (rel, kb) => { await mkdir(join(base, dirname(rel)), { recursive: true }); await writeFile(join(base, rel), Buffer.alloc(kb * 1024, 1)); };
+    await put("worktrees/proj/small/a", 8);
+    await put("worktrees/proj/big/deep/b", 256);
+    await put("scratch/proj/mid/c", 64);
+    await put("outside/huge", 512);
+    await symlink(join(base, "outside"), join(base, "worktrees/proj/small/link"), "junction");
+    const roots = managedRoots({ VIBESQUAD_WORKTREES_DIR: join(base, "worktrees") });
+    const top = await biggestDirs([...roots, join(base, "nope")]);
+    assert.deepEqual(top.map((d) => [d.name, d.partial]), [["big", false], ["mid", false], ["small", false]]);
+    assert.ok(top[2].bytes < 64 * 1024, `${top[2].bytes}`);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("biggestDirs stops at its time cap and marks what it did not finish", async () => {
+  let t = 0, ops = 0;
+  const dirent = (name, dir) => ({ name, isDirectory: () => dir, isFile: () => !dir });
+  const fs = { // two projects of one endless unit each: every listing yields a file and another dir
+    readdir: async (p) => { t++; ops++; const base = p.split(/[\\/]/).at(-1); return base === "root" ? [dirent("p1", true), dirent("p2", true)] : /^p\d$/.test(base) ? [dirent(`u-${base}`, true)] : [dirent("f", false), dirent("d", true)]; },
+    lstat: async () => { t++; ops++; return { size: 1024, nlink: 1 }; },
+  };
+  const top = await biggestDirs(["root"], { capMs: 100, clock: () => t, fs });
+  assert.ok(ops < 130, `${ops}`);
+  assert.deepEqual(top.map((d) => [d.name, d.partial]).sort(), [["u-p1", true], ["u-p2", true]]);
 });

@@ -3,13 +3,16 @@
 // moves >2 points), and raises ONE needs-you to the Squad Overlord per episode when free < 20%; re-arms once free recovers above 25%.
 // Inodes (PLAN_INBOX_1211A B): each volume with an inode table is also alarmed on free inode %, same threshold and re-arm;
 // off win32 the tmpdir (/tmp tmpfs) is a target.
+// The needs-you names the biggest dirs under the managed roots (<project>/<unit> of the worktree sanctuary and its
+// `scratch` sibling): sampled and time-capped, walked only when an alarm is about to be raised.
 // Same shape as idle-lane-kick.mjs: setInterval tick, errors caught, VS_DISK_ALARM=0 opts out. All I/O injectable for tests.
-import { stat as fsStat, statfs } from "node:fs/promises";
-import { dirname, parse } from "node:path";
+import { lstat, readdir, stat as fsStat, statfs } from "node:fs/promises";
+import { dirname, join, parse } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { primaryProjectsDir } from "./brief-path.mjs";
 import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
+import { underTestRunner } from "./test-guard.mjs";
 
 export const DISK_ALARM_TICK_MS = 10 * 60_000;
 export const DISK_LOG_EVERY_MS = 60 * 60_000;
@@ -17,6 +20,10 @@ export const DISK_LOG_DELTA_PTS = 2;
 export const DISK_LOW_PCT = 20;
 export const DISK_REARM_PCT = 25;
 const GB = 1024 ** 3;
+
+export const TOP_DIRS = 5;
+export const TOP_CAP_MS = 20_000;
+export const NEEDS_YOU_MAX = 240; // appendVsLogEntry cuts longer text
 
 export const OVERLORD_TEAM = "vibesquad";
 export const OVERLORD_LANE = "vibesquad";
@@ -70,6 +77,96 @@ export function defaultTargets(rootDir, { platform = process.platform, env = pro
   return platform === "win32" ? base : [...base, resolveManagedWorktreeRoot(env), tmpdir()];
 }
 
+/** Roots VS owns on this host: the worktree sanctuary and the `scratch` sibling under the same managed base. */
+export function managedRoots(env = process.env) {
+  const worktrees = resolveManagedWorktreeRoot(env);
+  return [worktrees, join(dirname(worktrees), "scratch")];
+}
+
+const subDirs = async (p, fs) => {
+  try {
+    return (await fs.readdir(p, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => ({ name: e.name, path: join(p, e.name) }));
+  } catch {
+    return [];
+  }
+};
+
+/** Walks one candidate until done or `deadline`; keeps its stack, so a later call resumes. Symlinks are never followed. */
+async function walk(c, deadline, clock, fs) {
+  while (c.stack.length && clock() < deadline) {
+    const { path, dir } = c.stack.pop();
+    try {
+      if (dir) {
+        const entries = await fs.readdir(path, { withFileTypes: true });
+        // Files are pushed last so they are counted before the walk goes deeper: a cut-off walk still has bytes.
+        for (const e of entries.sort((x, y) => y.isDirectory() - x.isDirectory())) {
+          if (e.isDirectory() || e.isFile()) c.stack.push({ path: join(path, e.name), dir: e.isDirectory() });
+        }
+        continue;
+      }
+      const s = await fs.lstat(path);
+      if (s.nlink > 1) {
+        const id = `${s.dev}:${s.ino}`;
+        if (c.seen.has(id)) continue;
+        c.seen.add(id);
+      }
+      c.bytes += s.blocks !== undefined ? s.blocks * 512 : s.size;
+    } catch { /* vanished or unreadable: skip */ }
+  }
+}
+
+/**
+ * Biggest `<root>/<project>/<unit>` dirs (a project with no sub-dirs counts itself). Sampled: half the time cap is split
+ * evenly over all candidates, the rest resumes the biggest so far. `partial` marks a size that is only a lower bound.
+ */
+export async function biggestDirs(roots, { limit = TOP_DIRS, capMs = TOP_CAP_MS, clock = Date.now, fs = { readdir, lstat } } = {}) {
+  const t0 = clock();
+  const cands = [];
+  for (const root of roots) {
+    for (const project of await subDirs(root, fs)) {
+      const units = await subDirs(project.path, fs);
+      for (const u of units.length ? units : [project]) cands.push({ name: u.name, stack: [{ path: u.path, dir: true }], bytes: 0, seen: new Set() });
+    }
+  }
+  const half = t0 + capMs / 2;
+  for (let i = 0; i < cands.length && clock() < half; i++) {
+    await walk(cands[i], clock() + (half - clock()) / (cands.length - i), clock, fs);
+  }
+  for (const c of [...cands].sort((a, b) => b.bytes - a.bytes)) {
+    if (clock() >= t0 + capMs) break;
+    await walk(c, t0 + capMs, clock, fs);
+  }
+  return cands
+    .filter((c) => c.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, limit)
+    .map((c) => ({ name: c.name, bytes: c.bytes, partial: c.stack.length > 0 }));
+}
+
+const fmtSize = ({ bytes, partial }) => {
+  const g = bytes / GB;
+  const n = g >= 10 ? `${Math.round(g)}G` : g >= 1 ? `${g.toFixed(1)}G` : `${Math.round(bytes / 1024 ** 2)}M`;
+  return partial ? `${n}+` : n;
+};
+
+/** `<prefix> name 12G, name2 3.1G+` within `max` chars: names are shortened to fit; the smallest dirs drop only if even short names cannot. */
+export function formatTop(prefix, dirs, max = NEEDS_YOU_MAX) {
+  for (let n = Math.min(dirs.length, TOP_DIRS); n > 0; n--) {
+    const items = dirs.slice(0, n).map((d) => ({ name: String(d.name).replace(/[\s,|]+/g, "-"), size: fmtSize(d) }));
+    const room = max - prefix.length - items.reduce((a, i) => a + i.size.length + 2, 0) - (n - 1);
+    // Shortest names first, so what they leave unused goes to the longer ones.
+    let left = room, todo = n;
+    for (const i of [...items].sort((a, b) => a.name.length - b.name.length)) {
+      i.width = Math.min(i.name.length, Math.floor(left / todo));
+      left -= i.width;
+      todo--;
+    }
+    if (items.some((i) => i.width < Math.min(i.name.length, 8))) continue;
+    return `${prefix} ${items.map((i) => `${i.name.slice(0, i.width)} ${i.size}`).join(", ")}`;
+  }
+  return null;
+}
+
 export function createDiskAlarm({
   targets,
   rootDir,
@@ -81,6 +178,7 @@ export function createDiskAlarm({
   // Checked after every await so a stopped alarm never issues another stat/log: an in-flight tick must not
   // keep counting after stop() (test/disk-alarm.test.mjs:116 flaked on exactly that race).
   shouldRun = () => true,
+  top = null, // () => Promise<{name, bytes, partial}[]>, the biggest managed dirs on this host
 } = {}) {
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
   async function tick() {
@@ -120,8 +218,15 @@ export function createDiskAlarm({
       }
       const worst = Math.min(pct, ipct ?? 100); // blocks OR inodes: either one crossing opens (or holds) the episode
       if (!st.alarmed && worst < DISK_LOW_PCT) {
-        const inodeNote = ipct === null ? "" : `, ${ipct}% inodes`;
-        await log("needs-you", `Disk low on ${drive}: ${freeGb} GB free (${pct}%)${inodeNote}. Free space or move worktrees/artifacts before it hits zero.`);
+        const head = `Disk low on ${drive}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
+        let dirs = [];
+        try {
+          dirs = (await top?.()) ?? [];
+        } catch (e) {
+          console.warn(`[vibesquad] disk-alarm: top dirs failed: ${e?.message ?? e}`); // never blocks the alarm
+        }
+        if (!shouldRun()) return results;
+        await log("needs-you", formatTop(`${head} Biggest:`, dirs) ?? `${head} Free space or move worktrees/artifacts before it hits zero.`);
         if (!shouldRun()) return results;
         st.alarmed = true; // only after the write succeeded: a failed log retries next tick
         raised = true;
@@ -137,7 +242,9 @@ export function createDiskAlarm({
 export function startDiskAlarm({ tickMs = DISK_ALARM_TICK_MS, env = process.env, ...rest } = {}) {
   if (env.VS_DISK_ALARM === "0") return { stop() {}, tick: async () => [], disabled: true };
   let stopped = false;
-  const alarm = createDiskAlarm({ ...rest, shouldRun: () => !stopped });
+  // Real-host walks never run from a test process.
+  const live = underTestRunner() ? {} : { top: () => biggestDirs(managedRoots(env)) };
+  const alarm = createDiskAlarm({ ...live, ...rest, shouldRun: () => !stopped });
   let running = false;
   const run = () => {
     if (stopped || running) return;
