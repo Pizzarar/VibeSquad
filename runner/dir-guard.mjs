@@ -102,25 +102,28 @@ export function dirsCreatedBy(command, { cwd = process.cwd(), env = process.env,
   return out;
 }
 
-const real = (p) => { try { return realpathSync(p); } catch { return path.resolve(p); } };
-
-/** R19 test temp: ~/.cache/vs-test-tmp, plus $TMPDIR when it resolves (symlinks followed) under it. */
-function testTempRoots(env) {
-  const root = path.join(path.resolve(env.HOME || os.homedir()), '.cache', 'vs-test-tmp');
-  const tmp = env.TMPDIR ? path.resolve(msysToWin(env.TMPDIR)) : null;
-  return tmp && within(real(tmp), real(root)) ? [root, tmp] : [root];
+/** `p` with symlinks resolved on its nearest existing parent, so a link inside a managed root cannot stand for what it points at. */
+function real(p) {
+  const rest = [];
+  for (let d = path.resolve(p); ; d = path.dirname(d)) {
+    try { return path.join(realpathSync(d), ...rest); } catch { /* not there yet */ }
+    if (path.dirname(d) === d) return path.resolve(p);
+    rest.unshift(path.basename(d));
+  }
 }
 
-/** True when a new dir at `target` is in a place scratch or project work belongs. */
+/** True when a new dir at `target` is in a place scratch or project work belongs. Every comparison is on resolved paths. */
 export function isManagedDir(target, { env = process.env } = {}) {
-  const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env)];
-  if ([...roots, ...testTempRoots(env)].some((r) => within(target, r))) return true;
-  const temps = scratchRootsOf(env);
-  const temp = temps.find((r) => within(target, r));
-  if (temp) return path.relative(temp, target).split(path.sep)[0].startsWith('vs-');
+  const at = real(target);
   const home = path.resolve(env.HOME || os.homedir());
-  for (let d = path.dirname(target); path.dirname(d) !== d; d = path.dirname(d)) {
-    if (d !== home && exists(path.join(d, '.git'))) return true;
+  // R19 test temp: this also covers a $TMPDIR that resolves under it.
+  const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), path.join(home, '.cache', 'vs-test-tmp')];
+  if (roots.some((r) => within(at, real(r)))) return true;
+  const temp = scratchRootsOf(env).map(real).find((r) => within(at, r));
+  if (temp) return path.relative(temp, at).split(path.sep)[0].startsWith('vs-');
+  const realHome = real(home);
+  for (let d = path.dirname(at); path.dirname(d) !== d; d = path.dirname(d)) {
+    if (d !== realHome && exists(path.join(d, '.git'))) return true;
   }
   return false;
 }

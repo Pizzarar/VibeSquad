@@ -416,10 +416,13 @@ export function buildRefOf(value) {
   return ref;
 }
 
-/** What to check out: a sha as is, a branch as the just-fetched remote one (the clone's local branches go stale). */
+/**
+ * What to check out: a branch as the just-fetched remote one (the clone's local branches go stale). A hex ref may be a sha
+ * or a branch named like one, so it also gets `commit`: the fallback for when the fetch left no such remote branch.
+ */
 function buildCheckoutTarget(ref) {
   const safe = buildRefOf(ref);
-  return /^[0-9a-f]{7,40}$/i.test(safe) ? safe : `refs/remotes/origin/${safe}`;
+  return { branch: `refs/remotes/origin/${safe}`, commit: /^[0-9a-f]{7,40}$/i.test(safe) ? safe : null };
 }
 
 /**
@@ -443,10 +446,15 @@ function psBuildCloneLines(project) {
 /** The checkout of `--ref`, run before the user command; any failure exits without running it. */
 function psBuildCheckoutLines(ref) {
   const git = (args) => [`$global:LASTEXITCODE = 1`, `git ${args}`, "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"];
+  const { branch, commit } = buildCheckoutTarget(ref);
+  const pick = commit
+    ? ["$global:LASTEXITCODE = 1", `git rev-parse --verify --quiet '${branch}' | Out-Null`, `$__vsRef = if ($LASTEXITCODE -eq 0) { '${branch}' } else { '${commit}' }`]
+    : [];
   return [
     "if (-not (Test-Path -LiteralPath (Join-Path $env:VS_BUILD_CLONE '.git'))) { [Console]::Error.WriteLine(\"vs remote: no git clone at $env:VS_BUILD_CLONE; clone it there once with a plain vs remote call\"); exit 2 }",
     ...git("fetch --quiet --prune origin"),
-    ...git(`checkout --quiet --force --detach '${buildCheckoutTarget(ref)}'`),
+    ...pick,
+    ...git(`checkout --quiet --force --detach ${commit ? "$__vsRef" : `'${branch}'`}`),
   ];
 }
 
@@ -614,6 +622,14 @@ function recordScratchPruneStamp(stampPath, nowMs = Date.now()) {
   }
 }
 
+/** The cmd.exe form of the checkout. `if errorlevel` is read when it runs; `%errorlevel%` would be expanded too early. */
+function shBuildCheckout(ref) {
+  const { branch, commit } = buildCheckoutTarget(ref);
+  const checkout = (target) => `git checkout --quiet --force --detach ${target}`;
+  if (!commit) return checkout(branch);
+  return `(git rev-parse --verify --quiet ${branch} >nul & if errorlevel 1 (${checkout(commit)}) else (${checkout(branch)}))`;
+}
+
 /** Builds the raw shell command for --sh mode (adding start marker and optional mkdir/cd when --scratch is set). */
 export function buildShCommand(cmd, { scratch = false, agentId = null, startMarker = null, scratchKey = null, buildProject = null, buildRef = null } = {}) {
   const raw = String(cmd ?? "");
@@ -622,7 +638,9 @@ export function buildShCommand(cmd, { scratch = false, agentId = null, startMark
   if (buildProject) {
     const cache = `%USERPROFILE%\\vs-cache\\${scratchNameOf(buildProject, "project")}`;
     const clone = `${cache}\\clone`;
-    body = `(if not exist "${clone}" mkdir "${clone}") & set "VS_BUILD_CLONE=${clone}" & set "CARGO_TARGET_DIR=${cache}\\cargo-target" & cd /d "${clone}" && git fetch --quiet --prune origin && git checkout --quiet --force --detach ${buildCheckoutTarget(buildRef)} || exit 1 & ${raw}`;
+    // The .git check comes before any git command: without it git would find a parent folder's repo and force-checkout that.
+    const needsClone = `(if not exist "${clone}\\.git" (echo vs remote: no git clone at "${clone}"; clone it there once with a plain vs remote call 1>&2 & exit 2))`;
+    body = `${needsClone} & set "VS_BUILD_CLONE=${clone}" & set "CARGO_TARGET_DIR=${cache}\\cargo-target" & cd /d "${clone}" && git fetch --quiet --prune origin && ${shBuildCheckout(buildRef)} || exit 1 & ${raw}`;
   } else if (scratch && scratchKey) {
     const proj = `%USERPROFILE%\\vs-scratch\\${scratchNameOf(scratchKey.project, "project")}`;
     const dir = `${proj}\\${scratchNameOf(scratchKey.unit, "unit")}`;
