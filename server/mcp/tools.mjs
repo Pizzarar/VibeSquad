@@ -18,6 +18,7 @@ import { STAKES_VALUES } from "../stakes-ladder.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
+import { quietHoursRefusal } from "../quiet-hours.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, explicitWriterFamilies } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
@@ -420,6 +421,23 @@ async function refuseOnLaneHold(ctx, { team, lane }) {
   throw new Error(text);
 }
 
+// idea-2153: overnight quiet hours (server/quiet-hours.mjs, settings.json runner.quietHours). In the window a spawn from a
+// non-exempt Squad is refused; in-flight runs, sends and resumes are untouched. Exempt callers: the owner's shell (no agent id),
+// a lead spawn (the lane has no live lead, checked above), and the Squad's hub Overlord (runner record overlord) or hub Buddy.
+// Handoff successors and Buddy restarts go through handoff_lead / restart_buddy, never here. Fail open on unreadable config.
+async function refuseOnQuietHours(ctx, { team, asLead }) {
+  const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
+  const text = quietHoursRefusal({ squad: team, nowMs, env: ctx.env ?? process.env, ...(ctx.quietHoursWarn ? { warn: ctx.quietHoursWarn } : {}) });
+  if (!text || !callerAgentId(ctx) || asLead || ctx.identity.overlord === true) return;
+  if (clean(ctx.identity.role).toLowerCase() === "brainstorm") {
+    const teams = ctx.teams ?? loadTeamsRegistry();
+    const callerTeam = findTeamInRegistry(clean(ctx.identity.team), teams);
+    const callerLane = callerTeam ? findLaneInRegistry(clean(ctx.identity.lane), teams, callerTeam.id) : null;
+    if (callerTeam && callerLane && isHubLane(callerTeam, callerLane.lane)) return;
+  }
+  throw Object.assign(new Error(text), { spawnRefused: true, code: "QUIET_HOURS", status: 409 });
+}
+
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   await verifyCaller(ctx); // X1b: role/lane/team below are the runner's record, not the env claim (403 propagates)
   const prompt = need(args, "prompt", "initialPrompt");
@@ -633,6 +651,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     labels[WRITER_FAMILY_LABEL] = writerStamp.join("+");
     labels[WRITER_SOURCE_LABEL] = "label";
   }
+  await refuseOnQuietHours(ctx, { team: labels.team, asLead }); // idea-2153: before createAgent (and before a lane-hold notice is claimed)
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   const env = {
     VS_ROLE: role,
