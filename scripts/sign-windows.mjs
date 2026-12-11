@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseRefusal } from "../server/release-gate.mjs";
 import { detachUpdaterKeyPassword, resolveSecret, withoutUpdaterKeyPassword } from "../server/secrets.mjs";
 
 export const CREDENTIAL_TARGET = "vibesquad/artifact-signing";
@@ -149,6 +150,12 @@ if (isMain) {
   // `tauri build` (signCommand) hands us its env, updater key password included; we never need it, so no child
   // (signtool sign/verify, the powershell credential read) may inherit it.
   detachUpdaterKeyPassword();
+  // R10 gate (model-agnostic-ops B4): signing is the Release Desk's, whatever the agent's provider. --check only reads config.
+  const refused = process.argv[2] === "--check" ? null : releaseRefusal(process.env, "scripts/sign-windows.mjs");
+  if (refused) {
+    console.error(refused);
+    process.exit(3);
+  }
   const arg = process.argv[2];
   try {
     if (arg === "--check") process.exitCode = runCheck();

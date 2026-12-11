@@ -64,7 +64,7 @@ describe("release.mjs as a child process (fixture copy, never the real checkout)
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fx");
     return { dir, git };
   }
-  const run = (dir, args) => spawnSync(process.execPath, [join(dir, "server", "release.mjs"), ...args], { cwd: dir, encoding: "utf8" });
+  const run = (dir, args) => spawnSync(process.execPath, [join(dir, "server", "release.mjs"), ...args], { cwd: dir, encoding: "utf8", env: { ...process.env, VS_AGENT_ID: "" } }); // R10 gate: an agent shell must not make the child look like an agent
 
   test("--help exits 0, prints usage, leaves the tree clean", () => {
     const { dir, git } = fixture();

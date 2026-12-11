@@ -1,10 +1,35 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T18:44:59.594Z",
+  "updatedAt": "2026-12-11T19:11:00.926Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
       "goal": "Capture the real ChatGPT cap message on day 1 of the owner's Codex login and replace the placeholder CODEX_QUOTA_RE (server/backend/runner-backend.mjs); workaround from mod-b5-codex, idea-2233",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "acp-mid-turn-drain-gate",
+      "goal": "ACP mid-turn drain via git-shim-style PATH gate for background shells, plus ACP R6 sleep coverage (long sleep / poll loop: no PATH shim possible for sleep, needs a shell-wrapper or adapter-level check; B4 dropped the sleep shim) (follow-ups from B4: acp.mjs ~:440 drain veto stays turn-end only)",
+      "files": [
+        "runner/adapters/acp.mjs",
+        "runner/git-shim",
+        "runner/drain-hook.mjs"
+      ],
+      "doneCheck": "an ACP fake agent running 'sleep 45' or 'while ...; do sleep 5; done' is refused, and a background shell during a restart drain is refused mid-turn",
+      "status": "todo"
+    },
+    {
+      "id": "agy-gpt-codex-family",
+      "goal": "reviewFamilyOf(antigravity-cli, gpt-*) -> codex; change test/review-writer-family.test.mjs:83 to codex (Bug13 ok 12-11); drop B3 agy-GPT writer workaround",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "custom-provider-family-rows",
+      "goal": "registered custom/fake providers carry a family row so their writer runs resolve (B7 fake-ACP proof depends on it)",
       "files": [],
       "doneCheck": "",
       "status": "todo"

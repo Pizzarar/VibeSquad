@@ -1,0 +1,33 @@
+#!/bin/sh
+# VibeSquad worker rule gate R19 (B4): scratch dirs. runner/git-guard.mjs applyGitShim puts this dir first on every role=worker
+# agent's PATH, for every provider. A mkdir whose targets are all relative, without `..`, run from inside a managed sanctuary
+# ($HOME/.vibesquad/...), execs the real mkdir at once; anything else goes to runner/cmd-guard-check.mjs, which refuses a dir
+# created outside the managed roots (loose folders, /tmp). Refusal, node missing or a crash refuse the mkdir (fail closed).
+real=
+oldifs=$IFS
+IFS=:
+set -f
+for d in $PATH; do
+  case $d in ''|*/git-shim|*/git-shim/) continue ;; esac
+  if [ -x "$d/mkdir" ] && [ ! -d "$d/mkdir" ] && ! [ "$d/mkdir" -ef "$0" ]; then real=$d/mkdir; break; fi
+done
+set +f
+IFS=$oldifs
+if [ -z "$real" ]; then echo "vs rule-gate: no real mkdir found on PATH after the worker shim" >&2; exit 127; fi
+
+fast=
+case $PWD in "${HOME:-/nonexistent}"/.vibesquad/*) fast=1 ;; esac
+if [ -n "$fast" ]; then
+  for a in "$@"; do
+    case $a in -*) ;; /*|~*|*..*|*'$'*) fast=; break ;; esac
+  done
+fi
+[ -n "$fast" ] && exec "$real" "$@"
+
+NODE_OPTIONS= "${VS_GIT_GUARD_NODE:-node}" "${0%/*}/../cmd-guard-check.mjs" mkdir "$@"
+rc=$?
+[ "$rc" -eq 0 ] && exec "$real" "$@"
+if [ "$rc" -ne 77 ]; then
+  echo "vs rule-gate: the mkdir check could not run (exit $rc, node=${VS_GIT_GUARD_NODE:-node}); refusing to be safe: mkdir $*" >&2
+fi
+exit 1

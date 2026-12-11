@@ -723,7 +723,7 @@ export function gitGuardDecision(input, { env = process.env } = {}) {
 /** The runner role that gets the guard (hook and PATH gate): the agent env (runner agentEnv's VS_ROLE) wins, then meta. */
 export const isWorkerAgent = (meta = {}, env = {}) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase() === 'worker';
 
-/** The dir whose `git` shim goes first on a worker's PATH. Holds nothing else, so no other command resolves there. */
+/** The dir whose shims go first on a worker's PATH: `git` (idea-888) plus the B4 rule gate `mkdir` (R19). No `sleep` shim: it ran for a worker's whole process tree and broke test child processes (R6 is hook-only). */
 export const GIT_SHIM_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'git-shim');
 /** Env var naming the node binary the shim runs the check with (the runner's own node); unset -> `node` from PATH. */
 export const GIT_SHIM_NODE_ENV = 'VS_GIT_GUARD_NODE';
@@ -731,6 +731,7 @@ export const GIT_SHIM_NODE_ENV = 'VS_GIT_GUARD_NODE';
 // A shim that lost its exec bit (a copy that dropped the mode) is skipped by every PATH lookup: git would run unguarded with
 // no error. Restore 0755 once per runner process; a missing file stays a silent miss (the Claude hook still covers Claude).
 const executableOk = new Set();
+const SHIM_COMMANDS = ['git', 'mkdir'];
 function ensureExecutable(file) {
   if (executableOk.has(file)) return;
   try { accessSync(file, fsConstants.X_OK); executableOk.add(file); return; } catch { /* not executable or missing */ }
@@ -774,7 +775,7 @@ export function applyGitShim(env, { worker = false, platform = process.platform,
   const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d));
   delete env[GIT_SHIM_NODE_ENV];
   if (worker) {
-    ensureExecutable(path.join(shimDir, 'git'));
+    for (const cmd of SHIM_COMMANDS) ensureExecutable(path.join(shimDir, cmd));
     env.PATH = [shimDir, ...rest].join(':');
     // Only a real node binary: a runner hosted in another executable (electron etc.) leaves the shim on PATH's node.
     if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env[GIT_SHIM_NODE_ENV] = execPath;
