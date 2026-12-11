@@ -1,0 +1,455 @@
+// idea-2040 block A (docs/PLAN_INBOX_1211A.md): managed scratch keyed by unit, swept after the unit's branch merges.
+// Tier A: the sweep fails closed (unmerged, merged-unknown, no own commit, worktree still there, live cwd, open handle,
+// dirty/unpushed clone, .vs-keep, path escape all keep the dir), dry run by default, links never followed.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import {
+  SCRATCH_KEEP_MARKER,
+  SCRATCH_MANAGED_MARKER,
+  assertManagedScratchPath,
+  buildRemoteScratchCreateScript,
+  buildRemoteScratchSweepScript,
+  createLocalScratch,
+  createRemoteScratch,
+  formatScratchList,
+  inferScratchKey,
+  listLocalScratch,
+  listRemoteScratch,
+  parseRemoteScratchLines,
+  readScratchRecords,
+  recordScratch,
+  remoteScriptFits,
+  resolveManagedScratchRoot,
+  sweepRemoteScratch,
+  sweepRemoteScratchPhase,
+  sweepScratch,
+} from "../server/managed-scratch.mjs";
+import { buildPsWrapper, buildScratchPrunePsScript, buildShCommand, parseRemoteArgs, scratchNameOf } from "../cli/remote.mjs";
+import { sweepAllRepos } from "../server/team-worktrees.mjs";
+import { createWorktreeAutoSweep } from "../server/worktree-autosweep.mjs";
+
+const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 }).trim();
+
+function initRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  git(["init", "-q", "-b", "master"], dir);
+  git(["config", "user.email", "t@example.invalid"], dir);
+  git(["config", "user.name", "t"], dir);
+  writeFileSync(join(dir, "README.md"), "base\n");
+  git(["add", "."], dir);
+  git(["commit", "-q", "-m", "init"], dir);
+}
+function commitIn(dir, rel, text) {
+  writeFileSync(join(dir, rel), text);
+  git(["add", rel], dir);
+  git(["commit", "-q", "-m", `edit ${rel}`], dir);
+}
+/** A unit branch with one commit of its own made in a linked worktree; merged into master unless `merge: false`; worktree removed unless `keepWt`. */
+function unitBranch(repo, wtBase, branch, { merge = true, keepWt = false } = {}) {
+  const wt = join(wtBase, branch);
+  git(["worktree", "add", "-q", "-b", branch, wt], repo);
+  commitIn(wt, `${branch}.txt`, `${branch}\n`);
+  if (merge) git(["merge", "-q", "--no-ff", "-m", `Merge branch '${branch}'`, branch], repo);
+  if (!keepWt) git(["worktree", "remove", "--force", wt], repo);
+  return wt;
+}
+const OLD = Date.parse("2026-01-01T00:00:00Z");
+const NOW = OLD + 7 * 24 * 3600_000;
+const byUnit = (res) => Object.fromEntries(res.results.map((r) => [r.unit, r]));
+
+async function withTmp(fn) {
+  const root = mkdtempSync(join(tmpdir(), "vs-2040-"));
+  try {
+    return await fn(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("resolveManagedScratchRoot: VIBESQUAD_SCRATCH_DIR wins; else a sibling of the worktree sanctuary", () => {
+  assert.equal(resolveManagedScratchRoot({ VIBESQUAD_SCRATCH_DIR: "/x/s" }), resolve("/x/s"));
+  assert.equal(resolveManagedScratchRoot({ VIBESQUAD_WORKTREES_DIR: "/x/vs/worktrees" }), resolve("/x/vs/scratch"));
+});
+
+test("create on forge: <root>/<project>/<unit>, project marked, record unit -> branch; idempotent; one unit, one branch", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const a = createLocalScratch({ root, project: "VibeSquad", unit: "bug-1", branch: "bug-1", repoRoot: tmp, now: OLD });
+    assert.equal(a.path, join(root, "VibeSquad", "bug-1"));
+    assert.equal(a.created, true);
+    assert.ok(existsSync(join(root, "VibeSquad", SCRATCH_MANAGED_MARKER)));
+    const again = createLocalScratch({ root, project: "VibeSquad", unit: "bug-1", branch: "bug-1", repoRoot: tmp, now: NOW });
+    assert.equal(again.created, false);
+    const recs = readScratchRecords(root);
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].createdAt, new Date(OLD).toISOString(), "an existing record keeps its createdAt");
+    assert.throws(() => createLocalScratch({ root, project: "VibeSquad", unit: "bug-1", branch: "other" }), /already records branch/);
+    assert.throws(() => createLocalScratch({ root, project: "VibeSquad", unit: "../x", branch: "b" }), /contains "\.\."/);
+    assert.throws(() => createLocalScratch({ root, project: "..", unit: "u", branch: "b" }), /refused/);
+    assert.equal(scratchNameOf("feature/x"), "feature-x");
+  }));
+
+test("create on mediapp (runPs stubbed): script makes + marks the unit dir; record kept on forge; busy and junction refuse", () =>
+  withTmp(async (tmp) => {
+    const root = join(tmp, "scratch");
+    const calls = [];
+    const runPs = async (host, script) => {
+      calls.push({ host, script });
+      return { exitCode: 0, stdout: "noise\r\nVS-SCRATCH PATH C:\\Users\\a\\vs-scratch\\VibeSquad\\u-1\r\n", stderr: "" };
+    };
+    const r = await createRemoteScratch({ root, host: "mediapp", project: "VibeSquad", unit: "u-1", branch: "u-1", repoRoot: tmp, runPs });
+    assert.equal(r.path, "C:\\Users\\a\\vs-scratch\\VibeSquad\\u-1");
+    assert.equal(calls[0].host, "mediapp");
+    assert.match(calls[0].script, /'VibeSquad'/);
+    assert.match(calls[0].script, /'u-1'/);
+    assert.ok(calls[0].script.includes(SCRATCH_MANAGED_MARKER));
+    const rec = readScratchRecords(root).find((x) => x.host === "mediapp");
+    assert.equal(rec.unit, "u-1");
+    assert.equal(rec.path, r.path);
+    await assert.rejects(createRemoteScratch({ root, host: "mediapp", project: "P", unit: "u-2", runPs: async () => ({ exitCode: 75, stdout: "" }) }), /busy/);
+    await assert.rejects(createRemoteScratch({ root, host: "mediapp", project: "P", unit: "u-3", runPs: async () => ({ exitCode: 3, stdout: "VS-SCRATCH ESCAPE\n" }) }), /junction/);
+    assert.equal(readScratchRecords(root).length, 1, "a failed create records nothing");
+    await assert.rejects(createRemoteScratch({ root, host: "bad host", project: "P", unit: "u", runPs }), /refused scratch host/);
+    assert.ok(buildRemoteScratchCreateScript("P", "u").includes("ReparsePoint"));
+  }));
+
+test("sweep: merged + worktree gone is removed; unmerged, live cwd, dirty, unpushed, branch missing, no own commit, worktree present, pinned, fresh, open handle are kept; dry run by default", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const wtBase = join(tmp, "wts");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    const units = {
+      done: unitBranch(repo, wtBase, "u-done"),
+      unmerged: unitBranch(repo, wtBase, "u-unmerged", { merge: false }),
+      live: unitBranch(repo, wtBase, "u-live"),
+      dirty: unitBranch(repo, wtBase, "u-dirty"),
+      unpushed: unitBranch(repo, wtBase, "u-unpushed"),
+      pinned: unitBranch(repo, wtBase, "u-pinned"),
+      wt: unitBranch(repo, wtBase, "u-wt", { keepWt: true }),
+      open: unitBranch(repo, wtBase, "u-open"),
+      fresh: unitBranch(repo, wtBase, "u-fresh"),
+    };
+    git(["branch", "u-noown"], repo); // created at master, never committed on: merged by ancestry alone
+    const mk = (unit, branch = unit, now = OLD) => createLocalScratch({ root, project: "P", unit, branch, repoRoot: repo, now }).path;
+    const dirs = {};
+    for (const u of ["u-done", "u-unmerged", "u-live", "u-dirty", "u-unpushed", "u-pinned", "u-wt", "u-open", "u-noown"]) dirs[u] = mk(u);
+    dirs["u-missing"] = mk("u-missing", "gone-branch");
+    dirs["u-fresh"] = mk("u-fresh", "u-fresh", NOW - 60_000);
+    for (const d of Object.values(dirs)) writeFileSync(join(d, "big.bin"), "x".repeat(1000));
+    git(["clone", "-q", repo, join(dirs["u-dirty"], "clone")], tmp);
+    writeFileSync(join(dirs["u-dirty"], "clone", "README.md"), "changed\n");
+    git(["clone", "-q", repo, join(dirs["u-unpushed"], "clone")], tmp);
+    git(["config", "user.email", "t@example.invalid"], join(dirs["u-unpushed"], "clone"));
+    git(["config", "user.name", "t"], join(dirs["u-unpushed"], "clone"));
+    commitIn(join(dirs["u-unpushed"], "clone"), "n.txt", "n\n");
+    writeFileSync(join(dirs["u-pinned"], SCRATCH_KEEP_MARKER), "");
+    const liveCwds = [join(dirs["u-live"], "sub")];
+    const fd = openSync(join(dirs["u-open"], "big.bin"), "r");
+    try {
+      const common = { root, now: NOW, freshGraceMs: 3600_000, liveCwds };
+      // Dry run is the default: nothing removed, the merged unit reported.
+      const dry = sweepScratch(common);
+      assert.equal(dry.apply, false);
+      const d = byUnit(dry);
+      assert.equal(d["u-done"].action, "would-remove");
+      assert.equal(d["u-done"].bytes, 1000);
+      assert.ok(Object.values(dirs).every((p) => existsSync(p)), "a dry run removes nothing");
+      // Apply without a roster keeps everything.
+      const blind = byUnit(sweepScratch({ ...common, apply: true, liveCwds: null }));
+      assert.equal(blind["u-done"].reason, "live-cwd-unknown");
+      assert.ok(existsSync(dirs["u-done"]));
+
+      const res = sweepScratch({ ...common, apply: true });
+      const by = byUnit(res);
+      assert.equal(by["u-done"].action, "removed");
+      assert.equal(existsSync(dirs["u-done"]), false);
+      const expect = {
+        "u-unmerged": "unmerged",
+        "u-live": "live-cwd",
+        "u-dirty": "dirty",
+        "u-unpushed": "unpushed",
+        "u-pinned": "pinned",
+        "u-wt": "worktree-present",
+        "u-missing": "branch-missing",
+        "u-noown": "no-own-commit",
+        "u-fresh": "fresh",
+      };
+      if (process.platform === "linux") expect["u-open"] = "open-handle";
+      for (const [u, reason] of Object.entries(expect)) {
+        assert.equal(by[u].action, "kept", u);
+        assert.equal(by[u].reason, reason, u);
+        assert.ok(existsSync(dirs[u]), u);
+      }
+      assert.equal(by["u-unmerged"].merged, false);
+      assert.equal(by["u-missing"].merged, null, "branch missing = merged unknown (fail closed)");
+      assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-done"), "the removed unit's record is dropped");
+      assert.equal(readdirSync(join(root, ".trash")).length, 0, "the trash is emptied");
+      for (const b of Object.keys(units).map((k) => `u-${k}`)) assert.ok(git(["rev-parse", "--verify", `refs/heads/${b}`], repo), "branch refs are never touched");
+      // A holder probe that cannot answer keeps the dir.
+      const unk = byUnit(sweepScratch({ ...common, apply: true, holdersOf: () => null, only: (r) => r.unit === "u-fresh", freshGraceMs: 0 }));
+      assert.equal(unk["u-fresh"].reason, "open-handle-unknown");
+      // A refreshed roster that now holds the dir keeps it; an unreadable refresh keeps it too.
+      const late = byUnit(sweepScratch({ ...common, apply: true, freshGraceMs: 0, only: (r) => r.unit === "u-fresh", refreshLiveCwds: () => [dirs["u-fresh"]] }));
+      assert.equal(late["u-fresh"].reason, "live-cwd");
+      const lateUnk = byUnit(sweepScratch({ ...common, apply: true, freshGraceMs: 0, only: (r) => r.unit === "u-fresh", refreshLiveCwds: () => null }));
+      assert.equal(lateUnk["u-fresh"].reason, "live-cwd-unknown");
+      // A lost sweep lock keeps it.
+      const lost = byUnit(sweepScratch({ ...common, apply: true, freshGraceMs: 0, only: (r) => r.unit === "u-fresh", heartbeat: () => false }));
+      assert.equal(lost["u-fresh"].reason, "sweep-lock-lost");
+      assert.ok(existsSync(dirs["u-fresh"]));
+      // dryRunGoneBranches only changes dry-run reporting; apply still needs the worktree gone.
+      const assumed = byUnit(sweepScratch({ ...common, only: (r) => r.unit === "u-wt", dryRunGoneBranches: new Set(["u-wt"]) }));
+      assert.equal(assumed["u-wt"].action, "would-remove");
+      const assumedApply = byUnit(sweepScratch({ ...common, apply: true, only: (r) => r.unit === "u-wt", dryRunGoneBranches: new Set(["u-wt"]) }));
+      assert.equal(assumedApply["u-wt"].reason, "worktree-present");
+    } finally {
+      closeSync(fd);
+    }
+  }));
+
+test("paths: .. and symlinked unit/project dirs are refused; the sweep never follows a link out of the root", { skip: process.platform === "win32" && "symlinks need privileges" }, () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const outside = join(tmp, "outside");
+    initRepo(repo);
+    unitBranch(repo, join(tmp, "wts"), "u-link");
+    unitBranch(repo, join(tmp, "wts"), "u-plink");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "precious.txt"), "keep me");
+    mkdirSync(join(root, "P"), { recursive: true });
+    symlinkSync(outside, join(root, "P", "u-link"));
+    recordScratch(root, { project: "P", unit: "u-link", branch: "u-link", repoRoot: repo, now: OLD });
+    mkdirSync(join(outside, "u-plink"));
+    symlinkSync(outside, join(root, "Q"));
+    recordScratch(root, { project: "Q", unit: "u-plink", branch: "u-plink", repoRoot: repo, now: OLD });
+    assert.throws(() => assertManagedScratchPath(join(root, "P", "u-link"), root), (e) => e.code === "EESCAPE");
+    assert.throws(() => assertManagedScratchPath(join(root, "Q", "u-plink"), root), (e) => e.code === "EESCAPE");
+    assert.throws(() => assertManagedScratchPath(`${root}/P/../P/x`, root), /contains \.\./);
+    assert.throws(() => assertManagedScratchPath(root, root), (e) => e.code === "EESCAPE");
+    assert.throws(() => recordScratch(root, { project: "P", unit: "../../etc", branch: "b" }), /refused/);
+    assert.throws(() => createLocalScratch({ root, project: "Q", unit: "new", branch: "new" }), /link or not a directory/);
+    const by = byUnit(sweepScratch({ root, apply: true, liveCwds: [], now: NOW, freshGraceMs: 0 }));
+    assert.equal(by["u-link"].reason, "escape");
+    assert.equal(by["u-plink"].reason, "escape");
+    assert.equal(readFileSync(join(outside, "precious.txt"), "utf8"), "keep me");
+    assert.ok(existsSync(join(outside, "u-plink")));
+  }));
+
+test("list: a 300 GB unit dir (capped walk) shows biggest first with merged state; unregistered dirs of marked projects show too", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    unitBranch(repo, join(tmp, "wts"), "u-big");
+    createLocalScratch({ root, project: "P", unit: "u-big", branch: "u-big", repoRoot: repo, now: OLD });
+    createLocalScratch({ root, project: "P", unit: "u-small", branch: "u-small", repoRoot: repo, now: OLD });
+    mkdirSync(join(root, "P", "stray"));
+    const sizeOf = (d) => (d.endsWith("u-big") ? { bytes: 300 * 1024 ** 3, capped: true } : { bytes: 10, capped: false });
+    const rows = listLocalScratch({ root, sizeOf });
+    assert.deepEqual(
+      rows.map((r) => r.unit),
+      ["u-big", "u-small", "stray"],
+    );
+    assert.equal(rows[0].merged, true);
+    assert.equal(rows[1].merged, null);
+    assert.equal(rows[1].mergedNote, "branch-missing");
+    assert.equal(rows[2].registered, false);
+    const text = formatScratchList(rows);
+    assert.match(text.split("\n")[0], /^\s*>=300(\.0)? GB\s+local\s+P\/u-big\s+u-big\s+merged\(/);
+    assert.match(text, /P\/stray .*unknown\(unregistered\)/);
+    assert.equal(formatScratchList([]), "(no managed scratch)\n");
+  }));
+
+test("remote sweep: busy / unreachable keep every unit; dry run never accepts a removal; apply drops records of removed units", () =>
+  withTmp(async (tmp) => {
+    const root = join(tmp, "scratch");
+    const mk = (unit) => recordScratch(root, { host: "mediapp", project: "P", unit, branch: unit, repoRoot: tmp, now: OLD });
+    const cands = ["a", "b"].map(mk).map((r) => ({ ...r, file: readScratchRecords(root).find((x) => x.unit === r.unit).file }));
+    const busy = await sweepRemoteScratch({ candidates: cands, apply: true, runPs: async () => ({ exitCode: 75, stdout: "" }) });
+    assert.deepEqual(busy.results.map((r) => r.reason), ["remote-busy", "remote-busy"]);
+    const down = await sweepRemoteScratch({ candidates: cands, apply: true, runPs: async () => { throw new Error("ssh"); } });
+    assert.deepEqual(down.results.map((r) => r.reason), ["remote-unreachable", "remote-unreachable"]);
+    const line = (unit, action, reason = null) => `VS-SCRATCH ${JSON.stringify({ project: "P", unit, action, reason, bytes: 5, capped: false })}`;
+    const lie = await sweepRemoteScratch({ candidates: cands, runPs: async () => ({ exitCode: 0, stdout: `${line("a", "removed")}\n${line("b", "would-remove")}` }) });
+    assert.equal(lie.apply, false);
+    assert.equal(lie.results[0].reason, "unexpected-remote-removal");
+    assert.equal(lie.results[1].action, "would-remove");
+    let script = "";
+    const ok = await sweepRemoteScratch({
+      candidates: cands,
+      apply: true,
+      runPs: async (h, s) => {
+        script = s;
+        return { exitCode: 0, stdout: `${line("a", "removed")}\r\n${line("b", "kept", "dirty")}\r\ngarbage` };
+      },
+    });
+    assert.match(script, /\$A=1/);
+    assert.deepEqual(ok.results.map((r) => [r.unit, r.action, r.reason]), [["a", "removed", null], ["b", "kept", "dirty"]]);
+    assert.deepEqual(readScratchRecords(root).map((r) => r.unit), ["b"]);
+    assert.equal(parseRemoteScratchLines("VS-SCRATCH {bad json\nVS-SCRATCH {\"project\":1}").size, 0);
+    assert.match(buildRemoteScratchSweepScript([{ project: "P", unit: "a" }]), /\$A=0/);
+    const six = Array.from({ length: 6 }, (_, i) => ({ project: "VibeSquad", unit: `bug-unit-with-a-long-name-${i}` }));
+    assert.ok(remoteScriptFits(buildRemoteScratchSweepScript(six, { apply: true })), "a full batch fits the Windows command limit");
+    // list: exit 75 is reported as busy, not as an empty host
+    await assert.rejects(listRemoteScratch({ root, host: "mediapp", runPs: async () => ({ exitCode: 75, stdout: "" }) }), /busy/);
+    const rows = await listRemoteScratch({ root, host: "mediapp", merged: false, runPs: async () => ({ exitCode: 0, stdout: `${line("b", "listed")}\n${line("z", "listed")}` }) });
+    assert.deepEqual(rows.map((r) => [r.unit, r.registered]), [["b", true], ["z", false]]);
+  }));
+
+test("remote phase: apply re-takes the sweep lock (busy keeps all), re-judges on forge, a failed re-judge keeps all", () =>
+  withTmp(async (tmp) => {
+    const root = join(tmp, "scratch");
+    const cand = { host: "mediapp", project: "P", unit: "a", branch: "a" };
+    let ran = 0;
+    const runPs = async () => {
+      ran++;
+      return { exitCode: 0, stdout: "" };
+    };
+    const busy = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => null, runPs });
+    assert.equal(busy.busy, true);
+    assert.equal(busy.results[0].reason, "sweep-busy");
+    const rel = Object.assign(() => {}, { beat: () => true });
+    const failed = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => rel, runPs, judge: async () => { throw new Error("worker died"); } });
+    assert.equal(failed.results[0].reason, "rejudge-failed");
+    // No record for the candidate any more: the forge re-judge drops it, the host is never asked.
+    const gone = await sweepRemoteScratchPhase({ candidates: [cand], apply: true, root, acquire: () => rel, runPs });
+    assert.deepEqual(gone.results, []);
+    assert.equal(ran, 0);
+    const local = await sweepRemoteScratchPhase({ candidates: [{ ...cand, host: "local" }], apply: true, root, runPs });
+    assert.deepEqual(local.results, []);
+  }));
+
+test("vs remote --scratch: unit-keyed wrapper (ps + sh), --unit needs --scratch, prune skips managed project dirs, key from a worktree cwd", () =>
+  withTmp((tmp) => {
+    const ps = buildPsWrapper("echo hi", { pidFileName: "p.pid", scratch: true, agentId: "rn-1", scratchKey: { project: "VibeSquad", unit: "bug-2040a" } });
+    assert.match(ps, /'vs-scratch'\) 'VibeSquad'/);
+    assert.match(ps, /\$__vsScratchDir = Join-Path \$__vsScratchProj 'bug-2040a'/);
+    assert.ok(ps.includes(SCRATCH_MANAGED_MARKER));
+    assert.ok(!ps.includes("'rn-1'"), "the unit key replaces the agent-id dir");
+    const legacy = buildPsWrapper("echo hi", { pidFileName: "p.pid", scratch: true, agentId: "rn-1" });
+    assert.ok(legacy.includes("'rn-1'") && !legacy.includes(SCRATCH_MANAGED_MARKER), "no key: legacy agent dir unchanged");
+    const sh = buildShCommand("dir", { scratch: true, scratchKey: { project: "VibeSquad", unit: "u" } });
+    assert.ok(sh.includes("%USERPROFILE%\\vs-scratch\\VibeSquad\\u") && sh.includes(SCRATCH_MANAGED_MARKER));
+    assert.throws(() => parseRemoteArgs(["mediapp", "--unit", "u", "--", "echo"]), /need --scratch/);
+    assert.throws(() => parseRemoteArgs(["mediapp", "--scratch", "--unit", "..", "--", "echo"]), /refused/);
+    const opts = parseRemoteArgs(["mediapp", "--scratch", "--unit", "feat/x", "--project", "VibeSquad", "--", "echo"]);
+    assert.deepEqual([opts.scratchUnit, opts.scratchProject], ["feat-x", "VibeSquad"]);
+    const prune = buildScratchPrunePsScript({ pidFileName: "p.pid", agentId: "rn-1" });
+    assert.ok(prune.includes(`Join-Path $__vsFull '${SCRATCH_MANAGED_MARKER}'`) && /\{ continue \}/.test(prune));
+    const wtRoot = join(tmp, "worktrees");
+    mkdirSync(join(wtRoot, "VibeSquad", "bug-2040a", "src"), { recursive: true });
+    assert.deepEqual(inferScratchKey({ cwd: join(wtRoot, "VibeSquad", "bug-2040a", "src"), worktreeRoot: wtRoot }), { project: "VibeSquad", unit: "bug-2040a" });
+    assert.equal(inferScratchKey({ cwd: tmp, worktreeRoot: wtRoot }), null);
+    assert.deepEqual(inferScratchKey({ cwd: tmp, unit: "u", mainCheckout: join(tmp, "Proj") }), { project: "Proj", unit: "u" });
+    assert.equal(inferScratchKey({ cwd: tmp, unit: "u" }), null, "no project: no key");
+  }));
+
+test("vs worktree sweep path: sweepAllRepos runs the scratch hook in the same pass and summarizes it", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    unitBranch(repo, join(sanct, "repo"), "u-a", { keepWt: true });
+    createLocalScratch({ root, project: "repo", unit: "u-a", branch: "u-a", repoRoot: repo, now: OLD });
+    let seen = null;
+    const res = sweepAllRepos({
+      root: sanct,
+      liveCwds: [],
+      freshGraceMs: 0,
+      scratchSweep: ({ heartbeat, report }) => {
+        seen = { heartbeat, report };
+        const gone = new Set(report.repos.flatMap((r) => r.results.filter((x) => x.action === "would-remove").map((x) => x.branch)));
+        return sweepScratch({ root, liveCwds: [], now: NOW, freshGraceMs: 0, dryRunGoneBranches: gone });
+      },
+    });
+    assert.equal(seen.heartbeat, null, "dry run holds no lock");
+    assert.equal(byUnit(res.scratch)["u-a"].action, "would-remove");
+    assert.equal(res.summary.scratch.remove, 1);
+    const applied = sweepAllRepos({ root: sanct, apply: true, liveCwds: [], freshGraceMs: 0, scratchSweep: ({ heartbeat }) => sweepScratch({ root, apply: true, liveCwds: [], now: NOW, freshGraceMs: 0, heartbeat }) });
+    assert.equal(byUnit(applied.scratch)["u-a"].action, "removed", "worktree removed first, then its scratch in the same locked pass");
+    assert.equal(existsSync(join(root, "repo", "u-a")), false);
+    const boom = sweepAllRepos({ root: sanct, scratchSweep: () => { throw new Error("x"); } });
+    assert.equal(boom.scratch.error, "x");
+  }));
+
+test("auto-sweep: a merge that moves master sweeps that unit's forge scratch after its worktree, and sends its mediapp scratch to the host", () =>
+  withTmp(async (tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    const wt = join(sanct, "repo", "u-auto");
+    git(["worktree", "add", "-q", "-b", "u-auto", wt], repo);
+    commitIn(wt, "a.txt", "a\n");
+    const other = join(sanct, "repo", "u-other");
+    git(["worktree", "add", "-q", "-b", "u-other", other], repo);
+    commitIn(other, "o.txt", "o\n");
+    const local = createLocalScratch({ root, project: "repo", unit: "u-auto", branch: "u-auto", repoRoot: repo, now: OLD }).path;
+    const untouched = createLocalScratch({ root, project: "repo", unit: "u-other", branch: "u-other", repoRoot: repo, now: OLD }).path;
+    recordScratch(root, { host: "mediapp", project: "repo", unit: "u-auto", branch: "u-auto", repoRoot: repo, now: OLD });
+    const scripts = [];
+    const runPs = async (host, script) => {
+      scripts.push({ host, script });
+      const apply = /\$A=1/.test(script);
+      return { exitCode: 0, stdout: `VS-SCRATCH ${JSON.stringify({ project: "repo", unit: "u-auto", action: apply ? "removed" : "would-remove", bytes: 7, capped: false })}\n` };
+    };
+    const agents = [{ id: "w", cwd: tmp, status: "idle" }];
+    const dryLogs = [];
+    const logs = [];
+    const dry = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now: () => NOW });
+    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, log: (t) => logs.push(t), now: () => NOW });
+    await dry.tick();
+    await sweep.tick(); // baselines
+    git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u-auto'", "u-auto"], repo);
+    const dres = await dry.tick();
+    const ds = Object.fromEntries(dres.scratch.map((r) => [`${r.host}/${r.unit}`, r]));
+    assert.equal(ds["local/u-auto"].action, "would-remove", "dry run reports the scratch the worktree removal would free");
+    assert.equal(ds["mediapp/u-auto"].action, "would-remove");
+    assert.ok(existsSync(local));
+    assert.ok(dryLogs.some((t) => /^scratch-autosweep would-remove host=local unit=repo\/u-auto /.test(t)), dryLogs.join("\n"));
+    assert.ok(scripts.every((s) => /\$A=0/.test(s.script)));
+    const res = await sweep.tick();
+    const s = Object.fromEntries(res.scratch.map((r) => [`${r.host}/${r.unit}`, r]));
+    assert.equal(res.results.find((r) => r.branch === "u-auto").action, "removed");
+    assert.equal(s["local/u-auto"].action, "removed");
+    assert.equal(existsSync(local), false);
+    assert.equal(s["mediapp/u-auto"].action, "removed");
+    assert.ok(scripts.some((x) => x.host === "mediapp" && /\$A=1/.test(x.script)));
+    assert.ok(existsSync(untouched), "an unmerged unit's scratch is not a candidate");
+    assert.equal(s["local/u-other"], undefined);
+    assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-auto"));
+    assert.ok(logs.some((t) => /^scratch-autosweep removed host=mediapp unit=repo\/u-auto branch=u-auto bytes=7$/.test(t)), logs.join("\n"));
+  }));
+
+test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root, and vs worktree sweep reports scratch (dry run)", () =>
+  withTmp((tmp) => {
+    const vs = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const wt = join(tmp, "sanct", "repo", "u1");
+    git(["worktree", "add", "-q", "-b", "u1", wt], repo);
+    commitIn(wt, "a.txt", "a\n");
+    git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u1'", "u1"], repo);
+    const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: join(tmp, "sanct"), VIBESQUAD_SCRATCH_DIR: join(tmp, "scratch") };
+    const run = (args, cwd) => execFileSync(process.execPath, [vs, ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    assert.equal(run(["scratch", "root"], tmp).trim(), join(tmp, "scratch"));
+    const made = JSON.parse(run(["scratch", "create", "--json"], wt));
+    assert.deepEqual([made.project, made.unit, made.branch, made.path], ["repo", "u1", "u1", join(tmp, "scratch", "repo", "u1")]);
+    assert.equal(run(["scratch", "create", "u2", "--project", "repo", "--branch", "feat/u2"], tmp).trim(), join(tmp, "scratch", "repo", "u2"));
+    const rf = join(tmp, "scratch", ".registry", "local", "repo", "u1.json");
+    writeFileSync(rf, JSON.stringify({ ...JSON.parse(readFileSync(rf, "utf8")), createdAt: new Date(OLD).toISOString() }));
+    assert.match(run(["scratch", "list"], tmp), /repo\/u1 +u1 +merged\(/);
+    const out = JSON.parse(run(["worktree", "sweep", "--quiet"], tmp));
+    const s = Object.fromEntries(out.scratch.results.map((r) => [r.unit, r]));
+    assert.equal(out.apply, false);
+    assert.equal(s.u1.action, "would-remove", JSON.stringify(out.scratch));
+    assert.equal(s.u2.reason, "fresh");
+    assert.ok(existsSync(join(tmp, "scratch", "repo", "u1")) && existsSync(wt), "dry run removes nothing");
+  }));
