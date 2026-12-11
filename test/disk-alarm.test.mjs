@@ -169,3 +169,42 @@ test("off win32 a volume is its device id: dev:<id>, shared by paths on one devi
   assert.equal(await defaultVolumeKey("/home/u", "linux", probe), "dev:1");
   assert.equal(await defaultVolumeKey("D:/x", "win32", probe), "D:");
 });
+
+test("inodes below 20% alarm with blocks healthy; re-arm needs both above 25%", async () => {
+  const p = { blocks: 80, inodes: 50 };
+  const logs = [];
+  let t = 1_000_000;
+  const alarm = createDiskAlarm({
+    platform: "linux",
+    targets: ["/tmp"],
+    volumeKey: async () => "dev:9",
+    stat: async () => ({ total: 1000 * 1024 ** 3, free: p.blocks * 10 * 1024 ** 3, inodes: 1000, inodesFree: p.inodes * 10 }),
+    now: () => t,
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  const needs = () => logs.filter((l) => l.type === "needs-you");
+  const tick = async () => { t += 10 * MIN; await alarm.tick(); };
+  await tick();
+  assert.equal(logs[0].text, "disk-free drive=dev:9 free=800.0 pct=80 inodes=50");
+  p.inodes = 5; await tick();
+  assert.equal(needs().length, 1);
+  assert.match(needs()[0].text, /^Disk low on dev:9: 800\.0 GB free \(80%\), 5% inodes\./);
+  assert.equal(logs.filter((l) => l.type === "metric").length, 2); // the inode drop alone logs a new metric
+  p.inodes = 22; await tick(); p.inodes = 19; await tick();
+  assert.equal(needs().length, 1); // not re-armed at 22
+  p.inodes = 60; await tick(); p.blocks = 10; await tick();
+  assert.equal(needs().length, 2); // re-armed, then blocks cross
+});
+
+test("a volume with no inode table (files=0) is judged on blocks only", async () => {
+  const logs = [];
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"],
+    stat: async () => ({ total: 1000, free: 500, inodes: 0, inodesFree: 0 }),
+    log: async (type, text) => logs.push({ type, text }),
+  });
+  const [r] = await alarm.tick();
+  assert.equal(r.ipct, null);
+  assert.equal(r.raised, false);
+  assert.ok(!logs[0].text.includes("inodes"), logs[0].text);
+});

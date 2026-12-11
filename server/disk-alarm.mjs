@@ -1,10 +1,12 @@
 // M1 (PLAN_DISK_LIFECYCLE_1121, idea-464 part 5): disk-free alarm. Every 10 min read free/total for the drive holding the VS
 // sanctuary/runtime (%LOCALAPPDATA%) and the projects drive. Logs a `metric` 'disk-free drive=<X> free=<GB> pct=<n>' (at most hourly unless pct
 // moves >2 points), and raises ONE needs-you to the Squad Overlord per episode when free < 20%; re-arms once free recovers above 25%.
+// Inodes (PLAN_INBOX_1211A B): each volume with an inode table is also alarmed on free inode %, same threshold and re-arm;
+// off win32 the tmpdir (/tmp tmpfs) is a target.
 // Same shape as idle-lane-kick.mjs: setInterval tick, errors caught, VS_DISK_ALARM=0 opts out. All I/O injectable for tests.
 import { stat as fsStat, statfs } from "node:fs/promises";
 import { dirname, parse } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { primaryProjectsDir } from "./brief-path.mjs";
 import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
@@ -44,7 +46,10 @@ async function viaExisting(p, fn, probe = fsStat) {
 
 async function defaultStat(p) {
   const s = await viaExisting(p, (q) => statfs(q));
-  return { free: Number(s.bavail) * Number(s.bsize), total: Number(s.blocks) * Number(s.bsize) };
+  return {
+    free: Number(s.bavail) * Number(s.bsize), total: Number(s.blocks) * Number(s.bsize),
+    inodesFree: Number(s.ffree), inodes: Number(s.files),
+  };
 }
 
 /** Off win32 a volume is its device id (`stat.dev`), not a path root: `/` alone would lump every mount into one. */
@@ -61,7 +66,8 @@ export function defaultTargets(rootDir, { platform = process.platform, env = pro
   const local = env.LOCALAPPDATA || homedir();
   const base = [local, primaryProjectsDir(rootDir)];
   // Off win32 the sanctuary is not under LOCALAPPDATA, so it can sit on its own volume: watch it explicitly.
-  return platform === "win32" ? base : [...base, resolveManagedWorktreeRoot(env)];
+  // /tmp is often its own tmpfs with a small inode table (idea-1636).
+  return platform === "win32" ? base : [...base, resolveManagedWorktreeRoot(env), tmpdir()];
 }
 
 export function createDiskAlarm({
@@ -97,24 +103,30 @@ export function createDiskAlarm({
       if (!(s.total > 0)) continue;
       const pct = Math.round((s.free / s.total) * 100);
       const freeGb = (s.free / GB).toFixed(1);
+      // NTFS, btrfs and friends report no inode table (files = 0): blocks only there.
+      const ipct = s.inodes > 0 ? Math.round((s.inodesFree / s.inodes) * 100) : null;
       const t0 = now();
-      const st = state.get(drive) ?? { loggedAt: -Infinity, loggedPct: null, alarmed: false };
+      const st = state.get(drive) ?? { loggedAt: -Infinity, loggedPct: null, loggedIpct: null, alarmed: false };
       state.set(drive, st);
       let logged = false, raised = false;
-      if (t0 - st.loggedAt >= DISK_LOG_EVERY_MS || Math.abs(pct - st.loggedPct) > DISK_LOG_DELTA_PTS) {
-        await log("metric", `disk-free drive=${drive} free=${freeGb} pct=${pct}`);
+      const moved = Math.abs(pct - st.loggedPct) > DISK_LOG_DELTA_PTS || (ipct !== null && Math.abs(ipct - st.loggedIpct) > DISK_LOG_DELTA_PTS);
+      if (t0 - st.loggedAt >= DISK_LOG_EVERY_MS || moved) {
+        await log("metric", `disk-free drive=${drive} free=${freeGb} pct=${pct}${ipct === null ? "" : ` inodes=${ipct}`}`);
         if (!shouldRun()) return results;
         st.loggedAt = t0;
         st.loggedPct = pct;
+        st.loggedIpct = ipct;
         logged = true;
       }
-      if (!st.alarmed && pct < DISK_LOW_PCT) {
-        await log("needs-you", `Disk low on ${drive}: ${freeGb} GB free (${pct}%). Free space or move worktrees/artifacts before it hits zero.`);
+      const worst = Math.min(pct, ipct ?? 100); // blocks OR inodes: either one crossing opens (or holds) the episode
+      if (!st.alarmed && worst < DISK_LOW_PCT) {
+        const inodeNote = ipct === null ? "" : `, ${ipct}% inodes`;
+        await log("needs-you", `Disk low on ${drive}: ${freeGb} GB free (${pct}%)${inodeNote}. Free space or move worktrees/artifacts before it hits zero.`);
         if (!shouldRun()) return results;
         st.alarmed = true; // only after the write succeeded: a failed log retries next tick
         raised = true;
-      } else if (st.alarmed && pct > DISK_REARM_PCT) st.alarmed = false;
-      results.push({ drive, pct, logged, raised });
+      } else if (st.alarmed && worst > DISK_REARM_PCT) st.alarmed = false;
+      results.push({ drive, pct, ipct, logged, raised });
     }
     return results;
   }
