@@ -10,6 +10,7 @@ import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
+import { normalizeProviderFamily, readCappedProviders } from "./provider-failover.mjs";
 import { getInboxPath } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 
@@ -146,11 +147,27 @@ export async function planIsComplete({ teamId, laneId, brief, root, baseHome, lo
   }
 }
 
+/** Live capped provider families (lowercase keys). Unreadable caps = not capped (fail open to the old behaviour). */
+function readCapFamilies() {
+  try {
+    return Object.keys(readCappedProviders({ useDiskCaps: true })).map((k) => k.toLowerCase());
+  } catch {
+    return [];
+  }
+}
+
+/** An explicitly parked card: status "parked" with the parkedAt stamp every triage --park writes (inbox.mjs). A never-triaged
+ * new card is also status "parked" but has no stamp, and still counts. Bounce/delivery/merge bump updatedAt on open cards,
+ * so updatedAt is never a parked signal (idea-2236). */
+function parkedByTriage(c) {
+  return c.status === "parked" && !!c.parkedAt;
+}
+
 /** Open work in priority order: TASKS.json live units, then plan blocks not PASS in the brief.
  * Inbox cards are triage items, not lane work, EXCEPT a plain new card (status "parked", no parkedAt marker)
  * and an "accepted" card (Review L1: accepted is actionable), which still count. An explicitly parked card
  * (triage --park stamps parkedAt) and archived/handed-off/rejected cards are skipped (idea-481). */
-export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now() }) {
+export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = readCapFamilies }) {
   const root = briefRootFor(teamId, laneId, rootDir);
   const items = await openTaskUnits(join(root, "docs", "lanes", laneId, "TASKS.json"));
   const inbox = await readJsonAsync(getInboxPath(baseHome), []);
@@ -159,14 +176,20 @@ export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = 
   let logP;
   const logText = () => (logP ??= tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)));
   let held = null;
+  let caps = null;
   const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
   for (const c of cards) {
     // idea-481: an explicitly parked card (triage --park stamps parkedAt) waits for triage; and any non-parked
     // status except "accepted" (archived/handed-off/rejected) is not open lane work. A plain new card (status
     // "parked", no marker) and an accepted card still count.
-    if (c.parkedAt) continue; // held: explicit triage --park marker
+    if (parkedByTriage(c)) continue; // held: triage --park marker, explicit park only (idea-2236)
     if (c.status && c.status !== "parked" && c.status !== "accepted") continue;
     if (!sameId(c.laneId, laneId) || !sameId(c.teamId, teamId)) continue;
+    // idea-2236: an auto-filed Gemini spot-check (source claude-cross) is not work while the gemini family is capped
+    if (c.source === "claude-cross") {
+      caps ??= cappedFamilies();
+      if (caps.includes(normalizeProviderFamily("gemini"))) continue;
+    }
     // held: an unanswered needs-you in the lane log names this card, unless the card was accepted or updated after it
     held ??= await needsYouCardIds({ nowMs, text: await logText() });
     const needTs = held.get(String(c.id ?? "").toLowerCase());

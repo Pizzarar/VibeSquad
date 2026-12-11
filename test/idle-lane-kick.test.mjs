@@ -194,6 +194,40 @@ for (const [name, cards, expectKick, expectText] of [
   });
 }
 
+test("laneOpenWork (idea-2236): held/parkedAt skipped; a bounced/delivered never-triaged card still counts; accepted counts", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const c = "2026-12-05T22:00:00.000Z", u = "2026-12-06T22:00:00.000Z";
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-1", title: "parked", teamId: "vs", laneId: "bug", status: "parked", createdAt: c, updatedAt: u, parkedAt: u },
+    { id: "idea-2", title: "bounced", teamId: "vs", laneId: "bug", status: "parked", createdAt: c, updatedAt: u },
+    { id: "idea-4", title: "accepted", teamId: "vs", laneId: "bug", status: "accepted", createdAt: c, updatedAt: u },
+    { id: "idea-5", title: "held", teamId: "vs", laneId: "bug", status: "held", createdAt: c, updatedAt: c },
+  ]));
+  const items = await laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home, cappedFamilies: () => [] });
+  assert.deepEqual(items, ["idea-2 bounced", "idea-4 accepted"]);
+});
+
+test("laneOpenWork (idea-2236): claude-cross skipped while gemini capped via the REAL cap reader, counted when uncapped or unreadable", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const capsFile = path.join(home, "capped-providers.json");
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-3", title: "spot", teamId: "vs", laneId: "bug", status: "parked", source: "claude-cross" },
+  ]));
+  const args = { teamId: "vs", laneId: "bug", rootDir: home, baseHome: home };
+  const prev = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
+  process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = capsFile;
+  try {
+    fs.writeFileSync(capsFile, JSON.stringify({ capped: { gemini: { reason: "capped", resetsAt: new Date(Date.now() + 3_600_000).toISOString() } } }));
+    assert.deepEqual(await laneOpenWork(args), []);
+    fs.writeFileSync(capsFile, JSON.stringify({ capped: {} }));
+    assert.deepEqual(await laneOpenWork(args), ["idea-3 spot"]);
+    fs.writeFileSync(capsFile, "{not json");
+    assert.deepEqual(await laneOpenWork(args), ["idea-3 spot"]);
+  } finally {
+    if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH; else process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = prev;
+  }
+});
+
 test("open work and registry reads are cached across ticks within the TTL", async () => {
   let calls = 0;
   const s = setup({ deps: { openWork: () => (calls++, ["A"]) } });
