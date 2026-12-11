@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T20:05:12.021Z",
+  "updatedAt": "2026-12-11T20:24:10.650Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -49,17 +49,20 @@
     },
     {
       "id": "qwen-llama-pool-caps",
-      "goal": "spawnFamily maps opencode+qwen/llama model to its pool (opencode-qwen/opencode-llama) so an upstream failure caps the pool, not the DeepSeek key; give pools a same-family fallback in crossLineProviderOf (B6 deferred)",
+      "goal": "spawnFamily maps opencode+qwen/llama model to its pool so an upstream failure caps the pool, not the DeepSeek key; pin cap check role-route.mjs (capped.has(provider)) sees pool caps; same-family fallback in crossLineProviderOf (B6 deferred L1)",
       "files": [],
       "doneCheck": "",
-      "status": "todo"
+      "status": "running",
+      "branch": "mod-pool-caps"
     },
     {
       "id": "custom-provider-adapters",
       "goal": "runner creates ACP adapters for providers.custom entries (command/args) so a registered custom provider can actually run; prerequisite for B7 fake echo ACP proof (B6 deferred)",
       "files": [],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "branch": "mod-custom-adapters",
+      "commit": "1d1a1307"
     }
   ]
 }

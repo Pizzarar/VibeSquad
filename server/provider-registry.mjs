@@ -308,6 +308,18 @@ export function builtinNameUse(name) {
   return null;
 }
 
+/**
+ * custom-provider-adapters: the ACP launch of a custom entry, { command, args }, or null (a family-only entry has none and
+ * cannot run). A command is ONE executable name or path, spawned as an argv array (never a shell string): a whole command line in
+ * one string simply fails to resolve; no NUL / newline, no leading "-". args is a list of strings.
+ */
+function customLaunchOf(raw) {
+  const command = typeof raw.command === "string" ? raw.command.trim() : "";
+  if (!command || command.startsWith("-") || /[\0\r\n]/.test(command)) return null;
+  if (raw.args !== undefined && (!Array.isArray(raw.args) || raw.args.some((a) => typeof a !== "string" || a.includes("\0")))) return null;
+  return { command, args: Array.isArray(raw.args) ? [...raw.args] : [] };
+}
+
 function normalizeCustomEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const id = String(raw.id ?? "").trim().toLowerCase();
@@ -328,7 +340,8 @@ function normalizeCustomEntry(raw) {
   }
   const claims = [...new Set([claim, ...models.map((r) => r.claim ?? "")].filter(Boolean))];
   const label = String(raw.label ?? "").trim() || id;
-  return { id, family, label, models, claim, claims, custom: true };
+  const launch = customLaunchOf(raw);
+  return { id, family, label, models, claim, claims, custom: true, ...(launch ? { launch } : {}) };
 }
 
 /** Register (or replace) a custom provider entry in this process: { id, family?, label?, models? }. Returns it normalized, or null. */
