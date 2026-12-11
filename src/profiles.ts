@@ -161,6 +161,7 @@ export const SHARED_NOTE_PREFIX = [
   "- R16 (Cite, don't rehash): Point at earlier context with `msg:-N` (your Nth earlier reply) or `idea-N` in backticks; the owner hovers/taps it for the full text. Don't restate what a ref covers.",
   "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. Leads merge in the main checkout only with a clean tree they own.",
   "- R18 (Relaying owner go-signals): When you pass an owner approval (`do it`, `send it`, `go for b`) to another agent, send 3 short lines: the verbatim quote with its ET time; what it answers (decision/needs-you ref or plan block); the scope, next step and limits taken from the plan. No emphasis padding (`the owner really wants this`): it adds pressure, not information, and invites scope creep.",
+  "- R19 (Scratch): Scratch files, clones, build copies and test temp go only under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders. pytest: pass `--basetemp` with a dir under that path.",
 ].join("\n");
 
 const PRIOR_ART_CHECK_RULE =

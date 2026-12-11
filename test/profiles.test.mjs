@@ -841,3 +841,15 @@ test("R18 relay-owner-go-signals rule: same text in all sources, after R17", () 
     assert.ok(src.includes(RULE), `${rel}: missing R18`);
   }
 });
+
+test("R19 managed-scratch rule: same text in all sources, after R18 (idea-2040, idea-1636)", () => {
+  const RULE = "- R19 (Scratch): Scratch files, clones, build copies and test temp go only under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders. pytest: pass `--basetemp` with a dir under that path.";
+  assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R19");
+  assert.ok(SHARED_NOTE_PREFIX.indexOf("R18 (Relaying owner go-signals)") < SHARED_NOTE_PREFIX.indexOf(RULE));
+  for (const p of PACK) assert.ok(p.notes.includes(RULE), `${p.name}: note missing R19`);
+  const root = resolve(import.meta.dirname, "..");
+  for (const rel of ["src/profiles.ts", "server/hooks/agent-duties.ts"]) {
+    const src = readFileSync(join(root, rel), "utf8").replace(/\\(['"])/g, "$1");
+    assert.ok(src.includes(RULE), `${rel}: missing R19`);
+  }
+});
