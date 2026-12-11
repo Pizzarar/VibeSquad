@@ -17,18 +17,20 @@ Any CLI that speaks the Agent Client Protocol (ACP) over stdio can run VibeSquad
 
 | Field | Meaning |
 | --- | --- |
-| `id` | The provider name you pin in a spawn (`provider=my-agent`). Required. |
-| `command` | The executable. It is looked up on `PATH`; the catalog shows the agent as unavailable (with a hint) when it is missing. |
-| `args` | Optional array of arguments. Each element is passed as one argument: nothing runs through a shell. |
+| `id` | The provider name you pin in a spawn (`provider=my-agent`). Required. A slug: lowercase letters, digits, `.` `_` `-`, at most 64 characters (it is lowercased). |
+| `command` | One executable name or path, not a command line in one string. It is looked up on `PATH`; the catalog shows the agent as unavailable (with a hint) when it is missing. |
+| `args` | Optional array of strings, each passed as one argument: nothing runs through a shell. A bad `args` value means the agent never launches. |
 | `label` | Optional display name. |
+| `models` | Optional list of model ids the agent serves. |
 | `family` | Optional, see below. Leave it out unless you know you need it. |
 
 An entry with no `command` still registers (it gets a family and a name), but nothing launches.
 
 ## Name rules
 
-Built-in names are refused: `claude`, `codex`, `opencode`, `antigravity-cli`, the pool ids (`agy-claude`, the Qwen and
-Llama pools) and any alias the router already reads as one of them. A refused entry is dropped, never merged into the
+Built-in names are refused: provider ids (`claude`, `codex`, `opencode`, `antigravity-cli`), the pool ids (`agy-claude`, the
+Qwen and Llama pools), family names (`gemini`, `deepseek`, `qwen`, `llama`), model ids and model lineages (`gpt-5.4`), CLI
+names (`agy`, `codex-acp`, `ollama`), local route names, and any alias the router already reads as one of these. A refused entry is dropped, never merged into the
 built-in. Pick a distinctive id like `my-agent`.
 
 ## `providers.disabled`
@@ -50,9 +52,10 @@ Review is about who trained the model, not which CLI runs it, and an independent
 - A custom provider is not itself a reviewer: it is not in the Review chain.
 - If every other family is capped or disabled, Review **waits** and says what it is waiting on. It never reviews the work
   on the writer's own family, because a custom family has no second model line to fall back to.
-- `family` is a claim, not an override. Declaring a built-in family (for example `"family": "llama"`) is not trusted:
-  the work is treated as unresolved lineage and reviewed by every other family. Use it only to say "this CLI serves a
-  model from family X" if you also want that wait-on-everyone behavior; otherwise omit it.
+- `family` is a claim, not an override. Declaring a built-in family (for example `"family": "llama"`) is not trusted.
+  The claimed family is added to the families that wrote the work, so neither your agent's family nor `llama` may review
+  it, and no self-review is ever granted on the claim. Review still goes to another uncapped family. Leave `family` out
+  unless you want that extra exclusion.
 
 ## Try it without spending anything
 

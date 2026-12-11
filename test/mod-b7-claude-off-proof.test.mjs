@@ -4,8 +4,9 @@
 // qwen, llama, the custom family) gets a non-Claude reviewer from another family or a reasoned wait. Fakes only: the echo agent is
 // test/fixtures/fake-echo-acp.mjs (a real child over stdio), no provider is called live. Temp under ~/.cache/vs-test-tmp/mod-b7.
 //
-// mod-pool-caps (merged 20934efe): qwen/llama work falls back to its own pool once every chain family is capped, but only when the
-// caller passes the writer line info (crossLines). The matrix passes none, so those cells still wait; the last test asserts the pool review.
+// mod-pool-caps (merged 20934efe): qwen/llama work falls back to its own pool once every chain family is capped, when the caller
+// passes the writer line info (crossLines, as the hook does). The matrix passes it for qwen/llama; the last test covers tierA and no-line-info.
+// Roles are PICKED through roleSpawnConfig/roleSpawnProfile (and Lead/Buddy reach a stubbed createAgent); the echo Implement turn is the only real run.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -23,9 +24,11 @@ import { cappedFamilies, roleSpawnConfig, roleSpawnProfile } from "../server/spa
 import { Runner, defaultAdapters } from "../runner/runner.mjs";
 
 const FAKE = resolve(import.meta.dirname, "fixtures", "fake-echo-acp.mjs");
-const ROOT = join(homedir(), ".cache", "vs-test-tmp", "mod-b7");
+const ROOT = process.env.VS_TEST_TMPDIR ? join(process.env.VS_TEST_TMPDIR, "mod-b7") : join(homedir(), ".cache", "vs-test-tmp", "mod-b7");
 mkdirSync(ROOT, { recursive: true });
-for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); // swept at the next run's start
+const sweepTemps = () => { for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true }); };
+sweepTemps(); // leftovers from a crashed run
+process.on("exit", sweepTemps); // this run's own t-* folders, after the runner has stopped writing
 const until = async (fn, ms = 8000) => {
   const end = Date.now() + ms;
   for (;;) {
@@ -128,7 +131,7 @@ test("B7 Lead handoff and Buddy restart follow the role chain, not Claude", proo
   assert.ok(created[0].initialPrompt || created[0].prompt, "buddy packet built");
 }));
 
-test("B7 Implement, Pre-check and Review fill from the chain without Claude; the echo ACP agent runs an Implement turn", proofEnv(async (e, t) => {
+test("B7 Implement, Pre-check and Review are picked from the chain without Claude; the echo ACP agent runs a real turn", proofEnv(async (e, t) => {
   const pick = (role, extra = {}) => roleSpawnConfig(role, { profilesPath: e.profilesPath, usageList: [], ...extra })?.spawnCfg;
   for (const role of ["Implement", "Pre-check", "Review"]) {
     const cfg = pick(role);
@@ -148,6 +151,7 @@ test("B7 Implement, Pre-check and Review fill from the chain without Claude; the
 }));
 
 // Writer family -> the (provider, model) that wrote the branch. The agent record goes through the real writer resolution.
+const hostedLine = (family) => (family === "qwen" ? "plus" : "maverick"); // the hosted mid line of QWEN_MID_MODEL / LLAMA_MID_MODEL
 const WRITERS = [
   ["claude", "claude", "claude-opus-5-5"],
   ["gemini", "antigravity-cli", "gemini-4-neon"],
@@ -174,9 +178,12 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
     const writers = writerFamiliesFromAgents(unit, [agent]);
     assert.deepEqual(writers, [family], `${family}: writer family resolves`);
     for (const set of CAP_SETS) {
-      const r = roleSpawnProfile("Review", { caps: [...claudeCaps, ...set.caps], writerFamilies: writers });
+      // Like the hook (agent-duties.ts ~2629): pass the writer's model lines. qwen/llama wrote on the hosted mid line.
+      const crossLines = family === "qwen" || family === "llama" ? { [family]: { models: [hostedLine(family)], records: [[hostedLine(family)]], modelsKnown: true } } : null;
+      const r = roleSpawnProfile("Review", { caps: [...claudeCaps, ...set.caps], writerFamilies: writers, crossLines });
       const cell = `${family} / ${set.name}`;
       if (r?.reviewWaits) {
+        // L3: the wait lists the disabled claude as "capped" (B2/B3 behaviour, predates B7; separate task).
         // A wait names why and on whom: never a silent hang.
         assert.equal(r.reviewWaits.kind, "capped", cell);
         assert.ok(r.reviewWaits.waitingOn.length > 0, `${cell}: wait names what it waits on`);
@@ -188,12 +195,14 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
       assert.ok(r?.profile, `${cell}: neither a reviewer nor a wait (dead end)`);
       const rev = r.profile;
       assert.ok(NOT_CLAUDE(rev.provider), `${cell}: reviewer ${rev.provider} is Claude`);
-      assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
       const revFamily = reviewFamilyOf(rev.provider, rev.model);
-      if (set.allDown && (family === "qwen" || family === "llama")) {
-        // POOL-CAPS: mod-pool-caps lets qwen/llama work fall back to its own pool once every chain family is capped, so a
-        // same-family reviewer on a cross-line is valid there; today it waits. Either holds. Update when that branch merges.
-        assert.ok(revFamily !== "claude", `${cell}: POOL-CAPS cell`);
+      const poolCell = set.allDown && (family === "qwen" || family === "llama"); // the pool has its own cap key, not the capped opencode route
+      if (!poolCell) assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
+      if (poolCell) {
+        // Pool fallback: own family, other line, on the opencode runner (never Claude, never the local line).
+        assert.equal(revFamily, family, `${cell}: pool review stays in the family`);
+        assert.equal(rev.provider, "opencode", cell);
+        assert.equal(r.route.crossLine?.mode, "cross", cell);
       } else {
         assert.notEqual(revFamily, family, `${cell}: reviewer family must differ from the writer`);
         assert.ok(revFamily, `${cell}: reviewer family resolves`);
@@ -203,10 +212,10 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
   }
   // Each family that can be reviewed with at least one chain family up is reviewed (no wait) in the "none" column.
   for (const [family] of WRITERS) assert.ok(matrix.find((m) => m.startsWith(`${family} / none -> `) && !m.includes("WAIT")), `${family} / none reviews`);
-  // With the whole chain capped (Claude off too) every family waits today, each with a reason (POOL-CAPS may turn qwen/llama into a reviewer).
+  // With the whole chain capped (Claude off too) every family but qwen/llama waits with a reason; qwen/llama review on their pool.
   for (const [family] of WRITERS) {
     const cell = matrix.find((m) => m.startsWith(`${family} / gemini+deepseek capped -> `));
-    if (family === "qwen" || family === "llama") assert.ok(cell, "POOL-CAPS cell present");
+    if (family === "qwen" || family === "llama") assert.ok(cell && !cell.includes("WAIT"), `${family} reviews on the pool: ${cell}`);
     else assert.match(cell, /WAIT\(/, cell);
   }
   // Deepseek work with gemini capped and Claude off is the genuine no-reviewer case: waits on the capped families, not a hang.
