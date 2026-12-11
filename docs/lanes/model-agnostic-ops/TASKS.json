@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T20:24:10.650Z",
+  "updatedAt": "2026-12-11T20:29:10.585Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -52,8 +52,9 @@
       "goal": "spawnFamily maps opencode+qwen/llama model to its pool so an upstream failure caps the pool, not the DeepSeek key; pin cap check role-route.mjs (capped.has(provider)) sees pool caps; same-family fallback in crossLineProviderOf (B6 deferred L1)",
       "files": [],
       "doneCheck": "",
-      "status": "running",
-      "branch": "mod-pool-caps"
+      "status": "done",
+      "branch": "mod-pool-caps",
+      "commit": "792ea949"
     },
     {
       "id": "custom-provider-adapters",
@@ -63,6 +64,13 @@
       "status": "done",
       "branch": "mod-custom-adapters",
       "commit": "1d1a1307"
+    },
+    {
+      "id": "cap-alias-pools",
+      "goal": "vs cap add qwen|llama writes key qwen/llama which the pools opencode-qwen/opencode-llama don't read; map family cap keys to their pools (pool-caps review L1, rn-d268255b036c)",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
     }
   ]
 }

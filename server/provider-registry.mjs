@@ -499,9 +499,29 @@ export function familyLines(family) {
   return { lines: [...(f?.lines ?? [])], reviewLines: [...(f?.reviewLines ?? [])], weakest: f?.weakest ?? "", tierAArms: [...(f?.tierAArms ?? [])] };
 }
 
-/** B3: the provider route a family's cross-line review runs on (its first route that is a provider id); "" when none. */
+/**
+ * B3: the route a family's cross-line review runs on: its first route that is a provider id, else (qwen-llama-pool-caps)
+ * its first lineage-strict route pool (qwen -> opencode-qwen, llama -> opencode-llama); "" when none. A lineage-strict pool
+ * is a safe same-family fallback: only a model of the pool's own lineage resolves to its family (any other id = unknown,
+ * no grant), its cap is its own key (poolOfRun / spawnFamily), and the runner provider comes from runnerProviderOf.
+ */
 export function crossLineProviderOf(family) {
-  return routesOfFamily(family).find((r) => PROVIDER_IDS.includes(r)) ?? "";
+  const routes = routesOfFamily(family);
+  return routes.find((r) => PROVIDER_IDS.includes(r)) ?? routes.find((r) => ROUTE_POOLS[r]?.lineageStrict) ?? "";
+}
+
+/**
+ * qwen-llama-pool-caps: the lineage-strict route pool a run on runner `provider` draws on ("opencode" + "qwen/qwen3-coder-plus"
+ * or "ollama/qwen3-coder:30b" -> "opencode-qwen"); "" when the model's lineage is no pool's family on that runner (a
+ * DeepSeek id, an unknown id, a bare run). `provider` is a normalized provider id. agy-claude (not lineage-strict) is
+ * spawnFamily's own rule (isAgyClaudeModel), never this one.
+ */
+export function poolOfRun(provider, model) {
+  const runner = String(provider ?? "").trim().toLowerCase();
+  const lin = runner ? lineageOfModel(model) : "";
+  if (!lin) return "";
+  for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.lineageStrict && pool.runner === runner && pool.family === lin) return id;
+  return "";
 }
 
 /** The family's display label ("GPT" for codex); the id itself when unknown. */
