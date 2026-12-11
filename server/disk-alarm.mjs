@@ -5,12 +5,14 @@
 // off win32 the tmpdir (/tmp tmpfs) is a target.
 // The needs-you names the biggest dirs under the managed roots (<project>/<unit> of the worktree sanctuary and its
 // `scratch` sibling): sampled and time-capped, walked only when an alarm is about to be raised.
+// mediapp (Windows, no inodes) is probed over `vs remote` at most every 30 min; a busy slot or offline host is a skip.
 // Same shape as idle-lane-kick.mjs: setInterval tick, errors caught, VS_DISK_ALARM=0 opts out. All I/O injectable for tests.
 import { lstat, readdir, stat as fsStat, statfs } from "node:fs/promises";
-import { dirname, join, parse } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { primaryProjectsDir } from "./brief-path.mjs";
+import { execOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
@@ -24,6 +26,11 @@ const GB = 1024 ** 3;
 export const TOP_DIRS = 5;
 export const TOP_CAP_MS = 20_000;
 export const NEEDS_YOU_MAX = 240; // appendVsLogEntry cuts longer text
+export const REMOTE_HOST = "mediapp";
+export const REMOTE_PROBE_EVERY_MS = 30 * 60_000;
+export const REMOTE_TIMEOUT_SEC = 60;
+export const REMOTE_WALK_CAP_MS = 20_000;
+const VS_CLI = resolve(import.meta.dirname, "..", "cli", "vs.mjs");
 
 export const OVERLORD_TEAM = "vibesquad";
 export const OVERLORD_LANE = "vibesquad";
@@ -167,6 +174,60 @@ export function formatTop(prefix, dirs, max = NEEDS_YOU_MAX) {
   return null;
 }
 
+/**
+ * PowerShell for one probe of the user-profile drive: `VSDISK|C:|<free>|<total>`, then (only when `want` and free is
+ * below `lowPct`) one `VSDIR|<bytes>|<partial>|<name>` per <project>/<unit> under vs-scratch and the worktree sanctuary.
+ */
+export function mediappScript({ want = true, lowPct = DISK_LOW_PCT, capMs = REMOTE_WALK_CAP_MS } = {}) {
+  return `$u=$env:USERPROFILE
+$d=Get-PSDrive -Name $u.Substring(0,1)
+$t=$d.Used+$d.Free
+"VSDISK|$($d.Name):|$($d.Free)|$t"
+if(${want ? "$t -gt 0 -and $d.Free*100/$t -lt " + lowPct : "$false"}){
+$c=@(foreach($r in "$u\\vs-scratch","$env:LOCALAPPDATA\\VibeSquad\\worktrees"){foreach($p in Get-ChildItem -LiteralPath $r -Directory -EA 0){$s=@(Get-ChildItem -LiteralPath $p.FullName -Directory -EA 0);if($s.Count){$s}else{$p}}})
+$w=[Diagnostics.Stopwatch]::StartNew()
+$i=0
+foreach($x in $c){
+$now=$w.ElapsedMilliseconds
+if($now -ge ${capMs}){break}
+$end=$now+(${capMs}-$now)/($c.Count-$i++)
+$n=0L;$cut=0;$q=New-Object Collections.Stack;$q.Push($x.FullName)
+while($q.Count){
+if($w.ElapsedMilliseconds -ge $end){$cut=1;break}
+try{foreach($e in (New-Object IO.DirectoryInfo $q.Pop()).EnumerateFileSystemInfos()){
+if($e.Attributes -band 1024){continue}
+if($e -is [IO.DirectoryInfo]){$q.Push($e.FullName)}else{$n+=$e.Length}
+if($w.ElapsedMilliseconds -ge $end){$cut=1;break}
+}}catch{}
+}
+"VSDIR|$n|$cut|$($x.Name)"
+}
+}`;
+}
+
+/** `{ drive, free, total, dirs }` from the probe's stdout, or null when it carries no usable disk line. */
+export function parseMediappProbe(out) {
+  let disk = null;
+  const dirs = [];
+  for (const line of String(out ?? "").split(/\r?\n/)) {
+    let m = /^VSDISK\|([A-Z]:)\|(\d+)\|(\d+)\s*$/.exec(line);
+    if (m) disk = { drive: m[1], free: Number(m[2]), total: Number(m[3]) };
+    else if ((m = /^VSDIR\|(\d+)\|([01])\|(.+?)\s*$/.exec(line)) && Number(m[1]) > 0) {
+      dirs.push({ name: m[3], bytes: Number(m[1]), partial: m[2] === "1" });
+    }
+  }
+  if (!(disk?.total > 0)) return null;
+  return { ...disk, dirs: dirs.sort((a, b) => b.bytes - a.bytes).slice(0, TOP_DIRS) };
+}
+
+/** One `vs remote` call in a child (off the server loop, own slot lock and signal handling). Any failure is null. */
+export async function probeMediapp({ want = true, exec = execOffLoop, env = process.env } = {}) {
+  const r = await exec(process.execPath, [VS_CLI, "remote", REMOTE_HOST, "--ps", "--timeout", String(REMOTE_TIMEOUT_SEC), "--", mediappScript({ want })], {
+    env: { ...env }, timeoutMs: (REMOTE_TIMEOUT_SEC + 30) * 1000,
+  });
+  return r?.ok ? parseMediappProbe(r.out) : null; // exit 75 busy, 255 offline, 124 timeout
+}
+
 export function createDiskAlarm({
   targets,
   rootDir,
@@ -179,8 +240,48 @@ export function createDiskAlarm({
   // keep counting after stop() (test/disk-alarm.test.mjs:116 flaked on exactly that race).
   shouldRun = () => true,
   top = null, // () => Promise<{name, bytes, partial}[]>, the biggest managed dirs on this host
+  remote = null, // ({ want }) => Promise<parseMediappProbe result | null>; `want` asks for the dir sizes
 } = {}) {
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
+  let probedAt = -Infinity;
+
+  /** One reading of one volume: metric, alarm, re-arm. Returns null once the alarm is stopped. */
+  async function judge(key, drive, s, topDirs) {
+    const pct = Math.round((s.free / s.total) * 100);
+    const freeGb = (s.free / GB).toFixed(1);
+    // NTFS, btrfs and friends report no inode table (files = 0): blocks only there.
+    const ipct = s.inodes > 0 ? Math.round((s.inodesFree / s.inodes) * 100) : null;
+    const t0 = now();
+    const st = state.get(key) ?? { loggedAt: -Infinity, loggedPct: null, loggedIpct: null, alarmed: false };
+    state.set(key, st);
+    let logged = false, raised = false;
+    const moved = Math.abs(pct - st.loggedPct) > DISK_LOG_DELTA_PTS || (ipct !== null && Math.abs(ipct - st.loggedIpct) > DISK_LOG_DELTA_PTS);
+    if (t0 - st.loggedAt >= DISK_LOG_EVERY_MS || moved) {
+      await log("metric", `disk-free drive=${drive} free=${freeGb} pct=${pct}${ipct === null ? "" : ` inodes=${ipct}`}`);
+      if (!shouldRun()) return null;
+      st.loggedAt = t0;
+      st.loggedPct = pct;
+      st.loggedIpct = ipct;
+      logged = true;
+    }
+    const worst = Math.min(pct, ipct ?? 100); // blocks OR inodes: either one crossing opens (or holds) the episode
+    if (!st.alarmed && worst < DISK_LOW_PCT) {
+      const head = `Disk low on ${drive}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
+      let dirs = [];
+      try {
+        dirs = (await topDirs?.()) ?? [];
+      } catch (e) {
+        console.warn(`[vibesquad] disk-alarm: top dirs failed: ${e?.message ?? e}`); // never blocks the alarm
+      }
+      if (!shouldRun()) return null;
+      await log("needs-you", formatTop(`${head} Biggest:`, dirs) ?? `${head} Free space or move worktrees/artifacts before it hits zero.`);
+      if (!shouldRun()) return null;
+      st.alarmed = true; // only after the write succeeded: a failed log retries next tick
+      raised = true;
+    } else if (st.alarmed && worst > DISK_REARM_PCT) st.alarmed = false;
+    return { drive, pct, ipct, logged, raised };
+  }
+
   async function tick() {
     const results = [];
     const seen = new Set();
@@ -199,39 +300,22 @@ export function createDiskAlarm({
       }
       if (!shouldRun()) return results;
       if (!(s.total > 0)) continue;
-      const pct = Math.round((s.free / s.total) * 100);
-      const freeGb = (s.free / GB).toFixed(1);
-      // NTFS, btrfs and friends report no inode table (files = 0): blocks only there.
-      const ipct = s.inodes > 0 ? Math.round((s.inodesFree / s.inodes) * 100) : null;
-      const t0 = now();
-      const st = state.get(drive) ?? { loggedAt: -Infinity, loggedPct: null, loggedIpct: null, alarmed: false };
-      state.set(drive, st);
-      let logged = false, raised = false;
-      const moved = Math.abs(pct - st.loggedPct) > DISK_LOG_DELTA_PTS || (ipct !== null && Math.abs(ipct - st.loggedIpct) > DISK_LOG_DELTA_PTS);
-      if (t0 - st.loggedAt >= DISK_LOG_EVERY_MS || moved) {
-        await log("metric", `disk-free drive=${drive} free=${freeGb} pct=${pct}${ipct === null ? "" : ` inodes=${ipct}`}`);
-        if (!shouldRun()) return results;
-        st.loggedAt = t0;
-        st.loggedPct = pct;
-        st.loggedIpct = ipct;
-        logged = true;
+      const r = await judge(drive, drive, s, top);
+      if (!r) return results;
+      results.push(r);
+    }
+    if (remote && shouldRun() && now() - probedAt >= REMOTE_PROBE_EVERY_MS) {
+      probedAt = now();
+      let m = null;
+      try {
+        m = await remote({ want: !state.get(REMOTE_HOST)?.alarmed });
+      } catch (e) {
+        console.warn(`[vibesquad] disk-alarm: ${REMOTE_HOST} probe failed: ${e?.message ?? e}`);
       }
-      const worst = Math.min(pct, ipct ?? 100); // blocks OR inodes: either one crossing opens (or holds) the episode
-      if (!st.alarmed && worst < DISK_LOW_PCT) {
-        const head = `Disk low on ${drive}: ${freeGb} GB free (${pct}%)${ipct === null ? "" : `, ${ipct}% inodes`}.`;
-        let dirs = [];
-        try {
-          dirs = (await top?.()) ?? [];
-        } catch (e) {
-          console.warn(`[vibesquad] disk-alarm: top dirs failed: ${e?.message ?? e}`); // never blocks the alarm
-        }
-        if (!shouldRun()) return results;
-        await log("needs-you", formatTop(`${head} Biggest:`, dirs) ?? `${head} Free space or move worktrees/artifacts before it hits zero.`);
-        if (!shouldRun()) return results;
-        st.alarmed = true; // only after the write succeeded: a failed log retries next tick
-        raised = true;
-      } else if (st.alarmed && worst > DISK_REARM_PCT) st.alarmed = false;
-      results.push({ drive, pct, ipct, logged, raised });
+      if (m && shouldRun()) {
+        const r = await judge(REMOTE_HOST, `${REMOTE_HOST} ${m.drive}`, m, async () => m.dirs);
+        if (r) results.push(r);
+      }
     }
     return results;
   }
@@ -242,8 +326,8 @@ export function createDiskAlarm({
 export function startDiskAlarm({ tickMs = DISK_ALARM_TICK_MS, env = process.env, ...rest } = {}) {
   if (env.VS_DISK_ALARM === "0") return { stop() {}, tick: async () => [], disabled: true };
   let stopped = false;
-  // Real-host walks never run from a test process.
-  const live = underTestRunner() ? {} : { top: () => biggestDirs(managedRoots(env)) };
+  // Real-host walks and the ssh probe never run from a test process.
+  const live = underTestRunner() ? {} : { top: () => biggestDirs(managedRoots(env)), remote: (o) => probeMediapp(o) };
   const alarm = createDiskAlarm({ ...live, ...rest, shouldRun: () => !stopped });
   let running = false;
   const run = () => {

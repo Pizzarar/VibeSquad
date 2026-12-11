@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots } from "../server/disk-alarm.mjs";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, mediappScript, parseMediappProbe, probeMediapp } from "../server/disk-alarm.mjs";
+import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
 const MIN = 60_000;
 // Volume labels: win32 keys a volume by drive letter; elsewhere by device id (dev:<id>), so the fixture maps C:/D: to two fake devices.
@@ -266,4 +267,50 @@ test("biggestDirs stops at its time cap and marks what it did not finish", async
   const top = await biggestDirs(["root"], { capMs: 100, clock: () => t, fs });
   assert.ok(ops < 130, `${ops}`);
   assert.deepEqual(top.map((d) => [d.name, d.partial]).sort(), [["u-p1", true], ["u-p2", true]]);
+});
+
+test("parseMediappProbe reads the disk and dir lines; noise or no disk line is null", () => {
+  const out = `banner\r\nVSDISK|C:|${50 * G}|${1000 * G}\r\nVSDIR|${G}|0|small\r\nVSDIR|0|0|empty\r\nVSDIR|${300 * G}|1|drat build\r\n`;
+  assert.deepEqual(parseMediappProbe(out), { drive: "C:", free: 50 * G, total: 1000 * G, dirs: [{ name: "drat build", bytes: 300 * G, partial: true }, { name: "small", bytes: G, partial: false }] });
+  for (const bad of ["", "vs remote: mediapp is busy", "VSDISK|C:|0|0", null]) assert.equal(parseMediappProbe(bad), null);
+});
+
+test("probeMediapp goes through vs remote; a busy or offline host is null", async () => {
+  const calls = [];
+  const exec = (r) => async (file, args) => { calls.push(args); return r; };
+  assert.equal((await probeMediapp({ exec: exec({ ok: true, out: "VSDISK|C:|5|10" }) })).free, 5);
+  assert.deepEqual(calls[0].slice(1, 3), ["remote", "mediapp"]);
+  for (const code of [75, 255, 124]) assert.equal(await probeMediapp({ exec: exec({ ok: false, code, out: "VSDISK|C:|5|10" }) }), null);
+});
+
+test("the mediapp script fits the remote command limit", () => {
+  const wrapped = buildPsWrapper(mediappScript(), { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: makeStartMarker() });
+  const len = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(wrapped)}`.length;
+  assert.ok(len < MAX_WIN_CMD_LEN, `${len}`);
+  assert.ok(mediappScript({ want: false }).includes("if($false)"));
+});
+
+test("mediapp is probed at most every 30 min, alarms once with its dirs, and skips never alarm", async () => {
+  let t = 1_000_000, free = null;
+  const wants = [], logs = [];
+  const alarm = createDiskAlarm({
+    targets: [], now: () => t, log: async (type, text) => logs.push({ type, text }),
+    remote: async ({ want }) => {
+      wants.push(want);
+      if (free === "throw") throw new Error("ssh");
+      return free === null ? null : { drive: "C:", free: free * G, total: 1000 * G, dirs: [{ name: "drat-build", bytes: 300 * G, partial: false }] };
+    },
+  });
+  const tick = async () => { await alarm.tick(); t += 10 * MIN; };
+  for (let i = 0; i < 4; i++) await tick(); // t+0 and t+30 probe
+  assert.equal(wants.length, 2);
+  assert.equal(logs.length, 0);
+  free = "throw"; t += 30 * MIN; await tick();
+  assert.equal(logs.length, 0);
+  free = 100; t += 30 * MIN; await tick();
+  t += 30 * MIN; await tick();
+  const needs = logs.filter((l) => l.type === "needs-you");
+  assert.equal(needs.length, 1);
+  assert.equal(needs[0].text, "Disk low on mediapp C:: 100.0 GB free (10%). Biggest: drat-build 300G");
+  assert.deepEqual(wants.slice(-2), [true, false]); // no walk while the episode is already raised
 });
