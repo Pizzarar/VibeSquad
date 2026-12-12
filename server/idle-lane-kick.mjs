@@ -10,7 +10,8 @@ import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
-import { normalizeProviderFamily, readCappedProviders } from "./provider-failover.mjs";
+import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
+import { liveQuotaUsage } from "./limits-read.mjs";
 import { getInboxPath } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 
@@ -147,13 +148,23 @@ export async function planIsComplete({ teamId, laneId, brief, root, baseHome, lo
   }
 }
 
-/** Live capped provider families (lowercase keys). Unreadable caps = not capped (fail open to the old behaviour). */
-function readCapFamilies() {
-  try {
-    return Object.keys(readCappedProviders({ useDiskCaps: true })).map((k) => k.toLowerCase());
-  } catch {
-    return [];
+/** Live capped provider families (lowercase keys): manual/cli caps (disk) plus live quota-window caps (the `vs cap list` "quota cap" rows).
+ * Each source is read in its own try so one failing source never drops the other; unreadable = not capped (fail open to the old behaviour).
+ * Sources are injectable so tests never touch the real ~/.vibesquad. */
+export function readCapFamilies({
+  readCaps = () => Object.keys(readCappedProviders({ useDiskCaps: true })),
+  readQuota = () => quotaWindowCaps(liveQuotaUsage()).map((c) => c.family),
+} = {}) {
+  const out = new Set();
+  for (const read of [readCaps, readQuota]) {
+    try {
+      for (const k of read() ?? []) {
+        const f = String(normalizeProviderFamily(k) || k || "").toLowerCase();
+        if (f) out.add(f);
+      }
+    } catch {}
   }
+  return [...out];
 }
 
 /** An explicitly parked card: status "parked" with the parkedAt stamp every triage --park writes (inbox.mjs). A never-triaged
@@ -167,7 +178,7 @@ function parkedByTriage(c) {
  * Inbox cards are triage items, not lane work, EXCEPT a plain new card (status "parked", no parkedAt marker)
  * and an "accepted" card (Review L1: accepted is actionable), which still count. An explicitly parked card
  * (triage --park stamps parkedAt) and archived/handed-off/rejected cards are skipped (idea-481). */
-export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = readCapFamilies }) {
+export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = () => readCapFamilies() }) {
   const root = briefRootFor(teamId, laneId, rootDir);
   const items = await openTaskUnits(join(root, "docs", "lanes", laneId, "TASKS.json"));
   const inbox = await readJsonAsync(getInboxPath(baseHome), []);

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, kickText } from "../server/idle-lane-kick.mjs";
+import { quotaWindowCaps } from "../server/provider-failover.mjs";
+import { createIdleLaneKick, openPlanBlocks, openTaskUnits, laneHasOpenNeedsYou, laneOpenWork, readCapFamilies, kickText } from "../server/idle-lane-kick.mjs";
 
 const TEAMS = [{ id: "vs", name: "VS", lanes: [{ id: "vs", hub: true }, { id: "bug" }, { id: "art" }] }];
 const MIN = 60_000;
@@ -319,4 +320,26 @@ test("laneOpenWork (idea-569 review): anchored COMPLETE; active plan = last name
   const two = "Old: docs/PLAN_OLD.md\nPlan: docs/PLAN_NEW.md\n- H1 todo\n";
   assert.deepEqual(await run(mk(two, { "PLAN_OLD.md": "Status: COMPLETE\n", "PLAN_NEW.md": "Status: in progress\n" }, [{ type: "done", plan: "docs/PLAN_OLD.md", pass: true }])), ["plan block H1"]);
   assert.deepEqual(await run(mk(two, { "PLAN_NEW.md": "Status: COMPLETE\n" })), []);
+});
+
+test("readCapFamilies (idea-2236 gap): merges manual and quota-window caps, each source fail-open", () => {
+  assert.deepEqual(readCapFamilies({ readCaps: () => [], readQuota: () => ["Gemini"] }), ["antigravity-cli"]);
+  assert.deepEqual(readCapFamilies({ readCaps: () => ["opencode"], readQuota: () => [] }), ["opencode"]);
+  assert.equal(readCapFamilies({ readCaps: () => { throw new Error("x"); }, readQuota: () => ["antigravity-cli"] }).length, 1);
+  assert.deepEqual(readCapFamilies({ readCaps: () => ["gemini"], readQuota: () => { throw new Error("x"); } }), ["antigravity-cli"]);
+  assert.deepEqual(readCapFamilies({ readCaps: () => { throw new Error("x"); }, readQuota: () => { throw new Error("y"); } }), []);
+});
+
+test("laneOpenWork (idea-2236 gap): claude-cross skipped on a quota-only gemini cap; absent/stale quota or other-family cap not skipped; manual cap still works", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-3", title: "spot", teamId: "vs", laneId: "bug", status: "parked", source: "claude-cross" },
+  ]));
+  const run = (caps) => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home, cappedFamilies: () => readCapFamilies(caps) });
+  const row = (id, used) => ({ id, status: "ok", windows: [{ window: "weekly", usedPct: used, resetsAt: "2026-12-12T22:32:00Z" }] });
+  const quotaOf = (list) => () => quotaWindowCaps(list).map((c) => c.family);
+  assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([row("antigravity-cli", 100)]) }), []);
+  assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([]) }), ["idea-3 spot"]);
+  assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([row("claude", 100)]) }), ["idea-3 spot"]);
+  assert.deepEqual(await run({ readCaps: () => ["gemini"], readQuota: () => { throw new Error("no usage"); } }), []);
 });
