@@ -4101,6 +4101,19 @@ test('usa-85: kpisSinceLast counts reviewed units only; unreviewed merges go to 
   assert.equal(k.costPerUnit, 4);
 });
 
+test('usa-85 r1: since-last prompt lifetime figures use the same reviewed-only basis', () => {
+  const prevAtMs = Date.UTC(2026, 10, 28, 12, 0, 0);
+  const previousReview = { at: new Date(prevAtMs).toISOString(), kpis: null };
+  const unreviewed = Array.from({ length: 6 }, (_, i) => ({ mergedAtMs: prevAtMs - (i + 1) * 1000, reviewSource: 'none', reviewRounds: 0, costUsd: 0 }));
+  const reviewed = { mergedAtMs: prevAtMs + 1000, reviewSource: 'verdict-log', firstReviewVerdict: 'PASS', reviewRounds: 2, costUsd: 4 };
+  const prompt = buildUsageReviewPrompt(
+    { totals: { turns: 1, costUsd: 4 }, merged: { units: [...unreviewed, reviewed] }, floor: { cleanShare: 1 } },
+    { previousReview },
+  );
+  assert.match(prompt, /avgReviewRounds 2 \(lifetime 2\)/, 'lifetime rounds not diluted by unreviewed units');
+  assert.match(prompt, /costPerUnit 4 \(lifetime 4\)/);
+});
+
 // ---------------------------------------------------------------- idea-1884: dedupe usage-review bullets against any lane
 
 const HAIKU_1588 = '`[engine-bug] Review/Check-Haiku spawns end error_during_execution; Check-Haiku isn\'t an active profile -> profile resolver/spawn -> fewer dead runs -> 10 recent errors, 4 Check-Haiku`';

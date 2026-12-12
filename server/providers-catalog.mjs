@@ -3399,6 +3399,11 @@ function usageKpis(u) {
   };
 }
 
+/** usa-85 r1: lifetime KPIs over reviewed units only, the same basis as usageKpisSince, so window-vs-lifetime compares like with like. */
+function usageKpisReviewed(u) {
+  return kpisForUnits((u?.merged?.units ?? []).filter((x) => unitFirstTry(x) !== null));
+}
+
 /** Windowed KPI snapshot for units merged strictly after `sinceAt` (or null when `sinceAt` is missing/invalid). */
 function usageKpisSince(u, sinceAt) {
   const cutoff = toMs(sinceAt);
@@ -3596,7 +3601,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     const geminiText = previousReview.gemini?.text ?? previousReview.gemini?.error ?? "";
     if (opusText) out.push(`Previous review Opus said: ${clip(opusText, 400)}`);
     if (geminiText) out.push(`Previous review Gemini said: ${clip(geminiText, 400)}`);
-    const cur = usageKpis(u);
+    const cur = usageKpisReviewed(u);
     const sinceKpis = usageKpisSince(u, previousReview.at);
     if (sinceKpis) {
       const n = sinceKpis.unitsMerged;
@@ -3880,7 +3885,7 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         turnsAtRun: usage?.totals?.turns ?? 0,
         kpis: usageKpis(usage),
         kpisSinceLast: usageKpisSince(usage, last?.at),
-        window: { since: toMs(last?.at) === null ? null : new Date(toMs(last.at)).toISOString(), until: new Date(now()).toISOString() },
+        window: { since: sinceMs === null ? null : new Date(sinceMs).toISOString(), until: new Date(now()).toISOString() },
         opus: results[0],
         gemini: results[1],
         sentCardIds,
