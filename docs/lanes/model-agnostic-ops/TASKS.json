@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T13:12:44.563Z",
+  "updatedAt": "2026-12-12T13:18:13.603Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -172,8 +172,8 @@
         "server/provider-registry.mjs",
         "runner/adapters/pricing.mjs"
       ],
-      "doneCheck": "",
-      "status": "todo"
+      "doneCheck": "merge b3be2d6f (verdict PASS a73a33b7 rn-f21ddf4cb932, suite 7832/0)",
+      "status": "done"
     },
     {
       "id": "codex-default-modelless",
@@ -181,6 +181,15 @@
       "files": [
         "src/DrawerHeader.tsx",
         "server/provider-registry.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "codex-models-cache-caps",
+      "goal": "Review-Opus rn-f21ddf4cb932 minors: server/codex-models.mjs:42 size-cap models_cache.json (>~2 MB -> fallback, sync read blocks the server), :26-28 truncate slug/display_name (~128 chars); 3rd minor in that report",
+      "files": [
+        "server/codex-models.mjs"
       ],
       "doneCheck": "",
       "status": "todo"
