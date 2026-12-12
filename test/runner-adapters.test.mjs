@@ -9,7 +9,7 @@ import path from 'node:path';
 import { Runner, defaultAdapters } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { RunnerBackend, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
-import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, pickModel, parseAcpUsage } from '../runner/adapters/acp.mjs';
+import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, pickModel, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
@@ -147,7 +147,7 @@ test('acp cancel drops prompts queued behind the cancelled one', async () => {
   assert.equal(runner.status(id).status, 'idle');
 });
 
-test('codex-style agent (model as a configOption): model set via session/set_config_option, unlisted ids trusted', async () => {
+test('codex-style agent (model as a configOption): model set via session/set_config_option, unlisted id falls back to a catalog model', async () => {
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
     if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-5.5', options: [{ value: 'gpt-5.5' }, { value: 'gpt-5.4' }] }] } });
@@ -157,8 +157,16 @@ test('codex-style agent (model as a configOption): model set via session/set_con
   const id = runner.create({ provider: 'codex', model: 'gpt-5.6-sol', cwd: '.' });
   await tick(); await tick(); await tick();
   const set = spawnImpl.last.written.find((m) => m.method === 'session/set_config_option');
-  assert.deepEqual(set.params, { sessionId: 'S', configId: 'model', value: 'gpt-5.6-sol' });
-  assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, 'gpt-5.6-sol');
+  assert.deepEqual(set.params, { sessionId: 'S', configId: 'model', value: 'gpt-5.4' });
+  assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, 'gpt-5.4');
+  assert.ok(runner.timeline(id).some((e) => e.type === 'stderr' && /"gpt-5.6-sol" not in .*catalog; using gpt-5.4/.test(e.line)));
+});
+
+test('rpcErrorText: data detail wins, else stderr tail, else bare message', () => {
+  assert.equal(rpcErrorText({ message: 'Internal error', data: 'model_not_found' }), 'Internal error: model_not_found');
+  assert.equal(rpcErrorText({ message: 'Internal error', data: { message: '400 bad' } }), 'Internal error: 400 bad');
+  assert.equal(rpcErrorText({ message: 'Internal error' }, ['a', 'b']), 'Internal error: stderr: a | b');
+  assert.equal(rpcErrorText({ message: 'Internal error' }), 'Internal error');
 });
 
 test('AGY spawned with modeId "default" reports modeId default (acpMode fallback)', () => {
@@ -900,5 +908,5 @@ test('codexAcpLaunch: bin on PATH wins, else npx -y package', () => {
   const bin = codexAcpLaunch({ resolveImpl: (c) => { if (c !== 'codex-acp') throw new Error('no'); return { file: '/bin/codex-acp', args: [] }; } });
   assert.equal(bin.via, 'bin'); assert.equal(bin.resolved.file, '/bin/codex-acp');
   const npx = codexAcpLaunch({ resolveImpl: () => { throw new Error('no'); } });
-  assert.equal(npx.via, 'npx'); assert.deepEqual(npx.args, ['-y', '@zed-industries/codex-acp']);
+  assert.equal(npx.via, 'npx'); assert.deepEqual(npx.args, ['-y', '@agentclientprotocol/codex-acp']);
 });

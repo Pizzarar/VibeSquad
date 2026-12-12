@@ -105,9 +105,12 @@ const BARE_COMPACT_RE = /^\s*\/compact\s*$/i;
 const SYNTH_COMPACT_PROVIDERS = new Set(['antigravity-cli']);
 export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 
-// Provider ids are the ones profiles use (server/profiles.mjs). Codex has no ACP mode of its own: Zed's
-// codex-acp wraps it (Paseo drives `codex app-server` natively instead; we stay on ACP until it measurably fails).
-export const CODEX_ACP_PACKAGE = '@zed-industries/codex-acp';
+// Provider ids are the ones profiles use (server/profiles.mjs). Codex has no ACP mode of its own: codex-acp wraps it
+// (Paseo drives `codex app-server` natively instead; we stay on ACP until it measurably fails). The @zed-industries/codex-acp
+// package is deprecated (0.16.0 bundles codex 0.137.0, which cannot parse effort 'max'); its successor keeps the `codex-acp` bin.
+export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
+// ChatGPT-plan catalog fallbacks, best first, for a profile model the session does not advertise (gpt-5.5 is rejected 400 there).
+export const CODEX_FALLBACK_MODELS = ['gpt-5.4', 'gpt-5.3-codex'];
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
@@ -126,6 +129,16 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
   let resolved = resolveNpx();
   if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
   return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
+}
+// An ACP error response as text: message plus its data (string or {message|details|error}) and, when that adds nothing, the stderr tail.
+export function rpcErrorText(err, stderrTail = []) {
+  const base = String(err?.message ?? 'error');
+  const d = err?.data;
+  const detail = typeof d === 'string' ? d : (d && (d.message ?? d.details ?? d.error)) ? String(d.message ?? d.details ?? d.error) : '';
+  const parts = [base];
+  if (detail && detail !== base) parts.push(detail);
+  else if (!detail && stderrTail.length) parts.push(`stderr: ${stderrTail.join(' | ').slice(-600)}`);
+  return parts.join(': ');
 }
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
 export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
@@ -221,6 +234,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const child = spawnNoShell(command, spawnArgs, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
+      const stderrTail = []; // last agent stderr lines: codex-acp reports the real failure there and answers the RPC with a bare "Internal error"
       child.stdin.on('error', () => {}); // EPIPE from a write racing child exit: the 'exit' handler already reports it
       const write = (o) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
       const request = (method, params) => new Promise((resolve, reject) => {
@@ -254,7 +268,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (m.id !== undefined && m.id !== null && !m.method) {
           const p = pending.get(m.id);
           pending.delete(m.id);
-          if (p) { if (m.error) p.reject(new Error(m.error.message)); else p.resolve(m.result); }
+          if (p) { if (m.error) p.reject(new Error(rpcErrorText(m.error, stderrTail))); else p.resolve(m.result); }
         } else if (m.method === 'session/update') {
           if (replaying) return;
           const u = m.params?.update ?? {};
@@ -299,7 +313,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           write({ id: m.id, result });
         }
       });
-      lineReader(child.stderr, (line) => emit('stderr', { line }));
+      lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
       child.on('error', (err) => onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }));
       child.on('exit', (code, signal) => {
         for (const p of pending.values()) p.reject(new Error('process exited'));
@@ -340,7 +354,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         let current = s.models?.currentModelId ?? opt?.currentValue;
         if (model) {
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
-          const id = (advertised.length ? pickModel(model, advertised) : null) ?? (viaConfig ? model : null); // codex-acp's bundled list lags the account's real models: trust the profile
+          let id = advertised.length ? pickModel(model, advertised) : null;
+          if (!id && viaConfig) {
+            if (!advertised.length) id = model; // no list to check against: trust the profile
+            else {
+              // codex: a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 at the first prompt; pick a catalog one
+              const pick = CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? (advertised[0]?.modelId ?? advertised[0]?.id);
+              if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${name}'s catalog; using ${pick}` }); }
+            }
+          }
           if (!id) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
           else if (id !== current) {
             try {
