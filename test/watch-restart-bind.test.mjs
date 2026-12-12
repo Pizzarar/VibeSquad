@@ -1,0 +1,294 @@
+// idea-2430 / idea-2437 (PLAN_INBOX_1212E E1): a no-ref restart watch binds at arm time to the open restart request and only
+// a restart that request fired (or one started after it was requested) finishes it. Fixtures are the real 12-12 records
+// (~/.vibesquad restart-2026-12-12T20-21-49-450Z.json for rr-45a3, restart-2026-12-12T20-33-00-364Z.json for rr-dd6c,
+// restart-request.json current + history) trimmed to the fields the watcher reads.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { addWatch, addWatchAsync, createWatchEngine, watchesPath } from "../server/watch-sets.mjs";
+
+const MIN = 60_000;
+const at = (s) => Date.parse(`2026-12-12T${s}Z`);
+
+function sandbox() {
+  const dir = mkdtempSync(join(tmpdir(), "vs-watch-rr-"));
+  const home = join(dir, "home");
+  const tmp = join(dir, "tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(tmp, { recursive: true, mode: 0o700 });
+  return { home, tmp, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function engineFor(sb, t0) {
+  const delivered = [];
+  const clock = { t: t0 };
+  const engine = createWatchEngine({
+    home: sb.home,
+    tmpdir: sb.tmp,
+    now: () => clock.t,
+    alive: () => false,
+    deliver: (d) => {
+      delivered.push(d);
+      engine.markAttempted([d.key], d.owner);
+    },
+    retryMs: 0,
+  });
+  engine.start();
+  return { engine, delivered, clock };
+}
+
+const REC_45A3 = "restart-2026-12-12T20-21-49-450Z.json";
+const REC_DD6C = "restart-2026-12-12T20-33-00-364Z.json";
+const writeRec = (sb, name, rec) => writeFileSync(join(sb.home, name), JSON.stringify(rec));
+const rec45a3 = { startedAt: "2026-12-12T20:21:49.450Z", finishedAt: "2026-12-12T20:31:54.945Z", ok: true, dryRun: false, cutAgents: ["a", "b", "c", "d"], resumedAgents: ["a", "b", "c", "d"], newHash: "d7bea136abc05ab7e35de091d106035391c9fa4e" };
+const recDd6c = { startedAt: "2026-12-12T20:33:00.364Z", finishedAt: "2026-12-12T20:43:07.562Z", ok: true, dryRun: false, cutAgents: ["a", "b", "c", "d", "e", "f", "g"], resumedAgents: ["a", "b", "c", "d", "e", "f"], newHash: "44212b4e88f51d417684b1c9d3a6f1a3532c2867" };
+
+const req45a3 = (over = {}) => ({
+  id: "rr-20261212182516-45a3",
+  createdAt: "2026-12-12T18:25:16.545Z",
+  windowAt: "2026-12-12T21:00:00.000Z",
+  urgent: true,
+  promotedAt: "2026-12-12T20:17:22.428Z",
+  requestedAt: "2026-12-12T20:17:22.428Z",
+  deadline: "2026-12-12T20:47:22.428Z",
+  state: "requested",
+  ...over,
+});
+const req45a3Done = () =>
+  req45a3({ state: "done", firedAt: "2026-12-12T20:21:41.765Z", sync: { ok: true }, doneAt: "2026-12-12T20:32:08.456Z", result: { file: `/h/.vibesquad/${REC_45A3}`, ok: true, finishedAt: rec45a3.finishedAt } });
+const reqDd6c = (over = {}) => ({
+  id: "rr-20261212203224-dd6c",
+  createdAt: "2026-12-12T20:32:24.663Z",
+  requestedAt: "2026-12-12T20:32:24.663Z",
+  deadline: "2026-12-12T21:02:24.663Z",
+  urgent: true,
+  state: "requested",
+  ...over,
+});
+const reqDd6cDone = () =>
+  reqDd6c({ state: "done", firedAt: "2026-12-12T20:32:53.082Z", sync: { ok: true }, doneAt: "2026-12-12T20:43:22.074Z", result: { file: `/h/.vibesquad/${REC_DD6C}`, ok: true, finishedAt: recDd6c.finishedAt } });
+const reqD7f6 = (over = {}) => ({
+  id: "rr-20261212204334-d7f6",
+  createdAt: "2026-12-12T20:43:34.303Z",
+  windowAt: "2026-12-12T21:00:00.000Z",
+  deadline: "2026-12-12T21:30:00.000Z",
+  urgent: false,
+  state: "queued",
+  ...over,
+});
+const writeReqs = (sb, current, history = []) => writeFileSync(join(sb.home, "restart-request.json"), JSON.stringify({ version: 1, current, history }));
+const itemsOf = (sb, id) => JSON.parse(readFileSync(watchesPath({ home: sb.home }), "utf8")).sets.find((s) => s.id === id).items;
+
+test("idea-2430: a watch armed right after urgent rr-dd6c binds to it; rr-45a3's record never finishes it, dd6c's does; each ping names its request", async () => {
+  const sb = sandbox();
+  try {
+    // 20:17:23 the Overlord armed a watch for the just-promoted rr-45a3 (the real w-d34e36ec).
+    writeReqs(sb, req45a3());
+    const older = addWatch({ owner: "rn-ove", items: [{ kind: "restart", ref: "" }] }, { home: sb.home, now: at("20:17:23.860") });
+    assert.equal(itemsOf(sb, older.id)[0].request, "rr-20261212182516-45a3");
+    const { engine, delivered, clock } = engineFor(sb, at("20:17:24"));
+    // 45a3 fires, restarts, finishes; the server marks it done; 20:32:24 urgent dd6c is requested.
+    writeReqs(sb, req45a3({ state: "firing", firedAt: "2026-12-12T20:21:41.765Z" }));
+    writeRec(sb, REC_45A3, rec45a3);
+    writeReqs(sb, reqDd6c(), [req45a3Done()]);
+    // 20:32:28 the Overlord arms a new watch (the real w-cbb00d2a) BEFORE the server's tick fired the older set.
+    const fresh = addWatch({ owner: "rn-ove", items: [{ kind: "restart", ref: "" }] }, { home: sb.home, now: at("20:32:28.927") });
+    assert.deepEqual(itemsOf(sb, fresh.id).map((i) => [i.request, i.requestAt]), [["rr-20261212203224-dd6c", "2026-12-12T20:32:24.663Z"]]);
+    clock.t = at("20:32:34");
+    await engine.tick();
+    // The older set fires with 45a3's result: this is the ping the Overlord read as "the new watch fired at once".
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].setId, older.id);
+    assert.match(delivered[0].text, /restart: done — restart ok: cut 4, resumed 4, now d7bea136abc0 \(rr-20261212182516-45a3, finished 20:31:54Z\)/);
+    assert.equal(engine.get(fresh.id).items[0].state, "waiting", "45a3's record (started before dd6c was requested) is not dd6c's");
+
+    // dd6c fires and restarts: the fresh set finishes on dd6c's record, naming dd6c.
+    writeReqs(sb, reqDd6c({ state: "firing", firedAt: "2026-12-12T20:32:53.082Z" }), [req45a3Done()]);
+    writeRec(sb, REC_DD6C, recDd6c);
+    clock.t = at("20:43:10");
+    await engine.tick();
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[1].setId, fresh.id);
+    assert.match(delivered[1].text, /restart ok: cut 7, resumed 6, now 44212b4e88f5 \(rr-20261212203224-dd6c, finished 20:43:07Z\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2437: a watch armed while rr-d7f6 is queued for 21:00Z stays waiting past dd6c's record and the window opening; d7f6's restart finishes it", async () => {
+  const sb = sandbox();
+  try {
+    writeRec(sb, REC_45A3, rec45a3);
+    writeRec(sb, REC_DD6C, recDd6c);
+    writeReqs(sb, reqD7f6(), [reqDd6cDone(), req45a3Done()]);
+    const w = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:43:36.649") });
+    assert.equal(itemsOf(sb, w.id)[0].request, "rr-20261212204334-d7f6");
+    const { engine, delivered, clock } = engineFor(sb, at("20:43:37"));
+    for (const t of ["20:43:40", "20:59:00", "21:10:00"]) {
+      clock.t = at(t);
+      await engine.tick();
+    }
+    assert.equal(delivered.length, 0, "no ping before d7f6 restarted (idea-996: the stall clock starts at the 21:00Z window)");
+    writeReqs(sb, reqD7f6({ state: "firing", requestedAt: "2026-12-12T21:00:03.000Z", firedAt: "2026-12-12T21:00:10.000Z" }), [reqDd6cDone(), req45a3Done()]);
+    writeRec(sb, "restart-2026-12-12T21-00-17-000Z.json", { startedAt: "2026-12-12T21:00:17.000Z", finishedAt: "2026-12-12T21:10:30.000Z", ok: true, cutAgents: ["a"], resumedAgents: ["a"], newHash: "89039738aaaabbbbcccc" });
+    clock.t = at("21:10:40");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /restart ok: cut 1, resumed 1, now 89039738aaaa \(rr-20261212204334-d7f6, finished 21:10:30Z\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2430: a watch armed after the request's restart finished but before the server marked it done still finishes (old rule missed it and stalled)", async () => {
+  const sb = sandbox();
+  try {
+    writeRec(sb, REC_45A3, rec45a3); // finished 20:31:54.945
+    writeReqs(sb, req45a3({ state: "firing", firedAt: "2026-12-12T20:21:41.765Z" })); // done only at 20:32:08
+    const w = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:32:00") });
+    const { engine, delivered, clock } = engineFor(sb, at("20:32:01"));
+    clock.t = at("20:32:05");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].setId, w.id);
+    assert.match(delivered[0].text, /restart: done — restart ok: cut 4, resumed 4/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2430: a restart already running when the bound request was queued (finishes after arming) is not the bound request's", async () => {
+  const sb = sandbox();
+  try {
+    writeReqs(sb, reqD7f6());
+    addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:43:36") });
+    const { engine, delivered, clock } = engineFor(sb, at("20:43:37"));
+    // A direct `vs restart` that started 20:40 (before d7f6 was queued) and finished 20:45 (after arming): the old rule took it.
+    writeRec(sb, "restart-2026-12-12T20-40-00-000Z.json", { startedAt: "2026-12-12T20:40:00.000Z", finishedAt: "2026-12-12T20:45:00.000Z", ok: true, cutAgents: [] });
+    clock.t = at("20:46:00");
+    await engine.tick();
+    assert.equal(delivered.length, 0);
+    // One started after d7f6 was queued (and finished after arming) counts, fired by d7f6 or not.
+    writeRec(sb, "restart-2026-12-12T20-47-00-000Z.json", { startedAt: "2026-12-12T20:47:00.000Z", finishedAt: "2026-12-12T20:50:00.000Z", ok: true, cutAgents: ["x"] });
+    clock.t = at("20:51:00");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /restart ok: cut 1, resumed 0 \(rr-20261212204334-d7f6, finished 20:50:00Z\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("bound request done: exactly its result record, not a later restart; no open request at arm time keeps the unbound rule", async () => {
+  const sb = sandbox();
+  try {
+    writeReqs(sb, reqDd6c());
+    addWatch({ owner: "rn-ove", items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:32:28") });
+    // The engine was down through dd6c and a later restart; on reload both records exist.
+    writeRec(sb, REC_DD6C, recDd6c);
+    writeRec(sb, "restart-2026-12-12T21-00-17-000Z.json", { startedAt: "2026-12-12T21:00:17.000Z", finishedAt: "2026-12-12T21:10:30.000Z", ok: false, errors: ["later boom"] });
+    writeReqs(sb, reqD7f6({ state: "done", firedAt: "2026-12-12T21:00:10.000Z" }), [reqDd6cDone()]);
+    const { engine, delivered } = engineFor(sb, at("21:11:00"));
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /restart: done — restart ok: cut 7, resumed 6, now 44212b4e88f5 \(rr-20261212203224-dd6c/);
+  } finally {
+    sb.cleanup();
+  }
+  const sb2 = sandbox();
+  try {
+    writeReqs(sb2, reqDd6cDone()); // nothing open: no binding, the old rule (finished after arming)
+    const w = addWatch({ owner: "rn-ove", items: [{ kind: "restart" }] }, { home: sb2.home, now: at("20:44:00") });
+    assert.equal(itemsOf(sb2, w.id)[0].request, undefined);
+    writeRec(sb2, REC_DD6C, recDd6c);
+    writeRec(sb2, "restart-2026-12-12T20-50-00-000Z.json", { startedAt: "2026-12-12T20:50:00.000Z", finishedAt: "2026-12-12T20:55:00.000Z", ok: true, cutAgents: ["x", "y"] });
+    const { engine, delivered } = engineFor(sb2, at("20:56:00"));
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /restart: done — restart ok: cut 2, resumed 0\n/, "unbound report carries no request suffix");
+  } finally {
+    sb2.cleanup();
+  }
+});
+
+test("bound request aborted before firing: stalled request-aborted at once; a later restart still finishes the item", async () => {
+  const sb = sandbox();
+  try {
+    writeReqs(sb, reqD7f6());
+    const w = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:43:36") });
+    const { engine, delivered, clock } = engineFor(sb, at("20:43:37"));
+    writeReqs(sb, null, [reqD7f6({ state: "aborted", abortedAt: "2026-12-12T20:50:00.000Z", abortReason: "aborted by owner: not needed" })]);
+    clock.t = at("20:50:05");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /restart stalled \(request-aborted\)/);
+    assert.match(delivered[0].text, /restart request rr-20261212204334-d7f6 aborted: aborted by owner: not needed/);
+    writeRec(sb, "restart-2026-12-12T21-00-17-000Z.json", { startedAt: "2026-12-12T21:00:17.000Z", finishedAt: "2026-12-12T21:10:30.000Z", ok: true, cutAgents: ["a"] });
+    clock.t = at("21:11:00");
+    await engine.tick();
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[1].setId, w.id);
+    assert.match(delivered[1].text, /restart: done — restart ok: cut 1/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("bound request aborted after a deferred fire: restart-failed from its record; a later good restart ends the watch", async () => {
+  const sb = sandbox();
+  try {
+    writeReqs(sb, reqDd6c());
+    addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:32:28") });
+    const { engine, delivered, clock } = engineFor(sb, at("20:32:30"));
+    writeRec(sb, REC_DD6C, { startedAt: recDd6c.startedAt, finishedAt: recDd6c.finishedAt, ok: false, deferred: true, errors: ["deferred: background work"] });
+    writeReqs(sb, null, [reqDd6c({ state: "aborted", firedAt: "2026-12-12T20:32:53.082Z", abortReason: "the restart deferred on background work", result: { file: `/h/${REC_DD6C}`, ok: false } })]);
+    clock.t = at("20:43:30");
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /restart stalled \(restart-failed\)/);
+    assert.match(delivered[0].text, /deferred: background work \(rr-20261212203224-dd6c, finished 20:43:07Z\)/);
+    writeRec(sb, "restart-2026-12-12T21-00-17-000Z.json", { startedAt: "2026-12-12T21:00:17.000Z", finishedAt: "2026-12-12T21:10:30.000Z", ok: true, cutAgents: [] });
+    clock.t = at("21:11:00");
+    await engine.tick();
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1].text, /restart: done — restart ok: cut 0/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("bound request missing from restart-request.json (pruned or mid-write): the arm-time request floor still rejects the previous restart", async () => {
+  const sb = sandbox();
+  try {
+    writeReqs(sb, reqD7f6());
+    addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:43:36") });
+    writeFileSync(join(sb.home, "restart-request.json"), "{\"current\": "); // mid-write
+    writeRec(sb, "restart-2026-12-12T20-40-00-000Z.json", { startedAt: "2026-12-12T20:40:00.000Z", finishedAt: "2026-12-12T20:45:00.000Z", ok: true, cutAgents: [] });
+    const { engine, delivered, clock } = engineFor(sb, at("20:46:00"));
+    await engine.tick();
+    assert.equal(delivered.length, 0);
+    clock.t = at("20:50:00");
+    await engine.tick();
+    assert.equal(delivered.length, 0);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("addWatchAsync (MCP path) binds the same way; a ref'd restart item is never bound", async () => {
+  const sb = sandbox();
+  try {
+    writeReqs(sb, reqD7f6());
+    const a = await addWatchAsync({ owner: "rn-ove", items: [{ kind: "restart", ref: "" }, { kind: "agent", ref: "rn-x" }] }, { home: sb.home, now: at("20:43:36") });
+    assert.equal(itemsOf(sb, a.id).find((i) => i.kind === "restart").request, "rr-20261212204334-d7f6");
+    assert.equal(itemsOf(sb, a.id).find((i) => i.kind === "agent").request, undefined);
+    const b = addWatch({ owner: "rn-ove", items: [{ kind: "restart", ref: "rr-7560" }] }, { home: sb.home, now: at("20:43:36") });
+    assert.equal(itemsOf(sb, b.id)[0].request, undefined);
+    const c = addWatch({ owner: "rn-ove", items: [{ kind: "agent", ref: "rn-x" }] }, { home: sb.home, now: at("20:43:36") });
+    assert.equal(itemsOf(sb, c.id)[0].request, undefined);
+  } finally {
+    sb.cleanup();
+  }
+});
