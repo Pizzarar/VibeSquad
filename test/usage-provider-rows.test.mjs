@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { clearUsageCache, getUsage, usageToMarkdown, PROVIDER_IDS, registerCustomProvider, clearCustomProviders } from '../server/providers-catalog.mjs';
+import { clearUsageCache, getUsage, usageToMarkdown, PROVIDER_IDS, registerCustomProvider, clearCustomProviders, providerOverviewTestHooks } from '../server/providers-catalog.mjs';
 import './helpers/keep-alive.mjs';
 
 const NOW = Date.parse('2026-12-12T12:00:00Z');
@@ -101,4 +101,78 @@ test('squad filter narrows live agents and spend', () => {
     assert.equal(row(all, 'claude').agents.byRole.worker, 1);
     assert.equal(row(alpha, 'antigravity-cli').agents.live, 0);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+const hookRows = (extra = {}) => {
+  const home = makeHome();
+  try {
+    return providerOverviewTestHooks.buildProviderOverview({ agents: [], rows: [], providerFamilies: new Map(), merged: [], readyTime: null, limits: [], credits: [], home, now: NOW, probed: new Map(), ...extra });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+};
+const hrow = (rows, id) => rows.find((p) => p.id === id);
+const lim = (provider, window, usedPct, extra = {}) => ({ provider, window, usedPct, resetsAt: new Date(NOW + 3600_000).toISOString(), checkedAt: new Date(NOW - 600_000).toISOString(), ...extra });
+
+test('agy claude/gpt pool at 100% does not cap the Gemini row, and is labelled in markdown', () => {
+  clearUsageCache();
+  const rows = hookRows({ limits: [lim('antigravity-cli', '5h', 30), lim('antigravity-cli/claude-gpt', '5h', 100)] });
+  const g = hrow(rows, 'antigravity-cli');
+  assert.equal(g.status, 'ok');
+  assert.equal(g.limits.length, 2);
+  assert.equal(g.limits.find((l) => l.pool).pool, 'claude-gpt');
+  assert.match(usageToMarkdown({ providers: rows, byProvider: [], totals: {} }), /claude-gpt 5h 100%/);
+});
+
+test('deepseek credits join the opencode row', () => {
+  const rows = hookRows({ credits: [{ provider: 'deepseek', balance: 4.2, currency: 'USD', checkedAt: null, status: 'ok' }] });
+  assert.equal(hrow(rows, 'opencode').credits.length, 1);
+});
+
+test('failover out: family=claude blames agy, tier=cheap blames the tier chain head, role default otherwise', () => {
+  const mk = (id, provider, extra) => ({ agentId: id, provider, role: 'worker', ended: true, lastTs: NOW, createdAt: NOW - 3600_000, routeWhy: 'failover', routeRole: 'implement', ...extra });
+  const rows = hookRows({ agents: [
+    mk('a1', 'claude', { family: 'claude' }), // agy-claude skipped (role default is claude, would have been dropped)
+    mk('a2', 'opencode', { routeTier: 'cheap' }), // cheap tier head is antigravity-cli
+    mk('a3', 'antigravity-cli', {}), // role default claude skipped
+  ] });
+  assert.equal(hrow(rows, 'claude').failovers.in, 1);
+  assert.equal(hrow(rows, 'opencode').failovers.in, 1);
+  assert.equal(hrow(rows, 'antigravity-cli').failovers.in, 1);
+  assert.equal(hrow(rows, 'antigravity-cli').failovers.out, 2);
+  assert.equal(hrow(rows, 'claude').failovers.out, 1);
+});
+
+test('route tier= is parsed into the agent row', () => {
+  clearUsageCache();
+  const home = makeHome();
+  try {
+    writeLog(home, 'a-tier', [
+      { type: 'created', ts: '2026-12-12T10:00:00Z', provider: 'claude', model: 'm', meta: { role: 'worker', lane: 'usage', profile: 'Implement', labels: { 'vs.route': 'stakes=mechanical tier=cheap role=implement why=failover' } } },
+      { type: 'turn_done', ts: '2026-12-12T10:05:00Z', costUsd: 1 },
+    ]);
+    const u = usage(home);
+    assert.equal(row(u, 'antigravity-cli').failovers.out, 1);
+    assert.equal(row(u, 'claude').failovers.in, 1);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('stale: flat 5h bound for 5h rows, window length for a weekly row with resetsAt ahead', () => {
+  const old = new Date(NOW - 20 * 3600_000).toISOString();
+  const rows = hookRows({ limits: [
+    lim('claude', 'weekly', 40, { checkedAt: old, resetsAt: new Date(NOW + 3 * 86400_000).toISOString() }),
+    lim('antigravity-cli', '5h', 40, { checkedAt: old }),
+  ] });
+  assert.equal(hrow(rows, 'claude').status, 'ok');
+  assert.equal(hrow(rows, 'antigravity-cli').status, 'stale');
+});
+
+test('not installed, $/unit, first-try, reviews given/received', () => {
+  const probed = new Map([['codex', { available: false, error: 'codex not found' }]]);
+  const providerFamilies = new Map([['claude', [{ units: 2, implementerCostUsd: 6, costUnits: 2, firstTryPassCount: 1, firstTryKnown: 2 }]]]);
+  const merged = [{ mergedAt: '2026-12-11T00:00:00Z', reviewerFamily: 'gemini-review', implementerProvider: 'claude' }, { mergedAt: '2026-12-11T00:00:00Z', reviewerFamily: 'no-review', implementerProvider: 'claude' }];
+  const rows = hookRows({ probed, providerFamilies, merged });
+  assert.equal(hrow(rows, 'codex').status, 'not installed');
+  assert.equal(hrow(rows, 'claude').costPerUnit, 3);
+  assert.equal(hrow(rows, 'claude').firstTryPassRate, 0.5);
+  assert.equal(hrow(rows, 'claude').reviews.received, 1);
+  assert.equal(hrow(rows, 'antigravity-cli').reviews.given, 1);
 });
