@@ -3972,7 +3972,7 @@ html, body, #root { overflow-x: hidden; }
 .squads-dashboard { margin: 0; min-width: 0; max-width: 100%; box-sizing: border-box; padding: var(--sp-4); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: var(--sp-4); }
 .usage-title { font-family: var(--arcade); font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--cyan-t); }
 .usage-sub { font-family: var(--arcade); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
-.usage-limits { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--sp-3, 12px); }
+.usage-limits { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--sp-3, 12px); }
 .usage-empty { grid-column: 1 / -1; padding: 12px; border: 1px dashed var(--line); border-radius: 8px; }
 .usage-limit { display: flex; flex-direction: column; gap: var(--sp-2, 8px); padding: var(--sp-3, 12px); background: var(--navy); border: 1px solid var(--line); border-radius: 10px; --usage-c: var(--emerald); }
 .usage-limit.usage-warn { --usage-c: var(--amber); }
@@ -5949,9 +5949,10 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .phone-usage-body .usage-limits { grid-template-columns: minmax(0, 1fr); }
 .phone-usage-body .usage-table-wrap { overflow-x: auto; max-width: 100%; } /* the plans grid already scrolls in its own box (usa-56, <=640px) */
 .phone-usage-body .squads-dashboard { padding: var(--sp-3, 12px); }
-/* Order on phone: title/squad filter, limit cards, then the inbox (CRT) and collapsed sections. */
+/* Order on phone: title/squad filter, the tab bar (sticky), then the active tab's panel, whose limit cards come first (usa-82 r1). */
 .phone-usage-body .usage-title-row { order: -2; }
-.phone-usage-body .usage-tabs { order: -2; }
+.phone-usage-body .usage-tabs { order: -1; top: calc(-1 * var(--sp-2, 8px)); } /* sticky is measured inside the body padding */
+.phone-usage-body .usage-tabpanel .usage-limits { order: -1; }
 .phone-usage-body .usage-title-row > .usage-title { display: none; } /* the bar already says Usage */
 .phone-usage-body .usage-squad-filter { scrollbar-width: none; flex-wrap: nowrap; overflow-x: auto; max-width: 100%; padding-bottom: var(--sp-1, 4px); }
 .phone-usage-body .usage-squad-pill { flex: none; }
@@ -6942,7 +6943,9 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 }
 
 /* usa-82: usage tabs. One bar under the Squad filter; scrolls sideways when it does not fit (page never does). */
-.usage-tabs { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; max-width: 100%; min-width: 0; scrollbar-width: none; padding-bottom: 2px; border-bottom: 1px solid var(--line); }
+.usage-tabs { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; max-width: 100%; min-width: 0; scrollbar-width: none; padding-bottom: 2px; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; background: var(--panel); }
+/* usa-82 r1: phone edge cue: the bar fades out on the right while more tabs are off-screen (.is-end, set by the dashboard, removes it). */
+@media (max-width: 600px) { .usage-tabs { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); } .usage-tabs.is-end { mask-image: none; } }
 .usage-tabs::-webkit-scrollbar { display: none; }
 .usage-tab { flex: none; font: inherit; font-size: 12px; letter-spacing: 0.04em; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; padding: var(--sp-2, 8px) var(--sp-3, 12px); min-height: 36px; cursor: pointer; }
 .usage-tab:hover, .usage-tab:focus-visible { border-color: var(--cyan-t); }

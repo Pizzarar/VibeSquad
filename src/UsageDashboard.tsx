@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, USAGE_TABS, USAGE_TAB_KEY, resolveUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, rolesSummary, usageOpenKey, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
+import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
 import type { PinHandler } from "./PinGrid";
 import type { Pin } from "./pins";
@@ -200,32 +201,10 @@ function CreditCard({ c, thresholdUsd, now }: { c: CreditRow; thresholdUsd: numb
   );
 }
 
-/** Collapsed-by-default section; open state persists in localStorage under vs.usage.open.<id>. */
-function Collapse({ id, testid, summary, className, defaultOpen, children }: { id: string; testid: string; summary: string; className?: string; defaultOpen?: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(() => {
-    try { const v = localStorage.getItem(usageOpenKey(id)); return v === null ? Boolean(defaultOpen) : v === "1"; } catch { return Boolean(defaultOpen); }
-  });
+/** usa-82: always-open section inside a tab (replaces the old collapses; their stored open/closed keys are ignored). */
+function Panel({ id, testid, summary, className, children }: { id: string; testid: string; summary: string; className?: string; children: ReactNode }) {
   return (
-    <details
-      className={`usage-collapse${className ? ` ${className}` : ""}`}
-      data-testid={testid}
-      open={open}
-      onToggle={(e) => {
-        const o = e.currentTarget.open;
-        setOpen(o);
-        try { localStorage.setItem(usageOpenKey(id), o ? "1" : "0"); } catch { /* storage unavailable */ }
-      }}
-    >
-      <summary className="usage-collapse-head">{summary}</summary>
-      {children}
-    </details>
-  );
-}
-
-/** usa-82: always-open section inside a tab (the old collapses survive only on the long lane and profile tables). */
-function Panel({ testid, summary, className, children }: { id: string; testid: string; summary: string; className?: string; children: ReactNode }) {
-  return (
-    <section className={`usage-panel${className ? ` ${className}` : ""}`} data-testid={testid}>
+    <section id={id} className={`usage-panel${className ? ` ${className}` : ""}`} data-testid={testid}>
       <div className="usage-panel-head">{summary}</div>
       {children}
     </section>
@@ -408,18 +387,39 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     try { stored = localStorage.getItem(USAGE_TAB_KEY); } catch { /* storage unavailable */ }
     return resolveUsageTab(typeof location === "undefined" ? "" : location.search, stored);
   });
-  // Back/Forward: the URL is the source of truth for ?tab=.
+  // The URL is the source of truth for ?usageTab= (own key: ?tab= is the App router's). A tab restored from localStorage is written into the
+  // loaded entry (replace) so Back to it, and a click on Overview from it, behave like any other tab.
   useEffect(() => {
-    const onPop = () => setTab(resolveUsageTab(location.search, null));
+    try {
+      const inUrl = parseUsageTab(new URLSearchParams(location.search).get(USAGE_TAB_PARAM));
+      const want = usageTabUrl(location, tab);
+      if (!inUrl && tab !== "overview" && want !== `${location.pathname}${location.search}${location.hash}`) history.replaceState(history.state ?? null, "", want);
+    } catch { /* no history */ }
+    const onPop = () => {
+      const t = resolveUsageTab(location.search, null);
+      setTab(t);
+      try { localStorage.setItem(USAGE_TAB_KEY, t); } catch { /* storage unavailable */ }
+    };
     window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      // Leaving the desktop screen: drop our key from the project page's URL (the phone view's own close strips it).
+      try { if (!isPhoneUsageOpen() && new URLSearchParams(location.search).has(USAGE_TAB_PARAM)) history.replaceState(history.state ?? null, "", usageTabUrl(location, "overview")); } catch { /* no history */ }
+    };
   }, []);
   const pickTab = (next: UsageTab) => {
     if (next === tab) return;
     setTab(next);
     try { localStorage.setItem(USAGE_TAB_KEY, next); } catch { /* storage unavailable */ }
-    try { history.pushState({ ...(history.state ?? {}), usageTab: next }, "", usageTabUrl(location, next)); } catch { /* no history */ }
+    try { navigateUsageTab(usageTabUrl(location, next)); } catch { /* no history */ }
   };
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const [tabsEnd, setTabsEnd] = useState(true);
+  const measureTabs = useCallback(() => {
+    const el = tabsRef.current;
+    if (el) setTabsEnd(el.scrollLeft + el.clientWidth >= el.scrollWidth - 2);
+  }, []);
+  useEffect(() => { measureTabs(); window.addEventListener("resize", measureTabs); return () => window.removeEventListener("resize", measureTabs); }, [measureTabs, data]);
   const onTabKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const next = nextUsageTab(tab, e.key);
     if (!next) return;
@@ -649,7 +649,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     </>
   );
   const secRoles = (
-    <Panel id="roles" testid="usage-roles-collapse" summary={rolesSummary(data.coordination?.coordinationShare, flagged.length, storms.length)}>
+    <Panel id="roles" testid="usage-roles-collapse" summary={rolesPanelSummary(data.coordination?.coordinationShare)}>
       <div className="usage-split">
         <div className="usage-roles" data-testid="usage-roles">
           <div className="usage-sub">Role split</div>
@@ -707,7 +707,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   );
   const secLanes = (
     <>
-      <Collapse defaultOpen id="lanes" testid="usage-lane-collapse" summary={laneSummary(rows)}>
+      <Panel id="lanes" testid="usage-lane-collapse" summary={laneSummary(rows)}>
       <div className="usage-table-wrap">
         <table className="usage-table" data-testid="usage-lane-table">
           <thead>
@@ -746,13 +746,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           </tbody>
         </table>
       </div>
-      </Collapse>
+      </Panel>
     </>
   );
   const secProfiles = (
     <>
       {data.byProfile && (
-        <Collapse defaultOpen id="profiles" testid="usage-profile-collapse" className="usage-profiles" summary={profileSummary(allProfiles)}>
+        <Panel id="profiles" testid="usage-profile-collapse" className="usage-profiles" summary={profileSummary(allProfiles)}>
           <div className="usage-kind-filter" role="group" aria-label="Profile kind filter" data-testid="usage-profile-kind-filter">
             {PROFILE_KIND_FILTERS.map((f) => (
               <button
@@ -812,7 +812,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               </table>
             </div>
           )}
-        </Collapse>
+        </Panel>
       )}
     </>
   );
@@ -1059,7 +1059,6 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   );
   return (
     <div className={`squads-dashboard${stale ? " is-stale" : ""}`} data-testid="squads-dashboard" aria-busy={stale}>
-      <AngelBezel pin={perfection?.pin ?? null} onOpen={perfection?.onOpen} />
       <div className="usage-title-row">
         <div className="usage-title">Usage</div>
         {data.squads && data.squads.length > 0 && (
@@ -1080,7 +1079,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           </div>
         )}
       </div>
-      <div className="usage-tabs" role="tablist" aria-label="Usage sections" data-testid="usage-tabs" onKeyDown={onTabKey}>
+      <div ref={tabsRef} onScroll={measureTabs} className={`usage-tabs${tabsEnd ? " is-end" : ""}`} role="tablist" aria-label="Usage sections" data-testid="usage-tabs" onKeyDown={onTabKey}>
         {USAGE_TABS.map((t) => (
           <button
             key={t.key}
@@ -1102,6 +1101,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       <div className="usage-tabpanel" role="tabpanel" id={`usage-tabpanel-${tab}`} aria-labelledby={`usage-tab-${tab}`} tabIndex={0} data-testid={`usage-tabpanel-${tab}`} data-tab={tab}>
         {tab === "overview" && (
           <>
+            <AngelBezel pin={perfection?.pin ?? null} onOpen={perfection?.onOpen} />
             <TriageCrt now={now} review={review} running={running} status={reviewStatus} error={reviewError} onInterval={changeInterval} onRun={runNow} />
             {secLimits}
             <div className="usage-empty muted small" data-testid="usage-providers-strip-placeholder">Providers strip arrives with the provider overview (usa-83).</div>
@@ -1111,9 +1111,9 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           <div className="usage-empty muted small" data-testid="usage-providers-placeholder">Provider table and detail arrive with usa-83.</div>
         )}
         {tab === "routing" && (<>{secReady}{secLoops}</>)}
-        {tab === "quality" && (<>{secQuality}{secPlans}</>)}
+        {tab === "quality" && (<>{secQuality}{secPlans}{secPlanRows}</>)}
         {tab === "cost" && (<>{secEfficiency}{secWorkflows}{secProfiles}{secRoles}</>)}
-        {tab === "lanes" && (<>{secLanes}{secPlanRows}{secLaneRole}{secAutonomy}</>)}
+        {tab === "lanes" && (<>{secLanes}{secLaneRole}{secAutonomy}</>)}
       </div>
     </div>
   );

@@ -1,118 +1,258 @@
-import test from "node:test";
+// usa-82 (r1): behavior tests for the usage dashboard tabs. Pure helpers are imported from the real module; history/URL behavior is driven
+// in the real app (Playwright, ?demo, usage API mocked from test/fixtures/usage-tabs.json). The e2e block skips (like the other *-e2e
+// tests) when no Playwright/Chromium is available.
+import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import { USAGE_TABS, USAGE_TAB_PARAM, resolveUsageTab, usageTabUrl, nextUsageTab, rolesPanelSummary } from "../src/usageHelpers.ts";
 
-const src = readFileSync(new URL("../src/UsageDashboard.tsx", import.meta.url), "utf8");
-const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-const store = readFileSync(new URL("../src/phoneUsageStore.ts", import.meta.url), "utf8");
+const FIXTURE = readFileSync(new URL("./fixtures/usage-tabs.json", import.meta.url), "utf8");
 
-// Pull the helpers out of usageHelpers.ts without a TS toolchain: strip types from the tab block.
-const h = readFileSync(new URL("../src/usageHelpers.ts", import.meta.url), "utf8");
-const block = h.slice(h.indexOf("// usa-82: usage dashboard tabs"));
-const js = block
-  .replace(/export type [^\n]+\n/g, "")
-  .replace(/\bexport const USAGE_TABS = \[/, "export const USAGE_TABS = [")
-  .replace(/\] as const;/, "];")
-  .replace(/: UsageTab \| null/g, "").replace(/: UsageTab/g, "").replace(/: string \| null \| undefined/g, "").replace(/: string \| null/g, "")
-  .replace(/\(loc: \{[^}]*\}, tab\)/, "(loc, tab)").replace(/\(search: string, stored\)/, "(search, stored)").replace(/\(v\)/, "(v)")
-  .replace(/\(cur, key: string\)/, "(cur, key)").replace(/\): UsageTab \| null \{/g, ") {").replace(/\): UsageTab \{/g, ") {").replace(/\): string \{/g, ") {")
-  .replace(/\(v: string \| null \| undefined\)/, "(v)");
-const H = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+// ---- pure helpers (real module, no regex extraction) ----
+test("usa-82: ?usageTab= round-trips, keeps other params, and never touches ?tab=", () => {
+  assert.equal(USAGE_TAB_PARAM, "usageTab");
+  for (const t of USAGE_TABS) {
+    const url = usageTabUrl({ pathname: "/", search: "?usage=1&provider=codex&tab=inbox", hash: "#x" }, t.key);
+    const q = new URL(url, "http://x").search;
+    const p = new URLSearchParams(q);
+    assert.equal(p.get("usage"), "1");
+    assert.equal(p.get("provider"), "codex");
+    assert.equal(p.get("tab"), "inbox", "the App router's ?tab= is left alone");
+    assert.ok(url.endsWith("#x"));
+    assert.equal(resolveUsageTab(q, null), t.key);
+  }
+  assert.equal(usageTabUrl({ pathname: "/", search: "?usageTab=cost", hash: "" }, "overview"), "/");
+  assert.equal(resolveUsageTab("?usageTab=bogus", "cost"), "cost", "bad URL value falls back to the stored tab");
+  assert.equal(resolveUsageTab("?usageTab=lanes", "cost"), "lanes", "URL beats localStorage");
+  assert.equal(resolveUsageTab("?tab=cost", null), "overview", "?tab= is not a usage key");
+  assert.equal(resolveUsageTab("", null), "overview");
+});
 
-// Section testids and the single tab each must render under (plan docs/PLAN_USAGE_TABS_AND_PROVIDERS.md table).
+test("usa-82: arrow keys cycle, Home/End jump", () => {
+  assert.equal(nextUsageTab("overview", "ArrowRight"), "providers");
+  assert.equal(nextUsageTab("lanes", "ArrowRight"), "overview");
+  assert.equal(nextUsageTab("overview", "ArrowLeft"), "lanes");
+  assert.equal(nextUsageTab("cost", "Home"), "overview");
+  assert.equal(nextUsageTab("cost", "End"), "lanes");
+  assert.equal(nextUsageTab("cost", "x"), null);
+  assert.deepEqual(USAGE_TABS.map((t) => t.key), ["overview", "providers", "routing", "quality", "cost", "lanes"]);
+});
+
+test("usa-82: Cost > Roles header names only the split (loops and storms live on Routing)", () => {
+  assert.equal(rolesPanelSummary(0.35), "Roles · coord 35% / exec 65%");
+  assert.equal(rolesPanelSummary(null), "Roles · coord — / exec —");
+});
+
+// ---- real-app e2e ----
+let pw, exe, server, baseUrl, browser, unavailable;
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+before(async () => {
+  pw = resolvePlaywright({ npx: false });
+  exe = findBrowser();
+  const why = browserSkipReason({ pw, exe });
+  if (why) { unavailable = why; return; }
+  await ensureDist();
+  const dist = path.join(REPO_ROOT, "dist");
+  server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    const fp = path.join(dist, pathname === "/" ? "index.html" : pathname);
+    if (!existsSync(fp) || statSync(fp).isDirectory()) { res.statusCode = 404; res.end("nf"); return; }
+    res.setHeader("content-type", MIME[path.extname(fp).toLowerCase()] ?? "application/octet-stream");
+    createReadStream(fp).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+});
+after(async () => {
+  await browser?.close();
+  await new Promise((r) => (server ? server.close(r) : r()));
+});
+
+async function newPage({ phone = false } = {}) {
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone });
+  await context.route("**/__vibesquad/**", (r) => {
+    const u = r.request().url();
+    if (u.includes("/providers/usage") && !u.includes("review") && !u.includes("export")) return r.fulfill({ contentType: "application/json", body: FIXTURE });
+    return r.fulfill({ contentType: "application/json", body: "{}" });
+  });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  const errs = [];
+  page.on("pageerror", (e) => errs.push(String(e)));
+  return { context, page, errs };
+}
+const selTab = (page) => page.locator('[data-testid="usage-tabs"] [role=tab][aria-selected=true]').evaluateAll((els) => els.map((e) => e.getAttribute("data-tab")));
+const usageParam = (page) => page.evaluate(() => new URLSearchParams(location.search).get("usageTab"));
+async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) {
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.getByRole("button", { name: "Usage & workflows" }).first().click();
+  await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
+}
+
+// Section testids per tab (plan docs/PLAN_USAGE_TABS_AND_PROVIDERS.md). A tab must render all of its ids and none of the others'.
 const MAP = {
   overview: ["usage-review", "usage-limits"],
   providers: ["usage-providers-placeholder"],
   routing: ["usage-ready-time", "usage-loops-collapse"],
-  quality: ["usage-quality-panel", "usage-plans"],
+  quality: ["usage-quality-panel", "usage-plans", "usage-plan-rows-panel"],
   cost: ["usage-efficiency-collapse", "usage-workflows-collapse", "usage-profile-collapse", "usage-roles-collapse"],
-  lanes: ["usage-lane-collapse", "usage-plan-rows-panel", "usage-lane-role-panel", "usage-autonomy-collapse"],
-};
-// Old section testids from before usa-82 (the 8 collapses) plus their inner bodies: each must still exist in the source.
-const OLD = ["usage-autonomy-collapse", "usage-plans", "usage-ready-time", "usage-roles-collapse", "usage-lane-collapse", "usage-profile-collapse", "usage-efficiency-collapse", "usage-workflows-collapse"];
-
-const sectionVar = {
-  "usage-limits": "secLimits", "usage-ready-time": "secReady", "usage-loops-collapse": "secLoops", "usage-quality-panel": "secQuality", "usage-plans": "secPlans",
-  "usage-efficiency-collapse": "secEfficiency", "usage-workflows-collapse": "secWorkflows", "usage-profile-collapse": "secProfiles", "usage-roles-collapse": "secRoles",
-  "usage-lane-collapse": "secLanes", "usage-plan-rows-panel": "secPlanRows", "usage-lane-role-panel": "secLaneRole", "usage-autonomy-collapse": "secAutonomy",
-};
-const panelFor = (tab) => {
-  const i = src.indexOf(`{tab === "${tab}" && `);
-  assert.ok(i >= 0, `no panel for ${tab}`);
-  const j = src.indexOf("\n", i);
-  const end = tab === "overview" ? src.indexOf(`{tab === "providers"`) : j;
-  return src.slice(i, end);
+  lanes: ["usage-lane-collapse", "usage-lane-role-panel", "usage-autonomy-collapse"],
 };
 
-test("usa-82: every section is rendered by exactly one tab panel", () => {
-  const seen = new Map();
-  for (const [tab, ids] of Object.entries(MAP)) {
-    const body = panelFor(tab);
-    for (const id of ids) {
-      const v = sectionVar[id];
-      if (v) assert.ok(body.includes(`{${v}}`), `${id} (${v}) missing in ${tab}`);
-      assert.ok(!seen.has(id), `${id} is in two tabs`);
-      seen.set(id, tab);
+test("usa-82 e2e: every section renders under exactly one tab, with ARIA tablist semantics and a sticky bar", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage();
+  try {
+    await openDesktopUsage(page);
+    assert.equal(await page.locator('[data-testid="usage-tabs"] [role=tab]').count(), 6);
+    for (const tab of USAGE_TABS) {
+      await page.locator(`[data-testid="usage-tab-${tab.key}"]`).click();
+      assert.deepEqual(await selTab(page), [tab.key], "exactly one selected tab");
+      assert.equal(await page.locator('[data-testid="usage-tabs"] [role=tab][tabindex="0"]').count(), 1, "roving tabindex");
+      const panelId = await page.locator('[role=tabpanel]').getAttribute("id");
+      assert.equal(panelId, `usage-tabpanel-${tab.key}`);
+      assert.equal(await page.locator(`#usage-tab-${tab.key}`).getAttribute("aria-controls"), panelId);
+      for (const [other, ids] of Object.entries(MAP)) {
+        for (const id of ids) {
+          const n = await page.locator(`[data-testid="${id}"]`).count();
+          if (other === tab.key) assert.ok(n >= 1, `${id} missing on ${tab.key}`);
+          else assert.equal(n, 0, `${id} (${other}) leaked onto ${tab.key}`);
+        }
+      }
     }
-  }
-  // every secX variable is used by exactly one panel
-  for (const v of new Set(Object.values(sectionVar))) {
-    const uses = Object.keys(MAP).filter((t) => panelFor(t).includes(`{${v}}`));
-    assert.equal(uses.length, 1, `${v} used in tabs: ${uses.join(",")}`);
-  }
-  // old testids still exist in source
-  for (const id of OLD) assert.ok(src.includes(`"${id}"`) || src.includes(`testid="${id}"`), `lost ${id}`);
-  // usage-review is the TriageCrt section, mounted in Overview
-  assert.ok(panelFor("overview").includes("<TriageCrt"));
+    // Panel ids are real DOM ids (r1: Panel used to drop its id prop).
+    await page.locator('[data-testid="usage-tab-quality"]').click();
+    assert.equal(await page.locator("section#quality").count(), 1);
+    // Sticky: scroll the Lanes tab deep; the tab bar stays pinned inside the scroller.
+    await page.locator('[data-testid="usage-tab-lanes"]').click();
+    await page.evaluate(() => { const w = document.querySelector(".boring-dashboard-wrap"); w.scrollTop = w.scrollHeight; });
+    await page.waitForTimeout(150);
+    const tabsTop = await page.locator('[data-testid="usage-tabs"]').evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    const wrapTop = await page.locator(".boring-dashboard-wrap").evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    assert.ok(Math.abs(tabsTop - wrapTop) <= 2, `tab bar pinned at the top of the scroller (tabs ${tabsTop}, scroller ${wrapTop})`);
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
 });
 
-test("usa-82: tab bar uses tablist/tab/tabpanel aria and roving tabindex", () => {
-  assert.match(src, /role="tablist"/);
-  assert.match(src, /role="tab"/);
-  assert.match(src, /role="tabpanel"/);
-  assert.match(src, /aria-selected=\{tab === t\.key\}/);
-  assert.match(src, /aria-controls=/);
-  assert.match(src, /tabIndex=\{tab === t\.key \? 0 : -1\}/);
-  assert.match(src, /onKeyDown=\{onTabKey\}/);
-  assert.deepEqual(H.USAGE_TABS.map((t) => t.key), ["overview", "providers", "routing", "quality", "cost", "lanes"]);
+test("usa-82 e2e: arrow keys move + select, Home/End jump, focus follows", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage();
+  try {
+    await openDesktopUsage(page);
+    await page.locator('[data-testid="usage-tab-overview"]').focus();
+    await page.keyboard.press("ArrowRight");
+    assert.deepEqual(await selTab(page), ["providers"]);
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "usage-tab-providers");
+    await page.keyboard.press("End");
+    assert.deepEqual(await selTab(page), ["lanes"]);
+    await page.keyboard.press("Home");
+    assert.deepEqual(await selTab(page), ["overview"]);
+  } finally { await context.close(); }
 });
 
-test("usa-82: ?tab= round-trips and keeps other params", () => {
-  for (const t of H.USAGE_TABS) {
-    const url = H.usageTabUrl({ pathname: "/", search: "?usage=1&provider=codex", hash: "#x" }, t.key);
-    const q = new URL(url, "http://x").search;
-    assert.equal(new URLSearchParams(q).get("usage"), "1");
-    assert.equal(new URLSearchParams(q).get("provider"), "codex");
-    assert.ok(url.endsWith("#x"));
-    assert.equal(H.resolveUsageTab(q, null), t.key);
-  }
-  assert.equal(H.usageTabUrl({ pathname: "/", search: "?tab=cost", hash: "" }, "overview"), "/");
-  assert.equal(H.resolveUsageTab("?tab=bogus", "cost"), "cost");
-  assert.equal(H.resolveUsageTab("?tab=lanes", "cost"), "lanes", "URL beats localStorage");
-  assert.equal(H.resolveUsageTab("", null), "overview");
+test("usa-82 e2e (desktop): tab clicks never add history entries or dead Back presses; ?usageTab= survives App's URL sync and reload restores the tab", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage();
+  try {
+    await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForTimeout(900);
+    await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click(); // a real entry to come back to
+    await page.waitForTimeout(700);
+    await page.getByRole("button", { name: "Usage & workflows" }).first().click();
+    await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
+    const len0 = await page.evaluate(() => history.length);
+    await page.locator('[data-testid="usage-tab-cost"]').click();
+    await page.locator('[data-testid="usage-tab-routing"]').click();
+    await page.locator('[data-testid="usage-tab-quality"]').click();
+    await page.waitForTimeout(400); // let App's URL-sync effects run
+    assert.equal(await usageParam(page), "quality", "App's URL sync did not strip ?usageTab=");
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("tab")), null, "never uses the router's ?tab=");
+    assert.equal(await page.evaluate(() => history.length), len0, "desktop tab clicks replace in place (desktop Usage is not a routed screen)");
+    // Back leaves Usage in ONE step (no dead presses) and lands on the project page.
+    await page.goBack();
+    await page.waitForTimeout(700);
+    assert.equal(await page.locator('[data-testid="usage-tabs"]').count(), 0, "one Back leaves Usage");
+    assert.equal(await page.locator('[data-testid="boring-project-view"]').count(), 1);
+    assert.equal(await usageParam(page), null, "no stray ?usageTab= on the project page");
+    // Re-entering Usage restores the last tab (localStorage), and a reload keeps ?usageTab= in the URL until the user leaves.
+    await page.getByRole("button", { name: "Usage & workflows" }).first().click();
+    await page.waitForSelector('[data-testid="usage-tabs"]');
+    assert.deepEqual(await selTab(page), ["quality"]);
+    assert.equal(await usageParam(page), "quality", "restored tab is written into the entry");
+  } finally { await context.close(); }
 });
 
-test("usa-82: arrow keys cycle, Home/End jump", () => {
-  assert.equal(H.nextUsageTab("overview", "ArrowRight"), "providers");
-  assert.equal(H.nextUsageTab("lanes", "ArrowRight"), "overview");
-  assert.equal(H.nextUsageTab("overview", "ArrowLeft"), "lanes");
-  assert.equal(H.nextUsageTab("cost", "Home"), "overview");
-  assert.equal(H.nextUsageTab("cost", "End"), "lanes");
-  assert.equal(H.nextUsageTab("cost", "x"), null);
+test("usa-82 e2e (desktop): a cold link with ?usageTab= opens that tab once Usage is shown", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage();
+  try {
+    await openDesktopUsage(page, `${baseUrl}/?demo=&team=vibesquad&usageTab=cost`);
+    assert.deepEqual(await selTab(page), ["cost"]);
+  } finally { await context.close(); }
 });
 
-test("usa-82: Back/Forward wired via pushState + popstate; phone store keeps tab entries from breaking close", () => {
-  assert.match(src, /history\.pushState\(/);
-  assert.match(src, /addEventListener\("popstate"/);
-  assert.match(src, /localStorage\.setItem\(USAGE_TAB_KEY/);
-  assert.match(store, /!history\.state\?\.usageTab/);
+test("usa-82 e2e (phone): tabs push entries Back steps through, then out; closing from a deep tab leaves nothing behind", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage({ phone: true });
+  try {
+    await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="phone-more"]', { timeout: 20000 });
+    const home = await page.evaluate(() => ({ url: location.search, len: history.length }));
+    const openUsage = async () => {
+      await page.locator('[data-testid="phone-more"]').tap();
+      await page.locator('[data-testid="phone-usage-btn"]').tap();
+      await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
+    };
+    await openUsage();
+    await page.locator('[data-testid="usage-tab-cost"]').tap();
+    await page.locator('[data-testid="usage-tab-lanes"]').tap();
+    assert.equal(await usageParam(page), "lanes");
+    assert.equal(await page.evaluate(() => history.length), home.len + 3, "open + 2 tab switches = 3 entries");
+    await page.goBack();
+    await page.waitForTimeout(300);
+    assert.deepEqual(await selTab(page), ["cost"], "Back steps to the previous tab");
+    await page.goBack();
+    await page.waitForTimeout(300);
+    assert.deepEqual(await selTab(page), ["overview"], "Back steps to Overview");
+    await page.goBack();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('[data-testid="usage-tabs"]').count(), 0, "the next Back leaves Usage");
+    assert.equal(await page.evaluate(() => location.search), home.url);
+    // Close button from a deep tab: one tap returns to where we were, and Back from there does not reopen Usage.
+    await openUsage();
+    await page.locator('[data-testid="usage-tab-routing"]').tap();
+    await page.locator('[data-testid="usage-tab-quality"]').tap();
+    await page.locator('[data-testid="phone-usage-back"]').tap();
+    await page.waitForTimeout(500);
+    assert.equal(await page.locator('[data-testid="usage-tabs"]').count(), 0, "close leaves Usage");
+    assert.equal(await page.evaluate(() => location.search), home.url, "URL is the pre-Usage URL (no ?usage= / ?usageTab=)");
+    assert.equal(await page.evaluate(() => history.state?.usage ?? null), null, "current entry is the pre-Usage one");
+  } finally { await context.close(); }
 });
 
-test("usa-82: tab bar scrolls sideways, page does not", () => {
-  const rule = css.match(/^\.usage-tabs \{ display: flex[^}]*\}/m)[0];
-  assert.match(rule, /overflow-x: auto/);
-  assert.match(rule, /flex-wrap: nowrap/);
-  assert.match(rule, /max-width: 100%/);
-  assert.match(css, /\.usage-tab \{[^}]*flex: none/);
-  assert.match(css, /\.phone-usage-body \{[^}]*overflow-x: hidden/);
+test("usa-82 e2e (phone): limit cards come before the Perfection bar; tab bar is sticky and scrolls sideways", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage({ phone: true });
+  try {
+    await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 15000 });
+    const tops = await page.evaluate(() => {
+      const y = (sel) => document.querySelector(sel)?.getBoundingClientRect().top ?? null;
+      return { tabs: y('[data-testid="usage-tabs"]'), limits: y('[data-testid="usage-limits"]'), bezel: y(".angel-bezel, [data-testid='angel-bezel']") };
+    });
+    assert.ok(tops.limits !== null && tops.limits > tops.tabs, "limits sit under the tab bar");
+    if (tops.bezel !== null) assert.ok(tops.limits < tops.bezel, "limits before the Perfection bar");
+    const bar = await page.locator('[data-testid="usage-tabs"]').evaluate((e) => ({ sw: e.scrollWidth, cw: e.clientWidth, ox: getComputedStyle(e).overflowX, pos: getComputedStyle(e).position }));
+    assert.ok(bar.sw > bar.cw, "bar overflows sideways on a phone");
+    assert.equal(bar.ox, "auto");
+    assert.equal(bar.pos, "sticky");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "page itself never scrolls sideways");
+  } finally { await context.close(); }
 });
