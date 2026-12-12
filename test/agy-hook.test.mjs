@@ -49,11 +49,15 @@ test("refuse: a worker's sleep 45 and while/until sleep poll loops; a bg command
     assert.equal(d?.decision, "deny", cmd);
     assert.match(d.reason, re);
   }
-  openDrain();
-  try {
-    assert.match(decide("nohup npm test > log 2>&1 &")?.reason ?? "", /draining for a runtime restart.*backgrounds itself/s);
-    assert.match(decide("setsid true", "lead")?.reason ?? "", /backgrounds itself/);
-  } finally { closeDrain(); }
+  // The drain env (VS_SHELL_GATE_DRAIN) comes from applyShellGate, which returns early on win32 by design (runner/shell-gate.mjs:53: the
+  // shell gate is POSIX-only, and so is the agy hook, runner/agy-hook.mjs:65), so these drain asserts only make sense off win32.
+  if (posix) {
+    openDrain();
+    try {
+      assert.match(decide("nohup npm test > log 2>&1 &")?.reason ?? "", /draining for a runtime restart.*backgrounds itself/s);
+      assert.match(decide("setsid true", "lead")?.reason ?? "", /backgrounds itself/);
+    } finally { closeDrain(); }
+  }
 });
 
 test("allow: short sleep, short loop sleep, bg with no drain, sleep as text, a lead's sleep 45, foreground during a drain, other tools", () => {
@@ -155,11 +159,14 @@ test("task-input tools: manage_task send_input / send_command_input / shell_exec
   }
   assert.equal(agyCommandText({ name: "manage_task", args: { Action: "kill", Input: "sleep 99" } }), null); // only send_input carries input
   assert.equal(agyCommandText({ name: "view_file", args: { CommandLine: "sleep 99" } }), null);
-  openDrain();
-  try {
-    assert.match(w(task("send_input", "npm test &\n"), "lead")?.reason ?? "", /^input sent to a running command \(manage_task\): VibeSquad is draining.*backgrounds itself/s);
-    assert.equal(w(task("send_input", "npm test\n"), "lead"), null);
-  } finally { closeDrain(); }
+  // Drain env is never set on win32 (applyShellGate returns early there by design, runner/shell-gate.mjs:53); POSIX-only assert.
+  if (posix) {
+    openDrain();
+    try {
+      assert.match(w(task("send_input", "npm test &\n"), "lead")?.reason ?? "", /^input sent to a running command \(manage_task\): VibeSquad is draining.*backgrounds itself/s);
+      assert.equal(w(task("send_input", "npm test\n"), "lead"), null);
+    } finally { closeDrain(); }
+  }
   // Pass output: run_command keeps agy's own permission request (it asks with or without the hook), task tools print nothing.
   assert.deepEqual(agyPassOutput(payload("echo ok")), { decision: "ask" });
   for (const n of ["manage_task", "send_command_input", "shell_exec", undefined]) assert.equal(agyPassOutput({ toolCall: { name: n } }), null);

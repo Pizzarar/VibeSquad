@@ -21,6 +21,13 @@ mkdirSync(ROOT, { recursive: true });
 // Run dirs are swept at the NEXT run's start, not at the end: a stopping runner still logs a last line into its dir.
 for (const d of readdirSync(ROOT)) if (d.startsWith("t-")) rmSync(join(ROOT, d), { recursive: true, force: true });
 const tmp = () => mkdtempSync(join(ROOT, "t-"));
+// resolveNpx (runner/adapters/acp.mjs) looks for npm's npx-cli.js beside process.execPath and is not injectable, so on a host where npm
+// sits beside node (every Windows install) the codex probe finds a real npx. Point execPath at a dir with no npm for the probe: test-only.
+const withoutNpxBesideNode = async (fn) => {
+  const real = process.execPath;
+  process.execPath = join(ROOT, "no-npm", "node");
+  try { return await fn(); } finally { process.execPath = real; }
+};
 const until = async (fn, ms = 8000) => {
   const end = Date.now() + ms;
   for (;;) {
@@ -128,7 +135,7 @@ test("probe: available when the command resolves on PATH, unavailable with a hin
     if (cmd === "echo-acp-bin") return { file: "/usr/bin/echo-acp-bin", args: [] };
     throw new Error("nf");
   };
-  const probes = await probeProviders({ refresh: true, resolveImpl, execImpl: () => { throw new Error("custom probes never exec"); } });
+  const probes = await withoutNpxBesideNode(() => probeProviders({ refresh: true, resolveImpl, execImpl: () => { throw new Error("custom probes never exec"); } }));
   const by = Object.fromEntries(probes.map((p) => [p.provider, p]));
   assert.equal(by["echo-acp"].available, true);
   assert.equal(by["ghost-acp"].available, false);

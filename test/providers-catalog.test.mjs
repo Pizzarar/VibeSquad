@@ -17,6 +17,13 @@ import { addInboxCards, readInboxCards, triageInboxCards } from '../server/inbox
 import './helpers/keep-alive.mjs';
 
 const tmpDirs = [];
+// resolveNpx (runner/adapters/acp.mjs) looks for npm's npx-cli.js beside process.execPath and is not injectable, so on a host where npm
+// sits beside node (every Windows install) the codex probe finds a real npx. Point execPath at a dir with no npm for the probe: test-only.
+const withoutNpxBesideNode = async (fn) => {
+  const real = process.execPath;
+  process.execPath = path.join(os.tmpdir(), 'vs-no-npm', 'node');
+  try { return await fn(); } finally { process.execPath = real; }
+};
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-catalog-')); tmpDirs.push(d); return d; };
 // Every test calls tmp() (often several times); these throwaway fixture dirs had no teardown and leaked. Sweep them once at exit.
 after(() => { for (const d of tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {} } });
@@ -4243,7 +4250,7 @@ test('probe: codex available iff codex-acp resolves (bare codex alone is not eno
   const run = async (present) => {
     clearProbeCache();
     const r = (cmd) => { if (!present.includes(cmd)) throw new Error('nope'); return { file: `/bin/${cmd}`, args: [] }; };
-    const out = await probeProviders({ refresh: true, execImpl: okExec, resolveImpl: r });
+    const out = await withoutNpxBesideNode(() => probeProviders({ refresh: true, execImpl: okExec, resolveImpl: r }));
     return out.find((p) => p.provider === 'codex');
   };
   assert.equal((await run(['codex-acp'])).available, true);
@@ -4257,7 +4264,7 @@ test('probe codex: bin on PATH / npx cached / npx not cached / bare codex only',
     clearProbeCache(); calls.length = 0;
     const r = (cmd) => { if (!present.includes(cmd)) throw new Error('nope'); return { file: `/bin/${cmd}`, args: [] }; };
     const exec = (file, args, o, cb) => { calls.push([file, ...args]); if (file.endsWith('npx') || args.includes('--no-install')) return cached ? cb(null, '0.9.1\n') : cb(new Error('npx canceled')); return cb(null, '1.0.0\n'); };
-    const out = await probeProviders({ refresh: true, execImpl: exec, resolveImpl: r });
+    const out = await withoutNpxBesideNode(() => probeProviders({ refresh: true, execImpl: exec, resolveImpl: r }));
     return out.find((p) => p.provider === 'codex');
   };
   const bin = await run(['codex-acp', 'npx'], false);
