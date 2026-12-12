@@ -40,7 +40,7 @@ test("a failed list raises nothing (unknown, never gone)", async () => {
 test("a live id without a row is new (add as trial row)", async () => {
   const a = await run([row({ id: "a/x" })], lists(["a/x", "a/z"]), tmp());
   assert.equal(a.logged.length, 1);
-  assert.equal(a.logged[0].do, "add as trial row");
+  assert.equal(a.logged[0].do, "add as watch row");
 });
 
 test("retiring: 14 days triggers, 15 does not; lean names replacedBy", async () => {
@@ -76,7 +76,7 @@ test("watch rows: never gone; on a live list they are new-on-sub; validator rule
 });
 
 // ---- review-Opus rn-09992b55df52 fixes ----
-import { driftDue, liveLists, opencodeList, DRIFT_MAX_NEW_PER_RUN, readDriftState } from "../server/model-drift.mjs";
+import { driftDue, liveLists, opencodeList, readDriftState } from "../server/model-drift.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 
 // real `agy models` output (12-12, agy 1.5.29): thinking-suffixed ids only
@@ -117,20 +117,29 @@ test("a failed probe of one provider does not re-arm that provider's sent items 
   assert.equal(r2.logged.length, 0);
   const r3 = await run(rows, both(true), file);
   assert.ok(r3.logged.every((e) => !/gemini-4-hydrogen/.test(e.text)), "already-sent ids are not re-sent");
-  const remaining = 12 + 4 - DRIFT_MAX_NEW_PER_RUN; // run1 sent the first 8 ids, run3 may only send the rest
-  assert.ok(r3.logged.length <= 1 && (r3.logged[0]?.text.match(/gemini-z/g) ?? []).length <= remaining);
+  assert.equal(r3.logged.length, 0, "run 1 listed every new id, so run 3 has nothing left");
 });
 
-test("new ids collapse into one needs-you per provider; the 8-id ceiling holds across runs", async () => {
+test("new ids: ONE card per provider lists every id, truncated with +N more; next run raises nothing", async () => {
   const file = tmp();
-  const ids = Array.from({ length: 20 }, (_, i) => `go/m${i}`);
+  const few = Array.from({ length: 5 }, (_, i) => `go/m${i}`);
+  const f = await run([row({ id: "a/x" })], lists(["a/x", ...few]), tmp());
+  assert.equal(f.logged.length, 1);
+  for (const id of few) assert.ok(f.logged[0].text.includes(id.slice(3)), `lists ${id}`);
+  assert.doesNotMatch(f.logged[0].text, /more/);
+  assert.equal(f.logged[0].do, "add all as watch rows");
+  const ids = Array.from({ length: 40 }, (_, i) => `go/model-${i}`);
   const a = await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file);
   assert.equal(a.logged.length, 1);
-  assert.ok((a.logged[0].text.match(/\bm\d+/g) ?? []).length <= DRIFT_MAX_NEW_PER_RUN);
   assert.ok(a.logged[0].text.length <= 240);
-  const b = await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file);
-  assert.equal(b.logged.length, 1);
-  assert.ok(!a.logged[0].text.includes(b.logged[0].text.match(/\bm\d+/)[0]), "second run lists different ids");
+  assert.match(a.logged[0].text, /40 models with no registry row/);
+  assert.match(a.logged[0].text, /\+\d+ more\./);
+  assert.equal((await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file)).logged.length, 0);
+});
+
+test("a seeded watch row (listed) never raises new-on-sub while it stays on the list", async () => {
+  const w = row({ id: "go/seed", status: "watch", listed: true, pool: undefined, priceRef: undefined });
+  assert.equal((await run([w], lists(["go/seed"]), tmp())).logged.length, 0);
 });
 
 test("a cached list (codex cache file) raises new but never gone", async () => {

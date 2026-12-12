@@ -2,8 +2,8 @@
 // Pure and injectable: the duty (server/hooks/agent-duties.ts) supplies the probe, the clock, the state path and the log writer.
 //
 // Kinds (one needs-you each, deduped by "<id>|<kind>" in the persisted state, so a restart never re-raises it):
-//   new         a live id with no row                                    lean: add as trial row
-//   new-on-sub  a live id that matches a `watch` row (owner 12-12 2:48 PM ET)   lean: add as trial row
+//   new         live ids with no row, ONE card per provider per run listing every id   lean: add all as watch rows
+//   new-on-sub  a live id that matches a `watch` row not yet seen listed (`listed` unset; owner 12-12 2:48 PM ET)   lean: add as trial row
 //   gone        an active/trial row whose provider's list LOADED but lacks the id   lean: mark off (alt: swap id)
 //   retiring    an active/trial row with retireDate within 14 days       lean: swap to <replacedBy>
 // A provider whose list failed to load is "unknown", never "gone". A `watch` row is never reported gone.
@@ -20,7 +20,6 @@ import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 
 export const DRIFT_RETIRE_WINDOW_DAYS = 14;
 export const DRIFT_WEEK_MS = 7 * 24 * 3600_000;
-export const DRIFT_MAX_NEW_PER_RUN = 8; // hard ceiling of ids listed per run (all providers); the rest raise on later runs
 export const DRIFT_RETRY_MS = 3 * 3600_000; // a run with a failed list retries after this, not after a week
 export const THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/;
 const baseOf = (id) => String(id).toLowerCase().replace(THINKING_SUFFIX_RE, "");
@@ -86,7 +85,7 @@ export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(),
       if (!row) {
         const nid = suffixed ? baseOf(k) : id; // variants of one unknown model collapse to its base id
         if (!seenNew.has(`${provider}|${nid.toLowerCase()}`)) { seenNew.add(`${provider}|${nid.toLowerCase()}`); out.push({ kind: "new", id: nid, provider }); }
-      } else if (row.status === "watch") out.push({ kind: "new-on-sub", id: row.id, provider, row });
+      } else if (row.status === "watch" && !row.listed) out.push({ kind: "new-on-sub", id: row.id, provider, row });
     }
   }
   for (const r of rows) {
@@ -112,9 +111,16 @@ const groupIds = (ids) => {
   for (const id of ids) { const i = id.lastIndexOf("/") + 1; (by.get(id.slice(0, i)) ?? by.set(id.slice(0, i), []).get(id.slice(0, i))).push(id.slice(i)); }
   return [...by].map(([pre, xs]) => (pre && xs.length > 1 ? `${pre}{${xs.join(", ")}}` : xs.map((x) => pre + x).join(", "))).join("; ");
 };
-const newText = (provider, ids) => (ids.length > 1
-  ? `Model drift: ${provider} lists ${ids.length} models with no registry row: ${groupIds(ids)}.`
-  : `Model drift: ${provider} lists ${ids[0]}, which has no registry row.`);
+/** One card per provider lists EVERY new id (grouped by prefix); past the 240-char field the tail reads "+N more". */
+const newText = (provider, ids) => {
+  if (ids.length === 1) return `Model drift: ${provider} lists ${ids[0]}, which has no registry row.`;
+  const head = `Model drift: ${provider} lists ${ids.length} models with no registry row: `;
+  for (let n = ids.length; n > 0; n--) {
+    const t = `${head}${groupIds(ids.slice(0, n))}${n < ids.length ? ` +${ids.length - n} more` : ""}.`;
+    if (t.length <= 240) return t;
+  }
+  return `${head.slice(0, 200)}+${ids.length} more.`;
+};
 
 /** The needs-you entry (text + structured fields, every field <= 240 chars) for one change. */
 export function needsYouFor(c) {
@@ -122,7 +128,7 @@ export function needsYouFor(c) {
   if (c.kind === "new") {
     text = newText(c.provider, c.ids?.length ? c.ids : [c.id]);
     decides = "Whether the model enters the registry (trial rows never route; only an explicit pick or a bake-off uses them).";
-    lean = "add as trial row"; alts = ["ignore: leave it unlisted"]; kind = "yesno";
+    lean = (c.ids?.length ?? 1) > 1 ? "add all as watch rows" : "add as watch row"; alts = ["ignore: leave them unlisted"]; kind = "yesno";
   } else if (c.kind === "new-on-sub") {
     text = `Model drift: ${c.id} (a watch row, not subscribed) now shows on the ${c.provider} list.`;
     decides = "Whether the watched model becomes spawnable as a trial row now that a subscription lists it.";
@@ -175,7 +181,6 @@ export async function runDriftCheck({ probe, log, now = Date.now(), file = drift
   const raised = [];
   const stamp = new Date(now).toISOString();
   const mark = (c) => { st.raised[`${c.id.toLowerCase()}|${c.kind}`] = { at: stamp, provider: c.provider }; };
-  let room = DRIFT_MAX_NEW_PER_RUN;
   const newBy = new Map(); // provider -> unraised new changes: ONE needs-you per provider per run
   for (const c of changes) {
     const key = `${c.id.toLowerCase()}|${c.kind}`;
@@ -188,17 +193,9 @@ export async function runDriftCheck({ probe, log, now = Date.now(), file = drift
     raised.push(entry);
   }
   for (const [provider, cs] of newBy) {
-    const take = [];
-    for (const c of cs) {
-      if (take.length >= room) break;
-      if (take.length && newText(provider, [...take, c].map((x) => x.id)).length > 240) break; // a longer digest would cut ids the owner never sees: leave them for the next run
-      take.push(c);
-    }
-    if (!take.length) continue;
-    room -= take.length;
-    const entry = needsYouFor({ kind: "new", provider, id: take[0].id, ids: take.map((x) => x.id) });
+    const entry = needsYouFor({ kind: "new", provider, id: cs[0].id, ids: cs.map((x) => x.id) });
     log(entry);
-    for (const c of take) mark(c);
+    for (const c of cs) mark(c); // every id counts as sent (the card says "+N more" past the field limit)
     raised.push(entry);
   }
   // a run with a failed (or no) list does not count as done: retry in DRIFT_RETRY_MS, not next week
