@@ -410,19 +410,23 @@ export function resolveWorktreeBase(
   const originHeadName = symOrigin.startsWith("origin/") ? symOrigin.slice("origin/".length) : "";
   const curBranch = tryGit(git, ["symbolic-ref", "--quiet", "--short", "HEAD"], repoRoot)?.trim() ?? "";
 
-  // idea-2001/2037: a stale origin/HEAD (e.g. Back-Room-Games: origin/HEAD -> origin/tui-b7f, 255 commits behind the
-  // real `main`, which lives on another remote) must not beat the main checkout's own branch. Trust origin/HEAD unless
-  // its target is a strict ancestor of the checked-out branch AND that branch has no origin counterpart (so nothing
-  // on origin can stand in for it). VibeSquad's own case (checkout on master == origin/HEAD) never trips this.
+  // idea-2001/2037: a stale origin/HEAD (Back-Room-Games: origin/HEAD -> origin/tui-b7f, diverged from the real `main`,
+  // which lives on a second remote `local` and has no origin counterpart) must not beat the main checkout's own
+  // branch. Skip origin/HEAD only when the checked-out branch is not on origin AND is plausibly the real default:
+  // it is named main/master, or it exists on another remote. An unpushed feature branch checked out over an
+  // origin default of `dev` therefore never hijacks the default, and VibeSquad (checkout master == origin/HEAD) is untouched.
   const headTargetSha = originHeadName ? commitOf(`refs/remotes/origin/${originHeadName}`) || commitOf(`refs/heads/${originHeadName}`) : null;
-  const curSha = curBranch ? commitOf(`refs/heads/${curBranch}`) : null;
+  const onOtherRemote = (name) =>
+    (tryGit(git, ["for-each-ref", "--format=%(refname)", "refs/remotes"], repoRoot) ?? "")
+      .split(/\r?\n/)
+      .some((r) => r.startsWith("refs/remotes/") && !r.startsWith("refs/remotes/origin/") && r.split("/").slice(3).join("/") === name);
   const originHeadStale =
     !!headTargetSha &&
-    !!curSha &&
+    !!curBranch &&
     curBranch !== originHeadName &&
+    !!commitOf(`refs/heads/${curBranch}`) &&
     !commitOf(`refs/remotes/origin/${curBranch}`) &&
-    headTargetSha !== curSha &&
-    tryGit(git, ["merge-base", "--is-ancestor", headTargetSha, curSha], repoRoot) !== null;
+    (curBranch === "main" || curBranch === "master" || onOtherRemote(curBranch));
 
   let defaultBranch = null;
   if (headTargetSha && !originHeadStale) {
