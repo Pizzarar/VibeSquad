@@ -4345,12 +4345,12 @@ test('idea-2152 L4: rejected and alpha-tester cards never match', async () => {
 
 test('idea-2152 L4: appended re-seen lines do not shift what a card matches', async () => {
   const home = tmp();
-  seed1884(home, HAIKU_1588);
-  await review1884(home, ORPHAN_1889);
-  const other = '[engine-bug] orphan "Implement" profile not in Active profiles -> profile resolver -> eliminate error_during_execution -> 6/10 recent errors, 10/10 with Check - Haiku, block remap';
-  const rec = await run1884(home, { opus: ['[engine-bug] block/remap orphan "Implement" profile'], day: 1 });
-  assert.equal(readInboxCards(home).length, rec.sentCardIds.length + 1);
-  void other;
+  const words = 'zebra quantum walrus nebula glacier thimble obsidian harpoon velvet cactus';
+  seed1884(home, `${HAIKU_1588}\n+ re-seen by usage review 2026-01-01 (usage-review:opus): ${words}`);
+  // Matches only the appended line (fails if cardTexts stops filtering re-seen lines): it must file a new card.
+  const rec = await run1884(home, { opus: [`[engine-bug] ${words}`], day: 1 });
+  assert.equal(rec.sentCardIds.length, 1);
+  assert.equal(readInboxCards(home).length, 2);
 });
 
 test('idea-1884: Opus and Gemini reporting one finding file one card with no repeat', async () => {

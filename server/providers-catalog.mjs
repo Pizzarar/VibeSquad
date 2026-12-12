@@ -3802,7 +3802,7 @@ const REVIEW_RESEEN_RE = /\n?re-seen by usage review x(\d+), last [^\n]*/;
 
 /**
  * Keep the repeated bullet's wording on the matched card (text, so the owning lane sees it), count the sighting and
- * emit the `usage-review-dedupe` metric (best-effort). A sighting is one review date + source: a same-day rerun adds
+ * emit the `usage-review-dedupe` metric (best-effort). A sighting is one per card per UTC day, whatever the source: a same-day rerun adds
  * nothing. `sameRun` = this run already filed or counted the card, so only a differently worded bullet is appended.
  */
 async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun }) {
