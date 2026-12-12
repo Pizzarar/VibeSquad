@@ -6664,7 +6664,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-tab:hover, .usage-tab:focus-visible { border-color: var(--cyan-t); }
 .usage-tab[aria-selected="true"] { color: var(--cyan-t); border-color: var(--cyan-t); background: var(--well); font-weight: 600; box-shadow: inset 0 2px 0 var(--cyan-t); }
 .usage-tabpanel { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; outline: none; }
-.usage-panel { display: flex; flex-direction: column; gap: var(--sp-2, 8px); min-width: 0; border: 1px solid var(--line); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); }
+.usage-panel { --usage-sticky-bg: var(--well); display: flex; flex-direction: column; gap: var(--sp-2, 8px); min-width: 0; border: 1px solid var(--line); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); }
 .usage-panel > .usage-efficiency, .usage-panel > .usage-workflows, .usage-panel > .usage-autonomy, .usage-panel > .usage-plans, .usage-panel > .usage-ready { margin-top: 0; padding: 0; border: 0; background: none; }
 .usage-panel-head { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .squads-dashboard.is-stale .usage-panel { opacity: 0.55; }
@@ -6691,6 +6691,8 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-prov-close { margin-left: auto; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); min-height: 28px; padding: 0 var(--sp-3, 12px); cursor: pointer; }
 .usage-prov-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--sp-3, 12px); }
 .usage-prov-row .usage-prov-why { grid-column: 1 / -1; white-space: normal; }
+/* usa-86 r1 m1: the limit text (with its stale age) wraps inside its own column instead of running over the spend */
+.usage-prov-row .usage-prov-limit { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
 .usage-prov-tr { cursor: pointer; }
 .usage-prov-tr:hover td { background: var(--well); }
 .usage-prov-spark { display: inline-flex; align-items: flex-end; gap: 2px; height: 22px; width: 70px; margin-left: var(--sp-2, 8px); vertical-align: middle; border-bottom: 1px solid var(--line); }
@@ -6719,10 +6721,13 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-matrix-cell.is-self { background: var(--well); box-shadow: inset 0 0 0 2px var(--amber-t); }
 .usage-matrix-cell.is-none, .usage-routing-cell.is-none { color: var(--muted); }
 .usage-matrix-self { color: var(--amber-t); font-weight: 600; }
+.usage-matrix-legend { margin-top: var(--sp-1, 4px); }
 .usage-fo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .usage-fo-row { display: grid; grid-template-columns: 7em minmax(8em, 14em) minmax(0, 1fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: 2px var(--sp-2, 8px); background: none; border: 0; border-bottom: 1px solid var(--line); font-size: 12px; min-width: 0; max-width: 960px; }
 .usage-fo-row[data-why="all-capped"] { background: var(--panel-alt); box-shadow: inset 3px 0 0 var(--pink-t); }
 .usage-fo-summary { overflow-wrap: anywhere; }
+/* usa-86 r3 m3: marks where a kind (failover / soft / all capped) runs out of kept rows in the merged log */
+.usage-fo-seam { list-style: none; padding: 2px var(--sp-2, 8px); border-top: 1px dashed var(--amber-t); border-bottom: 1px solid var(--line); }
 .usage-fo-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .usage-fo-move, .usage-fo-role { overflow-wrap: anywhere; }
 .usage-fo-why { justify-self: start; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -6735,13 +6740,23 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .usage-fo-move { grid-column: 1 / -1; }
   .usage-routing-more { min-height: 44px; }
   /* usa-84 r1 m4: phone matrix/grid keep their row labels while scrolled; headers wrap so a 2-column matrix fits */
-  .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--well); }
+  .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--usage-sticky-bg, var(--bg)); }
+  /* usa-86 r3 M1: only the matrix wraps its row labels (breaks at "/" via <wbr>); the role x provider grid keeps its labels on one line */
+  [data-testid="usage-routing-matrix-table"] th[scope="row"] { white-space: normal; overflow-wrap: break-word; width: 7.5em; }
+  /* usa-86 r2 m2: the sticky edge is an ::after (border-collapse drops a cell's box-shadow): 1px line plus a soft shadow on the scrolled side */
+  .usage-routing-table th[scope="row"]::after, .usage-routing-table th.usage-routing-corner::after, .usage-prov-table .usage-prov-name-cell::after { content: ""; position: absolute; top: 0; bottom: 0; right: -7px; width: 7px; pointer-events: none; border-left: 1px solid var(--line); background: linear-gradient(to right, color-mix(in srgb, var(--text) 18%, transparent), transparent); }
+  /* usa-86 r1 m2: the matrix fits 390px: the "self-review" word drops out (the outline and legend say it) */
+  .usage-matrix-self { display: none; }
+  .usage-routing-table th, .usage-routing-table td { padding-left: var(--sp-2, 8px); padding-right: var(--sp-2, 8px); }
   .usage-routing-table th[scope="col"] { white-space: normal; }
-  /* usa-84 r1 m5: the Providers table wraps (so the stale age is not cut off) */
+  /* usa-84 r1 m5: Providers cells stay on one line, except the limit/why cells, which wrap (so the stale age is not cut off) */
   .usage-prov-table th, .usage-prov-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .usage-prov-table td.usage-prov-limit-cell, .usage-prov-table .usage-prov-why { white-space: normal; overflow-wrap: break-word; min-width: 9em; }
   /* usa-84 r2 m1: corner header sticks with the row labels */
-  .usage-routing-table th.usage-routing-corner { position: sticky; left: 0; z-index: 2; background: var(--well); }
+  .usage-routing-table th.usage-routing-corner { position: sticky; left: 0; z-index: 2; background: var(--usage-sticky-bg, var(--bg)); }
+  /* usa-86 r3 m2: Providers name column stays beside the money when the table scrolls sideways */
+  .usage-prov-table .usage-prov-name-cell { position: sticky; left: 0; z-index: 1; background: var(--usage-sticky-bg, var(--bg)); }
+  .usage-prov-table thead .usage-prov-name-cell { z-index: 2; }
 }
 /* usa-84 r1 m6: tab bar edge cue as an overlay gradient, not a mask (a mask let scrolled content show through the fade) */
 @media (max-width: 600px) {
@@ -6971,12 +6986,17 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 @media (max-width: 600px) {
   .usage-table-wrap {
     background:
-      linear-gradient(to right, var(--usage-tbl-bg, var(--well)) 30%, transparent) left center / 28px 100% no-repeat local,
-      linear-gradient(to left, var(--usage-tbl-bg, var(--well)) 30%, transparent) right center / 28px 100% no-repeat local,
+      linear-gradient(to right, var(--usage-tbl-bg, var(--well)) 22px, transparent 28px) left center / 28px 100% no-repeat local,
+      linear-gradient(to left, var(--usage-tbl-bg, var(--well)) 22px, transparent 28px) right center / 28px 100% no-repeat local,
       linear-gradient(to right, color-mix(in srgb, var(--text) 22%, transparent), transparent) left center / 22px 100% no-repeat scroll,
       linear-gradient(to left, color-mix(in srgb, var(--text) 22%, transparent), transparent) right center / 22px 100% no-repeat scroll;
   }
-  html[data-vibe="boring"] .usage-table-wrap { --usage-tbl-bg: var(--panel); }
+  /* usa-86 r2 M1: one backdrop token per surface: the scroll fade and the sticky cells use the colour actually behind the table
+     (.usage-panel sets it; Boring .usage-panel overrides in boring.css; the Providers wrap sits on the Fun dashboard --panel-hi, or on the bare page --bg in Boring) */
+  .usage-table-wrap { --usage-tbl-bg: var(--usage-sticky-bg, var(--well)); }
+  html[data-vibe="boring"] .usage-table-wrap { --usage-tbl-bg: var(--usage-sticky-bg, var(--bg)); }
+  .usage-prov-wrap { --usage-sticky-bg: var(--panel-hi); }
+  html[data-vibe="boring"] .usage-prov-wrap { --usage-sticky-bg: var(--bg); }
 
   [data-testid="usage-burst-split-table"],
   [data-testid="usage-burst-split-table"] tbody,

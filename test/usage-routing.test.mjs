@@ -8,7 +8,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 import {
-  roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSummaryText, familyLabel, stormsRecent, reviewMatrixModel, providerLimitText, providerWhyText, spendSparkline,
+  roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, reviewMatrixModel, providerLimitText, providerWhyText, spendSparkline,
 } from "../src/usageHelpers.ts";
 
 const BASE = JSON.parse(readFileSync(new URL("./fixtures/usage-providers.json", import.meta.url), "utf8"));
@@ -67,9 +67,20 @@ test("usa-84 r1: matrix labels map families, rows and columns share one order (d
   assert.deepEqual(m.writers, ["claude", "gemini", "dsp"]);
 });
 
+test("usa-86 r1 M1: unknown x unknown is not self-review; unknown reviewer count is reported", () => {
+  const m = reviewMatrixModel({ claude: { claude: 100, unknown: 46, gemini: 40 }, unknown: { unknown: 17, claude: 7, gemini: 3 }, gemini: { claude: 19, unknown: 1, gemini: 3 } });
+  assert.equal(m.total, 236);
+  assert.equal(m.self, 103, "claude x claude + gemini x gemini only");
+  assert.equal(m.unknownReviewer, 64);
+  assert.equal(reviewMatrixModel({ unknown: { unknown: 5 } }).self, 0);
+  assert.equal(reviewMatrixModel({ claude: { claude: 1 } }).unknownReviewer, 0);
+});
+
 test("usa-84 r1 M1: failover header never presents the list length as the total; summary groups by move", () => {
   const totals = BASE.routing.failoverTotals;
   assert.equal(failoverHeaderText(26, totals), "Showing 26 of 140 (7d) · 8 all capped");
+  assert.equal(failoverHeaderText(26, totals, 20), "Showing 20 of 140 (7d) · 26 in this list · 8 all capped", "collapsed: says what is visible");
+  assert.equal(failoverHeaderText(26, totals, 26), "Showing 26 of 140 (7d) · 8 all capped", "expanded: unchanged");
   assert.equal(failoverHeaderText(3, { total7d: 3, byWhy: { failover: 3 }, byMove: [] }), "Showing 3 of 3 (7d)");
   assert.equal(failoverHeaderText(5, undefined), "Showing 5 of 5 (7d)", "older server: falls back to the list length, labelled the same way");
   assert.equal(failoverSummaryText(totals, (x) => x), "claude → antigravity-cli 120 · claude → antigravity-cli 12 (soft) · ran on claude (capped) 8");
@@ -180,12 +191,12 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     assert.deepEqual([...times].sort((a, b) => b - a), times, "newest first");
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), BASE.routing.failovers.length);
+    assert.ok(await page.locator('[data-testid="usage-routing-failover-row"][data-why="all-capped"]').count() >= 1, "expanded log renders the fixture's all-capped rows");
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), 20);
     // r1 M1: header says newest N of TOTAL (7d), summary line groups by move, all-capped row is kept
-    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /Showing 26 of 140 \(7d\) · 8 all capped/);
+    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /Showing 20 of 140 \(7d\) · 26 in this list · 8 all capped/);
     assert.match(await page.locator('[data-testid="usage-routing-failover-summary"]').innerText(), /120/);
-    assert.ok(await page.locator('[data-testid="usage-routing-failover-row"][data-why="all-capped"]').count() >= 0);
     // r1 m1/m2: family labels (not raw ids), shared order, window stated and 7d by default
     const heads2 = await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family]').evaluateAll((e) => e.map((x) => x.textContent));
     assert.deepEqual(heads2, ["Claude", "Gemini"], "family labels, columns in the rows' order");
@@ -250,6 +261,10 @@ test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, 
     // log rows stack: no row is wider than the screen
     const widest = await page.locator('[data-testid="usage-routing-failover-row"]').evaluateAll((e) => Math.max(...e.map((x) => x.scrollWidth - x.clientWidth)));
     assert.ok(widest <= 1, `failover rows do not overflow (${widest})`);
+    // usa-86 r3 M1: grid role labels stay on one line (no mid-word break)
+    const lh = await page.locator('[data-testid="usage-routing-grid-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => ({ t: x.textContent, h: x.getBoundingClientRect().height, lh: parseFloat(getComputedStyle(x).lineHeight) || 18 })));
+    assert.ok(lh.length > 0);
+    for (const l of lh) assert.ok(l.h < l.lh * 1.8 + 16, `grid label "${l.t}" is about one line tall (${l.h}px)`);
   } finally { await context.close(); }
 });
 
@@ -296,8 +311,116 @@ test("usa-84 shots: Routing tab, 1080p + 390px, dark + light (USA84_SHOTS=<exist
           await page.waitForTimeout(400);
           await page.screenshot({ path: path.join(SHOTS, `${tag}-routing.png`) });
           await page.screenshot({ path: path.join(SHOTS, `${tag}-routing-full.png`), fullPage: !phone });
+          if (variant === "full") {
+            const mx = page.locator('[data-testid="usage-routing-matrix"]');
+            await mx.scrollIntoViewIfNeeded();
+            await mx.screenshot({ path: path.join(SHOTS, `${tag}-matrix.png`) });
+            const m = await page.evaluate(() => { const w = document.querySelector('[data-testid="usage-routing-matrix-table"]')?.closest(".usage-table-wrap"); return w ? { sw: w.scrollWidth, cw: w.clientWidth } : null; });
+            if (phone) assert.ok(m && m.sw <= m.cw, `usa-86 r1 m2: phone matrix fits (${JSON.stringify(m)})`);
+          }
         } finally { await context.close(); }
       }
     }
+  }
+});
+
+test("usa-86 r3 m3: failoverSeams marks where a truncated kind runs out of rows in the merged log", () => {
+  const rows = [
+    { at: "2026-12-12T10:00:00Z", why: "failover" }, { at: "2026-12-12T09:00:00Z", why: "soft" },
+    { at: "2026-12-12T08:00:00Z", why: "failover" }, { at: "2026-12-12T07:00:00Z", why: "soft" },
+  ];
+  const seams = failoverSeams(rows, { total7d: 9, byWhy: { failover: 7, soft: 2 }, byMove: [] });
+  assert.deepEqual(seams, [{ index: 3, why: "failover", missing: 5 }], "failover stops at 08:00; first older row is index 3");
+  assert.deepEqual(failoverSeams(rows, { total7d: 4, byWhy: { failover: 2, soft: 2 }, byMove: [] }), [], "nothing truncated, no seam");
+  assert.deepEqual(failoverSeams(rows, undefined), []);
+});
+
+// ---- usa-86 r2: default-suite browser checks (no env gate) ----
+const withUnknownReviewer = (d) => { d.routing.reviewMatrix7d.claude.unknown = 2; d.routing.reviewMatrix.claude.unknown = 3; };
+
+test("usa-86 r2 m3/m2: unknown reviewer family shows the 'N reviewer unknown' header, an Unknown column and the legend text (7d and all time)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage({ mutate: withUnknownReviewer });
+  try {
+    await openDesktopUsage(page);
+    await routingTab(page);
+    const head = () => page.locator('[data-testid="usage-routing-matrix"] .usage-panel-head').innerText();
+    assert.match(await head(), /2 reviewer unknown/);
+    assert.ok((await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family="unknown"]').innerText()).includes("Unknown"));
+    assert.match(await page.locator('[data-testid="usage-routing-matrix-legend"]').innerText(), /Unknown = no run found for that side/);
+    assert.equal(await page.locator('[data-testid="usage-routing-matrix-table"] td[data-self="true"]').count(), 1, "unknown is never flagged self-review");
+    await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+    assert.match(await head(), /3 reviewer unknown/);
+  } finally { await context.close(); }
+});
+
+test("usa-86 r2 m2: phone 390 matrix (7d and all time, with an Unknown column) fits without scrolling", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage({ phone: true, mutate: withUnknownReviewer });
+  try {
+    await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=routing`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="usage-routing-matrix-table"]', { timeout: 15000 });
+    const fit = () => page.evaluate(() => { const w = document.querySelector('[data-testid="usage-routing-matrix-table"]')?.closest(".usage-table-wrap"); return w ? { sw: w.scrollWidth, cw: w.clientWidth } : null; });
+    for (const win of ["7d", "all"]) {
+      if (win === "all") await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+      const m = await fit();
+      assert.ok(m && m.sw <= m.cw, `${win} matrix fits at 390 (${JSON.stringify(m)})`);
+    }
+  } finally { await context.close(); }
+});
+
+test("usa-86 r2 M1: phone sticky cells are painted the colour of the surface behind them (Boring + Fun, light + dark)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const scheme of ["light", "dark"]) {
+    const { context, page } = await newPage({ phone: true, scheme });
+    try {
+      for (const tab of ["routing", "providers"]) {
+        await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=${tab}`, { waitUntil: "domcontentloaded" });
+        const sel = tab === "routing" ? '[data-testid="usage-routing-matrix-table"] tbody th[scope="row"]' : ".usage-prov-table tbody .usage-prov-name-cell";
+        const extra = tab === "routing" ? ['[data-testid="usage-routing-grid-table"] tbody th[scope="row"]', '[data-testid="usage-routing-grid-table"] th.usage-routing-corner'] : [];
+        await page.waitForSelector(sel, { timeout: 15000 });
+        await page.addStyleTag({ content: "*, *::before, *::after { transition: none !important; animation: none !important; }" }); // read settled colours, not a mid-fade value
+        for (const vibe of ["boring", "fun"]) {
+          const r = await page.evaluate(([sel, vibe, extra]) => {
+            const h = document.documentElement;
+            if (vibe === "boring") h.setAttribute("data-vibe", "boring"); else h.removeAttribute("data-vibe");
+            const th = document.querySelector(sel);
+            let a = th.closest(".usage-table-wrap"); let behind = null;
+            while (a) { const b = getComputedStyle(a).backgroundColor; if (b && b !== "rgba(0, 0, 0, 0)") { behind = b; break; } a = a.parentElement; }
+            const wrap = th.closest(".usage-table-wrap");
+            const paint = (el) => { const c = getComputedStyle(el), a = getComputedStyle(el, "::after"); return { sticky: c.backgroundColor, content: a.content, w: parseFloat(a.width), bg: a.backgroundImage, bl: a.borderLeftWidth }; };
+            const others = extra.map((x) => { const e = document.querySelector(x); const w2 = e.closest(".usage-table-wrap"); let b2 = w2; let beh = null; while (b2) { const b = getComputedStyle(b2).backgroundColor; if (b && b !== "rgba(0, 0, 0, 0)") { beh = b; break; } b2 = b2.parentElement; } return { sel: x, behind: beh, ...paint(e) }; });
+            return { sticky: getComputedStyle(th).backgroundColor, behind, fade: getComputedStyle(wrap).getPropertyValue("--usage-tbl-bg").trim(), after: getComputedStyle(th, "::after").content, edge: paint(th), others };
+          }, [sel, vibe, extra]);
+          assert.ok(r.behind, `${scheme} ${vibe} ${tab}: a surface exists behind the table`);
+          assert.equal(r.sticky, r.behind, `${scheme} ${vibe} ${tab}: sticky cell matches its surface`);
+          assert.notEqual(r.after, "none", `${scheme} ${vibe} ${tab}: the sticky edge pseudo-element is drawn`);
+          for (const e of [r.edge, ...r.others]) {
+            assert.ok(e.w >= 7 && e.bg !== "none" && parseFloat(e.bl) >= 1, `${scheme} ${vibe} ${tab}: sticky edge is painted (${JSON.stringify(e)})`);
+          }
+          for (const o of r.others) assert.equal(o.sticky, o.behind, `${scheme} ${vibe} ${tab}: ${o.sel} matches its surface`);
+        }
+      }
+    } finally { await context.close(); }
+  }
+});
+
+test("usa-86 r3 shots: phone 390 Routing grid + both matrices, Boring/Fun x light/dark (USA84_SHOTS=<existing dir>)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  if (!SHOTS) return t.skip("set USA84_SHOTS to an existing directory to write screenshots");
+  for (const [vibe, scheme] of [["boring", "light"], ["fun", "dark"]]) {
+    const { context, page } = await newPage({ phone: true, scheme, mutate: withUnknownReviewer });
+    try {
+      await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=routing`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="usage-routing-matrix-table"]', { timeout: 15000 });
+      await page.evaluate((v) => { if (v === "boring") document.documentElement.setAttribute("data-vibe", "boring"); else document.documentElement.removeAttribute("data-vibe"); }, vibe);
+      await page.waitForTimeout(400);
+      const g = page.locator('[data-testid="usage-routing-grid"]'); await g.scrollIntoViewIfNeeded();
+      await g.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-grid.png`) });
+      const mx = page.locator('[data-testid="usage-routing-matrix"]'); await mx.scrollIntoViewIfNeeded();
+      await mx.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-matrix-7d.png`) });
+      await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+      await mx.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-matrix-all.png`) });
+    } finally { await context.close(); }
   }
 });
