@@ -386,6 +386,8 @@ test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, n
 /** usa-88: OpenCode with a capped DeepSeek credit, Qwen / Llama sub-caps, and a failed + a positive credit check in other boxes. */
 function opencode88(d) {
   allProviders87(d);
+  const agy = d.providers.find((p) => p.id === "antigravity-cli");
+  agy.limits[0].etaToCap = new Date(NOW87() + 60 * 60_000).toISOString();
   const oc = d.providers.find((p) => p.id === "opencode");
   oc.statusDetail = "cli cap · DeepSeek credit \u2212$0.06";
   oc.subCaps = [{ id: "qwen", sub: "qwen", reason: "plan cap" }, { id: "opencode-llama", sub: "llama", reason: "daily request cap reached" }];
@@ -400,8 +402,19 @@ test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), 
     await openDesktopUsage(page);
     await page.waitForSelector('[data-testid="usage-provider-box"]');
     const box = await page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]').innerText();
-    assert.match(box, /DeepSeek credit exhausted/);
-    assert.match(box, /Qwen · capped: plan cap/);
+    assert.match(box, /DeepSeek credit[\s\S]*exhausted\s+balance -\$0\.06 · alerts paused/);
+    assert.equal(box.match(/exhausted/g)?.length, 1);
+    assert.match(box, /no spend in 7d/);
+    const agy = page.locator('[data-provider="antigravity-cli"]');
+    assert.match(await agy.locator('.usage-pbox-body [data-window="5h"]').innerText(), /hits cap ~/);
+    assert.equal(await agy.locator('[data-testid="usage-overview-spark"] [data-today]').count(), 1);
+    assert.match(await agy.locator(".usage-pbox-spend").innerText(), /peak \$/);
+    const cap = page.locator('[data-sub="cap|qwen"]');
+    const meter = cap.getByRole("progressbar");
+    assert.equal(await meter.getAttribute("aria-valuenow"), "0");
+    assert.equal(await meter.getAttribute("aria-valuetext"), "capped");
+    assert.equal(await cap.locator(".usage-pbar").getAttribute("data-tone"), "red");
+    assert.match(await cap.locator(".usage-pbar-reading").innerText(), /capped · plan cap/);
     await page.locator('[data-testid="usage-tab-providers"]').click();
     const row = await page.locator('[data-testid="usage-provider-row"][data-provider="opencode"]').innerText();
     assert.match(row, /DeepSeek credit exhausted/);
@@ -431,6 +444,7 @@ test("usa-88 e2e: long credit text ('$12.34 left', 'balance check failed') stays
         return { texts: rows.map((r) => r.innerText), spill: rows.flatMap((r) => [...r.children].map((c) => c.getBoundingClientRect().right - bx.right)).filter((x) => x > 0.5), meters: box.querySelectorAll("[role=progressbar]").length };
       });
       assert.ok(m.texts.some((x) => /\$12\.34 left/.test(x)) && m.texts.some((x) => /balance check failed/.test(x)), `both texts shown (${phone ? "phone" : "desktop"}): ${JSON.stringify(m.texts)}`);
+      assert.ok(m.texts.some((x) => /\$12\.34 left\s+alert at \$10/.test(x)), "balance leads the credit reading");
       assert.deepEqual(m.spill, [], "nothing spills past the box");
       assert.equal(m.meters, 1, "only the successful balance check has a meter");
       assert.deepEqual(errs, []);
@@ -495,6 +509,34 @@ test("usa-92 e2e: providers occupy full-width rows, with aligned desktop columns
   }
 });
 
+test("usa-92 e2e: phone provider bars and sub-accounts come before spend", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ phone: true, mutate: opencode88 });
+  try {
+    await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+    for (const id of ["opencode", "antigravity-cli"]) {
+      const box = page.locator(`[data-testid="usage-provider-box"][data-provider="${id}"]`);
+      await box.waitFor();
+      const { identity, spend, bars, ownBars, subs } = await box.evaluate((el) => {
+        const bounds = (child) => child.getBoundingClientRect().toJSON();
+        return {
+          identity: bounds(el.querySelector(".usage-pbox-identity")),
+          spend: bounds(el.querySelector(".usage-pbox-spend")),
+          bars: [...el.querySelectorAll(".usage-bar")].map(bounds),
+          ownBars: el.querySelectorAll(".usage-pbox-body .usage-bar").length,
+          subs: [...el.querySelectorAll(".usage-pbox-sub")].map(bounds),
+        };
+      });
+      assert.ok(subs.length > 0 && bars.length > ownBars, `${id} has sub-account bars`);
+      if (id === "antigravity-cli") assert.ok(ownBars > 0);
+      for (const row of [...bars, ...subs]) {
+        assert.ok(row.height > 0 && row.top >= identity.bottom && row.bottom <= spend.top, `${id}: name, bars, then spend`);
+      }
+    }
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
 test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels keep their gap to the bar, Boring/Fun x light/dark x 1080/390", async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const vibe of ["boring", "fun"]) for (const scheme of ["dark", "light"]) for (const phone of [false, true]) {
@@ -517,7 +559,7 @@ test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels ke
           const ownWin = box.querySelector(':scope > .usage-pbox-body > .usage-pbars > .usage-pbar > .usage-pbar-win'); const gaps = [];
           for (const li of sub.querySelectorAll(".usage-pbar")) {
             const w = li.querySelector(".usage-pbar-win"); const rng = document.createRange(); rng.selectNodeContents(w);
-            const text = rng.getBoundingClientRect(); const bar = li.querySelector(".usage-bar").getBoundingClientRect(); gaps.push(+(bar.left - text.right).toFixed(1));
+            const text = rng.getBoundingClientRect(); const bar = li.querySelector(".usage-bar").getBoundingClientRect(); gaps.push(+(matchMedia("(max-width: 680px)").matches ? bar.top - text.bottom : bar.left - text.right).toFixed(1));
           }
           out.push({ id: box.dataset.provider, rule: ratio(rule, bg), gaps, subLum: lum(getComputedStyle(sub.querySelector(".usage-pbar-win")).color), subContrast: Math.min(...[...sub.querySelectorAll(".usage-pbar-win, .usage-pbox-sub-name")].map((e) => ratio(getComputedStyle(e).color, bg))), hasOwnBars: !!box.querySelector(":scope > .usage-pbox-body > .usage-pbars > .usage-pbar"), ownLum: ownWin ? lum(getComputedStyle(ownWin).color) : null });
         }
@@ -528,7 +570,7 @@ test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels ke
         t.diagnostic(`${name} ${x.id}: sub text ${x.subContrast.toFixed(2)}:1`);
         assert.ok(x.subContrast >= 4.5, `${name} ${x.id}: sub-account text contrast ${x.subContrast.toFixed(2)}`);
         assert.ok(x.rule >= 3, `${name} ${x.id}: rule contrast ${x.rule.toFixed(2)}`);
-        for (const g of x.gaps) assert.ok(g >= 7.5, `${name} ${x.id}: label-to-bar gap ${g}px (design gap 8px)`);
+        for (const g of x.gaps) assert.ok(g >= (phone ? 3 : 7.5), `${name} ${x.id}: label-to-bar gap ${g}px`);
         if (x.hasOwnBars) assert.ok(x.ownLum != null, `${name} ${x.id}: box has own bars but own label not found (selector stale)`);
         if (scheme === "dark" && x.ownLum != null) assert.ok(x.subLum <= x.ownLum + 0.001, `${name} ${x.id}: sub label ${x.subLum.toFixed(3)} brighter than own ${x.ownLum.toFixed(3)}`);
       }
@@ -544,6 +586,9 @@ test("usa-92 shots: provider rows at 1920x1080 and 390px (USA92_SHOTS=<existing 
   for (const [vibe, scheme] of [["boring", "dark"], ["fun", "light"]]) for (const phone of [false, true]) {
     const { context, page } = await newPage({ phone, scheme, mutate: (data) => {
       allProviders87(data);
+      const [fiveHour, , poolFiveHour] = data.providers.find((p) => p.id === "antigravity-cli").limits;
+      poolFiveHour.usedPct = 100;
+      fiveHour.etaToCap = new Date(NOW87() + 60 * 60_000).toISOString();
       data.providers.find((p) => p.id === "opencode").subCaps = [
         { id: "qwen", sub: "qwen", reason: "plan cap" },
         { id: "opencode-llama", sub: "llama", reason: "daily request cap reached" },

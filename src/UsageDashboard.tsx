@@ -209,35 +209,40 @@ function NoBreak({ text }: { text: string }) {
 }
 
 function SpendSparkline({ spark, testId }: { spark: NonNullable<ReturnType<typeof spendSparkline>>; testId: string }) {
+  const today = new Date().toISOString().slice(0, 10);
   return (
     <span className="usage-prov-spark" data-testid={testId} role="img" aria-label={spark.label} title={spark.label}>
-      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-cost={b.costUsd} />)}
+      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-today={b.day === today || undefined} data-cost={b.costUsd} />)}
     </span>
   );
 }
 
-function BoxBarRow({ bar }: { bar: BoxBar }) {
-  const win = WINDOW_LABEL[bar.window] ?? bar.window;
+function BoxBarRow({ bar, account }: { bar: BoxBar; account?: string }) {
+  const win = bar.kind === "cap" ? "Limit" : WINDOW_LABEL[bar.window] ?? bar.window;
   const meter = overviewMeter(bar);
   const credit = bar.kind === "credit";
+  const value = credit ? bar.leftText : meter?.text ?? bar.leftText;
+  const resetText = credit && !bar.capped
+    ? (bar.creditReference ? `alert at ${bar.creditReference}` : "")
+    : bar.resetText;
   return (
     <li className="usage-pbar" data-testid="usage-pbar" data-window={bar.window} data-kind={bar.kind} data-mode={meter?.mode} data-tone={meter?.tone} data-stale={bar.stale ? "true" : undefined}>
       <span className="usage-pbar-win">{win}</span>
       {meter && (
-        <div className="usage-bar" role="progressbar" aria-label={bar.creditReference ? `${win} against ${bar.creditReference} reference` : win} aria-valuenow={Math.round(meter.pct)} aria-valuemin={0} aria-valuemax={100} aria-valuetext={meter.text}>
+        <div className="usage-bar" role="progressbar" aria-label={bar.creditReference ? `${win} against ${bar.creditReference} reference` : account ?? win} aria-valuenow={Math.round(meter.pct)} aria-valuemin={0} aria-valuemax={100} aria-valuetext={meter.text}>
           <div className="usage-bar-fill" style={{ width: `${meter.pct}%`, minWidth: meter.pct > 0 ? 2 : undefined }} />
         </div>
       )}
       <div className="usage-pbar-reading">
-        <span className="usage-pbar-value" data-testid="usage-pbar-value">{meter?.text ?? bar.leftText}</span>
-        <span className="usage-pbar-reset small" title={bar.resetTitle}>
-          {meter?.mode === "drain" && " · "}
-          {bar.creditReference && ` of ${bar.creditReference} reference`}
-          {credit && meter && ` · ${bar.leftText}`}
-          {credit && bar.resetText === "no reset" ? "" : <>{credit && " · "}<NoBreak text={bar.resetText} /></>}
-          {bar.stale && " · stale"}
-        </span>
-        {meter?.mode === "fill" && bar.etaText && <div className="usage-pbar-eta small">{bar.etaText}</div>}
+        <span className="usage-pbar-value" data-testid="usage-pbar-value">{value}</span>
+        {(resetText || bar.stale) && (
+          <span className={`usage-pbar-reset small${bar.kind === "cap" ? " usage-pbox-sub-cap" : ""}`} title={bar.resetTitle} data-testid={bar.kind === "cap" ? "usage-pbox-sub-cap" : undefined}>
+            {meter?.mode === "drain" && " · "}
+            <NoBreak text={resetText} />
+            {bar.stale && (resetText ? " · stale" : "stale")}
+          </span>
+        )}
+        {bar.etaText && <div className="usage-pbar-eta small">{bar.etaText}</div>}
       </div>
     </li>
   );
@@ -246,33 +251,46 @@ function BoxBarRow({ bar }: { bar: BoxBar }) {
 function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) {
   const slug = b.status.replace(" ", "-");
   const spark = spendSparkline(b.row.spendByDay);
+  const why = b.subs.some((sub) => sub.bars.some((bar) => bar.kind === "credit" && bar.capped && bar.creditReference)) ? "" : b.why;
   return (
     <article className={`usage-pbox is-${slug}`} data-testid="usage-provider-box" data-provider={b.id} data-status={b.status}>
       <div className="usage-pbox-identity">
         <div className="usage-pbox-head">
-          <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={b.why || `Open ${b.label} detail`}>{b.label}</button>
+          <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={why || `Open ${b.label} detail`}>{b.label}</button>
           {b.custom && <span className="small muted">custom</span>}
           <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
         </div>
         <div className="small muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</div>
-        {b.why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{b.why}</div>}
+        {why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{why}</div>}
       </div>
       <div className="usage-pbox-body">
         {b.bars.length > 0
           ? <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>
           : b.subs.length === 0 && <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>}
       </div>
+      {b.subs.map((sub) => {
+        const capOnly = sub.bars.length === 0 ? sub.capReason : undefined;
+        const bars: BoxBar[] = capOnly ? [{
+          key: sub.key, window: "cap", kind: "cap", leftPct: 0, leftText: "capped",
+          resetText: capOnly, stale: false, capped: true, etaText: "",
+        }] : sub.bars;
+        return (
+          <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
+            <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && !capOnly && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
+            <ul className="usage-pbars">{bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} account={capOnly ? sub.label : undefined} />)}</ul>
+          </div>
+        );
+      })}
       <div className="usage-pbox-spend small">
-        <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today <b>{b.spendTodayText}</b></span>
-        <span title="Spend over the last 7 days (UTC days)">7d <b>{b.spend7dText}</b></span>
-        {spark && <SpendSparkline spark={spark} testId="usage-overview-spark" />}
-      </div>
-      {b.subs.map((sub) => (
-        <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
-          <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
-          {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
+        <div className="usage-pbox-spend-totals">
+          <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today <b>{b.spendTodayText}</b></span>
+          <span title="Spend over the last 7 days (UTC days)">7d <b>{b.spend7dText}</b></span>
         </div>
-      ))}
+        {spark?.peakCaption ? <>
+          <SpendSparkline spark={spark} testId="usage-overview-spark" />
+          <span className="muted">{spark.peakCaption}</span>
+        </> : !b.row.spend7dUsd && <span className="muted">{spark?.caption ?? "no spend in 7d"}</span>}
+      </div>
     </article>
   );
 }

@@ -1357,14 +1357,15 @@ export function providerRoles7dText(rp: readonly { role: string; provider: strin
   return e.length ? e.map(([k, n]) => `${k} ${n}`).join(" · ") : "none in 7d";
 }
 /** Sparkline geometry for spendByDay: bar heights as 0..100 percentages of the max, plus a text total for screen readers. */
-export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string; caption: string } | null {
+export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string; caption: string; peakCaption: string } | null {
   if (!days || !days.length) return null;
   const max = Math.max(...days.map((d) => d.costUsd), 0);
   const bars = days.map((d) => ({ day: d.day, costUsd: d.costUsd, pct: max > 0 ? Math.max(d.costUsd > 0 ? 6 : 0, Math.round((d.costUsd / max) * 100)) : 0 }));
   const total = days.reduce((a, d) => a + d.costUsd, 0);
   const peak = days.reduce((a, d) => (d.costUsd > a.costUsd ? d : a), days[0]);
-  const caption = max > 0 ? `total ${providerSpendText(total)} · peak ${providerSpendText(peak.costUsd)} (${peak.day.slice(5)})` : "no spend in 7d";
-  return { bars, caption, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
+  const peakCaption = max > 0 ? `peak ${providerSpendText(peak.costUsd)} (${peak.day.slice(5)})` : "";
+  const caption = peakCaption ? `total ${providerSpendText(total)} · ${peakCaption}` : "no spend in 7d";
+  return { bars, caption, peakCaption, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
 }
 /** Provider rows in the order the server sent them (registry, then custom); capped first so a problem is never below the fold. */
 export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {
@@ -1375,7 +1376,7 @@ export function sortProviders(rows: readonly ProviderRow[] | null | undefined): 
 // usa-87: one box per provider. Pure model so the dashboard and tests share it; nothing here names a provider except the sub-account labels.
 export type BoxStatus = "capped" | "near cap" | "stale" | "ok" | "no data" | "off" | "not installed";
 export type BoxBar = {
-  key: string; window: string; kind: "limit" | "credit";
+  key: string; window: string; kind: "limit" | "credit" | "cap";
   /** 0..100, share of the window (or credit headroom) still available. */
   leftPct: number;
   /** "34% left" for a window, "$4.20 left" for a credit ("exhausted" at or below $0). */
@@ -1388,6 +1389,7 @@ export const fillBarTone = (usedPct: number) => usedPct >= 90 ? "red" : usedPct 
 export const drainBarTone = (leftPct: number) => leftPct < 10 ? "red" : leftPct < 30 ? "gray" : "teal";
 
 export function overviewMeter(bar: BoxBar) {
+  if (bar.kind === "cap") return { mode: "drain", pct: 0, text: bar.leftText, tone: drainBarTone(0) } as const;
   if (bar.kind === "credit" && !bar.creditReference) return null;
   if (bar.kind === "limit" && bar.window === "5h") {
     return { mode: "drain", pct: bar.leftPct, text: bar.leftText, tone: drainBarTone(bar.leftPct) } as const;
