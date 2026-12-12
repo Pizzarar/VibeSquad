@@ -34,7 +34,7 @@ test("resolveProviderSwitchTarget resolves provider/model/mode and skips the cur
   assert.equal(g.provider, "antigravity-cli");
   assert.equal(g.profile, "Lead - Gemini");
   const c = mod.resolveProviderSwitchTarget("opencode", "codex");
-  assert.deepEqual([c.provider, c.model, c.profile], ["codex", "gpt-5.4", undefined]);
+  assert.deepEqual([c.provider, c.model, c.profile], ["codex", "", undefined]);
 });
 
 test("compact bar order: provider, model, thinking, mode, working chip", () => {

@@ -482,7 +482,7 @@ export const PROVIDER_OPTIONS: ProviderOption[] = [
   { id: "antigravity-cli", label: "◆ Gemini", model: GEMINI_TOP_MODEL, modeId: "accept-edits" },
   { id: "claude", label: "✶ Claude", model: "claude-opus-5-5", modeId: "auto" },
   { id: "opencode", label: "▲ OpenCode", model: "deepseek/deepseek-v4-pro", modeId: "auto" },
-  { id: "codex", label: "● Codex", model: "gpt-5.4", modeId: "auto" },
+  { id: "codex", label: "● Codex", model: "", modeId: "auto" },
 ];
 
 /** A staged switch to the provider the agent is already on is no switch at all (stale staging, alias mismatch). */
@@ -497,6 +497,11 @@ export function showProviderSwitchBtn(switchTarget: { provider: string } | null 
 }
 
 export type ProviderSwitchTarget = { provider: string; model: string; modeId: string; profile?: string; thinkingOptionId?: string | null };
+
+/** An empty picker value leaves model selection to the new ACP session. */
+export function providerSwitchConfig({ provider, model, modeId, thinkingOptionId }: ProviderSwitchTarget) {
+  return { provider, modeId, ...(model ? { model } : {}), ...(thinkingOptionId ? { thinkingOptionId } : {}) };
+}
 
 /** Where choosing `targetProviderId` in the provider dropdown lands; null when it is the current provider or unknown. */
 export function resolveProviderSwitchTarget(currentProvider: string, targetProviderId: string, profileName?: string, role?: string): ProviderSwitchTarget | null {

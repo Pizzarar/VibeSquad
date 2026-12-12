@@ -19,6 +19,7 @@ import {
   normalizeProviderId,
   oppositeProviderTarget,
   providerModelsCache,
+  providerSwitchConfig,
   resolveProviderSwitchTarget,
   setModeHelper,
   setModelHelper,
@@ -124,7 +125,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
 
   const modelOptions = buildProviderModelOptions(
     effectiveProvider,
-    modelValue || staged?.model || agent.model,
+    staged?.model ?? (modelValue || agent.model),
     liveModels,
     staged ? null : (agent as unknown as { offered?: { models?: Array<string | { id: string }> } }).offered?.models,
   );
@@ -165,9 +166,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       } else {
         const spawned = await runnerSpawn({
           config: {
-            provider: target.provider,
-            model: target.model,
-            modeId: target.modeId,
+            ...providerSwitchConfig(target),
             cwd: agent.cwd,
             title: agent.title ?? agent.id,
           },
@@ -366,7 +365,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               className="drawer-model-input drawer-cfg-ctl drawer-cfg-w120"
               aria-label="Model"
               title={`Model (${effectiveProvider})`}
-              value={modelValue || modelOptions[0] || ""}
+              value={staged?.model ?? (modelValue || modelOptions[0] || "")}
               onChange={(e) => {
                 const val = e.target.value;
                 if (val === "__custom__") {
@@ -380,6 +379,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                 }
               }}
             >
+              {staged?.provider === "codex" && <option value="">Session default</option>}
               {modelOptions.map((m) => (
                 <option key={m} value={m}>
                   {m}

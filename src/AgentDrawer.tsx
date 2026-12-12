@@ -39,7 +39,7 @@ import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attac
 import { BoringAgentHeader } from "./BoringAgentHeader";
 import { useAgentConfig } from "./useAgentConfig";
 import { useVibe } from "./AngelBezel";
-import { DrawerHeader, normalizeProviderId, type ProviderSwitchTarget } from "./DrawerHeader";
+import { DrawerHeader, normalizeProviderId, providerSwitchConfig, type ProviderSwitchTarget } from "./DrawerHeader";
 import { useWorkingMembers } from "./WorkingBar";
 import { BoringWorkingNow, boringChatVars } from "./BoringWorkingNow";
 import { RightDock } from "./RightDock";
@@ -423,10 +423,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           } else {
             const spawned = await runnerSpawn({
               config: {
-                provider: switchTarget.provider,
-                model: switchTarget.model,
-                modeId: switchTarget.modeId,
-                ...(switchTarget.thinkingOptionId ? { thinkingOptionId: switchTarget.thinkingOptionId } : {}),
+                ...providerSwitchConfig(switchTarget),
                 cwd: agent.cwd,
                 title: agent.title ?? agent.id,
               },

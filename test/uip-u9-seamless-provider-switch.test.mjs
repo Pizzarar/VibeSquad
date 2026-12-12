@@ -56,7 +56,13 @@ test("resolveProviderSwitchTarget pins the target profile and never inverts an a
   // Current provider → null; non-Claude/Gemini targets → no profile.
   assert.equal(mod.resolveProviderSwitchTarget("claude", "claude"), null);
   const codex = mod.resolveProviderSwitchTarget("opencode", "codex");
-  assert.deepEqual([codex.provider, codex.model, codex.profile], ["codex", "gpt-5.4", undefined]);
+  assert.deepEqual([codex.provider, codex.model, codex.profile], ["codex", "", undefined]);
+  assert.deepEqual(mod.providerSwitchConfig(codex), { provider: "codex", modeId: "auto" });
+  assert.deepEqual(mod.providerSwitchConfig({ ...codex, model: "gpt-6.2-sol", thinkingOptionId: "high" }), {
+    provider: "codex", modeId: "auto", model: "gpt-6.2-sol", thinkingOptionId: "high",
+  });
+  assert.match(agentSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(switchTarget\)/);
+  assert.match(drawerSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(target\)/);
 });
 
 // ─── 2. stripBootPreamble: only the user's actual words survive ───
@@ -170,7 +176,7 @@ test("provider dropdown stages the switch instead of restarting immediately", ()
   // Effective provider drives the select value + colour and the model list while staged.
   assert.match(drawerSrc, /const effectiveProvider = staged \? staged\.provider : agent\.provider;/);
   assert.match(drawerSrc, /const effectiveProv = providerSpec\(effectiveProvider\);/);
-  assert.match(drawerSrc, /buildProviderModelOptions\(\s*effectiveProvider,\s*modelValue \|\| staged\?\.model \|\| agent\.model,\s*liveModels,/);
+  assert.match(drawerSrc, /buildProviderModelOptions\(\s*effectiveProvider,\s*staged\?\.model \?\? \(modelValue \|\| agent\.model\),\s*liveModels,/);
   // The legacy 1-click ⇄ button still restarts immediately via switchToProvider.
   assert.match(drawerSrc, /await doRestart\("provider-switch", undefined, nextProfile\);/);
 });
