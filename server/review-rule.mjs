@@ -12,7 +12,7 @@
 //   3. Fail closed: a writer token that names no known family (an unknown id, "", null) makes the whole scope unresolvable:
 //      no reviewer (the review waits, reason writer-family-unknown) and never a same-family grant.
 //   4. No writer at all ([]: nothing recorded, no label) = the whole chain and no self grant (nobody is "the same family").
-import { ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, routesOfFamily } from "./provider-registry.mjs";
+import { PROVIDERS, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, routesOfFamily } from "./provider-registry.mjs";
 
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
@@ -29,7 +29,25 @@ export function crossCapFamilies(family) {
   return REVIEW_CHAIN.filter((f) => !own.includes(f));
 }
 
-/** Whether `family` can review its own work once every other chain family is capped: it has review lines and a provider. */
+/** Tier-ladder rungs a registry row can hold (stakes-ladder.mjs TIERS; not imported: that module reads files). */
+const RUNG_TIERS = ["top", "mid", "cheap"];
+
+/**
+ * Whether `family`'s own route has a ladder rung in the registry (a row of that family on that pool whose bestRoles name a
+ * top/mid/cheap rung). spawn-route.mjs crossLineRoute picks the self-review model from the route's rungs, so a family with
+ * none (codex: it negotiates its model per login) self-reviews only when the Review spawn pins one of its models; the text
+ * says so instead of promising an unpinned self-review.
+ */
+export function hasOwnRung(family) {
+  const route = crossLineProviderOf(family);
+  if (!route) return false;
+  return Object.entries(PROVIDERS).some(([id, p]) =>
+    (p.models ?? []).some((m) => m.family === family && (m.pool ?? id) === route && (m.bestRoles ?? []).some((b) => RUNG_TIERS.includes(b.stakes))),
+  );
+}
+
+/** Whether `family` can review its own work once every other chain family is capped: it has review lines and a provider
+ * (without an own rung only through a model pin, see hasOwnRung). */
 export function selfReviewCapable(family) {
   const fam = canonicalFamily(family);
   return Boolean(fam && familyLines(fam).reviewLines.length && crossLineProviderOf(fam));
@@ -100,11 +118,13 @@ const SELF_TAIL =
 /** The lead pack's Review rule (server/profiles.mjs and src/profiles.ts LEAD_NOTE_BODY). */
 export function renderReviewRule() {
   const noSelf = REVIEW_FAMILY_IDS.filter((f) => !selfReviewCapable(f));
+  const pinOnly = REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && !hasOwnRung(f));
   return (
     `Review: spawn Review by role name; the server routes it to a different model family than the writer, along the Review chain (${thenList(REVIEW_CHAIN.map(familyOfRoute))}) minus every writer family: ${tableText()}. ` +
     `When every family left is capped, it runs on the writer's own family instead of waiting: ${SELF_TAIL}; ` +
+    `${pinOnly.length ? `${andList(pinOnly.map(label))} work (no own ladder rung) does this only when the Review spawn pins one of its models, else it waits; ` : ""}` +
     `${noSelf.length ? `${andList(noSelf.map(label))} and ` : ""}a family with no model lines (a custom provider) waits for a reset. ` +
-    "A provider/model pin into the writer's family is refused, and a writer the server cannot resolve to a known family never gets a same-family review."
+    "A provider/model pin into the writer's family is refused while another family is up, and a writer the server cannot resolve to a known family never gets a same-family review."
   );
 }
 
@@ -118,8 +138,11 @@ export function reviewLineFor(family) {
   const { reviewLines, weakest } = familyLines(fam);
   const others = reviewers.map(label);
   const when = others.length === 1 ? `${others[0]} is` : others.length === 2 ? `both are` : "all are";
+  const how = hasOwnRung(fam)
+    ? `the server runs it on ${L} instead of waiting`
+    : `the review waits for a reset unless the Review spawn pins a ${L} model (provider=${crossLineProviderOf(fam)}); then it runs on that line`;
   return (
-    `${head} When ${when} capped, the server runs it on ${L} instead of waiting: a ${L} line no writer used first ` +
+    `${head} When ${when} capped, ${how}: a ${L} line no writer used first ` +
     `(${reviewLines.map(cap).join(", ")}; Tier A never lands on ${cap(weakest)}), else the same line as a binding self-review ` +
     "(logged mode=self, queues a cross-family spot-check after merge)."
   );

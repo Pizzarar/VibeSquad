@@ -1,6 +1,7 @@
 export const REVIEW_CHAIN: readonly string[];
 export function familyOfRoute(route: string): string;
 export function crossCapFamilies(family: string): string[];
+export function hasOwnRung(family: string): boolean;
 export function selfReviewCapable(family: string): boolean;
 export type ReviewRule = {
   ok: boolean;
