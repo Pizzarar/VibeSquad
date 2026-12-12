@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T03:48:51.765Z",
+  "updatedAt": "2026-12-12T03:51:41.744Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -149,6 +149,17 @@
       "goal": "Codex session/resume failed \"thread ... already has an active writer\" in the harness live run (rn-e8ca5c42669c); adapter fell back to a new session. Retest via a real VS-spawned codex agent after the first process exits; fix resume if it still fails",
       "files": [
         "runner/adapters/acp.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "cheap-tier-final-pick",
+      "goal": "Replace the flash-gone workaround (cheap tier + digest + Pre-check/Scout routed to gemini-4-carbon-low, unit mod-flash-gone) with the final cheap-tier pick from routing study S4/S5 (docs/PLAN_MODEL_ROUTING_STUDY_1212.md)",
+      "files": [
+        "server/model-ids.mjs",
+        "server/hooks/agent-duties.ts",
+        "src/profiles.ts"
       ],
       "doneCheck": "",
       "status": "todo"
