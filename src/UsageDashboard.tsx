@@ -252,6 +252,32 @@ function BoxBarRow({ bar, account }: { bar: BoxBar; account?: string }) {
   );
 }
 
+/** usa-93: a billing sub-account (DeepSeek API / OpenCode Go) as an indented row with its own chip, bars and spend. */
+function AccountSubRow({ sub, account }: { sub: BoxSub; account: NonNullable<BoxSub["account"]> }) {
+  const slug = account.status.replace(" ", "-");
+  return (
+    <div className="usage-pbox-sub" data-testid="usage-pbox-sub" data-sub={sub.key} data-status={account.status}>
+      <div className="usage-pbox-sub-name small" title={sub.title}>
+        <div className="usage-pbox-head">
+          <span>{sub.label}</span>
+          <span className={`usage-prov-status is-${slug}`} data-testid="usage-pbox-sub-status">{account.status}</span>
+        </div>
+        {account.why && <div className="usage-pbox-why usage-pbox-sub-cap small" data-testid="usage-pbox-sub-why">{account.why}</div>}
+      </div>
+      {sub.bars.length > 0
+        ? <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} account={sub.label} />)}</ul>
+        : <div className="usage-pbox-none small muted" data-testid="usage-pbox-sub-nolimit" title={account.noLimitTitle}>{account.noLimitText || "no limit data yet"}</div>}
+      <div className="usage-pbox-spend small" data-testid="usage-pbox-sub-spend">
+        <div className="usage-pbox-spend-totals">
+          <span title="Spend since 00:00 UTC on this account">today <b>{account.spendTodayText}</b></span>
+          <span title="Spend over the last 7 days on this account">7d <b>{account.spend7dText}</b></span>
+        </div>
+        {account.planNote && <span className="muted" data-testid="usage-pbox-sub-plan" title="Flat plan: no API $ is billed; this is what the same tokens would cost on the API">{account.planNote}</span>}
+      </div>
+    </div>
+  );
+}
+
 function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) {
   const slug = b.status.replace(" ", "-");
   const spark = spendSparkline(b.row.spendByDay);
@@ -273,6 +299,7 @@ function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void
           : b.subs.length === 0 && <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>}
       </div>
       {b.subs.map((sub) => {
+        if (sub.account) return <AccountSubRow key={sub.key} sub={sub} account={sub.account} />;
         const capOnly = sub.bars.length === 0 ? sub.capReason : undefined;
         const bars: BoxBar[] = capOnly ? [{
           key: sub.key, window: "cap", kind: "cap", leftPct: 0, leftText: "capped",

@@ -202,11 +202,24 @@ export type ReviewMatrix = Record<string, Record<string, number>>;
 /** usa-80 provider row. Spend/units follow the squad filter; limits, credits and status are global. */
 export type ProviderStatus = "ok" | "capped" | "off" | "stale" | "not installed";
 export type ProviderLimit = { provider: string; pool?: string; window: string; usedPct: number; resetsAt?: string | null; burnPctPerHour?: number; etaToCap?: string | null; checkedAt?: string | null };
+/** usa-93 (server buildSubAccounts): one billing account under a provider row, picked by the run's model route prefix. */
+export type ProviderSubAccount = {
+  id: string; prefix: string; label: string; billing: "api" | "plan";
+  status: "ok" | "capped" | "no data"; statusDetail?: string;
+  limits: ProviderLimit[]; credits?: CreditRow[];
+  /** Last Go usage poll outcome (ok | rate-limited | no-key | not-found | bad-shape | http-error | timeout | error); null = never polled. */
+  limitStatus?: string | null; limitCheckedAt?: string | null;
+  agents?: { live: number; byRole: Record<string, number> };
+  spendTodayUsd: number; spend7dUsd: number; spendUsd?: number;
+  spendByDay?: { day: string; costUsd: number }[];
+};
 export type ProviderRow = {
   id: string; label: string; family?: string; custom?: boolean; status: ProviderStatus; statusDetail?: string;
   limits: ProviderLimit[]; credits?: CreditRow[];
   /** usa-87 f1: pool caps of this provider (opencode-qwen / opencode-llama); never part of its status. */
   subCaps?: { id: string; sub: string; reason: string }[];
+  /** usa-93: billing sub-accounts keyed by route prefix (OpenCode: DeepSeek API vs OpenCode Go), each with its own chip. */
+  subAccounts?: ProviderSubAccount[];
   agents: { live: number; byRole: Record<string, number> };
   spendTodayUsd: number; spend7dUsd: number; spendUsd: number; units?: number;
   /** usa-83 r1: last 7 days, oldest first, zero days kept. */
@@ -1410,7 +1423,11 @@ export function overviewMeter(bar: BoxBar) {
 }
 
 /** `capReason` is set when the sub-account has its own cap (opencode-qwen / opencode-llama): that sub-line reads capped, the provider box does not. */
-export type BoxSub = { key: string; label: string; title?: string; bars: BoxBar[]; capReason?: string };
+/** usa-93: `account` sub-rows (billing sub-accounts) carry their own status chip, why-line, spend text and "no limit data yet" note. */
+export type BoxSub = {
+  key: string; label: string; title?: string; bars: BoxBar[]; capReason?: string;
+  account?: { status: BoxStatus; why: string; spendTodayText: string; spend7dText: string; planNote: string; noLimitText: string; noLimitTitle?: string };
+};
 export type ProviderBox = {
   id: string; label: string; custom: boolean; status: BoxStatus; why: string;
   bars: BoxBar[]; subs: BoxSub[];
@@ -1418,9 +1435,10 @@ export type ProviderBox = {
   minLeft: number;
   spendTodayText: string; spend7dText: string; agentsText: string; row: ProviderRow;
 };
-/** Sub-account display names, keyed by pool / credit provider id. Unknown ids fall back to their own id (hook: add "opencode-go" here when idea-2303 lands). */
+/** Sub-account display names, keyed by pool / credit provider id. Unknown ids fall back to their own id. Billing sub-accounts (usa-93) bring their own label. */
 const SUB_LABEL: Record<string, string> = {
   "claude-gpt": "3rd-party pool (Claude/GPT)",
+  "opencode-go": "OpenCode Go",
   deepseek: "DeepSeek credit",
   qwen: "Qwen",
   llama: "Llama",
@@ -1489,6 +1507,42 @@ export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pi
   const hasData = r.limits.length > 0 || (r.credits ?? []).some((c) => c.status !== "no-key") || (r.subCaps ?? []).length > 0;
   return hasData ? "ok" : "no data";
 }
+/** Why a billing sub-account has no limit bars (Go usage endpoint outcome), for the "no limit data yet" note's hover. */
+const GO_LIMIT_WHY: Record<string, string> = {
+  "no-key": "no stored OpenCode Go auth",
+  "not-found": "usage endpoint returned 404",
+  "bad-shape": "usage endpoint returned an unexpected shape",
+  "http-error": "usage endpoint returned an error",
+  timeout: "usage endpoint timed out",
+  error: "usage endpoint call failed",
+};
+/** usa-93: one billing sub-account -> an `account` sub-row (own chip, bars, spend). A plan account's spend is API-equivalent. */
+export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 10): BoxSub {
+  const limits = [...(sa.limits ?? [])].sort((a, b) => windowRank(a.window) - windowRank(b.window));
+  const bars = [
+    ...limits.map((l) => limitBar(l, now)),
+    ...(sa.credits ?? []).filter((c) => c.status !== "no-key").map((c) => creditBar(c, thresholdUsd, now)),
+  ];
+  const near = limits.some((l) => l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== "");
+  const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
+  const plan = sa.billing === "plan";
+  const money = (usd: number) => (plan && usd > 0 ? `~${providerSpendText(usd)}` : providerSpendText(usd));
+  const why = sa.status === "capped" ? (sa.statusDetail || "capped") : "";
+  const noLimitWhy = limits.length ? "" : GO_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? "" : plan ? "not polled yet" : "");
+  return {
+    key: `account|${sa.id}`, label: sa.label || SUB_LABEL[sa.id] || sa.id,
+    title: `Runs whose model id starts with ${sa.prefix} are billed here (the route prefix decides, not the model name).`,
+    bars,
+    account: {
+      status, why,
+      spendTodayText: money(sa.spendTodayUsd), spend7dText: money(sa.spend7dUsd),
+      planNote: plan ? `${money(sa.spend7dUsd)} API-equivalent · plan` : "",
+      noLimitText: plan && !limits.length ? "no limit data yet" : "",
+      noLimitTitle: noLimitWhy ? `No limit data yet: ${noLimitWhy}. Spend only.` : undefined,
+    },
+  };
+}
+
 const BOX_RANK: Record<BoxStatus, number> = { capped: 0, "near cap": 1, stale: 2, ok: 3, "no data": 4, off: 5, "not installed": 6 };
 
 /** One box per provider row. Sorted by status (off / not installed last), then the lowest "% left", then registry order. */
@@ -1497,15 +1551,21 @@ export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, n
     const own = sortProviderLimits(r.limits.filter((l) => !isPoolLimit(l))).sort((a, b) => windowRank(a.window) - windowRank(b.window));
     const bars = own.map((l) => limitBar(l, now));
     const subs: BoxSub[] = [];
+    // usa-93: billing sub-accounts first; their limits, credits and pool caps are shown on their own sub-row only.
+    const accounts = r.subAccounts ?? [];
+    const claimedPools = new Set(accounts.map((a) => a.id));
+    const claimedCredits = new Set(accounts.flatMap((a) => (a.credits ?? []).map((c) => String(c.provider).toLowerCase())));
+    for (const a of accounts) subs.push(accountSub(a, now, thresholdUsd));
     const pools = new Map<string, ProviderLimit[]>();
-    for (const l of r.limits.filter(isPoolLimit)) { const k = poolName(l); pools.set(k, [...(pools.get(k) ?? []), l]); }
+    for (const l of r.limits.filter(isPoolLimit)) { const k = poolName(l); if (claimedPools.has(k)) continue; pools.set(k, [...(pools.get(k) ?? []), l]); }
     for (const [k, ls] of pools) subs.push({ key: `pool|${k}`, label: SUB_LABEL[k] ?? k, title: k === "claude-gpt" ? "Google Antigravity's built-in 3rd-party model pool (Claude/GPT through your Gemini plan). Its own pool: it never caps the Gemini windows above." : undefined, bars: ls.sort((a, b) => windowRank(a.window) - windowRank(b.window)).map((l) => limitBar(l, now)) });
-    for (const c of (r.credits ?? []).filter((x) => x.status !== "no-key")) {
+    for (const c of (r.credits ?? []).filter((x) => x.status !== "no-key" && !claimedCredits.has(String(x.provider).toLowerCase()))) {
       const key = String(c.provider).toLowerCase();
       subs.push({ key: `credit|${c.provider}`, label: SUB_LABEL[key] ?? `${c.provider} credit`, bars: [creditBar(c, thresholdUsd, now)] });
     }
     // pool caps (opencode-qwen / opencode-llama): only the matching sub-line reads capped; never the provider box
     for (const sc of r.subCaps ?? []) {
+      if (claimedPools.has(sc.id)) continue; // usa-93: a billing sub-account's own cap is its chip, not an extra line
       const have = subs.find((x) => x.key === `pool|${sc.sub}` || x.key === `credit|${sc.sub}`);
       if (have) have.capReason = sc.reason;
       else subs.push({ key: `cap|${sc.id}`, label: SUB_LABEL[sc.sub] ?? sc.sub, bars: [], capReason: sc.reason });
