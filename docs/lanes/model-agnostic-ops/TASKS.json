@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T13:18:13.603Z",
+  "updatedAt": "2026-12-12T18:05:50.149Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -190,6 +190,15 @@
       "goal": "Review-Opus rn-f21ddf4cb932 minors: server/codex-models.mjs:42 size-cap models_cache.json (>~2 MB -> fallback, sync read blocks the server), :26-28 truncate slug/display_name (~128 chars); 3rd minor in that report",
       "files": [
         "server/codex-models.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "capture-opencode-go-limit-message",
+      "goal": "Capture the real OpenCode Go plan-limit text on the first hit (or from /inference/go/v1/usage) and replace the G1 r2 workaround cap matcher on pool opencode-go (PLAN_OPENCODE_GO_1212 G2; lookup rn-d871b11fbd70 NOT-FOUND)",
+      "files": [
+        "server/backend/runner-backend.mjs"
       ],
       "doneCheck": "",
       "status": "todo"
