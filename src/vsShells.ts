@@ -1,6 +1,7 @@
 // Client for /__vibesquad/terminals/* and /__vibesquad/workspace-scripts/* (server/terminals-api.mjs): shells and
 // package.json scripts keyed by directory, so runner agents (no Paseo workspaceId) get them too.
 import { isRunnerId } from "./runnerBridge";
+import { resumableTerminalStream, type TerminalStreamHandlers } from "./terminalStream";
 
 const T = "/__vibesquad/terminals";
 const S = "/__vibesquad/workspace-scripts";
@@ -66,3 +67,5 @@ export function vsStream(url: string, onData: (d: string) => void, onExit?: (cod
 }
 
 export const vsTerminalStreamUrl = (id: string) => `${T}/${id}/stream`;
+/** A terminal's output stream that re-subscribes after a drop (src/terminalStream.ts). Returns a stop function. */
+export const vsTerminalStream = (id: string, h: TerminalStreamHandlers) => resumableTerminalStream(vsTerminalStreamUrl(id), h);

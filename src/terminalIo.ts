@@ -7,8 +7,11 @@ export function exitNotice(code: number | null, reason?: string): string {
   }
   return `\r\n[process exited${code == null ? "" : ` with code ${code}`}]\r\n`;
 }
+/** Printed only when the shell is gone on the server (a 404 on re-subscribe): a dropped stream alone reconnects quietly. */
 export const LOST_NOTICE =
-  "\r\n[connection to the terminal was lost: the VibeSquad server probably restarted, which ends its shells. Open a new terminal.]\r\n";
+  "\r\n[connection to the terminal was lost: the VibeSquad server restarted, which ends its shells. Open a new terminal.]\r\n";
+/** A resumed stream whose cursor had scrolled out of the server's scrollback (PLAN_INBOX_1212B T2). */
+export const RESUME_GAP_NOTICE = "\r\n[reconnected: some output was lost]\r\n";
 
 type KeyLike = Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "metaKey" | "altKey">;
 

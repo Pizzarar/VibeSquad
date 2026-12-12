@@ -82,7 +82,7 @@ test("idea-698: notices say restart / lost / plain exit", () => {
   assert.match(shells, /onLost\?\.\(\)/);
   assert.match(shells, /!sawExit && !ctl\.signal\.aborted/);
   const panel = src("TerminalPanel.tsx");
-  assert.equal((panel.match(/LOST_NOTICE/g) ?? []).length, 3); // import + both streams
+  assert.equal((panel.match(/LOST_NOTICE/g) ?? []).length, 2); // import + streamTerminal onGone (1212b: one helper for both streams)
 });
 
 const key = (key, o = {}) => ({ key, ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, ...o });

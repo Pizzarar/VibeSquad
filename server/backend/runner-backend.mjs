@@ -20,7 +20,7 @@ import { createRunnerHookHost } from "./runner-hooks.mjs";
 import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY } from "../model-ids.mjs";
+import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL } from "../model-ids.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
@@ -628,7 +628,8 @@ export const PROVIDER_ERROR_MAX_CHARS = 400;
 export const BINARY_CAP_TTL_MS = 10 * 60 * 1000;
 // DeepSeek: "Internal error: Insufficient Balance" (an `error` event, the agent stays parked); OpenAI/Anthropic wordings alike.
 // A bare "payment required" is any HTTP-402 discussion; only the status line form ("402 Payment Required") counts.
-export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insufficient_quota|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required/i;
+// opencode-go G1 r2: the Go 403 "OpenCode Go subscription required." is an entitlement error (no timed cap fits), so it reads as a balance fault.
+export const BALANCE_ERROR_RE = /insufficient[ _](account[ _])?balance|insufficient_quota|credit balance is too low|exceeded your current quota|\b402\W{0,3}payment required|\bopencode go subscription required\b/i;
 // runner/spawn.mjs: "<cmd> binary not found at <path>" (spawn ENOENT, cwd present) / resolveExecutable's 'executable "<cmd>" not found'.
 export const BINARY_MISSING_RE = /\bbinary not found at\b|\bexecutable "[^"]+" not found\b/i;
 // idea-1077: antigravity-cli's own pool notice when a third-party (Claude/GPT) pool runs dry. agy sends it as ordinary assistant
@@ -654,6 +655,20 @@ export const GEMINI_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:ap
 // checked BEFORE Claude in quotaFault. No parsed reset -> PROVIDER_QUOTA_DEFAULT_TTL_MS (generic 30 min cap).
 const CODEX_QUOTA_CORE = /(?:(?:chatgpt|codex)\b(?!-)[^\n]*\b(?:usage|rate)\s+limit\b|\b(?:usage|rate)\s+limit\b[^\n]*\b(?:upgrade to (?:plus|pro)|chatgpt\b(?!-)|codex\b(?!-|\s+\w+\s+tool\b)))/i;
 export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api\\s+)?error:\\s*)?${CODEX_QUOTA_CORE.source}[^\\n]*$`, "i");
+
+// WORKAROUND (opencode-go G1 r2, until task capture-opencode-go-limit-message captures the real Go cap text): opencode 2.3.2's
+// strings ("Free usage limit reached. Connect a provider or subscribe to OpenCode Go ...", "<x> usage limit reached",
+// "subscription_sharing_usage_limit_exceeded", "OpenCode Go usage is unavailable: ...", usage-API status "rate-limited") plus
+// a bare HTTP 429. Only ever read for a run in the opencode-go pool (quotaFault family), so it never touches another family.
+const OPENCODE_GO_QUOTA_CORE = /(?:usage limit reached\b|subscription_sharing_usage_limit_exceeded|\brate-limited\b|\b429\b|opencode go usage is unavailable)/i;
+/** The families an opencode-go limit notice may cap (the pool only: never claude, opencode or deepseek). */
+export const OPENCODE_GO_QUOTA_FAMILIES = Object.freeze([OPENCODE_GO_POOL]);
+/** Workaround: opencode-go limit notice in `text`, or null: { msg, resetInMs }. Pure. */
+export function opencodeGoQuotaOf(text) {
+  const msg = String(text ?? "").trim();
+  if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS || !OPENCODE_GO_QUOTA_CORE.test(msg)) return null;
+  return { msg, resetInMs: parseQuotaResetInMs(msg) };
+}
 
 /** Default cap TTL for a Claude/Gemini quota notice that carries no parseable reset duration. */
 export const PROVIDER_QUOTA_DEFAULT_TTL_MS = 30 * 60 * 1000;
@@ -738,12 +753,19 @@ function quotaFault(text, { agyOnly = false, family } = {}) {
   const agy = agyQuotaOf(text);
   if (agy) return { kind: "quota", ttlMs: agy.resetInMs ?? AGY_CLAUDE_MIN_CAP_TTL_MS, msg: agy.msg, resetParsed: agy.resetInMs !== null, families: AGY_QUOTA_FAMILIES, reasonPrefix: "third-party quota" };
   if (agyOnly) return null;
+  // opencode-go G1 r2: a Go-pool run's limit text is the Go pool's, whatever its wording ("usage limit reached" also matches the
+  // Claude detector below); and no other known family's run is read as Go. Workaround, see OPENCODE_GO_QUOTA_CORE.
+  if (family === OPENCODE_GO_POOL) {
+    const go = opencodeGoQuotaOf(text);
+    return go ? { kind: "quota", ttlMs: go.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: go.msg, resetParsed: go.resetInMs !== null, families: OPENCODE_GO_QUOTA_FAMILIES, reasonPrefix: "opencode-go limit (workaround)" } : null;
+  }
   // L1: when the run's family is known and is not codex, the placeholder must not claim the notice (falls through to Claude/Gemini).
   const codex = family && family !== "codex" ? null : codexQuotaOf(text); // placeholder regex; before Claude (shared "hit your usage limit" wording)
   if (codex) return { kind: "quota", ttlMs: codex.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: codex.msg, resetParsed: codex.resetInMs !== null, families: CODEX_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
-  const claude = claudeQuotaOf(text);
+  // Scope by the run: a known non-claude family (opencode, deepseek, ...) never reads a notice as Claude's; same for Gemini below.
+  const claude = family && !CLAUDE_QUOTA_FAMILIES.includes(family) ? null : claudeQuotaOf(text);
   if (claude) return { kind: "quota", ttlMs: claude.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: claude.msg, resetParsed: claude.resetInMs !== null, families: CLAUDE_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
-  const gemini = geminiQuotaOf(text);
+  const gemini = family && !GEMINI_QUOTA_FAMILIES.includes(family) ? null : geminiQuotaOf(text);
   if (gemini) return { kind: "quota", ttlMs: gemini.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: gemini.msg, resetParsed: gemini.resetInMs !== null, families: GEMINI_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
   return null;
 }
@@ -1908,7 +1930,9 @@ export class RunnerBackend {
     await this.trackTools(id, e, gen);
     if (!ROSTER_EVENTS.has(e.type)) {
       if (t0) reduceTurn(t0, e); // input / error / cancel only move turn state
-      const fault = e.type === "error" || e.type === "output" ? providerFaultOf(e) : null;
+      // G1 r2: scoped by the run's family when the agent is known (a Go run's notice must be read as Go's, not Claude's).
+      const knownAgent = this.live.known.get(id);
+      const fault = e.type === "error" || e.type === "output" ? providerFaultOf(e, { family: knownAgent ? normalizeProviderFamily(capFamilyOf(knownAgent)) : undefined }) : null;
       if (fault?.kind === "quota" || fault?.kind === "balance") await this.noteQuotaNotice(id, t0, e, fault); // idea-1077 + idea-1101: quota/credit walls across all providers
       else if (fault) await this.capOnProviderError(id, e); // idea-826: binary-missing on error
       return;

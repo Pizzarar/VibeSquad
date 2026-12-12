@@ -73,6 +73,10 @@ export function isAgyClaudeModel(model) {
 export const OPENCODE_QWEN_POOL = "opencode-qwen";
 /** Route pool (registry ROUTE_POOLS) for Llama on opencode. */
 export const OPENCODE_LLAMA_POOL = "opencode-llama";
+/** Route pool (registry ROUTE_POOLS) for the OpenCode Go subscription: models named `opencode-go/<model>`; its own cap key. */
+export const OPENCODE_GO_POOL = "opencode-go";
+/** The model-id prefix that routes a run to the Go pool. */
+export const OPENCODE_GO_PREFIX = "opencode-go/";
 /** Mid-rung hosted Qwen on opencode. */
 export const QWEN_MID_MODEL = "qwen/qwen3-coder-plus";
 /** Cheap-rung local Qwen (Ollama through opencode's OpenAI-compatible provider). */

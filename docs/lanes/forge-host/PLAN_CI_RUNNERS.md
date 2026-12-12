@@ -151,7 +151,8 @@ This section is the complete Phase-1 runbook. It replaces §4's slot/egress bull
 - Egress: own nft table `inet ghrunner_egress` loaded by `ghrunner-egress.service`; the base chain only `jump`s on `meta skuid $U` (kernel-sent packets: RST, ICMP, IPv6 NDP, kernel-WireGuard `nordlynx` UDP have no socket uid and must never reach the rejects); never `flush ruleset`, never enable `nftables.service` (its `/etc/nftables.conf` flushes ufw + NordVPN rules). For uid ghrunner: allow DNS to 127.0.0.53, reject **all IPv6**, every local/broadcast/multicast address (`fib daddr type`), and 0/8, 10/8, 100.64/10 (Meshnet), 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, 224/3. Public IPv4 allowed.
   `user@<ghrunner-uid>.service` `Requires=` the egress unit and the mount (fail closed), and the slot script refuses to start if `127.0.0.1:22` is reachable as ghrunner (canary for a wiped table). Containers run `--network=pasta:-4,--no-map-gw` (no IPv6, no gateway-to-host mapping); nft is the real control.
   Reviewers split (drop vs reject): took reject (same block, clients fail fast instead of hanging).
-- Caps (slice `user-<uid>.slice`): `CPUQuota=1200%`, `CPUWeight=20`, `MemoryHigh=25G`, `MemoryMax=26G` (6 x 4 GB jobs + 2 GB), `MemorySwapMax=0`, `TasksMax=8192`, `IOWeight=20` + `IORead/WriteBandwidthMax` 600M/300M on the image's backing device. Per container `--cpus=4 --memory=4g --memory-swap=4g --pids-limit=2048`, `Nice=10`.
+- Caps (slice `user-<uid>.slice`): `CPUQuota=1200%`, `CPUWeight=100`, `MemoryHigh=25G`, `MemoryMax=26G` (6 x 4 GB jobs + 2 GB), `MemorySwapMax=0`, `TasksMax=8192`, `IOWeight=100` + `IORead/WriteBandwidthMax` 600M/300M on the image's backing device. Per container `--cpus=4 --memory=4g --memory-swap=4g --pids-limit=2048`, `Nice=10`.
+  Weights raised 20 -> 100 (parity with VS units) by owner 12-12: EFI suite mirrors took 19-30 min on forge vs 9-10.5 on the VM runners (QA8). The `--cpus=4` per job and `CPUQuota=1200%` caps still bound the runners. Do not drop back to 20 on a §7a rerun.
   Reviewers split on swap (Gemini 1G/0, Claude 2G): took 0, because host swap is already full and swapping CI would slow VS; 4 GB RAM per job (matches the VM, which has 4+2 with swap): six slots must fit under the 26G slice and there is no swap because host swap is full.
 - Temp: `TMPDIR` and podman `image_copy_tmp_dir` = `/srv/ghrunner/tmp`; nothing of ghrunner's lands on the host's RAM-backed `/tmp`. Job workdirs live in the container (on `/srv`).
 - Restart: `Restart=always`, `RestartSec=5`, no start limit (every finished job is a restart, so a limit would stop a healthy slot). The script backs off 60 s on API errors or a failed short run, and exits 64/70/78 (no restart) on bad slot, missing egress or a bad/missing PAT.
@@ -251,16 +252,16 @@ After=ghrunner-egress.service
 RequiresMountsFor=/srv/ghrunner
 UNIT
 
-# S5 caps for the whole ghrunner slice (VS units keep weight 100)
+# S5 caps for the whole ghrunner slice (weight 100 = parity with VS units, owner 12-12 after QA8 timeouts; quota + --cpus=4 still cap it)
 put 0644 "/etc/systemd/system/user-$U.slice.d/caps.conf" <<'UNIT'
 [Slice]
 CPUQuota=1200%
-CPUWeight=20
+CPUWeight=100
 MemoryHigh=25G
 MemoryMax=26G
 MemorySwapMax=0
 TasksMax=8192
-IOWeight=20
+IOWeight=100
 IOReadBandwidthMax=/var/lib/ghrunner.img 600M
 IOWriteBandwidthMax=/var/lib/ghrunner.img 300M
 UNIT

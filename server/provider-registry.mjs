@@ -17,6 +17,8 @@ import {
   GEMINI_TOP_MODEL,
   LLAMA_LOCAL_MODEL,
   LLAMA_MID_MODEL,
+  OPENCODE_GO_POOL,
+  OPENCODE_GO_PREFIX,
   OPENCODE_LLAMA_POOL,
   OPENCODE_QWEN_POOL,
   QWEN_LOCAL_MODEL,
@@ -221,6 +223,11 @@ export const ROUTE_POOLS = deepFreeze({
   // lineageStrict: a GPT / Claude / ... id named on the pool is not a Qwen / Llama run (familyOfProviderModel fails closed).
   [OPENCODE_QWEN_POOL]: { runner: "opencode", family: "qwen", keys: [], lineageStrict: true },
   [OPENCODE_LLAMA_POOL]: { runner: "opencode", family: "llama", keys: [], lineageStrict: true },
+  // opencode-go (@mod G1): the OpenCode Go subscription, models named `opencode-go/<vendor model>` on the opencode runner. One
+  // pool and cap key for every model id under the prefix; the model family is the id's own lineage (deepseek / claude /
+  // codex / gemini ..., lineageOfModel strips the prefix), so the pool has no family of its own. A Go cap never stops the
+  // direct DeepSeek key (`opencode` / `deepseek`) and the reverse: it has no cap kin.
+  [OPENCODE_GO_POOL]: { runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [] },
 });
 
 // Role failover chains (R1, docs/PLAN_PER_ROLES_LADDER_1125.md): role key -> provider families in hop order, the most
@@ -420,7 +427,9 @@ function familyRow(family) {
 
 /** The family a model id belongs to by lineage alone ("claude-opus-5-5", "fable", "deepseek/x", "gpt-5.5"); "" unknown. */
 export function lineageOfModel(model) {
-  const m = String(model ?? "").trim().toLowerCase();
+  let m = String(model ?? "").trim().toLowerCase();
+  // opencode-go: a Go-routed id is the lineage of the model behind the prefix ("opencode-go/claude-opus-5-5" is Claude).
+  if (m.startsWith(OPENCODE_GO_PREFIX)) m = m.slice(OPENCODE_GO_PREFIX.length);
   if (!m) return "";
   for (const [id, f] of Object.entries(MODEL_FAMILIES)) if (f.match.test(m)) return id;
   return "";
@@ -429,7 +438,8 @@ export function lineageOfModel(model) {
 /** Families a provider (or route pool) serves, from its model rows, the lineages it runs without a row, and its own family. */
 export function servedFamilies(providerOrPool) {
   const pool = ROUTE_POOLS[providerOrPool];
-  if (pool) return [pool.family];
+  // opencode-go serves any lineage its models have: no fixed list (familyOfProviderModel answers by lineage).
+  if (pool) return pool.family ? [pool.family] : [];
   const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
   // r1: a custom provider's claims (built-in families it named) are families it may serve (fail-closed set).
@@ -445,7 +455,9 @@ export function servedFamilies(providerOrPool) {
  * (its lineage, else every family its provider serves, and no cross-line grant), and a Review landing on "" is refused.
  */
 export function familyOfProviderModel(provider, model = "") {
-  const pool = ROUTE_POOLS[provider];
+  // opencode-go: `opencode` running an `opencode-go/<model>` id is the Go pool, whatever name the caller used.
+  const pool = ROUTE_POOLS[poolOfRun(provider, model) || provider];
+  if (pool?.modelPrefix) return lineageOfModel(model); // by lineage alone; "" (unknown, fails closed) for an unknown id
   if (pool) {
     // B6: a lineage-strict pool (opencode-qwen / opencode-llama) running a model of another known lineage is unknown
     // (fails closed), never the pool's family. agy-claude keeps its pre-B6 answer (its family, whatever the model).
@@ -518,6 +530,8 @@ export function crossLineProviderOf(family) {
  */
 export function poolOfRun(provider, model) {
   const runner = String(provider ?? "").trim().toLowerCase();
+  // opencode-go: the model prefix decides, before lineage (a Go-served Qwen id is still the Go pool, not opencode-qwen).
+  if (runner) for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.modelPrefix && pool.runner === runner && String(model ?? "").trim().toLowerCase().startsWith(pool.modelPrefix)) return id;
   const lin = runner ? lineageOfModel(model) : "";
   if (!lin) return "";
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.lineageStrict && pool.runner === runner && pool.family === lin) return id;

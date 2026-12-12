@@ -47,8 +47,10 @@ export async function handleTerminalsApi(req, res, { readBody, sendJson, resolve
       const open = () => (s ??= openStream(req, res));
       const end = () => { off(); s?.close(); };
       off = subscribe({
-        onData: (d) => open().send("", { d }),
+        // n: the terminal's output cursor after d (terminals only), echoed back as ?since= on a re-subscribe.
+        onData: (d, n) => open().send("", n === undefined ? { d } : { d, n }),
         onExit: (e) => { open().send("exit", e); end(); res.end(); },
+        onGap: (g) => open().send("gap", g),
       });
       open();
       req.on("close", end);
@@ -65,7 +67,11 @@ export async function handleTerminalsApi(req, res, { readBody, sendJson, resolve
     if (path.startsWith(`${TERMINALS_PREFIX}/`)) {
       const [id, action] = path.slice(TERMINALS_PREFIX.length + 1).split("/");
       if (!ID_RE.test(id ?? "")) return sendJson(res, 404, { error: "not found" });
-      if (method === "GET" && action === "stream") return stream((h) => terminals.subscribe(id, h));
+      if (method === "GET" && action === "stream") {
+        // ?since=<n> (PLAN_INBOX_1212B T2): resume after a dropped stream with only the output past cursor n.
+        const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : undefined;
+        return stream((h) => terminals.subscribe(id, h, { since }));
+      }
       if (method === "GET" && action === "output") return sendJson(res, 200, { text: terminals.output(id, Number(url.searchParams.get("max"))) });
       if (method === "GET" && action === "poll") {
         // Long-poll for clients without a stream (remote proxy): GET ?since=<cursor>&wait=<ms, <= 1500>.

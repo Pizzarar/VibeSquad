@@ -401,6 +401,9 @@ export function isProviderDisabled(providerId, opts = {}) {
 export function isProfileDisabled(p, opts = {}) {
   if (!p || typeof p !== "object") return false;
   if (isProviderDisabled(p.provider, opts)) return true;
+  // opencode-go: a Go-routed run (opencode + "opencode-go/<model>") is disabled by its own pool key too.
+  const run = spawnFamily(p.provider, p.model);
+  if (run && run !== normalizeProviderFamily(p.provider) && isProviderDisabled(run, opts)) return true;
   const mf = lineageOfModel(p.model); // by lineage alone: antigravity-cli serves Claude ids it has no model row for
   return !!mf && isProviderDisabled(mf, opts);
 }

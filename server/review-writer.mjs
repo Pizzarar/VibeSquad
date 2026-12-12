@@ -49,7 +49,8 @@ export function reviewFamilyOf(provider, model = "") {
   // custom-provider-family-rows: a registered custom provider resolves like a built-in one (its family row).
   if (ROUTE_POOLS[route] || PROVIDER_IDS.includes(route) || isKnownProvider(route)) {
     const slash = p.indexOf("/");
-    const inline = slash > 0 && isKnownProvider(p.slice(0, slash)) ? p.slice(slash + 1) : "";
+    // opencode-go: the pool's model ids carry the pool prefix ("opencode-go/deepseek-v4.1-flash"), so the whole string is the model.
+    const inline = slash > 0 && ROUTE_POOLS[p.slice(0, slash)]?.modelPrefix ? p : slash > 0 && isKnownProvider(p.slice(0, slash)) ? p.slice(slash + 1) : "";
     return familyOfProviderModel(route, m || inline);
   }
   // A family name or alias ("google", "deepseek", "openai"), else a bare model id ("fable", "deepseek/deepseek-v4-pro").

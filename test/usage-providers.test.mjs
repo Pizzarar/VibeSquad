@@ -514,12 +514,12 @@ test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels ke
         for (const sub of document.querySelectorAll('[data-testid="usage-pbox-sub"]')) {
           const box = sub.closest('[data-testid="usage-provider-box"]'); const bg = getComputedStyle(box).backgroundColor;
           const shadow = getComputedStyle(sub).boxShadow; const rule = shadow.replace(/\s+(-?[\d.]+px\s*){2,4}(inset)?\s*$/, "").replace(/^inset\s+/, "").replace(/\s+(-?[\d.]+px\s*){2,4}$/, "");
-          const ownWin = box.querySelector(':scope > .usage-pbox-body > .usage-pbar > .usage-pbar-win'); const gaps = [];
+          const ownWin = box.querySelector(':scope > .usage-pbox-body > .usage-pbars > .usage-pbar > .usage-pbar-win'); const gaps = [];
           for (const li of sub.querySelectorAll(".usage-pbar")) {
             const w = li.querySelector(".usage-pbar-win"); const rng = document.createRange(); rng.selectNodeContents(w);
             const text = rng.getBoundingClientRect(); const bar = li.querySelector(".usage-bar").getBoundingClientRect(); gaps.push(+(bar.left - text.right).toFixed(1));
           }
-          out.push({ id: box.dataset.provider, rule: ratio(rule, bg), gaps, subLum: lum(getComputedStyle(sub.querySelector(".usage-pbar-win")).color), subContrast: Math.min(...[...sub.querySelectorAll(".usage-pbar-win, .usage-pbox-sub-name")].map((e) => ratio(getComputedStyle(e).color, bg))), ownLum: ownWin ? lum(getComputedStyle(ownWin).color) : null });
+          out.push({ id: box.dataset.provider, rule: ratio(rule, bg), gaps, subLum: lum(getComputedStyle(sub.querySelector(".usage-pbar-win")).color), subContrast: Math.min(...[...sub.querySelectorAll(".usage-pbar-win, .usage-pbox-sub-name")].map((e) => ratio(getComputedStyle(e).color, bg))), hasOwnBars: !!box.querySelector(":scope > .usage-pbox-body > .usage-pbars > .usage-pbar"), ownLum: ownWin ? lum(getComputedStyle(ownWin).color) : null });
         }
         return out;
       });
@@ -529,6 +529,7 @@ test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels ke
         assert.ok(x.subContrast >= 4.5, `${name} ${x.id}: sub-account text contrast ${x.subContrast.toFixed(2)}`);
         assert.ok(x.rule >= 3, `${name} ${x.id}: rule contrast ${x.rule.toFixed(2)}`);
         for (const g of x.gaps) assert.ok(g >= 7.5, `${name} ${x.id}: label-to-bar gap ${g}px (design gap 8px)`);
+        if (x.hasOwnBars) assert.ok(x.ownLum != null, `${name} ${x.id}: box has own bars but own label not found (selector stale)`);
         if (scheme === "dark" && x.ownLum != null) assert.ok(x.subLum <= x.ownLum + 0.001, `${name} ${x.id}: sub label ${x.subLum.toFixed(3)} brighter than own ${x.ownLum.toFixed(3)}`);
       }
       assert.deepEqual(errs, []);

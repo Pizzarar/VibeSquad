@@ -966,6 +966,20 @@ async fn fetch_and_pin_remote_ca(
     Err(CaFetchError::Save)
 }
 
+/// PLAN_INBOX_1212B T2: the pooled client's only deadline is an idle one. A client-wide `.timeout()` is a *total*
+/// deadline that also covers the response body, so it cut every proxied SSE stream (terminals, /events, script logs)
+/// 120 s after it opened, pings or not. `read_timeout` resets on every read: a stream that pings every 20 s lives as
+/// long as it pings, and a call that used to finish inside the old 120 s total can't trip a 120 s idle gap either.
+/// Short-lived callers keep their own per-request `.timeout(...)` (health, shell-ready, ca.crt probes).
+const POOLED_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn pooled_client_options(builder: reqwest::ClientBuilder, read_timeout: Duration) -> reqwest::ClientBuilder {
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(1500))
+        .read_timeout(read_timeout)
+}
+
 fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -976,10 +990,7 @@ fn build_http_and_ws_clients() -> Result<(reqwest::Client, Connector), String> {
         http_builder = http_builder.add_root_certificate(cert);
     }
 
-    let http_client = http_builder
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_millis(1500))
-        .timeout(Duration::from_secs(120))
+    let http_client = pooled_client_options(http_builder, POOLED_READ_TIMEOUT)
         .build()
         .map_err(|e| format!("reqwest build err: {}", e))?;
 
@@ -3605,6 +3616,60 @@ mod tests {
             let html = String::from_utf8_lossy(&body);
             assert_eq!(html.contains("__VIBESQUAD_DESKTOP_BRIDGE__"), bridged, "{uri}: {html}");
         }
+    }
+
+    /// PLAN_INBOX_1212B T2: a streamed body that keeps sending outlives several read-timeout windows (the old total
+    /// `.timeout()` cut it), while a body that goes silent past the window still errors.
+    #[tokio::test]
+    async fn pooled_client_streams_past_read_timeout_but_drops_stalls() {
+        use axum::routing::get;
+        use futures_util::StreamExt;
+        let ticking = || async {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                if n >= 8 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(": ping\n\n")), n + 1))
+            });
+            Body::from_stream(s)
+        };
+        let stalled = || async {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                if n == 0 {
+                    return Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from("data: {}\n\n")), 1));
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                None
+            });
+            Body::from_stream(s)
+        };
+        let host = spawn_upstream(Router::new().route("/tick", get(ticking)).route("/stall", get(stalled))).await;
+        let client = pooled_client_options(reqwest::Client::builder(), Duration::from_millis(300)).build().unwrap();
+
+        // 8 chunks 100 ms apart = ~800 ms total, well past the 300 ms window: must complete.
+        let started = std::time::Instant::now();
+        let mut body = client.get(format!("http://{}/tick", host)).send().await.unwrap().bytes_stream();
+        let mut chunks = 0;
+        while let Some(c) = body.next().await {
+            c.expect("a pinging stream must not hit the read timeout");
+            chunks += 1;
+        }
+        assert!(chunks >= 1);
+        assert!(started.elapsed() >= Duration::from_millis(700), "the stream really ran past the window");
+
+        // One chunk, then 5 s of silence: the read timeout ends it well before the upstream would.
+        let started = std::time::Instant::now();
+        let mut body = client.get(format!("http://{}/stall", host)).send().await.unwrap().bytes_stream();
+        let mut saw_err = false;
+        while let Some(c) = body.next().await {
+            if c.is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "a stalled body must error");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     async fn spawn_upstream(router: Router) -> String {

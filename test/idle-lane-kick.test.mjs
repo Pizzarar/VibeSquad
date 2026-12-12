@@ -343,3 +343,26 @@ test("laneOpenWork (idea-2236 gap): claude-cross skipped on a quota-only gemini 
   assert.deepEqual(await run({ readCaps: () => [], readQuota: quotaOf([row("claude", 100)]) }), ["idea-3 spot"]);
   assert.deepEqual(await run({ readCaps: () => ["gemini"], readQuota: () => { throw new Error("no usage"); } }), []);
 });
+
+test("laneOpenWork (bug-2328 L1/L2): default readers use baseHome: fresh agy 100% in <home>/runner/limits.jsonl skips claude-cross, stale reading counts; manual cap read from <home>/capped-providers.json", async () => {
+  const root = path.join(os.homedir(), ".cache", "vs-test-tmp", "bug-2328");
+  fs.mkdirSync(root, { recursive: true });
+  const mk = (rows) => {
+    const home = fs.mkdtempSync(path.join(root, "ilk-")); dirs.push(home);
+    fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify([
+      { id: "idea-3", title: "spot", teamId: "vs", laneId: "bug", status: "parked", source: "claude-cross" },
+    ]));
+    fs.mkdirSync(path.join(home, "runner"));
+    fs.writeFileSync(path.join(home, "runner", "limits.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    return home;
+  };
+  const run = (home) => laneOpenWork({ teamId: "vs", laneId: "bug", rootDir: home, baseHome: home });
+  const iso = (ms) => new Date(Date.now() + ms).toISOString();
+  const fresh = mk([{ at: iso(-60_000), provider: "antigravity-cli", window: "weekly", usedPct: 100, resetsAt: iso(3 * 3600_000) }]);
+  assert.deepEqual(await run(fresh), []);
+  const stale = mk([{ at: iso(-10 * 3600_000), provider: "antigravity-cli", window: "5h", usedPct: 100 }]);
+  assert.deepEqual(await run(stale), ["idea-3 spot"]);
+  const manual = mk([]);
+  fs.writeFileSync(path.join(manual, "capped-providers.json"), JSON.stringify({ capped: { gemini: { updatedAt: new Date().toISOString() } } }));
+  assert.deepEqual(await run(manual), []);
+});
