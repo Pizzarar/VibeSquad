@@ -2,11 +2,12 @@
 // Only linked git worktrees are touched, never a main checkout. Nothing is forced: `git worktree remove`
 // refuses a dirty worktree and `git branch -d` refuses an unmerged branch, and both come back as "kept"
 // with git's reason so the dialog can say why.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isForbiddenRealHome } from "./test-guard.mjs";
+import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
 import { killTrees } from "./proc-tree.mjs";
 import { WIN_GIT_TIMEOUT_EXIT, WIN_GIT_TIMEOUT_SENTINEL } from "./win-git-runner.mjs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -476,7 +477,7 @@ const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
 export function createManagedWorktree(
   repoRoot,
   branch,
-  { baseRef, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { baseRef, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -496,10 +497,24 @@ export function createManagedWorktree(
     git(["worktree", "add", "--no-track", "-b", cleanBranch, dest, resolvedBase], repoRoot);
   }
   let nodeModules = "none";
-  try {
-    nodeModules = linkNodeModules(repoRoot, dest, git);
-  } catch {
-    // best-effort: a worker can still npm ci
+  let nodeModulesNote;
+  if (isPnpmRepo(dest)) {
+    // idea-1801: a root node_modules junction breaks pnpm (-r refuses, vite cannot resolve per-package deps): real install instead.
+    try {
+      const r = pnpmInstall({ cwd: dest, env: { ...env, ...buildCacheEnv(env, { cwd: dest }) }, logPath: pnpmInstallLogPath(dest, env) });
+      nodeModules = r?.started ? "pnpm-installing" : "pnpm-manual";
+      nodeModulesNote = r?.note;
+    } catch (e) {
+      nodeModules = "pnpm-manual";
+      nodeModulesNote = `pnpm install not started (${e?.message ?? e}): run \`pnpm install --frozen-lockfile --prefer-offline\` in the worktree`;
+    }
+    if (nodeModulesNote) warn(`worktree ${cleanBranch}: ${nodeModulesNote}`);
+  } else {
+    try {
+      nodeModules = linkNodeModules(repoRoot, dest, git);
+    } catch {
+      // best-effort: a worker can still npm ci
+    }
   }
   let venv = "none";
   try {
@@ -507,7 +522,43 @@ export function createManagedWorktree(
   } catch {
     // best-effort: a worker can still build its own venv
   }
-  return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), nodeModules, venv };
+  return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), nodeModules, ...(nodeModulesNote ? { nodeModulesNote } : {}), venv };
+}
+
+/** idea-1801: a pnpm project (workspace file or pnpm lockfile at the root) must not get a node_modules junction. */
+export function isPnpmRepo(dir) {
+  return existsSync(resolve(dir, "pnpm-workspace.yaml")) || existsSync(resolve(dir, "pnpm-lock.yaml"));
+}
+
+export const PNPM_INSTALL_TIMEOUT_MS = 15 * 60_000;
+
+function pnpmInstallLogPath(dest, env) {
+  return join(resolveManagedCacheRoot(env), "pnpm-install-logs", `${basename(dirname(dest))}-${basename(dest)}.log`);
+}
+
+/**
+ * Start `pnpm install --frozen-lockfile --prefer-offline` in the worktree, DETACHED (spawn must not wait minutes; output goes
+ * to a log file, bounded by PNPM_INSTALL_TIMEOUT_MS). Returns { started, note? }; never throws for a missing pnpm.
+ * Test seam: createManagedWorktree({ pnpmInstall }).
+ */
+export function defaultPnpmInstall({ cwd, env, logPath }) {
+  const shell = process.platform === "win32";
+  const probe = spawnSync("pnpm", ["--version"], { cwd, env, encoding: "utf8", timeout: 10_000, shell });
+  if (probe.error || probe.status !== 0) {
+    return { started: false, note: "pnpm not found: run `pnpm install --frozen-lockfile --prefer-offline` in the worktree (no node_modules junction was made)" };
+  }
+  mkdirSync(dirname(logPath), { recursive: true });
+  const fd = openSync(logPath, "a");
+  try {
+    const child = spawn("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], {
+      cwd, env, detached: true, stdio: ["ignore", fd, fd], shell, windowsHide: true, timeout: PNPM_INSTALL_TIMEOUT_MS,
+    });
+    child.on("error", () => {});
+    child.unref();
+  } finally {
+    closeSync(fd);
+  }
+  return { started: true, note: `pnpm install running in the background (log: ${logPath}); wait for node_modules before running tests, rerun \`pnpm install --frozen-lockfile --prefer-offline\` if it failed` };
 }
 
 /**
@@ -2594,7 +2645,7 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail }) {
     }
   }
   try {
-    linkNodeModules(repo, dest, git);
+    if (!isPnpmRepo(dest)) linkNodeModules(repo, dest, git); // idea-1801: pnpm repos need a real install, never a junction
   } catch {}
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules
