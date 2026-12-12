@@ -125,9 +125,39 @@ test(
       await h.created(agent); // a second created event logs nothing new
       const paired = teamLog(vsHome).filter((e) => e.text.startsWith("route-agent:"));
       assert.equal(paired.length, 1);
-      assert.equal(paired[0].text, `route-agent: id=rn-routed ${route}`);
+      assert.equal(paired[0].text, `route-agent: id=rn-routed ${route} pool=claude`);
       assert.deepEqual(paired[0].refs, ["rn-routed"]);
       assert.equal(teamLog(vsHome).filter((e) => e.text.startsWith("route:")).length, 1, "the before() route metric is unchanged");
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "agent.created appends the spawned agent's quota pool to the route metric",
+  withEnv(async ({ vsHome }) => {
+    const h = harness();
+    try {
+      const cases = [
+        ["opencode", "opencode-go/deepseek-v4.1-flash", "opencode-go"],
+        ["opencode", "deepseek/deepseek-v4.1-flash", "opencode"],
+        ["codex", "gpt-6.2-sol", "codex"],
+        ["antigravity-cli", "gemini-4-neon", "antigravity-cli"],
+        ["antigravity-cli", "claude-opus-5-5-high", "agy-claude"],
+        [undefined, undefined, "?"],
+      ];
+      const expected = [];
+      for (const [index, [provider, model, pool]] of cases.entries()) {
+        const id = `rn-route-${index}`;
+        const route = `stakes=normal model=${model ?? "?"} effort=medium reason=override tier=mid role=implement why=override`;
+        const agent = { id, title: "Implement - x", cwd: CWD, status: "running", provider, model, labels: { team: "vibesquad", lane: "vibesquad", role: "worker", [ROUTE_LABEL]: route } };
+        h.agents.set(id, agent);
+        await h.created(agent);
+        expected.push(`route-agent: id=${id} ${route} pool=${pool}`);
+      }
+      const paired = teamLog(vsHome).filter((e) => e.text.startsWith("route-agent:"));
+      assert.deepEqual(paired.map((e) => e.text), expected);
     } finally {
       h.stop?.();
     }
