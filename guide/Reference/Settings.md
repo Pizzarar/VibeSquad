@@ -89,6 +89,8 @@ Crunch mode can also be toggled from the top bar in Normal mode, the Host drawer
 - **Change it when:** you want the Squad to run fast without stopping to ask for approval on each routine step.
 - **Safe default:** off. Turn on during active build sprints.
 
+**Per-lane Crunch.** A single lane can override the Squad toggle. Open the lane's menu in the Command Palette (`Ctrl` + `K`) and pick **Crunch: …**, then choose one of three values: **Inherit (Squad on)** or **Inherit (Squad off)** (follow the Squad, the default), **On**, or **Off**. When a lane's effective Crunch differs from the Squad setting, its lane header shows a small **Crunch on** or **Crunch off** badge. No badge means the lane simply follows the Squad.
+
 ## Token thresholds (squad editor)
 
 On the **Team** tab, each Squad has its own editor: ID, NAME, COLOR, then five token fields. They decide when VibeSquad warns you about a long chat and when it steps in. The defaults come from VibeSquad's source:
@@ -128,6 +130,10 @@ The runner is the background program that actually runs your agents. This tab li
 - **Change it when:** a provider you installed isn't offered, or you want a model that isn't in the list.
 - **Safe default:** leave everything as found. Untick **Enabled** only for a provider you never want offered.
 
+**Never route here.** Each provider card also has a **Never route here** checkbox. Ticking it writes the provider to `providers.disabled` in `profiles.json`. A disabled provider is skipped everywhere a provider is chosen (chain walks, role picks, Lead handoff and Buddy restart), as if it were under a permanent cap. Clear the box to restore the usual order. Use it for a CLI you have installed but do not want agents to start.
+
+**Custom ACP providers.** Beyond the built-in pools (Claude, Gemini / Antigravity, Codex, OpenCode Go, OpenCode Qwen and OpenCode Llama), you can add your own ACP provider in `profiles.json` under `providers.custom` as a list of entries with `id`, and optionally `family`, `label` and `models`. Built-in pools stay as they are; custom entries are added alongside them.
+
 ### Quota alert banner and 70% soft quota line
 
 When a provider's usage window is nearly used up, a red, dismissible banner appears across the app, for example "Claude 5h: 8% left. Resets in 1h 20m. Spend a reset now?". **Open Usage** jumps to the Usage dashboard; **✕** dismisses that alert.
@@ -158,6 +164,10 @@ The window scrolls, so on a small screen you can reach everything; the header an
 **Revoking a device.** If a phone is lost or you no longer trust it, open **PAIRED DEVICES** and press **Revoke** next to its name. That device is signed out right away, including any live connection it had open, and has to pair again with a new code to come back. **↻ Refresh** reloads the list.
 
 **Phone Cockpit.** On a paired phone, the Cockpit tabs are the **Trinity** (**Overlord**, **RiffBot**, **Bugs**) plus any opened **Buddy** chat (`@<lane>`). **Bugs** connects directly to the Squad's Bugs lane (never opening as a duplicate `@<lane>` Buddy tab), offers **Start Bugs** when idle, or shows `No Bugs lane in this Squad yet.` when no Bugs lane is configured. Opening the Host drawer shows a health line, the per-Squad **Crunch mode** toggle, a **PROVIDER** switch (**✶ Claude** / **◆ Gemini**) for the default provider, the pinned **TEAMS** list (tap to open or start a Buddy), and **⚙ Settings**.
+
+**Browser relay.** A paired browser can also connect through a zero-knowledge WebSocket relay (for example a Tailscale Funnel address), using the same `/pair` link. The relay forwards encrypted traffic and cannot read it. Terminal streams resume cleanly after a dropped connection (the browser re-subscribes from its last output position) and stay open through idle periods, since the server sends a keepalive ping.
+
+**Remote hosts (`vs remote`).** From a terminal on this PC, `vs remote <host> -- <cmd>` runs one command on a remote machine over SSH. `vs remote <host> --gui -- <program>` starts a program on that machine's desktop and waits for approval on the remote side first. VibeSquad ships with no built-in hosts. Add yours in `~/.vibesquad/remote-hosts.json`, mapping a name to its SSH target; set `"diskAlarm": true` on a host to include it in the disk-space alarm.
 
 **Relay pairing link.** Only if an opt-in `wss://` `relay.endpoint` has been hand-edited into `~/.vibesquad/settings.json` (off by default; no hosted relay ships), the window also shows **RELAY PAIRING LINK (AWAY FROM LAN & MESHNET · END-TO-END ENCRYPTED)**. It carries the one-time code in the link's `#fragment`, and the phone pins the PC's relay key on first use. `vs host-key show` prints the key id and fingerprint; `vs host-key rotate` replaces it and revokes every paired device unless you add `--keep-devices`. `vs devices list` and `vs devices revoke` manage devices either way.
 
