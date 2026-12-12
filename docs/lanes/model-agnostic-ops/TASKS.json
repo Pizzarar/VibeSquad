@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T20:36:01.782Z",
+  "updatedAt": "2026-12-12T21:58:35.845Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -183,7 +183,7 @@
         "server/provider-registry.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     },
     {
       "id": "codex-models-cache-caps",
@@ -192,7 +192,7 @@
         "server/codex-models.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     },
     {
       "id": "capture-opencode-go-limit-message",
@@ -283,7 +283,7 @@
         "server/provider-failover.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     }
   ]
 }
