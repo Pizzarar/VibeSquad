@@ -1571,11 +1571,11 @@ export const SWEEP_STEP_TIMEOUT_MS = 60_000;
  * Every call through it is a read-only judgement call that a timeout may kill, so it runs with GIT_OPTIONAL_LOCKS=0: git
  * takes no optional lock (the index refresh of status/diff), and a kill leaves no stale index.lock behind (Review-Gemini 1043 r1).
  */
-function stepGit(git, step) {
+function stepGit(git, step, clock = Date.now) {
   const withEnv = (opts) => ({ ...(opts ?? {}), env: { ...(opts?.env ?? {}), GIT_OPTIONAL_LOCKS: "0" } });
   if (!Number.isFinite(step.deadline)) return (args, cwd, opts) => git(args, cwd, withEnv(opts));
   return (args, cwd, opts) => {
-    const left = step.deadline - Date.now();
+    const left = step.deadline - clock();
     if (left <= 0) {
       step.timedOut = true;
       throw Object.assign(new Error("sweep step timed out"), { code: "ETIMEDOUT" });
@@ -1583,7 +1583,7 @@ function stepGit(git, step) {
     try {
       return git(args, cwd, { ...withEnv(opts), timeoutMs: left });
     } catch (e) {
-      if (e?.code === "ETIMEDOUT" || e?.signal === "SIGTERM" || Date.now() >= step.deadline) step.timedOut = true;
+      if (e?.code === "ETIMEDOUT" || e?.signal === "SIGTERM" || clock() >= step.deadline) step.timedOut = true;
       throw e;
     }
   };
@@ -1608,6 +1608,7 @@ function stepGit(git, step) {
  *   heartbeat      optional () => bool (the sweep lock's beat): called per worktree; false before a removal keeps it
  *                  ("sweep-lock-lost").
  *   stepTimeoutMs  per-worktree budget (SWEEP_STEP_TIMEOUT_MS); past it the worktree is kept ("step-timeout"). 0 = none.
+ *   clock          () => ms for the step budget (default Date.now); a test seam so budget tests need no real waiting (apply=false only: removal deadlines stay on Date.now).
  *   onProgress     optional (event) => void: { type: "repo" | "worktree" | "result", ... } as the sweep goes (CLI progress).
  * Returns { repoRoot, apply, defaultBranch, refs, results }. Branch refs are never deleted.
  */
@@ -1629,6 +1630,7 @@ export function sweepMergedWorktrees(
     refreshHoldCwds = null,
     heartbeat = null,
     stepTimeoutMs = SWEEP_STEP_TIMEOUT_MS,
+    clock = Date.now,
     onProgress = null,
   } = {},
 ) {
@@ -1657,11 +1659,11 @@ export function sweepMergedWorktrees(
     results.push(r);
     // idea-1059: every worktree gets a bounded budget. Its git calls run with the time left (defaultGit timeoutMs) and the
     // no-follow walks stop at the deadline; past it the worktree is kept ("step-timeout"), never half-judged as merged.
-    const started = Date.now();
+    const started = clock();
     const step = { deadline: Number.isFinite(stepTimeoutMs) && stepTimeoutMs > 0 ? started + stepTimeoutMs : Infinity, timedOut: false };
-    const sgit = stepGit(git, step);
+    const sgit = stepGit(git, step, clock);
     say({ type: "worktree", index: i + 1, total: todo.length, path: wt.path, branch: r.branch });
-    const done = () => say({ type: "result", index: i + 1, total: todo.length, path: wt.path, branch: r.branch, action: r.action, reason: r.reason ?? null, ms: Date.now() - started });
+    const done = () => say({ type: "result", index: i + 1, total: todo.length, path: wt.path, branch: r.branch, action: r.action, reason: r.reason ?? null, ms: clock() - started });
     const keep = (reason) => Object.assign(r, { action: "kept", reason: step.timedOut ? "step-timeout" : reason });
     judge();
     done();
