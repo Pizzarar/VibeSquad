@@ -924,6 +924,11 @@ async function cfgModelRun(provider, wantModel, options, cur = 'cur') {
   const set = spawnImpl.last.written.find((m) => m.method === 'session/set_config_option');
   return { set: set?.params?.value, tl: runner.timeline(id) };
 }
+test('codex without a requested model keeps the session default even when the old UI default is offered', async () => {
+  const r = await cfgModelRun('codex', undefined, ['gpt-5.4', 'gpt-6.2-sol'], 'gpt-6.2-sol');
+  assert.equal(r.set, undefined);
+  assert.equal(r.tl.find((e) => e.type === 'session').model, 'gpt-6.2-sol');
+});
 test('codex fallback: no catalog id advertised -> the session current model (when advertised), else the first advertised; log names the provider', async () => {
   // flash-gone r1 (Review-Opus rn-191d29dea869 finding 1): the session's own working default beats advertised[0]
   const r = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2', 'cur']);
