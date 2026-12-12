@@ -185,6 +185,9 @@ describe("release overlay + build stage", () => {
     return r;
   }
   const HEAD = "abc1234def5678abc1234def5678abc1234def56";
+  // A set-but-empty updater password means "no password" and the credential store is never read (server/secrets.mjs UPDATER_KEY_PASSWORD,
+  // emptyEnvWins). With a bare env:{} on win32 the build reads the real Credential Manager, which is host state (unreadable over ssh).
+  const HERMETIC_ENV = { TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" };
   function run(argv, { failCheck = false } = {}) {
     const calls = [];
     const exec = (cmd, args) => {
@@ -194,7 +197,7 @@ describe("release overlay + build stage", () => {
       if (args.some((a) => String(a).endsWith("sign-windows.mjs")) && failCheck) throw new Error("check failed");
       return "";
     };
-    const r = () => runRelease(["build", "--commit", HEAD, ...argv], { rootDir: buildRoot(), exec, env: {}, log: () => {} });
+    const r = () => runRelease(["build", "--commit", HEAD, ...argv], { rootDir: buildRoot(), exec, env: HERMETIC_ENV, log: () => {} });
     return { calls, r };
   }
 
