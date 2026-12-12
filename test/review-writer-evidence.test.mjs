@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import path, { join } from "node:path";
 import test from "node:test";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
@@ -15,6 +15,7 @@ import {
   resolveWriterFamilies,
   reviewRangeBaseOf,
   runActivityFromLog,
+  pathOutsideCwd,
   READ_ONLY_PROGRAMS,
   shellMayWrite,
   toolCallMayWrite,
@@ -556,6 +557,91 @@ test("rn-8226a3cc77fe M1: only /dev/null|stdout|stderr are safe redirect targets
   }
 });
 
+test("idea-2385: win32 paths are normalized before the scratch check; forms that cannot be placed fail closed", () => {
+  const w = path.win32;
+  const cwd = "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x";
+  const outside = (t, c = cwd) => pathOutsideCwd(t, c, w);
+  // Scratch dirs (a .cache junction may point into the worktree): never "outside", whatever the separators, drive or case.
+  for (const t of [
+    "C:\\Users\\u\\.cache\\sb-1\\probe.mjs",
+    "c:\\users\\u\\.CACHE\\sb-1\\probe.mjs",
+    "C:/Users/u/.cache/sb-1/probe.mjs",
+    "C:\\Users/u\\.cache/sb-1\\probe.mjs",
+    "C:\\Users\\u\\.cache",
+    "D:\\.cache\\x\\a.ts",
+    "C:\\Users\\u\\AppData\\Local\\Temp\\x\\f.js",
+    "C:\\Windows\\Temp\\x\\f.js",
+    "C:\\tmp\\x\\f.js",
+    "/tmp/x/f.js", // POSIX form: C:\tmp\x\f.js on Windows
+    "/home/u/.cache/sb-1/probe.mjs",
+    "..\\..\\..\\..\\.cache\\sb-1\\a.ts",
+    "../../../../.cache/sb-1/a.ts",
+  ]) {
+    assert.equal(outside(t), false, t);
+  }
+  // Inside the cwd (any spelling path.win32 can place): not outside.
+  for (const t of [`${cwd}\\src\\a.ts`, "C:/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/src/a.ts", "c:\\USERS\\U\\.vibesquad\\worktrees\\vibesquad\\UNIT-X\\a.ts", "src\\a.ts"]) {
+    assert.equal(outside(t), false, t);
+  }
+  // Fail closed: spellings that may alias the cwd are never judged outside.
+  for (const t of [
+    "\\\\?\\C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "\\\\.\\C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "\\\\localhost\\C$\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "//localhost/C$/Users/u/x.ts",
+    "C:\\Users\\u\\.vibesq~1\\worktr~1\\VibeSquad\\unit-x\\a.ts",
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x.\\a.ts",
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x \\a.ts",
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x::$INDEX_ALLOCATION\\a.ts",
+  ]) {
+    assert.equal(outside(t), false, t);
+  }
+  assert.equal(outside(`${cwd}\\a.ts`, "\\\\?\\C:\\w\\unit-x"), false); // an unplaceable cwd: cannot tell
+  // Still provably outside: another worktree, the agy brain dir, a .cachex lookalike, another drive.
+  for (const t of [
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-y\\a.ts",
+    "..\\unit-y\\a.ts",
+    "../unit-y/a.ts",
+    "C:/Users/u/.gemini/antigravity-cli/brain/x/scratch/probe.gd",
+    "C:\\Users\\u\\.cachex\\a",
+    "C:\\Users\\u\\tmp\\x.md",
+    "D:\\other\\a.ts",
+  ]) {
+    assert.equal(outside(t), true, t);
+  }
+  // rn-dd18749cdafb M1: Git Bash / Cygwin / WSL drive paths are C:\... to their writer (path.win32 alone reads C:\c\...).
+  for (const t of [
+    "/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts",
+    "/C/Users/U/.vibesquad/worktrees/vibesquad/UNIT-X/a.ts",
+    "/cygdrive/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts",
+    "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts",
+    "/MNT/C/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/src/a.ts",
+    "\\c\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "/c/Users/u\\.vibesquad/worktrees\\VibeSquad/unit-x/a.ts",
+    "/c/Users/u/.cache/sb-1/a.ts", // scratch under the mapped drive
+    "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x~1/a.ts", // unplaceable under the mapped drive
+    // Any other rooted path without a drive: a native tool, Git Bash and WSL each place it elsewhere -> fail closed.
+    "/home/u/x.ts",
+    "\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "/mnt",
+    "/cygdrive",
+  ]) {
+    assert.equal(outside(t), false, t);
+  }
+  for (const t of ["/c/Windows/x", "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-y/a.ts", "/cygdrive/d/x/a.ts", "/d/x/a.ts"]) {
+    assert.equal(outside(t), true, t);
+  }
+  // A cwd rooted without a drive shares the target's root: judged as-is (both are on the current drive).
+  assert.equal(outside("/home/u/.gemini/brain/x.gd", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), true);
+  assert.equal(outside("/home/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), false);
+  // POSIX rules unchanged on a POSIX host.
+  const pc = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
+  assert.equal(pathOutsideCwd("/home/u/.cache/sb-1/a.ts", pc, path.posix), false);
+  assert.equal(pathOutsideCwd("/tmp/x/f.js", pc, path.posix), false);
+  assert.equal(pathOutsideCwd("/home/u/.gemini/brain/x.gd", pc, path.posix), true);
+  assert.equal(pathOutsideCwd("/home/u/.cachex/a", pc, path.posix), true);
+});
+
 test("rn-8226a3cc77fe L1: `>&` is an fd dup only before a plain fd number (`>&1-2` writes a file named 1-2)", () => {
   for (const cmd of ["echo dash_evil >&1-2", "echo x >&1x", "echo x >&-1", "echo x >&12-3", "echo x 2>&1-a"]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
@@ -1056,7 +1142,8 @@ test(
     write("rn-gemini1", [
       { ts: T0, type: "created", cwd: repo },
       { ts: T0 + MIN, type: "tool", phase: "call", kind: "execute", name: "git log", command: "git log --oneline" },
-      { ts: T0 + 2 * MIN, type: "tool", phase: "call", kind: "edit", name: "File /home/u/.gemini/antigravity-cli/brain/x/scratch/p.gd" },
+      // The host's own spelling (C:\home\u\... on win32: a driveless /home/... beside a C:\ cwd fails closed, rn-dd18749cdafb M1).
+      { ts: T0 + 2 * MIN, type: "tool", phase: "call", kind: "edit", name: `File ${path.resolve("/home/u/.gemini/antigravity-cli/brain/x/scratch/p.gd")}` },
       { ts: T0 + 3 * MIN, type: "turn_done" },
     ]);
     write("rn-claude1", [

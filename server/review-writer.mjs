@@ -456,23 +456,83 @@ const ACP_COMMAND_MAX_CHARS = 512;
 const CLAUDE_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 const SCRATCH_PATH_RE = /^\/(?:tmp|var\/tmp|dev\/shm)(?:\/|$)|\/\.cache(?:\/|$)/;
+// idea-2385: the win32 form of SCRATCH_PATH_RE, tested after win32ScratchForm (separators to "/", drive letter dropped), and
+// case-insensitive (NTFS): /tmp on any drive (a POSIX-style "/tmp/x" resolves to C:\tmp\x), any .cache dir, and the Windows
+// temp dirs (%TEMP% = <home>\AppData\Local\Temp, C:\Windows\Temp).
+const WIN32_SCRATCH_PATH_RE = /^\/(?:tmp|var\/tmp|dev\/shm|windows\/temp)(?:\/|$)|\/\.cache(?:\/|$)|\/appdata\/local\/temp(?:\/|$)/i;
+
+/** A resolved win32 path in the form WIN32_SCRATCH_PATH_RE reads ("C:\\Users\\u\\.cache" -> "/Users/u/.cache"). */
+function win32ScratchForm(abs) {
+  return abs.replace(/^[A-Za-z]:/, "").replace(/\\/g, "/");
+}
+
+/**
+ * idea-2385 (fail closed): win32 spellings path.win32.relative cannot place, because they may name the cwd (or a scratch
+ * dir) under another spelling: UNC and device-namespace paths (\\?\C:\..., \\.\..., \\localhost\C$\...), 8.3 short names
+ * (WORKTR~1), a component Windows trims (trailing dot or space), and a ":" past the drive (alternate data streams,
+ * dir::$INDEX_ALLOCATION). Such a target may be a branch edit.
+ */
+function win32Unclassifiable(abs) {
+  if (/^[\\/]{2}/.test(abs)) return true;
+  const rest = win32ScratchForm(abs);
+  if (rest.includes(":") || /~\d/.test(rest)) return true;
+  return rest.split("/").some((seg) => /[. ]$/.test(seg));
+}
+
+/** win32: `abs` (a path.win32.resolve result) is outside `cwd`, judged on its own spelling (scratch + fail-closed rules). */
+function win32JudgeOutside(abs, cwd, p) {
+  // idea-2385: path.win32.resolve output is backslashed with a drive (C:\Users\u\.cache\x, maybe a junction into the
+  // worktree), which the POSIX regex never matched: normalize first, and fail closed on forms that cannot be placed.
+  // A cwd spelled with ~1 (8.3) stays fail-closed for every target: its long spelling would otherwise read as outside.
+  if (win32Unclassifiable(abs) || win32Unclassifiable(cwd)) return false;
+  if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(abs))) return false;
+  const rel = p.relative(cwd, abs);
+  return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
+}
+
+/**
+ * rn-dd18749cdafb M1: a Git Bash / Cygwin / WSL drive path (/c/x, /cygdrive/c/x, /mnt/c/x, any case or separator) is
+ * C:\x to the shell that wrote it, while path.win32.resolve reads it as <cwd drive>:\c\x.
+ */
+const WIN32_POSIX_DRIVE_RE = /^[\\/](?:(?:cygdrive|mnt)[\\/])?([A-Za-z])(?:[\\/]|$)/i;
+
+/**
+ * win32 rules. A target rooted without a drive (/x, \x) names a different place per writer (native tool: <cwd drive>:\x,
+ * Git Bash: <Git root>\x, WSL: the distro's /x), so it is judged outside only when every reading is: a drive path
+ * (/c/..., /cygdrive/c/..., /mnt/c/...) is judged as C:\... and as its native reading; any other rooted form fails closed.
+ * When the cwd itself has no drive (rooted on the current drive) both share that root and are judged as-is.
+ */
+function win32PathOutsideCwd(t, c, p) {
+  const cwd = p.resolve(c);
+  if (/^[\\/](?![\\/])/.test(t) && /^[A-Za-z]:/.test(c)) {
+    const m = WIN32_POSIX_DRIVE_RE.exec(t);
+    if (!m) return false;
+    const mapped = `${m[1].toUpperCase()}:\\${t.slice(m[0].length)}`;
+    return win32JudgeOutside(p.resolve(cwd, mapped), cwd, p) && win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+  }
+  return win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+}
 
 /**
  * True when a file tool's target is provably outside the run's cwd (its worktree): the provider's own brain dir is never a
  * branch edit. Only an absolute path, or a relative one that climbs out with "../", is judged; anything else (no cwd, no
- * path, a path inside, a scratch path under /tmp or a .cache dir) is not "outside".
+ * path, a path inside, a scratch path under /tmp or a .cache dir, a win32 form win32Unclassifiable flags, a win32 rooted
+ * path some writer would place inside) is not "outside".
+ * `pathApi` is node:path by default; tests pass path.win32 / path.posix to check either platform's rules on any host.
  */
-function pathOutsideCwd(target, cwd) {
+export function pathOutsideCwd(target, cwd, pathApi = path) {
+  const p = pathApi;
   const t = clean(target);
   const c = clean(cwd);
-  if (!t || !c || !path.isAbsolute(c)) return false;
-  if (!path.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
-  const abs = path.resolve(c, t);
+  if (!t || !c || !p.isAbsolute(c)) return false;
+  if (!p.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
   // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
   // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
+  if (p.sep === "\\") return win32PathOutsideCwd(t, c, p);
+  const abs = p.resolve(c, t);
   if (SCRATCH_PATH_RE.test(abs)) return false;
-  const rel = path.relative(path.resolve(c), abs);
-  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  const rel = p.relative(p.resolve(c), abs);
+  return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
 }
 
 /**
