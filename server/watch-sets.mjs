@@ -3,7 +3,8 @@
 // once per item that stalls (the set stays armed for the rest). A lead stops polling with `vs wait` loops and heartbeats.
 //
 // Registry: <home>/watches.json `{version, sets:[{id, owner, team, lane, createdAt, stallMin, items:[{kind, ref, state, since,
-// report?}], firedAt?, cancelledAt?, pings:[]}]}`. Every write is a locked read-modify-write (the `vs watch` verb writes from
+// report?, request?, requestAt?}], firedAt?, cancelledAt?, pings:[]}]}` (request/requestAt: a no-ref restart item's arm-time
+// restart request, idea-2430). Every write is a locked read-modify-write (the `vs watch` verb writes from
 // another process) and atomic; the server reloads it on start and on every change.
 // Inputs: runner events (onRunnerEvent, from RunnerBackend.subscribeEvents), team-log `done` / `blocker` entries (onLogEntry,
 // from the plugin's scanLogs), the suite result + lock files in testLockDir() (cli/fifo-queue.mjs; during the idea-1644 cutover also
@@ -164,8 +165,44 @@ function normalizeItem(raw) {
 // Registry API (W2's `vs watch` verb and MCP `watch` call these; auth is W2's job, W1 trusts its caller)
 // ---------------------------------------------------------------------------
 
-/** Validate and build a new set (shared by addWatch / addWatchAsync). */
-function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, escalateMin } = {}, now) {
+const OPEN_REQUEST_STATES = new Set(["queued", "requested", "draining", "ready", "firing"]);
+const needsRestartBinding = (items) => Array.isArray(items) && items.some((r) => String(r?.kind ?? "").trim().toLowerCase() === "restart" && !String(r?.ref ?? "").trim());
+
+/**
+ * idea-2430 / idea-2437: the open restart request (restart-request.json `current`, not done/aborted) at arm time, as
+ * `{id, at}` (`at` = when it was first requested: createdAt). A no-ref restart item binds to it, so only that request's
+ * restart (or one started after it was requested) can finish the item. null when none is open or the file is unreadable.
+ */
+function openRestartRequest(raw) {
+  let doc = null;
+  try {
+    doc = JSON.parse(String(raw).replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+  const cur = doc && typeof doc === "object" ? doc.current : null;
+  if (!cur || typeof cur !== "object" || typeof cur.id !== "string" || !OPEN_REQUEST_STATES.has(cur.state)) return null;
+  const at = timeOf(cur.createdAt) || timeOf(cur.requestedAt) || timeOf(cur.windowAt);
+  return { id: cur.id, at: Number.isFinite(at) && at ? iso(at) : null };
+}
+const restartRequestPath = (home) => path.join(vsHome(home), "restart-request.json");
+function readOpenRestartRequest(home) {
+  try {
+    return openRestartRequest(fs.readFileSync(restartRequestPath(home), "utf8"));
+  } catch {
+    return null;
+  }
+}
+async function readOpenRestartRequestAsync(home) {
+  try {
+    return openRestartRequest(await fs.promises.readFile(restartRequestPath(home), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** Validate and build a new set (shared by addWatch / addWatchAsync). `openRequest` (idea-2430): the restart request a no-ref restart item binds to. */
+function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, escalateMin } = {}, now, openRequest = null) {
   const who = String(owner ?? "").trim();
   if (!who) throw new Error("addWatch: owner is required");
   if (!Array.isArray(items) || !items.length) throw new Error("addWatch: at least one item is required");
@@ -181,7 +218,8 @@ function newWatchSet({ owner, team, lane, items, stallMin = DEFAULT_STALL_MIN, e
     const k = `${it.kind}:${it.ref}`;
     if (seen.has(k)) continue;
     seen.add(k);
-    norm.push({ ...it, state: "waiting", phase: "pending", since: at, phaseSince: at });
+    const bind = it.kind === "restart" && !it.ref && openRequest ? { request: openRequest.id, ...(openRequest.at ? { requestAt: openRequest.at } : {}) } : {};
+    norm.push({ ...it, ...bind, state: "waiting", phase: "pending", since: at, phaseSince: at });
   }
   return { id: `w-${randomBytes(4).toString("hex")}`, owner: who, team: String(team ?? "").trim(), lane: String(lane ?? "").trim(), createdAt: at, stallMin: sm, ...(em !== undefined ? { escalateMin: em } : {}), items: norm, pings: [] };
 }
@@ -192,14 +230,14 @@ const pushSet = (set) => (doc) => {
 
 /** Register a watch set (sync; CLI / tests). `opts.home` / `opts.now` are for tests. Returns `{id}`. */
 export function addWatch(spec, { home, now = Date.now() } = {}) {
-  const set = newWatchSet(spec, now);
+  const set = newWatchSet(spec, now, needsRestartBinding(spec?.items) ? readOpenRestartRequest(home) : null);
   mutateDoc(watchesPath({ home }), pushSet(set), now);
   return { id: set.id };
 }
 
 /** addWatch for the server process (MCP `watch`): never blocks the event loop on the lock. Resolves to `{id}`. */
 export async function addWatchAsync(spec, { home, now = Date.now() } = {}) {
-  const set = newWatchSet(spec, now);
+  const set = newWatchSet(spec, now, needsRestartBinding(spec?.items) ? await readOpenRestartRequestAsync(home) : null);
   await mutateDocAsync(watchesPath({ home }), pushSet(set), now);
   return { id: set.id };
 }
@@ -438,24 +476,68 @@ export function classifyItem(item, set, ctx) {
 
   // restart
   const ref = item.ref;
-  const cands = (ctx.restarts ?? []).filter(({ name, rec }) =>
-    ref ? name === ref || name === `restart-${ref}.json` || name.includes(ref) : !rec.dryRun && timeOf(rec.finishedAt ?? rec.startedAt) >= created,
-  );
+  const bound = !ref && typeof item.request === "string" && item.request ? item.request : "";
+  const cands = bound
+    ? boundRestartCands(item, created, ctx)
+    : (ctx.restarts ?? []).filter(({ name, rec }) =>
+        ref ? name === ref || name === `restart-${ref}.json` || name.includes(ref) : !rec.dryRun && timeOf(rec.finishedAt ?? rec.startedAt) >= created,
+      );
   const last = cands.at(-1)?.rec;
   if (last) {
     const stale = notUpdatedFor(last, ctx.restartRequests);
+    // idea-2430: a bound item names its request and when the restart finished, so a ping delivered late (the owner was
+    // busy) or from an older set can be told apart from the restart just requested.
+    const fin = timeOf(last.finishedAt ?? last.startedAt);
+    const which = bound ? ` (${bound}${Number.isFinite(fin) ? `, finished ${iso(fin).slice(11, 19)}Z` : ""})` : "";
     if (last.ok === true) {
       const cut = Array.isArray(last.cutAgents) ? last.cutAgents.length : 0;
       const resumed = Array.isArray(last.resumedAgents) ? last.resumedAgents.length : 0;
-      return { phase: "finished", state: "done", report: `restart ok: cut ${cut}, resumed ${resumed}${last.newHash ? `, now ${String(last.newHash).slice(0, 12)}` : ""}${stale}` };
+      return { phase: "finished", state: "done", report: `restart ok: cut ${cut}, resumed ${resumed}${last.newHash ? `, now ${String(last.newHash).slice(0, 12)}` : ""}${which}${stale}` };
     }
     const errs = (Array.isArray(last.errors) ? last.errors : []).map((e) => (typeof e === "string" ? e : e?.message ?? e?.step ?? JSON.stringify(e)));
-    return { phase: "finished", state: "stalled", reason: "restart-failed", report: `restart failed${errs.length ? `: ${errs.join("; ")}` : ""}${stale}` };
+    return { phase: "finished", state: "stalled", reason: "restart-failed", report: `restart failed${errs.length ? `: ${errs.join("; ")}` : ""}${which}${stale}` };
+  }
+  // idea-2430: the bound request was aborted before it restarted anything: say so now instead of waiting out the stall
+  // clock. The item stays open: a later restart (a new request, started after the bound one was requested) still finishes it.
+  const boundReq = bound ? (ctx.restartRequests ?? []).find((r) => r?.id === bound) : null;
+  if (boundReq?.state === "aborted") {
+    const why = typeof boundReq.abortReason === "string" && boundReq.abortReason ? `: ${oneLine(boundReq.abortReason).slice(0, 200)}` : "";
+    return { phase: "aborted", state: "stalled", reason: "request-aborted", report: `restart request ${bound} aborted${why}` };
   }
   // idea-996: a restart request queued for a future window cannot have restarted yet: the stall clock starts at the
   // window (and, once the window opened and the drain runs, at its deadline), not when the watch was armed.
-  const ps = Math.max(since("waiting", created), restartClockStart(ref, ctx.restartRequests));
+  // A bound item (idea-2430) follows its own request.
+  const ps = Math.max(since("waiting", created), restartClockStart(ref || bound, ctx.restartRequests));
   return t - ps > stallMs ? { phase: "waiting", state: "stalled", reason: "no-result" } : { phase: "waiting", state: "waiting" };
+}
+
+/** Same slack restart-request.mjs uses to match a fired request's restart record (RESULT_SLACK_MS). */
+const REQUEST_RESULT_SLACK_MS = 60_000;
+
+/**
+ * idea-2430 / idea-2437: restart records that can finish a no-ref restart item bound at arm time to request `item.request`.
+ * - The request is done and recorded its result file: exactly that record. Aborted after firing (deferred, failed,
+ *   build-stamp mismatch): its record or any later restart, the latest wins (a good restart after the failed one ends the watch).
+ * - The request fired: records started no earlier than its firedAt minus restart-request.mjs's slack. The arm-time floor
+ *   does not apply: a restart that finished between arming and the server marking the request done is still ours.
+ * - Not fired yet, or the request is gone from the file (history pruned, mid-write): records started after it was
+ *   requested AND finished after the watch was armed (the old rule plus the request floor). A record of the previous
+ *   request (started before this one was requested) never matches.
+ */
+function boundRestartCands(item, created, ctx) {
+  const recs = (ctx.restarts ?? []).filter(({ rec }) => rec && !rec.dryRun);
+  const req = (ctx.restartRequests ?? []).find((r) => r?.id === item.request) ?? null;
+  const fired = timeOf(req?.firedAt);
+  if (Number.isFinite(fired)) {
+    const file = typeof req.result?.file === "string" && req.result.file ? path.basename(req.result.file) : "";
+    const own = file ? recs.find(({ name }) => name === file) : null;
+    if (own && req.state === "done") return [own];
+    const floor = own ? timeOf(own.rec.startedAt) : fired - REQUEST_RESULT_SLACK_MS;
+    const after = recs.filter(({ rec }) => timeOf(rec.startedAt) >= floor);
+    return own && !after.includes(own) ? [own, ...after] : after;
+  }
+  const reqAt = Math.max(timeOf(item.requestAt) || 0, timeOf(req?.createdAt) || 0);
+  return recs.filter(({ rec }) => timeOf(rec.startedAt) >= reqAt && timeOf(rec.finishedAt ?? rec.startedAt) >= created);
 }
 
 /** idea-996: earliest moment an open restart request (the ref's id, else any open one) could have produced a restart record; 0 when none. */
