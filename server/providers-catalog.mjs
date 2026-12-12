@@ -3,7 +3,7 @@
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
 // Probing: `<cli> --version` on the resolved executable, no shell, cached with a TTL. No background timers.
 import { activeQuotaAlerts } from "./quota-alert.mjs";
-import { readCredits, readLimits } from "./limits-read.mjs";
+import { readCredits, readGoUsageState, readLimits } from "./limits-read.mjs";
 import { DEFAULT_CREDIT_THRESHOLD_USD, isProviderDeliberatelyCapped, readLiveCreditCaps } from "./credit-guard.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL } from "./exp6-arm.mjs";
 import { execFile, execFileSync } from "node:child_process";
@@ -14,7 +14,8 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, customProviders } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, customProviders, poolOfRun } from "./provider-registry.mjs";
+import { OPENCODE_GO_POOL, OPENCODE_GO_PREFIX } from "./model-ids.mjs";
 import { capKin, isProviderDisabled, normalizeProviderFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -4184,6 +4185,37 @@ function providerRowId(raw, ids) {
   return capKin(fam).find((k) => ids.has(k)) ?? null; // deepseek credits / caps join the opencode row (capKin)
 }
 
+/**
+ * usa-93: billing sub-accounts of a registry row, keyed by the model's route prefix, never the model name: an
+ * `opencode-go/claude-…` run is billed under OpenCode Go (its review family stays claude). Qwen / Llama follow the same
+ * rule (whichever account served them). `pool` = the G1 cap / pool key (poolOfRun); a pool cap caps only its own sub-row.
+ * `credit` = the prepaid credit provider shown on the sub-row; `limitProvider` = the limits.jsonl provider of its windows;
+ * `rowCap` = the row's own cap key (opencode / deepseek) is this sub-account's cap.
+ */
+export const PROVIDER_SUB_ACCOUNTS = Object.freeze({
+  opencode: Object.freeze([
+    Object.freeze({ id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", credit: "deepseek", rowCap: true }),
+    Object.freeze({ id: OPENCODE_GO_POOL, prefix: OPENCODE_GO_PREFIX, label: "OpenCode Go", billing: "plan", pool: OPENCODE_GO_POOL, limitProvider: OPENCODE_GO_POOL }),
+  ]),
+});
+
+/** The sub-account a run on registry row `rowId` is billed to (G1 poolOfRun first, then the model's route prefix), or null. */
+export function subAccountOfRun(rowId, provider, model) {
+  const subs = PROVIDER_SUB_ACCOUNTS[rowId];
+  if (!subs) return null;
+  const m = String(model ?? "").trim().toLowerCase();
+  if (!m) return null;
+  const pool = poolOfRun(normalizeProviderFamily(provider), m);
+  return subs.find((s) => s.pool && s.pool === pool) ?? subs.find((s) => m.startsWith(s.prefix)) ?? null;
+}
+
+/** usa-93: the sub-account (of any row) whose limit windows are recorded under limits.jsonl provider `raw`. */
+function subAccountOfLimit(raw) {
+  const p = String(raw ?? "").trim().toLowerCase();
+  for (const [rowId, subs] of Object.entries(PROVIDER_SUB_ACCOUNTS)) for (const s of subs) if (s.limitProvider && s.limitProvider === p) return { rowId, sub: s };
+  return null;
+}
+
 /** Reviewer family word ("gemini-review", "claude-review", "dsp-review", "codex-review") -> provider id. */
 function reviewerFamilyProvider(reviewerFamily, ids) {
   const fam = String(reviewerFamily ?? "").replace(/-review$/, "");
@@ -4278,6 +4310,42 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
 }
 
 /**
+ * usa-93: a row's billing sub-accounts. Each has its own status chip (a Go cap or a Go `rate-limited` meter never caps the
+ * DeepSeek API sub-row, and the reverse), its own limits / credits and its own spend:
+ *   { id, prefix, label, billing: api|plan, status: ok|capped|no data, statusDetail, limits[], credits[],
+ *     limitStatus (Go poll outcome: ok|rate-limited|no-key|not-found|bad-shape|http-error|timeout|error, null = never polled),
+ *     limitCheckedAt, agents: { live, byRole }, spendTodayUsd, spend7dUsd, spendUsd, spendByDay }.
+ * `rate-limited` from the Go endpoint only shows the chip as capped here; the cap file stays @mod G1's job.
+ */
+function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage, now }) {
+  return PROVIDER_SUB_ACCOUNTS[id].map((s) => {
+    const acc = subAcc.get(`${id}|${s.id}`) ?? { today: 0, week: 0, total: 0, byDay: new Map(), live: 0, byRole: {} };
+    const limits = r.limits.filter((l) => l.pool === s.id);
+    const credits = s.credit ? r.credits.filter((c) => String(c.provider).toLowerCase() === s.credit) : [];
+    const poll = s.pool === OPENCODE_GO_POOL ? goUsage : null;
+    const cap = s.pool ? subCaps.find((c) => c.id === s.pool) : null;
+    const liveRateLimit = poll?.status === "rate-limited"
+      ? (poll.rateLimited ?? []).find((w) => { const t = Date.parse(w.resetsAt ?? ""); return !Number.isFinite(t) || t > now; }) ?? null
+      : null;
+    const full = limits.find((l) => l.usedPct >= 100);
+    const credit = credits.find((c) => c.capped && Number.isFinite(c.balance));
+    let status = "ok", statusDetail = "";
+    if (cap) { status = "capped"; statusDetail = cap.reason; }
+    else if (s.rowCap && rowCapped) { status = "capped"; statusDetail = credit ? `credit ${credit.balance < 0 ? "−" : ""}$${Math.abs(credit.balance).toFixed(2)}` : "capped"; }
+    else if (liveRateLimit) { status = "capped"; statusDetail = `rate-limited (${liveRateLimit.window})`; }
+    else if (full) { status = "capped"; statusDetail = `${full.window} window at ${full.usedPct}%`; }
+    else if (!limits.length && !credits.some((c) => c.status !== "no-key")) status = "no data";
+    return {
+      id: s.id, prefix: s.prefix, label: s.label, billing: s.billing, status, statusDetail, limits, credits,
+      limitStatus: poll?.status ?? null, limitCheckedAt: poll?.checkedAt ?? null,
+      agents: { live: acc.live, byRole: acc.byRole },
+      spendTodayUsd: round4(acc.today), spend7dUsd: round4(acc.week), spendUsd: round4(acc.total),
+      spendByDay: dayList.map((day) => ({ day, costUsd: round4(acc.byDay.get(day) ?? 0) })),
+    };
+  });
+}
+
+/**
  * One row per registry provider (PROVIDER_IDS + customProviders()). Built from the passes getUsage already ran (agents, rows,
  * providerFamilies, merged, readyTime) plus the small limits/credits/caps reads, so it adds no log scan.
  * Row: { id, label, family, custom, status: ok|capped|off|stale|not installed, statusDetail, limits[], credits[],
@@ -4287,7 +4355,7 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
  * Failovers count runs created in the last 7 days whose vs.route says why=failover|soft (in = landed here, out = the role's
  * default provider was skipped) or all-capped (ran here though capped).
  */
-function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until }) {
+function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until, goUsage = null }) {
   const customs = customProviders();
   const defs = [
     ...PROVIDER_IDS.map((id) => ({ id, label: REGISTRY_PROVIDERS[id].label || id, family: REGISTRY_PROVIDERS[id].family ?? id, custom: false })),
@@ -4317,14 +4385,27 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     given: 0, received: 0, fin: 0, fout: 0, allCapped: 0, byDay: new Map(),
   }]));
   const at = (raw) => by.get(providerRowId(raw, ids));
-  for (const l of limits) { const r = at(l.provider); if (r) r.limits.push({ provider: l.provider, pool: String(l.provider).includes("/") ? String(l.provider).split("/").slice(1).join("/") : undefined, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, burnPctPerHour: l.burnPctPerHour, etaToCap: l.etaToCap, checkedAt: l.checkedAt }); }
+  // usa-93: per-row sub-account accumulators (spend / live agents by route prefix); a sub-account's limit rows (opencode-go)
+  // join its parent row as a pool limit, so they never set the parent's status.
+  const subAcc = new Map();
+  const subOf = (rowId, provider, model) => {
+    const s = subAccountOfRun(rowId, provider, model);
+    return s ? getOrSet(subAcc, `${rowId}|${s.id}`, () => ({ today: 0, week: 0, total: 0, byDay: new Map(), live: 0, byRole: {} })) : null;
+  };
+  for (const l of limits) { const sa = subAccountOfLimit(l.provider); const r = sa ? by.get(sa.rowId) : at(l.provider); if (r) r.limits.push({ provider: l.provider, pool: sa ? sa.sub.id : String(l.provider).includes("/") ? String(l.provider).split("/").slice(1).join("/") : undefined, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, burnPctPerHour: l.burnPctPerHour, etaToCap: l.etaToCap, checkedAt: l.checkedAt }); }
   for (const c of credits) { const r = at(c.provider); if (r) r.credits.push(c); }
   for (const w of rows) {
     const r = at(w.provider);
     if (!r) continue;
-    r.total += w.costUsd;
-    if (w.day === today) r.today += w.costUsd;
-    if (w.day >= weekAgo && w.day <= today) { r.week += w.costUsd; r.byDay.set(w.day, (r.byDay.get(w.day) ?? 0) + w.costUsd); }
+    const sub = subOf(r.id, w.provider, w.model);
+    // usa-93 (lead 12-12): a flat-plan account's API-equivalent $ (OpenCode Go) is not real spend, so it stays off the
+    // parent row's today / 7d $ and only shows on its own sub-row as "~$X API-equivalent · plan".
+    const planOnly = sub && subAccountOfRun(r.id, w.provider, w.model)?.billing === "plan";
+    for (const t of sub ? (planOnly ? [sub] : [r, sub]) : [r]) {
+      t.total += w.costUsd;
+      if (w.day === today) t.today += w.costUsd;
+      if (w.day >= weekAgo && w.day <= today) { t.week += w.costUsd; t.byDay.set(w.day, (t.byDay.get(w.day) ?? 0) + w.costUsd); }
+    }
   }
   // usa-83 r1: last PROVIDER_ROW_WINDOW_DAYS days oldest first (zero days kept so the sparkline has a fixed width)
   const dayList = Array.from({ length: PROVIDER_ROW_WINDOW_DAYS }, (_, i) => dayOf(now - (PROVIDER_ROW_WINDOW_DAYS - 1 - i) * 86400_000));
@@ -4333,7 +4414,11 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     agentById.set(a.agentId, a);
     const r = at(a.provider);
     if (!r) continue;
-    if (!a.ended && a.lastTs !== null && now - a.lastTs < PROVIDER_ROW_LIVE_MS) { r.live += 1; r.byRole[a.role] = (r.byRole[a.role] ?? 0) + 1; }
+    if (!a.ended && a.lastTs !== null && now - a.lastTs < PROVIDER_ROW_LIVE_MS) {
+      r.live += 1; r.byRole[a.role] = (r.byRole[a.role] ?? 0) + 1;
+      const sub = subOf(r.id, a.provider, a.model);
+      if (sub) { sub.live += 1; sub.byRole[a.role] = (sub.byRole[a.role] ?? 0) + 1; }
+    }
     if (FAILOVER_WHYS.has(a.routeWhy) && a.createdAt !== null && a.createdAt >= failSince) {
       if (a.routeWhy === "all-capped") r.allCapped += 1;
       else {
@@ -4386,6 +4471,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     return {
       id, label: r.label, family: r.family, custom: r.custom, status, statusDetail,
       limits: r.limits, credits: r.credits, subCaps: subCapsOf.get(id) ?? [],
+      ...(PROVIDER_SUB_ACCOUNTS[id] ? { subAccounts: buildSubAccounts({ id, r, rowCapped: cappedIds.has(id), subCaps: subCapsOf.get(id) ?? [], subAcc, dayList, goUsage, now }) } : {}),
       agents: { live: r.live, byRole: r.byRole },
       spendTodayUsd: round4(r.today), spend7dUsd: round4(r.week), spendUsd: round4(r.total),
       spendByDay: dayList.map((day) => ({ day, costUsd: round4(r.byDay.get(day) ?? 0) })),
@@ -4931,7 +5017,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now: now() }) : {};
   const creditRows = rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c));
   const creditThresholdUsd = loadRunnerSettings(home).creditGuard.thresholdUsd;
-  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until });
+  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home) });
   const result = {
     squad, squads, autonomy,
     providers,
