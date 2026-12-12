@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { capFamilyOf, capProviderOnUpstreamExit } from "../server/backend/runner-backend.mjs";
+import { BALANCE_ERROR_RE, capFamilyOf, capProviderOnUpstreamExit, providerFaultOf } from "../server/backend/runner-backend.mjs";
 import { isProfileDisabled, isProviderOverQuota, normalizeProviderFamily, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
 import { familyOfProviderModel, lineageOfModel, poolOfRun } from "../server/provider-registry.mjs";
 import { reviewFamilyOf } from "../server/review-writer.mjs";
@@ -87,4 +87,51 @@ test("providers.disabled=[claude] blocks opencode-go/claude-*, not opencode-go/d
   assert.equal(isProfileDisabled({ provider: "opencode", model: FLASH }, opts), false);
   assert.equal(isProfileDisabled({ provider: "opencode", model: FLASH }, { disabledProviders: ["opencode-go"] }), true, "the pool itself can be disabled");
   assert.equal(normalizeProviderFamily(GO), GO);
+});
+
+// G1 r2: limit text. The quota detectors are scoped by the run's family; a Go run's limit text caps the Go pool only (workaround).
+const FREE = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
+const capsOf = (provider, model, e) => {
+  const wrote = [];
+  const out = capProviderOnUpstreamExit(capFamilyOf({ provider, model }), e, { cap: (p) => (wrote.push(p), {}), readCaps: () => ({}), log() {}, now: 1 });
+  return { out, wrote };
+};
+const errEv = (message) => ({ type: "error", message });
+
+test("r2: Free-tier / Go limit strings on an opencode-go run cap opencode-go only, never claude / opencode / deepseek", () => {
+  for (const msg of [FREE, "Go usage limit reached", "subscription_sharing_usage_limit_exceeded", "meter status: rate-limited", "HTTP 429 Too Many Requests", "OpenCode Go usage is unavailable: timeout"]) {
+    for (const e of [errEv(msg), { type: "exit", error: msg, code: 1 }]) {
+      const { out, wrote } = capsOf("opencode", FLASH, e);
+      assert.equal(out?.kind, "quota", msg);
+      assert.deepEqual(wrote, [GO], msg);
+    }
+  }
+  assert.equal(providerFaultOf(errEv(FREE), { family: GO }).families.join(), GO);
+});
+
+test("r2: the same text on a direct deepseek run, a claude-less claude detector scope, and other families does not cap claude", () => {
+  for (const [prov, model] of [["opencode", "deepseek/deepseek-v4-flash"], ["opencode", ""], ["antigravity-cli", "gemini-3.8-flash"]]) {
+    const { wrote } = capsOf(prov, model, errEv(FREE));
+    assert.deepEqual(wrote, [], `${prov}/${model}`);
+    assert.equal(providerFaultOf(errEv(FREE), { family: spawnFamily(prov, model) })?.kind ?? null, null, `${prov}/${model} reads no quota fault`);
+  }
+  // 429 / rate-limited are Go-pool words only: no cap on a direct opencode run.
+  assert.deepEqual(capsOf("opencode", "deepseek/deepseek-v4-flash", errEv("HTTP 429")).wrote, []);
+});
+
+test("r2: every existing claude case still caps claude on a claude run (and an unscoped read still sees it)", () => {
+  for (const msg of ["You've hit your limit · resets 5pm (America/New_York)", "Claude usage limit reached. Your limit will reset in 2h.", "You have reached your 5-hour limit"]) {
+    assert.equal(providerFaultOf(errEv(msg), { family: "claude" })?.families?.join(), "claude", msg);
+    assert.equal(providerFaultOf(errEv(msg))?.families?.join(), "claude", `${msg} (no family)`);
+    assert.ok(!(providerFaultOf(errEv(msg), { family: GO })?.families ?? []).includes("claude"), `${msg} on a Go run is not Claude's`);
+    assert.equal(providerFaultOf(errEv(msg), { family: "opencode" }), null, `${msg} on a direct opencode run is not Claude's`);
+  }
+});
+
+test("r2: 403 'OpenCode Go subscription required.' is a balance/entitlement fault, not a timed quota", () => {
+  const msg = "403 OpenCode Go subscription required.";
+  assert.ok(BALANCE_ERROR_RE.test(msg));
+  const f = providerFaultOf(errEv(msg), { family: GO });
+  assert.equal(f?.kind, "balance");
+  assert.deepEqual(capsOf("opencode", FLASH, errEv(msg)).wrote, [GO]);
 });
