@@ -1,0 +1,248 @@
+// @mod registry R3 (docs/PLAN_MODEL_REGISTRY_1212.md): drift check of the model registry rows against the live model lists.
+// Pure and injectable: the duty (server/hooks/agent-duties.ts) supplies the probe, the clock, the state path and the log writer.
+//
+// Kinds (one needs-you each, deduped by "<id>|<kind>" in the persisted state, so a restart never re-raises it):
+//   new         live ids with no row, ONE card per provider per run listing every id   lean: add all as watch rows
+//   new-on-sub  a live id that matches a `watch` row not yet seen listed (`listed` unset; owner 12-12 2:48 PM ET)   lean: add as trial row
+//   gone        an active/trial row whose provider's list LOADED but lacks the id   lean: mark off (alt: swap id)
+//   retiring    an active/trial row with retireDate within 14 days       lean: swap to <replacedBy>
+// A provider whose list failed to load is "unknown", never "gone". A `watch` row is never reported gone.
+// A list marked `cached` (codex models_cache.json, any age) may raise "new" but never "gone".
+// agy lists only thinking-suffixed ids (gemini-4-neon-high); a row id `<base>` is present when any `<base>-<low|medium|high|xhigh>` is
+// listed, and a suffixed live id is known when its base is, so the variants of one model never read as separate new ids.
+// A gone ACTIVE row also reads as off for routing (isDriftOff) until the owner answers (clearDriftOff) or the id returns.
+import fs from "node:fs";
+import { execFile } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import { modelRows } from "./provider-registry.mjs";
+import { validateNeedsYouFields } from "./needs-you-fields.mjs";
+
+export const DRIFT_RETIRE_WINDOW_DAYS = 14;
+export const DRIFT_WEEK_MS = 7 * 24 * 3600_000;
+export const DRIFT_RETRY_MS = 3 * 3600_000; // a run with a failed list retries after this, not after a week
+export const THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/;
+const baseOf = (id) => String(id).toLowerCase().replace(THINKING_SUFFIX_RE, "");
+const SUFFIXED = new Set(["antigravity-cli"]); // providers that list only thinking-suffixed ids
+const DAY_MS = 24 * 3600_000;
+
+export const driftStatePath = (env = process.env) =>
+  path.join(path.resolve(env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad")), "model-drift.json");
+
+const emptyState = () => ({ lastRunAt: 0, retryAfter: 0, tick: 0, lastResearchAt: 0, raised: {}, off: {} });
+
+export function readDriftState(file = driftStatePath()) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8"));
+    return { ...emptyState(), ...(j && typeof j === "object" ? j : {}), raised: { ...(j?.raised ?? {}) }, off: { ...(j?.off ?? {}) } };
+  } catch { return emptyState(); }
+}
+function writeDriftState(file, st) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(st), "utf8");
+  fs.renameSync(tmp, file);
+}
+
+/** Routing hook (R2 wires it): true while a gone ACTIVE row awaits the owner's answer. Cheap sync read. */
+export function isDriftOff(id, { file = driftStatePath() } = {}) {
+  const k = String(id ?? "").toLowerCase();
+  return Boolean(k && readDriftState(file).off[k]);
+}
+/** The owner answered (marked off / swapped): the row no longer reads as drift-off. */
+export function clearDriftOff(id, { file = driftStatePath() } = {}) {
+  const st = readDriftState(file);
+  const k = String(id ?? "").toLowerCase();
+  if (!st.off[k]) return false;
+  delete st.off[k];
+  writeDriftState(file, st);
+  return true;
+}
+
+/** A list whose absence of an id means "gone": loaded live, not a cache file. */
+const goneVisible = (l) => Boolean(l?.loaded && !l.cached);
+
+/**
+ * Pure diff. lists: { [provider]: { loaded: boolean, ids: string[] } }. Returns [{ kind, id, provider, row?, days? }].
+ */
+/** @param {{ rows?: any[], lists?: any, now?: number, windowDays?: number }} [o] */
+export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(), windowDays = DRIFT_RETIRE_WINDOW_DAYS } = {}) {
+  const out = [];
+  const known = new Map(); // lowercase id (and alsoIds) -> row
+  for (const r of rows) {
+    known.set(r.id.toLowerCase(), r);
+    for (const a of r.alsoIds ?? []) known.set(String(a).toLowerCase(), r);
+  }
+  const knownBase = new Map(); // base of a suffixed-provider row id -> row
+  for (const r of rows) if (SUFFIXED.has(r.provider)) knownBase.set(baseOf(r.id), r);
+  const seenNew = new Set();
+  for (const [provider, l] of Object.entries(lists)) {
+    if (!l?.loaded) continue;
+    const suffixed = SUFFIXED.has(provider);
+    for (const id of l.ids ?? []) {
+      const k = String(id).toLowerCase();
+      const row = known.get(k) ?? (suffixed ? known.get(baseOf(k)) ?? knownBase.get(baseOf(k)) : undefined);
+      if (!row) {
+        const nid = suffixed ? baseOf(k) : id; // variants of one unknown model collapse to its base id
+        if (!seenNew.has(`${provider}|${nid.toLowerCase()}`)) { seenNew.add(`${provider}|${nid.toLowerCase()}`); out.push({ kind: "new", id: nid, provider }); }
+      } else if (row.status === "watch" && !row.listed) out.push({ kind: "new-on-sub", id: row.id, provider, row });
+    }
+  }
+  for (const r of rows) {
+    if (r.status !== "active" && r.status !== "trial") continue;
+    const l = lists[r.provider];
+    if (goneVisible(l)) {
+      const ids = new Set((l.ids ?? []).map((x) => String(x).toLowerCase()));
+      if (SUFFIXED.has(r.provider)) for (const x of [...ids]) ids.add(baseOf(x));
+      if (!ids.has(r.id.toLowerCase())) out.push({ kind: "gone", id: r.id, provider: r.provider, row: r });
+    }
+    if (r.retireDate) {
+      const days = Math.round((Date.parse(`${r.retireDate}T00:00:00Z`) - Math.floor(now / DAY_MS) * DAY_MS) / DAY_MS);
+      if (Number.isFinite(days) && days <= windowDays) out.push({ kind: "retiring", id: r.id, provider: r.provider, row: r, days });
+    }
+  }
+  return out;
+}
+
+const LIST_POINTER = { "antigravity-cli": "`agy models`", opencode: "`opencode models`", codex: "`~/.codex/models_cache.json`" }; // where the full id list of a "+N more" card lives
+const cut = (s, n = 240) => String(s).slice(0, n);
+/** ids sharing a "vendor/" prefix print once: opencode-go/{a, b}; keeps 8 ids inside the 240-char field. */
+const groupIds = (ids) => {
+  const by = new Map();
+  for (const id of ids) { const i = id.lastIndexOf("/") + 1; (by.get(id.slice(0, i)) ?? by.set(id.slice(0, i), []).get(id.slice(0, i))).push(id.slice(i)); }
+  return [...by].map(([pre, xs]) => (pre && xs.length > 1 ? `${pre}{${xs.join(", ")}}` : xs.map((x) => pre + x).join(", "))).join("; ");
+};
+/** One card per provider lists EVERY new id (grouped by prefix); past the 240-char field the tail reads "+N more". */
+const newText = (provider, ids) => {
+  if (ids.length === 1) return `Model drift: ${provider} lists ${ids[0]}, which has no registry row.`;
+  const head = `Model drift: ${provider} lists ${ids.length} models with no registry row: `;
+  for (let n = ids.length; n > 0; n--) {
+    const t = `${head}${groupIds(ids.slice(0, n))}${n < ids.length ? ` +${ids.length - n} more` : ""}.`;
+    if (t.length <= 240) return t;
+  }
+  return `${head.slice(0, 200)}+${ids.length} more.`;
+};
+
+/** The needs-you entry (text + structured fields, every field <= 240 chars) for one change. */
+export function needsYouFor(c) {
+  let text; let decides; let lean; let alts; let kind = "answer";
+  if (c.kind === "new") {
+    text = newText(c.provider, c.ids?.length ? c.ids : [c.id]);
+    const many = (c.ids?.length ?? 1) > 1;
+    decides = `Whether the model enters the registry (watch rows never route).${many && LIST_POINTER[c.provider] ? ` Full list: ${LIST_POINTER[c.provider]}.` : ""}`;
+    lean = (c.ids?.length ?? 1) > 1 ? "add all as watch rows" : "add as watch row"; alts = ["ignore: leave them unlisted"]; kind = "yesno";
+  } else if (c.kind === "new-on-sub") {
+    text = `Model drift: ${c.id} (a watch row, not subscribed) now shows on the ${c.provider} list.`;
+    decides = "Whether the watched model becomes spawnable as a trial row now that a subscription lists it.";
+    lean = "add as trial row"; alts = ["keep watching only"]; kind = "yesno";
+  } else if (c.kind === "gone") {
+    text = `Model drift: ${c.id} (${c.row.status}) is missing from the loaded ${c.provider} list.`;
+    decides = c.row.status === "active" ? "Routing treats the row as off until you answer; this picks its fate." : "Whether the registry row stays.";
+    lean = "mark off"; alts = ["swap id <x>: the model was renamed, give me the new id"];
+  } else {
+    const to = c.row.replacedBy ? `row ${c.row.replacedBy}` : "";
+    text = `Model drift: ${c.id} retires ${c.row.retireDate} (${c.days < 0 ? `${-c.days} days ago` : `in ${c.days} days`}).`;
+    decides = "Which model the rows and rungs on it move to before it goes away.";
+    lean = `swap to ${c.row.replacedBy ?? "a current model"}`;
+    alts = [c.row.replacedBy ? `mark off now: no swap to ${to}` : "mark off now; no replacement row yet"];
+  }
+  text = cut(text);
+  const fields = validateNeedsYouFields("needs-you", text, { decides: cut(decides), do: cut(lean), alt: alts.map((a) => cut(a)), kind });
+  return { text, ...fields };
+}
+
+/**
+ * One drift run. Injected: probe() -> lists, log(entry) -> void. Raises each new (id, kind) once; persists state.
+ * Returns { raised: entry[], changes, tick }. A probe that throws raises nothing (all lists unknown).
+ * R4 extension point: state.tick counts runs, state.lastResearchAt is R4's last research spawn; shouldResearch() reads them.
+ */
+/** Dedupe entries are { at, provider }; a pre-fix entry was the bare ISO string (provider unknown, read from the rows). */
+const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
+
+/** @param {{ probe?: () => Promise<any>, log?: (e: any) => void, now?: number, file?: string, rows?: any[], weekly?: boolean }} [o] */
+export async function runDriftCheck({ probe, log, now = Date.now(), file = driftStatePath(), rows, weekly = false } = {}) {
+  const st = readDriftState(file);
+  let lists = {};
+  try { lists = (await probe()) ?? {}; } catch { lists = {}; }
+  const allRows = rows ?? modelRows();
+  const changes = diffRegistry({ rows, lists, now });
+  const live = new Set(changes.map((c) => `${c.id.toLowerCase()}|${c.kind}`));
+  for (const k of Object.keys(st.raised)) {
+    const [id, kind] = [k.slice(0, k.lastIndexOf("|")), k.slice(k.lastIndexOf("|") + 1)];
+    // a resolved condition re-arms, but only when ITS provider's own list loaded (a failed agy probe must not re-arm agy items)
+    if (live.has(k) || !(kind === "retiring" || kind === "gone" || kind === "new" || kind === "new-on-sub")) continue;
+    const prov = entryOf(st.raised[k]).provider ?? allRows.find((r) => r.id.toLowerCase() === id)?.provider;
+    if (!prov) continue;
+    if (kind === "gone" ? goneVisible(lists[prov]) : lists[prov]?.loaded) delete st.raised[k];
+  }
+  for (const k of Object.keys(st.off)) {
+    const still = changes.some((c) => c.kind === "gone" && c.id.toLowerCase() === k);
+    const row = allRows.find((r) => r.id.toLowerCase() === k);
+    if (!still && (goneVisible(lists[row?.provider]) || row?.status !== "active")) delete st.off[k];
+  }
+  const raised = [];
+  const stamp = new Date(now).toISOString();
+  const mark = (c) => { st.raised[`${c.id.toLowerCase()}|${c.kind}`] = { at: stamp, provider: c.provider }; };
+  const newBy = new Map(); // provider -> unraised new changes: ONE needs-you per provider per run
+  for (const c of changes) {
+    const key = `${c.id.toLowerCase()}|${c.kind}`;
+    if (c.kind === "gone" && c.row.status === "active") st.off[c.id.toLowerCase()] = stamp;
+    if (st.raised[key]) continue;
+    if (c.kind === "new") { (newBy.get(c.provider) ?? newBy.set(c.provider, []).get(c.provider)).push(c); continue; }
+    const entry = needsYouFor(c);
+    log(entry);
+    mark(c);
+    raised.push(entry);
+  }
+  for (const [provider, cs] of newBy) {
+    const entry = needsYouFor({ kind: "new", provider, id: cs[0].id, ids: cs.map((x) => x.id) });
+    log(entry);
+    for (const c of cs) mark(c); // every id counts as sent (the card says "+N more" past the field limit)
+    raised.push(entry);
+  }
+  // a run with a failed (or no) list does not count as done: retry in DRIFT_RETRY_MS, not next week
+  const failed = Object.keys(lists).length === 0 || Object.values(lists).some((l) => !l?.loaded && !l?.cached); // an absent codex cache is normal, not a failure
+  if (failed) st.retryAfter = now + DRIFT_RETRY_MS;
+  else { st.lastRunAt = now; st.retryAfter = 0; }
+  if (weekly && !failed) st.tick = (st.tick ?? 0) + 1;
+  writeDriftState(file, st);
+  return { raised, changes, tick: st.tick, failed };
+}
+
+/** Is a run due? At boot (restart-done) when the last run is older than `bootMs`, else weekly. */
+export function driftDue({ now = Date.now(), file = driftStatePath(), boot = false, bootMs = 3600_000 } = {}) {
+  const st = readDriftState(file);
+  if (st.retryAfter && now < st.retryAfter) return false;
+  const last = st.lastRunAt;
+  return boot ? now - last >= bootMs : now - last >= DRIFT_WEEK_MS;
+}
+/** R4 hook (not built here): every 2nd weekly tick, and none within 14 days of the last research spawn. */
+export function shouldResearch({ now = Date.now(), file = driftStatePath() } = {}) {
+  const st = readDriftState(file);
+  return st.tick > 0 && st.tick % 2 === 0 && now - (st.lastResearchAt || 0) >= 14 * DAY_MS;
+}
+
+/** `opencode models`: one id per line (async execFile, own timeout). */
+export function opencodeList({ execImpl = execFile, timeout = 15_000 } = {}) {
+  return new Promise((resolve) => {
+    try {
+      execImpl("opencode", ["models"], { shell: false, windowsHide: true, timeout, maxBuffer: 1 << 20 }, (err, stdout) => {
+        if (err) return resolve({ loaded: false, ids: [] });
+        const ids = String(stdout).split("\n").map((l) => l.trim().split(/\s+/)[0]).filter((x) => x && x.includes("/"));
+        resolve({ loaded: ids.length > 0, ids });
+      });
+    } catch { resolve({ loaded: false, ids: [] }); }
+  });
+}
+
+/** Real probe: agy via probeModelLists (loaded = a live probe, not a cache/static fallback), opencode via `opencode models`, codex via its cache file (cached: new only, never gone). */
+/** @param {{ probeModelLists?: any, codexListedModels?: any, opencodeModels?: any }} [o] */
+export async function liveLists({ probeModelLists, codexListedModels, opencodeModels = opencodeList } = {}) {
+  const out = {};
+  const [probed, oc] = await Promise.all([probeModelLists().catch(() => ({})), opencodeModels()]);
+  for (const [p, v] of Object.entries(probed ?? {})) out[p] = { loaded: v.source === "probe" && !v.error, ids: (v.models ?? []).map((m) => m.id) };
+  out.opencode = oc;
+  const c = codexListedModels();
+  out.codex = { loaded: c.source === "codex cache", cached: true, ids: (c.models ?? []).map((m) => m.id) };
+  return out;
+}

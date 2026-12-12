@@ -45,14 +45,16 @@ function deepFreeze(o) {
  *              Rows with no entries run only on an explicit pick. R2 rewires routing from this; R1 only records it.
  *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
- *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off).
+ *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
  *   source     one-line evidence / origin note.
  * Optional: key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (a row key an off/retired row
  * migrates to), alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
  */
 export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool", "priceRef", "bestRoles", "retireDate", "status", "source"]);
-export const MODEL_STATUSES = Object.freeze(["active", "trial", "off"]);
+export const MODEL_STATUSES = Object.freeze(["active", "trial", "off", "watch"]);
 
+const watchRows = (src, ...groups) => groups.flatMap(([family, ...ids]) => ids.map((id) => ({ id, family, status: "watch", pool: null, priceRef: null, retireDate: null, bestRoles: [], listed: true, source: src }))); // listed: already on the live list when seeded, so never a new-on-sub card
+const DRIFT_SEED = "drift-seed 12-12"; // live `agy models` / `opencode models` ids with no row, seeded as watch rows (pool/priceRef unknown, left unset)
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /**
@@ -219,6 +221,7 @@ export const PROVIDERS = deepFreeze({
       { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
       { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-01", replacedBy: "GEMINI_TOP_MODEL", bestRoles: [], source: "N1: Argon deprecated, price doubles 2026-12-01; old records migrate to Neon" },
       { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
+      ...watchRows(DRIFT_SEED, ["gemini", "gemini-4-hydrogen", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon"]),
     ],
     modes: [
       ["default", "Default", ""],
@@ -246,6 +249,23 @@ export const PROVIDERS = deepFreeze({
       { id: "ollama/qwen3-coder:30b", key: "QWEN_LOCAL_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "ollama/qwen3-coder:30b", status: "trial", retireDate: null, bestRoles: [], source: "local Ollama, 30 tok/s all-GPU (rn-f48c3f78d47e); trial per plan; its cheap ladder slot is removed by R2" },
       { id: "meta-llama/llama-4-maverick", key: "LLAMA_MID_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "llama-4-maverick", status: "off", retireDate: null, bestRoles: roles(["*", "mid", null]), source: "B6 mid slot of the opencode-llama pool; no live spend yet; ladder slot until R2" },
       { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: roles(["*", "cheap", null]), source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off; cheap ladder slot until R2" },
+      ...watchRows(DRIFT_SEED,
+        ["claude", "opencode-go/claude-haiku-5-5"],
+        ["gemini", "opencode-go/gemini-4-argon"],
+        ["codex", "opencode-go/gpt-5.6-luna", "opencode-go/gpt-6-luna"],
+        ["glm", "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash", "opencode-go/glm-5.4"],
+        ["grok", "opencode-go/grok-4.7"],
+        ["hunyuan", "opencode-go/hy4", "opencode-go/hy4-flash", "opencode/hy4-flash-free"],
+        ["kimi", "opencode-go/kimi-k3", "opencode-go/kimi-k3.1-pro"],
+        ["longcat", "opencode-go/longcat-2.5"],
+        ["mimo", "opencode-go/mimo-v2.6-flash", "opencode-go/mimo-v2.6-pro", "opencode/mimo-v2.6-flash-free"],
+        ["minimax", "opencode-go/minimax-m3", "opencode-go/minimax-m3.1-flash", "opencode-go/minimax-m4"],
+        ["qwen", "opencode-go/qwen3.7-plus", "opencode-go/qwen3.8-flash", "opencode-go/qwen3.8-max", "opencode-go/qwen4-max"],
+        ["stepfun", "opencode-go/step-5"],
+        ["deepseek", "opencode/deepseek-v4.1-flash-free"],
+        ["muse", "opencode-go/muse-ember-1.1-free", "opencode-go/muse-spark-1.2-contributor", "opencode-go/muse-spark-1.3-contributor", "opencode/muse-ember-1.1-free"],
+        ["nemotron", "opencode/nemotron-3.5-lightning-free", "opencode/nemotron-3.5-super-vl-free"],
+        ["unknown", "opencode-go/beam-contributor", "opencode-go/iceman-contributor-free", "opencode-go/subq-savant-1.4-free", "opencode/big-pickle", "opencode/flint-v1.1-free", "opencode/iceman-free", "opencode/subq-savant-1.4-free", "opencode/tidepool-alpha-free"]),
     ],
     modes: [["default", "Default", ""]],
   },
@@ -337,7 +357,7 @@ let explicitRev = 0;
 const builtinFamily = (name) => FAMILY_BY_NAME.get(String(name ?? "").trim().toLowerCase()) ?? "";
 // Names the runners and the local route read that resolve to no family by themselves ("agy", "codex-acp", "ollama").
 const BUILTIN_CLI_PROVIDER = new Map(Object.entries(PROVIDERS).map(([id, p]) => [p.cli, id]));
-const BUILTIN_MODEL_IDS = new Set(Object.values(PROVIDERS).flatMap((p) => p.models.map((r) => r.id.toLowerCase())));
+const BUILTIN_MODEL_IDS = new Set(Object.values(PROVIDERS).flatMap((p) => p.models.filter((r) => r.status !== "watch").map((r) => r.id.toLowerCase())));
 
 /**
  * r1 (rn-4ce9e688b6a3 M1): what the built-in resolution reads `name` as, custom providers ignored: { family, route } through
@@ -483,7 +503,7 @@ export function servedFamilies(providerOrPool) {
   const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
   // r1: a custom provider's claims (built-in families it named) are families it may serve (fail-closed set).
-  return [...new Set([p.family, ...p.models.map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
+  return [...new Set([p.family, ...p.models.filter((r) => r.status !== "watch").map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
 }
 
 /**
@@ -665,7 +685,7 @@ export function localRouteOpencodeConfig(model, env = {}) {
 
 /** Every concrete provider x model row (the unit test walks these). */
 export function providerModelRows() {
-  return PROVIDER_IDS.flatMap((provider) => PROVIDERS[provider].models.map((r) => ({ provider, model: r.id, family: r.family })));
+  return PROVIDER_IDS.flatMap((provider) => PROVIDERS[provider].models.filter((r) => r.status !== "watch").map((r) => ({ provider, model: r.id, family: r.family }))); // watch rows are tracked, never spawned: no lineage guarantee
 }
 
 /** Every model row with its provider attached, registry order: { id, provider, family, pool, priceRef, bestRoles, retireDate, status, source, ...optional }. */
@@ -675,7 +695,7 @@ export function modelRows() {
 /** The row of an exact model id (case-insensitive); null when none. */
 export function modelRowOf(id) {
   const m = String(id ?? "").trim().toLowerCase();
-  return m ? (modelRows().find((r) => r.id.toLowerCase() === m) ?? null) : null;
+  return m ? (modelRows().find((r) => r.status !== "watch" && r.id.toLowerCase() === m) ?? null) : null; // watch rows are tracked, not routable
 }
 /** The row backing a model-ids.mjs constant ("GEMINI_TOP_MODEL"); throws when the registry lacks it (a build-time bug, not a runtime state). */
 export function modelRowByKey(key) {
@@ -705,6 +725,10 @@ export function validateModelRegistry({ priceFor, rows = modelRows() } = {}) {
     if (r.retireDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(r.retireDate))) bad.push(`${at}: retireDate must be YYYY-MM-DD or null`);
     if (!Array.isArray(r.bestRoles) || r.bestRoles.some((b) => !b || typeof b.role !== "string" || typeof b.stakes !== "string" || !("thinking" in b))) bad.push(`${at}: bestRoles must be [{role, stakes, thinking}]`);
     if (!String(r.source ?? "").trim()) bad.push(`${at}: source note missing`);
+    if (r.status === "watch") { // owner 12-12 2:48 PM ET: a model we track but don't subscribe to; never spawned, never routed
+      if (!r.family) bad.push(`${at}: watch row needs a family`);
+      if (r.bestRoles?.length) bad.push(`${at}: watch row has a ladder slot (bestRoles)`);
+    }
     if (r.status === "trial" && r.bestRoles?.length) bad.push(`${at}: trial row has a ladder slot (bestRoles)`);
     if (r.status === "active" || r.status === "trial") {
       if (!r.pool || !(PROVIDERS[r.pool] || ROUTE_POOLS[r.pool])) bad.push(`${at}: pool ${JSON.stringify(r.pool)} is not a provider or route pool`);

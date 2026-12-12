@@ -120,6 +120,9 @@ import { LESSONS_BEGIN, LESSONS_END, readLessons } from "../lessons.mjs";
 import { gitCheckoutKind, gitDirsFs, readHeadFs, resolveRefsFs } from "../git-refs-fs.mjs";
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
+import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
+import { probeModelLists } from "../providers-catalog.mjs";
+import { codexListedModels } from "../codex-models.mjs";
 /** idea-419: stands in for forwarded text when the host-path redactor throws (never forward raw). */
 const REDACTION_WITHHELD = "(message withheld: host-path redaction failed; see the server log; run 'vs log --since-me')";
 
@@ -1674,6 +1677,8 @@ export interface Deps {
   queueInboxCard?(body: any, scope: any): Promise<any>;
   /** Sweep cadence for archiving long-done workers (0 disables). Piggybacks on the log-watch interval. */
   doneSweepIntervalMs?: number;
+  /** @mod registry R3: model drift check (registry rows vs live lists). 0/unset disables; injected in tests. */
+  modelDrift?: { probe?: () => Promise<any>; file?: string; team?: string; weeklyMs?: number; bootDelayMs?: number } | null;
   /** A worker is archived this long after its last `done` report (lead may still send a fix round meanwhile). */
   doneArchiveGraceMs?: number;
   /** An open digest agent older than this is orphaned (its waiter died with a server restart): the sweep archives it. */
@@ -1830,6 +1835,7 @@ const DEFAULT_DEPS: Deps = {
   brainstormArchiveGraceMs: 120_000,
   firstPromptRedeliverMs: 30_000,
   doneSweepIntervalMs: 5 * 60_000,
+  modelDrift: {},
   doneArchiveGraceMs: 30 * 60_000,
   unitBranchState: gitUnitBranchState,
   // G2 (idea-1012): live quota from runner/limits.jsonl (what the usage panel shows), stale/rolled-over readings dropped,
@@ -5790,6 +5796,35 @@ ${detail}` : text, refs: [d.setId] };
       return archived;
     }
 
+    // @mod registry R3: drift check at restart-done (server start, after bootDelayMs) and weekly; state in model-drift.json.
+    // Rides the log-watch interval below (no new timer); a running check is never doubled.
+    let driftRunning = false;
+    const driftCfg = deps.modelDrift;
+    const driftStartedAt = Date.now();
+    let driftBootDone = false;
+    async function driftTick(): Promise<void> {
+      if (!driftCfg || driftRunning) return;
+      if (!driftCfg.probe && (process.env.NODE_TEST_CONTEXT || process.env.VS_NO_MODEL_DRIFT === "1")) return; // test duties never shell out to the real CLIs; e2e/Playwright servers (no NODE_TEST_CONTEXT) set VS_NO_MODEL_DRIFT=1
+      const boot = !driftBootDone;
+      if (boot && Date.now() - driftStartedAt < (driftCfg.bootDelayMs ?? 60_000)) return;
+      driftBootDone = true;
+      if (!driftDue({ boot, file: driftCfg.file })) return;
+      driftRunning = true;
+      try {
+        const team = teamIdOf(driftCfg.team || "vibesquad", currentTeams());
+        await runDriftCheck({
+          file: driftCfg.file,
+          weekly: !boot,
+          probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),
+          log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry }),
+        });
+      } catch (err) {
+        log(`model drift check failed: ${err}`);
+      } finally {
+        driftRunning = false;
+      }
+    }
+
     scanLogs(true); // baseline offsets
     let interval: ReturnType<typeof setInterval> | null = null;
     let lastSweepAt = Date.now();
@@ -5797,6 +5832,7 @@ ${detail}` : text, refs: [d.setId] };
       // Hook point: the existing log-watch tick, time-gated, so no new timer exists.
       interval = setInterval(() => {
         scanLogs(false);
+        void driftTick();
         if (watch) void watch.tick().catch((err) => log(`watch tick failed: ${err}`));
         const every = deps.doneSweepIntervalMs ?? 0;
         if (every > 0 && Date.now() - lastSweepAt >= every) {

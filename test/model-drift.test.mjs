@@ -1,0 +1,207 @@
+// @mod registry R3: drift check, injected fakes only (no live CLI).
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { diffRegistry, isDriftOff, runDriftCheck, clearDriftOff, needsYouFor } from "../server/model-drift.mjs";
+import { validateModelRegistry } from "../server/provider-registry.mjs";
+
+const NOW = Date.parse("2026-12-12T12:00:00Z");
+const row = (o) => ({ provider: "opencode", id: "a/x", family: "deepseek", pool: "opencode", priceRef: "plan", status: "active", retireDate: null, bestRoles: [], source: "t", ...o });
+const tmp = () => path.join(fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "drift-")), "model-drift.json");
+const lists = (ids, loaded = true) => ({ opencode: { loaded, ids } });
+async function run(rows, l, file, extra = {}) {
+  const logged = [];
+  const r = await runDriftCheck({ rows, probe: async () => l, log: (e) => logged.push(e), now: NOW, file, ...extra });
+  return { logged, r };
+}
+
+test("a removed live id raises exactly one needs-you; the second run none", async () => {
+  const file = tmp();
+  const rows = [row({ id: "a/x" }), row({ id: "a/y" })];
+  const a = await run(rows, lists(["a/x"]), file);
+  assert.equal(a.logged.length, 1);
+  assert.match(a.logged[0].text, /a\/y/);
+  assert.equal(a.logged[0].do, "mark off");
+  assert.ok(a.logged[0].alt.every((x) => x.length <= 240));
+  const b = await run(rows, lists(["a/x"]), file);
+  assert.equal(b.logged.length, 0);
+});
+
+test("a failed list raises nothing (unknown, never gone)", async () => {
+  const rows = [row({ id: "a/x" })];
+  const a = await run(rows, lists([], false), tmp());
+  assert.equal(a.logged.length, 0);
+  const t = await runDriftCheck({ rows, probe: async () => { throw new Error("boom"); }, log: () => assert.fail(), now: NOW, file: tmp() });
+  assert.equal(t.raised.length, 0);
+});
+
+test("a live id without a row is new (add as trial row)", async () => {
+  const a = await run([row({ id: "a/x" })], lists(["a/x", "a/z"]), tmp());
+  assert.equal(a.logged.length, 1);
+  assert.equal(a.logged[0].do, "add as watch row");
+});
+
+test("retiring: 14 days triggers, 15 does not; lean names replacedBy", async () => {
+  const day = (n) => new Date(NOW + n * 86400_000).toISOString().slice(0, 10);
+  const in14 = diffRegistry({ rows: [row({ id: "a/x", retireDate: day(14), replacedBy: "GEMINI_TOP_MODEL" })], lists: lists(["a/x"]), now: NOW });
+  assert.deepEqual(in14.map((c) => c.kind), ["retiring"]);
+  assert.match(needsYouFor(in14[0]).do, /swap to GEMINI_TOP_MODEL/);
+  assert.equal(diffRegistry({ rows: [row({ id: "a/x", retireDate: day(15) })], lists: lists(["a/x"]), now: NOW }).length, 0);
+});
+
+test("a gone active row reads as off until cleared; a gone trial row does not", async () => {
+  const file = tmp();
+  await run([row({ id: "a/x" }), row({ id: "a/t", status: "trial" })], lists([]), file);
+  assert.equal(isDriftOff("a/x", { file }), true);
+  assert.equal(isDriftOff("A/X", { file }), true);
+  assert.equal(isDriftOff("a/t", { file }), false);
+  clearDriftOff("a/x", { file });
+  assert.equal(isDriftOff("a/x", { file }), false);
+});
+
+test("watch rows: never gone; on a live list they are new-on-sub; validator rules", async () => {
+  const w = row({ id: "xai/grok-5", status: "watch", family: "grok", pool: undefined, priceRef: undefined });
+  const a = await run([w], lists([]), tmp());
+  assert.equal(a.logged.length, 0);
+  const b = await run([w], lists(["xai/grok-5"]), tmp());
+  assert.equal(b.logged.length, 1);
+  assert.match(b.logged[0].text, /watch row/);
+  assert.equal(b.logged[0].do, "add as trial row");
+  assert.deepEqual(validateModelRegistry({ rows: [w] }), []);
+  assert.match(validateModelRegistry({ rows: [{ ...w, family: "" }] }).join(), /watch row needs a family/);
+  assert.match(validateModelRegistry({ rows: [{ ...w, source: "" }] }).join(), /source note missing/);
+  assert.match(validateModelRegistry({ rows: [{ ...w, bestRoles: [{ role: "*", stakes: "top", thinking: null }] }] }).join(), /watch row has a ladder slot/);
+});
+
+// ---- review-Opus rn-09992b55df52 fixes ----
+import { driftDue, liveLists, opencodeList, readDriftState } from "../server/model-drift.mjs";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
+
+// real `agy models` output (12-12, agy 1.5.29): thinking-suffixed ids only
+const AGY_REAL = `gemini-4-neon-high gemini-4-neon-xhigh gemini-4-neon-medium gemini-4-neon-low gemini-4-carbon-medium gemini-4-carbon-high gemini-4-carbon-low
+gemini-4-hydrogen-high gemini-4-hydrogen-xhigh gemini-4-hydrogen-medium gemini-4-hydrogen-low gemini-pro-orchestrator-neon gemini-pro-orchestrator gemini-pro-orchestrator-argon
+claude-opus-5-5-low claude-opus-5-5-medium claude-opus-5-5-high claude-sonnet-5-5-low claude-sonnet-5-5-medium claude-sonnet-5-5-high`.split(/\s+/);
+const agyRow = (o) => row({ provider: "antigravity-cli", pool: "antigravity-cli", family: "gemini", ...o });
+const agyRows = [agyRow({ id: "gemini-4-neon" }), agyRow({ id: "gemini-4-carbon" }), agyRow({ id: "gemini-4-neon-low" }), agyRow({ id: "claude-opus-5-5-high" }), agyRow({ id: "claude-sonnet-5-5-medium" })];
+const agyLists = (ids = AGY_REAL, loaded = true) => ({ "antigravity-cli": { loaded, ids } });
+
+test("agy suffixed list: base rows are present, variants of known models are not new, unknown ones collapse to their base", () => {
+  const ch = diffRegistry({ rows: agyRows, lists: agyLists(), now: NOW });
+  assert.deepEqual(ch.filter((c) => c.kind === "gone"), []);
+  assert.deepEqual(ch.map((c) => `${c.kind}:${c.id}`).sort(), ["new:gemini-4-hydrogen", "new:gemini-pro-orchestrator", "new:gemini-pro-orchestrator-argon", "new:gemini-pro-orchestrator-neon"]);
+  // a base row really missing is still gone
+  const gone = diffRegistry({ rows: agyRows, lists: agyLists(AGY_REAL.filter((x) => !x.startsWith("gemini-4-carbon"))), now: NOW });
+  assert.deepEqual(gone.filter((c) => c.kind === "gone").map((c) => c.id), ["gemini-4-carbon"]);
+});
+
+test("run: agy fixture marks no active row off and raises ONE digest for its new ids", async () => {
+  const file = tmp();
+  const { logged } = await run(agyRows, agyLists(), file);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0].text, /4 models with no registry row/);
+  assert.equal(isDriftOff("gemini-4-neon", { file }), false);
+  assert.equal(isDriftOff("gemini-4-carbon", { file }), false);
+});
+
+test("a failed probe of one provider does not re-arm that provider's sent items (3 runs)", async () => {
+  const file = tmp();
+  const ids = Array.from({ length: 12 }, (_, i) => `a/n${i}`);
+  const both = (agyOk) => ({ opencode: { loaded: true, ids: ["a/x"] }, "antigravity-cli": { loaded: agyOk, ids: agyOk ? AGY_REAL.concat(ids.map((x) => x.replace("a/", "gemini-z-"))) : [] } });
+  const rows = [row({ id: "a/x" }), ...agyRows];
+  const r1 = await run(rows, both(true), file);
+  const sent1 = r1.r.raised.length;
+  assert.ok(sent1 >= 1);
+  const r2 = await run(rows, both(false), file); // agy failed
+  assert.equal(r2.logged.length, 0);
+  const r3 = await run(rows, both(true), file);
+  assert.ok(r3.logged.every((e) => !/gemini-4-hydrogen/.test(e.text)), "already-sent ids are not re-sent");
+  assert.equal(r3.logged.length, 0, "run 1 listed every new id, so run 3 has nothing left");
+});
+
+test("new ids: ONE card per provider lists every id, truncated with +N more; next run raises nothing", async () => {
+  const file = tmp();
+  const few = Array.from({ length: 5 }, (_, i) => `go/m${i}`);
+  const f = await run([row({ id: "a/x" })], lists(["a/x", ...few]), tmp());
+  assert.equal(f.logged.length, 1);
+  for (const id of few) assert.ok(f.logged[0].text.includes(id.slice(3)), `lists ${id}`);
+  assert.doesNotMatch(f.logged[0].text, /more/);
+  assert.equal(f.logged[0].do, "add all as watch rows");
+  const ids = Array.from({ length: 40 }, (_, i) => `go/model-${i}`);
+  const a = await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file);
+  assert.equal(a.logged.length, 1);
+  assert.ok(a.logged[0].text.length <= 240);
+  assert.match(a.logged[0].text, /40 models with no registry row/);
+  assert.match(a.logged[0].text, /\+\d+ more\./);
+  assert.equal((await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file)).logged.length, 0);
+});
+
+test("a seeded watch row (listed) never raises new-on-sub while it stays on the list", async () => {
+  const w = row({ id: "go/seed", status: "watch", listed: true, pool: undefined, priceRef: undefined });
+  assert.equal((await run([w], lists(["go/seed"]), tmp())).logged.length, 0);
+});
+
+test("a cached list (codex cache file) raises new but never gone", async () => {
+  const rows = [row({ provider: "codex", id: "gpt-x", pool: "codex" })];
+  const file = tmp();
+  const a = await run(rows, { codex: { loaded: true, cached: true, ids: ["gpt-y"] } }, file);
+  assert.deepEqual(a.r.changes.map((c) => c.kind), ["new"]);
+  assert.equal(isDriftOff("gpt-x", { file }), false);
+});
+
+test("a failed probe does not advance lastRunAt (retry in hours, not a week); a good run does", async () => {
+  const file = tmp();
+  await run([row({ id: "a/x" })], lists([], false), file, { now: NOW });
+  assert.equal(readDriftState(file).lastRunAt, 0);
+  assert.equal(driftDue({ now: NOW + 3600_000, file }), false, "not before the retry gap");
+  assert.equal(driftDue({ now: NOW + 4 * 3600_000, file }), true);
+  await run([row({ id: "a/x" })], lists(["a/x"]), file, { now: NOW });
+  assert.equal(readDriftState(file).lastRunAt, NOW);
+  assert.equal(driftDue({ now: NOW + 3600_000, file }), false);
+});
+
+test("retiring without replacedBy: plain alt", () => {
+  const n = needsYouFor({ kind: "retiring", id: "a/x", provider: "opencode", days: 3, row: row({ retireDate: "2026-12-15" }) });
+  assert.deepEqual(n.alt, ["mark off now; no replacement row yet"]);
+});
+
+test("opencodeList parses `opencode models`; a failing CLI is not loaded", async () => {
+  const ok = await opencodeList({ execImpl: (f, a, o, cb) => cb(null, "deepseek/deepseek-flash\nopencode-go/glm-5\n") });
+  assert.deepEqual(ok, { loaded: true, ids: ["deepseek/deepseek-flash", "opencode-go/glm-5"] });
+  assert.equal((await opencodeList({ execImpl: (f, a, o, cb) => cb(new Error("x"), "") })).loaded, false);
+  const l = await liveLists({ probeModelLists: async () => ({}), codexListedModels: () => ({ source: "fallback", models: [] }), opencodeModels: async () => ok });
+  assert.equal(l.opencode.loaded, true);
+  assert.equal(l.codex.loaded, false);
+});
+
+test("duty hook: boot tick runs the injected probe once, logs needs-you to the team log; no real probe without one", async () => {
+  const dir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "drifthook-"));
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = dir;
+  let probes = 0;
+  const server = { before: () => () => {}, on: () => () => {} };
+  const mk = (modelDrift) => createPlugin({ startWatcher: true, watchIntervalMs: 20, setLabels: async () => {}, archiveAgent: async () => {}, modelDrift })(server);
+  try {
+    const none = mk({ file: path.join(dir, "none.json"), bootDelayMs: 0 }); // no probe: NODE_TEST_CONTEXT guard keeps the real CLIs unspawned
+    const stop = mk({ file: path.join(dir, "d.json"), bootDelayMs: 0, team: "vibesquad", probe: async () => { probes++; return { opencode: { loaded: true, ids: ["zzz/never-heard"] } }; } });
+    await new Promise((r) => setTimeout(r, 400));
+    stop(); none();
+    assert.equal(probes, 1);
+    assert.equal(fs.existsSync(path.join(dir, "none.json")), false);
+    const st = JSON.parse(fs.readFileSync(path.join(dir, "d.json"), "utf8"));
+    assert.ok(Object.keys(st.raised).some((k) => k.startsWith("zzz/never-heard|new")));
+  } finally {
+    prevHome === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prevHome);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-id new card points at the full list per provider", () => {
+  const want = { "antigravity-cli": "`agy models`", opencode: "`opencode models`", codex: "models_cache.json" };
+  for (const [provider, ptr] of Object.entries(want)) {
+    const n = needsYouFor({ kind: "new", provider, ids: ["m/a", "m/b"] });
+    assert.ok(n.decides.includes(`Full list: `) && n.decides.includes(ptr), `${provider}: ${n.decides}`);
+    if (provider !== "opencode") assert.ok(!n.decides.includes("`opencode models`"), provider);
+  }
+});
