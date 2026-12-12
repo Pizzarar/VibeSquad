@@ -289,3 +289,35 @@ test('usa-79 r1 L1: a handed-off predecessor lingering turns book as restart ove
   close(u.floor.restartOverheadCostUsd, 3); // all 3 turns are post-handoff predecessor turns
   close(sumBuckets(u.floor), u.totals.costUsd);
 });
+
+// ---- usa-95 #3 (usa-79 spot-check): a post-merge fix books its whole cost as fix-after-merge waste, whatever its review rounds
+test('usa-95 #3: a fixAfterMerge unit with R=2 books its whole implementer cost as fixAfterMerge (not only the extra-round share)', () => {
+  const h = home({
+    'rn-a': worker({ ts: T0, cwd: WT('unit-fm-0'), cost: 2 }),
+    'rn-f': worker({ ts: T0 + 70 * MIN, cwd: WT('fix-fm-1'), cost: 10 }),
+  });
+  const u = usage(h, [
+    { m: 'c', b: 'd', unit: 'fix-fm-1', ms: T0 + 120 * MIN, bsubject: 'fix review r2 (@usa)' },
+    { m: 'a', b: 'b', unit: 'unit-fm-0', ms: T0 + 60 * MIN },
+  ]);
+  const m = unitsOf(u)['fix-fm-1'];
+  assert.equal(m.fixAfterMerge, true, 'fixture is a post-merge fix');
+  assert.equal(m.reviewRounds, 2);
+  close(u.floor.fixAfterMergeCostUsd, 10);
+  close(u.floor.reworkCostUsd, 0);
+  close(sumBuckets(u.floor), u.totals.costUsd);
+});
+
+test('usa-95 #3: a fixAfterMerge unit at R=1 still books its whole cost (unchanged)', () => {
+  const h = home({
+    'rn-a': worker({ ts: T0, cwd: WT('unit-fm-2'), cost: 2 }),
+    'rn-f': worker({ ts: T0 + 70 * MIN, cwd: WT('fix-fm-3'), cost: 10 }),
+  });
+  const u = usage(h, [
+    { m: 'c', b: 'd', unit: 'fix-fm-3', ms: T0 + 120 * MIN, bsubject: 'fix (@usa)' },
+    { m: 'a', b: 'b', unit: 'unit-fm-2', ms: T0 + 60 * MIN },
+  ]);
+  assert.equal(unitsOf(u)['fix-fm-3'].fixAfterMerge, true);
+  close(u.floor.fixAfterMergeCostUsd, 10);
+  close(u.floor.reworkCostUsd, 0);
+});

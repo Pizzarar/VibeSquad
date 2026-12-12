@@ -1500,8 +1500,10 @@ function creditBar(c: CreditRow, thresholdUsd: number, now: number): BoxBar {
 export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pick<ProviderRow, "credits" | "subCaps">>, now: number): BoxStatus {
   if (r.status === "off" || r.status === "not installed") return r.status;
   const own = r.limits.filter((l) => !isPoolLimit(l));
-  if (r.status === "capped" || own.some((l) => l.usedPct >= 100)) return "capped";
-  if (own.some((l) => l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== "")) return "near cap";
+  // usa-95 r1: a stale 100% window may have reset long ago; only a fresh reading (or the server) caps the box
+  if (r.status === "capped" || own.some((l) => !boxLimitStale(l, now) && l.usedPct >= 100)) return "capped";
+  // usa-95: a stale window says nothing about now (it may have reset long ago), so it never promotes to near cap
+  if (own.some((l) => !boxLimitStale(l, now) && (l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== ""))) return "near cap";
   if (r.status === "stale") return "stale";
   const hasData = r.limits.length > 0 || (r.credits ?? []).some((c) => c.status !== "no-key") || (r.subCaps ?? []).length > 0;
   return hasData ? "ok" : "no data";
@@ -1524,7 +1526,7 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
     ...limits.map((l) => limitBar(l, now)),
     ...(sa.credits ?? []).filter((c) => c.status !== "no-key").map((c) => creditBar(c, thresholdUsd, now)),
   ];
-  const near = limits.some((l) => l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== "");
+  const near = limits.some((l) => !boxLimitStale(l, now) && (l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== ""));
   // r1 m1: every reading old -> "stale", like a provider row (same order as boxStatus: capped > near cap > stale > ok)
   const stale = bars.length > 0 && bars.every((b) => b.stale);
   const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : stale ? "stale" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
@@ -1547,6 +1549,16 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
       plan,
     },
   };
+}
+
+/** usa-95: credit wording for the detail ("$12.34 left", "exhausted · balance -$0.06 · alerts paused") for every credit bar of a provider's subs (a plain `credit|` sub, or a billing account's credit such as `account|deepseek`). */
+export function boxCreditLines(subs: readonly BoxSub[]): { key: string; label: string; text: string }[] {
+  return subs.flatMap((s) => s.bars.filter((b) => b.kind === "credit").map((b) => ({ key: `${s.key}|${b.key}`, label: s.label, text: b.capped ? `${b.leftText} · ${b.resetText}` : b.leftText })));
+}
+/** usa-95: capped sub-account lines: pool / credit caps (capReason) and capped billing accounts (account.status), as Overview's "Go capped". */
+export function boxSubCapLines(subs: readonly BoxSub[]): { key: string; text: string }[] {
+  return subs.flatMap((s) => s.capReason ? [{ key: s.key, text: `${s.label} · capped: ${s.capReason}` }]
+    : s.account?.status === "capped" ? [{ key: s.key, text: `${s.label} · capped: ${s.account.why || "capped"}` }] : []);
 }
 
 const BOX_RANK: Record<BoxStatus, number> = { capped: 0, "near cap": 1, stale: 2, ok: 3, "no data": 4, off: 5, "not installed": 6 };
@@ -1674,7 +1686,9 @@ export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: strin
   const order = [...vol].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]);
   const total = entries.reduce((s, e) => s + e[2], 0);
   const self = entries.filter((e) => e[0] === e[1] && e[0] !== "unknown").reduce((s, e) => s + e[2], 0);
-  return { writers: order.filter((f) => entries.some((e) => e[0] === f)), reviewers: order.filter((f) => entries.some((e) => e[1] === f)), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: total ? self / total : null, unknownReviewer: entries.filter((e) => e[1] === "unknown").reduce((s, e) => s + e[2], 0) };
+  // usa-95: the self-review share is over known pairs only (neither side "unknown"); none known -> no %
+  const known = entries.filter((e) => e[0] !== "unknown" && e[1] !== "unknown").reduce((s, e) => s + e[2], 0);
+  return { writers: order.filter((f) => entries.some((e) => e[0] === f)), reviewers: order.filter((f) => entries.some((e) => e[1] === f)), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: known ? self / known : null, unknownReviewer: entries.filter((e) => e[1] === "unknown").reduce((s, e) => s + e[2], 0) };
 }
 
 /** Review-matrix family key -> label. Keys are workflow families (providerFamily), not provider ids. */

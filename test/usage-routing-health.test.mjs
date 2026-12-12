@@ -130,3 +130,15 @@ test('240 newer soft rows do not push out older all-capped rows', () => {
   assert.equal(r.failovers.filter((f) => f.why === 'soft').length, 200, 'soft bounded to its own 200');
   assert.deepEqual(r.failoverTotals.byWhy, { failover: 0, soft: 240, 'all-capped': 18 });
 });
+
+test('usa-95 #5: a failover that lands on the chain head itself has from=null (no claude -> claude self-hop)', () => {
+  clearUsageCache();
+  const home = makeHome();
+  try {
+    run('a-self', home, { provider: 'claude', team: 'alpha', route: 'stakes=normal role=implement why=failover' });
+    const f = usage(home).routing.failovers;
+    assert.equal(f.length, 1);
+    assert.equal(f[0].to, 'claude');
+    assert.equal(f[0].from, null);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
