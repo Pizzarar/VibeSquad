@@ -3087,6 +3087,16 @@ test("idea-883 itemVerdict: the agent's own verdict line, a FAIL anywhere wins, 
   assert.equal(itemVerdict(agent("UNVERIFIED (digest orphaned): PASS 0/0/1 9aa9be4e")), "PASS 0/0/1 9aa9be4e");
 });
 
+test("idea-2408 itemVerdict: a 4-count C/H/M/L line reads as the canonical 3-count tag (critical folds into high)", () => {
+  const agent = (report) => ({ kind: "agent", ref: "r", state: "done", report });
+  assert.equal(itemVerdict(agent("PASS 0/0/0/2 9c961780")), "PASS 0/0/2 9c961780");
+  assert.equal(itemVerdict(agent("PASS 0/0/0/2 ea5e2799")), "PASS 0/0/2 ea5e2799");
+  assert.equal(itemVerdict(agent("FAIL 0/1/1/2 abc1234")), "FAIL 1/1/2 abc1234");
+  assert.equal(itemVerdict(agent("FAIL 2/1/0/3 abc1234")), "FAIL 3/0/3 abc1234");
+  assert.equal(itemVerdict(agent("PASS 0/0/0/0/2 abc1234")), null, "5-count stays NO VERDICT");
+  assert.equal(itemVerdict(agent("PASS 0/2 abc1234")), null, "2-count stays NO VERDICT");
+});
+
 test("idea-883 maskVerdictWords masks Title-case verdict words too; lowercase test counts stay", () => {
   assert.equal(maskVerdictWords("- w-3: Pass | Passed review; Fail, Failed, Fails; No verdict"), "- w-3: [verdict↑] | [verdict↑] review; [verdict↑], [verdict↑], [verdict↑]; [verdict↑]");
   assert.equal(maskVerdictWords("count: 3/3 pass, 65 passed, 0 failed, 1 fail"), "count: 3/3 pass, 65 passed, 0 failed, 1 fail");

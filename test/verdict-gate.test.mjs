@@ -437,6 +437,50 @@ test("parseVerdictLine: canonical numeric, letter form, VERDICT: prefix, bold; n
   assert.equal(parseVerdictLine("the build FAILed for a reason"), null);
 });
 
+// idea-2408: reviewers briefed with critical/high/medium/low emit `PASS|FAIL C/H/M/L <hash>` (rn-04f3e480f37a wrote
+// `PASS 0/0/0/2 9c961780`); before the fix `vs verdict` and the watch digest read these as NO VERDICT. The 4-count form folds
+// critical into high (H = C + H) so every consumer sees the canonical 3-count shape. 2- and 5-count lines stay unparsed.
+test("idea-2408 parseVerdictLine: a 4-count C/H/M/L line folds critical into high; 2- and 5-count lines stay null", () => {
+  assert.deepEqual(parseVerdictLine("PASS 0/0/0/2 9c961780"), { verdict: "PASS", high: 0, medium: 0, low: 2, severity: null, hash: "9c961780" });
+  assert.deepEqual(parseVerdictLine("PASS 0/0/0/2 ea5e2799"), { verdict: "PASS", high: 0, medium: 0, low: 2, severity: null, hash: "ea5e2799" });
+  assert.deepEqual(parseVerdictLine("FAIL 0/1/1/2 abc1234"), { verdict: "FAIL", high: 1, medium: 1, low: 2, severity: null, hash: "abc1234" });
+  assert.deepEqual(parseVerdictLine("FAIL 2/1/0/3 abc1234"), { verdict: "FAIL", high: 3, medium: 0, low: 3, severity: null, hash: "abc1234" }, "C>0 folds into H");
+  assert.deepEqual(parseVerdictLine("PASS 1/0/0/0 abc1234"), { verdict: "PASS", high: 1, medium: 0, low: 0, severity: null, hash: "abc1234" }, "a PASS with C>0 stays PASS (H=1)");
+  assert.deepEqual(parseVerdictLine("**VERDICT:** PASS 0/0/0/2 9c961780"), { verdict: "PASS", high: 0, medium: 0, low: 2, severity: null, hash: "9c961780" }, "prefix + bold");
+  assert.deepEqual(parseVerdictLine("PASS 0/0/0/1 docs:docs/lanes/x/SPEC.md"), { verdict: "PASS", high: 0, medium: 0, low: 1, severity: null, hash: "docs:docs/lanes/x/SPEC.md" }, "docs target");
+  assert.equal(parseVerdictLine("PASS 0/2 abc1234"), null, "2-count stays unparsed");
+  assert.equal(parseVerdictLine("PASS 0/0/0/0/2 abc1234"), null, "5-count stays unparsed");
+  assert.equal(parseVerdictLine("FAIL 0/1/1/2/0 abc1234"), null, "5-count FAIL stays unparsed");
+  assert.equal(extractVerdictLine("Findings.\nPASS 0/0/0/2 9c961780"), "PASS 0/0/0/2 9c961780", "byte-for-byte line");
+  assert.equal(extractVerdictLine("PASS 0/0/0/0/2 9c961780"), null);
+});
+
+test("idea-2408 evaluateVerdictGate: 4-count PASS on the tip passes, FAIL fails (3-count reason), stale hash still refused", () => {
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Gemini", labels: { profile: "Review - Gemini" } };
+  const gate = (msg, extra = {}) => evaluateVerdictGate({ agent: rev, lastMessage: msg, tip, ...extra });
+  assert.equal(gate("PASS 0/0/0/2 9c961780").code, GATE_EXIT.pass);
+  const fail = gate("FAIL 0/1/1/2 9c961780");
+  assert.equal(fail.code, GATE_EXIT.fail);
+  assert.match(fail.reason, /\(1\/1\/2\)/, "reason shows the canonical H/M/L counts");
+  assert.match(gate("FAIL 2/1/0/3 9c961780").reason, /\(3\/0\/3\)/, "C>0 folds into H in the reason");
+  assert.equal(gate("PASS 0/0/0/2 9c961780\nFAIL 0/1/0/0 9c961780").code, GATE_EXIT.fail, "fail closed across forms");
+  const stale = gate("PASS 0/0/0/2 ea5e2799", { branch: "unit-x" });
+  assert.equal(stale.code, GATE_EXIT.staleHash);
+  // A 4-count PASS with C+H>0 behaves exactly as a 3-count PASS with H>0 does: both pass the gate on the tip.
+  assert.equal(gate("PASS 1/0/0/0 9c961780").code, gate("PASS 1/0/0 9c961780").code);
+  assert.equal(gate("PASS 1/0/0/0 9c961780").reason, gate("PASS 1/0/0 9c961780").reason);
+  assert.equal(gate("PASS 0/0/0/0/2 9c961780").code, GATE_EXIT.noVerdict, "5-count is not a verdict");
+});
+
+test("idea-2408 digestVerdictText: a 4-count line is kept byte-for-byte and stamped reviewer=<profile>", () => {
+  const r = digestVerdictText({ workerText: "notes\nPASS 0/0/0/2 9c961780", digestText: "PASS: clean", reviewer: true, profile: "Review - Gemini" });
+  assert.equal(r.noVerdict, false);
+  assert.equal(r.verdictLine, "PASS 0/0/0/2 9c961780");
+  assert.match(r.text, /^PASS 0\/0\/0\/2 9c961780 reviewer=Review - Gemini/);
+  assert.deepEqual(parseVerdictLine(r.text), { verdict: "PASS", high: 0, medium: 0, low: 2, severity: null, hash: "9c961780" });
+});
+
 test("parseVerdictLine accepts a repo-relative docs target (idea-382) and hex shas keep working", () => {
   assert.deepEqual(parseVerdictLine("PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md"), { verdict: "PASS", high: 0, medium: 0, low: 0, severity: null, hash: "docs:docs/lanes/perfection/EXP3.md" });
   assert.deepEqual(parseVerdictLine("FAIL 1/0/0 EXP3.md"), { verdict: "FAIL", high: 1, medium: 0, low: 0, severity: null, hash: "EXP3.md" });

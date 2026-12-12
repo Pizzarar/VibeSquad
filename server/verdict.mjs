@@ -12,7 +12,9 @@
  * (which have no commit): `docs:<repo-relative path>` (e.g. `docs:docs/lanes/perfection/EXP3.md`) or a
  * bare repo-relative path ending in `.md` (e.g. `EXP3.md`, `docs/lanes/x/SPEC.md`). Hex shas keep
  * working exactly as before.
- * `VERDICT_CORE` captures (1) PASS|FAIL, (2) `h/m/l` counts or the highest-severity letter, (3) the hash or docs target.
+ * idea-2408: a 4-count `PASS|FAIL C/H/M/L <hash>` (reviewers briefed with critical/high/medium/low) is accepted too and
+ * normalised to H/M/L with critical folded into high (H = C + H); 2- and 5-count lines never parse.
+ * `VERDICT_CORE` captures (1) PASS|FAIL, (2) `h/m/l` or `c/h/m/l` counts or the highest-severity letter, (3) the hash or docs target.
  */
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
@@ -33,7 +35,7 @@ const DOCS_SRC = "(?:docs:)?" + REPO_PATH + "\\.md";
 /** The docs token must not run on into an extension (`foo.mdx`), a scheme/drive (`://`), or a path tail (`/`).
  * Bold markers (`__`/`**`) after the token are left in place, not swallowed. */
 const DOCS_BOUNDARY = "(?![A-Za-z0-9.:/])";
-const VERDICT_CORE = "(PASS|FAIL)[ \\t]+(\\d+\\/\\d+\\/\\d+|[HhMmLl])[ \\t]+(" + DOCS_SRC + DOCS_BOUNDARY + "|" + SHA_SRC + ")";
+const VERDICT_CORE = "(PASS|FAIL)[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?|[HhMmLl])[ \\t]+(" + DOCS_SRC + DOCS_BOUNDARY + "|" + SHA_SRC + ")";
 const VERDICT_LINE_SRC = `^[ \\t]*${VERDICT_PREFIX_SRC}${VERDICT_CORE}`;
 /** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold. */
 export const VERDICT_LINE_RE = new RegExp(VERDICT_LINE_SRC, "m");
@@ -109,7 +111,9 @@ export function parseVerdictLine(line) {
   const sev = m[2];
   const hash = m[3];
   if (sev.includes("/")) {
-    const [high, medium, low] = sev.split("/").map(Number);
+    const counts = sev.split("/").map(Number);
+    // idea-2408: C/H/M/L folds critical into high, so every consumer (gate, digest tag) sees the canonical H/M/L shape.
+    const [high, medium, low] = counts.length === 4 ? [counts[0] + counts[1], counts[2], counts[3]] : counts;
     return { verdict, high, medium, low, severity: null, hash };
   }
   return { verdict, high: null, medium: null, low: null, severity: sev.toUpperCase(), hash };
