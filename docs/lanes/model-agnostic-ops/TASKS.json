@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T21:58:35.845Z",
+  "updatedAt": "2026-12-12T22:16:07.273Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -284,6 +284,27 @@
       ],
       "doneCheck": "",
       "status": "done"
+    },
+    {
+      "id": "codex-gate-pin-hooks-feature",
+      "goal": "A5b Fable rn-84cb97adf214 M1: a trusted-project .codex/config.toml [features] hooks=false removes our PreToolUse gate silently (codex-acp marks cwd trusted). Pin features.hooks=true when gating (track in VS_CODEX_GATE), live-check the thread/start route; plus L1 non-object CODEX_CONFIG skips gate, L3 isOurs substring match",
+      "files": [
+        "runner/codex-hook.mjs",
+        "runner/adapters/acp.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "agy-schedule-gate-and-canary",
+      "goal": "A5b Fable rn-e97472ba1dbb: M1 agy native 'schedule' tool (DurationSeconds/Cron + Prompt) not matched by the hook: live-probe if offered in agy acp, deny for workers/drain; M2 agy now 1.5.30, no contract-drift canary: add one (mirror codex-hook-trust-canary), re-run S1-S4; L1 C0-control prefix skips R6, L2 split typed input",
+      "files": [
+        "runner/agy-hook.mjs",
+        "runner/agy-gate/.agents/hooks.json",
+        "test/agy-hook.test.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
     }
   ]
 }
