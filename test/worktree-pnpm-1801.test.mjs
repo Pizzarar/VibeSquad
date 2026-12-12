@@ -80,3 +80,55 @@ test("sweep removal deletes a real node_modules in the worktree (pnpm links insi
     assert.ok(existsSync(join(outside, "keep.txt")), "link target untouched");
   } finally { cleanup(root); }
 });
+
+// ── r1: the CLI must not be held open by the background install; the cap kills the whole process group ──
+import { spawnSync } from "node:child_process";
+import { chmodSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const modUrl = new URL("../server/team-worktrees.mjs", import.meta.url).href;
+function fakePnpm(dir, body) {
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, "pnpm");
+  writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 9.0.0; exit 0; fi\n${body}\n`);
+  chmodSync(f, 0o755);
+}
+const posix = process.platform !== "win32";
+
+test("defaultPnpmInstall returns fast and a parent calling it exits promptly (fake slow pnpm)", { skip: !posix }, () => {
+  const root = join(base, `w${process.pid}-a`);
+  try {
+    fakePnpm(join(root, "bin"), `sleep 60 & echo $! > "${root}/pid"; wait`);
+    mkdirSync(join(root, "wt"), { recursive: true });
+    const code = `import { defaultPnpmInstall } from ${JSON.stringify(modUrl)};
+const r = defaultPnpmInstall({ cwd: ${JSON.stringify(join(root, "wt"))}, env: process.env, logPath: ${JSON.stringify(join(root, "log", "i.log"))} });
+console.log(JSON.stringify(r.started));`;
+    const t0 = Date.now();
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+      env: { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}` }, encoding: "utf8", timeout: 20_000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), "true");
+    assert.ok(Date.now() - t0 < 8000, `parent held open ${Date.now() - t0}ms`);
+    // stop the detached fake install by its own pid
+    try { process.kill(Number(readFileSync(join(root, "pid"), "utf8")), "SIGKILL"); } catch {}
+  } finally { spawnSync("pkill", ["-f", `${root}/bin`]); cleanup(root); }
+});
+
+test("watchdog cap kills pnpm's process group including lifecycle children", { skip: !posix }, async () => {
+  const root = join(base, `w${process.pid}-b`);
+  try {
+    fakePnpm(join(root, "bin"), `sleep 300 & echo $! > "${root}/child"; wait`);
+    mkdirSync(join(root, "wt"), { recursive: true });
+    const wd = fileURLToPath(new URL("../server/pnpm-install-watchdog.mjs", import.meta.url));
+    const res = spawnSync(process.execPath, [wd, "700"], {
+      cwd: join(root, "wt"), env: { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}` }, encoding: "utf8", timeout: 20_000,
+    });
+    assert.equal(res.status, 124, res.stderr);
+    const pid = Number(readFileSync(join(root, "child"), "utf8"));
+    await new Promise((r) => setTimeout(r, 300));
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    assert.equal(alive, false, "lifecycle child survived the cap");
+  } finally { cleanup(root); }
+});

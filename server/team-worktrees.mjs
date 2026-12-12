@@ -531,6 +531,7 @@ export function isPnpmRepo(dir) {
 }
 
 export const PNPM_INSTALL_TIMEOUT_MS = 15 * 60_000;
+const PNPM_WATCHDOG = fileURLToPath(new URL("./pnpm-install-watchdog.mjs", import.meta.url));
 
 function pnpmInstallLogPath(dest, env) {
   return join(resolveManagedCacheRoot(env), "pnpm-install-logs", `${basename(dirname(dest))}-${basename(dest)}.log`);
@@ -541,7 +542,7 @@ function pnpmInstallLogPath(dest, env) {
  * to a log file, bounded by PNPM_INSTALL_TIMEOUT_MS). Returns { started, note? }; never throws for a missing pnpm.
  * Test seam: createManagedWorktree({ pnpmInstall }).
  */
-export function defaultPnpmInstall({ cwd, env, logPath }) {
+export function defaultPnpmInstall({ cwd, env, logPath, capMs = PNPM_INSTALL_TIMEOUT_MS }) {
   const shell = process.platform === "win32";
   const probe = spawnSync("pnpm", ["--version"], { cwd, env, encoding: "utf8", timeout: 10_000, shell });
   if (probe.error || probe.status !== 0) {
@@ -550,8 +551,9 @@ export function defaultPnpmInstall({ cwd, env, logPath }) {
   mkdirSync(dirname(logPath), { recursive: true });
   const fd = openSync(logPath, "a");
   try {
-    const child = spawn("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], {
-      cwd, env, detached: true, stdio: ["ignore", fd, fd], shell, windowsHide: true, timeout: PNPM_INSTALL_TIMEOUT_MS,
+    // A detached node watchdog owns the cap and the process-group kill; the parent holds no timer, so the CLI exits at once.
+    const child = spawn(process.execPath, [PNPM_WATCHDOG, String(capMs)], {
+      cwd, env, detached: true, stdio: ["ignore", fd, fd], windowsHide: true,
     });
     child.on("error", () => {});
     child.unref();
@@ -2541,7 +2543,7 @@ function readBlobs(repo, shas, git) {
  * links whose target exists, then re-capture and compare with the archive. Only a verified restore retires the ref (moved to
  * refs/vs-archive-restored/<unit>/<ms>, never deleted outright). Holds the sweep lock. Returns { ok, reason?, ... }.
  */
-export function restoreArchivedWorktree(unit, { root = resolveManagedWorktreeRoot(), repoRoot = null, git = defaultGit, now = Date.now(), lock = true } = {}) {
+export function restoreArchivedWorktree(unit, { root = resolveManagedWorktreeRoot(), repoRoot = null, git = defaultGit, now = Date.now(), lock = true, env = process.env, pnpmInstall = defaultPnpmInstall } = {}) {
   const name = String(unit ?? "").trim();
   const ref = archiveRef(name);
   const fail = (reason, extra = {}) => ({ ok: false, unit: name, reason, ...extra });
@@ -2645,8 +2647,17 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail }) {
     }
   }
   try {
-    if (!isPnpmRepo(dest)) linkNodeModules(repo, dest, git); // idea-1801: pnpm repos need a real install, never a junction
-  } catch {}
+    if (!isPnpmRepo(dest)) linkNodeModules(repo, dest, git);
+    else {
+      // idea-1801: pnpm repos need a real install, never a junction; same background install as create
+      const r = pnpmInstall({ cwd: dest, env: { ...env, ...buildCacheEnv(env, { cwd: dest }) }, logPath: pnpmInstallLogPath(dest, env) });
+      out.nodeModules = r?.started ? "pnpm-installing" : "pnpm-manual";
+      if (r?.note) out.nodeModulesNote = r.note;
+    }
+  } catch (e) {
+    out.nodeModules = "pnpm-manual";
+    out.nodeModulesNote = `pnpm install not started (${e?.message ?? e}): run \`pnpm install --frozen-lockfile --prefer-offline\` in the worktree`;
+  }
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules
   } catch {}
