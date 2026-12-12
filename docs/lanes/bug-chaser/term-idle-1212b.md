@@ -8,7 +8,7 @@ until the response body has finished". The proxy streams the upstream body strai
 (`Upstream::Pooled(r) => Body::from_stream(r.bytes_stream())`, main.rs:2475; served at :2809). Nothing overrides the
 timeout per request (send_upstream, main.rs:2695-2729). So every stream proxied through the pooled client is cut
 **120 s after it opens**, whether or not it is idle, and the `: ping` frames can't help. The webview's fetch body then
-ends without an `exit` event, and vsStream calls onLost, which prints LOST_NOTICE (src/vsShells.ts:62, src/terminalIo.ts:10-11).
+ends without an `exit` event, and vsStream calls onLost, which prints LOST_NOTICE (src/vsShells.ts:63, src/terminalIo.ts:10-11).
 
 Which desktop setups go through the pooled client:
 - **Remote mode** (mainpc → server PC over https): always. This is the owner's setup. The desktop has no relay mode
@@ -45,7 +45,7 @@ after opening (not after the last keypress), and a terminal you keep typing in s
 relayFetchShim routes `fetch()` of `/__vibesquad/*` to `client.fetch`, an http frame that ends up in the buffering
 dispatcher (relayFetchShim.ts:4). Only `EventSource` goes to the stream bridge (:6). vsStream uses `fetch()`, so a
 relay-paired browser or APK opening a terminal stream gets nothing for 60 s and then a 504. And because the
-`if (!res.ok || !res.body) return;` at vsShells.ts:41 returns *before* the onLost line, the pane stays silently blank.
+`if (!res.ok || !res.body) return;` at vsShells.ts:40 returns *before* the onLost line, the pane stays silently blank.
 Queue this as a separate @bug item (relay plus client; tierA-security if the shim or tunnel changes).
 
 ## What the server exposes for T2
@@ -65,7 +65,7 @@ Queue this as a separate @bug item (relay plus client; tierA-security if the shi
    (use a short injected timeout in the test, not 120 s). Live-Needs: a desktop rebuild (the app's own update), plus
    build and frontend-reload for the client part.
 2. **Client resume (src/vsShells.ts, src/terminalIo.ts, src/TerminalPanel.tsx):** when the stream ends without `exit`
-   (including a `!res.ok` answer, so fix the early `return` at :41), re-subscribe to the same id with backoff
+   (including a `!res.ok` answer, so fix the early `return` at :40), re-subscribe to the same id with backoff
    (0.5/1/2/4/8 s, capped). Treat a **404** as "shell gone" and show the restart/LOST notice then. For any other drop,
    reconnect quietly. Avoid the duplicate replay with a server `?since=<cursor>` on `/stream`: subscribe sends only
    output after the cursor, and each data event carries the running total `n` the client keeps. This is a small change
