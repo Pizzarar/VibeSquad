@@ -342,7 +342,9 @@ test("usa-92 e2e: Overview rows share status order, with fill and drain meters, 
     await assertMeter(pool.locator('[data-window="5h"]'), "drain", "gray", 25, "25% left");
     assert.match(await pool.innerText(), /3rd-party pool \(Claude\/GPT\)/);
     const oc = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
-    await assertMeter(oc.locator('[data-window="credit"]'), "fill", "red", 100, "100% used");
+    const credit = oc.locator('[data-window="credit"]');
+    await assertMeter(credit, "drain", "red", 0, "exhausted");
+    assert.equal(await credit.getByTestId("usage-pbar-value").innerText(), "exhausted");
     assert.match(await oc.locator('[data-testid="usage-pbox-sub"]').innerText(), /DeepSeek credit[\s\S]*exhausted/);
     assert.equal((await oc.innerText()).match(/\$0\.06/g)?.length, 1, "the DeepSeek amount is stated once");
     assert.equal(await page.locator('[data-testid="usage-provider-box"][data-provider="claude"] [data-mode="drain"]').count(), 0);
@@ -448,6 +450,9 @@ test("usa-88 e2e: long credit text ('$12.34 left', 'balance check failed') stays
       assert.ok(m.texts.some((x) => /\$12\.34 left\s+alert at \$10/.test(x)), "balance leads the credit reading");
       assert.deepEqual(m.spill, [], "nothing spills past the box");
       assert.equal(m.meters, 1, "only the successful balance check has a meter");
+      const meter = page.locator('[data-provider="codex"] [data-kind="credit"][data-mode="drain"]').getByRole("progressbar");
+      assert.equal(await meter.getAttribute("aria-valuenow"), "100");
+      assert.equal(await meter.getAttribute("aria-valuetext"), "$12.34 left");
       assert.deepEqual(errs, []);
     } finally { await context.close(); }
   }

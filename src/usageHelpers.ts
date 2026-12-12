@@ -1398,7 +1398,10 @@ export const drainBarTone = (leftPct: number) => leftPct < 10 ? "red" : leftPct 
 
 export function overviewMeter(bar: BoxBar) {
   if (bar.kind === "cap") return { mode: "drain", pct: 0, text: bar.leftText, tone: drainBarTone(0) } as const;
-  if (bar.kind === "credit" && !bar.creditReference) return null;
+  if (bar.kind === "credit") {
+    if (!bar.creditReference) return null;
+    return { mode: "drain", pct: bar.leftPct, text: bar.leftText, tone: fillBarTone(100 - bar.leftPct) } as const;
+  }
   if (bar.kind === "limit" && bar.window === "5h") {
     return { mode: "drain", pct: bar.leftPct, text: bar.leftText, tone: drainBarTone(bar.leftPct) } as const;
   }

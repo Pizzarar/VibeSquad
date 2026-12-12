@@ -81,9 +81,20 @@ test("usa-87: the DeepSeek credit sits under OpenCode with its own bar, capped, 
   assert.equal(b.subs[0].bars[0].leftText, "exhausted");
   assert.match(b.subs[0].bars[0].resetText, /-\$0\.06/);
   assert.equal(b.why, "DeepSeek credit exhausted", "the credit is stated once on its sub-line; the why-line only names it, no second amount or minus glyph");
-  assert.deepEqual(overviewMeter(b.subs[0].bars[0]), { mode: "fill", pct: 100, text: "100% used", tone: "red" });
+  assert.deepEqual(overviewMeter(b.subs[0].bars[0]), { mode: "drain", pct: 0, text: "exhausted", tone: "red" });
   assert.equal(b.subs[0].bars[0].leftPct, 0);
   assert.equal(b.subs[0].bars[0].capped, true);
+});
+
+test("usa-92: credit meters show the remaining balance against the alert threshold", () => {
+  for (const [balance, pct, text, tone] of [
+    [12.34, 100, "$12.34 left", "teal"],
+    [2.50, 25, "$2.50 left", "amber"],
+    [0, 0, "exhausted", "red"],
+  ]) {
+    const [box] = providerBoxes([row("opencode", { credits: [{ provider: "deepseek", balance, currency: "USD", status: "ok" }] })], NOW, 10);
+    assert.deepEqual(overviewMeter(box.subs[0].bars[0]), { mode: "drain", pct, text, tone });
+  }
 });
 
 test("usa-87: a custom provider the code has never seen gets a box; no-key credits are skipped", () => {
@@ -147,7 +158,7 @@ test("usa-92: fill and drain thresholds include their boundary values", () => {
   assert.deepEqual([0, 8, 9.99, 10, 25, 29.99, 30, 100].map(drainBarTone), ["red", "red", "red", "gray", "gray", "gray", "teal", "teal"]);
 });
 
-test("usa-92: only 5h windows drain, including a 5h pool", () => {
+test("usa-92: 5h limits drain, including a 5h pool, and weekly limits fill", () => {
   const [b] = providerBoxes([row("p", { limits: [lim("p", "weekly", 92), lim("p/pool", "5h", 75)] })], NOW);
   assert.deepEqual(b.bars.map(overviewMeter), [{ mode: "fill", pct: 92, text: "92% used", tone: "red" }]);
   assert.deepEqual(b.subs[0].bars.map(overviewMeter), [{ mode: "drain", pct: 25, text: "25% left", tone: "gray" }]);
