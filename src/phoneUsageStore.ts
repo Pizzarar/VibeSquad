@@ -9,7 +9,7 @@ const emit = () => subs.forEach((f) => f());
 const urlOpen = (): boolean => typeof location !== "undefined" && new URLSearchParams(location.search).get("usage") === "1";
 const withUsage = (on: boolean): string => {
   const p = new URLSearchParams(location.search);
-  if (on) p.set("usage", "1"); else p.delete("usage");
+  if (on) p.set("usage", "1"); else { p.delete("usage"); p.delete("tab"); p.delete("provider"); }
   const q = p.toString();
   return `${location.pathname}${q ? `?${q}` : ""}${location.hash}`;
 };
@@ -24,7 +24,7 @@ export function openPhoneUsage(): void {
 /** User Back/Esc/close button: undo our own pushed entry while it is still current; otherwise strip ?usage= in place. */
 export function closePhoneUsage(): void {
   if (!open) return;
-  const mine = pushed && urlOpen() && history.state?.usage === 1;
+  const mine = pushed && urlOpen() && history.state?.usage === 1 && !history.state?.usageTab; // a tab switch pushed more entries: strip in place instead of Back
   open = false;
   pushed = false;
   if (mine) history.back(); // popstate finds no ?usage= and open is already false: nothing more to do

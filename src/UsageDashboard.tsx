@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, rolesSummary, usageOpenKey, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, USAGE_TABS, USAGE_TAB_KEY, resolveUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, rolesSummary, usageOpenKey, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { usePref } from "./prefs";
 import type { PinHandler } from "./PinGrid";
@@ -201,9 +201,9 @@ function CreditCard({ c, thresholdUsd, now }: { c: CreditRow; thresholdUsd: numb
 }
 
 /** Collapsed-by-default section; open state persists in localStorage under vs.usage.open.<id>. */
-function Collapse({ id, testid, summary, className, children }: { id: string; testid: string; summary: string; className?: string; children: ReactNode }) {
+function Collapse({ id, testid, summary, className, defaultOpen, children }: { id: string; testid: string; summary: string; className?: string; defaultOpen?: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(() => {
-    try { return localStorage.getItem(usageOpenKey(id)) === "1"; } catch { return false; }
+    try { const v = localStorage.getItem(usageOpenKey(id)); return v === null ? Boolean(defaultOpen) : v === "1"; } catch { return Boolean(defaultOpen); }
   });
   return (
     <details
@@ -219,6 +219,16 @@ function Collapse({ id, testid, summary, className, children }: { id: string; te
       <summary className="usage-collapse-head">{summary}</summary>
       {children}
     </details>
+  );
+}
+
+/** usa-82: always-open section inside a tab (the old collapses survive only on the long lane and profile tables). */
+function Panel({ testid, summary, className, children }: { id: string; testid: string; summary: string; className?: string; children: ReactNode }) {
+  return (
+    <section className={`usage-panel${className ? ` ${className}` : ""}`} data-testid={testid}>
+      <div className="usage-panel-head">{summary}</div>
+      {children}
+    </section>
   );
 }
 
@@ -393,6 +403,31 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   const qualitySummary = useMemo(() => buildQualitySummary(data?.merged?.units), [data]);
   const qualityByModel = useMemo(() => buildQualityByModel(data?.merged?.units), [data]);
 
+  const [tab, setTab] = useState<UsageTab>(() => {
+    let stored: string | null = null;
+    try { stored = localStorage.getItem(USAGE_TAB_KEY); } catch { /* storage unavailable */ }
+    return resolveUsageTab(typeof location === "undefined" ? "" : location.search, stored);
+  });
+  // Back/Forward: the URL is the source of truth for ?tab=.
+  useEffect(() => {
+    const onPop = () => setTab(resolveUsageTab(location.search, null));
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  const pickTab = (next: UsageTab) => {
+    if (next === tab) return;
+    setTab(next);
+    try { localStorage.setItem(USAGE_TAB_KEY, next); } catch { /* storage unavailable */ }
+    try { history.pushState({ ...(history.state ?? {}), usageTab: next }, "", usageTabUrl(location, next)); } catch { /* no history */ }
+  };
+  const onTabKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const next = nextUsageTab(tab, e.key);
+    if (!next) return;
+    e.preventDefault();
+    pickTab(next);
+    requestAnimationFrame(() => document.getElementById(`usage-tab-${next}`)?.focus());
+  };
+
   const review = data?.usageReview;
   const running = Boolean(review?.inFlight) || reviewBusy;
   const reviewStatus = usageReviewStatus(review, now);
@@ -416,30 +451,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   const roleTotal = roles.reduce((s, r) => s + r.inputTokens + r.outputTokens, 0);
   const click = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: (s.dir * -1) as 1 | -1 } : { key, dir: key === "lane" ? 1 : -1 }));
 
-  return (
-    <div className={`squads-dashboard${stale ? " is-stale" : ""}`} data-testid="squads-dashboard" aria-busy={stale}>
-      <AngelBezel pin={perfection?.pin ?? null} onOpen={perfection?.onOpen} />
-      <TriageCrt now={now} review={review} running={running} status={reviewStatus} error={reviewError} onInterval={changeInterval} onRun={runNow} />
-      <div className="usage-title-row">
-        <div className="usage-title">Usage</div>
-        {data.squads && data.squads.length > 0 && (
-          <div className="usage-squad-filter" data-testid="usage-squad-filter" role="group" aria-label="Squad filter">
-            <span className="usage-squad-label small muted">Squad:</span>
-            {[null, ...data.squads].map((id) => (
-              <button
-                key={id ?? "all"}
-                type="button"
-                className={`usage-squad-pill${activeSquad === id ? " is-active" : ""}`}
-                data-squad={id ?? "all"}
-                aria-pressed={activeSquad === id}
-                onClick={() => pickSquad(id)}
-              >
-                {id ? squadLabel(id) : "All Squads"}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+  const secLimits = (
       <div className="usage-limits" data-testid="usage-limits">
         {(() => {
           const visibleCredits = (data?.credits ?? []).filter((c) => c.status !== "no-key");
@@ -455,9 +467,11 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           );
         })()}
       </div>
-
+  );
+  const secAutonomy = (
+    <>
       {data.autonomy && (
-        <Collapse id="autonomy" testid="usage-autonomy-collapse" summary={autonomySummary(data.autonomy, activeSquad)}>
+        <Panel id="autonomy" testid="usage-autonomy-collapse" summary={autonomySummary(data.autonomy, activeSquad)}>
         <section className="usage-autonomy" data-testid="usage-autonomy-strip">
           <div className="usage-cohort-tiles">
             {autonomyTiles(data.autonomy).map((t) => (
@@ -503,10 +517,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             </div>
           )}
         </section>
-        </Collapse>
+        </Panel>
       )}
-
-      <Collapse id="plans" testid="usage-plans" summary={plansSummary(data.planScores)}>
+    </>
+  );
+  const secPlans = (
+    <>
+      <Panel id="plans" testid="usage-plans" summary={plansSummary(data.planScores)}>
         <section className="usage-plans" data-testid="usage-plans-body">
           {data.planScores && data.planScores.byLane.length > 0 ? (
             <div className="usage-table-wrap">
@@ -540,7 +557,19 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                   Per lead: {data.planScores.byLead.map((l) => `${l.lane ?? "?"} ${l.lead.slice(-6)} ${l.done}/${l.started}`).join(" · ")}
                 </div>
               )}
-              {data.planScores.plans && data.planScores.plans.length > 0 && (
+              <div className="small muted">Score = done / started over plans started more than 3 days ago. Open for 7+ days is stale.</div>
+            </div>
+          ) : (
+            <div className="usage-empty muted small" data-testid="usage-plans-empty">no plan-tagged handoffs yet — appears after the next `vs log handoff --plan`</div>
+          )}
+        </section>
+      </Panel>
+    </>
+  );
+  const secPlanRows = (
+    <>
+      {data.planScores?.plans && data.planScores.plans.length > 0 && (
+        <Panel id="plan-rows" testid="usage-plan-rows-panel" summary="Plan drilldown">
                 <div className="usage-plan-rows" data-testid="usage-plan-rows">
                   <div className="usage-plan-grid usage-plan-head small muted">
                     <span>Plan</span><span>Status</span><span>Lane</span><span>Lead</span><span className="num">Started</span><span className="num">Cycle</span>
@@ -566,16 +595,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                     </details>
                   ))}
                 </div>
-              )}
-              <div className="small muted">Score = done / started over plans started more than 3 days ago. Open for 7+ days is stale.</div>
-            </div>
-          ) : (
-            <div className="usage-empty muted small" data-testid="usage-plans-empty">no plan-tagged handoffs yet — appears after the next `vs log handoff --plan`</div>
-          )}
-        </section>
-      </Collapse>
-
-      <Collapse id="ready-time" testid="usage-ready-time" summary={readyTimeSummary(data.readyTime, data.compaction)}>
+        </Panel>
+      )}
+    </>
+  );
+  const secReady = (
+    <>
+      <Panel id="ready-time" testid="usage-ready-time" summary={readyTimeSummary(data.readyTime, data.compaction)}>
         <section className="usage-ready" data-testid="usage-ready-time-body">
           <div className="usage-ready-pill small" data-testid="usage-ready-pill" title="VS Runner spawn vs the old Paseo spawn (median)">{readyPillText(data.readyTime)}</div>
           <div className="usage-cohort-tiles">
@@ -619,9 +645,11 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             <div className="usage-empty muted small" data-testid="usage-ready-empty">no ready-time data yet — appears after the next run starts</div>
           )}
         </section>
-      </Collapse>
-
-      <Collapse id="roles" testid="usage-roles-collapse" summary={rolesSummary(data.coordination?.coordinationShare, flagged.length, storms.length)}>
+      </Panel>
+    </>
+  );
+  const secRoles = (
+    <Panel id="roles" testid="usage-roles-collapse" summary={rolesSummary(data.coordination?.coordinationShare, flagged.length, storms.length)}>
       <div className="usage-split">
         <div className="usage-roles" data-testid="usage-roles">
           <div className="usage-sub">Role split</div>
@@ -639,6 +667,12 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             <div className="small muted usage-coord">coordination {pct(data.coordination.coordinationShare)} vs execution {pct(1 - data.coordination.coordinationShare)} of tokens</div>
           )}
         </div>
+      </div>
+    </Panel>
+  );
+  const secLoops = (
+    <Panel id="loops" testid="usage-loops-collapse" summary="Loop flags &amp; spawn storms">
+      <div className="usage-split">
         <div className="usage-loops" data-testid="usage-loops">
           <div className="usage-sub">Loop flags {flagged.length > 0 && <span className="usage-flag">{flagged.length}</span>}</div>
           {flagged.length === 0 ? (
@@ -669,9 +703,11 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           </div>
         )}
       </div>
-      </Collapse>
-
-      <Collapse id="lanes" testid="usage-lane-collapse" summary={laneSummary(rows)}>
+    </Panel>
+  );
+  const secLanes = (
+    <>
+      <Collapse defaultOpen id="lanes" testid="usage-lane-collapse" summary={laneSummary(rows)}>
       <div className="usage-table-wrap">
         <table className="usage-table" data-testid="usage-lane-table">
           <thead>
@@ -711,9 +747,12 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         </table>
       </div>
       </Collapse>
-
+    </>
+  );
+  const secProfiles = (
+    <>
       {data.byProfile && (
-        <Collapse id="profiles" testid="usage-profile-collapse" className="usage-profiles" summary={profileSummary(allProfiles)}>
+        <Collapse defaultOpen id="profiles" testid="usage-profile-collapse" className="usage-profiles" summary={profileSummary(allProfiles)}>
           <div className="usage-kind-filter" role="group" aria-label="Profile kind filter" data-testid="usage-profile-kind-filter">
             {PROFILE_KIND_FILTERS.map((f) => (
               <button
@@ -775,9 +814,12 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           )}
         </Collapse>
       )}
-
+    </>
+  );
+  const secEfficiency = (
+    <>
       {(data.cohorts || data.floor || leadLongRows) && (
-        <Collapse id="efficiency" testid="usage-efficiency-collapse" summary={efficiencySummary(data.cohorts, data.floor)}>
+        <Panel id="efficiency" testid="usage-efficiency-collapse" summary={efficiencySummary(data.cohorts, data.floor)}>
         <section className="usage-efficiency" data-testid="usage-efficiency-strip">
           {data.cohorts && (
             <>
@@ -833,7 +875,15 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               ))}
             </div>
           )}
-          {laneRoleTile && laneRoleTile.length > 0 && (
+        </section>
+      </Panel>
+      )}
+    </>
+  );
+  const secLaneRole = (
+    <>
+      {laneRoleTile && laneRoleTile.length > 0 && (
+        <Panel id="lane-role" testid="usage-lane-role-panel" summary="Long turns by lane × role">
             <div className="usage-lane-role" data-testid="usage-lane-role">
               <div className="usage-cohort-label small">Long turns by lane × role (sorted by loop $)</div>
               <div className="usage-table-wrap">
@@ -852,13 +902,14 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                 </table>
               </div>
             </div>
-          )}
-        </section>
-        </Collapse>
+        </Panel>
       )}
-
-      {(data.savings || workflows.length > 0 || data.burstCohorts || qualityByModel.length > 0) && (
-        <Collapse id="workflows" testid="usage-workflows-collapse" summary={workflowSummary(data.savings, workflows.length)}>
+    </>
+  );
+  const secWorkflows = (
+    <>
+      {(data.savings || workflows.length > 0) && (
+        <Panel id="workflows" testid="usage-workflows-collapse" summary={workflowSummary(data.savings, workflows.length)}>
         <section className="usage-workflows" data-testid="usage-workflows">
           <div className="usage-review-head">
             <div className="usage-sub">Savings vs solo workflow &amp; Model × Stakes → Reviewer pairs</div>
@@ -893,6 +944,55 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               </div>
             </div>
           )}
+          {workflows.length === 0 ? (
+            <div className="small muted">no merged units tagged yet</div>
+          ) : (
+            <div className="usage-table-wrap">
+              <table className="usage-table" data-testid="usage-workflow-table">
+                <thead>
+                  <tr>
+                    <th title="Implementer model · stakes -> reviewer family">Model × Stakes → Reviewer</th>
+                    <th className="num">Units</th>
+                    <th className="num">1st-try PASS %</th>
+                    <th className="num">Avg rev rounds</th>
+                    <th className="num">Cost/unit</th>
+                    <th className="num">Cost/100 LOC</th>
+                    <th className="num">Avg cycle</th>
+                    <th className="num">Fix rate</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {workflows.map((w) => (
+                    <tr key={w.workflowMode} data-workflow={w.workflowMode}>
+                      <td>
+                        {w.workflowMode}
+                        {formatFamilySuffix(w.byFamily) && <span className="small muted" title="Per quota family; $/unit (implementerCostUsd) includes implementer runs whose unit never merged, so it is an upper bound"> ({formatFamilySuffix(w.byFamily)})</span>}
+                        {lowCostCoverage(w.costCoverage) && (
+                          <span className="usage-estimate usage-low-coverage" title={`Cost known for ${pctText(w.costCoverage)} of units; non-Claude cost may be missing`}>low cost data</span>
+                        )}
+                      </td>
+                      <td className="num">{w.units}</td>
+                      <td className="num">{pctText(w.firstTryPassRate)}</td>
+                      <td className={`num${w.avgReviewRounds >= HIGH_REVIEW_ROUNDS ? " usage-high" : ""}`}>{w.avgReviewRounds.toFixed(1)}</td>
+                      <td className="num">{w.costCoverage === 0 ? "—" : usdText(w.costPerUnit)}</td>
+                      <td className="num">{w.costCoverage === 0 ? "—" : usdText(w.costPer100Loc)}</td>
+                      <td className="num">{dur(w.avgUnitCycleMs)}</td>
+                      <td className={`num${w.fixAfterMergeRate >= HIGH_FIX_RATE ? " usage-high" : ""}`}>{pctText(w.fixAfterMergeRate)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+        </Panel>
+      )}
+    </>
+  );
+  const secQuality = (
+    <>
+      {(data.burstCohorts || qualityByModel.length > 0) && (
+        <Panel id="quality" testid="usage-quality-panel" summary="Quality by model &amp; burst size">
           {qualityByModel.length > 0 && (
             <div data-testid="usage-quality-section">
               <div className="usage-sub">Quality by implementer model (sorted by 1st-try PASS %, $/unit tiebreak)</div>
@@ -953,50 +1053,68 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               </div>
             </div>
           )}
-          {workflows.length === 0 ? (
-            <div className="small muted">no merged units tagged yet</div>
-          ) : (
-            <div className="usage-table-wrap">
-              <table className="usage-table" data-testid="usage-workflow-table">
-                <thead>
-                  <tr>
-                    <th title="Implementer model · stakes -> reviewer family">Model × Stakes → Reviewer</th>
-                    <th className="num">Units</th>
-                    <th className="num">1st-try PASS %</th>
-                    <th className="num">Avg rev rounds</th>
-                    <th className="num">Cost/unit</th>
-                    <th className="num">Cost/100 LOC</th>
-                    <th className="num">Avg cycle</th>
-                    <th className="num">Fix rate</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {workflows.map((w) => (
-                    <tr key={w.workflowMode} data-workflow={w.workflowMode}>
-                      <td>
-                        {w.workflowMode}
-                        {formatFamilySuffix(w.byFamily) && <span className="small muted" title="Per quota family; $/unit (implementerCostUsd) includes implementer runs whose unit never merged, so it is an upper bound"> ({formatFamilySuffix(w.byFamily)})</span>}
-                        {lowCostCoverage(w.costCoverage) && (
-                          <span className="usage-estimate usage-low-coverage" title={`Cost known for ${pctText(w.costCoverage)} of units; non-Claude cost may be missing`}>low cost data</span>
-                        )}
-                      </td>
-                      <td className="num">{w.units}</td>
-                      <td className="num">{pctText(w.firstTryPassRate)}</td>
-                      <td className={`num${w.avgReviewRounds >= HIGH_REVIEW_ROUNDS ? " usage-high" : ""}`}>{w.avgReviewRounds.toFixed(1)}</td>
-                      <td className="num">{w.costCoverage === 0 ? "—" : usdText(w.costPerUnit)}</td>
-                      <td className="num">{w.costCoverage === 0 ? "—" : usdText(w.costPer100Loc)}</td>
-                      <td className="num">{dur(w.avgUnitCycleMs)}</td>
-                      <td className={`num${w.fixAfterMergeRate >= HIGH_FIX_RATE ? " usage-high" : ""}`}>{pctText(w.fixAfterMergeRate)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-        </Collapse>
+        </Panel>
       )}
-
+    </>
+  );
+  return (
+    <div className={`squads-dashboard${stale ? " is-stale" : ""}`} data-testid="squads-dashboard" aria-busy={stale}>
+      <AngelBezel pin={perfection?.pin ?? null} onOpen={perfection?.onOpen} />
+      <div className="usage-title-row">
+        <div className="usage-title">Usage</div>
+        {data.squads && data.squads.length > 0 && (
+          <div className="usage-squad-filter" data-testid="usage-squad-filter" role="group" aria-label="Squad filter">
+            <span className="usage-squad-label small muted">Squad:</span>
+            {[null, ...data.squads].map((id) => (
+              <button
+                key={id ?? "all"}
+                type="button"
+                className={`usage-squad-pill${activeSquad === id ? " is-active" : ""}`}
+                data-squad={id ?? "all"}
+                aria-pressed={activeSquad === id}
+                onClick={() => pickSquad(id)}
+              >
+                {id ? squadLabel(id) : "All Squads"}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="usage-tabs" role="tablist" aria-label="Usage sections" data-testid="usage-tabs" onKeyDown={onTabKey}>
+        {USAGE_TABS.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            role="tab"
+            id={`usage-tab-${t.key}`}
+            aria-selected={tab === t.key}
+            aria-controls={`usage-tabpanel-${t.key}`}
+            tabIndex={tab === t.key ? 0 : -1}
+            className="usage-tab"
+            data-testid={`usage-tab-${t.key}`}
+            data-tab={t.key}
+            onClick={() => pickTab(t.key)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div className="usage-tabpanel" role="tabpanel" id={`usage-tabpanel-${tab}`} aria-labelledby={`usage-tab-${tab}`} tabIndex={0} data-testid={`usage-tabpanel-${tab}`} data-tab={tab}>
+        {tab === "overview" && (
+          <>
+            <TriageCrt now={now} review={review} running={running} status={reviewStatus} error={reviewError} onInterval={changeInterval} onRun={runNow} />
+            {secLimits}
+            <div className="usage-empty muted small" data-testid="usage-providers-strip-placeholder">Providers strip arrives with the provider overview (usa-83).</div>
+          </>
+        )}
+        {tab === "providers" && (
+          <div className="usage-empty muted small" data-testid="usage-providers-placeholder">Provider table and detail arrive with usa-83.</div>
+        )}
+        {tab === "routing" && (<>{secReady}{secLoops}</>)}
+        {tab === "quality" && (<>{secQuality}{secPlans}</>)}
+        {tab === "cost" && (<>{secEfficiency}{secWorkflows}{secProfiles}{secRoles}</>)}
+        {tab === "lanes" && (<>{secLanes}{secPlanRows}{secLaneRole}{secAutonomy}</>)}
+      </div>
     </div>
   );
 }

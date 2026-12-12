@@ -1256,3 +1256,39 @@ export function buildQualityByModel(units: readonly MergedUnit[] | null | undefi
       return b.units - a.units || a.model.localeCompare(b.model);
     });
 }
+
+// usa-82: usage dashboard tabs. State lives in the URL (?tab=, ?provider= reserved for usa-83) and localStorage.
+export const USAGE_TABS = [
+  { key: "overview", label: "Overview" },
+  { key: "providers", label: "Providers" },
+  { key: "routing", label: "Routing" },
+  { key: "quality", label: "Quality" },
+  { key: "cost", label: "Cost" },
+  { key: "lanes", label: "Lanes" },
+] as const;
+export type UsageTab = (typeof USAGE_TABS)[number]["key"];
+export const USAGE_TAB_KEY = "vs.usage.tab";
+export const DEFAULT_USAGE_TAB: UsageTab = "overview";
+
+export const parseUsageTab = (v: string | null | undefined): UsageTab | null => USAGE_TABS.find((t) => t.key === v)?.key ?? null;
+/** Tab from the URL query, else the stored one, else Overview. */
+export function resolveUsageTab(search: string, stored: string | null): UsageTab {
+  return parseUsageTab(new URLSearchParams(search).get("tab")) ?? parseUsageTab(stored) ?? DEFAULT_USAGE_TAB;
+}
+/** URL for a tab: keeps every other param (?usage=1, ?provider=); Overview drops ?tab= so the default URL stays clean. */
+export function usageTabUrl(loc: { pathname: string; search: string; hash: string }, tab: UsageTab): string {
+  const p = new URLSearchParams(loc.search);
+  if (tab === DEFAULT_USAGE_TAB) p.delete("tab"); else p.set("tab", tab);
+  const q = p.toString();
+  return `${loc.pathname}${q ? `?${q}` : ""}${loc.hash}`;
+}
+/** Arrow/Home/End roving focus for the tablist: returns the next tab, or null for other keys. */
+export function nextUsageTab(cur: UsageTab, key: string): UsageTab | null {
+  const i = USAGE_TABS.findIndex((t) => t.key === cur);
+  const n = USAGE_TABS.length;
+  if (key === "ArrowRight" || key === "ArrowDown") return USAGE_TABS[(i + 1) % n].key;
+  if (key === "ArrowLeft" || key === "ArrowUp") return USAGE_TABS[(i + n - 1) % n].key;
+  if (key === "Home") return USAGE_TABS[0].key;
+  if (key === "End") return USAGE_TABS[n - 1].key;
+  return null;
+}

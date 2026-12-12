@@ -2555,3 +2555,10 @@ html[data-vibe="boring"] .boring-decision-pill-name { white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-pill-count { font: 600 11px/14px var(--mono); color: var(--text-3); }
 html[data-vibe="boring"] .boring-decision-pill.on .boring-decision-pill-count { color: var(--text-2); }
 html[data-vibe="boring"] .boring-decision-pill-staged-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+
+/* usa-82: usage tabs in Boring mode */
+html[data-vibe="boring"] .usage-tabs { border-bottom: 0; gap: 4px; }
+html[data-vibe="boring"] .usage-tab { border: 0; border-radius: 10px; background: var(--panel-hi); box-shadow: none; }
+html[data-vibe="boring"] .usage-tab[aria-selected="true"] { background: var(--cyan); color: var(--on-accent); box-shadow: none; }
+html[data-vibe="boring"] .usage-panel { background: var(--panel); border: 0; border-radius: 14px; box-shadow: none; padding: 12px 16px; }
+html[data-vibe="boring"] .usage-panel-head { font-size: 13px; text-transform: none; letter-spacing: 0; font-weight: 500; }
