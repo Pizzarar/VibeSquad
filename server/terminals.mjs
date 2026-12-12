@@ -145,14 +145,24 @@ export class TerminalManager {
     const t = this.get(id);
     t.name = String(name ?? "").slice(0, 60) || t.name;
   }
-  /** Replays the scrollback, then live output. Returns an unsubscribe function. */
-  subscribe(id, { onData, onExit }) {
+  /**
+   * Replays the scrollback, then live output. Returns an unsubscribe function. onData gets (text, n): n is the output
+   * cursor after that text (the poll() cursor), so a client that loses its stream re-subscribes with `since: n` and gets
+   * only what it missed (PLAN_INBOX_1212B T2). No `since` (or a negative one) replays the whole retained scrollback.
+   * A `since` that already scrolled out calls onGap({ from, to }) before replaying from the oldest retained char.
+   */
+  subscribe(id, { onData, onExit, onGap }, { since } = {}) {
     const t = this.get(id);
-    if (t.buf) onData(t.buf);
+    const base = t.total - t.buf.length;
+    let from = Number.isFinite(since) && since >= 0 ? Math.min(since, t.total) : base;
+    if (from < base) { onGap?.({ from, to: base }); from = base; }
+    const replay = t.buf.slice(from - base);
+    if (replay) onData(replay, t.total);
     if (t.exited) { onExit(t.exited); return () => {}; }
-    t.events.on("data", onData);
+    const data = (d) => onData(d, t.total);
+    t.events.on("data", data);
     t.events.on("exit", onExit);
-    return () => { t.events.off("data", onData); t.events.off("exit", onExit); };
+    return () => { t.events.off("data", data); t.events.off("exit", onExit); };
   }
   /** The retained scrollback; `max` keeps only its last `max` chars. */
   output(id, max) {

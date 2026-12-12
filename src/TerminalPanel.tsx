@@ -4,10 +4,10 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { DEMO } from "./demoFlag";
-import { LOST_NOTICE, exitNotice, isCopyKey, isPasteKey, makeInputSender, readClipboardText } from "./terminalIo";
+import { LOST_NOTICE, RESUME_GAP_NOTICE, exitNotice, isCopyKey, isPasteKey, makeInputSender, readClipboardText } from "./terminalIo";
 import { captureFileName, captureText } from "./fileOps";
 import {
-  vsCreateTerminal, vsKillTerminal, vsListTerminals, vsStream, vsTerminalInput, vsTerminalOutput, vsTerminalRename, vsTerminalResize, vsTerminalStreamUrl,
+  vsCreateTerminal, vsKillTerminal, vsListTerminals, vsTerminalInput, vsTerminalOutput, vsTerminalRename, vsTerminalResize, vsTerminalStream,
 } from "./vsShells";
 import {
   detectPortsInText,
@@ -114,6 +114,14 @@ export function TerminalPanel({ agent }: { agent: PaseoAgent }) {
     }
   }, []);
 
+  /** Streams a terminal into its pane. A dropped stream resumes quietly; the lost notice only shows once the shell is gone. */
+  const streamTerminal = useCallback((id: string) => vsTerminalStream(id, {
+    onData: (d) => writeToTerm(id, d),
+    onExit: (code, reason) => writeToTerm(id, exitNotice(code, reason)),
+    onGone: () => writeToTerm(id, LOST_NOTICE),
+    onGap: () => writeToTerm(id, RESUME_GAP_NOTICE),
+  }), [writeToTerm]);
+
   const mountXterm = useCallback((terminalId: string, el: HTMLDivElement) => {
     if (termInstancesRef.current.has(terminalId)) return;
     const term = new Terminal({
@@ -176,8 +184,7 @@ export function TerminalPanel({ agent }: { agent: PaseoAgent }) {
 
     function subscribeToTerminal(terminalId: string) {
       vsTerminalIds.add(terminalId);
-      const stop = vsStream(vsTerminalStreamUrl(terminalId), (d) => writeToTerm(terminalId, d), (code, reason) => writeToTerm(terminalId, exitNotice(code, reason)), () => writeToTerm(terminalId, LOST_NOTICE));
-      unsubsRef.current.set(terminalId, stop);
+      unsubsRef.current.set(terminalId, streamTerminal(terminalId));
     }
 
     async function loadTerminals() {
@@ -257,7 +264,7 @@ export function TerminalPanel({ agent }: { agent: PaseoAgent }) {
       setActiveId(termId);
 
       vsTerminalIds.add(termId);
-      unsubsRef.current.set(termId, vsStream(vsTerminalStreamUrl(termId), (d) => writeToTerm(termId, d), (code, reason) => writeToTerm(termId, exitNotice(code, reason)), () => writeToTerm(termId, LOST_NOTICE)));
+      unsubsRef.current.set(termId, streamTerminal(termId));
     } catch (e) {
       console.error("createTerminal failed", e);
       setTabErr(`New terminal failed: ${e instanceof Error ? e.message : String(e)}`);

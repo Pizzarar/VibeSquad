@@ -467,3 +467,88 @@ test("terminal: poll is a cursor read (retained start, no gaps, dropped, exit on
     assert.deepEqual(rest.exited, { code: 3 });
   } finally { m.killAll(); rmq(dir); }
 });
+
+// ---- PLAN_INBOX_1212B T2: resume a dropped stream with ?since=<cursor> ----
+test("terminal: subscribe since=<cursor> replays only what was missed, flags a scrolled-out gap, n is the poll cursor", async () => {
+  const dir = tmp();
+  const m = new TerminalManager({ pty: null, shell: fakeShell });
+  try {
+    const t = await m.create({ cwd: dir });
+    m.input(t.id, "one\r");
+    assert.ok(await until(() => m.output(t.id).includes("got:one")));
+    const first = [];
+    const off = m.subscribe(t.id, { onData: (d, n) => first.push([d, n]), onExit: () => {} });
+    const cursor = first.at(-1)[1];
+    assert.equal(cursor, m.poll(t.id).next, "n after the replay is the poll cursor");
+    off(); // the stream drops
+    m.input(t.id, "two\r");
+    assert.ok(await until(() => m.output(t.id).includes("got:two")));
+
+    const resumed = [];
+    let gap = null;
+    const off2 = m.subscribe(t.id, { onData: (d, n) => resumed.push([d, n]), onExit: () => {}, onGap: (g) => { gap = g; } }, { since: cursor });
+    const text = resumed.map(([d]) => d).join("");
+    assert.equal(gap, null);
+    assert.ok(text.includes("got:two") && !text.includes("got:one"), "no duplicate of what the client already had");
+    assert.equal(first.map(([d]) => d).join("") + text, m.output(t.id), "old + resumed = the exact output");
+    m.input(t.id, "three\r");
+    assert.ok(await until(() => resumed.map(([d]) => d).join("").includes("got:three")));
+    assert.equal(resumed.at(-1)[1], m.poll(t.id).next, "live chunks carry the running cursor");
+    off2();
+
+    // No since: today's full replay.
+    const full = [];
+    m.subscribe(t.id, { onData: (d) => full.push(d), onExit: () => {} })();
+    assert.equal(full.join(""), m.output(t.id));
+
+    // A cursor that scrolled out: gap first, then the oldest retained output.
+    const inner = m.get(t.id);
+    inner.buf = inner.buf.slice(10); // what SCROLLBACK_CHARS trimming does, without writing 200k chars
+    const base = inner.total - inner.buf.length;
+    const late = [];
+    m.subscribe(t.id, { onData: (d) => late.push(d), onExit: () => {}, onGap: (g) => { gap = g; } }, { since: 2 })();
+    assert.deepEqual(gap, { from: 2, to: base });
+    assert.equal(late.join(""), inner.buf);
+
+    // Exit: resuming an exited shell replays the tail, then exit.
+    m.input(t.id, "quit\r");
+    assert.ok(await until(() => m.get(t.id).exited));
+    let exit = null;
+    const tail = [];
+    m.subscribe(t.id, { onData: (d) => tail.push(d), onExit: (e) => { exit = e; } }, { since: m.poll(t.id).next });
+    assert.deepEqual(exit, { code: 3 });
+    assert.equal(tail.join(""), "");
+  } finally { m.killAll(); rmq(dir); }
+});
+
+test("api: /stream?since= resumes without duplicates and sends event: gap for a scrolled-out cursor", async () => {
+  await withApi(async ({ base, post, root, terminals }) => {
+    const { terminal } = await (await post("/terminals", { cwd: root, name: "t" })).json();
+    assert.equal((await post(`/terminals/${terminal.id}/input`, { data: "one\r" })).status, 200);
+    assert.ok(await until(() => terminals.output(terminal.id).includes("got:one")));
+    const readUntil = async (url, want) => {
+      const res = await fetch(url);
+      assert.equal(res.status, 200);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let text = "";
+      while (!want(text)) { const { value, done } = await reader.read(); if (done) break; text += dec.decode(value); }
+      await reader.cancel().catch(() => {});
+      return text;
+    };
+    const first = await readUntil(`${base}/terminals/${terminal.id}/stream`, (s) => s.includes("got:one"));
+    const n = Math.max(...[...first.matchAll(/"n":(\d+)/g)].map((x) => Number(x[1])));
+    assert.equal(n, terminals.poll(terminal.id).next);
+    assert.equal((await post(`/terminals/${terminal.id}/input`, { data: "two\r" })).status, 200);
+    assert.ok(await until(() => terminals.output(terminal.id).includes("got:two")));
+    const resumed = await readUntil(`${base}/terminals/${terminal.id}/stream?since=${n}`, (s) => s.includes("got:two"));
+    assert.ok(!resumed.includes("got:one"), "resume skips what the client had");
+    assert.ok(!/^event: gap/m.test(resumed));
+
+    const inner = terminals.get(terminal.id);
+    inner.buf = inner.buf.slice(5);
+    const gapped = await readUntil(`${base}/terminals/${terminal.id}/stream?since=0`, (s) => s.includes("got:two"));
+    assert.match(gapped, /^event: gap\ndata: \{"from":0,"to":5\}/m);
+    assert.ok(gapped.indexOf("event: gap") < gapped.indexOf("got:two"), "the gap comes before the replay");
+  });
+});
