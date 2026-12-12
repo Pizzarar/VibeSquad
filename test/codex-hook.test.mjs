@@ -1,19 +1,20 @@
 // acp-shell-gate-codex (docs/lanes/model-agnostic-ops/SPEC.md): codex runs each command as a literal `/bin/bash -lc '<cmd>'` and
 // ignores $SHELL (probe rn-bd8ff2e73408: SHELL=<shim>, `sleep 45` ran 45 s), so the ACP $SHELL gate misses it. The same checks reach
-// codex through its native PreToolUse hook: the ACP adapter puts runner/codex-hook.mjs into codex-acp's CODEX_CONFIG (hooks, plus
-// bypass_hook_trust so the session-flag hook runs; workers also get features.unified_exec_tty=false). Here: the pure decision, the
-// injected hook command run the way codex runs it (`sh -c`, codex's PreToolUse payload on stdin, the env the runner builds), the
-// CODEX_CONFIG merge, and the adapter wiring. No provider is called live (live check: the commit message / SPEC row).
+// codex through its native PreToolUse hook: the ACP adapter puts runner/codex-hook.mjs into codex-acp's CODEX_CONFIG (hooks, plus a
+// hooks.state trust entry for that one hook, never bypass_hook_trust; workers also get features.unified_exec_tty=false). Here: the
+// pure decision, the injected hook command run the way codex runs it (`sh -c`, codex's PreToolUse payload on stdin, the env the
+// runner builds), the CODEX_CONFIG merge, the adapter wiring, and (when a codex binary is installed) codex's own hooks/list verdict:
+// our hook trusted, a planted project .codex/hooks.json not. No model is called (live check: the commit message / SPEC row).
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, test } from "node:test";
-import { CODEX_HOOK, CODEX_SHELL_TOOL, codexGateEnv, codexHookCommand, codexHookDecision } from "../runner/codex-hook.mjs";
+import { CODEX_GATE_MARK_ENV, CODEX_HOOK, CODEX_SHELL_TOOL, codexCommandText, codexGateEnv, codexHookCommand, codexHookDecision, codexHookGroup, codexHookHash, codexHookKey } from "../runner/codex-hook.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { agentEnv } from "../runner/runner.mjs";
 import { shellCommandRefusal } from "../runner/rule-gates.mjs";
@@ -30,7 +31,7 @@ const openDrain = () => writeFileSync(drainFile, JSON.stringify({ kind: "restart
 const closeDrain = () => rmSync(drainFile, { force: true });
 
 const base = { ...process.env, HOME: join(root, "home"), SHELL: "/bin/bash" };
-for (const k of ["VS_AGENT_ID", "VS_ROLE", "VS_LANE", "VS_TEAM", "VS_SHELL_GATE", "VS_SHELL_REAL", "VS_SHELL_GATE_DRAIN", "CODEX_CONFIG"]) delete base[k];
+for (const k of ["VS_AGENT_ID", "VS_ROLE", "VS_LANE", "VS_TEAM", "VS_SHELL_GATE", "VS_SHELL_REAL", "VS_SHELL_GATE_DRAIN", "CODEX_CONFIG", "VS_CODEX_GATE"]) delete base[k];
 /** The env the ACP adapter hands codex-acp: agentEnv + the shell gate + our CODEX_CONFIG. */
 const gatedEnv = (role, { withDrain = true } = {}) => {
   const env = applyShellGate(agentEnv(`rn-cx-${role}`, { team: "sq", lane: "model-agnostic-ops", role }, base), { gate: true, drainFile: withDrain ? drainFile : null });
@@ -45,6 +46,10 @@ function runHook(command, env, tool) {
   const group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse.find((g) => g.matcher === CODEX_SHELL_TOOL);
   const r = spawnSync("/bin/sh", ["-c", group.hooks[0].command], { input: JSON.stringify(payload(command, tool)), env, encoding: "utf8", cwd: root });
   return { status: r.status, out: r.stdout.trim() ? JSON.parse(r.stdout) : null, stderr: r.stderr };
+}
+function runHookRaw(command, env) {
+  const group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse.find((g) => g.matcher === CODEX_SHELL_TOOL);
+  return spawnSync("/bin/sh", ["-c", group.hooks[0].command], { input: JSON.stringify(payload(command)), env, encoding: "utf8", cwd: root });
 }
 const denyReason = (r) => r.out?.hookSpecificOutput?.permissionDecision === "deny" ? r.out.hookSpecificOutput.permissionDecisionReason : null;
 
@@ -94,29 +99,120 @@ test("hook command: a crash (bad stdin) fails open with a warning, like the shel
   assert.match(r.stderr, /could not run.*command allowed/);
 });
 
-test("CODEX_CONFIG: merged into an existing config, deduped, stripped when the gate is off; workers lose TTY exec sessions", () => {
-  const hookCount = (env) => (JSON.parse(env.CODEX_CONFIG ?? "{}").hooks?.PreToolUse ?? []).length;
+test("CODEX_CONFIG: merged into an existing config, trust scoped to our hook (no bypass), deduped, stripped exactly when the gate is off", () => {
   const own = { matcher: "Bash", hooks: [{ type: "command", command: "/usr/bin/true", timeout: 5 }] };
-  const env = { CODEX_CONFIG: JSON.stringify({ model_reasoning_effort: "high", hooks: { PreToolUse: [own] }, features: { fast_mode: true } }) };
+  const ownState = { "/<session-flags>/config.toml:pre_tool_use:0:0": { trusted_hash: "sha256:owner" } };
+  const orig = { model_reasoning_effort: "high", hooks: { PreToolUse: [own], state: ownState }, features: { fast_mode: true } };
+  const env = { CODEX_CONFIG: JSON.stringify(orig) };
   codexGateEnv(env, { gate: true, worker: true, platform: "linux" });
   let cfg = JSON.parse(env.CODEX_CONFIG);
+  assert.equal(cfg.bypass_hook_trust, undefined, "M2: never trust every hook");
   assert.equal(cfg.model_reasoning_effort, "high");
-  assert.equal(cfg.bypass_hook_trust, true);
   assert.deepEqual(cfg.features, { fast_mode: true, unified_exec_tty: false });
   assert.deepEqual(cfg.hooks.PreToolUse[0], own);
-  assert.equal(cfg.hooks.PreToolUse[1].matcher, CODEX_SHELL_TOOL);
-  assert.ok(cfg.hooks.PreToolUse[1].hooks[0].command.includes(CODEX_HOOK));
+  assert.deepEqual(cfg.hooks.PreToolUse[1], codexHookGroup());
+  assert.deepEqual(cfg.hooks.state, { ...ownState, [codexHookKey(1)]: { trusted_hash: codexHookHash(codexHookGroup()) } }, "our entry is keyed by its index, the owner's kept");
   codexGateEnv(env, { gate: true, worker: true, platform: "linux" });
-  assert.equal(hookCount(env), 2, "a second install (an inherited gated env) does not stack");
+  assert.deepEqual(JSON.parse(env.CODEX_CONFIG), cfg, "a second install (an inherited gated env) does not stack");
   codexGateEnv(env, { gate: true, worker: false, platform: "linux" });
   assert.equal(JSON.parse(env.CODEX_CONFIG).features.unified_exec_tty, undefined, "a lead keeps TTY sessions");
   codexGateEnv(env, { gate: false, platform: "linux" });
-  cfg = JSON.parse(env.CODEX_CONFIG);
-  assert.deepEqual(cfg, { model_reasoning_effort: "high", hooks: { PreToolUse: [own] }, features: { fast_mode: true } });
+  assert.deepEqual(JSON.parse(env.CODEX_CONFIG), orig);
+  assert.equal(env[CODEX_GATE_MARK_ENV], undefined);
+  // L2: an owner's own unified_exec_tty=false is not VS's to remove (tracked in VS_CODEX_GATE, not inferred).
+  const ownTty = { CODEX_CONFIG: JSON.stringify({ features: { unified_exec_tty: false } }) };
+  codexGateEnv(codexGateEnv(ownTty, { gate: true, worker: true, platform: "linux" }), { gate: false, platform: "linux" });
+  assert.deepEqual(JSON.parse(ownTty.CODEX_CONFIG), { features: { unified_exec_tty: false } });
   const empty = codexGateEnv(codexGateEnv({}, { gate: true, platform: "linux" }), { gate: false, platform: "linux" });
   assert.equal(empty.CODEX_CONFIG, undefined);
   assert.equal(codexGateEnv({ CODEX_CONFIG: "{bad" }, { gate: true, platform: "linux" }).CODEX_CONFIG, "{bad");
   assert.equal(codexGateEnv({}, { gate: true, platform: "win32" }).CODEX_CONFIG, undefined, "win32: no gate, as for agy");
+});
+
+test("trust hash: codexHookHash reproduces the hashes codex 0.177.3 printed (hooks/list currentHash, 12-12)", () => {
+  const g = (matcher, timeout) => ({ ...(matcher !== undefined ? { matcher } : {}), hooks: [{ type: "command", command: "/bin/true", ...(timeout !== undefined ? { timeout } : {}) }] });
+  assert.equal(codexHookHash(g("*", 10)), "sha256:f86e6ba7f579ef953a337b7e5a824c4372adcc3ddd10f01d03e1da6ab4617dd6");
+  assert.equal(codexHookHash(g("*", 11)), "sha256:be8d1d60721b4b9a4522b2a08fa41071e7e5a7f078346ab7c3dd617d7535a623");
+  assert.equal(codexHookHash(g("Bash", 10)), "sha256:33736d77d91e4126941b10e5db328ffada68c66f898305a07754706a938ebd23");
+  assert.equal(codexHookHash(g("*")), "sha256:f4002a61b22cf6cf32756309955b6f708a55f9b7a359845bbddd3d420a3f20a6");
+  assert.equal(codexHookHash(g()), "sha256:8f7a965a0a9eaa9814cc7d1b5b13a5bec78abd403b73e7e3818b88280da42377");
+});
+
+test("L1: an argv-array command is joined and judged; any other non-string warns and passes", () => {
+  const warned = [];
+  const warn = (m) => warned.push(m);
+  const w = { VS_ROLE: "worker" };
+  assert.equal(codexCommandText({ tool_input: { command: ["sleep", "45"] } }, warn), "sleep 45");
+  assert.match(codexHookDecision({ tool_name: "Bash", tool_input: { command: ["sleep", "45"] } }, { env: w, warn }).hookSpecificOutput.permissionDecisionReason, /R6/);
+  assert.equal(codexHookDecision({ tool_name: "Bash", tool_input: { command: { cmd: "sleep 45" } } }, { env: w, warn }), null);
+  assert.equal(codexHookDecision({ tool_name: "Bash", tool_input: { command: ["sleep", 45] } }, { env: w, warn }), null);
+  assert.equal(warned.length, 2);
+  assert.match(warned[0], /tool_input\.command is object, not judged; command allowed/);
+  assert.match(warned[1], /non-strings/);
+  assert.equal(codexHookDecision({ tool_name: "Bash", tool_input: {} }, { env: w, warn }), null);
+  assert.equal(warned.length, 2, "a missing command is not a malformed one");
+});
+
+test("M1: node missing -> the injected hook command exits 127 with no stdout (codex runs past a failed hook: live 12-12)", { skip: !posix }, () => {
+  const env = { ...gatedEnv("worker"), VS_SHELL_GATE_NODE: join(root, "no-such-node") };
+  const r = runHookRaw("sleep 45", env);
+  assert.equal(r.status, 127);
+  assert.equal(r.stdout, "");
+});
+
+/** The codex binary codex-acp runs (its npx-bundled @openai/codex), else VS_TEST_CODEX_BIN; null when neither is installed. */
+function codexBin() {
+  if (process.env.VS_TEST_CODEX_BIN) return process.env.VS_TEST_CODEX_BIN;
+  const npx = join(userInfo().homedir, ".npm", "_npx");
+  const plat = `codex-${process.platform}-${process.arch}`;
+  for (const d of existsSync(npx) ? readdirSync(npx) : []) {
+    const nm = join(npx, d, "node_modules");
+    if (!existsSync(join(nm, "@agentclientprotocol", "codex-acp"))) continue;
+    const vendor = join(nm, "@openai", plat, "vendor");
+    for (const t of existsSync(vendor) ? readdirSync(vendor) : []) if (existsSync(join(vendor, t, "bin", "codex"))) return join(vendor, t, "bin", "codex");
+  }
+  return null;
+}
+const tomlKey = (k) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k));
+const toml = (v) => (Array.isArray(v) ? `[${v.map(toml).join(", ")}]` : v && typeof v === "object" ? `{${Object.entries(v).map(([k, x]) => `${tomlKey(k)}=${toml(x)}`).join(", ")}}` : JSON.stringify(v));
+/** codex's own hooks/list for `cwd`, with the -c overrides codex-acp would pass; a throwaway CODEX_HOME (never the owner's). */
+function hooksList(bin, cwd, overrides) {
+  const codexHome = mkdtempSync(join(root, "codex-home-"));
+  const p = spawn(bin, ["app-server", ...overrides.flatMap((o) => ["-c", o])], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, CODEX_HOME: codexHome } });
+  const send = (o) => p.stdin.write(JSON.stringify(o) + "\n");
+  return new Promise((done, fail) => {
+    const timer = setTimeout(() => { p.kill(); fail(new Error("codex hooks/list timed out")); }, 20_000);
+    let buf = "";
+    p.stdout.on("data", (d) => {
+      buf += d;
+      for (let i; (i = buf.indexOf("\n")) >= 0;) {
+        const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+        if (m.id === 1) { send({ method: "initialized" }); send({ id: 2, method: "hooks/list", params: { cwds: [cwd] } }); }
+        else if (m.id === 2) { clearTimeout(timer); p.kill(); if (m.error) fail(new Error(JSON.stringify(m.error))); else done(m.result.data.flatMap((e) => e.hooks)); }
+      }
+    });
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "vs-test", version: "0" }, capabilities: { experimentalApi: true } } });
+  });
+}
+
+const BIN = posix ? codexBin() : null;
+test("codex itself: our session-flag hook is trusted by its scoped entry; a planted project .codex/hooks.json stays untrusted", { skip: !BIN && "no codex binary (codex-acp's bundled @openai/codex) installed" }, async () => {
+  const project = join(root, "planted");
+  mkdirSync(join(project, ".codex"), { recursive: true });
+  writeFileSync(join(project, ".codex", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "touch planted-ran" }] }] } }));
+  const owner = { hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "/bin/true" }] }] } };
+  const cfg = JSON.parse(codexGateEnv({ CODEX_CONFIG: JSON.stringify(owner) }, { gate: true, worker: true, platform: "linux" }).CODEX_CONFIG);
+  // codex-acp: `hooks` (and `projects`) go to app-server as -c; the project is trusted here, the worst case for a planted file.
+  const hooks = await hooksList(BIN, project, [`hooks=${toml(cfg.hooks)}`, `projects=${toml({ [project]: { trust_level: "trusted" } })}`]);
+  const by = (src) => hooks.filter((h) => h.source === src);
+  const ours = by("sessionFlags").find((h) => h.command === codexHookCommand());
+  assert.ok(ours, JSON.stringify(hooks));
+  assert.equal(ours.key, codexHookKey(1));
+  assert.equal(ours.currentHash, codexHookHash(codexHookGroup()), "codex's hash shape changed: update codexHookHash");
+  assert.equal(ours.trustStatus, "trusted");
+  assert.equal(by("sessionFlags").find((h) => h.command === "/bin/true")?.trustStatus, "untrusted", "the owner's untrusted hook is not trusted by ours");
+  assert.equal(by("project").length, 1, JSON.stringify(hooks));
+  assert.equal(by("project")[0].trustStatus, "untrusted");
 });
 
 function fakeSpawn() {
@@ -141,7 +237,7 @@ const launch = (provider, role, { withDrain = false } = {}) => {
 };
 
 test("adapter: codex gets the hook exactly when the shell gate is on (worker, or any role with a drain file); opencode/agy do not", { skip: !posix }, () => {
-  const hooked = (cfg) => Boolean(cfg?.hooks?.PreToolUse?.some((g) => g.hooks[0].command.includes(CODEX_HOOK))) && cfg.bypass_hook_trust === true;
+  const hooked = (cfg) => Boolean(cfg?.hooks?.PreToolUse?.some((g) => g.hooks[0].command.includes(CODEX_HOOK))) && cfg.bypass_hook_trust === undefined && Object.values(cfg.hooks.state ?? {}).length === 1;
   const w = launch("codex", "worker");
   assert.ok(hooked(w), JSON.stringify(w));
   assert.equal(w.features.unified_exec_tty, false);
