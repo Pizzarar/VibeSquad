@@ -21,10 +21,15 @@ export const MODEL_PRICES = {
   // gpt-5-mini / gpt-5-nano launch rates (longest prefix wins over 'gpt-5'): https://openai.com/api/pricing/ (GPT-5 launch, 2025-08-07)
   // codex-model-list-refresh 2026-12-12: GPT-6.x rows ONLY where MODEL_CENSUS_1212.md gives a price. UNVERIFIED: secondary aggregators, not
   // the vendor page (the table did not render); the Astra figure is the low end of a $8/$40 vs $10/$50 disagreement. No row for
-  // gpt-6.3-astra / terra / luna (no price found): they stay unpriced (null) rather than borrow the gpt-5 prefix row, which does not match gpt-6.
+  // terra / luna (no price found): they stay unpriced (null) rather than borrow the gpt-5 prefix row, which does not match gpt-6.
+  // astra-a0 12-12: gpt-6.3-astra priced at the same $8/$40 low end (vendor list, unverified 12-12; the $10/$50 figure is the other source).
   'gpt-6.2-sol': { input: 2, output: 10, cachedRead: 0.1 },
   'gpt-6.1-sol': { input: 2, output: 10, cachedRead: 0.1 },
   'gpt-6.2-astra': { input: 8, output: 40 },
+  'gpt-6.3-astra': { input: 8, output: 40 }, // vendor list, unverified 12-12
+  // astra-a0 12-12: Claude Fable 5.2 published API price $8 in / $40 out / $0.20 cache read per Mtok (Claude API models table, cached 2026-11-03:
+  // https://platform.claude.com/docs/en/about-claude/pricing). Claude spawns bill their own cost (claude adapter); this row is for list-price comparison in the trial tables.
+  'claude-fable-5-2': { input: 8, output: 40, cachedRead: 0.2 },
   'gpt-5-mini': { input: 0.25, output: 2, cachedRead: 0.025 },
   'gpt-5-nano': { input: 0.05, output: 0.4, cachedRead: 0.005 },
   'gpt-5': { input: 1.25, output: 10, cachedRead: 0.125 },

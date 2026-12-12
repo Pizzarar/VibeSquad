@@ -171,6 +171,7 @@ export const PROVIDERS = deepFreeze({
       { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
       { id: "claude-fable-5-1", label: "Fable 5.1", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: [], source: "never on a ladder rung (B3 tierAArms); explicit pick only" },
+      { id: "claude-fable-5-2", label: "Fable 5.2", family: "claude", pool: "claude", priceRef: "claude-fable-5-2", status: "trial", retireDate: null, bestRoles: [], source: "astra-a0 12-12: role-fit trial (PLAN_ASTRA_TRIAL_1212 A5); explicit pick only, no ladder slot" },
     ],
     modes: [
       ["default", "Default", "Ask before edits and commands"],
@@ -189,7 +190,7 @@ export const PROVIDERS = deepFreeze({
       { id: "gpt-5.4", family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "the id the UI model list offers (census 3; unverified live); codex-default-modelless drops it in R2" },
       // R1 trial rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
       { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; owner 12-12 2:29 PM ET: Codex enters as trial" },
-      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found; live-proofed on codex 12-12" },
+      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; $8/$40 vendor list unverified 12-12; live-proofed on codex 12-12" },
       { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
       { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
