@@ -230,3 +230,13 @@ test('usa-88: a plain `vs cap add qwen` / llama key (stored as typed) lands in t
     assert.ok(rows.filter((p) => p.id !== 'opencode').every((p) => p.subCaps.length === 0));
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('usa-95 #4: a stale 100% row (no resetsAt, read >5h ago) reads stale, not capped forever', () => {
+  const old = new Date(NOW - 6 * 3600_000).toISOString();
+  const rows = hookRows({ limits: [lim('antigravity-cli', '5h', 100, { checkedAt: old, resetsAt: null })] });
+  assert.equal(hrow(rows, 'antigravity-cli').status, 'stale');
+  // a fresh 100% row still caps; a stale 100% next to a fresh 40% reads ok
+  assert.equal(hookRows({ limits: [lim('antigravity-cli', '5h', 100)] }).find((p) => p.id === 'antigravity-cli').status, 'capped');
+  const mixed = hookRows({ limits: [lim('claude', '5h', 100, { checkedAt: old, resetsAt: null }), lim('claude', 'weekly', 40, { resetsAt: new Date(NOW + 3 * 86400_000).toISOString() })] });
+  assert.equal(hrow(mixed, 'claude').status, 'ok');
+});
