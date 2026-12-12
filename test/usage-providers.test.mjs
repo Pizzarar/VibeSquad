@@ -28,7 +28,7 @@ test("usa-83: limits sort nearest-to-cap first with pool rows after, with no pro
 test("usa-83: no limit rows reads 'no limit data yet', never 0%; pool rows never count as the provider's own", () => {
   assert.equal(providerLimitText({ limits: [] }), "no limit data yet");
   assert.equal(nearestLimit({ limits: [{ provider: "a/p", pool: "p", window: "weekly", usedPct: 90 }] }), null);
-  assert.equal(providerLimitText({ limits: [{ provider: "a/p", pool: "p", window: "weekly", usedPct: 90 }, { provider: "a", window: "5h", usedPct: 7.4 }] }), "7% · 5h");
+  assert.equal(providerLimitText({ limits: [{ provider: "a/p", pool: "p", window: "weekly", usedPct: 90 }, { provider: "a", window: "5h", usedPct: 7.4 }] }), "93% left · 5h");
 });
 
 test("usa-83: labels come from the registry rows; the built-in map is only a fallback", () => {
@@ -189,7 +189,8 @@ test("usa-83 e2e: Providers table, row click opens detail + sets ?usageProvider=
     await page.waitForTimeout(400); // App's URL sync must not strip it
     assert.equal(await provParam(page), "antigravity-cli");
     const lim = await d.locator('[data-testid="usage-provider-detail-limits"] li').allInnerTexts();
-    assert.match(lim[0], /5h.*100% used/, "nearest-to-cap window first");
+    assert.match(lim[0], /5h.*0% left/, "nearest-to-cap window first");
+    assert.doesNotMatch(await d.innerText(), /% used/, "Providers detail uses '% left' only");
     assert.match(lim.at(-1), /pool/, "3rd-party pool row labelled as a pool");
     assert.match(await d.locator('[data-testid="usage-provider-facts"]').innerText(), /Reviews\s+3 given · 2 received/);
     // reload: URL + storage restore the same detail
@@ -315,20 +316,55 @@ test("usa-87 e2e: Overview is one box per provider, worst first, nested sub-acco
   try {
     await openDesktopUsage(page);
     await page.waitForSelector('[data-testid="usage-provider-box"]');
-    assert.deepEqual(await boxOrder87(page), ["opencode:capped", "antigravity-cli:near cap", "claude:near cap", "qwen-local:ok", "codex:ok", "old-cli:off"]);
+    assert.deepEqual(await boxOrder87(page), ["opencode:capped", "antigravity-cli:near cap", "claude:near cap", "qwen-local:ok", "codex:no data", "old-cli:off"]);
     assert.equal(await page.locator('[data-testid="usage-limit-card"], [data-testid="usage-credit-card"], [data-testid="usage-provider-strip-row"]').count(), 0, "the old cards and strip are gone");
     const agy = page.locator('[data-testid="usage-provider-box"][data-provider="antigravity-cli"]');
     assert.equal(await agy.locator("> ul .usage-pbar-left").allInnerTexts().then((x) => x.join("|")), "100% left|1% left");
     assert.match(await agy.locator('[data-testid="usage-pbox-sub"]').innerText(), /3rd-party pool \(Claude\/GPT\)[\s\S]*13% left/);
     const oc = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"] [data-testid="usage-pbox-sub"]');
-    assert.match(await oc.innerText(), /DeepSeek credit[\s\S]*-\$0\.06 left/);
+    assert.match(await oc.innerText(), /DeepSeek credit[\s\S]*exhausted/);
+    assert.equal((await page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]').innerText()).match(/\$0\.06/g)?.length, 1, "the DeepSeek amount is stated once");
+    // bar fill carries the status: pink capped / amber near cap, via the meter sprites (not the global teal one)
+    const fill = (sel) => page.locator(sel).evaluate((e) => getComputedStyle(e.querySelector(".usage-bar-fill")).backgroundImage);
+    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] > ul > [data-testid="usage-pbar"][data-window="weekly"]'), /meter-amber/);
+    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] > ul > [data-testid="usage-pbar"][data-window="5h"]'), /meter-teal/);
+    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="opencode"] [data-testid="usage-pbar"]'), /meter-pink/);
+    // bars within one box share one length
+    const w = await page.locator('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] > ul .usage-bar').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().width)));
+    assert.equal(new Set(w).size, 1, `bars in a box share one length: ${w}`);
+    // the Providers tab says the same thing the box says (status chip + "% left", never "% used")
+    const boxes = await boxOrder87(page);
+    await page.locator('[data-testid="usage-tab-providers"]').click();
+    const rows = await page.locator('[data-testid="usage-provider-row"]').evaluateAll((els) => els.map((e) => `${e.getAttribute("data-provider")}:${e.getAttribute("data-status")}`));
+    assert.deepEqual(rows, boxes, "Providers table rows: same status words, same order as the boxes");
+    const agyRow = page.locator('[data-testid="usage-provider-row"][data-provider="antigravity-cli"]');
+    assert.match(await agyRow.innerText(), /near cap[\s\S]*1% left · weekly/);
+    assert.doesNotMatch(await page.locator('[data-testid="usage-providers-table-wrap"]').innerText(), /% used/);
+    await agyRow.locator(".usage-prov-pick").click();
+    assert.match(await page.locator(".usage-prov-detail-head").innerText(), /near cap/);
+    assert.doesNotMatch(await page.locator('[data-testid="usage-provider-detail"]').innerText(), /% used/);
+    await page.locator('[data-testid="usage-tab-overview"]').click();
     assert.doesNotMatch(await page.locator('[data-testid="usage-limits"]').innerText(), /% used/);
     const claude = page.locator('[data-testid="usage-provider-box"][data-provider="claude"]');
     assert.match(await claude.locator('[data-testid="usage-provider-spend"]').innerText(), /today \$257/);
+    assert.doesNotMatch(await claude.locator('[data-testid="usage-provider-spend"]').innerText(), /squad/, "no Squad filter: no tag");
     assert.match(await claude.locator('[data-testid="usage-provider-agents"]').innerText(), /3 lead · 1 worker/);
     assert.equal(await page.locator('[data-testid="usage-provider-box"][data-provider="codex"] [data-testid="usage-provider-limit"]').innerText(), "no limit data yet");
     const dim = await page.locator('[data-testid="usage-provider-box"][data-provider="old-cli"]').evaluate((e) => getComputedStyle(e).opacity);
     assert.ok(Number(dim) < 1, `disabled box is dimmed (opacity ${dim})`);
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+test("usa-87 f1 e2e: with a Squad filter the spend line carries a visible Squad tag so $0 does not look like a bug", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: (d) => { d.squad = "vibesquad"; d.squads = ["vibesquad"]; allProviders87(d); } });
+  try {
+    await context.addInitScript(`try{ localStorage.setItem("vs.usage.squad","vibesquad"); }catch{}`);
+    await openDesktopUsage(page);
+    await page.waitForSelector('[data-testid="usage-provider-box"]');
+    const txt = await page.locator('[data-testid="usage-provider-box"][data-provider="codex"] [data-testid="usage-provider-spend"]').innerText();
+    assert.match(txt, /today \$[\d.]+ · squad Vibesquad/);
     assert.deepEqual(errs, []);
   } finally { await context.close(); }
 });

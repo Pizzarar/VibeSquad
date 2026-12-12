@@ -2,7 +2,7 @@
 // except the sub-account labels.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { providerBoxes, boxStatus } from "../src/usageHelpers.ts";
+import { providerBoxes, boxStatus, providerLimitText } from "../src/usageHelpers.ts";
 
 const NOW = Date.parse("2026-12-12T16:00:00Z");
 const iso = (ms) => new Date(ms).toISOString();
@@ -66,7 +66,10 @@ test("usa-87: the DeepSeek credit sits under OpenCode with its own bar, capped, 
   assert.equal(b.subs.length, 1);
   assert.equal(b.subs[0].label, "DeepSeek credit");
   assert.equal(b.subs[0].bars[0].kind, "credit");
-  assert.equal(b.subs[0].bars[0].leftText, "-$0.06 left");
+  assert.equal(b.subs[0].bars[0].leftText, "exhausted");
+  assert.match(b.subs[0].bars[0].resetText, /-\$0\.06/);
+  assert.equal(b.why, "DeepSeek credit exhausted", "the credit is stated once on its sub-line; the why-line only names it, no second amount or minus glyph");
+  assert.equal(b.subs[0].bars[0].level, "hot");
   assert.equal(b.subs[0].bars[0].leftPct, 0);
   assert.equal(b.subs[0].bars[0].capped, true);
 });
@@ -93,4 +96,64 @@ test("usa-87: spend and live agents by role come from the row", () => {
   assert.match(b.spendTodayText, /257/);
   assert.match(b.spend7dText, /3,?164/);
   assert.equal(b.agentsText, "3 lead · 1 worker");
+});
+
+test("usa-87 f1: Antigravity at 99% weekly reads near cap / 1% left in the box AND the Providers row text; no '% used'", () => {
+  const r = row("antigravity-cli", { limits: [lim("antigravity-cli", "weekly", 99), lim("antigravity-cli", "5h", 0)] });
+  const [b] = providerBoxes([r], NOW);
+  assert.equal(b.status, "near cap");
+  assert.equal(boxStatus(r, NOW), b.status, "the Providers table / detail chips call boxStatus: same word");
+  assert.equal(b.bars.find((x) => x.window === "weekly").leftText, "1% left");
+  assert.equal(providerLimitText(r, NOW), "1% left · weekly");
+  assert.doesNotMatch(providerLimitText(r, NOW), /used/);
+});
+
+test("usa-87 f1: a pool at 95-100% with the provider's own windows low keeps the box ok", () => {
+  for (const pct of [95, 100]) {
+    const r = row("antigravity-cli", { limits: [lim("antigravity-cli", "weekly", 20), lim("antigravity-cli", "5h", 5), lim("antigravity-cli/claude-gpt", "weekly", pct, { pool: "claude-gpt" })] });
+    const [b] = providerBoxes([r], NOW);
+    assert.equal(b.status, "ok", `pool at ${pct}% never counts`);
+    assert.equal(b.subs[0].bars[0].leftText, `${100 - pct}% left`);
+  }
+});
+
+test("usa-87 f1: a Qwen pool cap gives a capped Qwen sub-line while the OpenCode box stays ok; no cap, no Qwen/Llama line", () => {
+  const base = row("opencode", { label: "OpenCode", credits: [{ provider: "deepseek", balance: 40, currency: "USD", checkedAt: iso(NOW - 60_000), status: "ok" }] });
+  const [none] = providerBoxes([base], NOW, 10);
+  assert.deepEqual(none.subs.map((x) => x.label), ["DeepSeek credit"], "Qwen and Llama stay hidden until data exists");
+  const [b] = providerBoxes([{ ...base, subCaps: [{ id: "opencode-qwen", sub: "qwen", reason: "plan cap" }] }], NOW, 10);
+  assert.equal(b.status, "ok");
+  const q = b.subs.find((x) => x.label === "Qwen");
+  assert.ok(q);
+  assert.equal(q.capReason, "plan cap");
+  assert.equal(q.bars.length, 0);
+  assert.equal(b.subs.find((x) => x.label === "DeepSeek credit").capReason, undefined);
+});
+
+test("usa-87 f1: bar fill level follows the chip: pink only at 100%, amber for near cap and 70-89%, ok below", () => {
+  const lv = (used, over = {}) => providerBoxes([row("p", { limits: [lim("p", "weekly", used, over)] })], NOW)[0].bars[0].level;
+  assert.equal(lv(100), "hot");
+  assert.equal(lv(99), "warn");
+  assert.equal(lv(75), "warn");
+  assert.equal(lv(40), "ok");
+  assert.equal(lv(66, { etaToCap: iso(NOW + 3600_000) }), "warn", "ETA before the reset is near cap = amber");
+});
+
+test("usa-87 f1: a provider with no readings is 'no data' (not ok), ranked after ok and before off", () => {
+  const rows = [row("off", { status: "off" }), row("empty"), row("ok", { limits: [lim("ok", "weekly", 10)] })];
+  const boxes = providerBoxes(rows, NOW);
+  assert.deepEqual(boxes.map((b) => [b.id, b.status]), [["ok", "ok"], ["empty", "no data"], ["off", "off"]]);
+});
+
+test("usa-87 f1: a bar is stale by the server's rule (5h; a weekly with its reset ahead holds for a week), and so is the chip's input", () => {
+  const stale = (window, ageMs, over = {}) => providerBoxes([row("p", { limits: [lim("p", window, 10, { checkedAt: iso(NOW - ageMs), ...over })] })], NOW)[0].bars[0].stale;
+  assert.equal(stale("5h", 3 * 3600_000), false, "3h old: the old 2h rule said stale; the server's 5h rule says fresh");
+  assert.equal(stale("5h", 6 * 3600_000), true);
+  assert.equal(stale("weekly", 6 * 3600_000), false, "weekly with the reset ahead stays valid");
+  assert.equal(stale("weekly", 6 * 3600_000, { resetsAt: iso(NOW - 1000) }), true);
+});
+
+test("usa-87 f1: Providers tab / box share the same status function; squad tag is a UI string (see e2e)", () => {
+  const rows = [row("a", { limits: [lim("a", "weekly", 95)] }), row("b", { limits: [lim("b", "weekly", 10)] })];
+  for (const b of providerBoxes(rows, NOW)) assert.equal(boxStatus(b.row, NOW), b.status);
 });

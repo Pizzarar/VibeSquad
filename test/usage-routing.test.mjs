@@ -102,9 +102,9 @@ test("usa-84 n4/m3: why line skipped when it restates the limit; stale reading c
   assert.equal(providerWhyText({ ...cap, statusDetail: "cli cap" }), "cli cap");
   assert.equal(providerWhyText({ ...cap, status: "ok", statusDetail: "x" }), "");
   assert.equal(providerWhyText({ status: "capped", statusDetail: "weekly window at 100%", limits: [] }), "weekly window at 100%", "no limit shown, so the why still helps");
-  assert.equal(providerLimitText(cap), "100% · weekly", "no clock, no age");
-  assert.match(providerLimitText(cap, NOW), /^100% · weekly · sampled 1[67]h/);
-  assert.equal(providerLimitText({ limits: [{ provider: "x", window: "5h", usedPct: 5, checkedAt: "2026-11-25T22:00:00Z" }] }, NOW), "5% · 5h", "fresh reading has no age");
+  assert.equal(providerLimitText(cap), "0% left · weekly", "no clock, no age");
+  assert.match(providerLimitText(cap, NOW), /^0% left · weekly · sampled 1[67]h/);
+  assert.equal(providerLimitText({ limits: [{ provider: "x", window: "5h", usedPct: 5, checkedAt: "2026-11-25T22:00:00Z" }] }, NOW), "95% left · 5h", "fresh reading has no age");
 });
 
 test("usa-84 n3/n5: sparkline caption shows total + peak without hover; fixture days sum to the 7d spend", () => {

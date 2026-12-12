@@ -4300,7 +4300,16 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
   const profilesPath = join(home, "profiles.json");
   const caps = readLiveCreditCaps({ home, now });
   const cappedIds = new Map();
-  for (const [k, v] of Object.entries(caps)) { const id = providerRowId(k, ids); if (id) cappedIds.set(id, v); }
+  // usa-87 f1: a pool cap ("opencode-qwen", "opencode-llama") belongs to a registry row by its "<row>-" prefix but is NOT the row's own cap:
+  // it is listed as that row's subCaps and never sets the row's status (pool-exclusion rule).
+  const subCapsOf = new Map();
+  for (const [k, v] of Object.entries(caps)) {
+    const id = providerRowId(k, ids);
+    if (id) { cappedIds.set(id, v); continue; }
+    const key = String(k).trim().toLowerCase();
+    const owner = [...ids].filter((i) => key.startsWith(`${i}-`)).sort((a, b) => b.length - a.length)[0];
+    if (owner) subCapsOf.set(owner, [...(subCapsOf.get(owner) ?? []), { id: key, sub: key.slice(owner.length + 1), reason: String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped" }]);
+  }
   const by = new Map(defs.map((d) => [d.id, {
     ...d, limits: [], credits: [], live: 0, byRole: {}, today: 0, week: 0, total: 0, units: 0, implCost: 0, costUnits: 0, ftPass: 0, ftKnown: 0,
     given: 0, received: 0, fin: 0, fout: 0, allCapped: 0, byDay: new Map(),
@@ -4374,7 +4383,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const rt = readyOf(id);
     return {
       id, label: r.label, family: r.family, custom: r.custom, status, statusDetail,
-      limits: r.limits, credits: r.credits,
+      limits: r.limits, credits: r.credits, subCaps: subCapsOf.get(id) ?? [],
       agents: { live: r.live, byRole: r.byRole },
       spendTodayUsd: round4(r.today), spend7dUsd: round4(r.week), spendUsd: round4(r.total),
       spendByDay: dayList.map((day) => ({ day, costUsd: round4(r.byDay.get(day) ?? 0) })),

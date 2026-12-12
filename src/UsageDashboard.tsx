@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, providerWhyText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, type BoxBar, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, type BoxBar, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -145,7 +145,7 @@ function TriageCrt({ now, review, running, status, error, onInterval, onRun }: T
   );
 }
 
-function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
+function ProviderDetail({ onKeyDown, r, status, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; status: string; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
   const models = providerModels(profiles, r, allIds);
   const spark = spendSparkline(r.spendByDay);
   const limits = sortProviderLimits(r.limits);
@@ -154,7 +154,7 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
     <section className="usage-prov-detail" id="usage-provider-detail" data-testid="usage-provider-detail" data-provider={r.id} aria-label={`${r.label} detail`} onKeyDown={onKeyDown}>
       <div className="usage-prov-detail-head">
         <h3 tabIndex={-1}>{r.label || providerLabel(r.id)}</h3>
-        <span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>
+        <span className={`usage-prov-status is-${status.replace(" ", "-")}`}>{status}</span>
         {r.statusDetail && <span className="small muted">{r.statusDetail}</span>}
         <button type="button" className="usage-prov-close" onClick={onClose} aria-label="Close provider detail">Close</button>
       </div>
@@ -169,7 +169,7 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
                 return (
                   <li key={`${l.provider}|${l.window}`} data-pool={pool ? "true" : undefined}>
                     <b>{WINDOW_LABEL[l.window] ?? l.window}</b>{pool && <span className="small muted"> · pool {l.pool ?? l.provider.split("/").slice(1).join("/")} (own plan pool, does not cap {r.label})</span>}
-                    {" "}{Math.round(l.usedPct)}% used
+                    {" "}{100 - Math.round(Math.min(100, l.usedPct))}% left
                     <span className="small muted"> · {reset ? `resets ${relTime(reset, now)}` : "reset unknown"}{l.burnPctPerHour ? ` · burn ${l.burnPctPerHour}%/h` : ""}{l.etaToCap ? ` · cap ${relTime(Date.parse(l.etaToCap), now)}` : ""}{l.checkedAt && limitIsStale(l.checkedAt, now) ? ` · ${limitSampledText(l.checkedAt, now)}` : ""}</span>
                   </li>
                 );
@@ -216,7 +216,7 @@ function BoxBarRow({ bar }: { bar: BoxBar }) {
   );
 }
 
-function ProviderBoxCard({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) {
+function ProviderBoxCard({ b, squad, onOpen }: { b: ProviderBox; squad: string | null; onOpen: () => void }) {
   const slug = b.status.replace(" ", "-");
   return (
     <article className={`usage-pbox is-${slug}`} data-testid="usage-provider-box" data-provider={b.id} data-status={b.status}>
@@ -231,12 +231,12 @@ function ProviderBoxCard({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) 
         : b.bars.length > 0 && <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
       {b.subs.map((sub) => (
         <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
-          <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}</div>
-          <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>
+          <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
+          {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
         </div>
       ))}
       <div className="usage-pbox-foot small">
-        <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter)">today {b.spendTodayText}</span>
+        <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today {b.spendTodayText}{squad ? ` · squad ${squadLabel(squad)}` : ""}</span>
         <span title="Spend over the last 7 days (UTC days)">7d {b.spend7dText}</span>
         <span className="muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</span>
       </div>
@@ -555,7 +555,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     <div className="usage-limits" data-testid="usage-limits">
       {boxes.length === 0
         ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div>
-        : boxes.map((b) => <ProviderBoxCard key={b.id} b={b} onOpen={() => pickProvider(b.id, "providers")} />)}
+        : boxes.map((b) => <ProviderBoxCard key={b.id} b={b} squad={activeSquad} onOpen={() => pickProvider(b.id, "providers")} />)}
     </div>
   );
   const selProv = providerRows.find((r) => r.id === provId) ?? null;
@@ -569,13 +569,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             <table className="usage-table usage-prov-table" data-testid="usage-providers-table">
               <thead><tr><th className="usage-prov-name-cell">Provider</th><th>Status</th><th>Nearest limit</th><th className="num usage-prov-opt">Live</th><th className="num">Today</th><th className="num usage-prov-opt">7d</th><th className="num">$/unit</th><th className="num usage-prov-opt">First-try</th></tr></thead>
               <tbody>
-                {providerRows.map((r) => (
-                  <tr key={r.id} className={`usage-prov-tr${r.id === provId ? " is-selected" : ""}`} data-testid="usage-provider-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id === provId ? null : r.id)}>
+                {boxes.map((b) => { const r = b.row; return (
+                  <tr key={r.id} className={`usage-prov-tr${r.id === provId ? " is-selected" : ""}`} data-testid="usage-provider-row" data-provider={r.id} data-status={b.status} onClick={() => pickProvider(r.id === provId ? null : r.id)}>
                     <td className="usage-prov-name-cell">
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
-                    <td><span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>{providerWhyText(r) && <div className="usage-prov-why small muted">{providerWhyText(r)}</div>}</td>
+                    <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}</td>
                     <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>
                     <td className="num usage-prov-opt">{r.agents.live}</td>
                     <td className="num">{providerSpendText(r.spendTodayUsd)}</td>
@@ -583,13 +583,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                     <td className="num">{r.costPerUnit === null ? "—" : usdText(r.costPerUnit)}</td>
                     <td className="num usage-prov-opt">{pctText(r.firstTryPassRate)}</td>
                   </tr>
-                ))}
+                ); })}
               </tbody>
             </table>
           </div>
         )}
       </section>
-      {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
+      {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} status={boxes.find((b) => b.id === selProv.id)?.status ?? selProv.status} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
     </>
   );
   const routing = data.routing;

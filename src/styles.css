@@ -6660,24 +6660,29 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-pbox-name:hover, .usage-pbox-name:focus-visible { color: var(--cyan-t); text-decoration-color: currentColor; }
 .usage-pbox-why, .usage-pbox-none { line-height: 1.3; }
 .usage-pbars { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
-.usage-pbar { display: grid; grid-template-columns: 3.4em minmax(40px, 1fr) auto; align-items: center; gap: 2px var(--sp-2, 8px); font-size: 12px; --usage-c: var(--emerald); }
+.usage-pbar { display: grid; grid-template-columns: 4.2em minmax(40px, 1fr) 9ch; align-items: center; gap: 2px var(--sp-2, 8px); font-size: 12px; --usage-c: var(--emerald); }
 .usage-pbar.usage-warn { --usage-c: var(--amber); }
 .usage-pbar.usage-hot { --usage-c: var(--hot-pink); }
 .usage-pbar-win { color: var(--cyan-t); font-family: var(--arcade); font-size: 10px; text-transform: uppercase; }
-.usage-pbar-left { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--mint-t); }
+.usage-pbar-left { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--mint-t); }
 .usage-pbar.usage-warn .usage-pbar-left { color: var(--amber-t); }
 .usage-pbar.usage-hot .usage-pbar-left { color: var(--pink-t); }
+/* usa-87 f1: the fill carries the status too (amber near cap, pink capped); stale stays teal so it never reads as healthy or alarmed */
+.usage-pbar.usage-warn .usage-bar-fill { background-image: var(--u3-meter-amber); }
+.usage-pbar.usage-hot .usage-bar-fill { background-image: var(--u3-meter-pink); }
+.usage-pbar.is-stale .usage-bar-fill { background-image: var(--u3-meter-teal); }
 .usage-pbar-reset, .usage-pbar-eta { grid-column: 2 / -1; line-height: 1.25; }
 .usage-pbar-eta { color: var(--amber-t); }
 .usage-pbar.is-stale .usage-pbar-left { color: var(--muted); }
 .usage-pbox-sub { margin-left: var(--sp-3, 12px); padding-left: var(--sp-2, 8px); border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
 .usage-pbox-sub-name { font-weight: 600; color: var(--muted); }
+.usage-pbox-sub-cap { color: var(--pink-t); font-weight: 600; }
 .usage-pbox-foot { display: flex; flex-wrap: wrap; gap: 2px var(--sp-3, 12px); margin-top: auto; padding-top: var(--sp-1, 4px); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .usage-prov-status { display: inline-block; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
 .usage-prov-status.is-ok { color: var(--cyan-t); border-color: var(--cyan-t); }
-.usage-prov-status.is-capped, .usage-prov-status.is-not-installed { color: var(--pink-t); border-color: currentColor; }
+.usage-prov-status.is-capped { color: var(--pink-t); border-color: currentColor; }
 .usage-prov-status.is-stale, .usage-prov-status.is-near-cap { color: var(--amber-t); border-color: currentColor; }
-.usage-prov-status.is-off { color: var(--muted); }
+.usage-prov-status.is-off, .usage-prov-status.is-not-installed, .usage-prov-status.is-no-data { color: var(--muted); }
 .usage-prov-table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .usage-prov-pick { font: inherit; color: var(--cyan-t); background: none; border: 0; padding: var(--sp-1, 4px) 0; min-height: 28px; cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
 .usage-prov-pick[aria-pressed="true"] { font-weight: 700; }
@@ -6698,7 +6703,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-prov-facts dd { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .usage-prov-pick, .usage-prov-close, .usage-pbox-name { min-height: 44px; }
-  .usage-pbar { grid-template-columns: 3em minmax(30px, 1fr) auto; }
+  .usage-pbar { grid-template-columns: 3.8em minmax(30px, 1fr) 9ch; }
   .usage-prov-table .usage-prov-opt { display: none; }
 }
 
