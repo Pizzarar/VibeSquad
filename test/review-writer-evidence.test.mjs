@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import path, { join } from "node:path";
 import test from "node:test";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
@@ -15,6 +15,7 @@ import {
   resolveWriterFamilies,
   reviewRangeBaseOf,
   runActivityFromLog,
+  pathOutsideCwd,
   READ_ONLY_PROGRAMS,
   shellMayWrite,
   toolCallMayWrite,
@@ -554,6 +555,66 @@ test("rn-8226a3cc77fe M1: only /dev/null|stdout|stderr are safe redirect targets
   for (const p of ["/home/u/.gemini/antigravity-cli/brain/x/scratch/probe.gd", "/home/u/tmp/x.md", "/home/u/.cachex/a"]) {
     assert.equal(toolCallMayWrite(claude("Write", { file_path: p }), cwd), false, p);
   }
+});
+
+test("idea-2385: win32 paths are normalized before the scratch check; forms that cannot be placed fail closed", () => {
+  const w = path.win32;
+  const cwd = "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x";
+  const outside = (t, c = cwd) => pathOutsideCwd(t, c, w);
+  // Scratch dirs (a .cache junction may point into the worktree): never "outside", whatever the separators, drive or case.
+  for (const t of [
+    "C:\\Users\\u\\.cache\\sb-1\\probe.mjs",
+    "c:\\users\\u\\.CACHE\\sb-1\\probe.mjs",
+    "C:/Users/u/.cache/sb-1/probe.mjs",
+    "C:\\Users/u\\.cache/sb-1\\probe.mjs",
+    "C:\\Users\\u\\.cache",
+    "D:\\.cache\\x\\a.ts",
+    "C:\\Users\\u\\AppData\\Local\\Temp\\x\\f.js",
+    "C:\\Windows\\Temp\\x\\f.js",
+    "C:\\tmp\\x\\f.js",
+    "/tmp/x/f.js", // POSIX form: C:\tmp\x\f.js on Windows
+    "/home/u/.cache/sb-1/probe.mjs",
+    "..\\..\\..\\..\\.cache\\sb-1\\a.ts",
+    "../../../../.cache/sb-1/a.ts",
+  ]) {
+    assert.equal(outside(t), false, t);
+  }
+  // Inside the cwd (any spelling path.win32 can place): not outside.
+  for (const t of [`${cwd}\\src\\a.ts`, "C:/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/src/a.ts", "c:\\USERS\\U\\.vibesquad\\worktrees\\vibesquad\\UNIT-X\\a.ts", "src\\a.ts"]) {
+    assert.equal(outside(t), false, t);
+  }
+  // Fail closed: spellings that may alias the cwd are never judged outside.
+  for (const t of [
+    "\\\\?\\C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "\\\\.\\C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "\\\\localhost\\C$\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "//localhost/C$/Users/u/x.ts",
+    "C:\\Users\\u\\.vibesq~1\\worktr~1\\VibeSquad\\unit-x\\a.ts",
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x.\\a.ts",
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x \\a.ts",
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x::$INDEX_ALLOCATION\\a.ts",
+  ]) {
+    assert.equal(outside(t), false, t);
+  }
+  assert.equal(outside(`${cwd}\\a.ts`, "\\\\?\\C:\\w\\unit-x"), false); // an unplaceable cwd: cannot tell
+  // Still provably outside: another worktree, the agy brain dir, a .cachex lookalike, another drive.
+  for (const t of [
+    "C:\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-y\\a.ts",
+    "..\\unit-y\\a.ts",
+    "../unit-y/a.ts",
+    "C:/Users/u/.gemini/antigravity-cli/brain/x/scratch/probe.gd",
+    "C:\\Users\\u\\.cachex\\a",
+    "C:\\Users\\u\\tmp\\x.md",
+    "D:\\other\\a.ts",
+  ]) {
+    assert.equal(outside(t), true, t);
+  }
+  // POSIX rules unchanged on a POSIX host.
+  const pc = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
+  assert.equal(pathOutsideCwd("/home/u/.cache/sb-1/a.ts", pc, path.posix), false);
+  assert.equal(pathOutsideCwd("/tmp/x/f.js", pc, path.posix), false);
+  assert.equal(pathOutsideCwd("/home/u/.gemini/brain/x.gd", pc, path.posix), true);
+  assert.equal(pathOutsideCwd("/home/u/.cachex/a", pc, path.posix), true);
 });
 
 test("rn-8226a3cc77fe L1: `>&` is an fd dup only before a plain fd number (`>&1-2` writes a file named 1-2)", () => {

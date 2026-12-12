@@ -456,23 +456,52 @@ const ACP_COMMAND_MAX_CHARS = 512;
 const CLAUDE_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 const SCRATCH_PATH_RE = /^\/(?:tmp|var\/tmp|dev\/shm)(?:\/|$)|\/\.cache(?:\/|$)/;
+// idea-2385: the win32 form of SCRATCH_PATH_RE, tested after win32ScratchForm (separators to "/", drive letter dropped), and
+// case-insensitive (NTFS): /tmp on any drive (a POSIX-style "/tmp/x" resolves to C:\tmp\x), any .cache dir, and the Windows
+// temp dirs (%TEMP% = <home>\AppData\Local\Temp, C:\Windows\Temp).
+const WIN32_SCRATCH_PATH_RE = /^\/(?:tmp|var\/tmp|dev\/shm|windows\/temp)(?:\/|$)|\/\.cache(?:\/|$)|\/appdata\/local\/temp(?:\/|$)/i;
+
+/** A resolved win32 path in the form WIN32_SCRATCH_PATH_RE reads ("C:\\Users\\u\\.cache" -> "/Users/u/.cache"). */
+function win32ScratchForm(abs) {
+  return abs.replace(/^[A-Za-z]:/, "").replace(/\\/g, "/");
+}
+
+/**
+ * idea-2385 (fail closed): win32 spellings path.win32.relative cannot place, because they may name the cwd (or a scratch
+ * dir) under another spelling: UNC and device-namespace paths (\\?\C:\..., \\.\..., \\localhost\C$\...), 8.3 short names
+ * (WORKTR~1), a component Windows trims (trailing dot or space), and a ":" past the drive (alternate data streams,
+ * dir::$INDEX_ALLOCATION). Such a target may be a branch edit.
+ */
+function win32Unclassifiable(abs) {
+  if (/^[\\/]{2}/.test(abs)) return true;
+  const rest = win32ScratchForm(abs);
+  if (rest.includes(":") || /~\d/.test(rest)) return true;
+  return rest.split("/").some((seg) => /[. ]$/.test(seg));
+}
 
 /**
  * True when a file tool's target is provably outside the run's cwd (its worktree): the provider's own brain dir is never a
  * branch edit. Only an absolute path, or a relative one that climbs out with "../", is judged; anything else (no cwd, no
- * path, a path inside, a scratch path under /tmp or a .cache dir) is not "outside".
+ * path, a path inside, a scratch path under /tmp or a .cache dir, a win32 form win32Unclassifiable flags) is not "outside".
+ * `pathApi` is node:path by default; tests pass path.win32 / path.posix to check either platform's rules on any host.
  */
-function pathOutsideCwd(target, cwd) {
+export function pathOutsideCwd(target, cwd, pathApi = path) {
+  const p = pathApi;
   const t = clean(target);
   const c = clean(cwd);
-  if (!t || !c || !path.isAbsolute(c)) return false;
-  if (!path.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
-  const abs = path.resolve(c, t);
+  if (!t || !c || !p.isAbsolute(c)) return false;
+  if (!p.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
+  const abs = p.resolve(c, t);
   // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
   // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
-  if (SCRATCH_PATH_RE.test(abs)) return false;
-  const rel = path.relative(path.resolve(c), abs);
-  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (p.sep === "\\") {
+    // idea-2385: path.win32.resolve output is backslashed with a drive (C:\Users\u\.cache\x, maybe a junction into the
+    // worktree), which the POSIX regex never matched: normalize first, and fail closed on forms that cannot be placed.
+    if (win32Unclassifiable(abs) || win32Unclassifiable(p.resolve(c))) return false;
+    if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(abs))) return false;
+  } else if (SCRATCH_PATH_RE.test(abs)) return false;
+  const rel = p.relative(p.resolve(c), abs);
+  return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
 }
 
 /**
