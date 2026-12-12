@@ -4280,8 +4280,77 @@ test('idea-1884: a same-day rerun neither bumps the count nor appends again; a l
   assert.match(card.summaryNote, /x1,/);
   await run1884(home, { opus: [HAIKU_1882], day: 1 });
   [card] = readInboxCards(home);
-  assert.equal(reseen1884(card).length, 2);
+  assert.equal(reseen1884(card).length, 1, 'M1: a repeat of known wording on a later day appends no line');
   assert.match(card.summaryNote, /x2,/);
+  await run1884(home, { opus: [ORPHAN_1889], day: 2 });
+  [card] = readInboxCards(home);
+  assert.equal(reseen1884(card).length, 2, 'novel wording still appends');
+  assert.match(card.summaryNote, /x3,/);
+});
+
+test('idea-2152 M1: re-seen lines are capped per card while the count keeps moving', async () => {
+  const home = tmp();
+  const prior = Array.from({ length: 5 }, (_, i) => `+ re-seen by usage review 2026-01-0${i + 1} (usage-review:opus): unrelated old wording ${i}`).join('\n');
+  seed1884(home, `${HAIKU_1588}\n${prior}`);
+  await run1884(home, { opus: [ORPHAN_1889], day: 1 });
+  const [card] = readInboxCards(home);
+  assert.equal(reseen1884(card).length, 5, 'capped: no sixth line');
+  assert.match(card.summaryNote, /x1,/);
+});
+
+test('idea-2152 L1: an identical long bullet from both models in one run appends nothing', async () => {
+  const home = tmp();
+  const long = `[engine-bug] ${'profile resolver orphan spawn error routing stale '.repeat(12)}`;
+  const rec = await run1884(home, { opus: [long], gemini: [long] });
+  assert.equal(rec.sentCardIds.length, 1);
+  assert.equal(reseen1884(readInboxCards(home)[0]).length, 0);
+});
+
+test('idea-2152 L3: a same-day rerun with only the other source adds no second sighting', async () => {
+  const home = tmp();
+  seed1884(home, HAIKU_1588);
+  await run1884(home, { opus: [ORPHAN_1889], gemini: [ORPHAN_1889] });
+  await run1884(home, { gemini: [ORPHAN_1889] });
+  const [card] = readInboxCards(home);
+  assert.match(card.summaryNote, /x1,/);
+  assert.equal(reseen1884(card).length, 1);
+});
+
+test('idea-2152 L2: hand-off stamps handedOffAt; a missing timestamp does not block forever', async () => {
+  const home = tmp();
+  const id = seed1884(home, HAIKU_1882);
+  triageInboxCards({ action: 'update', cardId: id, patch: { status: 'handed-off' }, baseHome: home }, root1884);
+  assert.ok(readInboxCards(home)[0].handedOffAt);
+  const file = path.join(home, 'inbox.json');
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const list = Array.isArray(raw) ? raw : raw.cards;
+  for (const c of list) { delete c.handedOffAt; delete c.updatedAt; delete c.deliveredAt; }
+  fs.writeFileSync(file, JSON.stringify(raw), 'utf8');
+  assert.equal((await review1884(home, HAIKU_1844)).sentCardIds.length, 1);
+});
+
+test('idea-2152 L4: rejected and alpha-tester cards never match', async () => {
+  const home = tmp();
+  const id = seed1884(home, HAIKU_1882);
+  triageInboxCards({ action: 'update', cardId: id, patch: { status: 'rejected' }, baseHome: home }, root1884);
+  assert.equal((await review1884(home, HAIKU_1844)).sentCardIds.length, 1);
+  const home2 = tmp();
+  seed1884(home2, HAIKU_1882);
+  const file = path.join(home2, 'inbox.json');
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const c of (Array.isArray(raw) ? raw : raw.cards)) c.testerDeviceId = 'dev1';
+  fs.writeFileSync(file, JSON.stringify(raw), 'utf8');
+  assert.equal((await review1884(home2, HAIKU_1844)).sentCardIds.length, 1);
+});
+
+test('idea-2152 L4: appended re-seen lines do not shift what a card matches', async () => {
+  const home = tmp();
+  seed1884(home, HAIKU_1588);
+  await review1884(home, ORPHAN_1889);
+  const other = '[engine-bug] orphan "Implement" profile not in Active profiles -> profile resolver -> eliminate error_during_execution -> 6/10 recent errors, 10/10 with Check - Haiku, block remap';
+  const rec = await run1884(home, { opus: ['[engine-bug] block/remap orphan "Implement" profile'], day: 1 });
+  assert.equal(readInboxCards(home).length, rec.sentCardIds.length + 1);
+  void other;
 });
 
 test('idea-1884: Opus and Gemini reporting one finding file one card with no repeat', async () => {
