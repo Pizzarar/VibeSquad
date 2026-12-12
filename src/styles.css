@@ -5939,8 +5939,10 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 
 /* usa-83: provider overview (Providers table + detail); usa-87: Overview is one box per provider. Tables scroll inside their own box. */
 /* usa-88: the box owns the three bar columns (subgrid below), so every bar in a box, sub-accounts included, is one length */
-.usage-pbox { display: grid; grid-template-columns: 4.2em minmax(40px, 1fr) fit-content(14ch); align-content: start; gap: var(--sp-2, 8px) var(--sp-2, 8px); min-width: 0; padding: var(--sp-3, 12px); background: var(--navy); border: 1px solid var(--line); border-radius: 10px; --usage-c: var(--emerald); }
-.usage-pbox > * { grid-column: 1 / -1; min-width: 0; }
+.usage-pbox { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto; gap: var(--sp-2, 8px); min-width: 0; padding: var(--sp-3, 12px); background: var(--navy); border: 1px solid var(--line); border-radius: 10px; --usage-c: var(--emerald); }
+.usage-pbox > * { min-width: 0; }
+.usage-pbox-body { display: grid; grid-template-columns: calc(4.2 * 12px) minmax(40px, 1fr) fit-content(14ch); align-content: start; gap: var(--sp-2, 8px); min-width: 0; }
+.usage-pbox-body > * { grid-column: 1 / -1; min-width: 0; }
 .usage-pbox.is-capped { border-color: var(--hot-pink); }
 .usage-pbox.is-near-cap { border-color: var(--amber); }
 .usage-pbox.is-off, .usage-pbox.is-not-installed { border-style: dashed; opacity: 0.6; }
@@ -5971,8 +5973,11 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-pbar.is-stale .usage-pbar-left { color: var(--muted); }
 .usage-pbox-sub { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; gap: var(--sp-1, 4px) var(--sp-2, 8px); }
 .usage-pbox-sub > * { grid-column: 1 / -1; }
-.usage-pbox-sub-name { margin-left: var(--sp-3, 12px); padding-left: var(--sp-2, 8px); border-left: 2px solid var(--line); }
+.usage-pbox-sub { --usage-rule: var(--line); box-shadow: inset 2px 0 0 var(--usage-rule); }
+:root[data-theme="light"] .usage-pbox-sub { --usage-rule: var(--muted); }
+.usage-pbox-sub-name, .usage-pbox-sub .usage-pbar-win { padding-left: var(--sp-2, 8px); }
 .usage-pbox-sub-name { font-weight: 600; color: var(--muted); }
+.usage-pbox-sub .usage-pbar-win { color: var(--muted); }
 .usage-pbox-sub-cap { color: var(--pink-t); font-weight: 600; }
 .usage-pbox-foot { display: flex; flex-wrap: wrap; gap: 2px var(--sp-3, 12px); align-self: end; padding-top: var(--sp-1, 4px); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .usage-prov-status { display: inline-block; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -6000,7 +6005,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-prov-facts dd { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .usage-prov-pick, .usage-prov-close, .usage-pbox-name { min-height: 44px; }
-  .usage-pbox { grid-template-columns: 3.8em minmax(30px, 1fr) fit-content(14ch); }
+  .usage-pbox-body { grid-template-columns: calc(3.8 * 12px) minmax(30px, 1fr) fit-content(14ch); }
   .usage-prov-table .usage-prov-opt { display: none; }
 }
 

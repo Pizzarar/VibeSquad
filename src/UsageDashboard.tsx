@@ -232,16 +232,18 @@ function ProviderBoxCard({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) 
         {b.custom && <span className="small muted">custom</span>}
         <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
       </div>
-      {b.why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{b.why}</div>}
-      {b.bars.length === 0 && b.subs.length === 0
-        ? <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>
-        : b.bars.length > 0 && <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
-      {b.subs.map((sub) => (
-        <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
-          <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
-          {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
-        </div>
-      ))}
+      <div className="usage-pbox-body">
+        {b.why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{b.why}</div>}
+        {b.bars.length === 0 && b.subs.length === 0
+          ? <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>
+          : b.bars.length > 0 && <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
+        {b.subs.map((sub) => (
+          <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
+            <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
+            {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
+          </div>
+        ))}
+      </div>
       <div className="usage-pbox-foot small">
         <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today {b.spendTodayText}</span>
         <span title="Spend over the last 7 days (UTC days)">7d {b.spend7dText}</span>
