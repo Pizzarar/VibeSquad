@@ -264,11 +264,28 @@ test("AgentDrawer forwards stagedSwitch.model/modeId/thinkingOptionId through do
   assert.match(agentSrc, /await doRestart\("provider-switch", recentTurnsAndMessage, switchTarget\.profile, switchTarget\.model, switchTarget\.modeId, switchTarget\.thinkingOptionId\)/);
   // doRestart → triggerBrainstormRestart passes the three through (not just the profile).
   assert.match(agentSrc, /profileName,\s*model,\s*modeId,\s*thinkingOptionId,\s*\}\);/s);
-  // Worker/standalone createAgent includes thinkingOptionId alongside provider/model/modeId.
-  assert.match(agentSrc, /\.\.\.\(switchTarget\.thinkingOptionId \? \{ thinkingOptionId: switchTarget\.thinkingOptionId \} : \{\}\)\s*,/);
-  // Worker/standalone spawn flags profile-override so the plugin keeps the staged values.
-  assert.match(agentSrc, /"profile-override": "1"/);
-  assert.match(agentSrc, /env: \{ VS_PROFILE_OVERRIDE: "1" \}/);
+});
+
+test("AgentDrawer worker switches send staged settings and profile overrides to runnerSpawn", async (t) => {
+  const stripTypeScriptTypes = await strip(t);
+  if (!stripTypeScriptTypes) return;
+  const helper = drawerSrc.match(/export function providerSwitchConfig\b[^]*?\n\}/)?.[0];
+  const spawn = agentSrc.match(/const spawned = await runnerSpawn\(\{[^]*?\n\s*\}\);/)?.[0];
+  assert.ok(helper && spawn, "expected the provider switch helper and worker spawn");
+  const source = stripTypeScriptTypes(`
+    ${helper}
+    export async function switchWorker(switchTarget, runnerSpawn) {
+      const agent = { id: "old" }, nextLabels = {}, recentTurnsAndMessage = "resume";
+      ${spawn}
+    }
+  `);
+  const { switchWorker } = await import("data:text/javascript," + encodeURIComponent(source));
+  const staged = { provider: "codex", model: "gpt-6.2-sol", modeId: "agent", thinkingOptionId: "high" };
+  let request;
+  await switchWorker(staged, async (opts) => { request = opts; });
+  for (const [key, value] of Object.entries(staged)) assert.equal(request.config[key], value, key);
+  assert.equal(request.labels["profile-override"], "1");
+  assert.equal(request.env.VS_PROFILE_OVERRIDE, "1");
 });
 
 // ─── 3. Right-Rail Active Buddy Card controls vs the remote proxy policy ───
