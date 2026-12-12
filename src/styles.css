@@ -6656,6 +6656,21 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .usage-plan-rows > * { min-width: 520px; }
 }
 
+/* usa-82: usage tabs. One bar under the Squad filter; scrolls sideways when it does not fit (page never does). */
+.usage-tabs { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; max-width: 100%; min-width: 0; scrollbar-width: none; padding-bottom: 2px; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; background: var(--panel); }
+/* usa-82 r1: phone edge cue: the bar fades out on the right while more tabs are off-screen (.is-end, set by the dashboard, removes it). */
+@media (max-width: 600px) { .usage-tabs { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); } .usage-tabs.is-end { mask-image: none; } }
+.usage-tabs::-webkit-scrollbar { display: none; }
+.usage-tab { flex: none; font: inherit; font-size: 12px; letter-spacing: 0.04em; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; padding: var(--sp-2, 8px) var(--sp-3, 12px); min-height: 36px; cursor: pointer; }
+.usage-tab:hover, .usage-tab:focus-visible { border-color: var(--cyan-t); }
+.usage-tab[aria-selected="true"] { color: var(--cyan-t); border-color: var(--cyan-t); background: var(--well); font-weight: 600; box-shadow: inset 0 2px 0 var(--cyan-t); }
+.usage-tabpanel { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; outline: none; }
+.usage-panel { display: flex; flex-direction: column; gap: var(--sp-2, 8px); min-width: 0; border: 1px solid var(--line); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); }
+.usage-panel > .usage-efficiency, .usage-panel > .usage-workflows, .usage-panel > .usage-autonomy, .usage-panel > .usage-plans, .usage-panel > .usage-ready { margin-top: 0; padding: 0; border: 0; background: none; }
+.usage-panel-head { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.squads-dashboard.is-stale .usage-panel { opacity: 0.55; }
+@media (max-width: 600px) { .usage-tab { min-height: 44px; } }
+
 /* ---- Desk Psycho U2: cross-squad Needs-you spine in the left sidebar (BoringInbox, src/BoringInbox.tsx) ------------------------
    PC-98 Hypnospace chrome: 1-2px bevels on panel/well fills. Dim text = var(--muted) colour, fully opaque; muted/panel is >= 4.5:1 in
    dark (#b5a5d8 on #21163d) and light (#574268 on #ebe0e8). Scoped to .sidebar so Normal (html[data-vibe="boring"], boring.css) is untouched. */
@@ -6941,18 +6956,3 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
     white-space: nowrap;
   }
 }
-
-/* usa-82: usage tabs. One bar under the Squad filter; scrolls sideways when it does not fit (page never does). */
-.usage-tabs { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; max-width: 100%; min-width: 0; scrollbar-width: none; padding-bottom: 2px; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; background: var(--panel); }
-/* usa-82 r1: phone edge cue: the bar fades out on the right while more tabs are off-screen (.is-end, set by the dashboard, removes it). */
-@media (max-width: 600px) { .usage-tabs { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); } .usage-tabs.is-end { mask-image: none; } }
-.usage-tabs::-webkit-scrollbar { display: none; }
-.usage-tab { flex: none; font: inherit; font-size: 12px; letter-spacing: 0.04em; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; padding: var(--sp-2, 8px) var(--sp-3, 12px); min-height: 36px; cursor: pointer; }
-.usage-tab:hover, .usage-tab:focus-visible { border-color: var(--cyan-t); }
-.usage-tab[aria-selected="true"] { color: var(--cyan-t); border-color: var(--cyan-t); background: var(--well); font-weight: 600; box-shadow: inset 0 2px 0 var(--cyan-t); }
-.usage-tabpanel { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; outline: none; }
-.usage-panel { display: flex; flex-direction: column; gap: var(--sp-2, 8px); min-width: 0; border: 1px solid var(--line); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); }
-.usage-panel > .usage-efficiency, .usage-panel > .usage-workflows, .usage-panel > .usage-autonomy, .usage-panel > .usage-plans, .usage-panel > .usage-ready { margin-top: 0; padding: 0; border: 0; background: none; }
-.usage-panel-head { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
-.squads-dashboard.is-stale .usage-panel { opacity: 0.55; }
-@media (max-width: 600px) { .usage-tab { min-height: 44px; } }

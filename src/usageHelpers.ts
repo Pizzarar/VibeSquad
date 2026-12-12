@@ -1287,7 +1287,7 @@ export function usageTabUrl(loc: { pathname: string; search: string; hash: strin
   const q = p.toString();
   return `${loc.pathname}${q ? `?${q}` : ""}${loc.hash}`;
 }
-/** Arrow/Home/End roving focus for the tablist: returns the next tab, or null for other keys. */
+/** Arrow, Home and End roving focus for the tablist: returns the next tab, or null for other keys. */
 export function nextUsageTab(cur: UsageTab, key: string): UsageTab | null {
   const i = USAGE_TABS.findIndex((t) => t.key === cur);
   const n = USAGE_TABS.length;
