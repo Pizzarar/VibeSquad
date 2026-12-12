@@ -609,6 +609,31 @@ test("idea-2385: win32 paths are normalized before the scratch check; forms that
   ]) {
     assert.equal(outside(t), true, t);
   }
+  // rn-dd18749cdafb M1: Git Bash / Cygwin / WSL drive paths are C:\... to their writer (path.win32 alone reads C:\c\...).
+  for (const t of [
+    "/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts",
+    "/C/Users/U/.vibesquad/worktrees/vibesquad/UNIT-X/a.ts",
+    "/cygdrive/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts",
+    "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts",
+    "/MNT/C/Users/u/.vibesquad/worktrees/VibeSquad/unit-x/src/a.ts",
+    "\\c\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "/c/Users/u\\.vibesquad/worktrees\\VibeSquad/unit-x/a.ts",
+    "/c/Users/u/.cache/sb-1/a.ts", // scratch under the mapped drive
+    "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-x~1/a.ts", // unplaceable under the mapped drive
+    // Any other rooted path without a drive: a native tool, Git Bash and WSL each place it elsewhere -> fail closed.
+    "/home/u/x.ts",
+    "\\Users\\u\\.vibesquad\\worktrees\\VibeSquad\\unit-x\\a.ts",
+    "/mnt",
+    "/cygdrive",
+  ]) {
+    assert.equal(outside(t), false, t);
+  }
+  for (const t of ["/c/Windows/x", "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-y/a.ts", "/cygdrive/d/x/a.ts", "/d/x/a.ts"]) {
+    assert.equal(outside(t), true, t);
+  }
+  // A cwd rooted without a drive shares the target's root: judged as-is (both are on the current drive).
+  assert.equal(outside("/home/u/.gemini/brain/x.gd", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), true);
+  assert.equal(outside("/home/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), false);
   // POSIX rules unchanged on a POSIX host.
   const pc = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
   assert.equal(pathOutsideCwd("/home/u/.cache/sb-1/a.ts", pc, path.posix), false);

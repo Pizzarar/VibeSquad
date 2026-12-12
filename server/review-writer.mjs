@@ -479,10 +479,45 @@ function win32Unclassifiable(abs) {
   return rest.split("/").some((seg) => /[. ]$/.test(seg));
 }
 
+/** win32: `abs` (a path.win32.resolve result) is outside `cwd`, judged on its own spelling (scratch + fail-closed rules). */
+function win32JudgeOutside(abs, cwd, p) {
+  // idea-2385: path.win32.resolve output is backslashed with a drive (C:\Users\u\.cache\x, maybe a junction into the
+  // worktree), which the POSIX regex never matched: normalize first, and fail closed on forms that cannot be placed.
+  // A cwd spelled with ~1 (8.3) stays fail-closed for every target: its long spelling would otherwise read as outside.
+  if (win32Unclassifiable(abs) || win32Unclassifiable(cwd)) return false;
+  if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(abs))) return false;
+  const rel = p.relative(cwd, abs);
+  return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
+}
+
+/**
+ * rn-dd18749cdafb M1: a Git Bash / Cygwin / WSL drive path (/c/x, /cygdrive/c/x, /mnt/c/x, any case or separator) is
+ * C:\x to the shell that wrote it, while path.win32.resolve reads it as <cwd drive>:\c\x.
+ */
+const WIN32_POSIX_DRIVE_RE = /^[\\/](?:(?:cygdrive|mnt)[\\/])?([A-Za-z])(?:[\\/]|$)/i;
+
+/**
+ * win32 rules. A target rooted without a drive (/x, \x) names a different place per writer (native tool: <cwd drive>:\x,
+ * Git Bash: <Git root>\x, WSL: the distro's /x), so it is judged outside only when every reading is: a drive path
+ * (/c/..., /cygdrive/c/..., /mnt/c/...) is judged as C:\... and as its native reading; any other rooted form fails closed.
+ * When the cwd itself has no drive (rooted on the current drive) both share that root and are judged as-is.
+ */
+function win32PathOutsideCwd(t, c, p) {
+  const cwd = p.resolve(c);
+  if (/^[\\/](?![\\/])/.test(t) && /^[A-Za-z]:/.test(c)) {
+    const m = WIN32_POSIX_DRIVE_RE.exec(t);
+    if (!m) return false;
+    const mapped = `${m[1].toUpperCase()}:\\${t.slice(m[0].length)}`;
+    return win32JudgeOutside(p.resolve(cwd, mapped), cwd, p) && win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+  }
+  return win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+}
+
 /**
  * True when a file tool's target is provably outside the run's cwd (its worktree): the provider's own brain dir is never a
  * branch edit. Only an absolute path, or a relative one that climbs out with "../", is judged; anything else (no cwd, no
- * path, a path inside, a scratch path under /tmp or a .cache dir, a win32 form win32Unclassifiable flags) is not "outside".
+ * path, a path inside, a scratch path under /tmp or a .cache dir, a win32 form win32Unclassifiable flags, a win32 rooted
+ * path some writer would place inside) is not "outside".
  * `pathApi` is node:path by default; tests pass path.win32 / path.posix to check either platform's rules on any host.
  */
 export function pathOutsideCwd(target, cwd, pathApi = path) {
@@ -491,15 +526,11 @@ export function pathOutsideCwd(target, cwd, pathApi = path) {
   const c = clean(cwd);
   if (!t || !c || !p.isAbsolute(c)) return false;
   if (!p.isAbsolute(t) && !t.startsWith("../") && !t.startsWith("..\\")) return false;
-  const abs = p.resolve(c, t);
   // rn-8226a3cc77fe M1: a scratch dir may hold a symlink into the worktree (`ln -s <worktree> /tmp/x`); no realpath (it races
   // the link's deletion): a target under /tmp, /var/tmp, /dev/shm or any .cache dir may be a branch edit.
-  if (p.sep === "\\") {
-    // idea-2385: path.win32.resolve output is backslashed with a drive (C:\Users\u\.cache\x, maybe a junction into the
-    // worktree), which the POSIX regex never matched: normalize first, and fail closed on forms that cannot be placed.
-    if (win32Unclassifiable(abs) || win32Unclassifiable(p.resolve(c))) return false;
-    if (WIN32_SCRATCH_PATH_RE.test(win32ScratchForm(abs))) return false;
-  } else if (SCRATCH_PATH_RE.test(abs)) return false;
+  if (p.sep === "\\") return win32PathOutsideCwd(t, c, p);
+  const abs = p.resolve(c, t);
+  if (SCRATCH_PATH_RE.test(abs)) return false;
   const rel = p.relative(p.resolve(c), abs);
   return rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel);
 }
