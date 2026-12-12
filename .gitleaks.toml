@@ -1,0 +1,27 @@
+# gitleaks config (idea-2438, PLAN_INBOX_1212F F1). Keeps every default rule; triage: docs/lanes/bug-chaser/gitleaks-1212f.md.
+# Fixture lines in the tree carry an inline `gitleaks:allow` comment. The allowlist below only covers the same
+# fake values in commits made before those comments existed (git-log mode over v0.4.0..HEAD).
+# Exact, anchored secret values only: never a whole rule, never a path (paths differ in the B2 installer extract).
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake tokens in redaction/masking test inputs before the inline gitleaks:allow comments (git history only)"
+regexTarget = "secret"
+regexes = [
+  # test/runner-adapters.test.mjs redactStderr/rpcErrorText input; not an OpenAI key (real ones are far longer)
+  '''^sk-live1234567890abcd$''',
+  # test/runner-adapters.test.mjs fake stderr token for the ACP error-text redaction test
+  '''^sk-secret123456789$''',
+  # test/mask-cmd-held.test.mjs fake Bearer value in an ACP permission title
+  '''^fake_perm_tok$''',
+  # test/drain-held-truth.test.mjs fake GH_TOKEN (real ghp_ tokens are 36 chars after the prefix)
+  '''^ghp_ABCDEF123456$''',
+  # test/mask-cmd-held.test.mjs base64 of the literal "user:pass" in a Basic-auth masking case
+  '''^dXNlcjpwYXNz$''',
+  # test/mask-cmd-held.test.mjs fake Bearer value in a held-command masking case
+  '''^sk-live-9876543210$''',
+  # test/mask-cmd-held.test.mjs fake Bearer value in a Claude tool-call masking case
+  '''^ghp_CLAUDELEAK99$''',
+]
