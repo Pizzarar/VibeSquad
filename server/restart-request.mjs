@@ -777,7 +777,10 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       abort(req, at, `vs restart did not launch: ${req.launch.error}`);
     } else {
       const fired = Date.parse(req.firedAt ?? "") || now;
-      const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
+      // H1 M2 (PLAN_INBOX_1212H): the slack covers clock granularity around the fire, never a restart that started before
+      // this request existed (a direct `vs restart` running when it was created is not its restart).
+      const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(req.createdAt ?? "") || 0);
+      const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= floor);
       if (r?.ok) {
         // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
         // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
