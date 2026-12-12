@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
 import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, customProviders, poolOfRun } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL, OPENCODE_GO_PREFIX } from "./model-ids.mjs";
-import { capKin, isProviderDisabled, normalizeProviderFamily } from "./provider-failover.mjs";
+import { capKin, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
@@ -3287,7 +3287,7 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
 }
 
 /** Build the ledger snapshot: one "unit" record per merged unit and one "day" record per day (aggregated from rows). */
-export function buildLedgerSnapshot(merged, rows) {
+export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
   const units = merged.map((u) => ({
     kind: "unit",
     unit: u.unit ?? null,
@@ -3329,6 +3329,7 @@ export function buildLedgerSnapshot(merged, rows) {
     fixedAfterMerge: !!u.fixAfterMerge,
   }));
   const byDay = new Map();
+  const poolAgentIds = new Map(); // day|pool -> Set of agent ids
   for (const r of rows) {
     if (!r.day) continue;
     const g = getOrSet(byDay, r.day, () => ({ day: r.day, costUsd: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0, byProvider: {}, byPool: {} }));
@@ -3345,12 +3346,18 @@ export function buildLedgerSnapshot(merged, rows) {
     p.costUsd += r.costUsd;
     p.totalTokens += r.inputTokens + r.outputTokens;
     // usa-94: pool split (G1 poolOfRun, else the runner id) so Go vs DeepSeek API vs qwen/llama survive agent-log pruning; additive, byProvider unchanged
-    const poolKey = poolOfRun(normalizeProviderFamily(r.provider), String(r.model ?? "").trim().toLowerCase()) || r.provider;
+    // Keys are cap/pool keys (spawnFamily: opencode-go / opencode-qwen / opencode-llama / agy-claude, else the runner id), so a
+    // deepseek/ direct-key run is `opencode` (matches rowCap), NOT the usa-93 sub-account id (`deepseek`): never join byPool to subAccountOfRun ids.
+    const poolKey = spawnFamily(r.provider, String(r.model ?? "").trim().toLowerCase()) || r.provider;
     const pl = g.byPool[poolKey] ?? (g.byPool[poolKey] = { turns: 0, costUsd: 0, totalTokens: 0, runs: 0 });
+    // runs = distinct agent ids in the pool that day (rows are provider|model|lane|day buckets, so an agent can span several); only the count is persisted
+    const ids = agentIdsByRow?.get(`${r.provider}|${r.model}|${r.lane}|${r.day}`);
+    const poolIds = getOrSet(poolAgentIds, `${r.day}|${poolKey}`, () => new Set());
+    if (ids) for (const id of ids) poolIds.add(id); else for (let i = 0; i < (r.agents ?? 1); i++) poolIds.add(`${poolKey}:${r.lane}:${r.model}:${i}`); // no ids: best-effort fallback
     pl.turns += r.turns;
     pl.costUsd += r.costUsd;
     pl.totalTokens += r.inputTokens + r.outputTokens;
-    pl.runs += 1;
+    pl.runs = poolIds.size;
   }
   const unitsByDay = new Map();
   const locByDay = new Map();
@@ -4917,7 +4924,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
 
   yield;
   // ---- usa-10: durable ledger sync + fold archived entries (units/days absent from raw), then benchmark rollups.
-  if (!squad) syncUsageLedger(homeDir, buildLedgerSnapshot(merged, rows), now, { excluded: mergedExcluded }); // a filtered view would archive partial data
+  if (!squad) syncUsageLedger(homeDir, buildLedgerSnapshot(merged, rows, aggAgents), now, { excluded: mergedExcluded }); // a filtered view would archive partial data
   yield;
   const ledger = readUsageLedger(homeDir);
   const rawShas = new Set(merged.map((u) => u.sha));
