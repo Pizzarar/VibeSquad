@@ -1,0 +1,47 @@
+// codex-model-list-refresh: the codex model picker list. Codex keeps its account catalog in <CODEX_HOME|~/.codex>/models_cache.json
+// (`{ models: [{ slug, display_name, visibility: "list"|"hide", ... }] }`, written by the codex CLI); the picker offers the
+// `visibility: "list"` rows only. When the file is missing or unreadable the typed fallback below (the census's listed
+// gpt-6.x ids, MODEL_CENSUS_1212.md) is offered. Hidden / retiring ids (gpt-5.6-sol, gpt-reserve ...) are never listed but
+// still run when asked for by id.
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+/** Listed ids of the 2026-12-12 account catalog, census order. NOT a default: the codex default is the session's current model (acp.mjs order). */
+export const CODEX_LISTED_FALLBACK = Object.freeze([
+  "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna",
+]);
+
+export const codexModelsCachePath = (env = process.env) => join(env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
+
+/** Parse the cache JSON text: [{ id, label }] of the `visibility: "list"` rows in file order; [] when unusable. */
+export function parseCodexModelsCache(text) {
+  let j;
+  try { j = JSON.parse(String(text ?? "").replace(/^﻿/, "")); } catch { return []; }
+  const seen = new Set();
+  const out = [];
+  for (const m of Array.isArray(j?.models) ? j.models : []) {
+    const id = typeof m?.slug === "string" ? m.slug.trim() : "";
+    if (!id || m.visibility !== "list" || seen.has(id) || !/^[A-Za-z0-9][\w.:/@+-]*$/.test(id)) continue;
+    seen.add(id);
+    out.push({ id, label: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : id });
+  }
+  return out;
+}
+
+const fileCache = new Map(); // path -> { mtimeMs, size, models }
+
+/** The picker's codex list: the cache file's listed rows, else the typed fallback. Never throws. */
+export function codexListedModels({ path = codexModelsCachePath() } = {}) {
+  try {
+    const st = statSync(path);
+    const hit = fileCache.get(path);
+    let models = hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size ? hit.models : null;
+    if (!models) {
+      models = parseCodexModelsCache(readFileSync(path, "utf8"));
+      fileCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, models });
+    }
+    if (models.length) return { models, source: "codex cache" };
+  } catch { /* missing / unreadable: fall through */ }
+  return { models: CODEX_LISTED_FALLBACK.map((id) => ({ id, label: id })), source: "fallback" };
+}

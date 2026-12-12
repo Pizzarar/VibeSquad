@@ -19,6 +19,12 @@ export const MODEL_PRICES = {
   // B5 idea-2233 2026-12-11: GPT-5 family LIST-PRICE ESTIMATE, one prefix row (matches gpt-5, gpt-5-*, gpt-5.x) for every gpt-5.x id (5.4/5.5/...): GPT-5 launch rates
   // $1.25 in / $10 out / $0.125 cached per 1M. Source: https://openai.com/api/pricing/ (not re-read for 5.4+; refine per id when it matters).
   // gpt-5-mini / gpt-5-nano launch rates (longest prefix wins over 'gpt-5'): https://openai.com/api/pricing/ (GPT-5 launch, 2025-08-07)
+  // codex-model-list-refresh 2026-12-12: GPT-6.x rows ONLY where MODEL_CENSUS_1212.md gives a price. UNVERIFIED: secondary aggregators, not
+  // the vendor page (the table did not render); the Astra figure is the low end of a $8/$40 vs $10/$50 disagreement. No row for
+  // gpt-6.3-astra / terra / luna (no price found): they stay unpriced (null) rather than borrow the gpt-5 prefix row, which does not match gpt-6.
+  'gpt-6.2-sol': { input: 2, output: 10, cachedRead: 0.1 },
+  'gpt-6.1-sol': { input: 2, output: 10, cachedRead: 0.1 },
+  'gpt-6.2-astra': { input: 8, output: 40 },
   'gpt-5-mini': { input: 0.25, output: 2, cachedRead: 0.025 },
   'gpt-5-nano': { input: 0.05, output: 0.4, cachedRead: 0.005 },
   'gpt-5': { input: 1.25, output: 10, cachedRead: 0.125 },
