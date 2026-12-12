@@ -547,10 +547,12 @@ export function workflowSummary(savings: { routingSavingsUsd: number; parallelSp
   return parts.join(" · ");
 }
 
+const coordSplit = (coordShare: number | null | undefined): string => (typeof coordShare === "number" && Number.isFinite(coordShare) ? `coord ${pctText(coordShare)} / exec ${pctText(1 - coordShare)}` : "coord — / exec —");
 export function rolesSummary(coordShare: number | null | undefined, loops: number, storms: number): string {
-  const split = typeof coordShare === "number" && Number.isFinite(coordShare) ? `coord ${pctText(coordShare)} / exec ${pctText(1 - coordShare)}` : "coord — / exec —";
-  return `Roles, Loops & Storms · ${split} · ${loops} loop${loops === 1 ? "" : "s"} · ${storms} storm${storms === 1 ? "" : "s"}`;
+  return `Roles, Loops & Storms · ${coordSplit(coordShare)} · ${loops} loop${loops === 1 ? "" : "s"} · ${storms} storm${storms === 1 ? "" : "s"}`;
 }
+/** usa-82 r1: the Cost tab's Roles panel shows only the split (loops and storms live on Routing), so its header names only the split. */
+export const rolesPanelSummary = (coordShare: number | null | undefined): string => `Roles · ${coordSplit(coordShare)}`;
 
 export function efficiencySummary(cohorts: { recent: { firstTryPassRate?: number | null } } | null | undefined, floor: { cleanShare: number | null; cleanCostPerUnit: number | null } | null | undefined): string {
   const parts = ["Efficiency & Clean-Run Floor"];
@@ -1255,4 +1257,43 @@ export function buildQualityByModel(units: readonly MergedUnit[] | null | undefi
       }
       return b.units - a.units || a.model.localeCompare(b.model);
     });
+}
+
+// usa-82: usage dashboard tabs. State lives in the URL (?usageTab=, ?provider= reserved for usa-83) and localStorage.
+// ?usageTab= is its own key: ?tab= belongs to the App URL router (CommandPalette parseUrlState/serializeUrlState: the Overview sub-tab), which
+// strips it. serializeUrlState keeps keys it does not own, so ?usageTab= survives App's URL sync.
+export const USAGE_TABS = [
+  { key: "overview", label: "Overview" },
+  { key: "providers", label: "Providers" },
+  { key: "routing", label: "Routing" },
+  { key: "quality", label: "Quality" },
+  { key: "cost", label: "Cost" },
+  { key: "lanes", label: "Lanes" },
+] as const;
+export type UsageTab = (typeof USAGE_TABS)[number]["key"];
+export const USAGE_TAB_KEY = "vs.usage.tab";
+export const USAGE_TAB_PARAM = "usageTab";
+export const DEFAULT_USAGE_TAB: UsageTab = "overview";
+
+export const parseUsageTab = (v: string | null | undefined): UsageTab | null => USAGE_TABS.find((t) => t.key === v)?.key ?? null;
+/** Tab from the URL query, else the stored one, else Overview. */
+export function resolveUsageTab(search: string, stored: string | null): UsageTab {
+  return parseUsageTab(new URLSearchParams(search).get(USAGE_TAB_PARAM)) ?? parseUsageTab(stored) ?? DEFAULT_USAGE_TAB;
+}
+/** URL for a tab: keeps every other param (?usage=1, ?provider=); Overview drops ?usageTab= so the default URL stays clean. */
+export function usageTabUrl(loc: { pathname: string; search: string; hash: string }, tab: UsageTab): string {
+  const p = new URLSearchParams(loc.search);
+  if (tab === DEFAULT_USAGE_TAB) p.delete(USAGE_TAB_PARAM); else p.set(USAGE_TAB_PARAM, tab);
+  const q = p.toString();
+  return `${loc.pathname}${q ? `?${q}` : ""}${loc.hash}`;
+}
+/** Arrow, Home and End roving focus for the tablist: returns the next tab, or null for other keys. */
+export function nextUsageTab(cur: UsageTab, key: string): UsageTab | null {
+  const i = USAGE_TABS.findIndex((t) => t.key === cur);
+  const n = USAGE_TABS.length;
+  if (key === "ArrowRight" || key === "ArrowDown") return USAGE_TABS[(i + 1) % n].key;
+  if (key === "ArrowLeft" || key === "ArrowUp") return USAGE_TABS[(i + n - 1) % n].key;
+  if (key === "Home") return USAGE_TABS[0].key;
+  if (key === "End") return USAGE_TABS[n - 1].key;
+  return null;
 }

@@ -1919,7 +1919,7 @@ export function App() {
     const decisionView = vibe === "boring" ? (getBoringScreenKeys() === undefined ? parseUrlState(location.search).view : getBoringDecisionView() ? "decisions" : null) : null;
     const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, ...(decisionView ? { view: decisionView } : {}), squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeStorybookReplace });
-    if (d.write) history[d.replace ? "replaceState" : "pushState"](null, "", `${location.pathname}${next}${location.hash}`);
+    if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
@@ -1932,7 +1932,7 @@ export function App() {
     const screenKeys = urlSyncScreen({ boring: true, live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
     const next = serializeUrlState({ team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys, ...(boringDecisionView ? { view: "decisions" } : {}) }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeStorybookReplace });
-    if (d.write) history[d.replace ? "replaceState" : "pushState"](null, "", `${location.pathname}${next}${location.hash}`);
+    if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [vibe, boringDecisionView]);
   useEffect(() => { views.forEach((v) => probeStorybook(v.team.id)); }, [views.map((v) => v.team.id).join("\n")]); // menu hides "Open Storybook" correctly on first open (R19 m6)
   // Esc on the squad page goes up to Squads Home (chat's own Esc handler runs first and marks the event handled).

@@ -11,13 +11,13 @@ const between = (a, b) => {
   return src.slice(i, j);
 };
 
-test("usa-53: burst table renders in workflows section and when no savings/workflows exist", () => {
-  const wf = src.slice(src.indexOf('id="workflows"'));
-  assert.ok(src.indexOf('id="workflows"') >= 0);
-  assert.ok(wf.includes('data-testid="usage-burst-table"'));
-  assert.ok(wf.includes("burstCellText("));
-  assert.ok(wf.includes("unjoined"));
-  assert.match(src, /data\.savings \|\| workflows\.length > 0 \|\| data\.burstCohorts/);
+test("usa-53 (usa-82): burst table renders in the Quality tab panel even with no savings/workflows", () => {
+  const q = src.slice(src.indexOf('id="quality"'));
+  assert.ok(src.indexOf('id="quality"') >= 0);
+  assert.ok(q.includes('data-testid="usage-burst-table"'));
+  assert.ok(q.includes("burstCellText("));
+  assert.ok(q.includes("unjoined"));
+  assert.match(src, /data\.burstCohorts \|\| qualityByModel\.length > 0/);
 });
 
 test("usa-53: plan rows are details with shared grid; path link lives in the expanded dl, not the summary", () => {
