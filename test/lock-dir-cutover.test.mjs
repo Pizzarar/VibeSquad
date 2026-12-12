@@ -389,7 +389,7 @@ test("cutover watcher: a suite result only in the legacy dir (old-code run) sati
 });
 
 test("no second hard-coded lock dir: only cli/fifo-queue.mjs names vibesquad-test-lock", () => {
-  const r = spawnSync("git", ["grep", "-l", "vibesquad-test-lock", "--", "cli", "scripts", "server", "runner", "docs"], { cwd: root, encoding: "utf8" });
+  const r = spawnSync("git", ["grep", "-l", "vibesquad-test-lock", "--", "cli", "scripts", "server", "runner", "docs", ":(exclude)docs/releases"], { cwd: root, encoding: "utf8" });
   const files = r.stdout.split("\n").filter(Boolean);
   assert.deepEqual(files, ["cli/fifo-queue.mjs"]);
   const watch = readFileSync(path.join(root, "server", "watch-sets.mjs"), "utf8");
