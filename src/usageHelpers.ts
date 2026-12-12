@@ -1,6 +1,7 @@
 // Pure helpers for UsageDashboard (.ts so node tests can import them).
 
 import type { InboxCard } from "./types";
+import { etDateTime } from "./etTime.ts";
 
 export type CreditRow = {
   provider: string;
@@ -204,6 +205,8 @@ export type ProviderLimit = { provider: string; pool?: string; window: string; u
 export type ProviderRow = {
   id: string; label: string; family?: string; custom?: boolean; status: ProviderStatus; statusDetail?: string;
   limits: ProviderLimit[]; credits?: CreditRow[];
+  /** usa-87 f1: pool caps of this provider (opencode-qwen / opencode-llama); never part of its status. */
+  subCaps?: { id: string; sub: string; reason: string }[];
   agents: { live: number; byRole: Record<string, number> };
   spendTodayUsd: number; spend7dUsd: number; spendUsd: number; units?: number;
   /** usa-83 r1: last 7 days, oldest first, zero days kept. */
@@ -1334,12 +1337,12 @@ export function nearestLimit(r: Pick<ProviderRow, "limits">): ProviderLimit | nu
   const own = r.limits.filter((l) => !l.pool && !l.provider.includes("/"));
   return own.length ? sortProviderLimits(own)[0] : null;
 }
-/** "62% · 5h", or "no limit data yet" (never 0%) when the provider reports no limit rows. */
+/** "38% left · 5h", or "no limit data yet" (never 0%) when the provider reports no limit rows. */
 export function providerLimitText(r: Pick<ProviderRow, "limits">, now?: number): string {
   const n = nearestLimit(r);
   if (!n) return "no limit data yet";
-  const base = `${Math.round(n.usedPct)}% · ${n.window}`;
-  return now !== undefined && n.checkedAt && limitIsStale(n.checkedAt, now) ? `${base} · ${limitSampledText(n.checkedAt, now)}` : base;
+  const base = `${100 - Math.round(Math.min(100, n.usedPct))}% left · ${n.window}`;
+  return now !== undefined && n.checkedAt && boxLimitStale(n, now) ? `${base} · ${limitSampledText(n.checkedAt, now)}` : base;
 }
 /** The status why-line, or "" when it only restates the limit already shown ("weekly window at 100%" next to "100% · weekly"). */
 export function providerWhyText(r: Pick<ProviderRow, "status" | "statusDetail" | "limits">): string {
@@ -1376,6 +1379,132 @@ export function spendSparkline(days: readonly { day: string; costUsd: number }[]
 export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {
   const rank = (r: ProviderRow) => (r.status === "capped" ? 0 : r.status === "stale" ? 1 : r.status === "ok" ? 2 : 3);
   return (rows ?? []).map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).map((x) => x.r);
+}
+
+// usa-87: one box per provider. Pure model so the dashboard and tests share it; nothing here names a provider except the sub-account labels.
+export type BoxStatus = "capped" | "near cap" | "stale" | "ok" | "no data" | "off" | "not installed";
+export type BoxBar = {
+  key: string; window: string; kind: "limit" | "credit";
+  /** 0..100, share of the window (or credit headroom) still available; drives the thin bar fill. */
+  leftPct: number;
+  /** "34% left" for a window, "$4.20 left" for a credit ("exhausted" at or below $0). Never "% used". */
+  leftText: string;
+  resetText: string; resetTitle?: string;
+  level: "ok" | "warn" | "hot"; stale: boolean; capped: boolean; etaText: string;
+};
+/** `capReason` is set when the sub-account has its own cap (opencode-qwen / opencode-llama): that sub-line reads capped, the provider box does not. */
+export type BoxSub = { key: string; label: string; title?: string; bars: BoxBar[]; capReason?: string };
+export type ProviderBox = {
+  id: string; label: string; custom: boolean; status: BoxStatus; why: string;
+  bars: BoxBar[]; subs: BoxSub[];
+  /** Lowest "% left" across this box's own windows; Infinity when it has none (sorts after boxes with data). */
+  minLeft: number;
+  spendTodayText: string; spend7dText: string; agentsText: string; row: ProviderRow;
+};
+/** Sub-account display names, keyed by pool / credit provider id. Unknown ids fall back to their own id (hook: add "opencode-go" here when idea-2303 lands). */
+const SUB_LABEL: Record<string, string> = {
+  "claude-gpt": "3rd-party pool (Claude/GPT)",
+  deepseek: "DeepSeek credit",
+  qwen: "Qwen",
+  llama: "Llama",
+};
+const WINDOW_ORDER: Record<string, number> = { "5h": 0, weekly: 1 };
+const NEAR_CAP_PCT = 90;
+const windowRank = (w: string) => WINDOW_ORDER[w] ?? 2;
+const isPoolLimit = (l: Pick<ProviderLimit, "provider" | "pool">) => Boolean(l.pool) || l.provider.includes("/");
+const poolName = (l: Pick<ProviderLimit, "provider" | "pool">) => l.pool ?? l.provider.split("/").slice(1).join("/");
+
+/** Same rule as the server (providers-catalog buildProviderOverview): a reading is stale after 5h, except a long window with its reset still ahead, which stays valid for its own length. */
+const BOX_STALE_MS = 5 * 3600_000;
+const WINDOW_MS: Record<string, number> = { "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000 };
+export function boxLimitStale(l: Pick<ProviderLimit, "window" | "checkedAt" | "resetsAt">, now: number): boolean {
+  const c = l.checkedAt ? Date.parse(l.checkedAt) : NaN;
+  if (!Number.isFinite(c)) return false;
+  const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
+  const winMs = WINDOW_MS[l.window] ?? 0;
+  const held = Number.isFinite(reset) && reset > now && winMs > BOX_STALE_MS && reset - now <= winMs;
+  return now - c > (held ? winMs : BOX_STALE_MS);
+}
+
+/** Window bar: "N% left", reset time in relative form (absolute time in the title). */
+function limitBar(l: ProviderLimit, now: number): BoxBar {
+  const used = Math.max(0, Math.min(100, l.usedPct));
+  const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
+  const eta = l.etaToCap ? Date.parse(l.etaToCap) : NaN;
+  const hits = Number.isFinite(eta) && (!Number.isFinite(reset) || eta < reset);
+  return {
+    key: `${l.provider}|${l.window}`, window: l.window, kind: "limit",
+    leftPct: 100 - used, leftText: `${100 - Math.round(used)}% left`,
+    resetText: Number.isFinite(reset) ? `resets ${relTime(reset, now)}` : "reset unknown",
+    resetTitle: Number.isFinite(reset) ? etDateTime(reset) || undefined : undefined,
+    // the fill matches the chip: pink only when capped; amber for near cap (>=90% or an ETA before the reset) and 70-89%
+    level: used >= 100 ? "hot" : used >= NEAR_CAP_PCT || hits || used >= 70 ? "warn" : "ok",
+    stale: boxLimitStale(l, now), capped: used >= 100,
+    etaText: hits ? `hits cap ~${dayTime(eta)}` : "",
+  };
+}
+/** Credit bar: balance vs the low-credit threshold, full at or above it. A balance has no reset; the text says when it was read. */
+function creditBar(c: CreditRow, thresholdUsd: number, now: number): BoxBar {
+  const ok = c.status === "ok" && typeof c.balance === "number" && Number.isFinite(c.balance);
+  const bal = ok ? (c.balance as number) : 0;
+  const capped = Boolean(c.capped);
+  const low = ok && bal < thresholdUsd;
+  return {
+    key: `credit|${c.provider}`, window: "credit", kind: "credit",
+    leftPct: ok && thresholdUsd > 0 ? Math.max(0, Math.min(100, (bal / thresholdUsd) * 100)) : 0,
+    leftText: !ok ? "balance check failed" : bal <= 0 ? "exhausted" : `${formatCreditBalance(bal, c.currency)} left`,
+    resetText: capped ? (ok && bal <= 0 ? `balance ${formatCreditBalance(bal, c.currency)} · alerts paused` : "capped · alerts paused") : low ? `below ${formatCreditThreshold(thresholdUsd, c.currency)} line` : "no reset",
+    level: capped ? "hot" : !ok || low ? "warn" : "ok",
+    stale: boxLimitStale({ window: "credit", checkedAt: c.checkedAt }, now), capped, etaText: "",
+  };
+}
+/** The chip status, worst first: capped > near cap (>=90% used, or ETA-to-cap before the reset) > stale > ok; off / not installed pass through. Pool and credit sub-accounts never count (server rule). */
+/** A provider with no limit rows, credits or sub-account caps at all reads "no data" (not "ok"): nothing backs the claim. */
+export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pick<ProviderRow, "credits" | "subCaps">>, now: number): BoxStatus {
+  if (r.status === "off" || r.status === "not installed") return r.status;
+  const own = r.limits.filter((l) => !isPoolLimit(l));
+  if (r.status === "capped" || own.some((l) => l.usedPct >= 100)) return "capped";
+  if (own.some((l) => l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== "")) return "near cap";
+  if (r.status === "stale") return "stale";
+  const hasData = r.limits.length > 0 || (r.credits ?? []).some((c) => c.status !== "no-key") || (r.subCaps ?? []).length > 0;
+  return hasData ? "ok" : "no data";
+}
+const BOX_RANK: Record<BoxStatus, number> = { capped: 0, "near cap": 1, stale: 2, ok: 3, "no data": 4, off: 5, "not installed": 6 };
+
+/** One box per provider row. Sorted by status (off / not installed last), then the lowest "% left", then registry order. */
+export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, now: number, thresholdUsd = 10): ProviderBox[] {
+  const boxes = (rows ?? []).map((r, i) => {
+    const own = sortProviderLimits(r.limits.filter((l) => !isPoolLimit(l))).sort((a, b) => windowRank(a.window) - windowRank(b.window));
+    const bars = own.map((l) => limitBar(l, now));
+    const subs: BoxSub[] = [];
+    const pools = new Map<string, ProviderLimit[]>();
+    for (const l of r.limits.filter(isPoolLimit)) { const k = poolName(l); pools.set(k, [...(pools.get(k) ?? []), l]); }
+    for (const [k, ls] of pools) subs.push({ key: `pool|${k}`, label: SUB_LABEL[k] ?? k, title: k === "claude-gpt" ? "Google Antigravity's built-in 3rd-party model pool (Claude/GPT through your Gemini plan). Its own pool: it never caps the Gemini windows above." : undefined, bars: ls.sort((a, b) => windowRank(a.window) - windowRank(b.window)).map((l) => limitBar(l, now)) });
+    for (const c of (r.credits ?? []).filter((x) => x.status !== "no-key")) {
+      const key = String(c.provider).toLowerCase();
+      subs.push({ key: `credit|${c.provider}`, label: SUB_LABEL[key] ?? `${c.provider} credit`, bars: [creditBar(c, thresholdUsd, now)] });
+    }
+    // pool caps (opencode-qwen / opencode-llama): only the matching sub-line reads capped; never the provider box
+    for (const sc of r.subCaps ?? []) {
+      const have = subs.find((x) => x.key === `pool|${sc.sub}` || x.key === `credit|${sc.sub}`);
+      if (have) have.capReason = sc.reason;
+      else subs.push({ key: `cap|${sc.id}`, label: SUB_LABEL[sc.sub] ?? sc.sub, bars: [], capReason: sc.reason });
+    }
+    const status = boxStatus(r, now);
+    const capCredit = (r.credits ?? []).find((c) => c.capped && typeof c.balance === "number" && Number.isFinite(c.balance));
+    // the server's why-line, unless it only restates a bar already in the box ("weekly window at 100%" next to "0% left"); near cap needs none.
+    // A capped credit is stated once, on its sub-line; the why-line only names it ("DeepSeek credit exhausted").
+    const why = status === "near cap" || status === "ok" || status === "no data" ? ""
+      : status === "capped" && capCredit ? `${SUB_LABEL[String(capCredit.provider).toLowerCase()] ?? `${capCredit.provider} credit`} ${(capCredit.balance as number) <= 0 ? "exhausted" : "capped"}`
+      : providerWhyText(r);
+    const box: ProviderBox = {
+      id: r.id, label: r.label || providerLabel(r.id), custom: Boolean(r.custom), status, why, bars, subs,
+      minLeft: bars.length ? Math.min(...bars.map((b) => b.leftPct)) : Infinity,
+      spendTodayText: providerSpendText(r.spendTodayUsd), spend7dText: providerSpendText(r.spend7dUsd), agentsText: providerRolesText(r.agents?.byRole), row: r,
+    };
+    return { box, i };
+  });
+  return boxes.sort((a, b) => BOX_RANK[a.box.status] - BOX_RANK[b.box.status] || a.box.minLeft - b.box.minLeft || a.i - b.i).map((x) => x.box);
 }
 
 // usa-83: selected provider. Own URL key (?provider= would collide with the App router like ?tab= did for usa-82) + localStorage.

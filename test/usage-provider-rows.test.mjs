@@ -206,3 +206,15 @@ test('usa-86: a capped OpenCode row names the capped DeepSeek credit as the caus
     assert.equal(hook([{ provider: 'deepseek', balance: 4.2, currency: 'USD', checkedAt: null, status: 'ok' }]).statusDetail, 'cli cap', 'a healthy credit is not blamed');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('usa-87 f1: an opencode-qwen / opencode-llama pool cap is listed as the opencode row\'s subCaps and never sets its status', () => {
+  const home = makeHome();
+  try {
+    writeFileSync(join(home, 'capped-providers.json'), JSON.stringify({ capped: { 'opencode-qwen': { reason: 'plan cap', updatedAt: '2026-12-12T09:00:00Z' }, 'opencode-llama': { reason: 'rate limit', updatedAt: '2026-12-12T09:00:00Z' } } }));
+    const oc = providerOverviewTestHooks.buildProviderOverview({ agents: [], rows: [], providerFamilies: new Map(), merged: [], readyTime: null, limits: [], credits: [], home, now: NOW, probed: new Map() }).find((p) => p.id === 'opencode');
+    assert.equal(oc.status, 'ok');
+    assert.deepEqual(oc.subCaps.map((c) => [c.sub, c.reason]).sort(), [['llama', 'rate limit'], ['qwen', 'plan cap']]);
+    const none = providerOverviewTestHooks.buildProviderOverview({ agents: [], rows: [], providerFamilies: new Map(), merged: [], readyTime: null, limits: [], credits: [], home: makeHome(), now: NOW, probed: new Map() }).find((p) => p.id === 'opencode');
+    assert.deepEqual(none.subCaps, [], 'no cap, no sub-line data');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

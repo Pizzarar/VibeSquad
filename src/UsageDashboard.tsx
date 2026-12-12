@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, providerWhyText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, type BoxBar, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -145,7 +145,7 @@ function TriageCrt({ now, review, running, status, error, onInterval, onRun }: T
   );
 }
 
-function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
+function ProviderDetail({ onKeyDown, r, status, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; status: string; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
   const models = providerModels(profiles, r, allIds);
   const spark = spendSparkline(r.spendByDay);
   const limits = sortProviderLimits(r.limits);
@@ -154,7 +154,7 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
     <section className="usage-prov-detail" id="usage-provider-detail" data-testid="usage-provider-detail" data-provider={r.id} aria-label={`${r.label} detail`} onKeyDown={onKeyDown}>
       <div className="usage-prov-detail-head">
         <h3 tabIndex={-1}>{r.label || providerLabel(r.id)}</h3>
-        <span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>
+        <span className={`usage-prov-status is-${status.replace(" ", "-")}`}>{status}</span>
         {r.statusDetail && <span className="small muted">{r.statusDetail}</span>}
         <button type="button" className="usage-prov-close" onClick={onClose} aria-label="Close provider detail">Close</button>
       </div>
@@ -169,7 +169,7 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
                 return (
                   <li key={`${l.provider}|${l.window}`} data-pool={pool ? "true" : undefined}>
                     <b>{WINDOW_LABEL[l.window] ?? l.window}</b>{pool && <span className="small muted"> · pool {l.pool ?? l.provider.split("/").slice(1).join("/")} (own plan pool, does not cap {r.label})</span>}
-                    {" "}{Math.round(l.usedPct)}% used
+                    {" "}{100 - Math.round(Math.min(100, l.usedPct))}% left
                     <span className="small muted"> · {reset ? `resets ${relTime(reset, now)}` : "reset unknown"}{l.burnPctPerHour ? ` · burn ${l.burnPctPerHour}%/h` : ""}{l.etaToCap ? ` · cap ${relTime(Date.parse(l.etaToCap), now)}` : ""}{l.checkedAt && limitIsStale(l.checkedAt, now) ? ` · ${limitSampledText(l.checkedAt, now)}` : ""}</span>
                   </li>
                 );
@@ -200,59 +200,47 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
   );
 }
 
-function LimitCard({ l, now, providers }: { l: LimitRow; now: number; providers?: ProviderRow[] }) {
-  const used = Math.max(0, Math.min(100, l.usedPct));
-  const level = used >= 90 ? "hot" : used >= 70 ? "warn" : "ok";
-  const resetMs = l.resetsAt ? Date.parse(l.resetsAt) : null;
-  const estimate = l.source === "estimate";
-  const checked = l.checkedAt ?? l.at;
-  const stale = limitIsStale(checked, now);
-  const sampled = limitSampledText(checked, now);
+/** usa-87: one window / credit line: label, thin bar, "N% left", reset. Never "% used". */
+function BoxBarRow({ bar }: { bar: BoxBar }) {
+  const win = WINDOW_LABEL[bar.window] ?? bar.window;
   return (
-    <div className={`usage-limit usage-${level}${stale ? " usage-limit-stale" : ""}`} data-stale={stale ? "true" : undefined} data-testid="usage-limit-card" data-provider={l.provider} data-window={l.window}>
-      <div className="usage-limit-head">
-        <span className="usage-limit-name" title={limitTooltip(l)}>{providerLabel(l.provider, providers)}</span>
-        <span className="usage-limit-win">{WINDOW_LABEL[l.window] ?? l.window}</span>
-        {stale && <span className="usage-stale-tag" title="Last limit check was over 2h ago">stale</span>}
-        {estimate && <span className="usage-estimate" title="Local estimate from our own token counts, not a provider-reported number">estimate</span>}
+    <li className={`usage-pbar usage-${bar.level}${bar.stale ? " is-stale" : ""}`} data-testid="usage-pbar" data-window={bar.window} data-kind={bar.kind} data-stale={bar.stale ? "true" : undefined}>
+      <span className="usage-pbar-win">{win}</span>
+      <div className="usage-bar usage-bar-thin" role="progressbar" aria-label={`${win} ${bar.leftText}`} aria-valuenow={Math.round(bar.leftPct)} aria-valuemin={0} aria-valuemax={100} aria-valuetext={bar.leftText}>
+        <div className="usage-bar-fill" style={{ width: `${bar.leftPct}%` }} />
       </div>
-      {l.poolAgents && <div className="usage-limit-pool small muted">{l.poolAgents.text}</div>}
-      <div className="usage-limit-pct">{100 - Math.round(used)}% left<small>({Math.round(used)}% used)</small></div>
-      <div className="usage-bar" role="progressbar" aria-valuenow={Math.round(used)} aria-valuemin={0} aria-valuemax={100}>
-        <div className="usage-bar-fill" style={{ width: `${used}%` }} />
-      </div>
-      <div className="usage-limit-meta small">
-        <span title={resetMs ? etDateTime(resetMs) : undefined}>{resetMs ? `resets ${relTime(resetMs, now)}` : "reset unknown"}</span>
-        <span>{l.burnPctPerHour > 0 ? `burn ${l.burnPctPerHour}%/h` : "burn 0%/h"}</span>
-      </div>
-      {sampled && <div className="usage-limit-sampled small muted" data-testid="usage-limit-sampled" title={checked ? etDateTime(checked) || undefined : undefined}>{sampled}</div>}
-      <div className={`usage-eta small${l.etaToCap ? " usage-eta-warn" : ""}`}>{etaText(l)}</div>
-    </div>
+      <span className="usage-pbar-left" data-testid="usage-pbar-left">{bar.leftText}</span>
+      <span className="usage-pbar-reset small muted" title={bar.resetTitle}>{bar.resetText}{bar.stale ? " · stale" : ""}</span>
+      {bar.etaText && <span className="usage-pbar-eta small">{bar.etaText}</span>}
+    </li>
   );
 }
 
-function CreditCard({ c, thresholdUsd, now }: { c: CreditRow; thresholdUsd: number; now: number }) {
-  const ok = c.status === "ok" && typeof c.balance === "number" && Number.isFinite(c.balance);
-  const capped = Boolean(c.capped);
-  const low = ok && (c.balance as number) < thresholdUsd;
-  const level = capped ? "ok" : !ok ? "warn" : low ? "hot" : "ok";
-  const cur = (c.currency ?? "USD").toUpperCase();
-  const stale = limitIsStale(c.checkedAt, now);
-  const sampled = limitSampledText(c.checkedAt, now);
+function ProviderBoxCard({ b, squad, onOpen }: { b: ProviderBox; squad: string | null; onOpen: () => void }) {
+  const slug = b.status.replace(" ", "-");
   return (
-    <div className={`usage-limit usage-${level}${capped || stale ? " usage-limit-stale" : ""}`} data-stale={stale ? "true" : undefined} data-testid="usage-credit-card" data-provider={c.provider} data-low={low ? "true" : undefined} data-capped={capped ? "true" : undefined}>
-      <div className="usage-limit-head">
-        <span className="usage-limit-name">{providerLabel(c.provider)}</span>
-        <span className="usage-limit-win">credit</span>
-        {stale && <span className="usage-stale-tag" title="Last credit check was over 2h ago">stale</span>}
-        {capped && <span className="usage-stale-tag" title="Provider is capped; low-credit alerts paused">capped</span>}
+    <article className={`usage-pbox is-${slug}`} data-testid="usage-provider-box" data-provider={b.id} data-status={b.status}>
+      <div className="usage-pbox-head">
+        <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={b.why || `Open ${b.label} detail`}>{b.label}</button>
+        {b.custom && <span className="small muted">custom</span>}
+        <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
       </div>
-      <div className="usage-limit-pct">
-        {ok ? formatCreditBalance(c.balance as number, c.currency) : c.status}
-        <small>{ok ? (capped ? "capped (alerts paused)" : low ? `below ${formatCreditThreshold(thresholdUsd, c.currency)} threshold` : `${cur} balance`) : "balance check failed"}</small>
+      {b.why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{b.why}</div>}
+      {b.bars.length === 0 && b.subs.length === 0
+        ? <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>
+        : b.bars.length > 0 && <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
+      {b.subs.map((sub) => (
+        <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
+          <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
+          {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
+        </div>
+      ))}
+      <div className="usage-pbox-foot small">
+        <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today {b.spendTodayText}{squad ? ` · squad ${squadLabel(squad)}` : ""}</span>
+        <span title="Spend over the last 7 days (UTC days)">7d {b.spend7dText}</span>
+        <span className="muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</span>
       </div>
-      {sampled && <div className="usage-limit-sampled small muted" data-testid="usage-credit-sampled" title={c.checkedAt ? etDateTime(c.checkedAt) || undefined : undefined}>{sampled}</div>}
-    </div>
+    </article>
   );
 }
 
@@ -420,7 +408,6 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   }, []);
 
   // usa-83: nearest to cap first (no provider is named here); pool rows follow the provider rows.
-  const limits = useMemo(() => sortProviderLimits(data?.limits ?? []), [data]);
   const providerRows = useMemo(() => sortProviders(data?.providers), [data]);
   const rows = useMemo(() => (data ? sortRows(buildRows(data), sort.key, sort.dir) : []), [data, sort]);
   const [kindFilter, setKindFilter] = useState<ProfileKindFilter>(() => {
@@ -500,7 +487,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     if (id && !sameTab) requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector<HTMLElement>("#usage-provider-detail h3")?.focus()));
     // usa-84 n1: closing returns focus to what opened it (the table row's name button, else the strip row)
     if (!id && provId) {
-      const q = (id0: string) => { const e = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id0) : id0.replace(/["\\]/g, ""); return document.querySelector<HTMLElement>(`[data-testid="usage-provider-row"][data-provider="${e}"] .usage-prov-pick`) ?? document.querySelector<HTMLElement>(`[data-testid="usage-provider-strip-row"][data-provider="${e}"]`); };
+      const q = (id0: string) => { const e = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id0) : id0.replace(/["\\]/g, ""); return document.querySelector<HTMLElement>(`[data-testid="usage-provider-row"][data-provider="${e}"] .usage-prov-pick`) ?? document.querySelector<HTMLElement>(`[data-testid="usage-provider-box"][data-provider="${e}"] [data-testid="usage-provider-open"]`); };
       requestAnimationFrame(() => requestAnimationFrame(() => q(provId)?.focus()));
     }
   };
@@ -562,41 +549,14 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   const roleTotal = roles.reduce((s, r) => s + r.inputTokens + r.outputTokens, 0);
   const click = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: (s.dir * -1) as 1 | -1 } : { key, dir: key === "lane" ? 1 : -1 }));
 
+  const creditThreshold = typeof data?.creditThresholdUsd === "number" ? data.creditThresholdUsd : 10;
+  const boxes = providerBoxes(providerRows, now, creditThreshold);
   const secLimits = (
-      <div className="usage-limits" data-testid="usage-limits">
-        {(() => {
-          const visibleCredits = (data?.credits ?? []).filter((c) => c.status !== "no-key");
-          const creditThreshold = typeof data?.creditThresholdUsd === "number" ? data.creditThresholdUsd : 10;
-          if (limits.length === 0 && visibleCredits.length === 0) {
-            return <div className="usage-empty muted small" data-testid="usage-limits-empty">no limit data yet — appears after the next Claude/Gemini turn</div>;
-          }
-          return (
-            <>
-              {limits.map((l) => <LimitCard key={`${l.provider}|${l.window}`} l={l} now={now} providers={data?.providers} />)}
-              {visibleCredits.map((c) => <CreditCard key={`credit|${c.provider}`} c={c} thresholdUsd={creditThreshold} now={now} />)}
-            </>
-          );
-        })()}
-      </div>
-  );
-  const secProvStrip = (
-    <section data-testid="usage-providers-strip" aria-label="Providers">
-      {providerRows.length === 0 ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div> : (
-        <ul className="usage-prov-list">
-          {providerRows.map((r) => (
-            <li key={r.id}>
-              <button type="button" className="usage-prov-row" data-testid="usage-provider-strip-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id, "providers")} title={r.statusDetail || undefined}>
-                <span className="usage-prov-name">{r.label || providerLabel(r.id)}</span>
-                <span className={`usage-prov-status is-${r.status.replace(" ", "-")}`} data-testid="usage-provider-status">{r.status}</span>
-                <span className="usage-prov-limit" data-testid="usage-provider-limit" title={providerLimitText(r, now)}>{providerLimitText(r, now)}</span>
-                {providerWhyText(r) && <span className="usage-prov-why small muted" data-testid="usage-provider-why">{providerWhyText(r)}</span>}
-                <span className="usage-prov-spend" data-testid="usage-provider-spend" title="Spend today">{providerSpendText(r.spendTodayUsd)} today</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
+    <div className="usage-limits" data-testid="usage-limits">
+      {boxes.length === 0
+        ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div>
+        : boxes.map((b) => <ProviderBoxCard key={b.id} b={b} squad={activeSquad} onOpen={() => pickProvider(b.id, "providers")} />)}
+    </div>
   );
   const selProv = providerRows.find((r) => r.id === provId) ?? null;
   // Escape in the table/detail closes the open detail (and keeps the global Escape handler from leaving the screen)
@@ -609,13 +569,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             <table className="usage-table usage-prov-table" data-testid="usage-providers-table">
               <thead><tr><th className="usage-prov-name-cell">Provider</th><th>Status</th><th>Nearest limit</th><th className="num usage-prov-opt">Live</th><th className="num">Today</th><th className="num usage-prov-opt">7d</th><th className="num">$/unit</th><th className="num usage-prov-opt">First-try</th></tr></thead>
               <tbody>
-                {providerRows.map((r) => (
-                  <tr key={r.id} className={`usage-prov-tr${r.id === provId ? " is-selected" : ""}`} data-testid="usage-provider-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id === provId ? null : r.id)}>
+                {boxes.map((b) => { const r = b.row; return (
+                  <tr key={r.id} className={`usage-prov-tr${r.id === provId ? " is-selected" : ""}`} data-testid="usage-provider-row" data-provider={r.id} data-status={b.status} onClick={() => pickProvider(r.id === provId ? null : r.id)}>
                     <td className="usage-prov-name-cell">
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
-                    <td><span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>{providerWhyText(r) && <div className="usage-prov-why small muted">{providerWhyText(r)}</div>}</td>
+                    <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}</td>
                     <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>
                     <td className="num usage-prov-opt">{r.agents.live}</td>
                     <td className="num">{providerSpendText(r.spendTodayUsd)}</td>
@@ -623,13 +583,13 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                     <td className="num">{r.costPerUnit === null ? "—" : usdText(r.costPerUnit)}</td>
                     <td className="num usage-prov-opt">{pctText(r.firstTryPassRate)}</td>
                   </tr>
-                ))}
+                ); })}
               </tbody>
             </table>
           </div>
         )}
       </section>
-      {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
+      {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} status={boxes.find((b) => b.id === selProv.id)?.status ?? selProv.status} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
     </>
   );
   const routing = data.routing;
@@ -1377,7 +1337,6 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             <AngelBezel pin={perfection?.pin ?? null} onOpen={perfection?.onOpen} />
             <TriageCrt now={now} review={review} running={running} status={reviewStatus} error={reviewError} onInterval={changeInterval} onRun={runNow} />
             {secLimits}
-            {secProvStrip}
           </>
         )}
         {tab === "providers" && secProviders}
