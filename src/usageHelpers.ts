@@ -1459,11 +1459,11 @@ export function familyLabel(key: string, providers?: readonly { id: string; labe
   if (known[k.toLowerCase()]) return known[k.toLowerCase()];
   return providers?.find((p) => p.id === k)?.label ?? k;
 }
-/** Failover header: "newest N of TOTAL (7d) · K all capped" (never presents the list length as the total). */
+/** Failover header: "Showing N of TOTAL (7d) · K all capped" (never presents the list length as the total or as "newest N"). */
 export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined): string {
   const total = totals?.total7d ?? listLen;
   const capped = totals?.byWhy?.["all-capped"] ?? 0;
-  return `newest ${listLen} of ${total} (7d)${capped ? ` · ${capped} all capped` : ""}`;
+  return `Showing ${listLen} of ${total} (7d)${capped ? ` · ${capped} all capped` : ""}`;
 }
 /** One-line move summary: "Antigravity → Claude 2467 · Claude → Antigravity 5 · ran capped on X 18". */
 export function failoverSummaryText(totals: FailoverTotals | undefined, label: (id: string) => string = (x) => x, max = 4): string {

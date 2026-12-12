@@ -616,7 +616,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
                     <td><span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>{providerWhyText(r) && <div className="usage-prov-why small muted">{providerWhyText(r)}</div>}</td>
-                    <td>{providerLimitText(r, now)}</td>
+                    <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>
                     <td className="num usage-prov-opt">{r.agents.live}</td>
                     <td className="num">{providerSpendText(r.spendTodayUsd)}</td>
                     <td className="num usage-prov-opt">{providerSpendText(r.spend7dUsd)}</td>
@@ -651,7 +651,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           <div className="usage-table-wrap usage-routing-wrap">
             <table className="usage-table usage-routing-table" data-testid="usage-routing-grid-table">
               <caption className="usage-sr">Runs per role and provider in the last 7 days; each cell also shows cost and turns</caption>
-              <thead><tr><th scope="col">Role</th>{grid.providers.map((p) => <th scope="col" className="num" key={p} data-provider={p}>{provName(p)}</th>)}<th scope="col" className="num">All</th></tr></thead>
+              <thead><tr><th scope="col" className="usage-routing-corner">Role</th>{grid.providers.map((p) => <th scope="col" className="num" key={p} data-provider={p}>{provName(p)}</th>)}<th scope="col" className="num">All</th></tr></thead>
               <tbody>
                 {grid.rows.map((row) => (
                   <tr key={row.role} data-testid="usage-routing-grid-row" data-role={row.role}>
@@ -676,7 +676,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         <div className="usage-panel-head" id="usage-routing-fo-h">Failover &amp; cap log{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals)}</span>}</div>
         {foTotal > 0 && routing?.failoverTotals && routing.failoverTotals.byMove.length > 0 && <div className="small muted usage-fo-summary" data-testid="usage-routing-failover-summary">{failoverSummaryText(routing.failoverTotals, provName)}</div>}
         {foTotal === 0 ? (
-          <div className="usage-empty muted small" data-testid="usage-routing-failovers-empty">{routing?.failovers ? "No failovers or cap fallbacks recorded. Every spawn got its first-choice provider." : "This server did not send a failover log (older runtime). Restart VibeSquad to see it."}</div>
+          <div className="usage-empty muted small" data-testid="usage-routing-failovers-empty">{routing?.failovers ? "No failovers or cap fallbacks recorded in the last 7 days. Every spawn got its first-choice provider." : "This server did not send a failover log (older runtime). Restart VibeSquad to see it."}</div>
         ) : (
           <>
             <ol className="usage-fo-list" data-testid="usage-routing-failover-list">

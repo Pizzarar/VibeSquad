@@ -4195,13 +4195,14 @@ const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
 const failoverFromProvider = (a) => (a.family === "claude" ? "antigravity-cli" : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole)));
 
 const ROUTING_FAILOVER_LIMIT = 200;
+const ROUTING_ALLCAPPED_LIMIT = 500; // every all-capped row in 7d is kept (rare, matters most); this is only a sanity bound
 
 /**
  * usa-81: getUsage().routing health. Built from the already-folded agents + merged units (squad filter applies upstream).
  *   roleProvider7d: [{ role, provider, runs, costUsd, turns }] runs created in the last 7 days, role = vs.route role= (else the run role).
  *   failoverTotals: { total7d, byWhy: {failover, soft, all-capped}, byMove: [{ from, to, why, n }] } over every 7d spawn (not the list slice).
  *   reviewMatrix7d: reviewMatrix over units merged in the last 7 days.
- *   failovers: 7d spawns with why=failover|soft|all-capped, newest 200 plain failovers plus newest 200 soft/all-capped: { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
+ *   failovers: 7d spawns with why=failover|soft|all-capped, newest 200 plain failovers, newest 200 soft, and every all-capped row (cap 500): { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
  *     all-capped ran on `to` though capped, from = to).
  *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
  */
@@ -4237,9 +4238,13 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
     getOrSet(moves, mk, () => ({ from: f.from, to: f.to, why: f.why, n: 0 })).n += 1;
   }
   const failoverTotals = { total7d: fo7.length, byWhy, byMove: [...moves.values()].sort((x, y) => y.n - x.n || String(x.from).localeCompare(String(y.from)) || x.to.localeCompare(y.to)) };
-  const newest = (rows) => rows.sort((x, y) => y.at - x.at).slice(0, ROUTING_FAILOVER_LIMIT);
-  const failovers = [...newest(fo7.filter((f) => f.why === "failover")), ...newest(fo7.filter((f) => f.why !== "failover"))]
-    .sort((x, y) => y.at - x.at).map((f) => ({ ...f, at: new Date(f.at).toISOString() }));
+  const newest = (rows, n = ROUTING_FAILOVER_LIMIT) => rows.sort((x, y) => y.at - x.at).slice(0, n);
+  // usa-84 r2 M1: three buckets (plain failover / soft / all-capped) so a soft flood cannot push out all-capped rows.
+  const failovers = [
+    ...newest(fo7.filter((f) => f.why === "failover")),
+    ...newest(fo7.filter((f) => f.why === "soft")),
+    ...newest(fo7.filter((f) => f.why === "all-capped"), ROUTING_ALLCAPPED_LIMIT),
+  ].sort((x, y) => y.at - x.at).map((f) => ({ ...f, at: new Date(f.at).toISOString() }));
   const matrixOf = (keep) => {
     const mx = {};
     const seen = new Set();

@@ -6738,7 +6738,10 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--well); }
   .usage-routing-table th[scope="col"] { white-space: normal; }
   /* usa-84 r1 m5: the Providers table wraps (so the stale age is not cut off) */
-  .usage-prov-table th, .usage-prov-table td { white-space: normal; overflow-wrap: anywhere; }
+  .usage-prov-table th, .usage-prov-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .usage-prov-table td.usage-prov-limit-cell, .usage-prov-table .usage-prov-why { white-space: normal; overflow-wrap: break-word; min-width: 9em; }
+  /* usa-84 r2 m1: corner header sticks with the row labels */
+  .usage-routing-table th.usage-routing-corner { position: sticky; left: 0; z-index: 2; background: var(--well); }
 }
 /* usa-84 r1 m6: tab bar edge cue as an overlay gradient, not a mask (a mask let scrolled content show through the fade) */
 @media (max-width: 600px) {

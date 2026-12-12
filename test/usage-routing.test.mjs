@@ -69,9 +69,9 @@ test("usa-84 r1: matrix labels map families, rows and columns share one order (d
 
 test("usa-84 r1 M1: failover header never presents the list length as the total; summary groups by move", () => {
   const totals = BASE.routing.failoverTotals;
-  assert.equal(failoverHeaderText(26, totals), "newest 26 of 140 (7d) · 8 all capped");
-  assert.equal(failoverHeaderText(3, { total7d: 3, byWhy: { failover: 3 }, byMove: [] }), "newest 3 of 3 (7d)");
-  assert.equal(failoverHeaderText(5, undefined), "newest 5 of 5 (7d)", "older server: falls back to the list length, labelled the same way");
+  assert.equal(failoverHeaderText(26, totals), "Showing 26 of 140 (7d) · 8 all capped");
+  assert.equal(failoverHeaderText(3, { total7d: 3, byWhy: { failover: 3 }, byMove: [] }), "Showing 3 of 3 (7d)");
+  assert.equal(failoverHeaderText(5, undefined), "Showing 5 of 5 (7d)", "older server: falls back to the list length, labelled the same way");
   assert.equal(failoverSummaryText(totals, (x) => x), "claude → antigravity-cli 120 · claude → antigravity-cli 12 (soft) · ran on claude (capped) 8");
 });
 
@@ -183,7 +183,7 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), 20);
     // r1 M1: header says newest N of TOTAL (7d), summary line groups by move, all-capped row is kept
-    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /newest 26 of 140 \(7d\) · 8 all capped/);
+    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /Showing 26 of 140 \(7d\) · 8 all capped/);
     assert.match(await page.locator('[data-testid="usage-routing-failover-summary"]').innerText(), /120/);
     assert.ok(await page.locator('[data-testid="usage-routing-failover-row"][data-why="all-capped"]').count() >= 0);
     // r1 m1/m2: family labels (not raw ids), shared order, window stated and 7d by default

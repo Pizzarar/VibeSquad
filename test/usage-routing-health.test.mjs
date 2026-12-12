@@ -119,3 +119,14 @@ test('reviewMatrix7d only counts units merged in the last 7 days', () => {
   assert.deepEqual(ranged.reviewMatrix, { claude: { gemini: 1 } });
   assert.deepEqual(ranged.reviewMatrix7d, { claude: { gemini: 1, claude: 1 } }, 'not range-windowed');
 });
+
+// usa-84 r2 M1: soft and all-capped have their own buckets, so >200 newer soft rows cannot push out older all-capped rows.
+test('240 newer soft rows do not push out older all-capped rows', () => {
+  const agents = [];
+  for (let i = 0; i < 240; i++) agents.push({ agentId: `s${i}`, createdAt: NOW - 3600_000 - i * 1000, routeWhy: 'soft', provider: 'claude', routeRole: 'review', lane: 'usage' });
+  for (let i = 0; i < 18; i++) agents.push({ agentId: `c${i}`, createdAt: NOW - 6 * 86400_000 - i * 1000, routeWhy: 'all-capped', provider: 'claude', routeRole: 'review', lane: 'usage' });
+  const r = providerOverviewTestHooks.buildRoutingHealth({ agents, merged: [], now: NOW });
+  assert.equal(r.failovers.filter((f) => f.why === 'all-capped').length, 18, 'every all-capped row kept');
+  assert.equal(r.failovers.filter((f) => f.why === 'soft').length, 200, 'soft bounded to its own 200');
+  assert.deepEqual(r.failoverTotals.byWhy, { failover: 0, soft: 240, 'all-capped': 18 });
+});
