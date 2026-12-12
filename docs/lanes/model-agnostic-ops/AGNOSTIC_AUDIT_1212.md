@@ -150,7 +150,7 @@ Rule text is in src/profiles.ts (client copy) and server/profiles.mjs (server co
 
 ## Adjacent bug: clone-path hint shows a Windows backslash on Linux
 
-Screenshot path "/home/brimblebean/projects\Rekit" comes from:
+Screenshot path "~/projects\Rekit" comes from:
 
 - src/NewSquadModal.tsx:367-368: `Clones into {ghDir}` then `{ghSpec ? \`\\${ghSpec.split("/")[1]}\` : ""}`. The separator is a hardcoded `\\` literal, while `ghDir` is the host path.
 - `ghDir` is set from `r.projectsDir` at src/NewSquadModal.tsx:181, which the server returns from server/git-api.mjs:391 (`return { repos, projectsDir }`) using the host's own POSIX path.
