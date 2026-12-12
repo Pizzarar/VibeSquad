@@ -7,8 +7,8 @@
 | Frozen commit | `6232b4b8` (version bump + record on `a34dbe47`, branch `release/vibesquad-0.4.1-beta.1`); built and tested commit = `b4bab11d6c981534fd1bf0e1667a2d0956243c80` (`6232b4b8` plus the H1 fix `b4bab11d`); this record is docs-only on top |
 | Release commits | `6232b4b8` (version bump, record), `b4bab11d` (H1 fix, cherry-pick of `9c961780`; master merge `a2992080`), then this record commit |
 | Requester | Release Desk lead Rele2 (rn-471f1a4cd13c; took over from Rele7 rn-8a7d68a8714e) |
-| Approval | TBD (lead fills after publish) |
-| Release URL | TBD (expected `https://github.com/Pizzarar/VibeSquad/releases/tag/beta`) |
+| Approval | `docs/PLAN_RELEASE_041_BETA.md` R4; Release Desk Buddy rn-c4f69f0dff65 gate rulings (conditional 26-fail waiver, idea-2385 Known issue, H1 fix + re-audit) |
+| Release URL | https://github.com/Pizzarar/VibeSquad/releases/tag/beta |
 | Range | `v0.4.0..b4bab11d` (v0.4.0 = `fa4fa8cf`): 622 commits, 149 merges on the first-parent line, 1496 files changed; this record commit is docs-only on top |
 
 Windows only. No Authenticode (owner waiver carried over from 0.4.0; `NO-AUTHENTICODE` marker present). Updater-signed with minisign. `latest.json` is Windows-only. No Android APK is built.
@@ -230,7 +230,9 @@ That is 6 version-string files plus this record, so the `a34dbe47` PASS covers t
 ## Publish
 Channel beta, prerelease, NOT Latest; `v0.4.0` stays Latest. Rolling `beta` tag, release title `VibeSquad Beta (0.4.1-beta.1)`.
 
-- Published: TBD
-- Tag / commit: TBD
-- Command and exit: TBD
-- GitHub asset digests vs the Artifacts table: TBD
+- Published: 2026-12-12T20:07:20Z (assets updatedAt) from a clean Linux worktree detached at `b4bab11d`, by the Desk lead (idea-2037).
+- Tag / commit: `refs/tags/beta` = `b4bab11d6c981534fd1bf0e1667a2d0956243c80` (`git ls-remote`; was `fa4fa8cf`). `refs/tags/v0.4.0` still `fa4fa8cf`. The release object `targetCommitish` reads `master` (metadata only; the tag pins the commit).
+- Command and exit: `node server/release.mjs publish --channel beta --version 0.4.1-beta.1 --commit b4bab11d6c981534fd1bf0e1667a2d0956243c80 --requester owner --approval "PLAN_RELEASE_041_BETA R4"`, exit 0 (`Published beta with 4 asset(s).`).
+- GitHub asset digests vs the Artifacts table: fresh `gh release download beta` = audit for all 4: setup.exe `c6e5eda58e78ed36d7a7dce9dd320f3782ca8152e04fe284199ec10daaa914cc` (35,747,471 B), `.sig` `38ba6e6a0c0c38186b383e5245ffd72f5f60b89553e7fbc5a2afb7e03f89d05c`, `latest.json` `7d58b3d346c490cb825146214075a93111d73c677934e508c1ddf5b5e29a78f4` (version `0.4.1-beta.1`, `windows-x86_64` only, url `.../releases/download/beta/VibeSquad-setup.exe`, signature = `.sig`), licenses `5f0a6323f0c992dfe225dcfa3b5b1b20a051205411596b681a6eb17ab0bba473`.
+- Release state: `isPrerelease` true, `isDraft` false, title `VibeSquad Beta (0.4.1-beta.1)`; `releases/latest` = `v0.4.0`; stable `v0.4.0` `latest.json` `ccea3d57c679966870cc2d933b8f28743dfb1c7a2a7b18dd5e6a3552066c2955` before and after (unchanged).
+- Old `VibeSquad.apk` asset (2026-11-06, from an earlier beta) left on the rolling beta release untouched (no-touch rule for old assets); this `latest.json` does not advertise it.
