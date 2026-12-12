@@ -3,34 +3,39 @@
 //
 // `agy models` ids carry the effort as a suffix (gemini-4-neon-{low,medium,high,xhigh}); profiles + ladders name the bare
 // family id and pass the effort as thinkingOptionId, and runner/adapters/acp.mjs pickModel() picks the advertised variant.
+// R1 (docs/PLAN_MODEL_REGISTRY_1212.md): every model id below is READ from the model rows in provider-registry.mjs (a leaf with no
+// imports, so still cycle-free); change a model there. Exported names and values are unchanged.
+import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRows } from "./provider-registry.mjs";
 
 /** Top/mid-tier Gemini (leads, Buddies, reviewers, implementers, Tier A). Was gemini-4-argon until N1. */
-export const GEMINI_TOP_MODEL = "gemini-4-neon";
+export const GEMINI_TOP_MODEL = modelIdByKey("GEMINI_TOP_MODEL");
 /**
  * X2 (@per PLAN_PER_CRUNCH_1127, idea-1118): Gemini Carbon, the third Implement arm (exp6-arm.mjs ARMS.carbon). Not a ladder
  * rung: only a stakes=normal `Implement` pick of the carbon arm runs it. `agy models` (11-27) advertises
  * gemini-4-carbon-{low,medium,high} (no xhigh); acp pickModel maps the bare id to the -medium variant.
  */
-export const GEMINI_CARBON_MODEL = "gemini-4-carbon";
+export const GEMINI_CARBON_MODEL = modelIdByKey("GEMINI_CARBON_MODEL");
 /**
  * Cheap-tier Gemini (scouts, pre-check, mechanical, digest). agy stopped listing gemini-3.8-flash (MODEL_CENSUS_1212).
  * Workaround pick (Buddy lean): gemini-4-neon-low, an exact id agy lists (the bare family would map to -medium); per token Neon
  * ($3/$15) is under Carbon ($4/$20), pricing.mjs. Final call in cheap-tier-final-pick with S3 data (routing study S4/S5).
  */
 // workaround: final cheap-tier pick lands in routing study S4/S5 (task cheap-tier-final-pick)
-export const GEMINI_CHEAP_MODEL = "gemini-4-neon-low";
+export const GEMINI_CHEAP_MODEL = modelIdByKey("GEMINI_CHEAP_MODEL");
 /** Top/mid-tier DeepSeek on opencode (Work Order - DSP, Senior Reasoning - DSP). */
-export const DEEPSEEK_TOP_MODEL = "deepseek/deepseek-v4-pro";
+export const DEEPSEEK_TOP_MODEL = modelIdByKey("DEEPSEEK_TOP_MODEL");
 /** Cheap-tier DeepSeek on opencode (mechanical stakes, cheap rung; Mechanical/Audit - DSF). R7 2026-11-25. */
-export const DEEPSEEK_CHEAP_MODEL = "deepseek/deepseek-flash";
+export const DEEPSEEK_CHEAP_MODEL = modelIdByKey("DEEPSEEK_CHEAP_MODEL");
 
 /** Retired model family id -> its replacement. Read by the profiles.json load-time migration (server/profiles.mjs). */
-export const RETIRED_MODEL_IDS = Object.freeze({
-  "gemini-4-argon": GEMINI_TOP_MODEL, // N1: Argon deprecated, price doubles 2026-12-01
-});
+export const RETIRED_MODEL_IDS = Object.freeze(
+  Object.fromEntries(modelRows().filter((r) => r.status === "off" && r.replacedBy && !r.alsoIds).map((r) => [r.id, modelIdByKey(r.replacedBy)])),
+); // gemini-4-argon -> neon (N1: Argon deprecated, price doubles 2026-12-01)
 
 /** agy dropped gemini-3.8-flash (MODEL_CENSUS_1212): exact stored ids (bare or with an effort suffix) that migrate to the cheap-tier constant. */
-export const RETIRED_FLASH_MODEL_IDS = Object.freeze(["gemini-3.8-flash", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"]);
+export const RETIRED_FLASH_MODEL_IDS = Object.freeze(
+  modelRows().filter((r) => r.status === "off" && r.replacedBy === "GEMINI_CHEAP_MODEL").flatMap((r) => [r.id, ...(r.alsoIds ?? [])]),
+);
 
 /**
  * A retired model id -> its replacement, keeping a "provider/" prefix and an effort suffix: "gemini-4-argon" ->
@@ -53,11 +58,11 @@ export function migrateModelId(model) {
 // runner provider stays antigravity-cli; the model id names the effort as a suffix (agy has no bare claude ids, no
 // Haiku, no xhigh/max — R9 spike). The family has its own cap key and pool rows (antigravity-cli/claude-gpt).
 /** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
-export const AGY_CLAUDE_FAMILY = "agy-claude";
+export const AGY_CLAUDE_FAMILY = _AGY_FAMILY;
 /** Top-rung Claude on agy (exact advertised id; effort is the suffix). */
-export const AGY_CLAUDE_TOP_MODEL = "claude-opus-5-5-high";
+export const AGY_CLAUDE_TOP_MODEL = modelIdByKey("AGY_CLAUDE_TOP_MODEL");
 /** Mid-rung Claude on agy (exact advertised id; effort is the suffix). */
-export const AGY_CLAUDE_MID_MODEL = "claude-sonnet-5-5-medium";
+export const AGY_CLAUDE_MID_MODEL = modelIdByKey("AGY_CLAUDE_MID_MODEL");
 /** A suffixed agy Claude id ("claude-sonnet-5-5-medium"). Direct-claude ids never carry an effort suffix. */
 export const AGY_CLAUDE_SUFFIXED_RE = /^claude-(?:opus|sonnet)-.+-(?:low|medium|high)$/i;
 
@@ -70,18 +75,18 @@ export function isAgyClaudeModel(model) {
 // account) or on a local OpenAI-compatible server (cheap rung, Ollama: no spend). Ids are opencode "provider/model" ids,
 // unverified live (Open item: no live spend until the owner answers; set the real ids from `opencode models` then).
 /** Route pool (registry ROUTE_POOLS) for Qwen on opencode: its own ladder slots and cap key. */
-export const OPENCODE_QWEN_POOL = "opencode-qwen";
+export const OPENCODE_QWEN_POOL = _QWEN_POOL;
 /** Route pool (registry ROUTE_POOLS) for Llama on opencode. */
-export const OPENCODE_LLAMA_POOL = "opencode-llama";
+export const OPENCODE_LLAMA_POOL = _LLAMA_POOL;
 /** Route pool (registry ROUTE_POOLS) for the OpenCode Go subscription: models named `opencode-go/<model>`; its own cap key. */
-export const OPENCODE_GO_POOL = "opencode-go";
+export const OPENCODE_GO_POOL = _GO_POOL;
 /** The model-id prefix that routes a run to the Go pool. */
-export const OPENCODE_GO_PREFIX = "opencode-go/";
+export const OPENCODE_GO_PREFIX = _GO_PREFIX;
 /** Mid-rung hosted Qwen on opencode. */
-export const QWEN_MID_MODEL = "qwen/qwen3-coder-plus";
+export const QWEN_MID_MODEL = modelIdByKey("QWEN_MID_MODEL");
 /** Cheap-rung local Qwen (Ollama through opencode's OpenAI-compatible provider). */
-export const QWEN_LOCAL_MODEL = "ollama/qwen3-coder:30b";
+export const QWEN_LOCAL_MODEL = modelIdByKey("QWEN_LOCAL_MODEL");
 /** Mid-rung hosted Llama on opencode. */
-export const LLAMA_MID_MODEL = "meta-llama/llama-4-maverick";
+export const LLAMA_MID_MODEL = modelIdByKey("LLAMA_MID_MODEL");
 /** Cheap-rung local Llama (Ollama). */
-export const LLAMA_LOCAL_MODEL = "ollama/llama3.3:70b";
+export const LLAMA_LOCAL_MODEL = modelIdByKey("LLAMA_LOCAL_MODEL");

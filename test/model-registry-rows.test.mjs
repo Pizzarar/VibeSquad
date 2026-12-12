@@ -1,0 +1,60 @@
+// R1 (docs/PLAN_MODEL_REGISTRY_1212.md): the model registry rows (provider-registry.mjs PROVIDERS[*].models, widened) and the
+// model-ids.mjs constants that read them.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { priceFor } from "../runner/adapters/pricing.mjs";
+import { CODEX_LISTED_FALLBACK } from "../server/codex-models.mjs";
+import * as ids from "../server/model-ids.mjs";
+import { MODEL_ROW_FIELDS, ROUTE_POOLS, modelRowOf, modelRows, validateModelRegistry } from "../server/provider-registry.mjs";
+
+test("the shipped registry passes the validator (pool, family, priceRef or plan, unique ids, no trial ladder slot)", () => {
+  assert.deepEqual(validateModelRegistry({ priceFor }), []);
+  for (const r of modelRows()) for (const f of MODEL_ROW_FIELDS) assert.ok(f in r, `${r.id} lacks ${f}`);
+});
+
+test("validator catches each rule", () => {
+  const good = modelRows().find((r) => r.id === "claude-opus-5-5");
+  const run = (patch, extra = []) => validateModelRegistry({ priceFor, rows: [{ ...good, ...patch }, ...extra] });
+  assert.match(run({ pool: "" }).join("\n"), /pool/);
+  assert.match(run({ pool: "nowhere" }).join("\n"), /pool/);
+  assert.match(run({ family: "" }).join("\n"), /family/);
+  assert.match(run({ priceRef: "no-such-model" }).join("\n"), /priceRef/);
+  assert.match(run({ priceRef: undefined }).join("\n"), /priceRef/);
+  assert.match(run({}, [good]).join("\n"), /duplicate id/);
+  assert.match(run({ status: "maybe" }).join("\n"), /status/);
+  assert.match(run({ retireDate: "12/23" }).join("\n"), /retireDate/);
+  assert.match(run({ status: "trial" }).join("\n"), /ladder slot/); // opus carries bestRoles
+  assert.deepEqual(run({ status: "off", pool: "", family: "", priceRef: "" }), []); // off rows are not held to pool/family/price
+});
+
+test("trial rows: Go DeepSeek, Codex GPT-6, local Qwen; off rows: local Llama, direct DeepSeek API", () => {
+  const by = (s) => modelRows().filter((r) => r.status === s).map((r) => r.id);
+  const trial = by("trial");
+  for (const id of CODEX_LISTED_FALLBACK) assert.ok(trial.includes(id), id);
+  assert.ok(trial.includes("ollama/qwen3-coder:30b") && trial.includes("opencode-go/deepseek-v4-pro"));
+  assert.ok(trial.filter((i) => i.startsWith("opencode-go/")).every((i) => /^opencode-go\/deepseek-/.test(i)));
+  assert.ok(trial.every((id) => modelRowOf(id).bestRoles.length === 0), "trial rows never sit on the ladder");
+  for (const id of ["ollama/llama3.3:70b", "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash", "deepseek/deepseek-v4-flash"]) assert.ok(by("off").includes(id), id);
+  assert.ok(modelRows().filter((r) => r.pool === "opencode-go").every((r) => r.status === "trial" && r.priceRef === "plan" && ROUTE_POOLS["opencode-go"]));
+  assert.equal(modelRowOf("gpt-5.6-luna").retireDate, "2026-12-23");
+});
+
+test("model-ids.mjs constants read the registry with unchanged values (R1 changes no routing)", () => {
+  assert.deepEqual(
+    {
+      GEMINI_TOP_MODEL: ids.GEMINI_TOP_MODEL, GEMINI_CARBON_MODEL: ids.GEMINI_CARBON_MODEL, GEMINI_CHEAP_MODEL: ids.GEMINI_CHEAP_MODEL,
+      DEEPSEEK_TOP_MODEL: ids.DEEPSEEK_TOP_MODEL, DEEPSEEK_CHEAP_MODEL: ids.DEEPSEEK_CHEAP_MODEL,
+      AGY_CLAUDE_TOP_MODEL: ids.AGY_CLAUDE_TOP_MODEL, AGY_CLAUDE_MID_MODEL: ids.AGY_CLAUDE_MID_MODEL,
+      QWEN_MID_MODEL: ids.QWEN_MID_MODEL, QWEN_LOCAL_MODEL: ids.QWEN_LOCAL_MODEL, LLAMA_MID_MODEL: ids.LLAMA_MID_MODEL, LLAMA_LOCAL_MODEL: ids.LLAMA_LOCAL_MODEL,
+    },
+    {
+      GEMINI_TOP_MODEL: "gemini-4-neon", GEMINI_CARBON_MODEL: "gemini-4-carbon", GEMINI_CHEAP_MODEL: "gemini-4-neon-low",
+      DEEPSEEK_TOP_MODEL: "deepseek/deepseek-v4-pro", DEEPSEEK_CHEAP_MODEL: "deepseek/deepseek-flash",
+      AGY_CLAUDE_TOP_MODEL: "claude-opus-5-5-high", AGY_CLAUDE_MID_MODEL: "claude-sonnet-5-5-medium",
+      QWEN_MID_MODEL: "qwen/qwen3-coder-plus", QWEN_LOCAL_MODEL: "ollama/qwen3-coder:30b", LLAMA_MID_MODEL: "meta-llama/llama-4-maverick", LLAMA_LOCAL_MODEL: "ollama/llama3.3:70b",
+    },
+  );
+  assert.deepEqual({ ...ids.RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
+  assert.deepEqual([...ids.RETIRED_FLASH_MODEL_IDS], ["gemini-3.8-flash", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"]);
+  assert.deepEqual([ids.AGY_CLAUDE_FAMILY, ids.OPENCODE_QWEN_POOL, ids.OPENCODE_LLAMA_POOL, ids.OPENCODE_GO_POOL, ids.OPENCODE_GO_PREFIX], ["agy-claude", "opencode-qwen", "opencode-llama", "opencode-go", "opencode-go/"]);
+});

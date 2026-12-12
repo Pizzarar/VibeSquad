@@ -6,11 +6,10 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { modelRows } from "./provider-registry.mjs";
 
 /** Listed ids of the 2026-12-12 account catalog, census order. NOT a default: the codex default is the session's current model (acp.mjs order). */
-export const CODEX_LISTED_FALLBACK = Object.freeze([
-  "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna",
-]);
+export const CODEX_LISTED_FALLBACK = Object.freeze(modelRows().filter((r) => r.provider === "codex" && r.status === "trial").map((r) => r.id)); // R1: the trial rows of the model registry, census order
 
 export const codexModelsCachePath = (env = process.env) => join(env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
 
