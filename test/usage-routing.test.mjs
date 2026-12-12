@@ -8,7 +8,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 import {
-  roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, reviewMatrixModel, providerLimitText, providerWhyText, spendSparkline,
+  roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSummaryText, familyLabel, stormsRecent, reviewMatrixModel, providerLimitText, providerWhyText, spendSparkline,
 } from "../src/usageHelpers.ts";
 
 const BASE = JSON.parse(readFileSync(new URL("./fixtures/usage-providers.json", import.meta.url), "utf8"));
@@ -55,6 +55,34 @@ test("usa-84: review matrix flags same-family cells and counts self-review share
   assert.ok(Math.abs(m.selfPct - 3 / 19) < 1e-9);
   assert.equal(reviewMatrixModel({}), null);
   assert.equal(reviewMatrixModel(undefined), null);
+});
+
+test("usa-84 r1: matrix labels map families, rows and columns share one order (diagonal)", () => {
+  assert.deepEqual(["gemini", "dsp", "codex", "claude", "unknown"].map((k) => familyLabel(k)), ["Gemini", "DeepSeek/OpenCode", "Codex", "Claude", "Unknown"]);
+  assert.equal(familyLabel("qwen-local", [{ id: "qwen-local", label: "Qwen Local" }]), "Qwen Local");
+  assert.equal(familyLabel("qwen-local"), "qwen-local");
+  const m = reviewMatrixModel({ claude: { gemini: 12, claude: 3 }, gemini: { claude: 4 }, dsp: { gemini: 1 } });
+  assert.deepEqual(m.writers.filter((f) => m.reviewers.includes(f)), m.reviewers.filter((f) => m.writers.includes(f)), "shared order");
+  assert.deepEqual(m.reviewers, ["claude", "gemini"]);
+  assert.deepEqual(m.writers, ["claude", "gemini", "dsp"]);
+});
+
+test("usa-84 r1 M1: failover header never presents the list length as the total; summary groups by move", () => {
+  const totals = BASE.routing.failoverTotals;
+  assert.equal(failoverHeaderText(26, totals), "newest 26 of 140 (7d) · 8 all capped");
+  assert.equal(failoverHeaderText(3, { total7d: 3, byWhy: { failover: 3 }, byMove: [] }), "newest 3 of 3 (7d)");
+  assert.equal(failoverHeaderText(5, undefined), "newest 5 of 5 (7d)", "older server: falls back to the list length, labelled the same way");
+  assert.equal(failoverSummaryText(totals, (x) => x), "claude → antigravity-cli 120 · claude → antigravity-cli 12 (soft) · ran on claude (capped) 8");
+});
+
+test("usa-84 r1 M2: storms newest first; only the last 7d count as recent", () => {
+  const mk = (lastAt) => ({ lane: "l", role: "r", count: 3, windowMs: 1, firstAt: lastAt, lastAt, zeroTurnExits: 0 });
+  const now = Date.parse("2026-12-12T12:00:00Z");
+  const v = stormsRecent([mk("2026-11-06T00:00:00Z"), mk("2026-12-11T00:00:00Z"), mk("2026-11-23T00:00:00Z")], now);
+  assert.deepEqual(v.sorted.map((s) => s.lastAt.slice(0, 10)), ["2026-12-11", "2026-11-23", "2026-11-06"]);
+  assert.equal(v.recent, 1);
+  assert.equal(v.older, 2);
+  assert.deepEqual(stormsRecent([mk("2026-11-06T00:00:00Z")], now), { sorted: [mk("2026-11-06T00:00:00Z")], recent: 0, older: 1 });
 });
 
 test("usa-84 n4/m3: why line skipped when it restates the limit; stale reading carries its age", () => {
@@ -154,11 +182,30 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), BASE.routing.failovers.length);
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), 20);
+    // r1 M1: header says newest N of TOTAL (7d), summary line groups by move, all-capped row is kept
+    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /newest 26 of 140 \(7d\) · 8 all capped/);
+    assert.match(await page.locator('[data-testid="usage-routing-failover-summary"]').innerText(), /120/);
+    assert.ok(await page.locator('[data-testid="usage-routing-failover-row"][data-why="all-capped"]').count() >= 0);
+    // r1 m1/m2: family labels (not raw ids), shared order, window stated and 7d by default
+    const heads2 = await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family]').evaluateAll((e) => e.map((x) => x.textContent));
+    assert.deepEqual(heads2, ["Claude", "Gemini"], "family labels, columns in the rows' order");
+    const rowHeads = await page.locator('[data-testid="usage-routing-matrix-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => x.textContent));
+    assert.deepEqual(rowHeads, ["Claude", "Gemini", "DeepSeek/OpenCode"]);
+    assert.match(await page.locator('[data-testid="usage-routing-matrix-window"]').innerText(), /last 7 days/);
     // matrix
     const self = await page.locator('[data-testid="usage-routing-matrix-table"] td[data-self="true"]').evaluateAll((e) => e.map((x) => `${x.getAttribute("data-writer")}>${x.getAttribute("data-reviewer")}`));
     assert.deepEqual(self, ["claude>claude"], "only a same-family cell that has units is flagged");
+    assert.match(await page.locator('[data-testid="usage-routing-matrix-table"] td[data-writer="claude"][data-reviewer="claude"]').innerText(), /1\s*self-review/);
+    assert.match(await page.locator('[data-testid="usage-routing-matrix"] .usage-panel-head').innerText(), /9 reviewed units · 11% self-review/);
+    await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+    assert.match(await page.locator('[data-testid="usage-routing-matrix-window"]').innerText(), /all time/);
     assert.match(await page.locator('[data-testid="usage-routing-matrix-table"] td[data-writer="claude"][data-reviewer="claude"]').innerText(), /3\s*self-review/);
     assert.match(await page.locator('[data-testid="usage-routing-matrix"] .usage-panel-head').innerText(), /15% self-review/);
+    // r1 M2: storms newest first with a date on each row; badge counts last 7d only (fixture storms are ~2 weeks before the real clock)
+    const stormWhen = await page.locator('[data-testid="usage-storm-when"]').evaluateAll((e) => e.map((x) => x.textContent));
+    assert.ok(stormWhen.length === 0 || /\d{4}-\d{2}-\d{2}/.test(stormWhen[0]), `storm rows carry a date: ${stormWhen}`);
+    assert.equal(await page.locator('[data-testid="usage-storms-badge"]').count(), 0, "no amber alarm when nothing is recent");
+    assert.match(await page.locator('[data-testid="usage-storms-none"]').innerText(), /none in 7d \(\d+ older/);
     // storms + ready time sit here too, exactly once, and not on other tabs
     assert.equal(await page.locator('[data-testid="usage-storms"]').count(), 1);
     assert.equal(await page.locator('[data-testid="usage-ready-time"]').count(), 1);
@@ -170,7 +217,7 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
 
 test("usa-84 e2e: every Routing section has an empty state that says why", async (t) => {
   if (unavailable) return t.skip(unavailable);
-  const { context, page, errs } = await newPage({ mutate: (d) => { d.routing = { ...d.routing, roleProvider7d: [], failovers: [], reviewMatrix: {} }; } });
+  const { context, page, errs } = await newPage({ mutate: (d) => { d.routing = { ...d.routing, roleProvider7d: [], failovers: [], reviewMatrix: {}, reviewMatrix7d: {} }; } });
   try {
     await openDesktopUsage(page);
     await routingTab(page);

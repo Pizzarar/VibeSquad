@@ -88,3 +88,34 @@ test('reviewMatrix counts a claude-written unit reviewed by gemini once; no-revi
   assert.match(md, /## Routing health[\s\S]*claude -> antigravity-cli|claude: gemini 1/);
   assert.match(md, /failover: claude -> antigravity-cli/);
 });
+
+// usa-84 r1 M1: totals cover the whole 7d window, and rare soft/all-capped rows survive a flood of plain failovers.
+test('failoverTotals counts the full 7d window; all-capped rows are kept past the newest-200 plain failovers; list and totals are 7d only', () => {
+  const agents = [];
+  for (let i = 0; i < 260; i++) agents.push({ agentId: `f${i}`, createdAt: NOW - 3600_000 - i * 1000, routeWhy: 'failover', provider: 'claude', family: undefined, routeRole: 'implement', lane: 'usage' });
+  for (let i = 0; i < 3; i++) agents.push({ agentId: `c${i}`, createdAt: NOW - 5 * 86400_000 - i * 1000, routeWhy: 'all-capped', provider: 'claude', routeRole: 'review', lane: 'usage' });
+  agents.push({ agentId: 'soft', createdAt: NOW - 4 * 86400_000, routeWhy: 'soft', provider: 'claude', routeRole: 'review', lane: 'usage' });
+  agents.push({ agentId: 'old', createdAt: NOW - 20 * 86400_000, routeWhy: 'all-capped', provider: 'claude', routeRole: 'review', lane: 'usage' });
+  const r = providerOverviewTestHooks.buildRoutingHealth({ agents, merged: [], now: NOW });
+  assert.equal(r.failoverTotals.total7d, 264, 'not the list length');
+  assert.deepEqual(r.failoverTotals.byWhy, { failover: 260, soft: 1, 'all-capped': 3 });
+  assert.equal(r.failoverTotals.byMove.reduce((s, m) => s + m.n, 0), 264);
+  assert.equal(r.failoverTotals.byMove[0].n, 260);
+  assert.equal(r.failovers.filter((f) => f.why === 'failover').length, 200, 'plain failovers bounded');
+  assert.equal(r.failovers.filter((f) => f.why === 'all-capped').length, 3, 'all-capped kept though older than the newest 200 failovers');
+  assert.equal(r.failovers.filter((f) => f.why === 'soft').length, 1);
+  assert.ok(!r.failovers.some((f) => f.agentId === 'old'), '7d only');
+  assert.ok(r.failovers.every((f, i, a) => i === 0 || Date.parse(a[i - 1].at) >= Date.parse(f.at)), 'newest first');
+});
+
+// usa-84 r1 m2: the 7d matrix ignores older merges (and since/until); the plain matrix stays range-windowed.
+test('reviewMatrix7d only counts units merged in the last 7 days', () => {
+  const u = (sha, mergedAt, reviewerFamily = 'gemini-review') => ({ sha, mergedAt, implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5', reviewerFamily });
+  const merged = [u('a', '2026-12-11T00:00:00Z'), u('b', '2026-11-01T00:00:00Z'), u('c', '2026-12-10T00:00:00Z', 'claude-review')];
+  const r = providerOverviewTestHooks.buildRoutingHealth({ agents: [], merged, now: NOW });
+  assert.deepEqual(r.reviewMatrix, { claude: { gemini: 2, claude: 1 } });
+  assert.deepEqual(r.reviewMatrix7d, { claude: { gemini: 1, claude: 1 } });
+  const ranged = providerOverviewTestHooks.buildRoutingHealth({ agents: [], merged, now: NOW, since: '2026-11-01', until: '2026-11-02' });
+  assert.deepEqual(ranged.reviewMatrix, { claude: { gemini: 1 } });
+  assert.deepEqual(ranged.reviewMatrix7d, { claude: { gemini: 1, claude: 1 } }, 'not range-windowed');
+});

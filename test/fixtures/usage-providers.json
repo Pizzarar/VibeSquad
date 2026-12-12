@@ -5998,6 +5998,16 @@
     "tier": null
    }
   ],
+  "failoverTotals": {
+   "total7d": 140,
+   "byWhy": { "failover": 120, "soft": 12, "all-capped": 8 },
+   "byMove": [
+    { "from": "claude", "to": "antigravity-cli", "why": "failover", "n": 120 },
+    { "from": "claude", "to": "antigravity-cli", "why": "soft", "n": 12 },
+    { "from": "claude", "to": "claude", "why": "all-capped", "n": 8 }
+   ]
+  },
+  "reviewMatrix7d": { "claude": { "gemini": 5, "claude": 1 }, "gemini": { "claude": 2 }, "dsp": { "gemini": 1 } },
   "reviewMatrix": {
    "claude": {
     "gemini": 12,

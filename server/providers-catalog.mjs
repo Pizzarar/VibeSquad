@@ -4199,7 +4199,9 @@ const ROUTING_FAILOVER_LIMIT = 200;
 /**
  * usa-81: getUsage().routing health. Built from the already-folded agents + merged units (squad filter applies upstream).
  *   roleProvider7d: [{ role, provider, runs, costUsd, turns }] runs created in the last 7 days, role = vs.route role= (else the run role).
- *   failovers: newest 200 spawns with why=failover|soft|all-capped: { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
+ *   failoverTotals: { total7d, byWhy: {failover, soft, all-capped}, byMove: [{ from, to, why, n }] } over every 7d spawn (not the list slice).
+ *   reviewMatrix7d: reviewMatrix over units merged in the last 7 days.
+ *   failovers: 7d spawns with why=failover|soft|all-capped, newest 200 plain failovers plus newest 200 soft/all-capped: { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
  *     all-capped ran on `to` though capped, from = to).
  *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
  */
@@ -4224,24 +4226,44 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
     }
   }
   const roleProvider7d = [...rp.values()].map((g) => ({ ...g, costUsd: round4(g.costUsd) })).sort((x, y) => x.role.localeCompare(y.role) || y.runs - x.runs || x.provider.localeCompare(y.provider));
-  const failovers = fo.sort((x, y) => y.at - x.at).slice(0, ROUTING_FAILOVER_LIMIT).map((f) => ({ ...f, at: new Date(f.at).toISOString() }));
-  const reviewMatrix = {};
-  const seen = new Set();
-  for (const u of merged) {
-    if (since || until) {
-      const d = typeof u.mergedAt === "string" && u.mergedAt.length >= 10 ? u.mergedAt.slice(0, 10) : null;
-      if (!d || (since && d < since) || (until && d > until)) continue;
-    }
-    if (!u.reviewerFamily || u.reviewerFamily === "no-review") continue;
-    const key = u.sha ?? `${u.repo ?? ""}|${u.unit ?? ""}|${u.mergedAt ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const writer = providerFamily(u.implementerProvider, u.implementerModel) ?? "unknown";
-    const reviewer = String(u.reviewerFamily).replace(/-review$/, "");
-    const row = (reviewMatrix[writer] ??= {});
-    row[reviewer] = (row[reviewer] ?? 0) + 1;
+  // usa-84 r1 M1: totals cover the whole 7d window; the list keeps the newest 200 plain failovers AND the newest 200 soft/all-capped
+  // rows (those are rare and matter most, so a flood of plain failovers must not push them out). Both bounded, 7d only.
+  const fo7 = fo.filter((f) => f.at >= weekAgo);
+  const byWhy = { failover: 0, soft: 0, "all-capped": 0 };
+  const moves = new Map();
+  for (const f of fo7) {
+    byWhy[f.why] = (byWhy[f.why] ?? 0) + 1;
+    const mk = `${f.from ?? ""}\u0000${f.to}\u0000${f.why}`;
+    getOrSet(moves, mk, () => ({ from: f.from, to: f.to, why: f.why, n: 0 })).n += 1;
   }
-  return { roleProvider7d, failovers, reviewMatrix };
+  const failoverTotals = { total7d: fo7.length, byWhy, byMove: [...moves.values()].sort((x, y) => y.n - x.n || String(x.from).localeCompare(String(y.from)) || x.to.localeCompare(y.to)) };
+  const newest = (rows) => rows.sort((x, y) => y.at - x.at).slice(0, ROUTING_FAILOVER_LIMIT);
+  const failovers = [...newest(fo7.filter((f) => f.why === "failover")), ...newest(fo7.filter((f) => f.why !== "failover"))]
+    .sort((x, y) => y.at - x.at).map((f) => ({ ...f, at: new Date(f.at).toISOString() }));
+  const matrixOf = (keep) => {
+    const mx = {};
+    const seen = new Set();
+    for (const u of merged) {
+      if (!keep(u)) continue;
+      if (!u.reviewerFamily || u.reviewerFamily === "no-review") continue;
+      const key = u.sha ?? `${u.repo ?? ""}|${u.unit ?? ""}|${u.mergedAt ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const writer = providerFamily(u.implementerProvider, u.implementerModel) ?? "unknown";
+      const reviewer = String(u.reviewerFamily).replace(/-review$/, "");
+      const row = (mx[writer] ??= {});
+      row[reviewer] = (row[reviewer] ?? 0) + 1;
+    }
+    return mx;
+  };
+  const reviewMatrix = matrixOf((u) => {
+    if (!since && !until) return true;
+    const d = typeof u.mergedAt === "string" && u.mergedAt.length >= 10 ? u.mergedAt.slice(0, 10) : null;
+    return !!d && !(since && d < since) && !(until && d > until);
+  });
+  // usa-84 r1 m2: the same matrix over units merged in the last 7 days (the window the grid uses), ignoring since/until.
+  const reviewMatrix7d = matrixOf((u) => { const t = Date.parse(u.mergedAt); return Number.isFinite(t) && t >= weekAgo && t <= now; });
+  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d };
 }
 
 /**
@@ -5037,7 +5059,7 @@ export function usageToMarkdown(u) {
     }
     if (rtg.failovers?.length) {
       lines.push("");
-      lines.push(`Failovers (newest ${Math.min(rtg.failovers.length, 20)} of ${rtg.failovers.length}):`);
+      lines.push(`Failovers (newest ${Math.min(rtg.failovers.length, 20)} of ${rtg.failoverTotals?.total7d ?? rtg.failovers.length}, 7d):`);
       for (const f of rtg.failovers.slice(0, 20)) lines.push(`- ${f.at} ${f.lane ?? "-"} ${f.role} ${f.why}: ${f.from ?? "?"} -> ${f.to}`);
     }
   }

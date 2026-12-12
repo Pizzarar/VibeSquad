@@ -187,7 +187,7 @@ export type UsageData = {
   burstCohorts?: BurstCohorts;
   readyTime?: ReadyTime | null;
   compaction?: CompactionStats | null;
-  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: RoleProviderRow[]; failovers?: FailoverRow[]; reviewMatrix?: ReviewMatrix };
+  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: RoleProviderRow[]; failovers?: FailoverRow[]; failoverTotals?: FailoverTotals; reviewMatrix?: ReviewMatrix; reviewMatrix7d?: ReviewMatrix };
   /** usa-80: one row per registry + custom provider (server/providers-catalog.mjs buildProviderOverview). */
   providers?: ProviderRow[];
 };
@@ -195,6 +195,7 @@ export type UsageData = {
 /** usa-81 routing health rows (server/providers-catalog.mjs buildRoutingHealth). */
 export type RoleProviderRow = { role: string; provider: string; runs: number; costUsd: number; turns: number };
 export type FailoverRow = { at: string; agentId?: string; lane?: string | null; role: string; why: string; from: string | null; to: string; tier?: string | null };
+export type FailoverTotals = { total7d: number; byWhy: Record<string, number>; byMove: { from: string | null; to: string; why: string; n: number }[] };
 export type ReviewMatrix = Record<string, Record<string, number>>;
 
 /** usa-80 provider row. Spend/units follow the squad filter; limits, credits and status are global. */
@@ -1442,8 +1443,38 @@ export function failoverMoveText(f: Pick<FailoverRow, "from" | "to" | "why">, la
 export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: string[]; reviewers: string[]; cell: (w: string, r: string) => number; total: number; self: number; selfPct: number | null } | null {
   const entries = Object.entries(m ?? {}).flatMap(([w, row]) => Object.entries(row ?? {}).filter(([, n]) => n > 0).map(([r, n]) => [w, r, n] as const));
   if (!entries.length) return null;
-  const sum = (k: 0 | 1) => { const t = new Map<string, number>(); for (const e of entries) t.set(e[k], (t.get(e[k]) ?? 0) + e[2]); return [...t].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]); };
+  // one order for both axes (family volume as writer + reviewer), so same-family cells sit on the diagonal
+  const vol = new Map<string, number>();
+  for (const e of entries) { vol.set(e[0], (vol.get(e[0]) ?? 0) + e[2]); vol.set(e[1], (vol.get(e[1]) ?? 0) + e[2]); }
+  const order = [...vol].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]);
   const total = entries.reduce((s, e) => s + e[2], 0);
   const self = entries.filter((e) => e[0] === e[1]).reduce((s, e) => s + e[2], 0);
-  return { writers: sum(0), reviewers: sum(1), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: total ? self / total : null };
+  return { writers: order.filter((f) => entries.some((e) => e[0] === f)), reviewers: order.filter((f) => entries.some((e) => e[1] === f)), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: total ? self / total : null };
+}
+
+/** Review-matrix family key -> label. Keys are workflow families (providerFamily), not provider ids. */
+export function familyLabel(key: string, providers?: readonly { id: string; label?: string }[]): string {
+  const k = String(key ?? "").trim();
+  const known: Record<string, string> = { claude: "Claude", gemini: "Gemini", dsp: "DeepSeek/OpenCode", codex: "Codex", unknown: "Unknown" };
+  if (known[k.toLowerCase()]) return known[k.toLowerCase()];
+  return providers?.find((p) => p.id === k)?.label ?? k;
+}
+/** Failover header: "newest N of TOTAL (7d) · K all capped" (never presents the list length as the total). */
+export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined): string {
+  const total = totals?.total7d ?? listLen;
+  const capped = totals?.byWhy?.["all-capped"] ?? 0;
+  return `newest ${listLen} of ${total} (7d)${capped ? ` · ${capped} all capped` : ""}`;
+}
+/** One-line move summary: "Antigravity → Claude 2467 · Claude → Antigravity 5 · ran capped on X 18". */
+export function failoverSummaryText(totals: FailoverTotals | undefined, label: (id: string) => string = (x) => x, max = 4): string {
+  const mv = totals?.byMove ?? [];
+  const parts = mv.slice(0, max).map((m) => `${failoverMoveText(m, label)} ${m.n}${m.why === "soft" ? " (soft)" : ""}`);
+  return parts.join(" · ") + (mv.length > max ? ` · +${mv.length - max} more` : "");
+}
+/** Storms newest first, and how many ended inside the last `days` days. */
+export function stormsRecent(storms: readonly SpawnStorm[], now: number, days = 7): { sorted: SpawnStorm[]; recent: number; older: number } {
+  const sorted = [...storms].sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt));
+  const cut = now - days * 86400_000;
+  const recent = sorted.filter((s) => Date.parse(s.lastAt) >= cut).length;
+  return { sorted, recent, older: sorted.length - recent };
 }

@@ -6658,8 +6658,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 
 /* usa-82: usage tabs. One bar under the Squad filter; scrolls sideways when it does not fit (page never does). */
 .usage-tabs { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; max-width: 100%; min-width: 0; scrollbar-width: none; padding-bottom: 2px; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; background: var(--panel); }
-/* usa-82 r1: phone edge cue: the bar fades out on the right while more tabs are off-screen (.is-end, set by the dashboard, removes it). */
-@media (max-width: 600px) { .usage-tabs { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); } .usage-tabs.is-end { mask-image: none; } }
+/* usa-82 r1: phone edge cue: see the usa-84 r1 m6 overlay below (.is-end, set by the dashboard, removes it). */
 .usage-tabs::-webkit-scrollbar { display: none; }
 .usage-tab { flex: none; font: inherit; font-size: 12px; letter-spacing: 0.04em; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; padding: var(--sp-2, 8px) var(--sp-3, 12px); min-height: 36px; cursor: pointer; }
 .usage-tab:hover, .usage-tab:focus-visible { border-color: var(--cyan-t); }
@@ -6718,10 +6717,12 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-routing-cell b { display: block; font-variant-numeric: tabular-nums; }
 .usage-routing-sub { display: block; }
 .usage-matrix-cell.is-self { background: var(--well); box-shadow: inset 0 0 0 2px var(--amber-t); }
-.usage-matrix-cell.is-self.is-none { box-shadow: none; }
+.usage-matrix-cell.is-none, .usage-routing-cell.is-none { color: var(--muted); }
 .usage-matrix-self { color: var(--amber-t); font-weight: 600; }
 .usage-fo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.usage-fo-row { display: grid; grid-template-columns: 7.5em minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: var(--sp-1, 4px) var(--sp-2, 8px); background: var(--panel-alt); border: 1px solid var(--line); font-size: 12px; min-width: 0; }
+.usage-fo-row { display: grid; grid-template-columns: 7em minmax(8em, 14em) minmax(0, 1fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: 2px var(--sp-2, 8px); background: none; border: 0; border-bottom: 1px solid var(--line); font-size: 12px; min-width: 0; max-width: 960px; }
+.usage-fo-row[data-why="all-capped"] { background: var(--panel-alt); box-shadow: inset 3px 0 0 var(--pink-t); }
+.usage-fo-summary { overflow-wrap: anywhere; }
 .usage-fo-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .usage-fo-move, .usage-fo-role { overflow-wrap: anywhere; }
 .usage-fo-why { justify-self: start; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -6733,6 +6734,17 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .usage-fo-row { grid-template-columns: minmax(0, 1fr) auto; }
   .usage-fo-move { grid-column: 1 / -1; }
   .usage-routing-more { min-height: 44px; }
+  /* usa-84 r1 m4: phone matrix/grid keep their row labels while scrolled; headers wrap so a 2-column matrix fits */
+  .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--well); }
+  .usage-routing-table th[scope="col"] { white-space: normal; }
+  /* usa-84 r1 m5: the Providers table wraps (so the stale age is not cut off) */
+  .usage-prov-table th, .usage-prov-table td { white-space: normal; overflow-wrap: anywhere; }
+}
+/* usa-84 r1 m6: tab bar edge cue as an overlay gradient, not a mask (a mask let scrolled content show through the fade) */
+@media (max-width: 600px) {
+  .usage-tabs, .usage-tabs.is-end { mask-image: none; }
+  .usage-tabs::after { content: ""; flex: none; position: sticky; right: 0; width: 28px; margin-left: -28px; align-self: stretch; background: linear-gradient(to right, transparent, var(--panel)); pointer-events: none; }
+  .usage-tabs.is-end::after { display: none; }
 }
 
 /* ---- Desk Psycho U2: cross-squad Needs-you spine in the left sidebar (BoringInbox, src/BoringInbox.tsx) ------------------------
