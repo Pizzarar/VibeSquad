@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T03:51:41.744Z",
+  "updatedAt": "2026-12-12T13:12:44.563Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -141,8 +141,8 @@
       "id": "codex-acp-live-fix",
       "goal": "Live codex proof rn-f84d45a038ad failed: codex-acp defaulted to gpt-5.5 -> 400 model_not_found (not in ChatGPT catalog). Fix: launch @agentclientprotocol/codex-acp (zed pkg 0.16.0 deprecated, bundles codex 0.137.0 which can't parse effort 'max'); pin a model from the session models list (gpt-5.4 / gpt-5.3-codex) via set_config_option; acp.mjs surface codex-acp stderr error instead of 'Internal error'; owner may need 'codex login' (401 token_expired). Diagnosis rn-35bd99384b2d",
       "files": [],
-      "doneCheck": "",
-      "status": "todo"
+      "doneCheck": "merged fb4ddc99 (verdict PASS d7b98de0); live re-proof tracked in acp-shell-gate-codex (blocked on owner ny-13ea547ec6275ad17362, codex bwrap sandbox)",
+      "status": "done"
     },
     {
       "id": "codex-resume-active-writer",
@@ -160,6 +160,27 @@
         "server/model-ids.mjs",
         "server/hooks/agent-duties.ts",
         "src/profiles.ts"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "codex-model-list-refresh",
+      "goal": "Codex picker from ~/.codex/models_cache.json (visibility=list) + typed fallback; gpt-6 pricing rows UNVERIFIED (unit rn-a10fa0f93369). Default stays the session current model. NOT in scope (S4 proposal -> S5): default gpt-6.2-sol and tiers astra=pro, sol=main, terra=mini, luna=nano (from MODEL_CENSUS_1212.md:72-79); S4 ROUTING_TABLE_1212.md must carry this as a proposal and check which ids a ChatGPT account accepts",
+      "files": [
+        "src/DrawerHeader.tsx",
+        "server/provider-registry.mjs",
+        "runner/adapters/pricing.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "codex-default-modelless",
+      "goal": "Codex default still names gpt-5.4 (src/DrawerHeader.tsx:484, server/provider-registry.mjs:162), not in the ChatGPT catalog; make the default codex profile entry model-less so the runner order (session current > CODEX_FALLBACK_MODELS > advertised[0]) decides (gap from rn-a10fa0f93369). Pairs with S5 codex row",
+      "files": [
+        "src/DrawerHeader.tsx",
+        "server/provider-registry.mjs"
       ],
       "doneCheck": "",
       "status": "todo"
