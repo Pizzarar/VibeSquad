@@ -1,9 +1,9 @@
 // idea-1517 (@per PLAN_PER_REVIEW_FAMILY_1206 V1): Review routing never fails over into the writer's provider family.
-// Rule text (server/profiles.mjs:138): "Review on a different provider family than the writer ... If that reviewer is
-// capped, the block waits, unless every other review family is capped too." A same-family review is void, so routing one is
-// a wasted run: the Review chain drops the writer's family, and when every other family is capped the spawn refuses with
-// "review waits: <family> capped until <reset>". idea-1798/2217: a Claude-written scope is the exception once gemini and
-// opencode are both capped (claude-cross, then a binding Claude self-review; see claudeCrossVerdict).
+// U4: the rule itself (who reviews whom, for every writer family) is server/review-rule.mjs reviewRuleFor; its rendered text
+// is what leads and workers read (review-rule.mjs renderReviewRule / reviewLineFor). A same-family review is void, so routing
+// one is a wasted run: the Review chain drops the writer's family, and when every other family is capped the spawn refuses
+// with "review waits: <family> capped until <reset>". idea-1798/2217 + B3: any writer family with review lines is the
+// exception once every other review family is capped (cross-line, then a binding self-review; see crossLineVerdict).
 //
 // Pure helpers (no file or network reads). Writer family sources (UNION, never either/or):
 //   (a) an explicit label on the Review spawn: `writerFamily` / `writer-family` / `writer` (a family, provider or model id);
@@ -14,9 +14,10 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
+import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor } from "./review-rule.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
@@ -706,7 +707,7 @@ export function writerFamiliesFromAgents(branch, agents, evidence = null) {
 // L3 (lead 12-11): tierA (tierA-security, tierA-invariant) never lands on Haiku: its review lines are Opus and Sonnet, so
 // Opus+Sonnet writers get an Opus self-review (the stakes' rung), never a Haiku cross; normal/mechanical keep Haiku.
 // Fail closed: (2) needs both families positively capped in the live list; an unreadable or empty list = uncapped = today.
-// Claude only: a Gemini or DeepSeek writer is never reviewed by its own family under this rule (writer-not-claude).
+// U4: the text above is the Claude case of the generic rule below (B3 crossLineVerdict); the claude* helpers are wrappers.
 // ---------------------------------------------------------------------------------------------------------------------
 
 // B3 (PLAN_MODEL_AGNOSTIC_1211, owner 12-11): the rule above, for ANY family. A `family`-written scope may be reviewed by
@@ -738,11 +739,8 @@ export function claudeReviewLines(stakes) {
 }
 
 /** B3: route families that must all be hard-capped (or unavailable) before `family` may review its own work: the Review
- * chain's route families outside `family`. */
-export function crossCapFamilies(family) {
-  const own = routesOfFamily(family);
-  return ROLE_PROVIDER_CHAINS.review.filter((f) => !own.includes(f));
-}
+ * chain's route families outside `family` (U4: review-rule.mjs, the one rule). */
+export const crossCapFamilies = ruleCrossCapFamilies;
 /** Route families that must both be hard-capped before a Claude reviewer may review Claude-written work. */
 // B1: the Review chain's route families outside the claude family (registry order: antigravity-cli, opencode).
 export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(crossCapFamilies("claude"));
@@ -988,7 +986,7 @@ export function claudeCrossSpotCheckText({ family = "claude", branch = "", tip =
   const fam = crossFamily(family);
   if (fam !== "claude") {
     const label = familyLabel(fam);
-    const others = REVIEW_FAMILY_IDS.filter((f) => f !== fam && routesOfFamily(f).some((r) => ROLE_PROVIDER_CHAINS.review.includes(r)));
+    const others = reviewRuleFor([fam]).reviewers; // U4: the families the rule would have picked, chain order
     const otherText = others.map(familyLabel).join(" or ") || "another family";
     return (
       `Cross-family spot-check after merge (B3 ${self ? `${label} self-review` : `${label} cross-line`}): branch ${branch || "?"} tip ${tip || "unknown"} was reviewed by ` +
@@ -1237,6 +1235,12 @@ export function splitDisabledWaits(families, opts = {}) {
  */
 export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = "claude" } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
+  // U4 (review-rule.mjs reviewRuleFor): a writer token naming no known family fails closed, pinned or not.
+  const toks = (Array.isArray(writer) ? writer : [writer]).flatMap((x) => String(x ?? "").split("+")).map((x) => x.trim());
+  const unknownWriters = toks.some(Boolean) ? toks.filter((x) => !canonicalFamily(x)) : [];
+  if (unknownWriters.length) {
+    return `review waits: writer family unknown (${unknownWriters.map((x) => x || "?").join("+")}); a writer the server cannot resolve to a known family never gets a review that might be its own family. Fix the writer label (or the provider's family row), then retry the Review spawn.`;
+  }
   // B3: the family whose cross-line verdict gave crossReason ("claude" = the idea-2217 text, byte for byte).
   const fam = familyLabel(canonicalFamily(family) || "claude");
   // idea-2217: same-family Claude review is allowed only once gemini and opencode are both capped (claude-cross / self).
