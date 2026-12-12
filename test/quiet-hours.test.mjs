@@ -291,6 +291,8 @@ test("handoff successor (handoff_lead) and Buddy restart (restart_buddy) are not
     const mk = (identity) => {
       const ctx = createContext({ env: h.env, ...verifiedIdentity(identity, { backend, teams: TEAMS }), teams: TEAMS, withBackend: async (_o, fn) => fn(backend) });
       ctx.now = () => IN;
+      // Not process.cwd(): from a main checkout the R17 refusal (MAIN_CHECKOUT_WRITER) fires before the quiet-hours gate.
+      ctx.cwd = h.dir;
       return ctx;
     };
     // Same caller, same moment: a worker spawn is refused...
