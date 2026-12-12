@@ -264,7 +264,8 @@ test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, 
     // usa-86 r3 M1: grid role labels stay on one line (no mid-word break)
     const lh = await page.locator('[data-testid="usage-routing-grid-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => ({ t: x.textContent, h: x.getBoundingClientRect().height, lh: parseFloat(getComputedStyle(x).lineHeight) || 18 })));
     assert.ok(lh.length > 0);
-    for (const l of lh) assert.ok(l.h < l.lh * 1.8 + 16, `grid label "${l.t}" is about one line tall (${l.h}px)`);
+    const minH = Math.min(...lh.map((l) => l.h)); // the shortest label is a one-word, one-line row
+    for (const l of lh) assert.ok(l.h <= minH + 1, `grid label "${l.t}" is one line tall like the shortest label (${l.h}px vs ${minH}px)`);
   } finally { await context.close(); }
 });
 

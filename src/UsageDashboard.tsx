@@ -207,6 +207,11 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
 const creditText = (bar: BoxBar): string => (bar.capped ? `${bar.leftText} · ${bar.resetText}` : bar.leftText);
 const subCapText = (s: BoxSub): string => `${s.label} · capped: ${s.capReason}`;
 
+/** usa-90: "balance -$0.06" and "alerts paused" never break mid-phrase (nowrap spans; the text stays plain for readers and tests). */
+function NoBreak({ text }: { text: string }) {
+  return <>{text.split(/(balance \S+|alerts paused)/).map((p, i) => (i % 2 ? <span key={i} style={{ whiteSpace: "nowrap" }}>{p}</span> : p))}</>;
+}
+
 /** usa-87: one window / credit line: label, thin bar, "N% left", reset. Never "% used". */
 function BoxBarRow({ bar }: { bar: BoxBar }) {
   const win = WINDOW_LABEL[bar.window] ?? bar.window;
@@ -217,7 +222,7 @@ function BoxBarRow({ bar }: { bar: BoxBar }) {
         <div className="usage-bar-fill" style={{ width: `${bar.leftPct}%`, minWidth: bar.leftPct > 0 ? 2 : undefined }} />
       </div>
       <span className="usage-pbar-left" data-testid="usage-pbar-left">{bar.leftText}</span>
-      <span className="usage-pbar-reset small muted" title={bar.resetTitle}>{bar.resetText}{bar.stale ? " · stale" : ""}</span>
+      <span className="usage-pbar-reset small muted" title={bar.resetTitle}><NoBreak text={bar.resetText} />{bar.stale ? " · stale" : ""}</span>
       {bar.etaText && <span className="usage-pbar-eta small">{bar.etaText}</span>}
     </li>
   );
