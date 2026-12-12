@@ -1,7 +1,7 @@
 // idea-1395 B4: `vs remote <host> --gui` CLI flow (cli/remote-gui.mjs) with a fake ssh/scp and a fake approval client.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -96,6 +96,9 @@ function harness({ answers = {}, pollStatuses = ["approved"], requestError, cons
     },
   };
   const home = path.join(tmpRoot, `home-${++seq}`);
+  // 0.4.1-beta.1 H1: no built-in host; the harness configures it in <VIBESQUAD_HOME>/remote-hosts.json.
+  mkdirSync(home, { recursive: true });
+  writeFileSync(path.join(home, "remote-hosts.json"), JSON.stringify({ winbox: { sshHost: "winbox-ssh", max: 1 } }));
   const env = { PATH: process.env.PATH, VS_AGENT_ID: "rn-test1", VIBESQUAD_HOME: home, GH_TOKEN: "ghp_shouldnotpass000000000000000000000" };
   const metrics = [];
   const stdout = writer();
@@ -122,7 +125,7 @@ function harness({ answers = {}, pollStatuses = ["approved"], requestError, cons
   return { deps, steps, scps, posts, sshEnvs, metrics, stdout, stderr, exits, home, signal: (s) => sigHandler?.(s), names: () => steps.map((s) => s.step) };
 }
 
-const gui = (...rest) => parseRemoteArgs(["mediapp", "--gui", ...rest]);
+const gui = (...rest) => parseRemoteArgs(["winbox", "--gui", ...rest]);
 
 describe("remote --gui helpers", () => {
   test("quoteWinArg follows CommandLineToArgvW rules", () => {
@@ -171,7 +174,7 @@ describe("remote --gui helpers", () => {
     assert.equal(o.approveWaitSec, 120);
     assert.equal(o.screenshotSec, 10);
     assert.equal(gui("--gui-dry-run", "--", "x.exe").guiDryRun, true);
-    assert.throws(() => parseRemoteArgs(["mediapp", "--screenshot", "5", "--", "x"]), /need --gui/);
+    assert.throws(() => parseRemoteArgs(["winbox", "--screenshot", "5", "--", "x"]), /need --gui/);
     assert.throws(() => gui("--sh", "--", "x"), /do not apply/);
     assert.throws(() => gui("--approve-wait", "soon", "--", "x"), /duration/);
     assert.throws(() => gui("--"), /missing <program>/);
@@ -343,7 +346,7 @@ describe("remote --gui flow", () => {
     const slotPool = await import("../cli/slot-pool.mjs");
     const { ensureTestLockDir } = await import("../cli/fifo-queue.mjs");
     const h = harness();
-    const paths = slotPool.poolPaths("remote-mediapp", ensureTestLockDir(h.deps.lockDir));
+    const paths = slotPool.poolPaths("remote-winbox", ensureTestLockDir(h.deps.lockDir));
     const held = slotPool.tryAcquirePoolSlot(paths, { max: 1, agentId: "other", cmd: "x" });
     assert.ok(held);
     try {

@@ -20,9 +20,9 @@ export const REMOTE_USAGE =
   "usage: vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch [--unit <u>] [--project <p>]] [--build-clone --ref <sha|branch> [--project <p>]] [--status] [--max-bytes <n>] [--json] -- <cmd>\n" +
   "       vs remote <host> --gui [--timeout <s>] [--approve-wait <dur>] [--screenshot <s>] [--wait <s>] [--gui-dry-run] -- <program> [args...]";
 
-export const DEFAULT_HOSTS = Object.freeze({
-  mediapp: Object.freeze({ sshHost: "devpc", max: 1 }),
-});
+// 0.4.1-beta.1 H1: no built-in hosts. Every remote host comes from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS,
+// so a fresh install never resolves (or ssh-probes) a host it was not told about.
+export const DEFAULT_HOSTS = Object.freeze({});
 
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const DEFAULT_MAX_BYTES = 65_536;
@@ -90,8 +90,9 @@ export function cleanSshEnv(env = process.env) {
 }
 
 /**
- * Loads the remote host map: defaults (`mediapp -> devpc`), overridden by
- * `<VIBESQUAD_HOME>/remote-hosts.json` (if present) and `VS_REMOTE_HOSTS` env var.
+ * Loads the remote host map from `<VIBESQUAD_HOME>/remote-hosts.json` (if present), then the `VS_REMOTE_HOSTS` env var.
+ * No config = an empty map (DEFAULT_HOSTS is empty since 0.4.1-beta.1 H1). A JSON object entry may carry
+ * `diskAlarm: true` to opt that host into the server disk alarm's remote probe (server/disk-alarm.mjs).
  * Never prints resolved configs.
  */
 export function loadHostMap({ env = process.env, configPath } = {}) {
@@ -179,7 +180,7 @@ function applyHostEntries(map, obj) {
       if (hasMax && (!Number.isInteger(maxNum) || maxNum < 1 || maxNum > 64)) {
         throw new Error(`invalid max for remote host "${key}" (must be 1-64)`);
       }
-      map[key] = { sshHost, max: maxNum, maxConfigured: hasMax };
+      map[key] = { sshHost, max: maxNum, maxConfigured: hasMax, ...(val.diskAlarm === true ? { diskAlarm: true } : {}) };
     }
   }
 }
