@@ -62,14 +62,20 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
   const live = () => !ctl.signal.aborted;
   let cursor: number | null = null;
 
-  /** Reads one connection's events. Returns true when the shell exited (no resume). */
-  async function readEvents(body: NonNullable<Response["body"]>): Promise<boolean> {
+  /**
+   * Reads one connection's events. Returns true when the shell exited (no resume). `onBytes` fires on the first chunk
+   * that carries anything (a `: ping` comment counts: the server pings every 20 s, so an idle but healthy stream proves
+   * itself too).
+   */
+  async function readEvents(body: NonNullable<Response["body"]>, onBytes: () => void): Promise<boolean> {
     const reader = body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
+    let seen = false;
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done || !live()) return false;
+        if (!seen && value) { seen = true; onBytes(); }
         buf += value;
         let i: number;
         while ((i = buf.indexOf("\n\n")) >= 0) {
@@ -95,19 +101,24 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
 
   void (async () => {
     let attempt = 0;
-    let failures = 0; // subscribes in a row that did not open
+    let failures = 0; // subscribes in a row that did not open, or opened and closed before sending a byte
+    // Healthy = the stream delivered its first chunk (data, an event or a ping). Only that resets the backoff and the
+    // give-up count: a server that opens and closes with nothing in between must not drive a 0.5 s resubscribe loop.
+    const healthy = () => { attempt = 0; failures = 0; };
     while (live()) {
       let res: Response | null = null;
       try { res = await fetchImpl(terminalStreamUrl(baseUrl, cursor), { signal: ctl.signal, headers: STREAM_ACCEPT }); } catch { res = null; }
       if (!live()) return void res?.body?.cancel().catch(() => {});
       if (res?.status === 404) { res.body?.cancel().catch(() => {}); h.onGone(); return; }
-      let status: number | null = res ? res.status : null;
+      // A 2xx with no body is not a refusal: report it like a drop (null), never as "refused (HTTP 200)".
+      const status: number | null = res && !res.ok ? res.status : null;
       if (res?.ok && res.body) {
-        attempt = 0; // a stream that opened resets the backoff and the give-up count
-        failures = 0;
-        status = null;
         h.onOpen?.();
-        try { if (await readEvents(res.body)) return; } catch { /* dropped mid-read */ }
+        let gotBytes = false;
+        try { if (await readEvents(res.body, () => { gotBytes = true; healthy(); })) return; } catch { /* dropped mid-read */ }
+        // Opened then closed without a byte: a failure for the backoff. It also counts toward maxFailures (log panes give
+        // up after LOG_STREAM_MAX_FAILURES such loops; terminals keep maxFailures=Infinity and never give up).
+        if (!gotBytes && ++failures >= maxFailures) { if (live()) h.onGiveUp?.(status); return; }
       } else {
         res?.body?.cancel().catch(() => {});
         if (++failures >= maxFailures) { if (live()) h.onGiveUp?.(status); return; }
@@ -123,6 +134,10 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
 }
 
 // ---- log streams (vsShells.ts vsStream, idea-2384) ----------------------------------------------------------------------
+
+/** The log pane note while a log stream retries: an HTTP status only when the server refused (null: dropped / empty). */
+export const logStreamRetryNote = (status: number | null) =>
+  status == null ? "Log stream dropped. Reconnecting…" : `Log stream refused (HTTP ${status}). Retrying…`;
 
 /**
  * Subscribes in a row that may fail before a log stream gives up: ~1.5 min with RESUME_BACKOFF_MS (0.5+1+2+4+8×7 s), long

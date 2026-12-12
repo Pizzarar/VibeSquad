@@ -2,8 +2,8 @@
 // backoff; only a 404 (shell gone) prints the lost notice; a gap prints the reconnected notice; exit and stop end it.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import test from "node:test";
-import { RESUME_BACKOFF_MS, resumableTerminalStream } from "../src/terminalStream.ts";
+import test, { mock } from "node:test";
+import { LOG_STREAM_MAX_FAILURES, logStreamRetryNote, RESUME_BACKOFF_MS, resumableLogStream, resumableTerminalStream } from "../src/terminalStream.ts";
 import { LOST_NOTICE, RESUME_GAP_NOTICE } from "../src/terminalIo.ts";
 
 const BASE = "/__vibesquad/terminals/tm-0123456789ab/stream";
@@ -115,4 +115,79 @@ test("1212b: TerminalPanel streams terminals through the resumable stream", () =
   assert.equal((panel.match(/streamTerminal\(/g) ?? []).length, 2, "both subscribe paths (load + create) resume");
   assert.match(panel, /onGone: \(\) => writeToTerm\(id, LOST_NOTICE\)/);
   assert.match(panel, /onGap: \(\) => writeToTerm\(id, RESUME_GAP_NOTICE\)/);
+});
+
+// ---- idea-2406: backoff resets only on a healthy stream; an empty 2xx is not "refused (HTTP 200)" ----------------------
+
+/** A 200 SSE response that opens and closes at once without a byte. */
+const openClose = () => new Response(new ReadableStream({ start(c) { c.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+
+test("2406: open-then-close with no data backs off (fake timers) and a terminal never gives up", async (t) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => mock.timers.reset());
+  let calls = 0;
+  const ev = [];
+  const stop = resumableTerminalStream(BASE, {
+    onData: () => assert.fail("no data"), onExit: () => assert.fail("no exit"), onGone: () => assert.fail("no gone"), onGap: () => {},
+    onOpen: () => ev.push("open"), onRetry: (s, ms) => ev.push(`retry:${s}:${ms}`), onGiveUp: () => assert.fail("terminals never give up"),
+  }, { fetchImpl: async () => (calls++, openClose()) });
+  const expected = [500, 1000, 2000, 4000, 8000, 8000, 8000];
+  for (const [i, ms] of expected.entries()) {
+    await flush();
+    assert.equal(calls, i + 1, `subscribe ${i + 1} before its wait`);
+    mock.timers.tick(ms - 1);
+    await flush();
+    assert.equal(calls, i + 1, `no resubscribe before ${ms} ms`);
+    mock.timers.tick(1);
+  }
+  await flush();
+  stop();
+  assert.equal(calls, expected.length + 1);
+  assert.deepEqual(ev.filter((e) => e.startsWith("retry")), [...expected, 8000].map((ms) => `retry:null:${ms}`), "backoff climbs and caps; a drop, not a refusal");
+});
+
+test("2406: a stream that delivers data (or a ping) resets the backoff", async () => {
+  const h = harness([
+    openClose(), openClose(), openClose(), // 500, 1000, 2000
+    ok(data("$ ", 2)), // healthy: its own drop waits 500 again
+    openClose(), openClose(), // 1000, 2000: empty opens keep climbing
+    ok(": ping\n\n"), // a ping alone proves the stream healthy: 500
+    openClose(), // 1000
+  ]);
+  await drain(h);
+  h.stop();
+  assert.deepEqual(h.sleeps, [500, 1000, 2000, 500, 1000, 2000, 500, 1000]);
+  assert.equal(h.out.data.join(""), "$ ");
+  assert.equal(h.urls.at(-1), `${BASE}?since=2`, "resume cursor kept across empty opens");
+});
+
+test("2406: a log pane counts open-then-close toward its give-up; data in between resets the count", async () => {
+  let calls = 0;
+  const ev = [];
+  const fetchImpl = async () => (++calls === 5 ? ok(data("x")) : openClose());
+  await new Promise((done) => {
+    resumableLogStream("/api/vs/scripts/logs?stream=1", {
+      onData: () => ev.push("data"), onStopped: (w, s) => { ev.push(`stopped:${w}:${s}`); done(); },
+    }, { fetchImpl, backoffMs: [1] });
+  });
+  assert.equal(calls, 5 + LOG_STREAM_MAX_FAILURES, "4 empty opens, 1 healthy (reset), then the full give-up run");
+  assert.deepEqual(ev, ["data", "stopped:refused:null"]);
+});
+
+test("2406: an empty 2xx (no body) retries as a drop, and the log note never reads 'refused (HTTP 200)'", async () => {
+  const statuses = [];
+  let calls = 0;
+  const stop = resumableTerminalStream(BASE, { onData() {}, onExit() {}, onGone() {}, onGap() {}, onRetry: (s) => statuses.push(s) }, {
+    fetchImpl: async () => (++calls === 1 ? new Response(null, { status: 200 }) : new Promise(() => {})),
+    sleep: async () => {},
+  });
+  await settle();
+  stop();
+  assert.deepEqual(statuses, [null]);
+  assert.equal(logStreamRetryNote(null), "Log stream dropped. Reconnecting…");
+  assert.equal(logStreamRetryNote(403), "Log stream refused (HTTP 403). Retrying…");
+  assert.doesNotMatch(logStreamRetryNote(null), /HTTP 200|refused/);
+  const panel = readFileSync(new URL("../src/ScriptsPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /note: logStreamRetryNote\(status\)/, "ScriptsPanel uses the shared note");
 });
