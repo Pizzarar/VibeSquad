@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T18:05:50.149Z",
+  "updatedAt": "2026-12-12T19:13:16.469Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -114,10 +114,10 @@
     },
     {
       "id": "acp-shell-gate-codex",
-      "goal": "Verify codex(-acp) shell launch reaches the ACP $SHELL gate once codex is installed/logged in (pairs with capture-chatgpt-cap-message; named gap from 3f69b380)",
+      "goal": "Verify codex(-acp) shell launch reaches the ACP $SHELL gate once codex is installed/logged in (pairs with capture-chatgpt-cap-message; named gap from 3f69b380). RESULT 12-12 probe rn-bd8ff2e73408 (agent-full-access): sandbox off ok, git/mkdir PATH shims resolve, but sleep 45 ran 45 s unrefused: codex does not run $SHELL -c; needs a codex-specific gate (like agy-gate)",
       "files": [],
-      "doneCheck": "",
-      "status": "blocked"
+      "doneCheck": "mod-codex-gate 77801c71+ec1cd12a (verdict PASS 0/1/2 ec1cd12a rn-e1315cef740c); live re-proof via a VS codex agent after restart",
+      "status": "done"
     },
     {
       "id": "agy-gate-gaps",
@@ -199,6 +199,41 @@
       "goal": "Capture the real OpenCode Go plan-limit text on the first hit (or from /inference/go/v1/usage) and replace the G1 r2 workaround cap matcher on pool opencode-go (PLAN_OPENCODE_GO_1212 G2; lookup rn-d871b11fbd70 NOT-FOUND)",
       "files": [
         "server/backend/runner-backend.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "ollama-permanent-path",
+      "goal": "Ollama v0.40.22 user service (~/.config/systemd/user/ollama.service, Linger=yes, CUDA ok) runs from the scratch root ~/.vibesquad/scratch/VibeSquad/ollama-local/install/bin/ollama because the dir guard refused ~/.local/ollama (rn-f48c3f78d47e). Move it to a permanent path and repoint ExecStart before any scratch sweep",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "llama-local-row-decision",
+      "goal": "Local llama3.3:70b runs at 1.3 tok/s (85% CPU, 8 GB VRAM) vs qwen3-coder:30b at 30 tok/s (all GPU); S4 routing table should drop or park the opencode-llama cheap row (lean: park; 42 GB model on disk)",
+      "files": [
+        "server/model-ids.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "acp-session-mode-after-set",
+      "goal": "runner/adapters/acp.mjs:419 emits session mode s.modes.currentModeId from before session/set_mode (:414), so a codex agent-full-access spawn shows mode agent (rn-bd8ff2e73408). Emit the mode actually set",
+      "files": [
+        "runner/adapters/acp.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "codex-hook-trust-canary",
+      "goal": "Review-Sonnet rn-e1315cef740c M on ec1cd12a: if codex changes its hook-trust hash shape, our PreToolUse gate goes untrusted and codex silently skips it (fail-open); only test 21 (live codex) catches it. Add a runtime check at codex spawn (hooks/list -> our key trusted, else log + refuse/flag)",
+      "files": [
+        "runner/codex-hook.mjs",
+        "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
       "status": "todo"
