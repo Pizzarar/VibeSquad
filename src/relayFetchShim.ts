@@ -377,12 +377,24 @@ export interface RelayShimOptions {
   maxAttempts?: number;
   /** How long a request waits for a reconnect in progress before failing like a network error. */
   waitMs?: number;
+  /** Unread bytes a relayed fetch() stream may queue before it is errored (default RELAY_STREAM_MAX_BUFFERED_BYTES). */
+  maxStreamBufferedBytes?: number;
 }
 
 export interface RelayShim {
   uninstall(): void;
   readonly state: RelayShimState;
 }
+
+/**
+ * idea-2384: the most bytes a relayed fetch() stream may hold queued but unread on the client. The relay protocol has no
+ * flow control, so a reader that stops reading would otherwise buffer up to the host's 32 MiB per stream
+ * (createInProcessStreamBridge), times 8 streams per session. 4 MiB is 4 full relay records (MAX_RECORD_BYTES 1 MiB) and
+ * ~7x the largest legitimate burst, a full replay of a terminal's or script's 200 000-char scrollback (<= 600 KB UTF-8);
+ * a reader that keeps reading never gets near it. Past it the stream errors and the relayed ws closes, so the reader
+ * fails and a terminal pane resumes with ?since=<n>.
+ */
+export const RELAY_STREAM_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 
 const ES_CONNECTING = 0;
 const ES_OPEN = 1;
@@ -404,6 +416,7 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
   const maxBackoff = opts.maxBackoffMs ?? 15_000;
   const maxAttempts = opts.maxAttempts ?? 8;
   const waitMs = opts.waitMs ?? 30_000;
+  const maxBuffered = opts.maxStreamBufferedBytes ?? RELAY_STREAM_MAX_BUFFERED_BYTES;
 
   let client: RelayClient | null = opts.client;
   let state: RelayShimState = "live";
@@ -498,6 +511,8 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
    * empty 200, a host refusal of the open ("ws denied": allowlist, auth or the per-session stream cap) → 403, like the
    * http frame's 403. After that: a host end (1000) closes the body; a session drop or rekey (1006), an oversize stream
    * (1009) or a handler fault (1011) ERRORS the body, so a reader's read() rejects and the caller's resume logic runs.
+   * The body counts queued bytes (highWaterMark = maxBuffered): a chunk that leaves more than that unread errors the body
+   * and closes the relayed stream on the host (idea-2384; the relay has no flow control to slow the host instead).
    * Text frames only: the bridge sends binary frames for non-text content types, and a binary frame errors the stream.
    * Aborting the signal, or cancelling the body (reader.cancel()), closes the relayed stream on the host too (ws-close,
    * which destroys the in-process request so the handler's close listeners run).
@@ -509,10 +524,13 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
       let over = false; // this stream is finished, from either end
       let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
       const enc = new TextEncoder();
-      const body = new ReadableStream<Uint8Array>({
-        start: (c) => void (ctrl = c),
-        cancel: () => finish(null), // the reader gave up: tell the host
-      });
+      const body = new ReadableStream<Uint8Array>(
+        {
+          start: (c) => void (ctrl = c),
+          cancel: () => finish(null), // the reader gave up: tell the host
+        },
+        new ByteLengthQueuingStrategy({ highWaterMark: maxBuffered }), // desiredSize = maxBuffered - unread bytes
+      );
       const respond = (status: number) => {
         head = true;
         try {
@@ -562,7 +580,9 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
         w.onmessage = (ev) => {
           if (typeof ev.data !== "string") return finish(netError("binary frame on a text stream"));
           if (!head) respond(200);
-          if (ev.data) ctrl?.enqueue(enc.encode(ev.data));
+          if (!ev.data || !ctrl) return;
+          ctrl.enqueue(enc.encode(ev.data));
+          if ((ctrl.desiredSize ?? 0) < 0) finish(netError(`stream reader fell more than ${maxBuffered} bytes behind`));
         };
         w.onclose = (ev) => {
           ws = null; // already closed on the host side

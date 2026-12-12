@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { connectRelay as connectRelayStrict } from "../src/remoteRelayTransport.ts";
-import { installRelayFetchShim, isRelayStreamRequest } from "../src/relayFetchShim.ts";
-import { resumableTerminalStream, STREAM_ACCEPT } from "../src/terminalStream.ts";
+import { installRelayFetchShim, isRelayStreamRequest, RELAY_STREAM_MAX_BUFFERED_BYTES } from "../src/relayFetchShim.ts";
+import { LOG_STREAM_MAX_FAILURES, resumableLogStream, resumableTerminalStream, STREAM_ACCEPT } from "../src/terminalStream.ts";
 import { createInProcessDispatcher, createInProcessStreamBridge, createRelayHost, loadOrCreateHostKeypair } from "../server/relay-tunnel.mjs";
 import { makeRelay } from "./helpers/fake-relay.mjs";
 
@@ -37,7 +37,7 @@ const sse = (obj, event) => `${event ? `event: ${event}\n` : ""}data: ${JSON.str
  * A host whose request listener has a terminals-api-shaped stream route (subscribe + ?since=<n> + 404 for an unknown id),
  * an SSE route that never ends, a binary route and a JSON route. Records every request the listener ran and every close.
  */
-function startHost(relay, over = {}) {
+function startHost(relay, over = {}, { streamMaxBytes } = {}) {
   const seen = { reqs: [], closed: [], http: [] };
   const clock = { t: Date.now() };
   const revoked = new Set();
@@ -77,7 +77,7 @@ function startHost(relay, over = {}) {
     res.end(JSON.stringify({ ok: true, url: req.url, deviceId: req.relayDevice?.id }));
   };
   const handleHttp = createInProcessDispatcher(listener, { timeoutMs: BUFFER_CAP_MS });
-  const openWs = createInProcessStreamBridge(listener);
+  const openWs = createInProcessStreamBridge(listener, { maxBodyBytes: streamMaxBytes });
   const host = createRelayHost({
     endpoint: "wss://relay.example/",
     hostId: HOST_ID,
@@ -355,6 +355,135 @@ describe("attacker: the stream path applies the same allowlist and device auth a
     await until(() => fatal.length === 1, 5000, "the session cannot come back with a revoked token");
     await assert.rejects(paired(relay).then((c) => c.openWebSocket(TERM)));
     assert.equal(streamsOpened(h.seen).length, opened, "no stream opened after the revoke");
+    shim.uninstall();
+    h.host.stop();
+  });
+});
+
+// idea-2384: the Tier A lows of idea-2375 (Review-Sonnet rn-69cc6ce99a6b), all on the real shim, client and host.
+describe("relay stream limits: oversize, per-session cap, client buffer cap", () => {
+  test("an oversize stream (host maxBodyBytes) errors the open body: read() rejects, the host request closes, the session stays", async () => {
+    const relay = makeRelay();
+    const h = startHost(relay, {}, { streamMaxBytes: 1024 });
+    const { win, shim } = await shimmed(relay);
+    h.write("hello");
+    const res = await win.fetch(TERM, { headers: STREAM_ACCEPT });
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value, /"d":"hello"/);
+    h.write("x".repeat(2000)); // past the bridge's 1024-byte cap: ws-close 1009
+    await assert.rejects(reader.read(), (e) => e instanceof TypeError && /1009/.test(e.message));
+    await until(() => h.term.subs.size === 0, 5000, "host request closed");
+    assert.equal(h.host.status().sessions, 1, "only the stream ended");
+
+    shim.uninstall();
+    h.host.stop();
+
+    // Oversize before the first chunk (the first replayed chunk alone is too big): the fetch itself rejects.
+    const relay2 = makeRelay();
+    const h2 = startHost(relay2, {}, { streamMaxBytes: 1024 });
+    const s2 = await shimmed(relay2);
+    h2.write("x".repeat(2000));
+    await assert.rejects(s2.win.fetch(TERM, { headers: STREAM_ACCEPT }), (e) => e instanceof TypeError && /1009/.test(e.message));
+    await until(() => h2.term.subs.size === 0, 5000, "second host request closed");
+    s2.shim.uninstall();
+    h2.host.stop();
+  });
+
+  test("a ninth stream on one session gets 403; vsStream's log stream retries, then opens once a slot frees", async () => {
+    const relay = makeRelay();
+    const h = startHost(relay);
+    const { win, shim } = await shimmed(relay);
+    h.write("log line");
+    // server/relay-tunnel.mjs createRelayHost maxWsPerSession = 8: hold all eight.
+    const held = [];
+    for (let i = 0; i < 8; i++) {
+      const res = await win.fetch(TERM, { headers: STREAM_ACCEPT });
+      assert.equal(res.status, 200, `stream ${i + 1}`);
+      held.push(res.body.getReader());
+    }
+    const ninth = await win.fetch(TERM, { headers: STREAM_ACCEPT });
+    assert.equal(ninth.status, 403, "the per-session cap answers 403");
+    assert.equal(ninth.body, null);
+
+    const ev = [];
+    const got = [];
+    const urls = [];
+    const fetchImpl = (u, i) => (urls.push(u), win.fetch(u, i));
+    const stop = resumableLogStream(TERM, { onData: (d) => got.push(d), onOpen: () => ev.push("open"), onRetry: (s) => ev.push(`retry:${s}`), onStopped: (w, s) => ev.push(`stopped:${w}:${s}`) }, { fetchImpl, backoffMs: [5] });
+    await until(() => ev.filter((e) => e === "retry:403").length >= 2, 5000, "refused retries");
+    assert.equal(got.length, 0);
+    await held.pop().cancel(); // another pane closes: a slot frees
+    await until(() => got.length === 1, 5000, "the log stream opened");
+    assert.deepEqual(got, ["log line"]);
+    assert.ok(ev.includes("open"));
+    assert.ok(!ev.some((e) => e.startsWith("stopped")), ev.join(" "));
+    h.write("more");
+    await until(() => got.length === 2, 5000, "live output");
+    stop();
+    for (const r of held) await r.cancel();
+    await until(() => h.term.subs.size === 0, 5000, "all host streams closed");
+    shim.uninstall();
+    h.host.stop();
+  });
+
+  test("vsStream's log stream stops cleanly: refused LOG_STREAM_MAX_FAILURES times in a row it gives up; a 404 stops at once", async () => {
+    assert.equal(LOG_STREAM_MAX_FAILURES, 12);
+    const relay = makeRelay();
+    const h = startHost(relay);
+    const { win, shim } = await shimmed(relay);
+    h.write("x"); // relayStream resolves its Response on the first chunk
+    const held = [];
+    for (let i = 0; i < 8; i++) held.push((await win.fetch(TERM, { headers: STREAM_ACCEPT })).body.getReader());
+    const ev = [];
+    let calls = 0;
+    const fetchImpl = (u, i) => (calls++, win.fetch(u, i));
+    resumableLogStream(TERM, { onData() {}, onRetry: (s) => ev.push(`retry:${s}`), onStopped: (w, s) => ev.push(`stopped:${w}:${s}`) }, { fetchImpl, backoffMs: [2] });
+    await until(() => ev.some((e) => e.startsWith("stopped")), 5000, "gave up");
+    await sleep(30);
+    assert.equal(calls, LOG_STREAM_MAX_FAILURES, "no subscribe after giving up");
+    assert.equal(ev.at(-1), "stopped:refused:403");
+    assert.equal(ev.filter((e) => e === "retry:403").length, LOG_STREAM_MAX_FAILURES - 1);
+
+    for (const r of held) await r.cancel();
+    const gone = [];
+    let goneCalls = 0;
+    resumableLogStream("/__vibesquad/terminals/tm-ffffffffffff/stream", { onData() {}, onRetry: () => gone.push("retry"), onStopped: (w, s) => gone.push(`${w}:${s}`) }, { fetchImpl: (u, i) => (goneCalls++, win.fetch(u, i)), backoffMs: [2] });
+    await until(() => gone.length === 1, 5000, "gone");
+    await sleep(30);
+    assert.deepEqual(gone, ["gone:404"], "a 404 never retries");
+    assert.equal(goneCalls, 1);
+    shim.uninstall();
+    h.host.stop();
+  });
+
+  test("the client buffer cap: a reader that stops reading errors its stream and both ends close; a reader that keeps up never trips it", async () => {
+    assert.equal(RELAY_STREAM_MAX_BUFFERED_BYTES, 4 * 1024 * 1024);
+    const relay = makeRelay();
+    const h = startHost(relay);
+    const CAP = 4096;
+    const { win, shim } = await shimmed(relay, { maxStreamBufferedBytes: CAP });
+    h.write("first");
+    const res = await win.fetch(TERM, { headers: STREAM_ACCEPT });
+    const reader = res.body.getReader(); // never read while the host writes
+    const closedBefore = h.seen.closed.length;
+    for (let i = 0; i < 6; i++) h.write("y".repeat(1000)); // > CAP unread
+    await until(() => h.term.subs.size === 0, 5000, "host request closed by the client");
+    assert.ok(h.seen.closed.length > closedBefore);
+    await assert.rejects(reader.read(), (e) => e instanceof TypeError && /fell more than 4096 bytes behind/.test(e.message));
+    assert.equal(h.host.status().sessions, 1, "only the stream ended");
+
+    // Keeping up: more than CAP in total, each chunk read before the next is written.
+    const res2 = await win.fetch(TERM, { headers: STREAM_ACCEPT });
+    const r2 = res2.body.pipeThrough(new TextDecoderStream()).getReader();
+    let text = (await r2.read()).value; // the replay
+    const base = h.term.out.length;
+    for (let i = 0; i < 10; i++) {
+      h.write(`z${i}`.repeat(500));
+      while (!text.includes(`"n":${base + i + 1}}`)) text += (await r2.read()).value;
+    }
+    assert.ok(text.length > CAP);
+    assert.equal(h.term.subs.size, 1, "still open");
+    await r2.cancel();
     shim.uninstall();
     h.host.stop();
   });

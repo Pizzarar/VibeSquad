@@ -14,6 +14,15 @@ export type TerminalStreamHandlers = {
   onGone: () => void;
   /** The resume cursor had already scrolled out of the server's scrollback: some output was never shown. */
   onGap: () => void;
+  /** A subscribe opened (2xx with a body). Fires on every (re)subscribe. */
+  onOpen?: () => void;
+  /**
+   * A subscribe was refused or failed, or an open stream dropped; the next try is in `ms`. `status` is the HTTP status
+   * when the server answered (403 over the relay can be its per-session stream cap, idea-2384), null for a network drop.
+   */
+  onRetry?: (status: number | null, ms: number) => void;
+  /** `maxFailures` subscribes in a row failed to open: no more retries. `status` is the last answer (null: no answer). */
+  onGiveUp?: (status: number | null) => void;
 };
 
 export type TerminalStreamDeps = {
@@ -21,6 +30,8 @@ export type TerminalStreamDeps = {
   /** Waits ms, resolving early when signal aborts. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   backoffMs?: number[];
+  /** Subscribes in a row that may fail to open before giving up (onGiveUp). Default: never give up (terminals). */
+  maxFailures?: number;
 };
 
 const abortableSleep = (ms: number, signal: AbortSignal) =>
@@ -36,7 +47,7 @@ const abortableSleep = (ms: number, signal: AbortSignal) =>
  */
 export const STREAM_ACCEPT = { accept: "text/event-stream" };
 
-export const terminalStreamUrl = (baseUrl: string, since: number | null) => (since == null ? baseUrl : `${baseUrl}?since=${since}`);
+export const terminalStreamUrl = (baseUrl: string, since: number | null) => (since == null ? baseUrl : `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}since=${since}`);
 
 /**
  * Reads `baseUrl` (…/terminals/<id>/stream) as server-sent events, resuming after drops. Returns a stop function: after
@@ -46,6 +57,7 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
   const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
   const sleep = deps.sleep ?? abortableSleep;
   const backoff = deps.backoffMs ?? RESUME_BACKOFF_MS;
+  const maxFailures = deps.maxFailures ?? Infinity;
   const ctl = new AbortController();
   const live = () => !ctl.signal.aborted;
   let cursor: number | null = null;
@@ -83,19 +95,69 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
 
   void (async () => {
     let attempt = 0;
+    let failures = 0; // subscribes in a row that did not open
     while (live()) {
       let res: Response | null = null;
       try { res = await fetchImpl(terminalStreamUrl(baseUrl, cursor), { signal: ctl.signal, headers: STREAM_ACCEPT }); } catch { res = null; }
-      if (!live()) return;
-      if (res?.status === 404) { h.onGone(); return; }
+      if (!live()) return void res?.body?.cancel().catch(() => {});
+      if (res?.status === 404) { res.body?.cancel().catch(() => {}); h.onGone(); return; }
+      let status: number | null = res ? res.status : null;
       if (res?.ok && res.body) {
-        attempt = 0; // a stream that opened resets the backoff
+        attempt = 0; // a stream that opened resets the backoff and the give-up count
+        failures = 0;
+        status = null;
+        h.onOpen?.();
         try { if (await readEvents(res.body)) return; } catch { /* dropped mid-read */ }
+      } else {
+        res?.body?.cancel().catch(() => {});
+        if (++failures >= maxFailures) { if (live()) h.onGiveUp?.(status); return; }
       }
       if (!live()) return;
-      await sleep(backoff[Math.min(attempt, backoff.length - 1)], ctl.signal);
+      const ms = backoff[Math.min(attempt, backoff.length - 1)];
+      h.onRetry?.(status, ms);
+      await sleep(ms, ctl.signal);
       attempt++;
     }
   })();
   return () => ctl.abort();
+}
+
+// ---- log streams (vsShells.ts vsStream, idea-2384) ----------------------------------------------------------------------
+
+/**
+ * Subscribes in a row that may fail before a log stream gives up: ~1.5 min with RESUME_BACKOFF_MS (0.5+1+2+4+8×7 s), long
+ * enough for another pane to free a relay stream slot, short enough that a permanent refusal does not poll forever.
+ */
+export const LOG_STREAM_MAX_FAILURES = 12;
+
+export type LogStreamHandlers = {
+  onData: (d: string) => void;
+  onExit?: (code: number | null, reason?: string) => void;
+  /** A (re)subscribe opened. The script-logs route replays its whole log on every subscribe: replace, don't append. */
+  onOpen?: () => void;
+  /** Refused / failed / dropped; retrying. 403 over the relay is usually its per-session stream cap. */
+  onRetry?: (status: number | null) => void;
+  /** No more retries: "gone" = 404 (never started here, or the server restarted); "refused" = LOG_STREAM_MAX_FAILURES in a row. */
+  onStopped?: (why: "gone" | "refused", status: number | null) => void;
+};
+
+/**
+ * A script-log (or any SSE `{d}` / `exit`) stream that recovers like a terminal pane: a refused subscribe (the relay's
+ * per-session stream cap answers 403), a 5xx or a dropped stream retries with capped backoff; a 404 stops it (gone,
+ * never a loop), and so do LOG_STREAM_MAX_FAILURES refused subscribes in a row. Returns a stop function.
+ */
+export function resumableLogStream(url: string, h: LogStreamHandlers, deps: TerminalStreamDeps = {}): () => void {
+  return resumableTerminalStream(
+    url,
+    {
+      onData: h.onData,
+      onExit: (code, reason) => h.onExit?.(code, reason),
+      onGone: () => h.onStopped?.("gone", 404),
+      onGap: () => {},
+      onOpen: h.onOpen,
+      onRetry: (status) => h.onRetry?.(status),
+      onGiveUp: (status) => h.onStopped?.("refused", status),
+    },
+    { maxFailures: LOG_STREAM_MAX_FAILURES, ...deps },
+  );
 }

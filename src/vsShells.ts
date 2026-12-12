@@ -1,7 +1,7 @@
 // Client for /__vibesquad/terminals/* and /__vibesquad/workspace-scripts/* (server/terminals-api.mjs): shells and
 // package.json scripts keyed by directory, so runner agents (no Paseo workspaceId) get them too.
 import { isRunnerId } from "./runnerBridge";
-import { resumableTerminalStream, STREAM_ACCEPT, type TerminalStreamHandlers } from "./terminalStream";
+import { resumableLogStream, resumableTerminalStream, type LogStreamHandlers, type TerminalStreamHandlers } from "./terminalStream";
 
 const T = "/__vibesquad/terminals";
 const S = "/__vibesquad/workspace-scripts";
@@ -31,40 +31,13 @@ export const vsStopScript = (cwd: string, name: string) => call(`${S}/stop`, { c
 export const vsScriptLogs = (cwd: string, name: string) => call<{ text: string }>(`${S}/logs?cwd=${encodeURIComponent(cwd)}&name=${encodeURIComponent(name)}`).then((r) => r.text);
 export const vsScriptLogsUrl = (cwd: string, name: string) => `${S}/logs?stream=1&cwd=${encodeURIComponent(cwd)}&name=${encodeURIComponent(name)}`;
 
-/** Reads a server-sent-event stream (output arrives as `{d}`, an `exit` event ends it). Returns a function that stops it. */
-export function vsStream(url: string, onData: (d: string) => void, onExit?: (code: number | null, reason?: string) => void, onLost?: () => void): () => void {
-  const ctl = new AbortController();
-  void (async () => {
-    let sawExit = false;
-    try {
-      const res = await fetch(url, { signal: ctl.signal, headers: STREAM_ACCEPT }); // streams over the relay too (idea-2375)
-      if (!res.ok || !res.body) return;
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buf = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += value;
-        let i: number;
-        while ((i = buf.indexOf("\n\n")) >= 0) {
-          const block = buf.slice(0, i);
-          buf = buf.slice(i + 2);
-          const event = /^event: (.*)$/m.exec(block)?.[1];
-          const data = /^data: (.*)$/m.exec(block)?.[1];
-          if (!data) continue;
-          const parsed = JSON.parse(data) as { d?: string; code?: number | null; reason?: string };
-          if (event === "exit") { sawExit = true; onExit?.(parsed.code ?? null, parsed.reason); }
-          else if (typeof parsed.d === "string") onData(parsed.d);
-        }
-      }
-    } catch {
-      /* aborted or the server went away */
-    }
-    // The stream ended with no exit event and we didn't close it: the server went away (a restart kills its terminals).
-    if (!sawExit && !ctl.signal.aborted) onLost?.();
-  })();
-  return () => ctl.abort();
-}
+/**
+ * Reads a server-sent-event log stream (output arrives as `{d}`, an `exit` event ends it) and recovers like a terminal
+ * pane (idea-2384): a refused subscribe (over the relay, a ninth live stream on one session gets 403), a 5xx or a dropped
+ * stream retries with capped backoff; a 404 or LOG_STREAM_MAX_FAILURES refusals in a row stop it (onStopped). The
+ * script-logs route replays the whole log on every subscribe, so onOpen means "replace what you show". Returns a stop function.
+ */
+export const vsStream = (url: string, h: LogStreamHandlers): (() => void) => resumableLogStream(url, h);
 
 export const vsTerminalStreamUrl = (id: string) => `${T}/${id}/stream`;
 /** A terminal's output stream that re-subscribes after a drop (src/terminalStream.ts). Returns a stop function. */
