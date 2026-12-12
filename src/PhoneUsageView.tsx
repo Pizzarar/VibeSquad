@@ -28,7 +28,7 @@ export function PhoneUsageView() {
   return (
     <div className="phone-usage-view" data-testid="phone-usage-view" role="dialog" aria-modal="true" aria-label="Usage">
       <header className="phone-usage-bar">
-        <button ref={backRef} type="button" className="btn ghost phone-usage-back" data-testid="phone-usage-back" onClick={closePhoneUsage}>← Back</button>
+        <button ref={backRef} type="button" className="btn ghost phone-usage-back" data-testid="phone-usage-back" onClick={closePhoneUsage} aria-label="Close usage">✕ Close</button>
         <span className="phone-usage-title">Usage</span>
       </header>
       {/* the fixed overlay covers the app-level banner: show the alerts here too (already on Usage, so no Open button) */}

@@ -234,6 +234,9 @@ test("usa-82 e2e (phone): tabs push entries Back steps through, then out; closin
     assert.equal(await page.locator('[data-testid="usage-tabs"]').count(), 0, "close leaves Usage");
     assert.equal(await page.evaluate(() => location.search), home.url, "URL is the pre-Usage URL (no ?usage= / ?usageTab=)");
     assert.equal(await page.evaluate(() => history.state?.usage ?? null), null, "current entry is the pre-Usage one");
+    await page.goBack();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('[data-testid="usage-tabs"]').count(), 0, "Back after closing does not reopen Usage");
   } finally { await context.close(); }
 });
 
@@ -256,3 +259,31 @@ test("usa-82 e2e (phone): limit cards come before the Perfection bar; tab bar is
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "page itself never scrolls sideways");
   } finally { await context.close(); }
 });
+
+// usa-82 r2 (UX M1): the sticky bar makes "scroll, then switch tab" the normal path; the new tab must open at its top under the bar.
+for (const phone of [false, true]) {
+  test(`usa-82 e2e (${phone ? "phone" : "desktop"}): switching tabs from a scrolled position opens the new tab at its top under the bar`, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const { context, page } = await newPage({ phone });
+    try {
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+      else await openDesktopUsage(page);
+      await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 15000 });
+      await page.locator('[data-testid="usage-tab-lanes"]').click();
+      const sc = () => page.evaluate(() => { let e = document.querySelector('[data-testid="usage-tabs"]').parentElement; while (e && !/(auto|scroll)/.test(getComputedStyle(e).overflowY)) e = e.parentElement; e.dataset.usaSc = "1"; return e.scrollHeight - e.clientHeight; });
+      const room = await sc(); // the fixture is short on desktop: scroll to the very bottom
+      assert.ok(room > 150, `Lanes is scrollable (${room})`);
+      await page.evaluate(() => { const e = document.querySelector("[data-usa-sc]"); e.scrollTop = 1e6; });
+      assert.ok(await page.evaluate(() => document.querySelector("[data-usa-sc]").scrollTop) >= 150, "scrolled down");
+      await page.locator('[data-testid="usage-tab-cost"]').click();
+      await page.waitForTimeout(200);
+      const m = await page.evaluate(() => {
+        const bar = document.querySelector('[data-testid="usage-tabs"]').getBoundingClientRect();
+        const panel = document.querySelector(".usage-tabpanel").getBoundingClientRect();
+        return { barBottom: bar.bottom, panelTop: panel.top, scrollTop: document.querySelector("[data-usa-sc]").scrollTop };
+      });
+      assert.ok(m.panelTop >= m.barBottom - 1, `panel top ${m.panelTop} sits at or below the bar bottom ${m.barBottom}`);
+      assert.ok(m.panelTop - m.barBottom < 40, `panel starts right under the bar, not far below (${m.panelTop - m.barBottom})`);
+    } finally { await context.close(); }
+  });
+}

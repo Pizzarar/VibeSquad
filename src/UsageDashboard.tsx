@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { takePendingUsageScroll, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
@@ -414,6 +414,22 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     try { navigateUsageTab(usageTabUrl(location, next)); } catch { /* no history */ }
   };
   const tabsRef = useRef<HTMLDivElement>(null);
+  // usa-82 r2: the sticky bar means "scroll, then switch tab" is the normal path; a new tab must open at its top, right under the stuck bar.
+  const shownTab = useRef(tab);
+  useLayoutEffect(() => {
+    if (shownTab.current === tab) return; // first paint / restore: leave the scroll alone
+    shownTab.current = tab;
+    const bar = tabsRef.current;
+    const panel = bar?.parentElement?.querySelector<HTMLElement>(".usage-tabpanel");
+    let sc: HTMLElement | null = bar?.parentElement ?? null;
+    while (sc && !/(auto|scroll)/.test(getComputedStyle(sc).overflowY)) sc = sc.parentElement;
+    if (!bar || !panel || !sc) return;
+    const cs = getComputedStyle(sc);
+    const stuckBottom = (parseFloat(cs.paddingTop) || 0) + (parseFloat(getComputedStyle(bar).top) || 0) + bar.offsetHeight; // bar bottom inside the scrollport when stuck
+    const panelTop = panel.getBoundingClientRect().top - sc.getBoundingClientRect().top - sc.clientTop + sc.scrollTop; // content coordinate
+    const want = Math.max(0, panelTop - stuckBottom);
+    if (sc.scrollTop > want) sc.scrollTo({ top: want, behavior: "auto" }); // instant: reduced-motion safe, and the content swapped anyway
+  }, [tab]);
   const [tabsEnd, setTabsEnd] = useState(true);
   const measureTabs = useCallback(() => {
     const el = tabsRef.current;
