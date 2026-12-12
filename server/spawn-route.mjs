@@ -32,7 +32,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { crossLineBlocker, crossLineVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, splitDisabledWaits } from "./review-writer.mjs";
+import { crossLineBlocker, crossLineVerdict, reviewFamilyOf, routeFamiliesOf, splitDisabledWaits } from "./review-writer.mjs";
 import { reviewRuleFor } from "./review-rule.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
@@ -200,11 +200,13 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   // U4: that is review-rule.mjs reviewRuleFor, the ONE rule for every writer family (no per-family case). Array entries are
   // read like a label token (reviewFamilyOf: a family, alias, provider or model id; B1: an old `opencode` writer reads as
   // deepseek); an entry that names no known family ("", "mistral") fails closed: the review waits, pinned or not.
+  // A string ("claude+gemini") is split and read token by token the same way: parseWriterFamilies would drop an unknown
+  // token silently (fail open), so it is not used here.
   const writerTokens = !isReviewRole(found0.key)
     ? []
-    : Array.isArray(writerFamilies)
-      ? writerFamilies.map((f) => reviewFamilyOf(f) || String(f ?? "").trim())
-      : parseWriterFamilies(writerFamilies);
+    : (Array.isArray(writerFamilies) ? writerFamilies : String(writerFamilies ?? "").split(/[+,\s]+/).filter(Boolean)).map(
+        (f) => reviewFamilyOf(f) || String(f ?? "").trim(),
+      );
   const order0 = found0.role.providers ?? [];
   const rule = reviewRuleFor(writerTokens, { chain: order0, routeOf: routeProviderFamily });
   if (rule.reason === "writer-family-unknown") {

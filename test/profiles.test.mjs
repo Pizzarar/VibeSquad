@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -541,7 +542,8 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
   const jsSlice = stripTypeScriptTypes(tsRaw.slice(startIdx, endIdx))
     .replace(/^export\s+/gm, "");
   // src/profiles.ts imports GEMINI_TOP_MODEL / GEMINI_CHEAP_MODEL from server/model-ids.mjs: pass the same value into the evaluated slice.
-  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL);
+  // U4: it also imports the Review rule renderers from server/review-rule.mjs.
+  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", "renderReviewRule", "reviewLineFor", "reviewerDutyText", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, renderReviewRule, reviewLineFor, reviewerDutyText);
 
   assert.equal(evaluated.DEFAULT_PROFILES.length, DEFAULT_PACK_PROFILES.length);
   assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);

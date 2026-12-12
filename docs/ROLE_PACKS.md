@@ -22,13 +22,17 @@ Lead rules never reach workers or brainstorms; brainstorm rules never reach othe
 
 The `before("agent.create")` request carries no labels, so the plugin uses env `VS_ROLE` if set, else the title convention: `★ LEAD …` → lead, `BRAINSTORM …` → brainstorm, `(old) …` → none, anything else → worker. `agent.created` then fills in missing `team`/`lane`/`role` labels (from the parent, else `teams.json` path rules).
 
-## Antigravity (Gemini)
+## antigravity-cli
 
 `antigravity-cli*` providers ignore `systemPrompt`, so after creation the plugin steers the same prefix in as a first message. When leads spawn via `create_agent` on the Paseo MCP, they pass `provider`/`model`/`mode` plus the `profile` label and omit `features` — the plugin adds the required provider feature defaults (overriding any inherited `agy`, which stalls silently, A1) and `modeId: accept-edits`.
 
 ### Worker report routing (A11)
 
 A worker's final message is its report. The worker pack says: "Your final message IS the report: the server forwards it to your lead when your turn ends, so do not spend a turn on `vs send`/`report` to the lead afterwards. Never call built-in SendMessage or ListAgents; mid-task use `send` (VS MCP or `vs send`)." Workers never address a lead directly; the digest routes by `team`/`lane` labels to the current lead, and its [done] wake (or a watch set's completion ping) carries the worker's final message, host paths redacted, once (idea-352). `src/antigravity.ts` exports `WORKER_REPORT_ROUTING_GUARD` and `detectMisroutedReport` (surfaced as `a11MisroutedReport` on `AntigravityAudit`) to flag turns that used Claude Code's built-in `SendMessage` or `ListAgents` instead.
+
+## Review rule text
+
+The Review rule in profile notes is generated, not hand-written: `server/review-rule.mjs` holds the one family-cross rule the server routes Review by (`reviewRuleFor`: the Review chain minus every writer family, a same-family review only once every other family is capped, an unknown writer waits) and renders its text for every family from the registry (`renderReviewRule` for the lead note, `reviewLineFor` for worker profiles, `reviewerDutyText` for the Review profiles, `planningDocsReviewText` for coordinator notes). Change the rule or the registry, never the text; then append the changed default notes' hashes to `server/profile-note-history.json` and regenerate the notes in `docs/profiles/vibesquad-profiles-pack.json`.
 
 ## Measuring
 
