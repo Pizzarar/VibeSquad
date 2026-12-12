@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
-  buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
+  buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
   loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
@@ -1437,6 +1437,36 @@ test('usa-10: readMergedUnits parses --first-parent --numstat into locAdded/locD
   assert.equal(u.locAdded, 13);
   assert.equal(u.locDeleted, 2);
   assert.equal(u.filesChanged, 2);
+});
+
+test('usa-94: ledger day rows carry byPool (Go vs DeepSeek API vs claude) and byProvider is unchanged; old rows without byPool read', () => {
+  const row = (provider, model, o = {}) => ({ day: '2026-11-09', provider, model, turns: 2, costUsd: 1, inputTokens: 100, outputTokens: 10, ...o });
+  const snap = buildLedgerSnapshot([], [
+    row('opencode', 'deepseek/deepseek-v4-pro'),
+    row('opencode', 'opencode-go/deepseek-v4-pro', { costUsd: 0, inputTokens: 300, outputTokens: 30 }),
+    row('opencode', 'opencode-go/glm-5', { costUsd: 0, inputTokens: 50, outputTokens: 5 }),
+    row('claude', 'claude-opus-5-5', { costUsd: 4 }),
+  ]);
+  const day = snap.find((r) => r.kind === 'day');
+  assert.deepEqual(Object.keys(day.byProvider).sort(), ['claude', 'opencode']);
+  assert.equal(day.byProvider.opencode.totalTokens, 110 + 330 + 55, 'all opencode runs still fold into byProvider.opencode');
+  assert.equal(day.byPool.opencode.totalTokens, 110, 'direct DeepSeek API key = opencode');
+  assert.equal(day.byPool.opencode.runs, 1);
+  assert.equal(day.byPool['opencode-go'].totalTokens, 330 + 55, 'Go pool split out');
+  assert.equal(day.byPool['opencode-go'].runs, 2);
+  assert.equal(day.byPool['opencode-go'].costUsd, 0);
+  assert.equal(day.byPool.claude.costUsd, 4);
+  // an old day row (no byPool) syncs, reads, and folds without error
+  const home = tmp();
+  fs.mkdirSync(path.join(home, 'runner'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'runner', 'usage-ledger.jsonl'), JSON.stringify({ kind: 'day', day: '2026-10-01', costUsd: 1, inputTokens: 10, outputTokens: 1, turns: 3, byProvider: { claude: { turns: 3, costUsd: 1, totalTokens: 11 } } }) + '\n');
+  const old = readUsageLedger(home);
+  assert.equal(old.length, 1);
+  assert.equal(old[0].byPool, undefined);
+  assert.equal(syncUsageLedger(home, snap, () => Date.UTC(2026, 10, 10, 12)), 1, 'new day appended; old row untouched');
+  const after = readUsageLedger(home);
+  assert.equal(after[0].byPool, undefined, 'past row not rewritten');
+  assert.ok(after[1].byPool['opencode-go']);
 });
 
 test('usa-10: usage-ledger write/read/fold, idempotent sync, no double count, forbidden-home guard', () => {

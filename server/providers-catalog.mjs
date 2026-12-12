@@ -3287,7 +3287,7 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
 }
 
 /** Build the ledger snapshot: one "unit" record per merged unit and one "day" record per day (aggregated from rows). */
-function buildLedgerSnapshot(merged, rows) {
+export function buildLedgerSnapshot(merged, rows) {
   const units = merged.map((u) => ({
     kind: "unit",
     unit: u.unit ?? null,
@@ -3331,7 +3331,7 @@ function buildLedgerSnapshot(merged, rows) {
   const byDay = new Map();
   for (const r of rows) {
     if (!r.day) continue;
-    const g = getOrSet(byDay, r.day, () => ({ day: r.day, costUsd: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0, byProvider: {} }));
+    const g = getOrSet(byDay, r.day, () => ({ day: r.day, costUsd: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0, byProvider: {}, byPool: {} }));
     g.costUsd += r.costUsd;
     g.inputTokens += r.inputTokens;
     g.outputTokens += r.outputTokens;
@@ -3344,6 +3344,13 @@ function buildLedgerSnapshot(merged, rows) {
     p.turns += r.turns;
     p.costUsd += r.costUsd;
     p.totalTokens += r.inputTokens + r.outputTokens;
+    // usa-94: pool split (G1 poolOfRun, else the runner id) so Go vs DeepSeek API vs qwen/llama survive agent-log pruning; additive, byProvider unchanged
+    const poolKey = poolOfRun(normalizeProviderFamily(r.provider), String(r.model ?? "").trim().toLowerCase()) || r.provider;
+    const pl = g.byPool[poolKey] ?? (g.byPool[poolKey] = { turns: 0, costUsd: 0, totalTokens: 0, runs: 0 });
+    pl.turns += r.turns;
+    pl.costUsd += r.costUsd;
+    pl.totalTokens += r.inputTokens + r.outputTokens;
+    pl.runs += 1;
   }
   const unitsByDay = new Map();
   const locByDay = new Map();
@@ -3367,6 +3374,7 @@ function buildLedgerSnapshot(merged, rows) {
     unitsMerged: unitsByDay.get(g.day) ?? 0,
     locChanged: locByDay.get(g.day) ?? 0,
     byProvider: g.byProvider,
+    byPool: g.byPool,
   }));
   return [...units, ...days];
 }
