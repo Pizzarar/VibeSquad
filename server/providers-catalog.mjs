@@ -14,7 +14,10 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, customProviders } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, customProviders } from "./provider-registry.mjs";
+import { capKin, isProviderDisabled, normalizeProviderFamily } from "./provider-failover.mjs";
+import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
+import { routeWhy } from "./spawn-reason.mjs";
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // runner.mjs is import-safe here: it (and its deps — adapters, log, limits) only declare factories/constants, no
 // import-time side effects, and none of them import back into this module (no cycle). turnCapsFromEnv is a pure env read.
@@ -54,7 +57,8 @@ const canon = (p) => PROVIDER_ALIASES[p] ?? p;
 const probeCache = new Map(); // provider -> { at, value }
 let probeRuns = 0;
 export const probeStats = () => ({ runs: probeRuns });
-export const clearProbeCache = () => probeCache.clear();
+const probeSeen = new Map(); // usa-80: provider -> last settled probe result (sync read for the usage provider rows; never probes)
+export const clearProbeCache = () => { probeCache.clear(); probeSeen.clear(); };
 
 function runVersion(file, args, execImpl) {
   return new Promise((resolve) => {
@@ -114,6 +118,7 @@ export function probeProviders({ refresh = false, now = Date.now(), execImpl = e
       if (!refresh && hit && now - hit.at < PROBE_TTL_MS) return hit.value;
       const value = probeOne(p, { execImpl, resolveImpl });
       probeCache.set(p, { at: now, value });
+      value.then((v) => { if (probeCache.get(p)?.value === value) probeSeen.set(p, v); }, () => {});
       return value;
     }),
   );
@@ -757,6 +762,15 @@ function foldIdentity(st, m) {
   // usa-65: quota family on vs.route (`family=<f>`); empty/absent leaves st.family unset, odd values kept verbatim.
   const routeFamily = parseRouteFamily(rawRoute);
   if (routeFamily) st.family = routeFamily;
+  // usa-80: the spawn reason + role on vs.route (`why=failover|soft|all-capped`, `role=<key>`) feed the provider rows' failover counts. No new event.
+  if (rawRoute !== undefined) {
+    const why = routeWhy(rawRoute);
+    if (why) st.routeWhy = why;
+    const rr = /(?:^|\s)role=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1];
+    if (rr && rr !== "-") st.routeRole = rr.toLowerCase();
+    const rt = /(?:^|\s)tier=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1];
+    if (rt && rt !== "-") st.routeTier = rt.toLowerCase();
+  }
   // usa-66: arm pick labels (exp6-arm.mjs vs.arm / vs.arm-reason) carried onto merged unit rows.
   const rawArm = typeof m.labels?.[ARM_LABEL] === "string" ? m.labels[ARM_LABEL].trim() : "";
   if (rawArm) st.arm = rawArm;
@@ -1721,6 +1735,9 @@ function agentV2(st, agentId, archived = false) {
     family: st.family ?? null,
     arm: st.arm ?? null,
     armReason: st.armReason ?? null,
+    routeWhy: st.routeWhy ?? "",
+    routeRole: st.routeRole ?? "",
+    routeTier: st.routeTier ?? "",
     wfLabel: st.wfLabel ?? null,
     respawnOf: !!st.respawnOf,
     jobKind: classifyJobKind(st),
@@ -4136,6 +4153,144 @@ export const usageTestHooks = {
   foldEvent,
 };
 
+// ---------------------------------------------------------------- usa-80: getUsage().providers[]
+const PROVIDER_ROW_LIVE_MS = 24 * 3600_000; // a not-ended run counts as live only if its log moved in the last day (a crashed run never writes `exited`)
+const PROVIDER_ROW_WINDOW_DAYS = 7;
+const FAILOVER_WHYS = new Set(["failover", "soft", "all-capped"]);
+const round4 = (n) => Math.round(n * 1e4) / 1e4;
+
+/** Registry provider id for a run's / limit row's provider string (agy-claude pool rows read as their runner, antigravity-cli). */
+function providerRowId(raw, ids) {
+  const head = String(raw ?? "").trim().toLowerCase().split("/")[0];
+  const fam = normalizeProviderFamily(head);
+  if (ids.has(fam)) return fam;
+  if (ids.has(head)) return head;
+  return capKin(fam).find((k) => ids.has(k)) ?? null; // deepseek credits / caps join the opencode row (capKin)
+}
+
+/** Reviewer family word ("gemini-review", "claude-review", "dsp-review", "codex-review") -> provider id. */
+function reviewerFamilyProvider(reviewerFamily, ids) {
+  const fam = String(reviewerFamily ?? "").replace(/-review$/, "");
+  if (!fam || fam === "no") return null;
+  const direct = { gemini: "antigravity-cli", dsp: "opencode" }[fam];
+  if (direct && ids.has(direct)) return direct;
+  return providerRowId(fam, ids);
+}
+
+/** A role key's default provider (its chain's first hop). Route labels carry no from-provider, so failover "out" is derived from it. */
+const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
+
+/**
+ * One row per registry provider (PROVIDER_IDS + customProviders()). Built from the passes getUsage already ran (agents, rows,
+ * providerFamilies, merged, readyTime) plus the small limits/credits/caps reads, so it adds no log scan.
+ * Row: { id, label, family, custom, status: ok|capped|off|stale|not installed, statusDetail, limits[], credits[],
+ *   agents: { live, byRole }, spendTodayUsd, spend7dUsd, spendUsd, units, costPerUnit, firstTryPassRate,
+ *   reviews: { given, received }, failovers: { in, out, allCapped, windowDays }, readyTime }.
+ * Spend / units follow the (squad-filtered, since/until-windowed) rollup; limits, credits and status are global.
+ * Failovers count runs created in the last 7 days whose vs.route says why=failover|soft (in = landed here, out = the role's
+ * default provider was skipped) or all-capped (ran here though capped).
+ */
+function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until }) {
+  const customs = customProviders();
+  const defs = [
+    ...PROVIDER_IDS.map((id) => ({ id, label: REGISTRY_PROVIDERS[id].label || id, family: REGISTRY_PROVIDERS[id].family ?? id, custom: false })),
+    ...[...customs.values()].map((c) => ({ id: c.id, label: c.label || c.id, family: c.family ?? c.id, custom: true })),
+  ];
+  const ids = new Set(defs.map((d) => d.id));
+  const today = dayOf(now);
+  const weekAgo = dayOf(now - (PROVIDER_ROW_WINDOW_DAYS - 1) * 86400_000);
+  const failSince = now - PROVIDER_ROW_WINDOW_DAYS * 86400_000;
+  const profilesPath = join(home, "profiles.json");
+  const caps = readLiveCreditCaps({ home, now });
+  const cappedIds = new Map();
+  for (const [k, v] of Object.entries(caps)) { const id = providerRowId(k, ids); if (id) cappedIds.set(id, v); }
+  const by = new Map(defs.map((d) => [d.id, {
+    ...d, limits: [], credits: [], live: 0, byRole: {}, today: 0, week: 0, total: 0, units: 0, implCost: 0, costUnits: 0, ftPass: 0, ftKnown: 0,
+    given: 0, received: 0, fin: 0, fout: 0, allCapped: 0,
+  }]));
+  const at = (raw) => by.get(providerRowId(raw, ids));
+  for (const l of limits) { const r = at(l.provider); if (r) r.limits.push({ provider: l.provider, pool: String(l.provider).includes("/") ? String(l.provider).split("/").slice(1).join("/") : undefined, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, burnPctPerHour: l.burnPctPerHour, etaToCap: l.etaToCap, checkedAt: l.checkedAt }); }
+  for (const c of credits) { const r = at(c.provider); if (r) r.credits.push(c); }
+  for (const w of rows) {
+    const r = at(w.provider);
+    if (!r) continue;
+    r.total += w.costUsd;
+    if (w.day === today) r.today += w.costUsd;
+    if (w.day >= weekAgo && w.day <= today) r.week += w.costUsd;
+  }
+  const agentById = new Map();
+  for (const a of agents) {
+    agentById.set(a.agentId, a);
+    const r = at(a.provider);
+    if (!r) continue;
+    if (!a.ended && a.lastTs !== null && now - a.lastTs < PROVIDER_ROW_LIVE_MS) { r.live += 1; r.byRole[a.role] = (r.byRole[a.role] ?? 0) + 1; }
+    if (FAILOVER_WHYS.has(a.routeWhy) && a.createdAt !== null && a.createdAt >= failSince) {
+      if (a.routeWhy === "all-capped") r.allCapped += 1;
+      else {
+        r.fin += 1;
+        // which provider was skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner); a tier-forced run
+        // follows that tier's chain; else the role's default chain head.
+        const from = a.family === "claude" ? "antigravity-cli" : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole));
+        const out = from && from !== r.id ? by.get(from) : null;
+        if (out) out.fout += 1;
+      }
+    }
+  }
+  for (const [prov, fams] of providerFamilies) {
+    const r = at(prov);
+    if (!r) continue;
+    for (const f of fams) { r.units += f.units; r.implCost += f.implementerCostUsd; r.costUnits += f.costUnits ?? 0; r.ftPass += f.firstTryPassCount; r.ftKnown += f.firstTryKnown; }
+  }
+  for (const u of merged) {
+    if (since || until) {
+      const d = typeof u.mergedAt === "string" && u.mergedAt.length >= 10 ? u.mergedAt.slice(0, 10) : null;
+      if (!d || (since && d < since) || (until && d > until)) continue;
+    }
+    if (!u.reviewerFamily || u.reviewerFamily === "no-review") continue;
+    const rev = u.reviewerAgentId ? agentById.get(u.reviewerAgentId) : null;
+    const given = (rev ? at(rev.provider) : null) ?? by.get(reviewerFamilyProvider(u.reviewerFamily, ids));
+    if (given) given.given += 1;
+    const recv = u.implementerProvider ? at(u.implementerProvider) : null;
+    if (recv) recv.received += 1;
+  }
+  const readyOf = (id) => (readyTime?.byProvider ?? []).find((g) => providerRowId(g.provider, ids) === id) ?? null;
+  return defs.map(({ id }) => {
+    const r = by.get(id);
+    let status = "ok", statusDetail = "";
+    // pool rows (antigravity-cli/claude-gpt) belong to the agy-claude family: shown on the row, never counted toward its status
+    const own = r.limits.filter((l) => !l.pool);
+    const stale = own.length > 0 && own.every((l) => {
+      const c = Date.parse(l.checkedAt);
+      const reset = Date.parse(l.resetsAt);
+      const winMs = QUOTA_WINDOW_MS[l.window] ?? 0;
+      const held = Number.isFinite(reset) && reset > now && winMs > QUOTA_READING_MAX_AGE_MS && reset - now <= winMs; // limits-read.mjs: a long window with resetsAt ahead stays valid
+      return Number.isFinite(c) && now - c > (held ? winMs : QUOTA_READING_MAX_AGE_MS);
+    });
+    const full = own.find((l) => l.usedPct >= 100);
+    if (isProviderDisabled(id, { profilesPath })) { status = "off"; statusDetail = "disabled in profiles.json"; }
+    else if (probed.get(id)?.available === false) { status = "not installed"; statusDetail = probed.get(id).error ?? ""; }
+    else if (cappedIds.has(id)) { status = "capped"; const v = cappedIds.get(id); statusDetail = String((v && typeof v === "object" ? v.reason : v) ?? "capped"); }
+    else if (full) { status = "capped"; statusDetail = `${full.window} window at ${full.usedPct}%`; }
+    else if (stale) { status = "stale"; statusDetail = "no limit reading in the last 5h"; }
+    const rt = readyOf(id);
+    return {
+      id, label: r.label, family: r.family, custom: r.custom, status, statusDetail,
+      limits: r.limits, credits: r.credits,
+      agents: { live: r.live, byRole: r.byRole },
+      spendTodayUsd: round4(r.today), spend7dUsd: round4(r.week), spendUsd: round4(r.total),
+      units: Math.round(r.units * 1e6) / 1e6,
+      costPerUnit: r.costUnits ? round4(r.implCost / r.costUnits) : null,
+      firstTryPassRate: r.ftKnown ? Math.round((r.ftPass / r.ftKnown) * 1000) / 1000 : null,
+      reviews: { given: r.given, received: r.received },
+      failovers: { in: r.fin, out: r.fout, allCapped: r.allCapped, windowDays: PROVIDER_ROW_WINDOW_DAYS },
+      readyTime: rt ? { count: rt.count, medianFirstResponseExclQueueMs: rt.medianFirstResponseExclQueueMs, p90FirstResponseExclQueueMs: rt.p90FirstResponseExclQueueMs, medianQueuedMs: rt.medianQueuedMs } : null,
+    };
+  });
+}
+
+/** Test seam (test/usage-provider-rows.test.mjs). */
+export const providerOverviewTestHooks = { buildProviderOverview };
+
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
 function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now = Date.now, warmed, noSyncGit = false } = {}) {
   const homeDir = home || vibesquadHome();
@@ -4622,6 +4777,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       turns: f.turns,
       costUsd: f.costUsd,
       implementerCostUsd: f.implementerCostUsd,
+      costUnits: f.costUnits,
       costPerUnit: f.costUnits ? f.implementerCostUsd / f.costUnits : null,
       firstTryPassCount: f.firstTryPassCount,
       firstTryKnown: f.firstTryKnown,
@@ -4662,8 +4818,10 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now: now() }) : {};
   const creditRows = rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c));
   const creditThresholdUsd = loadRunnerSettings(home).creditGuard.thresholdUsd;
+  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until });
   const result = {
     squad, squads, autonomy,
+    providers,
     planScores: buildPlanScores(entries, { now: now(), squad, roleByAgent: new Map(allAgentSquads.map((a) => [a.agentId, a.st.role])) }),
     note: "Cost is summed from turn_done.costUsd; token counts come from adapter usage events and are 0 for logs that have none.",
     files: seen.size,
@@ -4785,6 +4943,15 @@ export function usageToMarkdown(u) {
       lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
       for (const r of au.bySquad) lines.push(`| ${r.squad} | ${formatMergedCount(r)} | ${r.turns} | $${round2(r.costUsd)} | ${r.firstTryPassRate ?? "-"} | ${r.avgReviewRounds ?? "-"} | ${r.costPerUnit === null ? "-" : `$${round2(r.costPerUnit)}`} | ${r.ownerTouches} | ${r.unitsPerOwnerTouch ?? "-"} | ${r.longestUnassistedStreak} | ${r.stalls} | ${r.medianUnblockMs ?? "-"} |`);
     }
+  }
+  const pv = u.providers ?? [];
+  if (pv.length) {
+    const usd = (n) => `$${round2(n)}`;
+    lines.push("");
+    lines.push("## Providers");
+    lines.push("| provider | status | live | spend today | spend 7d | $/unit | 1st-pass | reviews given/received | failovers in/out | limits |");
+    lines.push("|---|---|---|---|---|---|---|---|---|---|");
+    for (const p of pv) lines.push(`| ${p.label} (${p.id}) | ${p.status} | ${p.agents.live} | ${usd(p.spendTodayUsd)} | ${usd(p.spend7dUsd)} | ${p.costPerUnit === null ? "-" : usd(p.costPerUnit)} | ${p.firstTryPassRate ?? "-"} | ${p.reviews.given}/${p.reviews.received} | ${p.failovers.in}/${p.failovers.out} | ${p.limits.length ? p.limits.map((l) => `${l.pool ? `${l.pool} ` : ""}${l.window} ${l.usedPct}%`).join(", ") : "-"} |`);
   }
   const rt = u.readyTime;
   if (rt?.overall?.count) {
