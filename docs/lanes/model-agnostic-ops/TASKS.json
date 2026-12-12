@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-11T22:08:27.599Z",
+  "updatedAt": "2026-12-12T03:48:51.765Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -136,6 +136,22 @@
       "status": "done",
       "branch": "mod-drain-hint",
       "commit": "de876437"
+    },
+    {
+      "id": "codex-acp-live-fix",
+      "goal": "Live codex proof rn-f84d45a038ad failed: codex-acp defaulted to gpt-5.5 -> 400 model_not_found (not in ChatGPT catalog). Fix: launch @agentclientprotocol/codex-acp (zed pkg 0.16.0 deprecated, bundles codex 0.137.0 which can't parse effort 'max'); pin a model from the session models list (gpt-5.4 / gpt-5.3-codex) via set_config_option; acp.mjs surface codex-acp stderr error instead of 'Internal error'; owner may need 'codex login' (401 token_expired). Diagnosis rn-35bd99384b2d",
+      "files": [],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "codex-resume-active-writer",
+      "goal": "Codex session/resume failed \"thread ... already has an active writer\" in the harness live run (rn-e8ca5c42669c); adapter fell back to a new session. Retest via a real VS-spawned codex agent after the first process exits; fix resume if it still fails",
+      "files": [
+        "runner/adapters/acp.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
     }
   ]
 }
