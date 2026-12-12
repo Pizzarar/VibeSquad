@@ -252,3 +252,41 @@ test('fixOfferBucket counts lean-asks into the total with a kind tag', () => {
   assert.equal(r.leanAsks, 1);
   assert.equal(r.examples[0].kind, 'lean-ask');
 });
+
+// ---- bucket 5 dedupe (per-b5-dedupe): repeats collapse per (lane, agent, question, UTC day); low-day flag ----
+import { lowDays } from '../scripts/audit-owner-stamps.mjs';
+const D1 = Date.UTC(2026, 11, 11, 10), D2 = Date.UTC(2026, 11, 12, 10);
+const ASK = (n) => `Status: ${n} units merged, build ${n}abcdef12 is live and the inbox is empty.\n\nStill open: should I queue an investigation into why the counts jump around (${n}, 249, 6)?`;
+const writeAgent = (dir, name, lane, outs) => fs.writeFileSync(path.join(dir, `${name}.jsonl`), [
+  JSON.stringify({ type: 'created', ts: 1, meta: { lane, role: 'lead' } }),
+  ...outs.map(([ts, text]) => JSON.stringify({ type: 'output', ts, text })),
+].join('\n'));
+test('fixOfferBucket collapses a repeated ask once per agent per UTC day, keeps raw visible', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-')); dirs.push(dir);
+  writeAgent(dir, 'rn-loop', 'usage', [[D1, ASK(23)], [D1 + 1000, ASK(49)], [D2, ASK(6)]]);
+  writeAgent(dir, 'rn-other', 'usage', [[D1, ASK(7)]]);
+  const r = fixOfferBucket(dir);
+  assert.equal(r.raw, 4);
+  assert.equal(r.total, 3); // rn-loop day1 =1, rn-loop day2 =1 (next day counts again), rn-other day1 =1 (separate agent)
+  assert.equal(r.collapsed, 1);
+  assert.deepEqual(r.topRepeater, { agent: 'rn-loop', n: 3 });
+  assert.equal(r.outputs, 4);
+  assert.equal(r.byLane.usage, 3);
+});
+test('fixOfferBucket keeps different questions from one agent separate', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dq-')); dirs.push(dir);
+  writeAgent(dir, 'rn-x', 'ui', [[D1, FIX_OFFERS[7]], [D1 + 1, FIX_OFFERS[9]]]);
+  const r = fixOfferBucket(dir);
+  assert.equal(r.total, 2);
+  assert.equal(r.collapsed, 0);
+});
+test('lowDays flags a logging-gap day under 25% of median, not a flat window', () => {
+  assert.deepEqual(lowDays({ '12-06': 7000, '12-07': 143, '12-08': 4, '12-09': 7100, '12-10': 7343, '12-11': 7245 }), ['12-07', '12-08']);
+  assert.deepEqual(lowDays({ '12-09': 7000, '12-10': 7343, '12-11': 7245 }), []);
+  assert.deepEqual(lowDays({ '12-10': 7343, '12-11': 5 }), []); // too few days to judge
+});
+test('fixOfferBucket reports per-day output counts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
+  writeAgent(dir, 'rn-p', 'usage', [[D1, 'ok'], [D1 + 5, 'ok'], [D2, 'ok']]);
+  assert.deepEqual(fixOfferBucket(dir).perDay, { '2026-12-11': 2, '2026-12-12': 1 });
+});
