@@ -2848,15 +2848,15 @@ function attributeReviewerAgent(unit, implementer, index) {
   return revs.slice().sort((x, y) => (y.createdAt ?? 0) - (x.createdAt ?? 0))[0];
 }
 
-/** Reviewer family for a merged unit: the attributed reviewer run's provider -> `${providerFamily}-review`. No reviewer found:
- * "gemini-review" when the unit was reviewed (reviewRounds > 0) or the implementer is known (Review-Gemini is the default loop),
- * else "no-review". */
+/** Reviewer family for a merged unit: the attributed reviewer run's provider -> `${providerFamily}-review`. No reviewer run found:
+ * "unknown-review" when the unit was reviewed (reviewRounds > 0) or the implementer is known (usa-86: no longer assumed Gemini, so a
+ * Gemini-written unit is not counted as Gemini x Gemini self-review), else "no-review". */
 function attributeReviewerFamily(unit, implementer, reviewer) {
   if (reviewer) {
     const fam = providerFamily(reviewer.provider, reviewer.model);
     if (fam) return `${fam}-review`;
   }
-  return (unit.reviewRounds ?? 0) > 0 || implementer ? "gemini-review" : "no-review";
+  return (unit.reviewRounds ?? 0) > 0 || implementer ? "unknown-review" : "no-review";
 }
 
 /** Workflow mode precedence (usa-34): (1) explicit `[wf:<mode>]` tag in the merge subject (pilot tags kept verbatim),
@@ -4227,8 +4227,8 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
     }
   }
   const roleProvider7d = [...rp.values()].map((g) => ({ ...g, costUsd: round4(g.costUsd) })).sort((x, y) => x.role.localeCompare(y.role) || y.runs - x.runs || x.provider.localeCompare(y.provider));
-  // usa-84 r1 M1: totals cover the whole 7d window; the list keeps the newest 200 plain failovers AND the newest 200 soft/all-capped
-  // rows (those are rare and matter most, so a flood of plain failovers must not push them out). Both bounded, 7d only.
+  // usa-84 r1 M1: totals cover the whole 7d window; the list keeps the newest 200 plain failovers, the newest 200 soft, and every
+  // all-capped row (cap 500), each bucket bounded, 7d only.
   const fo7 = fo.filter((f) => f.at >= weekAgo);
   const byWhy = { failover: 0, soft: 0, "all-capped": 0 };
   const moves = new Map();
@@ -4362,7 +4362,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const full = own.find((l) => l.usedPct >= 100);
     if (isProviderDisabled(id, { profilesPath })) { status = "off"; statusDetail = "disabled in profiles.json"; }
     else if (probed.get(id)?.available === false) { status = "not installed"; statusDetail = probed.get(id).error ?? ""; }
-    else if (cappedIds.has(id)) { status = "capped"; const v = cappedIds.get(id); statusDetail = String((v && typeof v === "object" ? v.reason : v) ?? "capped"); }
+    else if (cappedIds.has(id)) { status = "capped"; const v = cappedIds.get(id); statusDetail = String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped"; const cc = r.credits.find((c) => c.capped && Number.isFinite(c.balance)); if (cc) { const bal = Number(cc.balance); statusDetail += ` · ${(String(cc.provider).toLowerCase() === "deepseek" ? "DeepSeek" : cc.provider)} credit ${bal < 0 ? "−" : ""}$${Math.abs(bal).toFixed(2)}`; } }
     else if (full) { status = "capped"; statusDetail = `${full.window} window at ${full.usedPct}%`; }
     else if (stale) { status = "stale"; statusDetail = "no limit reading in the last 5h"; }
     const rt = readyOf(id);
@@ -4548,7 +4548,10 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     const implementer = found;
     const reviewer = attributeReviewerAgent(u, implementer, workerIndex);
     const reviewerFamily = attributeReviewerFamily(u, implementer, reviewer);
-    const workflow = classifyWorkflow(u, implementer, reviewerFamily);
+    // usa-86: the derived workflow-mode name keeps the legacy "-> gemini-review" suffix when no reviewer run was found, so existing
+    // byWorkflow cohort keys (and persisted ledger modes) do not split; only the unit's reviewerFamily field says "unknown-review".
+    const wfReviewerFamily = reviewerFamily === "unknown-review" ? "gemini-review" : reviewerFamily;
+    const workflow = classifyWorkflow(u, implementer, wfReviewerFamily);
     const startMs = implementer?.createdAt ?? u.firstBranchCtMs ?? null;
     const unitCycleMs = startMs !== null && startMs !== undefined && mergedAtMs !== null ? Math.max(0, mergedAtMs - startMs) : null;
     const isFixUnit = (typeof u.unit === "string" && /^(fix|hotfix)-/i.test(u.unit)) || (typeof u.subject === "string" && FIX_UNIT_RE.test(u.subject));
@@ -4574,7 +4577,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       const total = shareRuns.reduce((n, a) => n + (a.costUsd ?? 0), 0);
       implementerShares = shareRuns.map((a) => ({
         agentId: a.agentId, provider: a.provider, profile: a.profile, family: a.family ?? null,
-        model: a.model ? baseModel(a.model) : null, workflowMode: classifyWorkflowMode(u, a, reviewerFamily),
+        model: a.model ? baseModel(a.model) : null, workflowMode: classifyWorkflowMode(u, a, wfReviewerFamily),
         costUsd: a.costUsd ?? 0, inputTokens: a.inputTokens ?? 0, outputTokens: a.outputTokens ?? 0, turns: a.turns ?? 0,
         share: total > 0 ? (a.costUsd ?? 0) / total : 1 / shareRuns.length,
       }));

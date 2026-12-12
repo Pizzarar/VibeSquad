@@ -3360,6 +3360,9 @@ test('usa-29: byWorkflow derives implModel · stakes -> reviewerFamily pairs; [w
   assert.equal(wf['unattributed'].units, 1);
   assert.equal(wf['unattributed'].implementerModel, null);
   assert.equal(u.merged.units.find((x) => x.unit === 'unit-a').reviewerFamily, 'claude-review');
+  // usa-86: no reviewer run found -> "unknown-review" (not an assumed Gemini review); the workflow-mode name keeps its legacy suffix
+  assert.equal(u.merged.units.find((x) => x.unit === 'unit-b').reviewerFamily, 'unknown-review');
+  assert.equal(b.reviewerFamily, 'unknown-review');
 });
 
 test('usa-34: byWorkflow wf label precedence tag > label > derived; invalid/unknown label falls back', () => {
@@ -3608,7 +3611,7 @@ test('usa-29 fix1: ledger persists implementerModel/stakes/reviewerFamily; folde
   assert.equal(wf['sonnet+gemini-review'].implementerModel, null);
   // live unit written to the ledger carries the new fields
   const rec = readUsageLedger(home).find((r) => r.kind === 'unit' && r.unit === 'unit-live');
-  assert.deepEqual([rec.implementerModel, rec.stakes, rec.reviewerFamily], ['claude-sonnet-5-5', 'mechanical', 'gemini-review']);
+  assert.deepEqual([rec.implementerModel, rec.stakes, rec.reviewerFamily], ['claude-sonnet-5-5', 'mechanical', 'unknown-review']);
 });
 
 test('usage review T2: timeoutMs defaults to 180s, normalizes, persists, and plumbs to both reviewers; ms is logged per run', async () => {

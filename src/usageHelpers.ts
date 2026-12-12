@@ -1460,10 +1460,28 @@ export function familyLabel(key: string, providers?: readonly { id: string; labe
   return providers?.find((p) => p.id === k)?.label ?? k;
 }
 /** Failover header: "Showing N of TOTAL (7d) · K all capped" (never presents the list length as the total or as "newest N"). */
-export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined): string {
+export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined, shown: number = listLen): string {
   const total = totals?.total7d ?? listLen;
   const capped = totals?.byWhy?.["all-capped"] ?? 0;
-  return `Showing ${listLen} of ${total} (7d)${capped ? ` · ${capped} all capped` : ""}`;
+  // usa-86 r3 m1: collapsed, say what is on screen ("20 of 418 shown"); the loaded list size follows when it differs
+  const head = shown < listLen ? `${shown} of ${total} shown (7d)${listLen < total ? ` · ${listLen} loaded` : ""}` : `Showing ${listLen} of ${total} (7d)`;
+  return `${head}${capped ? ` · ${capped} all capped` : ""}`;
+}
+/** usa-86 r3 m3: the server keeps each kind (failover / soft / all-capped) as its own capped bucket, so in the merged newest-first
+ * log a kind can simply stop at its oldest kept row. Returns, per such truncated kind, the index of the first row older than that
+ * cut and how many of the kind are not in the list, so the UI can mark the seam. */
+export function failoverSeams(rows: readonly FailoverRow[], totals: FailoverTotals | undefined): { index: number; why: string; missing: number }[] {
+  const out: { index: number; why: string; missing: number }[] = [];
+  for (const why of ["failover", "soft", "all-capped"]) {
+    const total = totals?.byWhy?.[why] ?? 0;
+    const mine = rows.filter((r) => r.why === why);
+    const missing = total - mine.length;
+    if (missing <= 0 || !mine.length) continue;
+    const oldest = Math.min(...mine.map((r) => Date.parse(r.at)));
+    const index = rows.findIndex((r) => Date.parse(r.at) < oldest);
+    if (index > 0) out.push({ index, why, missing });
+  }
+  return out.sort((a, b) => a.index - b.index);
 }
 /** One-line move summary: "Antigravity → Claude 2467 · Claude → Antigravity 5 · ran capped on X 18". */
 export function failoverSummaryText(totals: FailoverTotals | undefined, label: (id: string) => string = (x) => x, max = 4): string {

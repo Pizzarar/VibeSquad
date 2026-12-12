@@ -6723,6 +6723,8 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-fo-row { display: grid; grid-template-columns: 7em minmax(8em, 14em) minmax(0, 1fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: 2px var(--sp-2, 8px); background: none; border: 0; border-bottom: 1px solid var(--line); font-size: 12px; min-width: 0; max-width: 960px; }
 .usage-fo-row[data-why="all-capped"] { background: var(--panel-alt); box-shadow: inset 3px 0 0 var(--pink-t); }
 .usage-fo-summary { overflow-wrap: anywhere; }
+/* usa-86 r3 m3: marks where a kind (failover / soft / all capped) runs out of kept rows in the merged log */
+.usage-fo-seam { list-style: none; padding: 2px var(--sp-2, 8px); border-top: 1px dashed var(--amber-t); border-bottom: 1px solid var(--line); }
 .usage-fo-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .usage-fo-move, .usage-fo-role { overflow-wrap: anywhere; }
 .usage-fo-why { justify-self: start; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -6737,11 +6739,14 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   /* usa-84 r1 m4: phone matrix/grid keep their row labels while scrolled; headers wrap so a 2-column matrix fits */
   .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--well); }
   .usage-routing-table th[scope="col"] { white-space: normal; }
-  /* usa-84 r1 m5: the Providers table wraps (so the stale age is not cut off) */
+  /* usa-84 r1 m5: Providers cells stay on one line, except the limit/why cells, which wrap (so the stale age is not cut off) */
   .usage-prov-table th, .usage-prov-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .usage-prov-table td.usage-prov-limit-cell, .usage-prov-table .usage-prov-why { white-space: normal; overflow-wrap: break-word; min-width: 9em; }
   /* usa-84 r2 m1: corner header sticks with the row labels */
   .usage-routing-table th.usage-routing-corner { position: sticky; left: 0; z-index: 2; background: var(--well); }
+  /* usa-86 r3 m2: Providers name column stays beside the money when the table scrolls sideways */
+  .usage-prov-table .usage-prov-name-cell { position: sticky; left: 0; z-index: 1; background: var(--well); }
+  .usage-prov-table thead .usage-prov-name-cell { z-index: 2; }
 }
 /* usa-84 r1 m6: tab bar edge cue as an overlay gradient, not a mask (a mask let scrolled content show through the fade) */
 @media (max-width: 600px) {

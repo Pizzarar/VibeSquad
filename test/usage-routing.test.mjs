@@ -8,7 +8,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 import {
-  roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSummaryText, familyLabel, stormsRecent, reviewMatrixModel, providerLimitText, providerWhyText, spendSparkline,
+  roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, reviewMatrixModel, providerLimitText, providerWhyText, spendSparkline,
 } from "../src/usageHelpers.ts";
 
 const BASE = JSON.parse(readFileSync(new URL("./fixtures/usage-providers.json", import.meta.url), "utf8"));
@@ -70,6 +70,8 @@ test("usa-84 r1: matrix labels map families, rows and columns share one order (d
 test("usa-84 r1 M1: failover header never presents the list length as the total; summary groups by move", () => {
   const totals = BASE.routing.failoverTotals;
   assert.equal(failoverHeaderText(26, totals), "Showing 26 of 140 (7d) · 8 all capped");
+  assert.equal(failoverHeaderText(26, totals, 20), "20 of 140 shown (7d) · 26 loaded · 8 all capped", "collapsed: says what is visible");
+  assert.equal(failoverHeaderText(26, totals, 26), "Showing 26 of 140 (7d) · 8 all capped", "expanded: unchanged");
   assert.equal(failoverHeaderText(3, { total7d: 3, byWhy: { failover: 3 }, byMove: [] }), "Showing 3 of 3 (7d)");
   assert.equal(failoverHeaderText(5, undefined), "Showing 5 of 5 (7d)", "older server: falls back to the list length, labelled the same way");
   assert.equal(failoverSummaryText(totals, (x) => x), "claude → antigravity-cli 120 · claude → antigravity-cli 12 (soft) · ran on claude (capped) 8");
@@ -180,12 +182,12 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     assert.deepEqual([...times].sort((a, b) => b - a), times, "newest first");
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), BASE.routing.failovers.length);
+    assert.ok(await page.locator('[data-testid="usage-routing-failover-row"][data-why="all-capped"]').count() >= 1, "expanded log renders the fixture's all-capped rows");
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), 20);
     // r1 M1: header says newest N of TOTAL (7d), summary line groups by move, all-capped row is kept
-    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /Showing 26 of 140 \(7d\) · 8 all capped/);
+    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /20 of 140 shown \(7d\) · 26 loaded · 8 all capped/);
     assert.match(await page.locator('[data-testid="usage-routing-failover-summary"]').innerText(), /120/);
-    assert.ok(await page.locator('[data-testid="usage-routing-failover-row"][data-why="all-capped"]').count() >= 0);
     // r1 m1/m2: family labels (not raw ids), shared order, window stated and 7d by default
     const heads2 = await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family]').evaluateAll((e) => e.map((x) => x.textContent));
     assert.deepEqual(heads2, ["Claude", "Gemini"], "family labels, columns in the rows' order");
@@ -300,4 +302,15 @@ test("usa-84 shots: Routing tab, 1080p + 390px, dark + light (USA84_SHOTS=<exist
       }
     }
   }
+});
+
+test("usa-86 r3 m3: failoverSeams marks where a truncated kind runs out of rows in the merged log", () => {
+  const rows = [
+    { at: "2026-12-12T10:00:00Z", why: "failover" }, { at: "2026-12-12T09:00:00Z", why: "soft" },
+    { at: "2026-12-12T08:00:00Z", why: "failover" }, { at: "2026-12-12T07:00:00Z", why: "soft" },
+  ];
+  const seams = failoverSeams(rows, { total7d: 9, byWhy: { failover: 7, soft: 2 }, byMove: [] });
+  assert.deepEqual(seams, [{ index: 3, why: "failover", missing: 5 }], "failover stops at 08:00; first older row is index 3");
+  assert.deepEqual(failoverSeams(rows, { total7d: 4, byWhy: { failover: 2, soft: 2 }, byMove: [] }), [], "nothing truncated, no seam");
+  assert.deepEqual(failoverSeams(rows, undefined), []);
 });

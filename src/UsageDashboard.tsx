@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, providerWhyText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, providerWhyText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -607,11 +607,11 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         {providerRows.length === 0 ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div> : (
           <div className="usage-table-wrap">
             <table className="usage-table usage-prov-table" data-testid="usage-providers-table">
-              <thead><tr><th>Provider</th><th>Status</th><th>Nearest limit</th><th className="num usage-prov-opt">Live</th><th className="num">Today</th><th className="num usage-prov-opt">7d</th><th className="num">$/unit</th><th className="num usage-prov-opt">First-try</th></tr></thead>
+              <thead><tr><th className="usage-prov-name-cell">Provider</th><th>Status</th><th>Nearest limit</th><th className="num usage-prov-opt">Live</th><th className="num">Today</th><th className="num usage-prov-opt">7d</th><th className="num">$/unit</th><th className="num usage-prov-opt">First-try</th></tr></thead>
               <tbody>
                 {providerRows.map((r) => (
                   <tr key={r.id} className={`usage-prov-tr${r.id === provId ? " is-selected" : ""}`} data-testid="usage-provider-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id === provId ? null : r.id)}>
-                    <td>
+                    <td className="usage-prov-name-cell">
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
@@ -636,6 +636,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   const grid = roleProviderGrid(routing?.roleProvider7d);
   const foLog = failoverLogRows(routing?.failovers, foLogAll);
   const foTotal = routing?.failovers?.length ?? 0;
+  const foSeams = foLogAll ? failoverSeams(foLog.rows, routing?.failoverTotals) : [];
   const has7d = !!routing?.reviewMatrix7d;
   const mx7d = has7d && !mxAll; // 7d by default (matches the grid); older servers only send the range matrix
   const matrix = reviewMatrixModel(mx7d ? routing?.reviewMatrix7d : routing?.reviewMatrix);
@@ -673,7 +674,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         )}
       </section>
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-failovers" aria-labelledby="usage-routing-fo-h">
-        <div className="usage-panel-head" id="usage-routing-fo-h">Failover &amp; cap log{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals)}</span>}</div>
+        <div className="usage-panel-head" id="usage-routing-fo-h">Failover &amp; cap log{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals, foLog.rows.length)}</span>}</div>
         {foTotal > 0 && routing?.failoverTotals && routing.failoverTotals.byMove.length > 0 && <div className="small muted usage-fo-summary" data-testid="usage-routing-failover-summary">{failoverSummaryText(routing.failoverTotals, provName)}</div>}
         {foTotal === 0 ? (
           <div className="usage-empty muted small" data-testid="usage-routing-failovers-empty">{routing?.failovers ? "No failovers or cap fallbacks recorded in the last 7 days. Every spawn got its first-choice provider." : "This server did not send a failover log (older runtime). Restart VibeSquad to see it."}</div>
@@ -683,12 +684,15 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               {foLog.rows.map((f, i) => {
                 const t = Date.parse(f.at);
                 return (
-                  <li key={`${f.agentId ?? ""}|${f.at}|${i}`} className="usage-fo-row" data-testid="usage-routing-failover-row" data-why={f.why}>
+                  <Fragment key={`${f.agentId ?? ""}|${f.at}|${i}`}>
+                  {foSeams.filter((sm) => sm.index === i).map((sm) => <li key={sm.why} className="usage-fo-seam small muted" data-testid="usage-routing-failover-seam" data-why={sm.why} aria-label={`Older ${FAILOVER_WHY_LABEL[sm.why] ?? sm.why} rows are not in this log`}>Older from here: {sm.missing} {FAILOVER_WHY_LABEL[sm.why] ?? sm.why} not loaded</li>)}
+                  <li className="usage-fo-row" data-testid="usage-routing-failover-row" data-why={f.why}>
                     <time className="usage-fo-time small muted" dateTime={f.at} title={Number.isFinite(t) ? etDateTime(t) : undefined}>{Number.isFinite(t) ? relTime(t, now) : f.at}</time>
                     <span className="usage-fo-role">{f.role}{f.lane ? <span className="muted small"> @{f.lane}</span> : null}</span>
                     <span className="usage-fo-move">{failoverMoveText(f, provName)}</span>
                     <span className={`usage-fo-why is-${f.why}`}>{FAILOVER_WHY_LABEL[f.why] ?? f.why}</span>
                   </li>
+                  </Fragment>
                 );
               })}
             </ol>
