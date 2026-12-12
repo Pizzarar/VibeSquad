@@ -60,6 +60,8 @@ function makeRoot({ version = "0.3.0", apk = false, marker = null } = {}) {
   mkdirSync(join(root, "docs", "releases"), { recursive: true });
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "x", version }));
   writeFileSync(join(root, "src-tauri", "tauri.conf.json"), JSON.stringify({ version }));
+  // release notes derive their credits from <root>/CREDITS.md (idea-2421)
+  writeFileSync(join(root, "CREDITS.md"), "- Implemented test feature — Thanks to **Fixture** by `fixture-author`\n");
   writeFileSync(join(root, "src-tauri", "Cargo.toml"), `[package]\nname = "demo-app"\nversion = "${version}"\n`);
   writeFileSync(
     join(root, "src-tauri", "Cargo.lock"),
