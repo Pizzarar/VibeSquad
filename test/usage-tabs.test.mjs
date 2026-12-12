@@ -240,6 +240,27 @@ test("usa-82 e2e (phone): tabs push entries Back steps through, then out; closin
   } finally { await context.close(); }
 });
 
+for (const phone of [false, true]) {
+  test(`usa-91 e2e (${phone ? "phone" : "desktop"}): Overview DOM order is provider boxes, then the angel bezel, then the usage review`, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const { context, page } = await newPage({ phone });
+    try {
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+      else await openDesktopUsage(page);
+      await page.waitForSelector('[data-testid="usage-limits"]', { timeout: 15000 });
+      const r = await page.evaluate(() => {
+        const q = (s) => document.querySelector(s);
+        const before = (a, b) => !!(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const L = q('[data-testid="usage-limits"]'), A = q(".angel-bezel, [data-testid='angel-bezel']"), R = q('[data-testid="usage-review"]');
+        return { L: !!L, R: !!R, A: !!A, limitsFirst: before(L, R) && (!A || before(L, A)), bezelBeforeReview: !A || before(A, R) };
+      });
+      assert.ok(r.L && r.R, "limits and review render on Overview");
+      assert.ok(r.limitsFirst, "usage-limits precedes the angel bezel and usage-review");
+      assert.ok(r.bezelBeforeReview, "angel bezel precedes usage-review");
+    } finally { await context.close(); }
+  });
+}
+
 test("usa-82 e2e (phone): limit cards come before the Perfection bar; tab bar is sticky and scrolls sideways", async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ phone: true });

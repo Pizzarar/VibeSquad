@@ -5929,10 +5929,9 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .phone-usage-body .usage-limits { grid-template-columns: minmax(0, 1fr); }
 .phone-usage-body .usage-table-wrap { overflow-x: auto; max-width: 100%; } /* the plans grid already scrolls in its own box (usa-56, <=640px) */
 .phone-usage-body .squads-dashboard { padding: var(--sp-3, 12px); }
-/* Order on phone: title/squad filter, the tab bar (sticky), then the active tab's panel, whose limit cards come first (usa-82 r1). */
+/* Order on phone: title/squad filter, the tab bar (sticky), then the active tab's panel (Overview renders the limit boxes first in the DOM, usa-91). */
 .phone-usage-body .usage-title-row { order: -2; }
 .phone-usage-body .usage-tabs { order: -1; top: calc(-1 * var(--sp-2, 8px)); } /* sticky is measured inside the body padding */
-.phone-usage-body .usage-tabpanel .usage-limits { order: -1; }
 .phone-usage-body .usage-title-row > .usage-title { display: none; } /* the bar already says Usage */
 .phone-usage-body .usage-squad-filter { scrollbar-width: none; flex-wrap: nowrap; overflow-x: auto; max-width: 100%; padding-bottom: var(--sp-1, 4px); }
 .phone-usage-body .usage-squad-pill { flex: none; }

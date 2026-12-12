@@ -1350,9 +1350,9 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       <div className="usage-tabpanel" role="tabpanel" id={`usage-tabpanel-${tab}`} aria-labelledby={`usage-tab-${tab}`} tabIndex={0} data-testid={`usage-tabpanel-${tab}`} data-tab={tab}>
         {tab === "overview" && (
           <>
+            {secLimits}
             <AngelBezel pin={perfection?.pin ?? null} onOpen={perfection?.onOpen} />
             <TriageCrt now={now} review={review} running={running} status={reviewStatus} error={reviewError} onInterval={changeInterval} onRun={runNow} />
-            {secLimits}
           </>
         )}
         {tab === "providers" && secProviders}
