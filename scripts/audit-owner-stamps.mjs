@@ -313,7 +313,7 @@ export function normalizeAsk(text) {
   return (hit ? hit[0] : t.slice(-150)).toLowerCase().replace(/\b[0-9a-f]{8,}\b/g, '~').replace(/\d+/g, '#').replace(/[^a-z#~]+/g, ' ').trim();
 }
 const utcDay = (ts) => { try { return new Date(ts).toISOString().slice(0, 10); } catch { return 'unknown'; } };
-// Days whose agent-output count is under 25% of the window median (needs 3+ days): likely logging gaps, not quiet days.
+// Days whose agent-output count is under 25% of the window median (needs 3+ days): idle (caps, no merges) or a logging gap.
 export function lowDays(perDay) {
   const days = Object.keys(perDay).sort();
   if (days.length < 3) return [];
@@ -590,7 +590,7 @@ function printWaste({ buckets, ownerInputs, stampsByLane, waste: { relay, handof
   console.log(`(5) fix offered as a question (incl. ${fixOffers.leanAsks} lean-asks): ${fixOffers.total} of ${fixOffers.outputs} agent outputs`);
   console.log(`    raw ${fixOffers.raw}, ${fixOffers.collapsed} repeats collapsed (same lane+agent+question+UTC day)${fixOffers.topRepeater ? `; top repeater ${fixOffers.topRepeater.agent} x${fixOffers.topRepeater.n}` : ''}`);
   const pd = fixOffers.perDay, low = new Set(lowDays(pd));
-  console.log(`    agent outputs per UTC day: ${Object.keys(pd).sort().map((d) => `${d.slice(5)}=${pd[d]}${low.has(d) ? ' LOW (possible logging gap)' : ''}`).join(' ')}`);
+  console.log(`    agent outputs per UTC day: ${Object.keys(pd).sort().map((d) => `${d.slice(5)}=${pd[d]}${low.has(d) ? ' LOW (idle or logging gap)' : ''}`).join(' ')}`);
   console.log('    by lane:', JSON.stringify(fixOffers.byLane));
   console.log('    by role:', JSON.stringify(fixOffers.byRole));
   for (const x of fixOffers.examples.slice(0, 3)) console.log(`    e.g. ${x.run} ${x.lane}/${x.role}: ...${x.tail.slice(-120).replace(/\n/g, ' ')}`);
