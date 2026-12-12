@@ -5976,6 +5976,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-pbox-sub > * { grid-column: 1 / -1; }
 :root[data-theme="light"] .usage-pbox-sub { --usage-rule: var(--muted); --usage-sub-text: var(--muted); }
 .usage-pbox-sub-name, .usage-pbox-sub .usage-pbar-win { padding-left: var(--sp-2, 8px); }
+:root:not([data-vibe="boring"]):not([data-theme="light"]) .usage-pbox-sub { --usage-sub-text: color-mix(in srgb, var(--muted) 75%, var(--usage-box-bg)); } /* usa-90: Fun dark sub text >= 4.5:1 (65% was 4.15:1); Boring dark stays dimmer */
 .usage-pbox-sub-name { font-weight: 600; color: var(--usage-sub-text); }
 .usage-pbox-sub .usage-pbar-win { color: var(--usage-sub-text); }
 .usage-pbox-sub-cap { color: var(--pink-t); font-weight: 600; }
