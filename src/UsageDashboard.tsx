@@ -263,6 +263,7 @@ function AccountSubRow({ sub, account }: { sub: BoxSub; account: NonNullable<Box
           <span className={`usage-prov-status is-${slug}`} data-testid="usage-pbox-sub-status">{account.status}</span>
         </div>
         {account.why && <div className="usage-pbox-why usage-pbox-sub-cap small" data-testid="usage-pbox-sub-why">{account.why}</div>}
+        {account.planNote && <div className="usage-pbox-why muted" data-testid="usage-pbox-sub-plan" title="Flat plan: no API $ is billed; this is what the same tokens would cost on the API (7d)">{account.planNote}</div>}
       </div>
       {sub.bars.length > 0
         ? <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} account={sub.label} />)}</ul>
@@ -272,7 +273,6 @@ function AccountSubRow({ sub, account }: { sub: BoxSub; account: NonNullable<Box
           <span title="Spend since 00:00 UTC on this account">today <b>{account.spendTodayText}</b></span>
           <span title="Spend over the last 7 days on this account">7d <b>{account.spend7dText}</b></span>
         </div>
-        {account.planNote && <span className="muted" data-testid="usage-pbox-sub-plan" title="Flat plan: no API $ is billed; this is what the same tokens would cost on the API">{account.planNote}</span>}
       </div>
     </div>
   );

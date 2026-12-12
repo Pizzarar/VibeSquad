@@ -715,3 +715,68 @@ test("usa-92 shots: provider rows at 1920x1080, 1024x768, and 390px (USA92_SHOTS
     } finally { await context.close(); }
   }
 });
+
+// usa-93: the OpenCode row's billing sub-accounts (DeepSeek API vs OpenCode Go), each with its own chip, bars and spend.
+function opencode93(d) {
+  allProviders87(d);
+  const oc = d.providers.find((p) => p.id === "opencode");
+  const days = oc.spendByDay.map((x) => x.day);
+  const credit = { provider: "deepseek", balance: 18.4, currency: "USD", checkedAt: new Date(NOW87() - 60_000).toISOString(), status: "ok" };
+  const goLim = (window, usedPct, hours) => lim87("opencode-go", window, usedPct, { pool: "opencode-go", resetsAt: new Date(NOW87() + hours * 3600_000).toISOString() });
+  const goLimits = [goLim("5h", 22, 3.3), goLim("weekly", 41, 28), goLim("monthly", 73, 731)];
+  Object.assign(oc, {
+    status: "ok", statusDetail: "", subCaps: [], credits: [credit], limits: goLimits,
+    spendTodayUsd: 1.5, spend7dUsd: 9.25, agents: { live: 2, byRole: { worker: 1, review: 1 } },
+    spendByDay: days.map((day, i) => ({ day, costUsd: [0.8, 1.2, 2, 1.25, 0.5, 2, 1.5][i] })),
+    subAccounts: [
+      { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", status: "ok", statusDetail: "", limits: [], credits: [credit], limitStatus: null, limitCheckedAt: null, agents: { live: 1, byRole: { worker: 1 } }, spendTodayUsd: 1.5, spend7dUsd: 9.25, spendUsd: 9.25, spendByDay: [] },
+      { id: "opencode-go", prefix: "opencode-go/", label: "OpenCode Go", billing: "plan", status: "ok", statusDetail: "", limits: goLimits, credits: [], limitStatus: "ok", limitCheckedAt: new Date(NOW87() - 60_000).toISOString(), agents: { live: 1, byRole: { review: 1 } }, spendTodayUsd: 3.1, spend7dUsd: 14.62, spendUsd: 14.62, spendByDay: [] },
+    ],
+  });
+}
+
+test("usa-93 e2e: OpenCode row shows DeepSeek API and OpenCode Go sub-rows with own chips; Go 5h drains, weekly/monthly fill; plan $ is API-equivalent", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: opencode93 });
+  try {
+    await openDesktopUsage(page);
+    const row = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
+    await row.waitFor();
+    const subs = row.getByTestId("usage-pbox-sub");
+    assert.deepEqual(await subs.evaluateAll((els) => els.map((e) => `${e.dataset.sub}:${e.dataset.status}`)), ["account|deepseek:ok", "account|opencode-go:ok"]);
+    const go = row.locator('[data-sub="account|opencode-go"]');
+    assert.deepEqual(await go.getByTestId("usage-pbar").evaluateAll((els) => els.map((e) => `${e.dataset.window}:${e.dataset.mode}`)), ["5h:drain", "weekly:fill", "monthly:fill"]);
+    assert.match(await go.getByTestId("usage-pbox-sub-plan").innerText(), /^~\$14\.62 API-equivalent · plan$/);
+    const ds = row.locator('[data-sub="account|deepseek"]');
+    assert.deepEqual(await ds.getByTestId("usage-pbar").evaluateAll((els) => els.map((e) => e.dataset.kind)), ["credit"]);
+    assert.equal(await ds.getByTestId("usage-pbox-sub-plan").count(), 0);
+    const text = await row.innerText();
+    assert.equal(text.match(/DeepSeek credit/g)?.length ?? 0, 0, "the credit is shown once, on the DeepSeek API sub-row");
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA93_SHOTS=<existing dir>)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const dir = process.env.USA93_SHOTS;
+  if (!dir) return t.skip("set USA93_SHOTS to an existing directory to write screenshots");
+  for (const width of [1920, 390]) {
+    const phone = width === 390;
+    const { context, page } = await newPage({ phone, scheme: "dark", mutate: opencode93 });
+    try {
+      await context.addInitScript(() => {
+        localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": "dark" }));
+      });
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+      else await openDesktopUsage(page);
+      const row = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
+      await row.getByTestId("usage-pbox-sub").last().waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await row.scrollIntoViewIfNeeded();
+      const name = `boring-dark-opencode-${phone ? 390 : 1080}.png`;
+      await row.screenshot({ path: path.join(dir, name), animations: "disabled" });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} no sideways scroll`);
+    } finally { await context.close(); }
+  }
+});

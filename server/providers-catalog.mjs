@@ -4398,7 +4398,10 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const r = at(w.provider);
     if (!r) continue;
     const sub = subOf(r.id, w.provider, w.model);
-    for (const t of sub ? [r, sub] : [r]) {
+    // usa-93 (lead 12-12): a flat-plan account's API-equivalent $ (OpenCode Go) is not real spend, so it stays off the
+    // parent row's today / 7d $ and only shows on its own sub-row as "~$X API-equivalent · plan".
+    const planOnly = sub && subAccountOfRun(r.id, w.provider, w.model)?.billing === "plan";
+    for (const t of sub ? (planOnly ? [sub] : [r, sub]) : [r]) {
       t.total += w.costUsd;
       if (w.day === today) t.today += w.costUsd;
       if (w.day >= weekAgo && w.day <= today) { t.week += w.costUsd; t.byDay.set(w.day, (t.byDay.get(w.day) ?? 0) + w.costUsd); }

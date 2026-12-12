@@ -702,11 +702,14 @@ export function createOpencodeGoUsagePoller({
   let last = null;
   const gapMs = () => Math.min(maxBackoffMs, minIntervalMs * 2 ** failures);
 
-  const poll = async function poll({ force = false } = {}) {
+  let inflight = null;
+  const pollOnce = async ({ force = false } = {}) => {
     if (stopped || busy) return last;
     const t = now();
-    // force (the periodic tick) still honours the failure backoff; run-end triggers honour the 30 min minimum too.
-    if (t - lastAt < (force && !failures ? 0 : gapMs())) return last;
+    // At most one call per minIntervalMs (x 2^failures backoff). The periodic tick (force) gets a small slack so timer
+    // jitter does not skip a tick; a run-end trigger right before a tick still keeps the next call ~30 min away.
+    const slack = force ? Math.min(60_000, minIntervalMs / 10) : 0;
+    if (t - lastAt < gapMs() - slack) return last;
     busy = true;
     lastAt = t;
     let key = null;
@@ -731,6 +734,12 @@ export function createOpencodeGoUsagePoller({
     } finally {
       busy = false;
     }
+  };
+  // A second caller while a call is in flight gets that call's result (never a second request).
+  const poll = function poll(opts) {
+    if (stopped) return Promise.resolve(last);
+    if (!inflight) inflight = pollOnce(opts).finally(() => { inflight = null; });
+    return inflight;
   };
   poll.shutdown = () => { stopped = true; };
   poll.last = () => last;
