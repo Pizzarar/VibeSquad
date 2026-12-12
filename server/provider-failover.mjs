@@ -1,4 +1,4 @@
-import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -115,8 +115,7 @@ const BUILTIN_ALIASES = LEGACY_PROFILE_ALIASES;
 
 // Adding a manual picker entry must never extend an automatic chain or route a trial.
 const manualOnly = new Set(COORDINATOR_PROFILES.filter(p =>
-  !ROLE_PROVIDER_CHAINS[p.role].includes(p.provider) ||
-  COORDINATOR_PROVIDERS.find(row => row.id === p.provider)?.status !== "active",
+  !automaticCoordinator(p.role, COORDINATOR_PROVIDERS.find(row => row.id === p.provider)),
 ).map(p => p.name));
 
 const BUILTIN_FALLBACK_PROFILES = [

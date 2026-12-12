@@ -21,10 +21,18 @@ export function coordinatorProviders(registry = PROVIDERS) {
 
 export const COORDINATOR_PROVIDERS = coordinatorProviders();
 
-export const COORDINATOR_PROFILES = ["lead", "brainstorm"].flatMap(role => {
+export function automaticCoordinator(role, provider) {
+  return provider?.status === "active" && ROLE_PROVIDER_CHAINS[role].includes(provider.id);
+}
+
+export function orderedCoordinatorProviders(role, providers = COORDINATOR_PROVIDERS) {
   const chain = ROLE_PROVIDER_CHAINS[role];
   const rank = id => chain.includes(id) ? chain.indexOf(id) : chain.length;
-  return [...COORDINATOR_PROVIDERS].sort((a, b) => rank(a.id) - rank(b.id)).map(({ id: provider, label, model }) => ({
+  return [...providers].sort((a, b) => rank(a.id) - rank(b.id));
+}
+
+export const COORDINATOR_PROFILES = ["lead", "brainstorm"].flatMap(role => {
+  return orderedCoordinatorProviders(role).map(({ id: provider, label, model }) => ({
     id: legacyIds[provider]?.[role] ?? `agent_profile_${role}_${provider}`,
     name: `${role === "lead" ? "Lead" : "Brainstorm"} - ${label}`,
     role, provider, model,

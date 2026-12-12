@@ -860,10 +860,10 @@ test("coordinator choices exclude watch/off, allow trial explicitly and reconcil
   const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");
   const provider = (...statuses) => ({ label: "Test", models: statuses.map(status => ({ id: status, status })) });
   const providers = coordinatorProviders({
-    hidden: provider("watch", "off"), trial: provider("off", "trial"), live: provider("watch", "trial", "active"),
+    hidden: provider("watch", "off"), trial: provider("off", "trial"), claude: provider("watch", "trial", "active"),
   });
-  assert.deepEqual(providers.map(p => [p.id, p.model]), [["trial", "trial"], ["live", "active"]]);
-  const profiles = ["hidden", "trial", "live", "live"].map((provider, i) => ({ role: "brainstorm", provider, name: String(i) }));
+  assert.deepEqual(providers.map(p => [p.id, p.model]), [["trial", "trial"], ["claude", "active"]]);
+  const profiles = ["hidden", "trial", "claude", "claude"].map((provider, i) => ({ role: "brainstorm", provider, name: String(i) }));
   const choose = preferred => coordinatorChoices({ providers, profiles }, "brainstorm", preferred);
   assert.equal(choose("0").selectedProfile, "2");
   assert.equal(choose("3").choices.length, 2);
@@ -871,4 +871,26 @@ test("coordinator choices exclude watch/off, allow trial explicitly and reconcil
   providers[1].disabled = true;
   assert.equal(choose("3").selectedProfile, "");
   assert.equal(choose("1").selectedProfile, "1");
+});
+
+test("Add Buddy keeps custom profiles on a shared provider and requires an explicit manual pick", async () => {
+  const { COORDINATOR_PROVIDERS } = await import("../server/coordinator-profiles.mjs");
+  const { buddyProfileOptions } = await import("../src/coordinatorChoices.ts");
+  const custom = { name: "My Buddy", provider: "codex", role: "brainstorm" };
+  const external = { name: "Brainstorm - Local", provider: "local", role: "brainstorm" };
+  const state = {
+    profiles: [...COORDINATOR_PROFILES, custom, external],
+    providers: COORDINATOR_PROVIDERS.map(p => ({ ...p, disabled: ["claude", "antigravity-cli"].includes(p.id) })),
+  };
+  const { options, selected, disabled } = buddyProfileOptions(state, "");
+  assert.equal(selected, undefined);
+  assert.deepEqual(options, state.profiles.filter(p => p.role === "brainstorm"));
+  assert.equal(disabled.has("claude"), true);
+  assert.equal(buddyProfileOptions(state, "Brainstorm - Claude").selected, undefined);
+  for (const profile of [custom, external]) {
+    const pick = buddyProfileOptions(state, profile.name);
+    assert.equal(pick.selected, profile);
+    assert.equal(pick.viaRole, false);
+  }
+  assert.equal(buddyProfileOptions({ ...state, providers: COORDINATOR_PROVIDERS }, "").viaRole, true);
 });

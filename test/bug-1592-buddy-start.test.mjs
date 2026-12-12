@@ -244,9 +244,11 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
     const localHtml = renderToStaticMarkup(React.createElement(NewSquadModal, { onClose: () => {}, onCreated: () => {} }));
     assert.match(localHtml, /data-testid="new-squad-start-buddy"/);
     assert.match(localHtml, /data-testid="new-squad-profile-chips"/);
-    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Gemini"/);
+    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Gemini"[^>]*aria-pressed="true"/);
 
     assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Codex"/);
+    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - OpenCode"[^>]*>OpenCode<small> trial/);
+    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Claude"[^>]*title="Claude is turned off\. Turn it back on in Settings\."/);
     assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Claude"[^>]*disabled=""[^>]*aria-pressed="false"[^>]*>Claude<small> off/);
     assert.equal((localHtml.match(/data-testid="new-squad-profile-Brainstorm/g) ?? []).length, COORDINATOR_PROVIDERS.length);
     mockRemote = true;

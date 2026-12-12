@@ -338,7 +338,7 @@ export function IdeaBox({
   const nameRef = useRef<HTMLInputElement>(null);
 
   const [preferred, setSelectedProfile] = useState(() => pinned[0]?.lane.lastProfile || getLastBrainstormProfile(""));
-  const { choices: bsProfiles, selectedProfile } = coordinatorChoices(useProfiles(), "brainstorm", preferred);
+  const { choices: bsProfiles, selectedProfile, selected } = coordinatorChoices(useProfiles(), "brainstorm", preferred);
   const [existingTargetId, setExistingTargetId] = useState<string>(pinned[0]?.lane.id ?? "");
   const [mode, setMode] = useState<"new" | "existing">(() => presetMode ?? "new");
 
@@ -480,10 +480,11 @@ export function IdeaBox({
                     data-testid={`pin-profile-chip-${p.name}`}
                     className={`tchip ${selectedProfile === p.name ? "on" : ""}`}
                     disabled={p.disabled}
+                    title={p.title}
                     aria-pressed={selectedProfile === p.name}
                     onClick={() => setSelectedProfile(p.name)}
                   >
-                    {p.label}{p.disabled && <small> off</small>}
+                    {p.label}{p.status === "trial" && <small> trial</small>}{p.disabled && <small> off</small>}
                   </button>
                 ))}
               </div>
@@ -509,7 +510,7 @@ export function IdeaBox({
             </div>
           )}
           <div className="muted small pin-idea-foot" data-testid="pin-idea-live-sentence">
-            {describeIdeaAction({ mode, teamName: effectiveTeamName, profile: selectedProfile, targetPin: mode === "existing" ? targetPin : null })}
+            {describeIdeaAction({ mode, teamName: effectiveTeamName, profile: selected?.label ?? "", targetPin: mode === "existing" ? targetPin : null })}
           </div>
           {err && <div className="stat-alert small">{err}</div>}
         </div>

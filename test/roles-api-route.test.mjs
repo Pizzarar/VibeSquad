@@ -92,7 +92,7 @@ test("POST /profiles after migration: a role-changing legacy write is a 409 with
 
 test("profiles GET includes eligible providers and respects providers.disabled without migrating the stored pack", async () => {
   const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");
-  const { PROVIDERS } = await import("../server/provider-registry.mjs");
+  const { PROVIDERS, ROLE_PROVIDER_CHAINS } = await import("../server/provider-registry.mjs");
   const before = readFileSync(PROFILES);
   try {
     const data = JSON.parse(before);
@@ -102,12 +102,17 @@ test("profiles GET includes eligible providers and respects providers.disabled w
       const { status, json } = await as("owner", "GET", path);
       assert.equal(status, 200);
       const { choices, selected } = coordinatorChoices(json, "brainstorm", "Brainstorm - Claude");
-      assert.deepEqual(choices.map(p => p.profile.provider), Object.keys(PROVIDERS).filter(id =>
-        PROVIDERS[id].models.some(m => ["active", "trial"].includes(m.status))));
+      const eligible = Object.keys(PROVIDERS).filter(id => PROVIDERS[id].models.some(m => ["active", "trial"].includes(m.status)));
+      const chain = ROLE_PROVIDER_CHAINS.brainstorm;
+      assert.deepEqual(choices.map(p => p.profile.provider), [
+        ...chain.filter(id => eligible.includes(id)), ...eligible.filter(id => !chain.includes(id)),
+      ]);
       assert.equal(choices.find(p => p.profile.provider === "claude").disabled, true);
       assert.equal(choices.find(p => p.profile.provider === "codex").disabled, false);
       assert.equal(selected.disabled, false);
       assert.equal(selected.status, "active");
+      assert.equal(selected.label, "Gemini");
+      assert.equal(coordinatorChoices(json, "brainstorm").selectedProfile, "Brainstorm - Gemini");
       assert.equal(coordinatorChoices(json, "brainstorm", "Brainstorm - Codex").selected.profile.provider, "codex");
     }
     assert.deepEqual(JSON.parse(readFileSync(PROFILES)).profiles.map(p => p.name), data.profiles.map(p => p.name));

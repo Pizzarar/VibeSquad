@@ -319,7 +319,7 @@ export function PinFocusHeader(props: {
               {pin && (
                 <>
                   <div className="pin-profile-chips" data-testid="pin-spin-up-profile-chips">
-                    {brainstormProfiles.map(({ name, disabled, label }) => {
+                    {brainstormProfiles.map(({ name, disabled, label, status, title }) => {
                       const active = selectedProfile === name;
                       return (
                         <button
@@ -327,6 +327,7 @@ export function PinFocusHeader(props: {
                           key={name}
                           className={"idea-box-profile-chip" + (active ? " is-active" : "")}
                           disabled={disabled}
+                          title={title}
                           aria-pressed={active}
                           data-testid={`pin-spin-up-profile-chip-${name}`}
                           onClick={() => {
@@ -335,7 +336,7 @@ export function PinFocusHeader(props: {
                             onStart(pin, name);
                           }}
                         >
-                          {label}{disabled && <small> off</small>}
+                          {label}{status === "trial" && <small> trial</small>}{disabled && <small> off</small>}
                         </button>
                       );
                     })}

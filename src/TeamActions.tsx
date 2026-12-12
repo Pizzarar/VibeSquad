@@ -1,4 +1,4 @@
-import { coordinatorChoices } from "./coordinatorChoices";
+import { buddyProfileOptions } from "./coordinatorChoices";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { spawnTeamAgent, usePaseo } from "./paseo";
@@ -705,15 +705,12 @@ export function AddBuddyModal({
   const ladder = ladderState ?? DEMO_LADDER;
   const team = view.team;
   const [profileName, setProfileName] = useState("");
-  const { choices, selected } = coordinatorChoices({ profiles, providers }, "brainstorm", profileName);
-  const brainstormProfiles = choices.filter(p => !p.disabled).map(p => p.profile);
-  const profile = selected?.profile ?? choices[0]?.profile ?? profiles[0]!;
+  const { options: brainstormProfiles, disabled, selected, viaRole } = buddyProfileOptions({ profiles, providers }, profileName);
+  const profile = selected ?? brainstormProfiles[0] ?? profiles[0]!;
   const [stakes, setStakes] = useState<string>("normal");
   const [ovValue, setOvValue] = useState("");
-  const pickRow = rolePickRows(brainstormProfiles, profile.name).find((r) => r.value === profile.name);
-  const roleDef = pickRow ? roles[pickRow.roleKey] : undefined;
-  const viaRole = !!pickRow && !pickRow.legacy && !!roleDef;
-  const roleSpawn = viaRole ? buildRoleSpawn({ roleKey: pickRow!.roleKey, role: roleDef!, ladder, stakes, override: parseOverrideValue(ovValue) }) : null;
+  const roleDef = viaRole ? roles.brainstorm : undefined;
+  const roleSpawn = roleDef ? buildRoleSpawn({ roleKey: "brainstorm", role: roleDef, ladder, stakes, override: parseOverrideValue(ovValue) }) : null;
   const [topic, setTopic] = useState("");
   const [customBrief, setCustomBrief] = useState<string | null>(null);
   const [cwd, setCwd] = useState("");
@@ -907,15 +904,14 @@ export function AddBuddyModal({
           )}
           <div className="row2">
             <Field label="BRAINSTORM ROLE">
-              <select value={profile.name} onChange={(e) => { setOvValue(""); setProfileName(e.target.value); }}>
-                {rolePickRows(brainstormProfiles, profile.name).map((r) => (
-                  <option key={r.value} value={r.value} title={r.value}>
-                    {r.label}
-                  </option>
+              <select value={selected?.name ?? ""} onChange={(e) => { setOvValue(""); setProfileName(e.target.value); }}>
+                {!selected && <option value="" disabled>Choose a Buddy profile</option>}
+                {brainstormProfiles.map((p) => (
+                  <option key={p.name} value={p.name} disabled={disabled.has(p.provider)}>{p.name}</option>
                 ))}
               </select>
             </Field>
-            {viaRole && roleDef && (
+            {roleDef && (
               <Field label="STAKES">
                 <select value={stakes} data-testid="stakes-select" onChange={(e) => setStakes(e.target.value)}>
                   {STAKES_CHOICES.map((x) => (
@@ -928,7 +924,7 @@ export function AddBuddyModal({
             )}
           </div>
           <div className="row2">
-            {viaRole && roleDef && <ModelOverrideSelect role={roleDef} ladder={ladder} value={ovValue} onChange={setOvValue} />}
+            {roleDef && <ModelOverrideSelect role={roleDef} ladder={ladder} value={ovValue} onChange={setOvValue} />}
             <Field label="WORKSPACE">
               <select value={cwd} onChange={(e) => setCwd(e.target.value)}>
                 {dirs.map((d) => (

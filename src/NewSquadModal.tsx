@@ -401,10 +401,11 @@ export function NewSquadModal({
               data-testid={`new-squad-profile-${p.name}`}
               className={`tchip ${selectedProfile === p.name ? "on" : ""}`}
               disabled={p.disabled}
+              title={p.title}
               aria-pressed={selectedProfile === p.name}
               onClick={() => setSelectedProfile(p.name)}
             >
-              {p.label}{p.disabled && <small> off</small>}
+              {p.label}{p.status === "trial" && <small> trial</small>}{p.disabled && <small> off</small>}
             </button>
           ))}
         </div>

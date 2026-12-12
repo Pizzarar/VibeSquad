@@ -14,6 +14,7 @@ import {
   ROLE_FAILOVER_CHAINS,
   counterpartProfileName,
   isProviderOverQuota,
+  pickRoleProfile,
   readCappedProviders,
   resolveCappedProvidersPath,
   resolveProfileWithFailover,
@@ -149,6 +150,25 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   assert.equal(stuckRes.toProfile, "Senior Reasoning - DSP");
   assert.equal(stuckRes.profile.name, "Senior Reasoning - DSP");
   assert.equal(stuckRes.profile.provider, "opencode");
+});
+
+test("manual-only coordinators are explicit choices, never a default or failover hop", () => {
+  const capped = ["claude", "antigravity-cli"].map(id => ({ id, status: "ok", usedPct: 99 }));
+  for (const role of ["lead", "brainstorm"]) {
+    const manual = COORDINATOR_PROFILES.filter(p => p.role === role && ["codex", "opencode"].includes(p.provider));
+    assert.equal(manual.length, 2);
+    assert.equal(pickRoleProfile(manual, role), null);
+    for (const p of manual) assert.equal(pickRoleProfile(manual, role, p.provider), p);
+
+    const primary = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === "claude");
+    // Exclude the separate legacy DSP hop so only the manual coordinator profiles have spare capacity.
+    const result = resolveProfileWithFailover(primary.name, COORDINATOR_PROFILES, capped, {
+      skipCandidate: p => p.name === "Senior Reasoning - DSP",
+    });
+    assert.equal(result.failedOver, false);
+    assert.equal(result.profile.name, primary.name);
+    assert.equal(result.toProfile, null);
+  }
 });
 
 test("4. toPaseoSpawnConfig with usageProviders fails over automatically and preserves default profiles + aliases", () => {

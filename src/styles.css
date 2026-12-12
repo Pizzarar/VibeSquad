@@ -3832,7 +3832,7 @@ html, body, #root { overflow-x: hidden; }
 .pin-idea-field label { flex: none; }
 .pin-idea-field input, .pin-idea-field select { min-width: 0; }
 .pin-profile-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.pin-profile-chips button:disabled {
+:root .pin-profile-chips button:disabled {
   filter: grayscale(1);
   color: var(--muted);
   border-style: dashed;
