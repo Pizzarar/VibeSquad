@@ -3602,6 +3602,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     if (opusText) out.push(`Previous review Opus said: ${clip(opusText, 400)}`);
     if (geminiText) out.push(`Previous review Gemini said: ${clip(geminiText, 400)}`);
     const cur = usageKpisReviewed(u);
+    const allCur = usageKpis(u);
     const sinceKpis = usageKpisSince(u, previousReview.at);
     if (sinceKpis) {
       const n = sinceKpis.unitsMerged;
@@ -3615,9 +3616,9 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     if (prevKpis) {
       const delta = {};
       for (const k of ["firstTryPassRate", "avgReviewRounds", "costPerUnit", "cleanShare", "fixAfterMergeRate"]) {
-        delta[k] = prevKpis[k] === null || cur[k] === null ? null : round2(cur[k] - prevKpis[k]);
+        delta[k] = prevKpis[k] === null || allCur[k] === null ? null : round2(allCur[k] - prevKpis[k]);
       }
-      out.push(`KPI delta since last review (lifetime, ${cur.unitsMerged} unit${cur.unitsMerged === 1 ? "" : "s"}): firstTryPassRate ${prevKpis.firstTryPassRate ?? "-"}->${cur.firstTryPassRate ?? "-"} (Δ${delta.firstTryPassRate ?? "-"}), avgReviewRounds ${prevKpis.avgReviewRounds ?? "-"}->${cur.avgReviewRounds ?? "-"} (Δ${delta.avgReviewRounds ?? "-"}), costPerUnit ${prevKpis.costPerUnit ?? "-"}->${cur.costPerUnit ?? "-"} (Δ${delta.costPerUnit ?? "-"}), cleanShare ${prevKpis.cleanShare ?? "-"}->${cur.cleanShare ?? "-"} (Δ${delta.cleanShare ?? "-"}), fixAfterMergeRate ${prevKpis.fixAfterMergeRate ?? "-"}->${cur.fixAfterMergeRate ?? "-"}.`);
+      out.push(`KPI delta since last review (lifetime, ${allCur.unitsMerged} unit${allCur.unitsMerged === 1 ? "" : "s"}): firstTryPassRate ${prevKpis.firstTryPassRate ?? "-"}->${allCur.firstTryPassRate ?? "-"} (Δ${delta.firstTryPassRate ?? "-"}), avgReviewRounds ${prevKpis.avgReviewRounds ?? "-"}->${allCur.avgReviewRounds ?? "-"} (Δ${delta.avgReviewRounds ?? "-"}), costPerUnit ${prevKpis.costPerUnit ?? "-"}->${allCur.costPerUnit ?? "-"} (Δ${delta.costPerUnit ?? "-"}), cleanShare ${prevKpis.cleanShare ?? "-"}->${allCur.cleanShare ?? "-"} (Δ${delta.cleanShare ?? "-"}), fixAfterMergeRate ${prevKpis.fixAfterMergeRate ?? "-"}->${allCur.fixAfterMergeRate ?? "-"}.`);
     }
   }
 

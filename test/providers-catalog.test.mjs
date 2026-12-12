@@ -4271,3 +4271,25 @@ test('probe codex: bin on PATH / npx cached / npx not cached / bare codex only',
   assert.equal(bare.available, false);
   assert.match(bare.error, /not installed/);
 });
+
+test('usa-85 r2: KPI delta block uses the all-units basis (same as stored prevKpis), numeric cleanShare delta, no NaN', () => {
+  const home = tmp();
+  const promptOpts = { home, promptPath: path.join(home, 'missing.md'), warn: () => {} };
+  const prevAt = '2026-11-28T12:00:00.000Z';
+  const prevAtMs = Date.parse(prevAt);
+  const prevKpis = { firstTryPassRate: 1, avgReviewRounds: 0, costPerUnit: 1, cleanShare: 0.5, fixAfterMergeRate: 0, unitsMerged: 2 };
+  const units = [
+    { mergedAtMs: prevAtMs - 2000, reviewRounds: 0, fixAfterMerge: false, costUsd: 1 },
+    { mergedAtMs: prevAtMs + 1000, reviewRounds: 0, fixAfterMerge: false, costUsd: 1 },
+    { mergedAtMs: prevAtMs + 2000, fixAfterMerge: false, costUsd: 1 }, // unreviewed
+  ];
+  const prompt = buildUsageReviewPrompt(
+    { totals: { turns: 3, costUsd: 3 }, merged: { units }, floor: { cleanShare: 0.75 } },
+    { ...promptOpts, previousReview: { at: prevAt, kpis: prevKpis, opus: { ok: true, text: 'x' } } },
+  );
+  const line = prompt.split('\n').find((l) => l.startsWith('KPI delta since last review'));
+  assert.ok(line, 'delta line present');
+  assert.doesNotMatch(line, /NaN|undefined/);
+  assert.match(line, /cleanShare 0\.5->0\.75 \(Δ0\.25\)/);
+  assert.match(line, /lifetime, 3 units\)/, 'all-units basis, unreviewed included');
+});
