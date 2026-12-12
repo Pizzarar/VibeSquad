@@ -480,3 +480,36 @@ test("CLI: retention/restore flags parse; --summary report ranks top candidates 
   assert.deepEqual(rep.top.map((x) => [x.unit, x.bytes, x.buildShare]), [["b", 300, 0.9], ["a", 10, 0.5]]);
   assert.equal(rep.busy, false);
 });
+
+function restoreWith(root, lockfile) {
+  const { repo, sanctuary } = setup(root);
+  writeFile(repo, lockfile, "x\n");
+  git(["add", "."], repo);
+  git(["commit", "-q", "-m", lockfile], repo);
+  const wt = addUnit(repo, sanctuary, "unit-pm");
+  writeFile(repo, "node_modules/dep/index.js", "1");
+  writeFile(wt, "notes/todo.md", "untracked wip\n");
+  const res = retentionSweep({ root: sanctuary, agents: [archivedAgent("a1", wt)], apply: true, refreshAgents: () => [archivedAgent("a1", wt)], ...OPTS });
+  assert.equal(byUnit(res)["unit-pm"].action, "archived", JSON.stringify(byUnit(res)["unit-pm"]));
+  let calls = 0;
+  const back = restoreArchivedWorktree("unit-pm", { root: sanctuary, env: { ...process.env, VIBESQUAD_WORKTREES_DIR: sanctuary }, pnpmInstall: () => (calls++, { started: true, note: "bg" }) });
+  return { back, calls: () => calls, wt };
+}
+
+test("idea-1801 restore: a pnpm repo starts the install once and makes no node_modules junction", () =>
+  withTmp((root) => {
+    const { back, calls, wt } = restoreWith(root, "pnpm-lock.yaml");
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(calls(), 1);
+    assert.equal(back.nodeModules, "pnpm-installing");
+    assert.ok(!existsSync(join(wt, "node_modules")));
+  }));
+
+test("idea-1801 restore: an npm repo never calls pnpm and keeps the junction", () =>
+  withTmp((root) => {
+    const { back, calls, wt } = restoreWith(root, "package-lock.json");
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(calls(), 0);
+    assert.ok(!String(back.nodeModules ?? "").startsWith("pnpm"));
+    assert.ok(lstatSync(join(wt, "node_modules")).isSymbolicLink());
+  }));
