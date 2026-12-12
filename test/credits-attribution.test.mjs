@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
@@ -14,9 +15,10 @@ import {
   PRIOR_ART_CHECK_RULE,
 } from "../server/profiles.mjs";
 import {
-  COMMUNITY_ACCOLADES_020,
   buildLatestJson,
   defaultReleaseNotes,
+  loadCreditLines,
+  parseCreditLines,
 } from "../server/release.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -127,11 +129,12 @@ test("3) public/THIRD-PARTY-LICENSES.txt includes the Community Accolades sectio
 });
 
 test("4) buildLatestJson includes the formatted community accolades in release notes by default", () => {
-  assert.equal(COMMUNITY_ACCOLADES_020.length, 11);
+  const accolades = loadCreditLines(REPO_ROOT);
+  assert.ok(accolades.length >= 11);
   const manifest = buildLatestJson({ version: "0.2.0", channel: "stable", signature: "SIG" });
   assert.match(manifest.notes, /^VibeSquad v0\.2\.0 \(stable\)/);
   assert.equal(manifest.notes, defaultReleaseNotes("0.2.0", "stable"));
-  for (const accolade of COMMUNITY_ACCOLADES_020) {
+  for (const accolade of accolades) {
     assert.equal(
       manifest.notes.includes(accolade),
       true,
@@ -144,5 +147,23 @@ test("4) buildLatestJson includes the formatted community accolades in release n
       true,
       `Release notes missing author: ${author}`,
     );
+  }
+});
+
+test("4b) release notes credits derive from CREDITS.md: codex-acp + a v0.3 line present, throw on empty/missing", () => {
+  const notes = defaultReleaseNotes("0.4.1", "stable", REPO_ROOT);
+  assert.match(notes, /^VibeSquad v0\.4\.1 \(stable\)\n\n### Community Accolades & Credits\n- /);
+  assert.ok(notes.includes("- Implemented Codex ACP adapter (probe, pricing, plan-limit placeholder) — Thanks to codex-acp by Zed Industries"));
+  assert.ok(notes.includes("- Implemented outbound E2EE relay hardening — Thanks to @noble/curves by Paul Miller (paulmillr)"));
+  assert.equal(/[*`]/.test(notes), false);
+  assert.equal(notes, defaultReleaseNotes("0.4.1", "stable", REPO_ROOT));
+  assert.deepEqual(parseCreditLines("# x\n- **dep** by `a` (MIT)\n"), []);
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "credits-"));
+  try {
+    assert.throws(() => loadCreditLines(dir), /CREDITS\.md not found/);
+    writeFileSync(join(dir, "CREDITS.md"), "# Credits\n\nnothing here\n");
+    assert.throws(() => defaultReleaseNotes("1.0.0", "stable", dir), /no 'Implemented/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

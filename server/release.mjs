@@ -77,27 +77,34 @@ export function syncVersionFiles(dir, newVersion) {
   }
 }
 
-export const COMMUNITY_ACCOLADES_020 = [
-  "Implemented ability to render Mermaid diagrams in Chat & Briefs — Thanks to Mermaid by dutchakdev",
-  "Implemented ability to preview images, PDFs, HTML, audio, and video in Briefs & Files — Thanks to File preview by gil-pingping, PDF viewer (PDF.js) by bendavid, and PDF and Office viewer by nkwib",
-  "Implemented Sealed Secret Input (0600 temp file injection without logging secrets in chat) — Thanks to Secure Input by dutchakdev",
-  "Implemented Workspace Listening Ports auto-detection & clickable pills — Thanks to Ports by zedobaia and Server Browser by zhjiang22",
-  "Implemented Provider Quota Failover & 1-Click Provider Switch (Claude ↔ Gemini) — Thanks to Continuity by Chechulin Serhii, Switch provider by anh-chu, Usage Auto Resume by babo-jeonguk, and Zerosub by Kapybara",
-  "Implemented CLAUDE_CODE_ENTRYPOINT=Paseo spawn environment tag — Thanks to Claude Code entrypoint by getpaseo",
-  "Implemented Session Janitor to auto-archive closed worker sessions — Thanks to session-janitor by sm1ee",
-  "Implemented Keep Host Awake while agents are running — Thanks to Keep Awake by Hicham Boushaba",
-  "Implemented Per-hunk Diff Review, Line Quote & Code Annotations — Thanks to Annotations by neunzig-zehn, Quote by Chechulin Serhii, and Codex Style Annotations by xzthemeofsss",
-  "Implemented Turn Recap & Digest Summaries — Thanks to Recap by Kingsley",
-  "Implemented runner-era agent orchestration (originally built on Paseo) — Thanks to Paseo by getpaseo",
-];
+/**
+ * Thanks-to credit lines for release/updater notes, derived from CREDITS.md (the source of truth) so notes never drift
+ * from it. Takes every "- Implemented ... — Thanks to ..." bullet in file order and strips markdown (** and backticks).
+ * Throws when CREDITS.md is missing or yields no lines: never ship empty credits.
+ */
+export function parseCreditLines(markdown) {
+  return String(markdown ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.match(/^- (Implemented .+ — Thanks to .+)$/)?.[1])
+    .filter(Boolean)
+    .map((line) => line.replace(/\*\*/g, "").replace(/`/g, "").trim());
+}
 
-export function defaultReleaseNotes(version, channel = "stable") {
+export function loadCreditLines(root = rootDir) {
+  const path = join(root, "CREDITS.md");
+  if (!existsSync(path)) throw new Error("release notes: CREDITS.md not found (credits are derived from it)");
+  const lines = parseCreditLines(readFileSync(path, "utf8"));
+  if (lines.length === 0) throw new Error("release notes: CREDITS.md has no 'Implemented ... Thanks to ...' lines");
+  return lines;
+}
+
+export function defaultReleaseNotes(version, channel = "stable", root = rootDir) {
   const cleanVer = String(version || "0.2.0").trim().replace(/^v/, "");
   return [
     `VibeSquad v${cleanVer} (${channel})`,
     "",
     "### Community Accolades & Credits",
-    ...COMMUNITY_ACCOLADES_020.map((line) => `- ${line}`),
+    ...loadCreditLines(root).map((line) => `- ${line}`),
   ].join("\n");
 }
 
@@ -136,7 +143,7 @@ export function ghReleaseArgs(subcommandArgs, repo = DEFAULT_RELEASE_REPO) {
   return ["release", ...subcommandArgs, "--repo", repo];
 }
 
-export function buildLatestJson({ version, channel, signature, repo = DEFAULT_RELEASE_REPO, pubDate = new Date().toISOString(), notes, android = true }) {
+export function buildLatestJson({ version, channel, signature, repo = DEFAULT_RELEASE_REPO, pubDate = new Date().toISOString(), notes, android = true, root = rootDir }) {
   const cleanVer = String(version).trim().replace(/^v/, "");
   const tag = channel === "beta" ? "beta" : `v${cleanVer}`;
   const downloadUrl = `https://github.com/${repo}/releases/download/${tag}/VibeSquad-setup.exe`;
@@ -150,7 +157,7 @@ export function buildLatestJson({ version, channel, signature, repo = DEFAULT_RE
   if (android) platforms["android-aarch64"] = { url: `https://github.com/${repo}/releases/download/${tag}/VibeSquad.apk` };
   return {
     version: cleanVer,
-    notes: notes || defaultReleaseNotes(cleanVer, channel),
+    notes: notes || defaultReleaseNotes(cleanVer, channel, root),
     pub_date: pubDate,
     platforms,
   };
@@ -563,7 +570,7 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
       exec(process.execPath, signerSignArgs(tauriCliJs, keyPath, installerPath), { cwd: root, env: updaterSigningEnv(env, keyPath, {}, updaterKeyPassword()), stdio: "inherit" });
     }
     if (!existsSync(sigPath)) throw new Error(`Signature file missing at ${sigPath}`);
-    const manifest = buildLatestJson({ version: targetVersion, channel, signature: readFileSync(sigPath, "utf8").trim(), android: Boolean(selectApk({ distDir, version: targetVersion, commit })) });
+    const manifest = buildLatestJson({ version: targetVersion, channel, signature: readFileSync(sigPath, "utf8").trim(), android: Boolean(selectApk({ distDir, version: targetVersion, commit })), root });
     writeFileSync(latestJsonPath, JSON.stringify(manifest, null, 2) + "\n");
     log(`[release:${channel}] Wrote signed ${latestJsonPath} for v${targetVersion}`);
   }
@@ -573,7 +580,7 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
     if (!existsSync(sigPath) || !existsSync(latestJsonPath)) throw new Error("Nothing to publish: run the sign stage first.");
     const signature = readFileSync(sigPath, "utf8").trim();
     const apk = selectApk({ distDir, version: targetVersion, commit });
-    const latestManifest = buildLatestJson({ version: targetVersion, channel, signature, android: Boolean(apk) });
+    const latestManifest = buildLatestJson({ version: targetVersion, channel, signature, android: Boolean(apk), root });
     if (!apk && existsSync(join(distDir, "VibeSquad.apk"))) log(`[release:${channel}] Skipping VibeSquad.apk: not built for ${targetVersion}@${commit.slice(0, 7)}.`);
     const licenses = join(distDir, "THIRD-PARTY-LICENSES.txt");
     const assets = [installerPath, sigPath, latestJsonPath, apk, licenses].filter((p) => p && existsSync(p));
