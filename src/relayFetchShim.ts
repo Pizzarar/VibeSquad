@@ -36,6 +36,19 @@ export function relayPathFor(input: string | URL, base: string): string | null {
   return u.pathname + u.search;
 }
 
+/**
+ * idea-2375: true when a relayed fetch() must STREAM over the SSE bridge (client.openWebSocket → the host's
+ * createInProcessStreamBridge) instead of the buffering http frame (createInProcessDispatcher, which holds the whole body
+ * and answers 504 at 60 s). The rule is an explicit opt-in by the caller: a GET whose Accept names text/event-stream
+ * (src/terminalStream.ts and vsShells.ts vsStream send it). Nothing else streams: plain JSON fetches, any other method
+ * and a GET without that Accept keep the buffered path and its 60 s cap. The bridge itself only ever runs a body-less
+ * GET, so a request with a method or body it cannot carry never gets here.
+ */
+export function isRelayStreamRequest(method: string, headers: Headers): boolean {
+  if (method.toUpperCase() !== "GET") return false;
+  return (headers.get("accept") ?? "").split(",").some((t) => t.split(";")[0].trim().toLowerCase() === "text/event-stream");
+}
+
 // ---- SSE parsing (WHATWG "event stream interpretation") ------------------------------------------------------------------
 
 export type SseEvent = { type: string; data: string; lastEventId: string };
@@ -477,6 +490,90 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
     }
   }
 
+  /**
+   * idea-2375: a streaming GET over the relay (see isRelayStreamRequest). Opens a relayed stream on `path` (the host runs
+   * it through the SAME allowlist, device auth and revoke check as an http frame, then the stream bridge) and resolves a
+   * Response whose body yields each chunk as the host writes it, with no overall timeout. The Response resolves on the
+   * first chunk, or on a close before any: 4000+status → that status with no body (a 404 still means "gone"), 1000 → an
+   * empty 200, a host refusal of the open ("ws denied": allowlist, auth or the per-session stream cap) → 403, like the
+   * http frame's 403. After that: a host end (1000) closes the body; a session drop or rekey (1006), an oversize stream
+   * (1009) or a handler fault (1011) ERRORS the body, so a reader's read() rejects and the caller's resume logic runs.
+   * Text frames only: the bridge sends binary frames for non-text content types, and a binary frame errors the stream.
+   * Aborting the signal, or cancelling the body (reader.cancel()), closes the relayed stream on the host too (ws-close,
+   * which destroys the in-process request so the handler's close listeners run).
+   */
+  function relayStream(path: string, signal: AbortSignal | undefined): Promise<Response> {
+    return new Promise<Response>((resolve, reject) => {
+      let ws: RelayWebSocket | null = null;
+      let head = false; // the Response promise has settled
+      let over = false; // this stream is finished, from either end
+      let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const enc = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start: (c) => void (ctrl = c),
+        cancel: () => finish(null), // the reader gave up: tell the host
+      });
+      const respond = (status: number) => {
+        head = true;
+        try {
+          resolve(new Response(status === 200 ? body : null, { status }));
+        } catch {
+          reject(netError(`stream answered ${status}`)); // a status a Response cannot carry (1xx)
+        }
+      };
+      /** The one exit: settles the Response or ends its body, then closes the relayed stream (a no-op if the host already did). */
+      function finish(err: unknown, status = 200) {
+        if (over) return;
+        over = true;
+        signal?.removeEventListener("abort", onAbort);
+        const w = ws;
+        ws = null;
+        if (w) {
+          w.onmessage = null;
+          w.onclose = null;
+          w.close(); // sends ws-close unless the host closed first
+        }
+        if (!head) {
+          if (err) {
+            head = true;
+            reject(err);
+          } else respond(status);
+        }
+        try {
+          if (err) ctrl?.error(err);
+          else ctrl?.close();
+        } catch {}
+      }
+      const onAbort = () => finish(abortError(signal!));
+      if (signal?.aborted) return reject(abortError(signal));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      void (async () => {
+        let w: RelayWebSocket;
+        try {
+          const c = await live();
+          if (over) return;
+          w = await c.openWebSocket(path);
+        } catch (e) {
+          if (/denied/i.test(String((e as Error)?.message))) return finish(null, 403);
+          return finish(e instanceof TypeError ? e : netError(String((e as Error)?.message ?? e)));
+        }
+        if (over) return void w.close(); // aborted while opening
+        ws = w;
+        w.onmessage = (ev) => {
+          if (typeof ev.data !== "string") return finish(netError("binary frame on a text stream"));
+          if (!head) respond(200);
+          if (ev.data) ctrl?.enqueue(enc.encode(ev.data));
+        };
+        w.onclose = (ev) => {
+          ws = null; // already closed on the host side
+          if (ev.code === 1000) return finish(null);
+          if (!head && ev.code >= 4000 && ev.code < 5000) return finish(null, ev.code - 4000);
+          finish(netError(`stream closed (${ev.code})`));
+        };
+      })();
+    });
+  }
+
   const relayFetch = async function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const url = typeof input === "string" || input instanceof URL ? String(input) : (input as Request).url;
     const path = relayPathFor(url, win.location.href);
@@ -492,6 +589,7 @@ export function installRelayFetchShim(opts: RelayShimOptions): RelayShim {
     });
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     if (signal?.aborted) throw abortError(signal);
+    if (isRelayStreamRequest(req.method, req.headers)) return relayStream(path, signal ?? undefined);
     const body = req.method === "GET" || req.method === "HEAD" ? undefined : new Uint8Array(await req.arrayBuffer());
     const work = (async () => {
       const c = await live();
