@@ -2848,6 +2848,9 @@ function attributeReviewerAgent(unit, implementer, index) {
   return revs.slice().sort((x, y) => (y.createdAt ?? 0) - (x.createdAt ?? 0))[0];
 }
 
+/** usa-86: the one reviewer-less shim: an "unknown-review" unit keeps the legacy "gemini-review" name in workflow modes and byWorkflow groups. */
+function wfReviewerFamily(reviewerFamily) { return reviewerFamily === "unknown-review" ? "gemini-review" : reviewerFamily; }
+
 /** Reviewer family for a merged unit: the attributed reviewer run's provider -> `${providerFamily}-review`. No reviewer run found:
  * "unknown-review" when the unit was reviewed (reviewRounds > 0) or the implementer is known (usa-86: no longer assumed Gemini, so a
  * Gemini-written unit is not counted as Gemini x Gemini self-review), else "no-review". */
@@ -2901,7 +2904,7 @@ function buildByWorkflow(merged, agentById) {
         workflowMode, implementerModel: u.implementerModel ?? (implementer?.model ? baseModel(implementer.model) : null), stakes: u.stakes ?? (implementer ? (implementer.stakes ?? "normal") : null),
         // usa-86 (lead decision, keep): same wfReviewerFamily shim as the mode name, so reviewer-less units stay "-> gemini-review"
         // and the owner's era cohorts do not split; the unit's own reviewerFamily still says "unknown-review".
-        reviewerFamily: (u.reviewerFamily === "unknown-review" ? "gemini-review" : u.reviewerFamily) ?? null,
+        reviewerFamily: wfReviewerFamily(u.reviewerFamily) ?? null,
         wfSources: new Set(),
         families: new Map(),
         units: 0, firstTryPassCount: 0, firstTryKnown: 0, reviewRoundsSum: 0, costUsd: 0,
@@ -4553,8 +4556,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     const reviewerFamily = attributeReviewerFamily(u, implementer, reviewer);
     // usa-86: the derived workflow-mode name keeps the legacy "-> gemini-review" suffix when no reviewer run was found, so existing
     // byWorkflow cohort keys (and persisted ledger modes) do not split; only the unit's reviewerFamily field says "unknown-review".
-    const wfReviewerFamily = reviewerFamily === "unknown-review" ? "gemini-review" : reviewerFamily;
-    const workflow = classifyWorkflow(u, implementer, wfReviewerFamily);
+    const workflow = classifyWorkflow(u, implementer, wfReviewerFamily(reviewerFamily));
     const startMs = implementer?.createdAt ?? u.firstBranchCtMs ?? null;
     const unitCycleMs = startMs !== null && startMs !== undefined && mergedAtMs !== null ? Math.max(0, mergedAtMs - startMs) : null;
     const isFixUnit = (typeof u.unit === "string" && /^(fix|hotfix)-/i.test(u.unit)) || (typeof u.subject === "string" && FIX_UNIT_RE.test(u.subject));
@@ -4580,7 +4582,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       const total = shareRuns.reduce((n, a) => n + (a.costUsd ?? 0), 0);
       implementerShares = shareRuns.map((a) => ({
         agentId: a.agentId, provider: a.provider, profile: a.profile, family: a.family ?? null,
-        model: a.model ? baseModel(a.model) : null, workflowMode: classifyWorkflowMode(u, a, wfReviewerFamily),
+        model: a.model ? baseModel(a.model) : null, workflowMode: classifyWorkflowMode(u, a, wfReviewerFamily(reviewerFamily)),
         costUsd: a.costUsd ?? 0, inputTokens: a.inputTokens ?? 0, outputTokens: a.outputTokens ?? 0, turns: a.turns ?? 0,
         share: total > 0 ? (a.costUsd ?? 0) / total : 1 / shareRuns.length,
       }));

@@ -605,7 +605,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     <>
       <section data-testid="usage-providers-table-wrap" onKeyDown={onProvEsc}>
         {providerRows.length === 0 ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div> : (
-          <div className="usage-table-wrap">
+          <div className="usage-table-wrap usage-prov-wrap">
             <table className="usage-table usage-prov-table" data-testid="usage-providers-table">
               <thead><tr><th className="usage-prov-name-cell">Provider</th><th>Status</th><th>Nearest limit</th><th className="num usage-prov-opt">Live</th><th className="num">Today</th><th className="num usage-prov-opt">7d</th><th className="num">$/unit</th><th className="num usage-prov-opt">First-try</th></tr></thead>
               <tbody>

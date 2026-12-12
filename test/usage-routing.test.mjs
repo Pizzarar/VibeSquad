@@ -330,3 +330,66 @@ test("usa-86 r3 m3: failoverSeams marks where a truncated kind runs out of rows 
   assert.deepEqual(failoverSeams(rows, { total7d: 4, byWhy: { failover: 2, soft: 2 }, byMove: [] }), [], "nothing truncated, no seam");
   assert.deepEqual(failoverSeams(rows, undefined), []);
 });
+
+// ---- usa-86 r2: default-suite browser checks (no env gate) ----
+const withUnknownReviewer = (d) => { d.routing.reviewMatrix7d.claude.unknown = 2; d.routing.reviewMatrix.claude.unknown = 3; };
+
+test("usa-86 r2 m3/m2: unknown reviewer family shows the 'N reviewer unknown' header, an Unknown column and the legend text (7d and all time)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage({ mutate: withUnknownReviewer });
+  try {
+    await openDesktopUsage(page);
+    await routingTab(page);
+    const head = () => page.locator('[data-testid="usage-routing-matrix"] .usage-panel-head').innerText();
+    assert.match(await head(), /2 reviewer unknown/);
+    assert.ok((await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family="unknown"]').innerText()).includes("Unknown"));
+    assert.match(await page.locator('[data-testid="usage-routing-matrix-legend"]').innerText(), /Unknown = no run found for that side/);
+    assert.equal(await page.locator('[data-testid="usage-routing-matrix-table"] td[data-self="true"]').count(), 1, "unknown is never flagged self-review");
+    await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+    assert.match(await head(), /3 reviewer unknown/);
+  } finally { await context.close(); }
+});
+
+test("usa-86 r2 m2: phone 390 matrix (7d and all time, with an Unknown column) fits without scrolling", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await newPage({ phone: true, mutate: withUnknownReviewer });
+  try {
+    await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=routing`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-testid="usage-routing-matrix-table"]', { timeout: 15000 });
+    const fit = () => page.evaluate(() => { const w = document.querySelector('[data-testid="usage-routing-matrix-table"]')?.closest(".usage-table-wrap"); return w ? { sw: w.scrollWidth, cw: w.clientWidth } : null; });
+    for (const win of ["7d", "all"]) {
+      if (win === "all") await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+      const m = await fit();
+      assert.ok(m && m.sw <= m.cw, `${win} matrix fits at 390 (${JSON.stringify(m)})`);
+    }
+  } finally { await context.close(); }
+});
+
+test("usa-86 r2 M1: phone sticky cells are painted the colour of the surface behind them (Boring + Fun, light + dark)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const scheme of ["light", "dark"]) {
+    const { context, page } = await newPage({ phone: true, scheme });
+    try {
+      for (const tab of ["routing", "providers"]) {
+        await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=${tab}`, { waitUntil: "domcontentloaded" });
+        const sel = tab === "routing" ? '[data-testid="usage-routing-matrix-table"] tbody th[scope="row"]' : ".usage-prov-table tbody .usage-prov-name-cell";
+        await page.waitForSelector(sel, { timeout: 15000 });
+        await page.addStyleTag({ content: "*, *::before, *::after { transition: none !important; animation: none !important; }" }); // read settled colours, not a mid-fade value
+        for (const vibe of ["boring", "fun"]) {
+          const r = await page.evaluate(([sel, vibe]) => {
+            const h = document.documentElement;
+            if (vibe === "boring") h.setAttribute("data-vibe", "boring"); else h.removeAttribute("data-vibe");
+            const th = document.querySelector(sel);
+            let a = th.closest(".usage-table-wrap"); let behind = null;
+            while (a) { const b = getComputedStyle(a).backgroundColor; if (b && b !== "rgba(0, 0, 0, 0)") { behind = b; break; } a = a.parentElement; }
+            const wrap = th.closest(".usage-table-wrap");
+            return { sticky: getComputedStyle(th).backgroundColor, behind, fade: getComputedStyle(wrap).getPropertyValue("--usage-tbl-bg").trim(), after: getComputedStyle(th, "::after").content };
+          }, [sel, vibe]);
+          assert.ok(r.behind, `${scheme} ${vibe} ${tab}: a surface exists behind the table`);
+          assert.equal(r.sticky, r.behind, `${scheme} ${vibe} ${tab}: sticky cell matches its surface`);
+          assert.notEqual(r.after, "none", `${scheme} ${vibe} ${tab}: the sticky edge pseudo-element is drawn`);
+        }
+      }
+    } finally { await context.close(); }
+  }
+});
