@@ -1004,7 +1004,7 @@ test('model guard: an empty advertised list trusts the profile (no guard, no fai
   assert.ok(!r.tl.some((e) => e.type === 'error' || e.type === 'exit' || (e.type === 'stderr' && /model unavailable/.test(e.line))));
 });
 test('redactStderr / rpcErrorText: token-like strings never reach the error text', () => {
-  const lines = ['Authorization: Bearer abc.def-123', 'OPENAI_API_KEY=sk-live1234567890abcd', 'tok eyJhbGciOiJIUzI1.eyJzdWIiOiIx.sig_nat', 'blob ' + 'A'.repeat(48), 'plain failure'];
+  const lines = ['Authorization: Bearer abc.def-123', 'OPENAI_API_KEY=sk-live1234567890abcd', 'tok eyJhbGciOiJIUzI1.eyJzdWIiOiIx.sig_nat', 'blob ' + 'A'.repeat(48), 'plain failure']; // gitleaks:allow fake tokens: redaction test input
   const t = rpcErrorText({ message: 'Internal error' }, lines);
   for (const bad of ['abc.def-123', 'sk-live', 'eyJhbGci', 'AAAAAAAAAAAA']) assert.ok(!t.includes(bad), bad);
   assert.match(t, /plain failure/);
@@ -1016,7 +1016,7 @@ test('redactStderr: short quoted JSON tokens go; ordinary "api_key: <word>" erro
   assert.equal(redactStderr('invalid api_key: missing'), 'invalid api_key: missing');
   assert.equal(redactStderr('401 api_key: required for this model'), '401 api_key: required for this model');
   assert.equal(redactStderr('API_KEY=short'), 'API_KEY=[redacted]');
-  assert.equal(redactStderr('api_key: sk-live1234567890abcd'), 'api_key=[redacted]');
+  assert.equal(redactStderr('api_key: sk-live1234567890abcd'), 'api_key=[redacted]'); // gitleaks:allow fake token: redaction test input
   assert.equal(redactStderr('password: hunter2'), 'password=[redacted]');
   // r2: pure-number values of count/limit fields are not secrets; secret-ish names keep theirs
   assert.equal(redactStderr('max_tokens: 4096'), 'max_tokens: 4096');
@@ -1030,7 +1030,7 @@ test('stderr tail reaches the agent error event on an RPC error without data', a
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
     if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
-    if (m.method === 'session/prompt') { child.stderr.write('ERROR 400 model_not_found token=sk-secret123456789\n'); setTimeout(() => child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'Internal error' } }), 20); }
+    if (m.method === 'session/prompt') { child.stderr.write('ERROR 400 model_not_found token=sk-secret123456789\n'); setTimeout(() => child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'Internal error' } }), 20); } // gitleaks:allow fake token: redaction test input
   });
   const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
   const id = runner.create({ provider: 'codex', cwd: '.' });

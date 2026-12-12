@@ -6,7 +6,7 @@ import { after, describe, test } from "node:test";
 import { checkCertPin, parseSignerSha256, signAndVerifyApk, verifyApkCert } from "../server/build-android.mjs";
 import { parseKeytoolSha256, rotateAndroidKeystore } from "../scripts/rotate-android-keystore.mjs";
 
-const SECRET = "s3cr3t-Pa55-xyz";
+const SECRET = "s3cr3t-Pa55-xyz"; // gitleaks:allow fake keystore password fixture
 const FP = "ab".repeat(32);
 const FP2 = "cd".repeat(32);
 const certs = (fp) => `Signer #1 certificate DN: CN=VibeSquad\nSigner #1 certificate SHA-256 digest: ${fp}\n`;

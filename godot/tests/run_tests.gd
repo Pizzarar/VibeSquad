@@ -14,8 +14,8 @@ const Dock := preload("res://addons/vs_playtest/dock.gd")
 const Settings := preload("res://addons/vs_playtest/settings.gd")
 
 ## B2b fixtures: never real tokens.
-const DEV_TOKEN := "Tk3n_B2b-test0123456789abcdefGHIJKLmnopqrstu"
-const DEV_TOKEN_2 := "Second_B2b-tok3n9876543210ZYXWVUTSrqponmlkj"
+const DEV_TOKEN := "Tk3n_B2b-test0123456789abcdefGHIJKLmnopqrstu" # gitleaks:allow fake device-token fixture (never a real token)
+const DEV_TOKEN_2 := "Second_B2b-tok3n9876543210ZYXWVUTSrqponmlkj" # gitleaks:allow fake device-token fixture (never a real token)
 ## B2b CA pin fixture: a throwaway self-signed P-256 CA (public cert only; its key was deleted). Expected fingerprints
 ## computed outside Godot, the way server/auth.mjs caFingerprint does it:
 ##   node: createHash("sha256").update(new X509Certificate(pem).raw).digest("hex").toUpperCase() -> pairs joined by ":"
