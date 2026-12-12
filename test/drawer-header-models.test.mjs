@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
@@ -17,6 +17,7 @@ async function loadDrawerModelHelpers() {
   const tsSnippet = drawerSrc.slice(startIdx, endIdx);
   // src imports GEMINI_TOP_MODEL from server/model-ids.mjs; the extracted snippet gets the same value inline.
   const jsSnippet = `const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
+const GEMINI_CHEAP_MODEL = ${JSON.stringify(GEMINI_CHEAP_MODEL)};
 ${stripTypeScriptTypes(tsSnippet)}`;
   const mod = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(jsSnippet)}`);
   return { mod, drawerSrc };
@@ -43,7 +44,7 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
   const agyOpts = buildProviderModelOptions("antigravity-cli", "gemini-4-argon");
   assert.ok(agyOpts.length >= 3, `Expected >= 3 antigravity-cli options, got ${agyOpts.length}`);
   assert.equal(agyOpts[0], "gemini-4-argon");
-  assert.ok(agyOpts.includes("gemini-3.8-flash"));
+  assert.ok(agyOpts.includes(GEMINI_CHEAP_MODEL));
 
   const codexOpts = buildProviderModelOptions("codex", "gpt-5.4");
   assert.ok(codexOpts.length >= 4, `Expected >= 4 codex options, got ${codexOpts.length}`);

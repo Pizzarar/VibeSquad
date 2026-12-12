@@ -727,6 +727,7 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
   if (msg && BALANCE_ERROR_RE.test(msg)) return { kind: "balance", ttlMs: BALANCE_CAP_TTL_MS, msg };
   // A runner from before the spawnErrorMessage cwd check still names the binary when the agent's cwd is gone: not a binary fault.
   if (msg && BINARY_MISSING_RE.test(msg)) return cwd && !safeExists(exists, cwd) ? null : { kind: "binary-missing", ttlMs: BINARY_CAP_TTL_MS, msg };
+  if (e.type === "exit" && e.modelUnavailable === true) return null; // flash-gone r2: one spawn's model id, never a provider fault (no cap)
   if (e.type === "exit" && e.upstream === true) return { kind: "upstream", ttlMs: UPSTREAM_CAP_TTL_MS, msg };
   return null;
 }
@@ -1998,7 +1999,9 @@ export class RunnerBackend {
       // already ended (completed, or failed and handed off at its own turn_ended) is never a reason to resume (invariant 3).
       const diedMidTurn = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed";
       const isQuotaWall = (fault === "quota" || fault === "balance") && diedMidTurn;
-      if (!emittedUpstream && (e.upstream === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
+      // flash-gone r2: a model-unavailable start (acp guard) fails over THIS spawn only (upstream_exit respawn), logged once; no provider cap above.
+      if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
+      if (!emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
       }
     }

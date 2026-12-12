@@ -52,6 +52,12 @@ test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, fa
   assert.equal(deriveWfArm({ provider: "opencode", model: "deepseek/deepseek-v4-pro" }), "dsp");
   assert.equal(deriveWfArm({ model: "deepseek/deepseek-flash" }), "dsf");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-3.8-flash" }), "flash");
+  // flash-gone: the cheap tier is Carbon-low and stays wf=flash; the Carbon arm (bare / -medium) stays wf=carbon
+  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-low" }), "flash");
+  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-high" }), "gemini");
+  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-carbon-low" }), "carbon");
+  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-carbon-medium" }), "carbon");
+  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-carbon" }), "carbon");
   assert.equal(deriveWfArm({ provider: "claude" }), "claude");
   assert.equal(deriveWfArm({ provider: "codex", model: "gpt-x" }), "codex");
   assert.equal(deriveWfArm({}), "unknown");

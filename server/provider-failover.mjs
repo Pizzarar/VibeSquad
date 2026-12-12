@@ -5,7 +5,7 @@ import { updateJsonFileSync } from "./file-lock.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
-import { GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
 import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
@@ -152,7 +152,7 @@ const BUILTIN_FALLBACK_PROFILES = [
     name: "Pre-check - Flash",
     role: "worker",
     provider: "antigravity-cli",
-    model: "gemini-3.8-flash",
+    model: GEMINI_CHEAP_MODEL,
     modeId: "default",
     thinkingOptionId: "low",
     featureValues: { approvalPolicy: "skip" },

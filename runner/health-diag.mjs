@@ -84,7 +84,7 @@ export function matchProviderProcess(proc) {
       return 'claude';
     }
     if (/(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i.test(cmd)) return 'antigravity-cli';
-    if (/@zed-industries[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return 'codex';
+    if (/@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return 'codex';
   }
 
   if (img === 'claude' || exe === 'claude') {

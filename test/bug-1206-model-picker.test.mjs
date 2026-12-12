@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = readFileSync(resolve(ROOT, "src", "DrawerHeader.tsx"), "utf8");
@@ -15,6 +15,7 @@ function slice(from, to) {
 }
 async function load() {
   const js = `const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
+const GEMINI_CHEAP_MODEL = ${JSON.stringify(GEMINI_CHEAP_MODEL)};
 ${stripTypeScriptTypes(slice("export function thinkingLevelsFor", "export function nextModeInCycle"))}
 ${stripTypeScriptTypes(slice("export const PROVIDER_MODEL_HINTS", "export const providerModelsCache"))}
 ${stripTypeScriptTypes(slice("export function effectiveStagedSwitch", "export function resolveProviderSwitchTarget").replace(/export type ProviderSwitchTarget[^\n]*\n/, ""))}`;

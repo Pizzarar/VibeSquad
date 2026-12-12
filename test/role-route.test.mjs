@@ -216,7 +216,7 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
   assert.equal(resolveRoute({ role: "Pre-check", stakes: "tierA-security" }).model, "gemini-4-neon");
   // A2 (idea-986): mechanical walks the cheap order (Gemini Flash > Claude Haiku > opencode), also for a claude-first role.
   const lm = resolveRoute({ role: "lead", stakes: "mechanical" });
-  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier], [A, "gemini-3.8-flash", "medium", "cheap"]);
+  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier], [A, "gemini-4-neon-low", "medium", "cheap"]);
   const lmA = resolveRoute({ role: "lead", stakes: "mechanical", caps: [A] });
   assert.deepEqual([lmA.provider, lmA.model, lmA.effort, lmA.tier], [C, "claude-haiku-5-5", "low", "cheap"]);
 });
@@ -235,12 +235,12 @@ test("R7: opencode cheap rung is DeepSeek Flash (mechanical + cheap-tier roles);
   assert.deepEqual(DEFAULT_TIER_LADDER[A], {
     top: { model: "gemini-4-neon", effort: "high" },
     mid: { model: "gemini-4-neon" },
-    cheap: { model: "gemini-3.8-flash" },
+    cheap: { model: "gemini-4-neon-low" },
   });
   const wo = (stakes) => resolveRoute({ role: "work-order", stakes, caps: [] });
   // A2 (idea-986): mechanical walks Gemini Flash > Claude Haiku > opencode, so the DeepSeek Flash rung is reached only
   // when both others are capped (cheap tier never resolves to DeepSeek by default).
-  assert.deepEqual([wo("mechanical").provider, wo("mechanical").model, wo("mechanical").tier], [A, "gemini-3.8-flash", "cheap"]);
+  assert.deepEqual([wo("mechanical").provider, wo("mechanical").model, wo("mechanical").tier], [A, "gemini-4-neon-low", "cheap"]);
   const woLast = resolveRoute({ role: "work-order", stakes: "mechanical", caps: [A, C] });
   assert.deepEqual([woLast.provider, woLast.model, woLast.tier], [O, "deepseek/deepseek-flash", "cheap"]);
   assert.deepEqual([wo("normal").model, wo("normal").tier], ["deepseek/deepseek-v4-pro", "mid"]);

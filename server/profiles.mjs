@@ -20,7 +20,7 @@ import {
 } from "./provider-failover.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
-import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
 import { PROVIDER_IDS } from "./provider-registry.mjs";
 
 export {
@@ -407,7 +407,7 @@ export const DEFAULT_PACK_PROFILES = [
     icon: "search",
     color: "emerald",
     provider: "antigravity-cli",
-    model: "gemini-3.8-flash",
+    model: GEMINI_CHEAP_MODEL,
     modeId: "default",
     thinkingOptionId: "low",
     featureValues: {
@@ -422,7 +422,7 @@ export const DEFAULT_PACK_PROFILES = [
     icon: "search",
     color: "emerald",
     provider: "antigravity-cli",
-    model: "gemini-3.8-flash",
+    model: GEMINI_CHEAP_MODEL,
     modeId: "plan",
     thinkingOptionId: "low",
     featureValues: {

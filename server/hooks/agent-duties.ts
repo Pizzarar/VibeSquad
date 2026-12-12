@@ -52,7 +52,7 @@ import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normali
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { normalizeStakes, resolveStakesRoute, routeProviderFamily } from "../stakes-ladder.mjs";
-import { AGY_CLAUDE_FAMILY, migrateModelId } from "../model-ids.mjs";
+import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
@@ -140,7 +140,7 @@ export const HANDOFF_AUTO_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT;
 export const HANDOFF_HARD_CAP_TOKENS = LEAD_HARD_CAP_DEFAULT;
 export const HANDOFF_PROMPT_TOKENS = LEAD_FLAG_DEFAULT;
 export const HANDOFF_READY_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT;
-export const DIGEST_PROVIDER = "antigravity-cli/gemini-3.8-flash";
+export const DIGEST_PROVIDER = `antigravity-cli/${GEMINI_CHEAP_MODEL}`;
 export const DIGEST_PROFILE = "Pre-check - Flash";
 /**
  * idea-1707: the name a digest SPAWNS by (the profile label + VS_PROFILE hint). The role, not DIGEST_PROFILE: the role route at

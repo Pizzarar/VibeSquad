@@ -26,6 +26,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDist, findBrowser, PLAYWRIGHT_MISSING, resolvePlaywrightInfo } from "../scripts/ui-overlap/env.mjs";
+import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, "..");
@@ -315,9 +316,9 @@ test("U11: live click-through of the 5 core UI flows", { timeout: 180000 }, asyn
     await model.waitFor({ timeout: 15000 });
     assert.equal(await model.inputValue(), "gemini-4-neon", "staged model should default to gemini-4-neon");
 
-    await model.selectOption("gemini-3.8-flash");
-    await waitFor(async () => (await model.inputValue()) === "gemini-3.8-flash", 10000, "model to update");
-    assert.equal(await model.inputValue(), "gemini-3.8-flash", "selected model should update in place");
+    await model.selectOption(GEMINI_CHEAP_MODEL);
+    await waitFor(async () => (await model.inputValue()) === GEMINI_CHEAP_MODEL, 10000, "model to update");
+    assert.equal(await model.inputValue(), GEMINI_CHEAP_MODEL, "selected model should update in place");
     assertNoErrors();
   });
 
