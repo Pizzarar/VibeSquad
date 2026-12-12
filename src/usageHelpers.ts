@@ -187,10 +187,15 @@ export type UsageData = {
   burstCohorts?: BurstCohorts;
   readyTime?: ReadyTime | null;
   compaction?: CompactionStats | null;
-  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: { role: string; provider: string; runs: number; costUsd: number; turns: number }[] };
+  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: RoleProviderRow[]; failovers?: FailoverRow[]; reviewMatrix?: ReviewMatrix };
   /** usa-80: one row per registry + custom provider (server/providers-catalog.mjs buildProviderOverview). */
   providers?: ProviderRow[];
 };
+
+/** usa-81 routing health rows (server/providers-catalog.mjs buildRoutingHealth). */
+export type RoleProviderRow = { role: string; provider: string; runs: number; costUsd: number; turns: number };
+export type FailoverRow = { at: string; agentId?: string; lane?: string | null; role: string; why: string; from: string | null; to: string; tier?: string | null };
+export type ReviewMatrix = Record<string, Record<string, number>>;
 
 /** usa-80 provider row. Spend/units follow the squad filter; limits, credits and status are global. */
 export type ProviderStatus = "ok" | "capped" | "off" | "stale" | "not installed";
@@ -1329,9 +1334,19 @@ export function nearestLimit(r: Pick<ProviderRow, "limits">): ProviderLimit | nu
   return own.length ? sortProviderLimits(own)[0] : null;
 }
 /** "62% · 5h", or "no limit data yet" (never 0%) when the provider reports no limit rows. */
-export function providerLimitText(r: Pick<ProviderRow, "limits">): string {
+export function providerLimitText(r: Pick<ProviderRow, "limits">, now?: number): string {
   const n = nearestLimit(r);
-  return n ? `${Math.round(n.usedPct)}% · ${n.window}` : "no limit data yet";
+  if (!n) return "no limit data yet";
+  const base = `${Math.round(n.usedPct)}% · ${n.window}`;
+  return now !== undefined && n.checkedAt && limitIsStale(n.checkedAt, now) ? `${base} · ${limitSampledText(n.checkedAt, now)}` : base;
+}
+/** The status why-line, or "" when it only restates the limit already shown ("weekly window at 100%" next to "100% · weekly"). */
+export function providerWhyText(r: Pick<ProviderRow, "status" | "statusDetail" | "limits">): string {
+  const d = (r.statusDetail ?? "").trim();
+  if (!d || r.status === "ok") return "";
+  const n = nearestLimit(r);
+  if (n && new RegExp(`^${n.window}\\s+window\\s+at\\s+${Math.round(n.usedPct)}%$`, "i").test(d)) return "";
+  return d;
 }
 export const providerSpendText = (usd: number): string => (usd > 0 ? usdText(usd) : "$0");
 /** Live agents by role as "2 implement · 1 review", biggest first. */
@@ -1347,12 +1362,14 @@ export function providerRoles7dText(rp: readonly { role: string; provider: strin
   return e.length ? e.map(([k, n]) => `${k} ${n}`).join(" · ") : "none in 7d";
 }
 /** Sparkline geometry for spendByDay: bar heights as 0..100 percentages of the max, plus a text total for screen readers. */
-export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string } | null {
+export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string; caption: string } | null {
   if (!days || !days.length) return null;
   const max = Math.max(...days.map((d) => d.costUsd), 0);
   const bars = days.map((d) => ({ day: d.day, costUsd: d.costUsd, pct: max > 0 ? Math.max(d.costUsd > 0 ? 6 : 0, Math.round((d.costUsd / max) * 100)) : 0 }));
   const total = days.reduce((a, d) => a + d.costUsd, 0);
-  return { bars, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
+  const peak = days.reduce((a, d) => (d.costUsd > a.costUsd ? d : a), days[0]);
+  const caption = max > 0 ? `total ${providerSpendText(total)} · peak ${providerSpendText(peak.costUsd)} (${peak.day.slice(5)})` : "no spend in 7d";
+  return { bars, caption, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
 }
 /** Provider rows in the order the server sent them (registry, then custom); capped first so a problem is never below the fold. */
 export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {
@@ -1382,4 +1399,51 @@ export function providerModels(profiles: readonly Pick<ProfileRow, "provider" | 
   const famOk = !!r.family && r.family !== r.id && !(allIds ?? []).includes(r.family);
   for (const p of profiles ?? []) if (p.provider === r.id || (famOk && p.provider === r.family)) { const k = p.model ?? "unknown"; m.set(k, (m.get(k) ?? 0) + p.runs); }
   return [...m].map(([model, runs]) => ({ model, runs })).sort((a, b) => b.runs - a.runs || a.model.localeCompare(b.model));
+}
+
+// ---- usa-84: Routing tab models ----
+const ROUTING_LOG_OPEN = 20;
+/** Role x provider grid (7d). Columns are whatever providers appear in the data, most runs first; rows are roles, busiest first. */
+export function roleProviderGrid(rp: readonly RoleProviderRow[] | undefined): { providers: string[]; rows: { role: string; total: number; cells: Record<string, RoleProviderRow> }[]; totalRuns: number } | null {
+  const live = (rp ?? []).filter((g) => g.runs > 0);
+  if (!live.length) return null;
+  const pt = new Map<string, number>();
+  const rt = new Map<string, { total: number; cells: Record<string, RoleProviderRow> }>();
+  for (const g of live) {
+    pt.set(g.provider, (pt.get(g.provider) ?? 0) + g.runs);
+    const r = rt.get(g.role) ?? { total: 0, cells: {} };
+    r.total += g.runs;
+    const c = r.cells[g.provider];
+    r.cells[g.provider] = c ? { ...c, runs: c.runs + g.runs, costUsd: c.costUsd + g.costUsd, turns: c.turns + g.turns } : { ...g };
+    rt.set(g.role, r);
+  }
+  return {
+    providers: [...pt].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]),
+    rows: [...rt].map(([role, v]) => ({ role, ...v })).sort((a, b) => b.total - a.total || a.role.localeCompare(b.role)),
+    totalRuns: live.reduce((s, g) => s + g.runs, 0),
+  };
+}
+/** Secondary line for a grid cell: "$1.20 · 5 turns". */
+export function gridCellDetail(c: Pick<RoleProviderRow, "costUsd" | "turns">): string {
+  return `${providerSpendText(c.costUsd)} · ${c.turns} turn${c.turns === 1 ? "" : "s"}`;
+}
+export const FAILOVER_WHY_LABEL: Record<string, string> = { failover: "failover", soft: "soft (near cap)", "all-capped": "all capped" };
+/** Failover log, newest first; `open` rows shown, the rest behind a toggle. */
+export function failoverLogRows(fo: readonly FailoverRow[] | undefined, expanded: boolean, open = ROUTING_LOG_OPEN): { rows: FailoverRow[]; hidden: number } {
+  const all = [...(fo ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  return { rows: expanded ? all : all.slice(0, open), hidden: expanded ? 0 : Math.max(0, all.length - open) };
+}
+/** "claude → antigravity-cli"; all-capped has no move, so it reads "ran on X (capped)". */
+export function failoverMoveText(f: Pick<FailoverRow, "from" | "to" | "why">, label: (id: string) => string = (x) => x): string {
+  if (f.why === "all-capped") return `ran on ${label(f.to)} (capped)`;
+  return `${f.from ? label(f.from) : "unknown"} → ${label(f.to)}`;
+}
+/** Writer family x reviewer family. Same-family cells are flagged self-review. Null when there are no reviewed units. */
+export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: string[]; reviewers: string[]; cell: (w: string, r: string) => number; total: number; self: number; selfPct: number | null } | null {
+  const entries = Object.entries(m ?? {}).flatMap(([w, row]) => Object.entries(row ?? {}).filter(([, n]) => n > 0).map(([r, n]) => [w, r, n] as const));
+  if (!entries.length) return null;
+  const sum = (k: 0 | 1) => { const t = new Map<string, number>(); for (const e of entries) t.set(e[k], (t.get(e[k]) ?? 0) + e[2]); return [...t].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]); };
+  const total = entries.reduce((s, e) => s + e[2], 0);
+  const self = entries.filter((e) => e[0] === e[1]).reduce((s, e) => s + e[2], 0);
+  return { writers: sum(0), reviewers: sum(1), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: total ? self / total : null };
 }

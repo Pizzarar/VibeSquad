@@ -6709,6 +6709,32 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .usage-prov-table .usage-prov-opt { display: none; }
 }
 
+.usage-prov-spark-cap { margin-left: var(--sp-2, 8px); white-space: nowrap; }
+.usage-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.usage-routing-sec { display: flex; flex-direction: column; gap: var(--sp-2, 8px); min-width: 0; margin-bottom: var(--sp-3, 12px); }
+.usage-routing-wrap { background: linear-gradient(to right, var(--panel) 30%, transparent) 0 0 / 36px 100% no-repeat local, linear-gradient(to left, var(--panel) 30%, transparent) 100% 0 / 36px 100% no-repeat local, linear-gradient(to right, var(--line), transparent) 0 0 / 10px 100% no-repeat scroll, linear-gradient(to left, var(--line), transparent) 100% 0 / 10px 100% no-repeat scroll; }
+.usage-routing-table th, .usage-routing-table td { white-space: nowrap; }
+.usage-routing-table th[scope="row"] { text-align: left; }
+.usage-routing-cell b { display: block; font-variant-numeric: tabular-nums; }
+.usage-routing-sub { display: block; }
+.usage-matrix-cell.is-self { background: var(--well); box-shadow: inset 0 0 0 2px var(--amber-t); }
+.usage-matrix-cell.is-self.is-none { box-shadow: none; }
+.usage-matrix-self { color: var(--amber-t); font-weight: 600; }
+.usage-fo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.usage-fo-row { display: grid; grid-template-columns: 7.5em minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: var(--sp-1, 4px) var(--sp-2, 8px); background: var(--panel-alt); border: 1px solid var(--line); font-size: 12px; min-width: 0; }
+.usage-fo-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage-fo-move, .usage-fo-role { overflow-wrap: anywhere; }
+.usage-fo-why { justify-self: start; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.usage-fo-why.is-all-capped { color: var(--pink-t); border-color: currentColor; }
+.usage-fo-why.is-soft { color: var(--amber-t); border-color: currentColor; }
+.usage-fo-why.is-failover { color: var(--cyan-t); border-color: currentColor; }
+.usage-routing-more { align-self: flex-start; font: inherit; font-size: 12px; color: var(--cyan-t); background: none; border: 1px solid var(--line); min-height: 28px; padding: 0 var(--sp-3, 12px); cursor: pointer; }
+@media (max-width: 600px) {
+  .usage-fo-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .usage-fo-move { grid-column: 1 / -1; }
+  .usage-routing-more { min-height: 44px; }
+}
+
 /* ---- Desk Psycho U2: cross-squad Needs-you spine in the left sidebar (BoringInbox, src/BoringInbox.tsx) ------------------------
    PC-98 Hypnospace chrome: 1-2px bevels on panel/well fills. Dim text = var(--muted) colour, fully opaque; muted/panel is >= 4.5:1 in
    dark (#b5a5d8 on #21163d) and light (#574268 on #ebe0e8). Scoped to .sidebar so Normal (html[data-vibe="boring"], boring.css) is untouched. */
