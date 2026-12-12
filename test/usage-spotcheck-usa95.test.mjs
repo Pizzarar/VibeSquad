@@ -39,7 +39,7 @@ test("usa-95 #2: a capped account| sub (opencode-go) shows in the sub-cap lines 
 
 test("usa-95 #2: pool capReason subs keep their line; an ok account sub adds none", () => {
   const box = providerBoxes([row("opencode", { subCaps: [{ id: "opencode-qwen", sub: "qwen", reason: "429 from pool" }] })], NOW)[0];
-  assert.deepEqual(boxSubCapLines(box.subs).map((c) => c.text), ["qwen · capped: 429 from pool"]);
+  assert.deepEqual(boxSubCapLines(box.subs).map((c) => c.text), ["Qwen · capped: 429 from pool"]);
   const ok = providerBoxes([ocRow([dsSa(), goSa()])], NOW)[0];
   assert.deepEqual(boxSubCapLines(ok.subs), []);
 });

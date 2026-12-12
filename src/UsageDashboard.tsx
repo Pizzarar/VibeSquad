@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, boxCreditLines, boxSubCapLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -150,8 +150,8 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
   const spark = spendSparkline(r.spendByDay);
   const limits = sortProviderLimits(r.limits);
   const rt = r.readyTime;
-  const creditSubs = subs.filter((s) => s.key.startsWith("credit|") && s.bars.length > 0);
-  const capSubs = subs.filter((s) => s.capReason);
+  const creditLines = boxCreditLines(subs);
+  const capLines = boxSubCapLines(subs);
   return (
     <section className="usage-prov-detail" id="usage-provider-detail" data-testid="usage-provider-detail" data-provider={r.id} aria-label={`${r.label} detail`} onKeyDown={onKeyDown}>
       <div className="usage-prov-detail-head">
@@ -192,17 +192,14 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
           <dt>Reviews</dt><dd>{r.reviews.given} given · {r.reviews.received} received</dd>
           <dt>Failovers ({r.failovers.windowDays}d)</dt><dd>{r.failovers.in} in · {r.failovers.out} out{r.failovers.allCapped ? ` · ${r.failovers.allCapped} all-capped` : ""}</dd>
           <dt>Ready time</dt><dd>{rt && rt.count ? `${dur(rt.medianFirstResponseExclQueueMs)} median · ${dur(rt.p90FirstResponseExclQueueMs)} p90 · queued ${dur(rt.medianQueuedMs)} (${rt.count} runs)` : "—"}</dd>
-          <dt>Credits</dt><dd data-testid="usage-provider-credits">{creditSubs.length ? creditSubs.map((s) => `${s.label}: ${creditText(s.bars[0])}`).join(" · ") : "—"}</dd>
-          {capSubs.length > 0 && <><dt>Sub-accounts</dt><dd data-testid="usage-provider-subcaps">{capSubs.map((s) => <div key={s.key}>{subCapText(s)}</div>)}</dd></>}
+          <dt>Credits</dt><dd data-testid="usage-provider-credits">{creditLines.length ? creditLines.map((c) => `${c.label}: ${c.text}`).join(" · ") : "—"}</dd>
+          {capLines.length > 0 && <><dt>Sub-accounts</dt><dd data-testid="usage-provider-subcaps">{capLines.map((c) => <div key={c.key}>{c.text}</div>)}</dd></>}
         </dl>
       </div>
     </section>
   );
 }
 
-/** Credit wording shared by the box, the row and the detail: "$12.34 left", "exhausted · balance -$0.06 · alerts paused". */
-const creditText = (bar: BoxBar): string => (bar.capped ? `${bar.leftText} · ${bar.resetText}` : bar.leftText);
-const subCapText = (s: BoxSub): string => `${s.label} · capped: ${s.capReason}`;
 
 /** Keep reset times, ETA phrases and credit notices intact when the reading wraps. */
 function NoBreak({ text }: { text: string }) {
@@ -661,7 +658,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
-                    <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}{b.subs.filter((s) => s.capReason).map((s) => <div key={s.key} className="usage-prov-why usage-prov-subcap small" data-testid="usage-provider-row-subcap">{subCapText(s)}</div>)}</td>
+                    <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}{boxSubCapLines(b.subs).map((c) => <div key={c.key} className="usage-prov-why usage-prov-subcap small" data-testid="usage-provider-row-subcap">{c.text}</div>)}</td>
                     <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>
                     <td className="num usage-prov-opt">{r.agents.live}</td>
                     <td className="num">{providerSpendText(r.spendTodayUsd)}</td>

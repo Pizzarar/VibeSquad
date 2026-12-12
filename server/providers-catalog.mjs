@@ -3132,7 +3132,8 @@ function buildCohorts(merged) {
  *   reworkCostUsd            = extra review rounds (r2+) of merged units: the fix-spawn implementer runs' measured cost when the unit has
  *                              them, else the implementer cost x (R-1)/R (APPROXIMATION: rounds assumed equal-cost); plus the attributed
  *                              reviewer run's cost x (R-1)/R (the re-reviews; first review is clean). Round 1 stays clean.
- *   fixAfterMergeCostUsd     = Σ costUsd of merged units flagged fixAfterMerge (non-rework), whole unit
+ *   fixAfterMergeCostUsd     = Σ costUsd of merged units flagged fixAfterMerge, whole unit at any round count (usa-95), plus their fix-spawn
+ *                              runs; their re-review share (R>=2) stays in rework, since reviewer runs are not in u.costUsd
  *   loopAndAbandonedCostUsd  = abandoned implementer workers (turns>0, !pass, never merged): whole cost. Loop-flagged (> LOOP_TURN_THRESHOLD turns,
  *                              !pass) implementers whose work merged: only the turns beyond the threshold (APPROXIMATION: cost x excess/turns,
  *                              capped at what rework did not already book for that run).
@@ -3151,8 +3152,23 @@ function buildFloor(merged, agents, totals) {
   for (const u of merged) {
     const c = money(u.costUsd);
     const R = u.reviewRounds ?? 0;
+    const implRuns = () => (u.implementerShares?.length ? u.implementerShares.map((s) => [s.agentId, s.share]) : (u.implementerAgentId ? [[u.implementerAgentId, 1]] : []));
+    if (u.fixAfterMerge) {
+      // usa-95: a post-merge fix is waste as a whole, whatever its review rounds: implementer cost + its measured fix-spawn runs.
+      // Its implementer runs are fully booked, so loop overhead on them adds nothing (cap below reads cost - booked = 0).
+      fixCost += c;
+      for (const [id, w] of implRuns()) reworkImpl.set(id, (reworkImpl.get(id) ?? 0) + c * (Number.isFinite(w) ? w : 0));
+      for (const f of u.fixSpawns ?? []) {
+        const a = agentById.get(f.agentId);
+        if (!a || fixAgentIds.has(a.agentId)) continue;
+        fixAgentIds.add(a.agentId); fixCost += money(a.costUsd);
+      }
+    }
     if (R >= 2) {
       const extra = (R - 1) / R;
+      const rev = u.reviewerAgentId && !reviewerSeen.has(u.reviewerAgentId) ? agentById.get(u.reviewerAgentId) : null;
+      if (rev) { reviewerSeen.add(rev.agentId); rework += money(rev.costUsd) * extra; } // re-reviews: not part of u.costUsd
+      if (u.fixAfterMerge) continue;
       const fixRuns = (u.fixSpawns ?? []).map((f) => agentById.get(f.agentId)).filter(Boolean);
       let impl;
       if (fixRuns.length) { // a fix agent listed in two units' fixSpawns books once (first unit wins)
@@ -3161,13 +3177,10 @@ function buildFloor(merged, agents, totals) {
       } else {
         impl = c * extra;
         // every implementer run of the unit (primary + usa-68 share runs) carries its slice, so loop overhead on any of them is capped by it
-        const runs = u.implementerShares?.length ? u.implementerShares.map((s) => [s.agentId, s.share]) : (u.implementerAgentId ? [[u.implementerAgentId, 1]] : []);
-        for (const [id, w] of runs) reworkImpl.set(id, (reworkImpl.get(id) ?? 0) + impl * (Number.isFinite(w) ? w : 0));
+        for (const [id, w] of implRuns()) reworkImpl.set(id, (reworkImpl.get(id) ?? 0) + impl * (Number.isFinite(w) ? w : 0));
       }
       rework += impl;
-      const rev = u.reviewerAgentId && !reviewerSeen.has(u.reviewerAgentId) ? agentById.get(u.reviewerAgentId) : null;
-      if (rev) { reviewerSeen.add(rev.agentId); rework += money(rev.costUsd) * extra; }
-    } else if (u.fixAfterMerge) fixCost += c;
+    }
   }
   // usa-68: every share run is part of a merged unit (its spend is in u.costUsd), never abandoned waste
   const implementerIds = new Set(merged.flatMap((u) => [u.implementerAgentId, ...(u.implementerShares ?? []).map((s) => s.agentId)]).filter(Boolean));
@@ -4275,7 +4288,8 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
     }
     if (FAILOVER_WHYS.has(a.routeWhy)) {
       const to = idOf(a.provider);
-      const from = a.routeWhy === "all-capped" ? to : (failoverFromProvider(a) ?? null);
+      const hop = failoverFromProvider(a) ?? null;
+      const from = a.routeWhy === "all-capped" ? to : (hop && hop !== to ? hop : null); // usa-95: no self-hop, as in buildProviderOverview
       fo.push({ at: a.createdAt, agentId: a.agentId, lane: a.lane ?? null, role: a.routeRole || a.role || "unknown", why: a.routeWhy, from, to, tier: a.routeTier || null });
     }
   }
@@ -4469,14 +4483,15 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     let status = "ok", statusDetail = "";
     // pool rows (antigravity-cli/claude-gpt) belong to the agy-claude family: shown on the row, never counted toward its status
     const own = r.limits.filter((l) => !l.pool);
-    const stale = own.length > 0 && own.every((l) => {
+    const isStale = (l) => {
       const c = Date.parse(l.checkedAt);
       const reset = Date.parse(l.resetsAt);
       const winMs = QUOTA_WINDOW_MS[l.window] ?? 0;
       const held = Number.isFinite(reset) && reset > now && winMs > QUOTA_READING_MAX_AGE_MS && reset - now <= winMs; // limits-read.mjs: a long window with resetsAt ahead stays valid
       return Number.isFinite(c) && now - c > (held ? winMs : QUOTA_READING_MAX_AGE_MS);
-    });
-    const full = own.find((l) => l.usedPct >= 100);
+    };
+    const stale = own.length > 0 && own.every(isStale);
+    const full = own.find((l) => l.usedPct >= 100 && !isStale(l)); // usa-95: a stale 100% reading (usageFromLimits drops it) never caps
     if (isProviderDisabled(id, { profilesPath })) { status = "off"; statusDetail = "disabled in profiles.json"; }
     else if (probed.get(id)?.available === false) { status = "not installed"; statusDetail = probed.get(id).error ?? ""; }
     else if (cappedIds.has(id)) { status = "capped"; const v = cappedIds.get(id); statusDetail = String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped"; const cc = r.credits.find((c) => c.capped && Number.isFinite(c.balance)); if (cc) { const bal = Number(cc.balance); statusDetail += ` · ${(String(cc.provider).toLowerCase() === "deepseek" ? "DeepSeek" : cc.provider)} credit ${bal < 0 ? "−" : ""}$${Math.abs(bal).toFixed(2)}`; } }
