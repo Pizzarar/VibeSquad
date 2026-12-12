@@ -719,7 +719,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               <tbody>
                 {matrix.writers.map((w) => (
                   <tr key={w} data-writer={w}>
-                    <th scope="row" title={w === "unknown" ? "No implementer run found for this unit" : undefined}>{familyLabel(w, data.providers)}</th>
+                    <th scope="row" title={w === "unknown" ? "No implementer run found for this unit" : undefined}>{familyLabel(w, data.providers).split("/").flatMap((part, i) => i ? [<wbr key={i} />, "/" + part] : [part])}</th>
                     {matrix.reviewers.map((r) => {
                       const n = matrix.cell(w, r);
                       const self = w === r && n > 0 && w !== "unknown";

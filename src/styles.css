@@ -6740,7 +6740,9 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   .usage-fo-move { grid-column: 1 / -1; }
   .usage-routing-more { min-height: 44px; }
   /* usa-84 r1 m4: phone matrix/grid keep their row labels while scrolled; headers wrap so a 2-column matrix fits */
-  .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--usage-sticky-bg, var(--bg)); white-space: normal; overflow-wrap: anywhere; width: 7.5em; }
+  .usage-routing-table th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--usage-sticky-bg, var(--bg)); }
+  /* usa-86 r3 M1: only the matrix wraps its row labels (breaks at "/" via <wbr>); the role x provider grid keeps its labels on one line */
+  [data-testid="usage-routing-matrix-table"] th[scope="row"] { white-space: normal; overflow-wrap: break-word; width: 7.5em; }
   /* usa-86 r2 m2: the sticky edge is an ::after (border-collapse drops a cell's box-shadow): 1px line plus a soft shadow on the scrolled side */
   .usage-routing-table th[scope="row"]::after, .usage-routing-table th.usage-routing-corner::after, .usage-prov-table .usage-prov-name-cell::after { content: ""; position: absolute; top: 0; bottom: 0; right: -7px; width: 7px; pointer-events: none; border-left: 1px solid var(--line); background: linear-gradient(to right, color-mix(in srgb, var(--text) 18%, transparent), transparent); }
   /* usa-86 r1 m2: the matrix fits 390px: the "self-review" word drops out (the outline and legend say it) */
@@ -6984,8 +6986,8 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 @media (max-width: 600px) {
   .usage-table-wrap {
     background:
-      linear-gradient(to right, var(--usage-tbl-bg, var(--well)) 30%, transparent) left center / 28px 100% no-repeat local,
-      linear-gradient(to left, var(--usage-tbl-bg, var(--well)) 30%, transparent) right center / 28px 100% no-repeat local,
+      linear-gradient(to right, var(--usage-tbl-bg, var(--well)) 22px, transparent 28px) left center / 28px 100% no-repeat local,
+      linear-gradient(to left, var(--usage-tbl-bg, var(--well)) 22px, transparent 28px) right center / 28px 100% no-repeat local,
       linear-gradient(to right, color-mix(in srgb, var(--text) 22%, transparent), transparent) left center / 22px 100% no-repeat scroll,
       linear-gradient(to left, color-mix(in srgb, var(--text) 22%, transparent), transparent) right center / 22px 100% no-repeat scroll;
   }

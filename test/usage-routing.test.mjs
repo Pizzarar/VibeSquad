@@ -261,6 +261,10 @@ test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, 
     // log rows stack: no row is wider than the screen
     const widest = await page.locator('[data-testid="usage-routing-failover-row"]').evaluateAll((e) => Math.max(...e.map((x) => x.scrollWidth - x.clientWidth)));
     assert.ok(widest <= 1, `failover rows do not overflow (${widest})`);
+    // usa-86 r3 M1: grid role labels stay on one line (no mid-word break)
+    const lh = await page.locator('[data-testid="usage-routing-grid-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => ({ t: x.textContent, h: x.getBoundingClientRect().height, lh: parseFloat(getComputedStyle(x).lineHeight) || 18 })));
+    assert.ok(lh.length > 0);
+    for (const l of lh) assert.ok(l.h < l.lh * 1.8 + 16, `grid label "${l.t}" is about one line tall (${l.h}px)`);
   } finally { await context.close(); }
 });
 
@@ -373,23 +377,50 @@ test("usa-86 r2 M1: phone sticky cells are painted the colour of the surface beh
       for (const tab of ["routing", "providers"]) {
         await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=${tab}`, { waitUntil: "domcontentloaded" });
         const sel = tab === "routing" ? '[data-testid="usage-routing-matrix-table"] tbody th[scope="row"]' : ".usage-prov-table tbody .usage-prov-name-cell";
+        const extra = tab === "routing" ? ['[data-testid="usage-routing-grid-table"] tbody th[scope="row"]', '[data-testid="usage-routing-grid-table"] th.usage-routing-corner'] : [];
         await page.waitForSelector(sel, { timeout: 15000 });
         await page.addStyleTag({ content: "*, *::before, *::after { transition: none !important; animation: none !important; }" }); // read settled colours, not a mid-fade value
         for (const vibe of ["boring", "fun"]) {
-          const r = await page.evaluate(([sel, vibe]) => {
+          const r = await page.evaluate(([sel, vibe, extra]) => {
             const h = document.documentElement;
             if (vibe === "boring") h.setAttribute("data-vibe", "boring"); else h.removeAttribute("data-vibe");
             const th = document.querySelector(sel);
             let a = th.closest(".usage-table-wrap"); let behind = null;
             while (a) { const b = getComputedStyle(a).backgroundColor; if (b && b !== "rgba(0, 0, 0, 0)") { behind = b; break; } a = a.parentElement; }
             const wrap = th.closest(".usage-table-wrap");
-            return { sticky: getComputedStyle(th).backgroundColor, behind, fade: getComputedStyle(wrap).getPropertyValue("--usage-tbl-bg").trim(), after: getComputedStyle(th, "::after").content };
-          }, [sel, vibe]);
+            const paint = (el) => { const c = getComputedStyle(el), a = getComputedStyle(el, "::after"); return { sticky: c.backgroundColor, content: a.content, w: parseFloat(a.width), bg: a.backgroundImage, bl: a.borderLeftWidth }; };
+            const others = extra.map((x) => { const e = document.querySelector(x); const w2 = e.closest(".usage-table-wrap"); let b2 = w2; let beh = null; while (b2) { const b = getComputedStyle(b2).backgroundColor; if (b && b !== "rgba(0, 0, 0, 0)") { beh = b; break; } b2 = b2.parentElement; } return { sel: x, behind: beh, ...paint(e) }; });
+            return { sticky: getComputedStyle(th).backgroundColor, behind, fade: getComputedStyle(wrap).getPropertyValue("--usage-tbl-bg").trim(), after: getComputedStyle(th, "::after").content, edge: paint(th), others };
+          }, [sel, vibe, extra]);
           assert.ok(r.behind, `${scheme} ${vibe} ${tab}: a surface exists behind the table`);
           assert.equal(r.sticky, r.behind, `${scheme} ${vibe} ${tab}: sticky cell matches its surface`);
           assert.notEqual(r.after, "none", `${scheme} ${vibe} ${tab}: the sticky edge pseudo-element is drawn`);
+          for (const e of [r.edge, ...r.others]) {
+            assert.ok(e.w >= 7 && e.bg !== "none" && parseFloat(e.bl) >= 1, `${scheme} ${vibe} ${tab}: sticky edge is painted (${JSON.stringify(e)})`);
+          }
+          for (const o of r.others) assert.equal(o.sticky, o.behind, `${scheme} ${vibe} ${tab}: ${o.sel} matches its surface`);
         }
       }
+    } finally { await context.close(); }
+  }
+});
+
+test("usa-86 r3 shots: phone 390 Routing grid + both matrices, Boring/Fun x light/dark (USA84_SHOTS=<existing dir>)", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  if (!SHOTS) return t.skip("set USA84_SHOTS to an existing directory to write screenshots");
+  for (const [vibe, scheme] of [["boring", "light"], ["fun", "dark"]]) {
+    const { context, page } = await newPage({ phone: true, scheme, mutate: withUnknownReviewer });
+    try {
+      await page.goto(`${baseUrl}/?demo=&usage=1&usageTab=routing`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="usage-routing-matrix-table"]', { timeout: 15000 });
+      await page.evaluate((v) => { if (v === "boring") document.documentElement.setAttribute("data-vibe", "boring"); else document.documentElement.removeAttribute("data-vibe"); }, vibe);
+      await page.waitForTimeout(400);
+      const g = page.locator('[data-testid="usage-routing-grid"]'); await g.scrollIntoViewIfNeeded();
+      await g.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-grid.png`) });
+      const mx = page.locator('[data-testid="usage-routing-matrix"]'); await mx.scrollIntoViewIfNeeded();
+      await mx.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-matrix-7d.png`) });
+      await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
+      await mx.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-matrix-all.png`) });
     } finally { await context.close(); }
   }
 });
