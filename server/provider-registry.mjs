@@ -45,13 +45,13 @@ function deepFreeze(o) {
  *              Rows with no entries run only on an explicit pick. R2 rewires routing from this; R1 only records it.
  *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
- *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off).
+ *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
  *   source     one-line evidence / origin note.
  * Optional: key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (a row key an off/retired row
  * migrates to), alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
  */
 export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool", "priceRef", "bestRoles", "retireDate", "status", "source"]);
-export const MODEL_STATUSES = Object.freeze(["active", "trial", "off"]);
+export const MODEL_STATUSES = Object.freeze(["active", "trial", "off", "watch"]);
 
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
@@ -705,6 +705,10 @@ export function validateModelRegistry({ priceFor, rows = modelRows() } = {}) {
     if (r.retireDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(r.retireDate))) bad.push(`${at}: retireDate must be YYYY-MM-DD or null`);
     if (!Array.isArray(r.bestRoles) || r.bestRoles.some((b) => !b || typeof b.role !== "string" || typeof b.stakes !== "string" || !("thinking" in b))) bad.push(`${at}: bestRoles must be [{role, stakes, thinking}]`);
     if (!String(r.source ?? "").trim()) bad.push(`${at}: source note missing`);
+    if (r.status === "watch") { // owner 12-12 2:48 PM ET: a model we track but don't subscribe to; never spawned, never routed
+      if (!r.family) bad.push(`${at}: watch row needs a family`);
+      if (r.bestRoles?.length) bad.push(`${at}: watch row has a ladder slot (bestRoles)`);
+    }
     if (r.status === "trial" && r.bestRoles?.length) bad.push(`${at}: trial row has a ladder slot (bestRoles)`);
     if (r.status === "active" || r.status === "trial") {
       if (!r.pool || !(PROVIDERS[r.pool] || ROUTE_POOLS[r.pool])) bad.push(`${at}: pool ${JSON.stringify(r.pool)} is not a provider or route pool`);
