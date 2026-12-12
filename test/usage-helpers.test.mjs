@@ -21,6 +21,16 @@ test("etaText: hits cap / won't cap / idle", () => {
   assert.equal(etaText({ ...base, burnPctPerHour: 0 }), "idle · no burn");
 });
 
+test("etaText: only displays a projected cap before reset for each window kind", () => {
+  const resetsAt = "2026-11-05T14:00:00.000Z";
+  for (const window of ["5h", "weekly", "daily"]) {
+    const base = { provider: "example", window, usedPct: 92, resetsAt, burnPctPerHour: 4 };
+    assert.match(etaText({ ...base, etaToCap: "2026-11-05T13:00:00.000Z" }), /^hits cap ~/);
+    assert.equal(etaText({ ...base, etaToCap: resetsAt }), "");
+    assert.equal(etaText({ ...base, etaToCap: "2026-11-05T15:00:00.000Z" }), "");
+  }
+});
+
 const data = {
   limits: [],
   lanes: [

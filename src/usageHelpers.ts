@@ -244,8 +244,16 @@ function dayTime(ms: number): string {
   return `${DAYS[d.getDay()]} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+export function capEtaBeforeReset(l: Pick<ProviderLimit, "etaToCap" | "resetsAt">): number | null {
+  const eta = Date.parse(l.etaToCap ?? "");
+  const reset = Date.parse(l.resetsAt ?? "");
+  return Number.isFinite(eta) && (!Number.isFinite(reset) || eta < reset) ? eta : null;
+}
+
 export function etaText(l: LimitRow): string {
-  if (l.etaToCap) return `hits cap ~${dayTime(Date.parse(l.etaToCap))}`;
+  const eta = capEtaBeforeReset(l);
+  if (eta !== null) return "hits cap ~" + dayTime(eta);
+  if (l.etaToCap) return "";
   return l.burnPctPerHour > 0 ? "won't cap before reset" : "idle · no burn";
 }
 
@@ -1357,14 +1365,15 @@ export function providerRoles7dText(rp: readonly { role: string; provider: strin
   return e.length ? e.map(([k, n]) => `${k} ${n}`).join(" · ") : "none in 7d";
 }
 /** Sparkline geometry for spendByDay: bar heights as 0..100 percentages of the max, plus a text total for screen readers. */
-export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string; caption: string } | null {
+export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string; caption: string; peakCaption: string } | null {
   if (!days || !days.length) return null;
   const max = Math.max(...days.map((d) => d.costUsd), 0);
   const bars = days.map((d) => ({ day: d.day, costUsd: d.costUsd, pct: max > 0 ? Math.max(d.costUsd > 0 ? 6 : 0, Math.round((d.costUsd / max) * 100)) : 0 }));
   const total = days.reduce((a, d) => a + d.costUsd, 0);
   const peak = days.reduce((a, d) => (d.costUsd > a.costUsd ? d : a), days[0]);
-  const caption = max > 0 ? `total ${providerSpendText(total)} · peak ${providerSpendText(peak.costUsd)} (${peak.day.slice(5)})` : "no spend in 7d";
-  return { bars, caption, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
+  const peakCaption = max > 0 ? `peak ${providerSpendText(peak.costUsd)} (${peak.day.slice(5)})` : "";
+  const caption = peakCaption ? `total ${providerSpendText(total)} · ${peakCaption}` : "no spend in 7d";
+  return { bars, caption, peakCaption, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
 }
 /** Provider rows in the order the server sent them (registry, then custom); capped first so a problem is never below the fold. */
 export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {
@@ -1375,14 +1384,31 @@ export function sortProviders(rows: readonly ProviderRow[] | null | undefined): 
 // usa-87: one box per provider. Pure model so the dashboard and tests share it; nothing here names a provider except the sub-account labels.
 export type BoxStatus = "capped" | "near cap" | "stale" | "ok" | "no data" | "off" | "not installed";
 export type BoxBar = {
-  key: string; window: string; kind: "limit" | "credit";
-  /** 0..100, share of the window (or credit headroom) still available; drives the thin bar fill. */
+  key: string; window: string; kind: "limit" | "credit" | "cap";
+  /** 0..100, share of the window (or credit headroom) still available. */
   leftPct: number;
-  /** "34% left" for a window, "$4.20 left" for a credit ("exhausted" at or below $0). Never "% used". */
+  /** "34% left" for a window, "$4.20 left" for a credit ("exhausted" at or below $0). */
   leftText: string;
   resetText: string; resetTitle?: string;
-  level: "ok" | "warn" | "hot"; stale: boolean; capped: boolean; etaText: string;
+  creditReference?: string;
+  stale: boolean; capped: boolean; etaText: string;
 };
+export const fillBarTone = (usedPct: number) => usedPct >= 90 ? "red" : usedPct >= 70 ? "amber" : "teal";
+export const drainBarTone = (leftPct: number) => leftPct < 10 ? "red" : leftPct < 30 ? "gray" : "teal";
+
+export function overviewMeter(bar: BoxBar) {
+  if (bar.kind === "cap") return { mode: "drain", pct: 0, text: bar.leftText, tone: drainBarTone(0) } as const;
+  if (bar.kind === "credit") {
+    if (!bar.creditReference) return null;
+    return { mode: "drain", pct: bar.leftPct, text: bar.leftText, tone: fillBarTone(100 - bar.leftPct) } as const;
+  }
+  if (bar.kind === "limit" && bar.window === "5h") {
+    return { mode: "drain", pct: bar.leftPct, text: bar.leftText, tone: drainBarTone(bar.leftPct) } as const;
+  }
+  const pct = 100 - bar.leftPct;
+  return { mode: "fill", pct, text: `${Math.round(pct)}% used`, tone: fillBarTone(pct) } as const;
+}
+
 /** `capReason` is set when the sub-account has its own cap (opencode-qwen / opencode-llama): that sub-line reads capped, the provider box does not. */
 export type BoxSub = { key: string; label: string; title?: string; bars: BoxBar[]; capReason?: string };
 export type ProviderBox = {
@@ -1401,6 +1427,7 @@ const SUB_LABEL: Record<string, string> = {
 };
 const WINDOW_ORDER: Record<string, number> = { "5h": 0, weekly: 1 };
 const NEAR_CAP_PCT = 90;
+const capDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" });
 const windowRank = (w: string) => WINDOW_ORDER[w] ?? 2;
 const isPoolLimit = (l: Pick<ProviderLimit, "provider" | "pool">) => Boolean(l.pool) || l.provider.includes("/");
 const poolName = (l: Pick<ProviderLimit, "provider" | "pool">) => l.pool ?? l.provider.split("/").slice(1).join("/");
@@ -1421,17 +1448,19 @@ export function boxLimitStale(l: Pick<ProviderLimit, "window" | "checkedAt" | "r
 function limitBar(l: ProviderLimit, now: number): BoxBar {
   const used = Math.max(0, Math.min(100, l.usedPct));
   const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
-  const eta = l.etaToCap ? Date.parse(l.etaToCap) : NaN;
-  const hits = Number.isFinite(eta) && (!Number.isFinite(reset) || eta < reset);
+  const eta = capEtaBeforeReset(l);
+  let etaText = "";
+  if (eta !== null) {
+    const relative = eta >= now && eta - now < 24 * 3600_000;
+    etaText = relative ? `hits cap ${relTime(eta, now)}` : `hits cap ~${capDay.format(eta)}`;
+  }
   return {
     key: `${l.provider}|${l.window}`, window: l.window, kind: "limit",
     leftPct: 100 - used, leftText: `${100 - Math.round(used)}% left`,
-    resetText: Number.isFinite(reset) ? `resets ${relTime(reset, now)}` : "reset unknown",
+    resetText: Number.isFinite(reset) ? `resets ${relTime(reset, now).replace(/h 0m(?= |$)/, "h")}` : "reset unknown",
     resetTitle: Number.isFinite(reset) ? etDateTime(reset) || undefined : undefined,
-    // the fill matches the chip: pink only when capped; amber for near cap (>=90% or an ETA before the reset) and 70-89%
-    level: used >= 100 ? "hot" : used >= NEAR_CAP_PCT || hits || used >= 70 ? "warn" : "ok",
     stale: boxLimitStale(l, now), capped: used >= 100,
-    etaText: hits ? `hits cap ~${dayTime(eta)}` : "",
+    etaText,
   };
 }
 /** Credit bar: balance vs the low-credit threshold, full at or above it. A balance has no reset; the text says when it was read. */
@@ -1445,7 +1474,7 @@ function creditBar(c: CreditRow, thresholdUsd: number, now: number): BoxBar {
     leftPct: ok && thresholdUsd > 0 ? Math.max(0, Math.min(100, (bal / thresholdUsd) * 100)) : 0,
     leftText: !ok ? "balance check failed" : bal <= 0 ? "exhausted" : `${formatCreditBalance(bal, c.currency)} left`,
     resetText: capped ? (ok && bal <= 0 ? `balance ${formatCreditBalance(bal, c.currency)} · alerts paused` : "capped · alerts paused") : low ? `below ${formatCreditThreshold(thresholdUsd, c.currency)} line` : "no reset",
-    level: capped ? "hot" : !ok || low ? "warn" : "ok",
+    creditReference: ok && thresholdUsd > 0 ? formatCreditThreshold(thresholdUsd, c.currency) : undefined,
     stale: boxLimitStale({ window: "credit", checkedAt: c.checkedAt }, now), capped, etaText: "",
   };
 }
