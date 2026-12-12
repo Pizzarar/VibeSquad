@@ -322,7 +322,9 @@ test("r1 m1: every Go reading stale -> the Go chip reads stale, not ok; one fres
   assert.equal(stale.account.status, "stale");
   const mixed = accountSub(goSa({ limits: [goLim("5h", 12, "2026-12-12T10:30:00Z", old), goLim("weekly", 40, "2026-12-14T00:00:00Z")] }), NOW);
   assert.equal(mixed.account.status, "ok");
-  assert.equal(accountSub(goSa({ limits: [goLim("5h", 95, "2026-12-12T10:30:00Z", old)] }), NOW).account.status, "near cap");
+  // usa-95 r1: a stale 95% reading never promotes to near cap (same rule as boxStatus #7); a fresh one still does
+  assert.equal(accountSub(goSa({ limits: [goLim("5h", 95, "2026-12-12T10:30:00Z", old)] }), NOW).account.status, "stale");
+  assert.equal(accountSub(goSa({ limits: [goLim("5h", 95, "2026-12-12T14:00:00Z")] }), NOW).account.status, "near cap");
   assert.equal(accountSub(goSa({ status: "capped", statusDetail: "rate-limited (5h)", limits: [goLim("5h", 12, "2026-12-12T10:30:00Z", old)] }), NOW).account.status, "capped");
   // a stale DeepSeek credit reading reads stale too (same rule as a provider row)
   assert.equal(accountSub(dsSa({ credits: [{ provider: "deepseek", balance: 20, currency: "USD", checkedAt: "2026-12-11T00:00:00Z", status: "ok" }] }), NOW).account.status, "stale");
