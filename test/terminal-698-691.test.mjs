@@ -79,8 +79,10 @@ test("idea-698: notices say restart / lost / plain exit", () => {
   assert.match(exitNotice(null), /\[process exited\]/);
   assert.match(LOST_NOTICE, /connection to the terminal was lost/);
   const shells = src("vsShells.ts");
-  assert.match(shells, /onLost\?\.\(\)/);
-  assert.match(shells, /!sawExit && !ctl\.signal\.aborted/);
+  // idea-2384: a log stream that ends without `exit` resumes instead of reporting lost; only a 404 (gone) or repeated
+  // refusals stop it (src/terminalStream.ts resumableLogStream, behaviour tested in test/relay-fetch-stream.test.mjs).
+  assert.match(shells, /resumableLogStream\(url, h\)/);
+  assert.match(src("terminalStream.ts"), /onGone: \(\) => h\.onStopped\?\.\("gone", 404\)/);
   const panel = src("TerminalPanel.tsx");
   assert.equal((panel.match(/LOST_NOTICE/g) ?? []).length, 2); // import + streamTerminal onGone (1212b: one helper for both streams)
 });
