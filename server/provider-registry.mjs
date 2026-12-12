@@ -4,26 +4,21 @@
 // role/tier provider chains. Everything else reads it: providers-catalog.mjs (probe commands, labels, listed models,
 // modes; it re-exports this module), review-writer.mjs (REVIEW_FAMILIES, reviewFamilyOf, routeFamiliesOf),
 // provider-failover.mjs (ROLE/TIER chains, normalizeProviderFamily, cap kin), role-route.mjs, profiles.mjs, agent-duties.ts.
-// A leaf module (imports model-ids.mjs only) so provider-failover.mjs and review-writer.mjs can read it without an import
+// A leaf module (no imports; model-ids.mjs reads it) so provider-failover.mjs and review-writer.mjs can read it without an import
 // cycle through providers-catalog.mjs (which imports profiles.mjs -> provider-failover.mjs).
-import {
-  AGY_CLAUDE_FAMILY,
-  AGY_CLAUDE_MID_MODEL,
-  AGY_CLAUDE_TOP_MODEL,
-  DEEPSEEK_CHEAP_MODEL,
-  DEEPSEEK_TOP_MODEL,
-  GEMINI_CARBON_MODEL,
-  GEMINI_CHEAP_MODEL,
-  GEMINI_TOP_MODEL,
-  LLAMA_LOCAL_MODEL,
-  LLAMA_MID_MODEL,
-  OPENCODE_GO_POOL,
-  OPENCODE_GO_PREFIX,
-  OPENCODE_LLAMA_POOL,
-  OPENCODE_QWEN_POOL,
-  QWEN_LOCAL_MODEL,
-  QWEN_MID_MODEL,
-} from "./model-ids.mjs";
+// Pool / family ids and the Go prefix (non-model constants). They live here, not in model-ids.mjs, because model-ids.mjs now
+// READS the model rows below (R1, docs/PLAN_MODEL_REGISTRY_1212.md): this module has no imports, so there is no cycle, and
+// model-ids.mjs re-exports these under the names every caller already uses.
+/** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
+export const AGY_CLAUDE_FAMILY = "agy-claude";
+/** Route pool for Qwen on opencode: its own ladder slots and cap key. */
+export const OPENCODE_QWEN_POOL = "opencode-qwen";
+/** Route pool for Llama on opencode. */
+export const OPENCODE_LLAMA_POOL = "opencode-llama";
+/** Route pool for the OpenCode Go subscription: models named `opencode-go/<model>`; its own cap key. */
+export const OPENCODE_GO_POOL = "opencode-go";
+/** The model-id prefix that routes a run to the Go pool. */
+export const OPENCODE_GO_PREFIX = "opencode-go/";
 
 function deepFreeze(o) {
   if (o && typeof o === "object" && !(o instanceof RegExp) && !Object.isFrozen(o)) {
@@ -32,6 +27,33 @@ function deepFreeze(o) {
   }
   return o;
 }
+
+// ------------------------------------------------------------------------------------------------ model rows (R1)
+/**
+ * THE MODEL REGISTRY SCHEMA (docs/PLAN_MODEL_REGISTRY_1212.md; Usage (@usa) and the router read it). One row per model id,
+ * inside PROVIDERS[provider].models (rows are extended in place, not a second table). Read through modelRows() /
+ * modelRowOf(id) / modelRowByKey(key); validateModelRegistry() is the shape check.
+ *   id         exact model id as spawned ("claude-opus-5-5", "opencode-go/deepseek-v4-pro"). Unique across providers.
+ *   provider   (added by modelRows()) the runner provider id that runs it (a PROVIDERS key).
+ *   family     review lineage (a MODEL_FAMILIES key): who trained it, not which CLI runs it.
+ *   pool       the spawnFamily / poolOfRun cap key a run draws on: a provider id ("claude", "antigravity-cli", "opencode",
+ *              "codex") or a ROUTE_POOLS id ("agy-claude", "opencode-go", "opencode-qwen", "opencode-llama").
+ *   priceRef   a runner/adapters/pricing.mjs model id that priceFor() resolves, or "plan" for a flat-plan row (a subscription:
+ *              no per-token price). Never a copied $ figure: pricing.mjs stays the only price source.
+ *   bestRoles  [{ role, stakes, thinking }]: what the ladder does with it today. role = a role key or "*"; stakes = a ladder
+ *              tier / stakes name (top, mid, cheap, mechanical, tierA-security, ...); thinking = effort or null.
+ *              Rows with no entries run only on an explicit pick. R2 rewires routing from this; R1 only records it.
+ *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
+ *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
+ *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off).
+ *   source     one-line evidence / origin note.
+ * Optional: key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (a row key an off/retired row
+ * migrates to), alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
+ */
+export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool", "priceRef", "bestRoles", "retireDate", "status", "source"]);
+export const MODEL_STATUSES = Object.freeze(["active", "trial", "off"]);
+
+const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /**
  * B6: local model routes: an OpenAI-compatible server the opencode runner reaches through its own provider config
@@ -143,10 +165,10 @@ export const PROVIDERS = deepFreeze({
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
     routePrefixes: ["claude-"],
     models: [
-      { id: "claude-opus-5-5", label: "Opus 5.5", family: "claude" },
-      { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "claude" },
-      { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "claude" },
-      { id: "claude-fable-5-1", label: "Fable 5.1", family: "claude" },
+      { id: "claude-opus-5-5", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
+      { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
+      { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
+      { id: "claude-fable-5-1", label: "Fable 5.1", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: [], source: "never on a ladder rung (B3 tierAArms); explicit pick only" },
     ],
     modes: [
       ["default", "Default", "Ask before edits and commands"],
@@ -161,7 +183,19 @@ export const PROVIDERS = deepFreeze({
     adapter: "acp",
     label: "Codex",
     family: "codex",
-    models: [{ id: "gpt-5.4", family: "codex" }], // the id the UI model list offers (census 3; unverified live)
+    models: [
+      { id: "gpt-5.4", family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "the id the UI model list offers (census 3; unverified live); codex-default-modelless drops it in R2" },
+      // R1 trial rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
+      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; owner 12-12 2:29 PM ET: Codex enters as trial" },
+      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found; live-proofed on codex 12-12" },
+      { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
+      { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
+      { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
+      { id: "gpt-6-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
+      { id: "gpt-6-sol", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
+      { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
+      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: "2026-12-23", bestRoles: [], source: "MODEL_CENSUS_1212 listed; GPT-5.6 retires 2026-12-23 (plan PLAN_MODEL_REGISTRY_1212)" },
+    ],
     modes: [["default", "Default", ""]],
   },
   "antigravity-cli": {
@@ -178,11 +212,13 @@ export const PROVIDERS = deepFreeze({
     // on agy is codex by lineage (`lineages`), so a run on it resolves to codex like one on the codex provider.
     lineages: ["codex"],
     models: [
-      { id: GEMINI_TOP_MODEL, family: "gemini" },
-      { id: GEMINI_CARBON_MODEL, family: "gemini" },
-      { id: GEMINI_CHEAP_MODEL, family: "gemini" },
-      { id: AGY_CLAUDE_TOP_MODEL, family: "claude" },
-      { id: AGY_CLAUDE_MID_MODEL, family: "claude" },
+      { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
+      { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null, bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
+      { id: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "MODEL_CENSUS_1212 workaround for the flash loss; final pick in cheap-tier-final-pick (S4)" },
+      { id: "claude-opus-5-5-high", key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
+      { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
+      { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-01", replacedBy: "GEMINI_TOP_MODEL", bestRoles: [], source: "N1: Argon deprecated, price doubles 2026-12-01; old records migrate to Neon" },
+      { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
     ],
     modes: [
       ["default", "Default", ""],
@@ -198,14 +234,18 @@ export const PROVIDERS = deepFreeze({
     unknownModelFamily: "deepseek",
     capAliases: ["deepseek"],
     models: [
-      { id: DEEPSEEK_TOP_MODEL, family: "deepseek" },
-      { id: DEEPSEEK_CHEAP_MODEL, family: "deepseek" },
-      { id: "deepseek/deepseek-v4-flash", family: "deepseek" },
-      // B6: hosted (mid) + local Ollama (cheap) Qwen and Llama.
-      { id: QWEN_MID_MODEL, family: "qwen" },
-      { id: QWEN_LOCAL_MODEL, family: "qwen" },
-      { id: LLAMA_MID_MODEL, family: "llama" },
-      { id: LLAMA_LOCAL_MODEL, family: "llama" },
+      // Direct DeepSeek API rows: OFF (owner: the direct API stays off). The ladder still names them until R2 rewires it, so R1 changes no routing.
+      { id: "deepseek/deepseek-v4-pro", key: "DEEPSEEK_TOP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-pro", status: "off", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["work-order", "mid", null]), source: "Work Order - DSP / Senior Reasoning - DSP; direct API off (owner), ladder rung until R2" },
+      { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "R7 2026-11-25 cheap rung; direct API off (owner), ladder rung until R2" },
+      { id: "deepseek/deepseek-v4-flash", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
+      // OpenCode Go subscription (opencode-go pool, live `opencode models | grep opencode-go/` 12-12): trial, explicit pick / bake-off only.
+      { id: "opencode-go/deepseek-v4-pro", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
+      { id: "opencode-go/deepseek-v4.1-flash", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
+      // B6: hosted (mid) Qwen and Llama, unverified live, no spend until the plan's Open item is answered: off. Local Ollama: Qwen trial, Llama off.
+      { id: "qwen/qwen3-coder-plus", key: "QWEN_MID_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "qwen3-coder-plus", status: "off", retireDate: null, bestRoles: roles(["*", "mid", null]), source: "B6 mid slot of the opencode-qwen pool; no live spend yet; ladder slot until R2" },
+      { id: "ollama/qwen3-coder:30b", key: "QWEN_LOCAL_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "ollama/qwen3-coder:30b", status: "trial", retireDate: null, bestRoles: [], source: "local Ollama, 30 tok/s all-GPU (rn-f48c3f78d47e); trial per plan; its cheap ladder slot is removed by R2" },
+      { id: "meta-llama/llama-4-maverick", key: "LLAMA_MID_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "llama-4-maverick", status: "off", retireDate: null, bestRoles: roles(["*", "mid", null]), source: "B6 mid slot of the opencode-llama pool; no live spend yet; ladder slot until R2" },
+      { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: roles(["*", "cheap", null]), source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off; cheap ladder slot until R2" },
     ],
     modes: [["default", "Default", ""]],
   },
@@ -626,4 +666,51 @@ export function localRouteOpencodeConfig(model, env = {}) {
 /** Every concrete provider x model row (the unit test walks these). */
 export function providerModelRows() {
   return PROVIDER_IDS.flatMap((provider) => PROVIDERS[provider].models.map((r) => ({ provider, model: r.id, family: r.family })));
+}
+
+/** Every model row with its provider attached, registry order: { id, provider, family, pool, priceRef, bestRoles, retireDate, status, source, ...optional }. */
+export function modelRows() {
+  return PROVIDER_IDS.flatMap((provider) => PROVIDERS[provider].models.map((r) => ({ provider, ...r })));
+}
+/** The row of an exact model id (case-insensitive); null when none. */
+export function modelRowOf(id) {
+  const m = String(id ?? "").trim().toLowerCase();
+  return m ? (modelRows().find((r) => r.id.toLowerCase() === m) ?? null) : null;
+}
+/** The row backing a model-ids.mjs constant ("GEMINI_TOP_MODEL"); throws when the registry lacks it (a build-time bug, not a runtime state). */
+export function modelRowByKey(key) {
+  const r = modelRows().find((x) => x.key === key);
+  if (!r) throw new Error(`model registry has no row with key ${key}`);
+  return r;
+}
+/** The model id behind a model-ids.mjs constant key. */
+export const modelIdByKey = (key) => modelRowByKey(key).id;
+
+/**
+ * Shape check of the model registry: [] when sound, else one message per problem. `priceFor` (runner/adapters/pricing.mjs) is
+ * passed in (this module is a leaf and cannot import it). Rules: ids unique; status valid; every active/trial row has a pool
+ * (a provider id or ROUTE_POOLS id), a family (MODEL_FAMILIES key) and a priceRef that priceFor resolves or "plan"; a trial
+ * row has no bestRoles (never a ladder slot); retireDate is YYYY-MM-DD or null; bestRoles entries are { role, stakes, thinking }.
+ */
+export function validateModelRegistry({ priceFor, rows = modelRows() } = {}) {
+  const bad = [];
+  const seen = new Set();
+  for (const r of rows) {
+    const at = `${r.provider}/${r.id}`;
+    const id = String(r.id ?? "").toLowerCase();
+    if (!id) { bad.push(`${at}: empty id`); continue; }
+    if (seen.has(id)) bad.push(`${at}: duplicate id`);
+    seen.add(id);
+    if (!MODEL_STATUSES.includes(r.status)) bad.push(`${at}: status ${JSON.stringify(r.status)} not one of ${MODEL_STATUSES.join("|")}`);
+    if (r.retireDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(r.retireDate))) bad.push(`${at}: retireDate must be YYYY-MM-DD or null`);
+    if (!Array.isArray(r.bestRoles) || r.bestRoles.some((b) => !b || typeof b.role !== "string" || typeof b.stakes !== "string" || !("thinking" in b))) bad.push(`${at}: bestRoles must be [{role, stakes, thinking}]`);
+    if (!String(r.source ?? "").trim()) bad.push(`${at}: source note missing`);
+    if (r.status === "trial" && r.bestRoles?.length) bad.push(`${at}: trial row has a ladder slot (bestRoles)`);
+    if (r.status === "active" || r.status === "trial") {
+      if (!r.pool || !(PROVIDERS[r.pool] || ROUTE_POOLS[r.pool])) bad.push(`${at}: pool ${JSON.stringify(r.pool)} is not a provider or route pool`);
+      if (!r.family || !MODEL_FAMILIES[r.family]) bad.push(`${at}: family ${JSON.stringify(r.family)} is not a model family`);
+      if (r.priceRef !== "plan" && !(typeof priceFor === "function" && priceFor(r.priceRef))) bad.push(`${at}: priceRef ${JSON.stringify(r.priceRef)} neither resolves via priceFor nor is "plan"`);
+    }
+  }
+  return bad;
 }
