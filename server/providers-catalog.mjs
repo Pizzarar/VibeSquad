@@ -4758,6 +4758,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       turns: f.turns,
       costUsd: f.costUsd,
       implementerCostUsd: f.implementerCostUsd,
+      costUnits: f.costUnits,
       costPerUnit: f.costUnits ? f.implementerCostUsd / f.costUnits : null,
       firstTryPassCount: f.firstTryPassCount,
       firstTryKnown: f.firstTryKnown,
