@@ -97,9 +97,10 @@ export const QUOTA_READING_MAX_AGE_MS = 5 * 3600_000;
  * Length of each quota window (G2 r1). A long window's row (weekly) with a valid resetsAt still ahead is kept up to its
  * window length, not the 5h bound: once a provider sits at its weekly cap its turns stop, so no new sample arrives, and
  * dropping the row after 5h flipped spawns back onto it mid-limit every 5h. A resetsAt further out than one window is
- * garbled and gets only the 5h bound. 5h rows and rows with no resetsAt keep the 5h bound.
+ * garbled and gets only the 5h bound. 5h rows and rows with no resetsAt keep the 5h bound. usa-93: `monthly` (OpenCode Go)
+ * is 31 days, the longest calendar month, so a reset up to 31 days out is still trusted.
  */
-export const QUOTA_WINDOW_MS = Object.freeze({ "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000 });
+export const QUOTA_WINDOW_MS = Object.freeze({ "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000, monthly: 31 * 24 * 3600_000 });
 
 /**
  * readLimits rows -> usageProviders entries ({ id, source, windows: [{ window, usedPct, resetsAt }] }, one per provider

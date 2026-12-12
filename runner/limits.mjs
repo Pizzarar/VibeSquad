@@ -674,12 +674,22 @@ export class GoUsageStateStore {
     renameSync(tmp, this.file);
     return rec;
   }
+  /** ms epoch of the last recorded poll (checkedAt), or null when never polled / unreadable. Reads only that one field. */
+  lastCheckedMs() {
+    if (isForbiddenRealHome(this.file)) return null;
+    try {
+      const t = Date.parse(JSON.parse(readFileSync(this.file, 'utf8'))?.checkedAt ?? '');
+      return Number.isFinite(t) ? t : null;
+    } catch { return null; }
+  }
 }
 
 /**
  * Go usage poller: at most one call per minIntervalMs (30 min), one in flight, also when triggered by a Go run end.
  * Consecutive failures back off (interval x 2^n, capped at GO_USAGE_MAX_BACKOFF_MS); `no-key` is quiet (no warning).
  * ok / rate-limited samples go to limitStore as provider `opencode-go`; the outcome goes to stateStore.
+ * r1: the throttle survives a restart: the first call waits until 30 min after the stateStore's last checkedAt (a crash loop
+ * or deploy churn never polls once per boot). A checkedAt in the future counts as now, so a skewed clock holds at most 30 min.
  */
 export function createOpencodeGoUsagePoller({
   limitStore = null,
@@ -697,6 +707,10 @@ export function createOpencodeGoUsagePoller({
 } = {}) {
   let busy = false;
   let lastAt = -Infinity;
+  try {
+    const seen = stateStore?.lastCheckedMs?.();
+    if (Number.isFinite(seen)) lastAt = Math.min(seen, now());
+  } catch { /* never polled */ }
   let failures = 0;
   let stopped = false;
   let last = null;

@@ -746,7 +746,15 @@ test("usa-93 e2e: OpenCode row shows DeepSeek API and OpenCode Go sub-rows with 
     assert.deepEqual(await subs.evaluateAll((els) => els.map((e) => `${e.dataset.sub}:${e.dataset.status}`)), ["account|deepseek:ok", "account|opencode-go:ok"]);
     const go = row.locator('[data-sub="account|opencode-go"]');
     assert.deepEqual(await go.getByTestId("usage-pbar").evaluateAll((els) => els.map((e) => `${e.dataset.window}:${e.dataset.mode}`)), ["5h:drain", "weekly:fill", "monthly:fill"]);
-    assert.match(await go.getByTestId("usage-pbox-sub-plan").innerText(), /^~\$14\.62 API-equivalent · plan$/);
+    assert.equal(await go.getByTestId("usage-pbox-sub-plan").innerText(), "plan · API-equivalent", "r1: the $ is not repeated under the name");
+    assert.match(await go.getByTestId("usage-pbox-sub-spend").innerText(), /~\$14\.62/);
+    assert.equal((await go.innerText()).match(/14\.62/g)?.length, 1, "the Go 7d $ is shown once");
+    // r1 n1: the plan note is no bolder than the account name it sits under
+    const weights = await go.evaluate((el) => [el.querySelector(".usage-pbox-head > span").parentElement.parentElement, el.querySelector('[data-testid="usage-pbox-sub-plan"]')].map((n) => Number(getComputedStyle(n).fontWeight)));
+    assert.ok(weights[1] < weights[0], `plan note weight ${weights[1]} < name ${weights[0]}`);
+    // r1 m2: the parent's $ is labelled as real API spend; no Go suffix while Go is ok
+    assert.equal(await row.getByTestId("usage-provider-spend-label").innerText(), "API spend");
+    assert.equal(await row.getByTestId("usage-provider-subnote").count(), 0);
     const ds = row.locator('[data-sub="account|deepseek"]');
     assert.deepEqual(await ds.getByTestId("usage-pbar").evaluateAll((els) => els.map((e) => e.dataset.kind)), ["credit"]);
     assert.equal(await ds.getByTestId("usage-pbox-sub-plan").count(), 0);
@@ -756,13 +764,56 @@ test("usa-93 e2e: OpenCode row shows DeepSeek API and OpenCode Go sub-rows with 
   } finally { await context.close(); }
 });
 
+// usa-93 r1: Go has no limit data (no stored key): the reason is visible on the row, not only in a hover.
+function opencode93NoData(d) {
+  opencode93(d);
+  const oc = d.providers.find((p) => p.id === "opencode");
+  oc.limits = [];
+  const go = oc.subAccounts.find((s) => s.id === "opencode-go");
+  Object.assign(go, { status: "no data", limits: [], limitStatus: "no-key", limitCheckedAt: new Date(NOW87() - 60_000).toISOString() });
+}
+// usa-93 r1 owner lean: Go rate-limited: Go chip capped, parent chip stays ok with a "Go capped" suffix.
+function opencode93GoCapped(d) {
+  opencode93(d);
+  const oc = d.providers.find((p) => p.id === "opencode");
+  Object.assign(oc.subAccounts.find((s) => s.id === "opencode-go"), { status: "capped", statusDetail: "rate-limited (5h)", limitStatus: "rate-limited" });
+}
+
+test("usa-93 r1 e2e: no-data Go shows its reason inline; a capped Go adds a 'Go capped' suffix to the ok parent chip", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [mutate, check] of [
+    [opencode93NoData, async (row, go) => {
+      assert.equal(await go.getByTestId("usage-pbox-sub-nolimit").innerText(), "no limit data yet · no key");
+      assert.match(await go.getByTestId("usage-pbox-sub-nolimit").getAttribute("title"), /no stored OpenCode Go auth/);
+      assert.equal(await go.getAttribute("data-status"), "no data");
+    }],
+    [opencode93GoCapped, async (row, go) => {
+      assert.equal(await go.getAttribute("data-status"), "capped");
+      assert.equal(await row.getByTestId("usage-provider-status").innerText(), "ok");
+      const note = row.getByTestId("usage-provider-subnote");
+      assert.equal(await note.innerText(), "Go capped");
+      assert.equal(await note.getAttribute("data-status"), "capped");
+      assert.match(await note.getAttribute("title"), /rate-limited \(5h\)/);
+    }],
+  ]) {
+    const { context, page, errs } = await newPage({ mutate });
+    try {
+      await openDesktopUsage(page);
+      const row = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
+      await row.waitFor();
+      await check(row, row.locator('[data-sub="account|opencode-go"]'));
+      assert.deepEqual(errs, []);
+    } finally { await context.close(); }
+  }
+});
+
 test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA93_SHOTS=<existing dir>)", async (t) => {
   if (unavailable) return t.skip(unavailable);
   const dir = process.env.USA93_SHOTS;
   if (!dir) return t.skip("set USA93_SHOTS to an existing directory to write screenshots");
-  for (const width of [1920, 390]) {
+  for (const [width, mutate, suffix] of [[1920, opencode93, ""], [390, opencode93, ""], [390, opencode93NoData, "-nodata"]]) {
     const phone = width === 390;
-    const { context, page } = await newPage({ phone, scheme: "dark", mutate: opencode93 });
+    const { context, page } = await newPage({ phone, scheme: "dark", mutate });
     try {
       await context.addInitScript(() => {
         localStorage.setItem("vs.vibeMigratedNormal", "1");
@@ -774,7 +825,7 @@ test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA9
       await row.getByTestId("usage-pbox-sub").last().waitFor();
       await page.evaluate(() => document.fonts.ready);
       await row.scrollIntoViewIfNeeded();
-      const name = `boring-dark-opencode-${phone ? 390 : 1080}.png`;
+      const name = `boring-dark-opencode${suffix}-${phone ? 390 : 1080}.png`;
       await row.screenshot({ path: path.join(dir, name), animations: "disabled" });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} no sideways scroll`);
     } finally { await context.close(); }

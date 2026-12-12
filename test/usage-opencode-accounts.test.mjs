@@ -16,10 +16,11 @@ import {
   fetchOpencodeGoUsage,
   parseOpencodeGoUsage,
 } from "../runner/limits.mjs";
-import { readGoUsageState, readLimits } from "../server/limits-read.mjs";
+import { QUOTA_WINDOW_MS, readGoUsageState, readLimits, usageFromLimits } from "../server/limits-read.mjs";
+import { isProviderOverQuota } from "../server/provider-failover.mjs";
 import { startOpencodeGoUsageWatcher } from "../server/go-usage-guard.mjs";
 import { clearUsageCache, getUsage, subAccountOfRun } from "../server/providers-catalog.mjs";
-import { accountSub, overviewMeter, providerBoxes } from "../src/usageHelpers.ts";
+import { accountSub, boxLimitStale, overviewMeter, providerBoxes } from "../src/usageHelpers.ts";
 import "./helpers/keep-alive.mjs";
 
 const NOW = Date.parse("2026-12-12T12:00:00Z");
@@ -88,12 +89,14 @@ test("getUsage: deepseek/… lands under DeepSeek API, opencode-go/… under Ope
     assert.equal(row.spend7dUsd, 1.5);
     assert.equal(row.spendByDay.at(-1).costUsd, 1.5);
     assert.equal(go.spendByDay.at(-1).costUsd, 6);
-    // the UI row: the Go sub-row says API-equivalent · plan, the parent spend text has no Go $
+    // the UI row: the Go sub-row says plan · API-equivalent (its ~$ is in the spend column only), the parent spend text has no Go $
     const box = providerBoxes([row], NOW).find((b) => b.id === "opencode");
     assert.equal(box.spendTodayText, "$1.50");
+    assert.equal(box.apiSpendOnly, true);
     const goSub = box.subs.find((s) => s.key === "account|opencode-go");
-    assert.equal(goSub.account.planNote, "~$6.00 API-equivalent · plan");
-    assert.equal(goSub.account.noLimitText, "no limit data yet");
+    assert.equal(goSub.account.planNote, "plan · API-equivalent");
+    assert.equal(goSub.account.spend7dText, "~$6.00");
+    assert.equal(goSub.account.noLimitText, "no limit data yet · not polled yet");
     assert.equal(box.subs.find((s) => s.key === "account|deepseek").account.planNote, "");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -276,7 +279,148 @@ test("Go sub-row bars: 5h drains, weekly and monthly fill (monthly needs no spec
   assert.equal(sub.account.spendTodayText, "~$6.00");
   // no limits + a failed poll: "no limit data yet" with the reason in the hover
   const none = accountSub({ id: "opencode-go", prefix: "opencode-go/", label: "OpenCode Go", billing: "plan", status: "no data", limits: [], limitStatus: "not-found", spendTodayUsd: 0, spend7dUsd: 0 }, NOW);
-  assert.equal(none.account.noLimitText, "no limit data yet");
+  assert.equal(none.account.noLimitText, "no limit data yet · endpoint 404", "r1 m3: the reason is visible, not only in the hover");
   assert.match(none.account.noLimitTitle, /404/);
-  assert.equal(none.account.planNote, "$0 API-equivalent · plan");
+  assert.equal(none.account.planNote, "plan · API-equivalent", "r1: no $ in the plan note (no '$0 API-equivalent')");
+});
+
+// ---- r1 fixes --------------------------------------------------------------------------------------------------------
+
+const goSa = (over = {}) => ({ id: "opencode-go", prefix: "opencode-go/", label: "OpenCode Go", billing: "plan", status: "ok", limits: [], spendTodayUsd: 3.1, spend7dUsd: 14.62, ...over });
+const goLim = (window, usedPct, resetsAt, checkedAt = "2026-12-12T11:50:00Z") => ({ provider: "opencode-go", pool: "opencode-go", window, usedPct, resetsAt, checkedAt });
+const dsSa = (over = {}) => ({ id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", status: "ok", limits: [], credits: [{ provider: "deepseek", balance: 20, currency: "USD", checkedAt: "2026-12-12T11:00:00Z", status: "ok" }], spendTodayUsd: 1.5, spend7dUsd: 9.25, ...over });
+const ocRow = (subAccounts, over = {}) => ({ id: "opencode", label: "OpenCode", status: "ok", limits: [], credits: dsSa().credits, subAccounts, agents: { live: 0, byRole: {} }, spendTodayUsd: 1.5, spend7dUsd: 9.25, ...over });
+
+test("r1: the Go $ is shown once (spend column); the name line only says plan · API-equivalent", () => {
+  const sub = accountSub(goSa({ limits: [goLim("5h", 12, "2026-12-12T15:00:00Z")] }), NOW);
+  assert.equal(sub.account.planNote, "plan · API-equivalent");
+  assert.doesNotMatch(sub.account.planNote, /\$/);
+  assert.equal(sub.account.spendTodayText, "~$3.10");
+  assert.equal(sub.account.spend7dText, "~$14.62");
+  assert.equal(sub.account.plan, true);
+  const ds = accountSub(dsSa(), NOW);
+  assert.equal(ds.account.planNote, "", "an API account has no plan note");
+  assert.equal(ds.account.plan, false);
+  assert.equal(ds.account.spend7dText, "$9.25");
+});
+
+test("r1 m3: the no-limit-data reason is visible for every Go poll outcome; never polled says so", () => {
+  const cases = { "no-key": "no key", "not-found": "endpoint 404", "bad-shape": "bad response", "http-error": "endpoint error", timeout: "timed out", error: "call failed" };
+  for (const [limitStatus, short] of Object.entries(cases)) {
+    const sub = accountSub(goSa({ status: "no data", limitStatus }), NOW);
+    assert.equal(sub.account.noLimitText, `no limit data yet · ${short}`, limitStatus);
+    assert.match(sub.account.noLimitTitle, /^No limit data yet: .+\. Spend only\.$/, "the long reason stays in the hover");
+  }
+  assert.equal(accountSub(goSa({ status: "no data", limitStatus: null }), NOW).account.noLimitText, "no limit data yet · not polled yet");
+  assert.equal(accountSub(goSa({ status: "no data", limitStatus: "ok" }), NOW).account.noLimitText, "no limit data yet", "an unexpected outcome adds no reason");
+});
+
+test("r1 m1: every Go reading stale -> the Go chip reads stale, not ok; one fresh reading keeps it ok; near cap / capped still win", () => {
+  const old = "2026-12-12T05:00:00Z"; // 7h before NOW
+  const stale = accountSub(goSa({ limits: [goLim("5h", 12, "2026-12-12T10:30:00Z", old), goLim("weekly", 40, "2026-12-30T00:00:00Z", "2026-12-01T00:00:00Z")] }), NOW);
+  assert.ok(stale.bars.every((b) => b.stale));
+  assert.equal(stale.account.status, "stale");
+  const mixed = accountSub(goSa({ limits: [goLim("5h", 12, "2026-12-12T10:30:00Z", old), goLim("weekly", 40, "2026-12-14T00:00:00Z")] }), NOW);
+  assert.equal(mixed.account.status, "ok");
+  assert.equal(accountSub(goSa({ limits: [goLim("5h", 95, "2026-12-12T10:30:00Z", old)] }), NOW).account.status, "near cap");
+  assert.equal(accountSub(goSa({ status: "capped", statusDetail: "rate-limited (5h)", limits: [goLim("5h", 12, "2026-12-12T10:30:00Z", old)] }), NOW).account.status, "capped");
+  // a stale DeepSeek credit reading reads stale too (same rule as a provider row)
+  assert.equal(accountSub(dsSa({ credits: [{ provider: "deepseek", balance: 20, currency: "USD", checkedAt: "2026-12-11T00:00:00Z", status: "ok" }] }), NOW).account.status, "stale");
+  const box = providerBoxes([ocRow([dsSa(), goSa({ limits: [goLim("5h", 12, "2026-12-12T10:30:00Z", old)] })])], NOW)[0];
+  assert.equal(box.subs.find((x) => x.key === "account|opencode-go").account.status, "stale");
+});
+
+test("r1: monthly is a 31-day window in both stale tables; a monthly reading is held to its reset like weekly", () => {
+  assert.equal(QUOTA_WINDOW_MS.monthly, 31 * 24 * 3600_000);
+  const checkedAt = new Date(NOW - 7 * 3600_000).toISOString(); // older than the 5h bound
+  const row = (resetsAt) => ({ provider: "opencode-go", window: "monthly", usedPct: 60, resetsAt, checkedAt });
+  const ahead = new Date(NOW + 20 * 86400_000).toISOString();
+  // client: held to its reset (not stale), stale past one window, past reset or with a garbled far-out reset
+  assert.equal(boxLimitStale(row(ahead), NOW), false, "monthly reset 20d ahead: a 7h-old reading is not stale");
+  assert.equal(boxLimitStale(row(new Date(NOW + 40 * 86400_000).toISOString()), NOW), true, "a reset > 31d out is garbled: 5h bound");
+  assert.equal(boxLimitStale(row(new Date(NOW - 60_000).toISOString()), NOW), true, "reset passed: 5h bound");
+  assert.equal(boxLimitStale({ ...row(ahead), checkedAt: new Date(NOW - 32 * 86400_000).toISOString() }, NOW), true, "older than one window");
+  assert.equal(boxLimitStale({ ...row(ahead), checkedAt: new Date(NOW - 60_000).toISOString() }, NOW), false);
+  // server usageFromLimits (routing): same rules
+  const kept = (r) => usageFromLimits([r], { now: NOW }).flatMap((e) => e.windows.map((w) => w.window));
+  assert.deepEqual(kept(row(ahead)), ["monthly"]);
+  assert.deepEqual(kept(row(new Date(NOW + 40 * 86400_000).toISOString())), []);
+  assert.deepEqual(kept(row(new Date(NOW - 60_000).toISOString())), [], "a passed reset drops the row");
+  assert.deepEqual(kept({ ...row(ahead), checkedAt: new Date(NOW - 32 * 86400_000).toISOString() }), []);
+  // weekly and 5h unchanged
+  assert.deepEqual(kept({ provider: "claude", window: "weekly", usedPct: 50, resetsAt: new Date(NOW + 3 * 86400_000).toISOString(), checkedAt }), ["weekly"]);
+  assert.deepEqual(kept({ provider: "gemini", window: "5h", usedPct: 50, resetsAt: new Date(NOW + 3600_000).toISOString(), checkedAt: new Date(NOW - 6 * 3600_000).toISOString() }), []);
+});
+
+test("r1 m2 + owner lean: parent spend is labelled API spend; a capped / near-cap Go adds a suffix but keeps the parent chip and sort", () => {
+  const ok = providerBoxes([ocRow([dsSa(), goSa({ limits: [goLim("5h", 12, "2026-12-12T15:00:00Z")] })])], NOW)[0];
+  assert.equal(ok.apiSpendOnly, true);
+  assert.equal(ok.subNote, undefined);
+  assert.equal(ok.status, "ok");
+  const capped = providerBoxes([ocRow([dsSa(), goSa({ status: "capped", statusDetail: "rate-limited (5h)", limits: [goLim("5h", 100, "2026-12-12T15:00:00Z")] })])], NOW)[0];
+  assert.equal(capped.status, "ok", "usa-87 rule: a Go cap never caps the parent chip");
+  assert.deepEqual({ text: capped.subNote.text, status: capped.subNote.status }, { text: "Go capped", status: "capped" });
+  assert.match(capped.subNote.title, /OpenCode Go capped: rate-limited \(5h\)/);
+  const near = providerBoxes([ocRow([dsSa(), goSa({ limits: [goLim("weekly", 93, "2026-12-14T00:00:00Z")] })])], NOW)[0];
+  assert.equal(near.status, "ok");
+  assert.deepEqual({ text: near.subNote.text, status: near.subNote.status }, { text: "Go near cap", status: "near cap" });
+  // no re-sort: a capped Go OpenCode row still sorts by its own status, after a near-cap provider
+  const other = { id: "claude", label: "Claude", status: "ok", limits: [{ provider: "claude", window: "weekly", usedPct: 92, resetsAt: "2026-12-14T00:00:00Z", checkedAt: "2026-12-12T11:50:00Z" }], credits: [], agents: { live: 0, byRole: {} }, spendTodayUsd: 0, spend7dUsd: 0 };
+  assert.deepEqual(providerBoxes([ocRow([dsSa(), goSa({ status: "capped", statusDetail: "x", limits: [goLim("5h", 100, "2026-12-12T15:00:00Z")] })]), other], NOW).map((b) => b.id), ["claude", "opencode"]);
+  // a capped DeepSeek API account is not a plan account: no suffix (it caps the parent itself)
+  assert.equal(providerBoxes([ocRow([dsSa({ status: "capped", statusDetail: "credit −$0.06" }), goSa()], { status: "capped" })], NOW)[0].subNote, undefined);
+  // a row with no plan sub-account gets no API spend label
+  assert.equal(providerBoxes([other], NOW)[0].apiSpendOnly, undefined);
+});
+
+test("r1 code m2: the Go throttle survives a restart (lastAt seeded from opencode-go-usage.json checkedAt)", async () => {
+  const home = makeHome();
+  try {
+    const file = join(home, "runner", GO_USAGE_STATE_FILE);
+    const stateStore = new GoUsageStateStore(file);
+    stateStore.record({ status: "ok", httpStatus: 200, checkedAt: new Date(NOW - 10 * 60_000).toISOString() }, NOW);
+    let t = NOW, calls = 0;
+    const mk = () => createOpencodeGoUsagePoller({ stateStore, now: () => t, resolveKey: async () => FAKE_TOKEN, fetchImpl: async () => { calls += 1; return jsonRes(200, GO_BODY); }, warn: () => {} });
+    await mk()({ force: true }); // boot 10 min after the last poll
+    assert.equal(calls, 0, "a reboot inside the 30 min spacing does not poll");
+    await mk()(); // run-end trigger on another boot
+    assert.equal(calls, 0);
+    t = NOW + 20 * 60_000; // 30 min after the last recorded poll
+    await mk()({ force: true });
+    assert.equal(calls, 1);
+    // the watcher's boot tick obeys the same seed
+    const w = startOpencodeGoUsageWatcher({ home, env: {}, now: () => t + 60_000, resolveKey: async () => FAKE_TOKEN, fetchImpl: async () => { calls += 1; return jsonRes(200, GO_BODY); }, warn: () => {}, setIntervalFn: () => ({}), clearIntervalFn: () => {} });
+    await w.tick();
+    w.stop();
+    assert.equal(calls, 1, "watcher boot 1 min after a poll: no call");
+    // a checkedAt in the future holds at most one interval; a missing / corrupt file never blocks
+    writeFileSync(file, JSON.stringify({ status: "ok", checkedAt: "2099-01-01T00:00:00Z" }));
+    t = NOW + 2 * 3600_000;
+    const skew = mk();
+    await skew({ force: true });
+    assert.equal(calls, 1);
+    t += GO_USAGE_POLL_INTERVAL_MS;
+    await skew({ force: true });
+    assert.equal(calls, 2, "future checkedAt counts as now");
+    writeFileSync(file, "{ not json");
+    await mk()({ force: true });
+    assert.equal(calls, 3);
+    rmSync(file);
+    await mk()({ force: true });
+    assert.equal(calls, 4);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("Mod4: a high opencode-go limits row trips opencode-go only (opencode = DeepSeek API key, opencode-qwen / -llama stay clear)", () => {
+  const home = makeHome();
+  try {
+    const now = Date.now();
+    const lim = new LimitStore(join(home, "runner", "limits.jsonl"));
+    lim.record({ provider: "opencode-go", window: "5h", usedPct: 95, resetsAt: new Date(now + 3600_000).toISOString(), source: "provider" }, now);
+    const up = usageFromLimits(readLimits(home, { includeExpired: true }), { now });
+    assert.deepEqual(up.map((e) => e.id), ["opencode-go"]);
+    const over = (id) => isProviderOverQuota(id, up, undefined, { ignoreDiskCaps: true }).overQuota;
+    assert.equal(over("opencode-go"), true);
+    for (const id of ["opencode", "deepseek", "opencode-qwen", "opencode-llama"]) assert.equal(over(id), false, `${id} must stay clear`);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

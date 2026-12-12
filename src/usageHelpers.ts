@@ -1426,7 +1426,7 @@ export function overviewMeter(bar: BoxBar) {
 /** usa-93: `account` sub-rows (billing sub-accounts) carry their own status chip, why-line, spend text and "no limit data yet" note. */
 export type BoxSub = {
   key: string; label: string; title?: string; bars: BoxBar[]; capReason?: string;
-  account?: { status: BoxStatus; why: string; spendTodayText: string; spend7dText: string; planNote: string; noLimitText: string; noLimitTitle?: string };
+  account?: { status: BoxStatus; why: string; spendTodayText: string; spend7dText: string; planNote: string; noLimitText: string; noLimitTitle?: string; plan: boolean };
 };
 export type ProviderBox = {
   id: string; label: string; custom: boolean; status: BoxStatus; why: string;
@@ -1434,6 +1434,10 @@ export type ProviderBox = {
   /** Lowest "% left" across this box's own windows; Infinity when it has none (sorts after boxes with data). */
   minLeft: number;
   spendTodayText: string; spend7dText: string; agentsText: string; row: ProviderRow;
+  /** usa-93 r1: the row's spend is real API spend only (a flat-plan sub-account's API-equivalent is left out); labelled "API spend". */
+  apiSpendOnly?: boolean;
+  /** usa-93 r1: a flat-plan sub-account at or near its cap, as a suffix next to the parent chip ("Go capped"). The chip itself keeps the usa-87 rule. */
+  subNote?: { text: string; status: "capped" | "near cap"; title: string };
 };
 /** Sub-account display names, keyed by pool / credit provider id. Unknown ids fall back to their own id. Billing sub-accounts (usa-93) bring their own label. */
 const SUB_LABEL: Record<string, string> = {
@@ -1452,7 +1456,7 @@ const poolName = (l: Pick<ProviderLimit, "provider" | "pool">) => l.pool ?? l.pr
 
 /** Same rule as the server (providers-catalog buildProviderOverview): a reading is stale after 5h, except a long window with its reset still ahead, which stays valid for its own length. */
 const BOX_STALE_MS = 5 * 3600_000;
-const WINDOW_MS: Record<string, number> = { "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000 };
+const WINDOW_MS: Record<string, number> = { "5h": 5 * 3600_000, weekly: 7 * 24 * 3600_000, monthly: 31 * 24 * 3600_000 }; // server QUOTA_WINDOW_MS
 export function boxLimitStale(l: Pick<ProviderLimit, "window" | "checkedAt" | "resetsAt">, now: number): boolean {
   const c = l.checkedAt ? Date.parse(l.checkedAt) : NaN;
   if (!Number.isFinite(c)) return false;
@@ -1507,15 +1511,17 @@ export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pi
   const hasData = r.limits.length > 0 || (r.credits ?? []).some((c) => c.status !== "no-key") || (r.subCaps ?? []).length > 0;
   return hasData ? "ok" : "no data";
 }
-/** Why a billing sub-account has no limit bars (Go usage endpoint outcome), for the "no limit data yet" note's hover. */
-const GO_LIMIT_WHY: Record<string, string> = {
-  "no-key": "no stored OpenCode Go auth",
-  "not-found": "usage endpoint returned 404",
-  "bad-shape": "usage endpoint returned an unexpected shape",
-  "http-error": "usage endpoint returned an error",
-  timeout: "usage endpoint timed out",
-  error: "usage endpoint call failed",
+/** Why a billing sub-account has no limit bars (Go usage endpoint outcome): [short visible reason, full hover reason]. */
+const GO_LIMIT_WHY: Record<string, [string, string]> = {
+  "no-key": ["no key", "no stored OpenCode Go auth"],
+  "not-found": ["endpoint 404", "usage endpoint returned 404"],
+  "bad-shape": ["bad response", "usage endpoint returned an unexpected shape"],
+  "http-error": ["endpoint error", "usage endpoint returned an error"],
+  timeout: ["timed out", "usage endpoint timed out"],
+  error: ["call failed", "usage endpoint call failed"],
 };
+/** Short sub-account names for the parent chip suffix ("Go capped"). */
+const SUB_SHORT: Record<string, string> = { "opencode-go": "Go" };
 /** usa-93: one billing sub-account -> an `account` sub-row (own chip, bars, spend). A plan account's spend is API-equivalent. */
 export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 10): BoxSub {
   const limits = [...(sa.limits ?? [])].sort((a, b) => windowRank(a.window) - windowRank(b.window));
@@ -1524,11 +1530,13 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
     ...(sa.credits ?? []).filter((c) => c.status !== "no-key").map((c) => creditBar(c, thresholdUsd, now)),
   ];
   const near = limits.some((l) => l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== "");
-  const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
+  // r1 m1: every reading old -> "stale", like a provider row (same order as boxStatus: capped > near cap > stale > ok)
+  const stale = bars.length > 0 && bars.every((b) => b.stale);
+  const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : stale ? "stale" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
   const plan = sa.billing === "plan";
   const money = (usd: number) => (plan && usd > 0 ? `~${providerSpendText(usd)}` : providerSpendText(usd));
   const why = sa.status === "capped" ? (sa.statusDetail || "capped") : "";
-  const noLimitWhy = limits.length ? "" : GO_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? "" : plan ? "not polled yet" : "");
+  const [noLimitShort, noLimitWhy] = limits.length ? ["", ""] : GO_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
   return {
     key: `account|${sa.id}`, label: sa.label || SUB_LABEL[sa.id] || sa.id,
     title: `Runs whose model id starts with ${sa.prefix} are billed here (the route prefix decides, not the model name).`,
@@ -1536,9 +1544,12 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
     account: {
       status, why,
       spendTodayText: money(sa.spendTodayUsd), spend7dText: money(sa.spend7dUsd),
-      planNote: plan ? `${money(sa.spend7dUsd)} API-equivalent · plan` : "",
-      noLimitText: plan && !limits.length ? "no limit data yet" : "",
+      // r1: the $ is shown once, in the spend column; this line only says what kind of $ it is
+      planNote: plan ? "plan · API-equivalent" : "",
+      // r1 m3: the reason is visible (phones have no hover); the tooltip keeps the long form
+      noLimitText: plan && !limits.length ? (noLimitShort ? `no limit data yet · ${noLimitShort}` : "no limit data yet") : "",
       noLimitTitle: noLimitWhy ? `No limit data yet: ${noLimitWhy}. Spend only.` : undefined,
+      plan,
     },
   };
 }
@@ -1577,10 +1588,20 @@ export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, n
     const why = status === "near cap" || status === "ok" || status === "no data" ? ""
       : status === "capped" && capCredit ? `${SUB_LABEL[String(capCredit.provider).toLowerCase()] ?? `${capCredit.provider} credit`} ${(capCredit.balance as number) <= 0 ? "exhausted" : "capped"}`
       : providerWhyText(r);
+    // r1 (owner lean): a capped / near-cap flat-plan account keeps the parent chip (usa-87 rule) and sort, but is named next to it
+    const hot = subs.filter((x) => x.account?.plan && (x.account.status === "capped" || x.account.status === "near cap"));
+    const worst = hot.find((x) => x.account!.status === "capped") ?? hot[0];
+    const subNote = worst ? {
+      text: hot.map((x) => `${SUB_SHORT[x.key.slice("account|".length)] ?? x.label} ${x.account!.status === "capped" ? "capped" : "near cap"}`).join(" · "),
+      status: worst.account!.status as "capped" | "near cap",
+      title: hot.map((x) => `${x.label} ${x.account!.status}${x.account!.why ? `: ${x.account!.why}` : ""}`).join("; ") + `. Only runs billed to ${hot.length > 1 ? "those accounts" : "that account"} are affected.`,
+    } : undefined;
     const box: ProviderBox = {
       id: r.id, label: r.label || providerLabel(r.id), custom: Boolean(r.custom), status, why, bars, subs,
       minLeft: bars.length ? Math.min(...bars.map((b) => b.leftPct)) : Infinity,
       spendTodayText: providerSpendText(r.spendTodayUsd), spend7dText: providerSpendText(r.spend7dUsd), agentsText: providerRolesText(r.agents?.byRole), row: r,
+      ...(accounts.some((a) => a.billing === "plan") ? { apiSpendOnly: true } : {}),
+      ...(subNote ? { subNote } : {}),
     };
     return { box, i };
   });

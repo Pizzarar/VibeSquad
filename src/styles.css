@@ -6008,6 +6008,8 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-pbox-sub-name { padding-inline: 12px 0; font-weight: 600; color: var(--usage-sub-text); overflow-wrap: anywhere; }
 .usage-pbox-sub .usage-pbar-win { color: var(--usage-sub-text); }
 .usage-pbox-sub-cap { color: var(--pink-t); font-weight: 600; }
+/* usa-93 r1 n1: the plan note is secondary: never bolder or brighter than the account name it sits under */
+.usage-pbox-sub-plan { font-weight: 400; color: var(--usage-sub-text); }
 .usage-pbox-spend { grid-area: 1 / 3; display: grid; justify-items: end; gap: 3px; font-variant-numeric: tabular-nums; }
 .usage-pbox-spend-totals { display: flex; flex-wrap: wrap; justify-content: end; gap: 0 8px; }
 .usage-pbox-spend-totals > span { white-space: nowrap; }

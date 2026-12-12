@@ -263,15 +263,15 @@ function AccountSubRow({ sub, account }: { sub: BoxSub; account: NonNullable<Box
           <span className={`usage-prov-status is-${slug}`} data-testid="usage-pbox-sub-status">{account.status}</span>
         </div>
         {account.why && <div className="usage-pbox-why usage-pbox-sub-cap small" data-testid="usage-pbox-sub-why">{account.why}</div>}
-        {account.planNote && <div className="usage-pbox-why muted" data-testid="usage-pbox-sub-plan" title="Flat plan: no API $ is billed; this is what the same tokens would cost on the API (7d)">{account.planNote}</div>}
+        {account.planNote && <div className="usage-pbox-why usage-pbox-sub-plan" data-testid="usage-pbox-sub-plan" title="Flat plan: no API $ is billed; the $ on the right is what the same tokens would cost on the API">{account.planNote}</div>}
       </div>
       {sub.bars.length > 0
         ? <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} account={sub.label} />)}</ul>
         : <div className="usage-pbox-none small muted" data-testid="usage-pbox-sub-nolimit" title={account.noLimitTitle}>{account.noLimitText || "no limit data yet"}</div>}
       <div className="usage-pbox-spend small" data-testid="usage-pbox-sub-spend">
         <div className="usage-pbox-spend-totals">
-          <span title="Spend since 00:00 UTC on this account">today <b>{account.spendTodayText}</b></span>
-          <span title="Spend over the last 7 days on this account">7d <b>{account.spend7dText}</b></span>
+          <span title={account.plan ? "API-equivalent cost since 00:00 UTC on this flat-plan account (not billed)" : "Spend since 00:00 UTC on this account"}>today <b>{account.spendTodayText}</b></span>
+          <span title={account.plan ? "API-equivalent cost over the last 7 days on this flat-plan account (not billed)" : "Spend over the last 7 days on this account"}>7d <b>{account.spend7dText}</b></span>
         </div>
       </div>
     </div>
@@ -289,6 +289,7 @@ function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void
           <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={why || `Open ${b.label} detail`}>{b.label}</button>
           {b.custom && <span className="small muted">custom</span>}
           <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
+          {b.subNote && <span className={`small ${b.subNote.status === "capped" ? "usage-prov-subcap" : "usage-pbar-eta"}`} data-testid="usage-provider-subnote" data-status={b.subNote.status} title={b.subNote.title}>{b.subNote.text}</span>}
         </div>
         <div className="small muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</div>
         {why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{why}</div>}
@@ -313,9 +314,10 @@ function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void
         );
       })}
       <div className="usage-pbox-spend small">
+        {b.apiSpendOnly && <span className="muted" data-testid="usage-provider-spend-label" title="Real API spend only: flat-plan accounts (OpenCode Go) are left out; their API-equivalent is on their own sub-row">API spend</span>}
         <div className="usage-pbox-spend-totals">
-          <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today <b>{b.spendTodayText}</b></span>
-          <span title="Spend over the last 7 days (UTC days)">7d <b>{b.spend7dText}</b></span>
+          <span data-testid="usage-provider-spend" title={b.apiSpendOnly ? "API spend since 00:00 UTC, excluding flat-plan accounts (follows the Squad filter; the limit bars do not)" : "Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)"}>today <b>{b.spendTodayText}</b></span>
+          <span title={b.apiSpendOnly ? "API spend over the last 7 days (UTC days), excluding flat-plan accounts" : "Spend over the last 7 days (UTC days)"}>7d <b>{b.spend7dText}</b></span>
         </div>
         {spark?.peakCaption ? <>
           <SpendSparkline spark={spark} testId="usage-overview-spark" />
