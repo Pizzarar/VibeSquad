@@ -110,7 +110,9 @@ export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 // package is deprecated (0.16.0 bundles codex 0.137.0, which cannot parse effort 'max'); its successor keeps the `codex-acp` bin.
 export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
 // ChatGPT-plan catalog fallbacks, best first, for a profile model the session does not advertise (gpt-5.5 is rejected 400 there).
-export const CODEX_FALLBACK_MODELS = ['gpt-5.4', 'gpt-5.3-codex'];
+// GPT-6.x ids are the account catalog's (MODEL_CENSUS_1212, `codex debug models`); gpt-5.4 / gpt-5.3-codex stay last for a session
+// that still advertises only codex-acp's bundled gpt-5.x list.
+export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.3-astra', 'gpt-5.4', 'gpt-5.3-codex'];
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
@@ -134,7 +136,10 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
 export function redactStderr(line) {
   return String(line)
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    .replace(/\b([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Za-z0-9_]*)\s*[=:]\s*\S+/gi, '$1=[redacted]')
+    // NAME=value, NAME: value and quoted JSON ("access_token":"abc"). A bare `:` followed by a plain word is ordinary error text
+    // ("invalid api_key: missing"): only a value with a digit, 20+ chars, or in quotes is redacted there; `=` always is.
+    .replace(/["']?\b([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Za-z0-9_]*)(["']?)\s*([=:])\s*(["']?)([^\s"',}]+)["']?/gi,
+      (all, name, nq, sep, vq, val) => (sep === '=' || nq || vq || /\d/.test(val) || val.length >= 20 ? `${name}=[redacted]` : all))
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[redacted]')
     .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]');
@@ -148,6 +153,12 @@ export function rpcErrorText(err, stderrTail = []) {
   if (detail && detail !== base) parts.push(detail);
   else if (!detail && stderrTail.length) parts.push(`stderr: ${stderrTail.map(redactStderr).join(' | ').slice(-600)}`);
   return parts.join(': ');
+}
+// The one line (stderr event, session error, exit reason) for a profile model the session does not advertise. Names provider, requested id and
+// the advertised ids (capped), so the log shows which id to fix.
+export function modelUnavailableMessage(provider, model, ids) {
+  const shown = ids.slice(0, 30).join(', ');
+  return `model unavailable: ${provider} does not offer "${model}" (advertised ${ids.length}: ${shown}${ids.length > 30 ? ', ...' : ''})`;
 }
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
 export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
@@ -265,6 +276,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
+      let modelUnavailable = null; // the session advertised models and the profile's was not among them: the exit is an upstream-style failure (failover)
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
@@ -328,8 +340,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         for (const p of pending.values()) p.reject(new Error('process exited'));
         // idea-442: opencode answers a prompt with "Internal error: Internal service failure" (upstream model API) and exits 1 with
         // empty stderr. Say why on the exit so the status is loud and the server can cap the provider briefly.
-        const why = code !== 0 && code !== null && !stopped && !cancelling && lastError;
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, upstream: UPSTREAM_FAILURE_RE.test(lastError) } : {}) });
+        // modelUnavailable: our own killTree of a session that could not start ends with code null, so it counts without a non-zero code.
+        const why = !stopped && !cancelling && lastError && ((code !== 0 && code !== null) || modelUnavailable);
+        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, upstream: !!modelUnavailable || UPSTREAM_FAILURE_RE.test(lastError) } : {}) });
       });
 
       const ready = (async () => {
@@ -366,12 +379,22 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           let id = advertised.length ? pickModel(model, advertised) : null;
           if (!id && viaConfig) {
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
-            if (!advertised.length || !isCodex) id = model; // no list to check against: trust the profile
-            else {
-              // codex only (other config-option providers trust the profile): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 at the first prompt; pick a catalog one
-              const pick = CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? (advertised[0]?.modelId ?? advertised[0]?.id);
+            if (!advertised.length) id = model; // no list to check against: trust the profile
+            else if (isCodex) {
+              // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 at the first prompt; pick a catalog one
+              // catalog ids first, then the session's own current model (the agent's working default) when it is advertised, then the first advertised
+              const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
+              const pick = CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? (current && ids.includes(current) ? current : ids[0]);
               if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
             }
+          }
+          // Never fall back silently (flash-gone): the session advertises models, the profile's is not among them, and this is not codex's
+          // catalog fallback. Name it, then fail the session start as a model-unavailable upstream failure so provider failover routes past it.
+          if (!id && advertised.length) {
+            const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
+            modelUnavailable = modelUnavailableMessage(provider, model, ids);
+            emit('stderr', { line: modelUnavailable });
+            throw new Error(modelUnavailable);
           }
           if (!id) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
           else if (id !== current) {

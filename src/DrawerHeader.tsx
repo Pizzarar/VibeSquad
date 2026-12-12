@@ -1,4 +1,4 @@
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -354,9 +354,9 @@ export async function setThinkingHelper(agent: PaseoAgent, optionId: string | nu
 
 export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
   claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5"],
-  "antigravity-cli": [GEMINI_TOP_MODEL, "gemini-3.8-flash"],
-  antigravity: [GEMINI_TOP_MODEL, "gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash"],
-  gemini: [GEMINI_TOP_MODEL, "gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash"],
+  "antigravity-cli": [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL],
+  antigravity: [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
+  gemini: [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
   codex: ["gpt-5.4", "gpt-5.3-codex", "gpt-4o", "gpt-4o-mini"],
   openai: ["gpt-5.4", "gpt-4o", "gpt-4o-mini"],
   opencode: ["deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"],

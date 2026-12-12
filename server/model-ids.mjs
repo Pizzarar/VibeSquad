@@ -12,8 +12,12 @@ export const GEMINI_TOP_MODEL = "gemini-4-neon";
  * gemini-4-carbon-{low,medium,high} (no xhigh); acp pickModel maps the bare id to the -medium variant.
  */
 export const GEMINI_CARBON_MODEL = "gemini-4-carbon";
-/** Cheap-tier Gemini (scouts, pre-check, mechanical). Unchanged by N1. */
-export const GEMINI_CHEAP_MODEL = "gemini-3.8-flash";
+/**
+ * Cheap-tier Gemini (scouts, pre-check, mechanical, digest). agy stopped listing gemini-3.8-flash (MODEL_CENSUS_1212); the cheapest id it lists
+ * is gemini-4-carbon-low (exact id, not the bare family: pickModel would map bare carbon to -medium).
+ */
+// workaround: final cheap-tier pick lands in routing study S4/S5 (task cheap-tier-final-pick)
+export const GEMINI_CHEAP_MODEL = "gemini-4-carbon-low";
 /** Top/mid-tier DeepSeek on opencode (Work Order - DSP, Senior Reasoning - DSP). */
 export const DEEPSEEK_TOP_MODEL = "deepseek/deepseek-v4-pro";
 /** Cheap-tier DeepSeek on opencode (mechanical stakes, cheap rung; Mechanical/Audit - DSF). R7 2026-11-25. */

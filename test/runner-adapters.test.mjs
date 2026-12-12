@@ -8,8 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Runner, defaultAdapters } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
-import { RunnerBackend, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
-import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, pickModel, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
+import { RunnerBackend, providerFaultOf, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
+import { ACP_PROVIDERS, CODEX_FALLBACK_MODELS, codexAcpLaunch, createAcpAdapter, modelUnavailableMessage, pickModel, redactStderr, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
@@ -912,10 +912,10 @@ test('codexAcpLaunch: bin on PATH wins, else npx -y package', () => {
 });
 
 // codex-acp-live-fix r2: fallback scope, bracket ids, stderr redaction.
-async function cfgModelRun(provider, wantModel, options) {
+async function cfgModelRun(provider, wantModel, options, cur = 'cur') {
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
-    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'cur', options: options.map((value) => ({ value })) }] } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: cur, options: options.map((value) => ({ value })) }] } });
     if (m.method === 'session/set_config_option') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
   });
   const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
@@ -924,27 +924,94 @@ async function cfgModelRun(provider, wantModel, options) {
   const set = spawnImpl.last.written.find((m) => m.method === 'session/set_config_option');
   return { set: set?.params?.value, tl: runner.timeline(id) };
 }
-test('codex fallback: no gpt-5.4/5.3-codex advertised -> first advertised; log names the provider', async () => {
-  const r = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2']);
-  assert.equal(r.set, 'zeta-1');
-  assert.ok(r.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using zeta-1/.test(e.line)));
+test('codex fallback: no catalog id advertised -> the session current model (when advertised), else the first advertised; log names the provider', async () => {
+  // flash-gone r1 (Review-Opus rn-191d29dea869 finding 1): the session's own working default beats advertised[0]
+  const r = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2', 'cur']);
+  assert.equal(r.set, undefined, 'already the session model: no set_config_option');
+  assert.equal(r.tl.find((e) => e.type === 'session').model, 'cur');
+  assert.ok(r.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using cur/.test(e.line)));
+  // current not advertised -> advertised[0]
+  const r2 = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2']);
+  assert.equal(r2.set, 'zeta-1');
+  assert.ok(r2.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using zeta-1/.test(e.line)));
+});
+test('codex fallback: GPT-6.x census ids lead CODEX_FALLBACK_MODELS and win over the current model', async () => {
+  assert.deepEqual(CODEX_FALLBACK_MODELS.slice(0, 3), ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.3-astra']);
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.1-sol', 'gpt-6.3-astra'])).set, 'gpt-6.1-sol');
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.2-sol[medium]'])).set, 'gpt-6.2-sol[medium]');
 });
 test('codex fallback: bracketed catalog ids match (gpt-5.4[medium]); gpt-5.3-codex is second choice', async () => {
   assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.4[low]', 'gpt-5.4[medium]'])).set, 'gpt-5.4[medium]');
   assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.3-codex'])).set, 'gpt-5.3-codex');
   assert.equal(pickModel('gpt-5.4', [{ modelId: 'gpt-5.4[high]' }]), 'gpt-5.4[high]');
 });
-test('config-option agent with an empty list trusts the profile; a non-codex provider keeps trust-the-profile', async () => {
+test('config-option agent with an empty list trusts the profile; a non-codex provider with a list that misses hits the model-unavailable guard', async () => {
   assert.equal((await cfgModelRun('codex', 'gpt-5.6-sol', [])).set, 'gpt-5.6-sol');
+  assert.equal((await cfgModelRun('opencode', 'gpt-5.6-sol', [])).set, 'gpt-5.6-sol');
   const r = await cfgModelRun('opencode', 'gpt-5.6-sol', ['a', 'b']);
-  assert.equal(r.set, 'gpt-5.6-sol');
+  assert.equal(r.set, undefined);
   assert.ok(!r.tl.some((e) => e.type === 'stderr' && /catalog/.test(e.line)));
+  assert.ok(r.tl.some((e) => e.type === 'stderr' && /^model unavailable: opencode does not offer "gpt-5\.6-sol" \(advertised 2: a, b\)$/.test(e.line)));
+});
+
+// flash-gone guard: a session that advertises models and lacks the profile's never falls back silently; it fails the start as an
+// upstream-style exit (upstream:true) so the server's existing provider failover (cap + respawn) routes past it.
+async function modelsRun(provider, wantModel, ids, current = ids[0]) {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', models: { currentModelId: current, availableModels: ids.map((modelId) => ({ modelId })) } } });
+    if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+  const id = runner.create({ provider, model: wantModel, cwd: '.' });
+  await tick(); await tick(); await tick();
+  const set = spawnImpl.last.written.find((m) => m.method === 'session/set_model');
+  return { set: set?.params?.modelId, tl: runner.timeline(id), killed: false };
+}
+const AGY_IDS = ['gemini-4-neon-high', 'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'claude-opus-5-5-high'];
+test('model guard: agy lists no gemini-3.8-flash -> log names provider/requested/advertised, error + upstream exit, no set_model', async () => {
+  const r = await modelsRun('antigravity-cli', 'gemini-3.8-flash', AGY_IDS);
+  assert.equal(r.set, undefined);
+  const line = r.tl.find((e) => e.type === 'stderr' && /^model unavailable:/.test(e.line))?.line;
+  assert.equal(line, modelUnavailableMessage('antigravity-cli', 'gemini-3.8-flash', AGY_IDS));
+  assert.match(line, /antigravity-cli does not offer "gemini-3\.8-flash" \(advertised 4: gemini-4-neon-high, gemini-4-carbon-low,/);
+  assert.ok(r.tl.some((e) => e.type === 'error' && /^model unavailable:/.test(e.message)));
+  assert.ok(!r.tl.some((e) => e.type === 'stderr' && /using its default|using gemini-4-neon-high/.test(e.line)), 'no silent fallback to the default');
+  const exit = r.tl.find((e) => e.type === 'exit');
+  assert.ok(exit, 'the session start failure ends the process');
+  assert.equal(exit.upstream, true, 'failover-able: runner-backend providerFaultOf reads exit.upstream as an upstream fault');
+  assert.match(exit.error, /after: model unavailable: antigravity-cli does not offer "gemini-3\.8-flash"/);
+  assert.equal(providerFaultOf(exit)?.kind, 'upstream');
+});
+test('model guard: a hit is unchanged (exact id, bare family -> -medium variant, already current)', async () => {
+  const exact = await modelsRun('antigravity-cli', 'gemini-4-carbon-low', AGY_IDS);
+  assert.equal(exact.set, 'gemini-4-carbon-low');
+  assert.ok(!exact.tl.some((e) => e.type === 'error' || e.type === 'exit' || (e.type === 'stderr' && /model unavailable/.test(e.line))));
+  assert.equal(exact.tl.find((e) => e.type === 'session').model, 'gemini-4-carbon-low');
+  assert.equal((await modelsRun('antigravity-cli', 'gemini-4-carbon', AGY_IDS)).set, 'gemini-4-carbon-medium');
+  const cur = await modelsRun('antigravity-cli', 'gemini-4-neon-high', AGY_IDS);
+  assert.equal(cur.set, undefined);
+  assert.ok(!cur.tl.some((e) => e.type === 'error'));
+});
+test('model guard: an empty advertised list trusts the profile (no guard, no failover)', async () => {
+  const r = await modelsRun('antigravity-cli', 'gemini-3.8-flash', [], 'gemini-4-neon-high');
+  assert.ok(!r.tl.some((e) => e.type === 'error' || e.type === 'exit' || (e.type === 'stderr' && /model unavailable/.test(e.line))));
 });
 test('redactStderr / rpcErrorText: token-like strings never reach the error text', () => {
   const lines = ['Authorization: Bearer abc.def-123', 'OPENAI_API_KEY=sk-live1234567890abcd', 'tok eyJhbGciOiJIUzI1.eyJzdWIiOiIx.sig_nat', 'blob ' + 'A'.repeat(48), 'plain failure'];
   const t = rpcErrorText({ message: 'Internal error' }, lines);
   for (const bad of ['abc.def-123', 'sk-live', 'eyJhbGci', 'AAAAAAAAAAAA']) assert.ok(!t.includes(bad), bad);
   assert.match(t, /plain failure/);
+});
+test('redactStderr: short quoted JSON tokens go; ordinary "api_key: <word>" error text keeps its word', () => {
+  assert.equal(redactStderr('{"access_token":"abc123"}'), '{access_token=[redacted]}');
+  assert.equal(redactStderr('body {"api_key": "short", "n": 1}'), 'body {api_key=[redacted], "n": 1}');
+  assert.equal(redactStderr("{'refresh_token': 'x1'}"), '{refresh_token=[redacted]}');
+  assert.equal(redactStderr('invalid api_key: missing'), 'invalid api_key: missing');
+  assert.equal(redactStderr('401 api_key: required for this model'), '401 api_key: required for this model');
+  assert.equal(redactStderr('API_KEY=short'), 'API_KEY=[redacted]');
+  assert.equal(redactStderr('api_key: sk-live1234567890abcd'), 'api_key=[redacted]');
+  assert.equal(redactStderr('password: hunter2'), 'password=[redacted]');
 });
 test('stderr tail reaches the agent error event on an RPC error without data', async () => {
   const spawnImpl = fakeSpawn((m, child) => {

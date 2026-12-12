@@ -50,7 +50,7 @@ test("role names spawn as the role: labels.profile = role, config pre-filled fro
     ["implement", "Implement", "antigravity-cli", "claude-sonnet-5-5-medium", "medium"],
     ["Review", "Review", "antigravity-cli", "gemini-4-neon", undefined],
     ["Work Order", "Work Order", "opencode", undefined, undefined],
-    ["Pre-check", "Pre-check", "antigravity-cli", "gemini-3.8-flash", undefined],
+    ["Pre-check", "Pre-check", "antigravity-cli", "gemini-4-carbon-low", undefined],
   ];
   for (const [asked, label, provider, model, effort] of rows) {
     const { ctx, creates } = ctxFor();

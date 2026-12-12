@@ -1,5 +1,5 @@
 // R8 (PLAN_PER_ROLES_LADDER_1125 Amend 11-25): opt-in Gemini Flash tier arm for stakes=normal Implement spawns.
-// Flash never joins IMPLEMENTER_ARMS; it routes to the antigravity-cli cheap ladder rung (gemini-3.8-flash) when opted in,
+// Flash never joins IMPLEMENTER_ARMS; it routes to the antigravity-cli cheap ladder rung (gemini-4-carbon-low) when opted in,
 // stamps vs.arm=flash with reason=opt-in, and respects ARM_CAP_FAMILIES (capped antigravity keeps the requested profile).
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,7 +78,7 @@ test("R8 flash arm config: opt-in only, provider antigravity-cli + tier cheap, n
   assert.deepEqual([armTier("neon"), armTier("sonnet"), armTier("")], ["", "", ""]);
   assert.equal(armCapped("flash", { "antigravity-cli": {} }), true);
   assert.equal(armCapped("flash", { gemini: {} }), true);
-  assert.equal(armCapped("flash", { "gemini-3.8-flash": {} }), true);
+  assert.equal(armCapped("flash", { "gemini-4-carbon-low": {} }), true);
   assert.equal(armCapped("flash", { claude: {} }), false);
 });
 
@@ -92,7 +92,7 @@ test("R8 decideArm: opt-in flash via labels.ab or labels.wf, capped antigravity 
     );
   }
   // Capped antigravity keeps the requested profile with reason capped:<family>.
-  for (const caps of [{ "antigravity-cli": {} }, { gemini: {} }, { agy: {} }, { "gemini-3.8-flash": {} }]) {
+  for (const caps of [{ "antigravity-cli": {} }, { gemini: {} }, { agy: {} }, { "gemini-4-carbon-low": {} }]) {
     const r = await decideArm(base({ labels: { ab: "flash" }, capProbe: async () => caps }));
     assert.deepEqual(
       [r.arm, r.reason, r.swapped, r.profile, r.capped, r.provider, r.tier],
@@ -112,11 +112,11 @@ test("R8 decideArm: opt-in flash via labels.ab or labels.wf, capped antigravity 
   }
 });
 
-test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gemini-3.8-flash) for Implement + flash", () => {
+test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gemini-4-carbon-low) for Implement + flash", () => {
   const cfg = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "antigravity-cli", tier: "cheap" });
   assert.deepEqual(
     [cfg.profileName, cfg.spawnCfg.provider, cfg.spawnCfg.model, cfg.spawnCfg.modeId, cfg.route.tier],
-    ["Implement", "antigravity-cli", "gemini-3.8-flash", "accept-edits", "cheap"],
+    ["Implement", "antigravity-cli", "gemini-4-carbon-low", "accept-edits", "cheap"],
   );
   // Capped antigravity fails over to Claude at the role's default mid tier (not cheap): R10 agy-claude first (own quota,
   // a Gemini cap never touches it), direct claude once agy-claude is capped too.
@@ -129,17 +129,17 @@ test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gem
   assert.deepEqual([tierA.profile.provider, tierA.profile.model, tierA.route.tier], ["antigravity-cli", "gemini-4-neon", "top"]);
 });
 
-test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-3.8-flash; default alternates sonnet|neon|carbon only", async () => {
+test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-4-carbon-low; default alternates sonnet|neon|carbon only", async () => {
   const agents = [];
   const logs = [];
   const { ctx, creates } = ctxWith(agents, logs);
 
   // Opt-in flash spawn
   const fl = await go(ctx, { profile: "Implement", stakes: "normal", labels: { ab: "flash" } });
-  assert.deepEqual([creates[0].labels.profile, creates[0].config.provider, creates[0].config.model], ["Implement", "antigravity-cli", "gemini-3.8-flash"]);
-  assert.deepEqual([creates[0].labels["vs.arm"], creates[0].labels["vs.arm-reason"], creates[0].labels["vs.model"]], ["flash", "opt-in", "gemini-3.8-flash"]);
-  assert.deepEqual([fl.ab.arm, fl.ab.reason, fl.ab.model, fl.ab.provider], ["flash", "opt-in", "gemini-3.8-flash", "antigravity-cli"]);
-  assert.equal(fl.route, "arm=flash reason=opt-in model=gemini-3.8-flash (Implement -> antigravity-cli)");
+  assert.deepEqual([creates[0].labels.profile, creates[0].config.provider, creates[0].config.model], ["Implement", "antigravity-cli", "gemini-4-carbon-low"]);
+  assert.deepEqual([creates[0].labels["vs.arm"], creates[0].labels["vs.arm-reason"], creates[0].labels["vs.model"]], ["flash", "opt-in", "gemini-4-carbon-low"]);
+  assert.deepEqual([fl.ab.arm, fl.ab.reason, fl.ab.model, fl.ab.provider], ["flash", "opt-in", "gemini-4-carbon-low", "antigravity-cli"]);
+  assert.equal(fl.route, "arm=flash reason=opt-in model=gemini-4-carbon-low (Implement -> antigravity-cli)");
   assert.deepEqual(countArms(agents, { lane: "feat", team: "mx" }), { sonnet: 0, neon: 0, carbon: 0 }, "flash does not skew sonnet/neon/carbon counts");
 
   // Default normal Implement spawns alternate sonnet, carbon, carbon (E1 1:0:2, Gemini keeps G1's 2 of 3; never neon or flash).

@@ -1,4 +1,4 @@
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { setProviderOverrides } from "./pixel";
@@ -440,7 +440,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     icon: "search",
     color: "emerald",
     provider: "antigravity-cli",
-    model: "gemini-3.8-flash",
+    model: GEMINI_CHEAP_MODEL,
     modeId: "default",
     thinkingOptionId: "low",
     featureValues: { approvalPolicy: "skip" },
@@ -456,7 +456,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     icon: "search",
     color: "emerald",
     provider: "antigravity-cli",
-    model: "gemini-3.8-flash",
+    model: GEMINI_CHEAP_MODEL,
     modeId: "plan",
     thinkingOptionId: "low",
     featureValues: { approvalPolicy: "skip" },
@@ -619,7 +619,7 @@ export const DEMO_ROLES: RolesMap = {
 };
 export const DEMO_LADDER: Ladder = {
   claude: { top: { model: "claude-opus-5-5", effort: "high" }, mid: { model: "claude-sonnet-5-5", effort: "medium" }, cheap: { model: "claude-haiku-5-5", effort: "low" } },
-  "antigravity-cli": { top: { model: GEMINI_TOP_MODEL, effort: "high" }, mid: { model: GEMINI_TOP_MODEL }, cheap: { model: "gemini-3.8-flash" } },
+  "antigravity-cli": { top: { model: GEMINI_TOP_MODEL, effort: "high" }, mid: { model: GEMINI_TOP_MODEL }, cheap: { model: GEMINI_CHEAP_MODEL } },
   opencode: { top: { model: "deepseek/deepseek-v4-pro", effort: "high" }, mid: { model: "deepseek/deepseek-v4-pro" }, cheap: { model: "deepseek/deepseek-flash" } },
 };
 

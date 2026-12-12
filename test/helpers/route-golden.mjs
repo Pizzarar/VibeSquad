@@ -19,7 +19,7 @@ export const GOLDEN = [
   ["Work Order - DSP", "worker", O, "deepseek/deepseek-v4-pro", "high", "build"],
   ["Review - Gemini", "worker", A, "gemini-4-neon", "medium", "default"],
   ["Review - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
-  ["Pre-check - Flash", "worker", A, "gemini-3.8-flash", "low", "default"],
+  ["Pre-check - Flash", "worker", A, "gemini-4-carbon-low", "low", "default"],
   ["Art Director - Gemini", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Art Painter - Opus", "worker", C, "claude-opus-5-5", "medium", "auto"],
   ["Implement - Gemini (trial)", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
@@ -82,7 +82,7 @@ const A2_TOP = {
   [C]: row(C, "claude-opus-5-5", "high", "auto"),
   [A]: row(A, "gemini-4-neon", "high", "accept-edits"),
 };
-const A2_CHEAP = { [A]: row(A, "gemini-3.8-flash", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
+const A2_CHEAP = { [A]: row(A, "gemini-4-carbon-low", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
 
 /** True when the hook reroutes this old name (opencode capped). */
 export const a2Rerouted = (name, caps) => A2_REROUTED_NAMES.includes(name) && caps.includes(O);

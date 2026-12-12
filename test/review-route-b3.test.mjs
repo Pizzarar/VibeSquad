@@ -224,7 +224,7 @@ test("B3 failover: Review - Gemini with gemini and claude capped still reaches a
 });
 
 test("B3 cross-line label round-trips its family; claude labels keep the idea-1798 text", () => {
-  const info = { reviewer: "flash", mode: "cross", model: "gemini-3.8-flash", writers: ["neon"], scope: "branch", branch: "b", tip: "abc1234" };
+  const info = { reviewer: "carbon", mode: "cross", model: "gemini-3.8-flash", writers: ["neon"], scope: "branch", branch: "b", tip: "abc1234" };
   const gem = claudeCrossLabelText({ ...info, family: "gemini" });
   assert.match(gem, / family=gemini$/);
   assert.equal(parseClaudeCrossLabel(gem).family, "gemini");
@@ -342,23 +342,23 @@ async function withHook(writer, fn) {
 }
 const GEM_NEON = { provider: "antigravity-cli", model: "gemini-4-neon" };
 
-test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini Flash cross-line reviewer, family label, metric, one card", async () => {
+test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini cheap-tier (Carbon-low, flash gone) cross-line reviewer, family label, metric, one card", async () => {
   await withHook(GEM_NEON, async ({ create, created, cards, metrics, repo, tip }) => {
     const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
     assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
-    assert.equal(out.config.model, "gemini-3.8-flash");
+    assert.equal(out.config.model, "gemini-4-carbon-low");
     const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
-    assert.equal(stamp, `reviewer=flash mode=cross model=gemini-3.8-flash writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+    assert.equal(stamp, `reviewer=carbon mode=cross model=gemini-4-carbon-low writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
     const m = metrics();
-    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=flash(gemini-3.8-flash) writers=neon scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), m.join("\n"));
-    const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-3.8-flash", cwd: repo, title: "Rev", labels: out.labels };
+    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=carbon(gemini-4-carbon-low) writers=neon scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), m.join("\n"));
+    const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-4-carbon-low", cwd: repo, title: "Rev", labels: out.labels };
     await created(reviewer);
     await created(reviewer);
     // A Claude agent carrying the gemini label queues nothing (the reviewer must be of the label's family).
     await created({ ...reviewer, id: "rn-b3-cl", provider: "claude", model: "claude-opus-5-5" });
     assert.equal(cards.length, 1, JSON.stringify(cards));
     assert.equal(cards[0].scope.source, "cross-line");
-    assert.deepEqual(cards[0].scope.meta.crossLine, { family: "gemini", branch: UNIT, tip, reviewerId: "rn-b3-rev", reviewer: "flash", mode: "cross", writers: ["neon"] });
+    assert.deepEqual(cards[0].scope.meta.crossLine, { family: "gemini", branch: UNIT, tip, reviewerId: "rn-b3-rev", reviewer: "carbon", mode: "cross", writers: ["neon"] });
     assert.match(cards[0].body.ideas[0], /^Cross-family spot-check after merge \(B3 Gemini cross-line\)/);
   });
 });
@@ -370,10 +370,10 @@ test("B3 hook old name: Review - Sonnet (claude capped) on a Gemini-written bran
     const out = await create({ provider: "claude", model: "claude-sonnet-5-5" }, { profile: "Review - Sonnet" });
     assert.equal(out.refused, undefined, String(out.refused?.message));
     assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
-    assert.equal(out.config.model, "gemini-3.8-flash");
-    assert.ok(logs.some((l) => /^legacy-review-cross-line: family=gemini Review - Sonnet -> .* model=gemini-3\.8-flash mode=cross$/.test(l)), logs.join("\n"));
+    assert.equal(out.config.model, "gemini-4-carbon-low");
+    assert.ok(logs.some((l) => /^legacy-review-cross-line: family=gemini Review - Sonnet -> .* model=gemini-4-carbon-low mode=cross$/.test(l)), logs.join("\n"));
     assert.ok(!logs.some((l) => l.startsWith("legacy-review-claude-cross:")), logs.join("\n"));
-    assert.equal(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), `reviewer=flash mode=cross model=gemini-3.8-flash writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+    assert.equal(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), `reviewer=carbon mode=cross model=gemini-4-carbon-low writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
   });
 });
 

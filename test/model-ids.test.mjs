@@ -11,18 +11,18 @@ import { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, loadStakesLadder, loadTierL
 
 const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.url);
 
-test("constants: Neon is the top Gemini, 3.8 Flash stays cheap, Argon is retired to Neon", () => {
+test("constants: Neon is the top Gemini, cheap is Carbon-low (flash gone from agy), Argon is retired to Neon", () => {
   assert.equal(GEMINI_TOP_MODEL, "gemini-4-neon");
-  assert.equal(GEMINI_CHEAP_MODEL, "gemini-3.8-flash");
+  assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-carbon-low");
   assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].top.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].mid.model, "gemini-4-neon");
-  assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model, "gemini-3.8-flash");
+  assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model, GEMINI_CHEAP_MODEL);
   assert.equal(DEFAULT_STAKES_LADDER["antigravity-cli"]["tierA-invariant"].model, "gemini-4-neon");
-  assert.equal(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical.model, "gemini-3.8-flash");
+  assert.equal(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical.model, GEMINI_CHEAP_MODEL);
   const shipped = DEFAULT_PACK_PROFILES.map((p) => p.model);
   assert.ok(!shipped.some((m) => /argon/i.test(m)), "no shipped profile names Argon");
-  assert.ok(shipped.includes("gemini-3.8-flash"), "Flash profiles stay");
+  assert.ok(shipped.includes(GEMINI_CHEAP_MODEL) && !shipped.includes("gemini-3.8-flash"), "Pre-check/Scout profiles ride the cheap model, not retired flash");
 });
 
 test("migrateModelId: bare id, effort variants, provider prefix; everything else untouched (idempotent)", () => {

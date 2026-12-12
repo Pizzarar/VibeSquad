@@ -3,6 +3,8 @@
 // The arm vocabulary matches the pilot tags already in git history: sonnet / opus / haiku / fable (Claude tiers),
 // gemini / flash / carbon (Antigravity), dsp / dsf (DeepSeek pro / flash via opencode).
 
+import { GEMINI_CHEAP_MODEL } from "./model-ids.mjs";
+
 /** Label key carrying the workflow arm. Not protected or stripped by the runner, so a caller may set it (override wins). */
 export const WF_LABEL = "wf";
 /** Env twin of the label, for spawn paths that cannot pass labels. */
@@ -50,7 +52,9 @@ export function deriveWfArm({ provider, model, profile } = {}) {
     return "claude";
   }
   // X2 (@per PLAN_PER_CRUNCH_1127): a Carbon run is wf=carbon (EXP13 reads it against Neon), whoever picked it.
-  if (fam === "gemini") return /flash/.test(hay) ? "flash" : /carbon/.test(hay) ? "carbon" : "gemini";
+  // The cheap-tier id is Carbon-low now (flash gone from agy): it keeps wf=flash so the cheap-tier arm stays one series, while a bare/-medium Carbon run stays carbon.
+  // workaround: final cheap-tier pick lands in routing study S4/S5 (task cheap-tier-final-pick)
+  if (fam === "gemini") return /flash/.test(hay) || hay === GEMINI_CHEAP_MODEL ? "flash" : /carbon/.test(hay) ? "carbon" : "gemini";
   if (fam === "deepseek") return /flash|\bdsf\b/.test(hay) ? "dsf" : "dsp";
   return normalizeWfLabel(fam) || "unknown";
 }
