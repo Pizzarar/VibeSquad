@@ -478,6 +478,45 @@ test("usa-89 e2e: spend footers in one row of boxes sit at the same offset from 
   } finally { await context.close(); }
 });
 
+test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels keep their gap to the bar, Boring/Fun x light/dark x 1080/390", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const vibe of ["boring", "fun"]) for (const scheme of ["dark", "light"]) for (const phone of [false, true]) {
+    const { context, page, errs } = await newPage({ phone, scheme, mutate: allProviders87 });
+    const name = `${vibe}-${scheme}-${phone ? "390" : "1080"}`;
+    try {
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" }); else await openDesktopUsage(page);
+      await page.waitForSelector('[data-testid="usage-pbox-sub"]', { timeout: 15000 });
+      await page.evaluate((v) => { if (v === "boring") document.documentElement.setAttribute("data-vibe", "boring"); else document.documentElement.removeAttribute("data-vibe"); }, vibe);
+      await page.waitForTimeout(300);
+      const r = await page.evaluate(() => {
+        const cx = document.createElement("canvas").getContext("2d", { willReadFrequently: true }); // normalises color(srgb ...) / color-mix results to 8-bit rgb
+        const rgb = (c) => { cx.clearRect(0, 0, 1, 1); cx.fillStyle = "#000"; cx.fillStyle = c; cx.fillRect(0, 0, 1, 1); return [...cx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+        const lum = (c) => { const [R, G, B] = rgb(c).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * R + 0.7152 * G + 0.0722 * B; };
+        const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+        const out = [];
+        for (const sub of document.querySelectorAll('[data-testid="usage-pbox-sub"]')) {
+          const box = sub.closest('[data-testid="usage-provider-box"]'); const bg = getComputedStyle(box).backgroundColor;
+          const shadow = getComputedStyle(sub).boxShadow; const rule = shadow.replace(/\s+(-?[\d.]+px\s*){2,4}(inset)?\s*$/, "").replace(/^inset\s+/, "").replace(/\s+(-?[\d.]+px\s*){2,4}$/, "");
+          const ownWin = box.querySelector('.usage-pbar > .usage-pbar-win'); const gaps = [];
+          for (const li of sub.querySelectorAll(".usage-pbar")) {
+            const w = li.querySelector(".usage-pbar-win"); const rng = document.createRange(); rng.selectNodeContents(w);
+            const text = rng.getBoundingClientRect(); const bar = li.querySelector(".usage-bar").getBoundingClientRect(); gaps.push(+(bar.left - text.right).toFixed(1));
+          }
+          out.push({ id: box.dataset.provider, rule: ratio(rule, bg), gaps, subLum: lum(getComputedStyle(sub.querySelector(".usage-pbar-win")).color), ownLum: ownWin ? lum(getComputedStyle(ownWin).color) : null });
+        }
+        return out;
+      });
+      assert.ok(r.length > 0, `${name}: a sub-account block exists`);
+      for (const x of r) {
+        assert.ok(x.rule >= 3, `${name} ${x.id}: rule contrast ${x.rule.toFixed(2)}`);
+        for (const g of x.gaps) assert.ok(g >= 7.5, `${name} ${x.id}: label-to-bar gap ${g}px (design gap 8px)`);
+        if (scheme === "dark" && x.ownLum != null) assert.ok(x.subLum <= x.ownLum + 0.001, `${name} ${x.id}: sub label ${x.subLum.toFixed(3)} brighter than own ${x.ownLum.toFixed(3)}`);
+      }
+      assert.deepEqual(errs, []);
+    } finally { await context.close(); }
+  }
+});
+
 test("usa-87 shots: Overview, Boring/Fun x light/dark, 1080p + 390px, every registry provider (USA87_SHOTS=<existing dir>)", async (t) => {
   if (unavailable) return t.skip(unavailable);
   const dir = process.env.USA87_SHOTS || "";
