@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T20:13:40.804Z",
+  "updatedAt": "2026-12-12T20:36:01.782Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -265,6 +265,25 @@
       "doneCheck": "",
       "status": "done",
       "commit": "31d215d3"
+    },
+    {
+      "id": "codex-live-effort-change",
+      "goal": "Review rn-a654fbc5c067 L1: runner/runner.mjs:2889 configPatch rejects thinkingOptionId on live setConfig for non-claude providers, so effort can only be set at codex spawn. Allow it for ACP providers that advertise reasoning_effort / bracketed model ids",
+      "files": [
+        "runner/runner.mjs",
+        "runner/adapters/acp.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "route-log-pool",
+      "goal": "Go live check rn-88bc4ced0514: no runtime record shows a run's pool/cap key (spawnFamily derived at lookup, server/provider-failover.mjs:219). Add pool=<spawnFamily> to the route-agent metric line so attribution is observable. Ledger side is fine by design (Usage Buddy: per-day rows; pool split = idea-2431)",
+      "files": [
+        "server/provider-failover.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
     }
   ]
 }
