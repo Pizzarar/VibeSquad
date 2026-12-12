@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -183,11 +183,7 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
           <dt>Roles (7d)</dt><dd data-testid="usage-provider-roles7d">{providerRoles7dText(roleProvider7d, r.id)}{r.agents.live > 0 ? ` · ${r.agents.live} live` : ""}</dd>
           <dt>Models</dt><dd data-testid="usage-provider-models">{models.length ? models.map((m) => `${m.model} (${m.runs})`).join(" · ") : "—"}</dd>
           <dt>Spend</dt><dd>{providerSpendText(r.spendTodayUsd)} today · {providerSpendText(r.spend7dUsd)} / 7d · {providerSpendText(r.spendUsd)} in range
-            {spark && (
-              <span className="usage-prov-spark" data-testid="usage-provider-spark" role="img" aria-label={spark.label} title={spark.label}>
-                {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-cost={b.costUsd} />)}
-              </span>
-            )}
+            {spark && <SpendSparkline spark={spark} testId="usage-provider-spark" />}
             {spark && <span className="usage-prov-spark-cap small muted" data-testid="usage-provider-spark-caption">{spark.caption}</span>}
           </dd>
           <dt>$ / unit</dt><dd>{r.costPerUnit === null ? "—" : usdText(r.costPerUnit)}</dd>
@@ -212,48 +208,71 @@ function NoBreak({ text }: { text: string }) {
   return <>{text.split(/(balance \S+|alerts paused)/).map((p, i) => (i % 2 ? <span key={i} style={{ whiteSpace: "nowrap" }}>{p}</span> : p))}</>;
 }
 
-/** usa-87: one window / credit line: label, thin bar, "N% left", reset. Never "% used". */
+function SpendSparkline({ spark, testId }: { spark: NonNullable<ReturnType<typeof spendSparkline>>; testId: string }) {
+  return (
+    <span className="usage-prov-spark" data-testid={testId} role="img" aria-label={spark.label} title={spark.label}>
+      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-cost={b.costUsd} />)}
+    </span>
+  );
+}
+
 function BoxBarRow({ bar }: { bar: BoxBar }) {
   const win = WINDOW_LABEL[bar.window] ?? bar.window;
+  const meter = overviewMeter(bar);
+  const credit = bar.kind === "credit";
   return (
-    <li className={`usage-pbar usage-${bar.level}${bar.stale ? " is-stale" : ""}`} data-testid="usage-pbar" data-window={bar.window} data-kind={bar.kind} data-stale={bar.stale ? "true" : undefined}>
+    <li className="usage-pbar" data-testid="usage-pbar" data-window={bar.window} data-kind={bar.kind} data-mode={meter?.mode} data-tone={meter?.tone} data-stale={bar.stale ? "true" : undefined}>
       <span className="usage-pbar-win">{win}</span>
-      <div className="usage-bar usage-bar-thin" role="progressbar" aria-label={`${win} ${bar.leftText}`} aria-valuenow={Math.round(bar.leftPct)} aria-valuemin={0} aria-valuemax={100} aria-valuetext={bar.leftText}>
-        <div className="usage-bar-fill" style={{ width: `${bar.leftPct}%`, minWidth: bar.leftPct > 0 ? 2 : undefined }} />
+      {meter && (
+        <div className="usage-bar" role="progressbar" aria-label={bar.creditReference ? `${win} against ${bar.creditReference} reference` : win} aria-valuenow={Math.round(meter.pct)} aria-valuemin={0} aria-valuemax={100} aria-valuetext={meter.text}>
+          <div className="usage-bar-fill" style={{ width: `${meter.pct}%`, minWidth: meter.pct > 0 ? 2 : undefined }} />
+        </div>
+      )}
+      <div className="usage-pbar-reading">
+        <span className="usage-pbar-value" data-testid="usage-pbar-value">{meter?.text ?? bar.leftText}</span>
+        <span className="usage-pbar-reset small" title={bar.resetTitle}>
+          {meter?.mode === "drain" && " · "}
+          {bar.creditReference && ` of ${bar.creditReference} reference`}
+          {credit && meter && ` · ${bar.leftText}`}
+          {credit && bar.resetText === "no reset" ? "" : <>{credit && " · "}<NoBreak text={bar.resetText} /></>}
+          {bar.stale && " · stale"}
+        </span>
+        {meter?.mode === "fill" && bar.etaText && <div className="usage-pbar-eta small">{bar.etaText}</div>}
       </div>
-      <span className="usage-pbar-left" data-testid="usage-pbar-left">{bar.leftText}</span>
-      <span className="usage-pbar-reset small muted" title={bar.resetTitle}><NoBreak text={bar.resetText} />{bar.stale ? " · stale" : ""}</span>
-      {bar.etaText && <span className="usage-pbar-eta small">{bar.etaText}</span>}
     </li>
   );
 }
 
-function ProviderBoxCard({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) {
+function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void }) {
   const slug = b.status.replace(" ", "-");
+  const spark = spendSparkline(b.row.spendByDay);
   return (
     <article className={`usage-pbox is-${slug}`} data-testid="usage-provider-box" data-provider={b.id} data-status={b.status}>
-      <div className="usage-pbox-head">
-        <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={b.why || `Open ${b.label} detail`}>{b.label}</button>
-        {b.custom && <span className="small muted">custom</span>}
-        <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
+      <div className="usage-pbox-identity">
+        <div className="usage-pbox-head">
+          <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={b.why || `Open ${b.label} detail`}>{b.label}</button>
+          {b.custom && <span className="small muted">custom</span>}
+          <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
+        </div>
+        <div className="small muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</div>
+        {b.why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{b.why}</div>}
       </div>
       <div className="usage-pbox-body">
-        {b.why && <div className="usage-pbox-why small muted" data-testid="usage-provider-why">{b.why}</div>}
-        {b.bars.length === 0 && b.subs.length === 0
-          ? <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>
-          : b.bars.length > 0 && <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
-        {b.subs.map((sub) => (
-          <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
-            <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
-            {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
-          </div>
-        ))}
+        {b.bars.length > 0
+          ? <ul className="usage-pbars">{b.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>
+          : b.subs.length === 0 && <div className="usage-pbox-none small muted" data-testid="usage-provider-limit">no limit data yet</div>}
       </div>
-      <div className="usage-pbox-foot small">
-        <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today {b.spendTodayText}</span>
-        <span title="Spend over the last 7 days (UTC days)">7d {b.spend7dText}</span>
-        <span className="muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</span>
+      <div className="usage-pbox-spend small">
+        <span data-testid="usage-provider-spend" title="Spend since 00:00 UTC (follows the Squad filter; the limit bars do not)">today <b>{b.spendTodayText}</b></span>
+        <span title="Spend over the last 7 days (UTC days)">7d <b>{b.spend7dText}</b></span>
+        {spark && <SpendSparkline spark={spark} testId="usage-overview-spark" />}
       </div>
+      {b.subs.map((sub) => (
+        <div className="usage-pbox-sub" key={sub.key} data-testid="usage-pbox-sub" data-sub={sub.key}>
+          <div className="usage-pbox-sub-name small" title={sub.title}>{sub.label}{sub.capReason && <span className="usage-pbox-sub-cap" data-testid="usage-pbox-sub-cap"> · capped: {sub.capReason}</span>}</div>
+          {sub.bars.length > 0 && <ul className="usage-pbars">{sub.bars.map((bar) => <BoxBarRow key={bar.key} bar={bar} />)}</ul>}
+        </div>
+      ))}
     </article>
   );
 }
@@ -570,7 +589,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       {activeSquad && boxes.length > 0 && <div className="usage-limits-caption small muted" data-testid="usage-limits-squad">spend: squad {squadLabel(activeSquad)} (limit bars are global)</div>}
       {boxes.length === 0
         ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div>
-        : boxes.map((b) => <ProviderBoxCard key={b.id} b={b} onOpen={() => pickProvider(b.id, "providers")} />)}
+        : boxes.map((b) => <ProviderOverviewRow key={b.id} b={b} onOpen={() => pickProvider(b.id, "providers")} />)}
     </div>
   );
   const selProv = providerRows.find((r) => r.id === provId) ?? null;

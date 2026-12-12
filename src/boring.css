@@ -221,7 +221,6 @@ html[data-vibe="boring"] .boring-empty-card .boring-primary-cta { min-height: 48
 html[data-vibe="boring"] .boring-empty-card .boring-empty-error { margin: 0; color: var(--danger, #e5484d); font-size: 13px; }
 
 /* Usage & Workflows: flat corporate cards, no CRT bevel, scanlines or glow. */
-html[data-vibe="boring"] .usage-limits,
 html[data-vibe="boring"] .usage-cohort-tiles,
 html[data-vibe="boring"] .usage-saving-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 html[data-vibe="boring"] .usage-crt { background: var(--bg-card); border: 1px solid var(--border); box-shadow: none; overflow: visible; }
