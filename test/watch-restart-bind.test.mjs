@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { addWatch, addWatchAsync, createWatchEngine, watchesPath } from "../server/watch-sets.mjs";
+import { createRestartRequest, createRestartRequestLoop, readRestartRequest } from "../server/restart-request.mjs";
 
 const MIN = 60_000;
 const at = (s) => Date.parse(`2026-12-12T${s}Z`);
@@ -288,6 +289,126 @@ test("addWatchAsync (MCP path) binds the same way; a ref'd restart item is never
     assert.equal(itemsOf(sb, b.id)[0].request, undefined);
     const c = addWatch({ owner: "rn-ove", items: [{ kind: "agent", ref: "rn-x" }] }, { home: sb.home, now: at("20:43:36") });
     assert.equal(itemsOf(sb, c.id)[0].request, undefined);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// PLAN_INBOX_1212H H1 (Gemini rn-66e559453479 on 4b3c915f): the request state machine below is the real one
+// (createRestartRequestLoop on the same home), so the request json the watcher reads is what the server writes.
+const OVE = { id: "rn-ove", title: "rn-ove · t", status: "idle", cwd: "", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" }, createdAt: "2026-12-12T00:00:00Z" };
+const BUG = { id: "rn-bug", title: "rn-bug · t", status: "idle", cwd: "", labels: { team: "vibesquad", lane: "bug-chaser", role: "lead" }, createdAt: "2026-12-12T00:00:00Z" };
+const TEAMS = [{ id: "vibesquad", name: "VibeSquad", hub: "vibesquad", lanes: [{ id: "vibesquad" }, { id: "bug-chaser" }] }];
+const STALE = "9ca3c0c611112222333344445555666677778888";
+const TIP = "10351c0711112222333344445555666677778888";
+function drainLog(home, agent, tip, ms) {
+  const dir = join(home, "teams", "vibesquad");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "log.jsonl"), JSON.stringify({ ts: new Date(ms).toISOString(), agent, lane: "x", type: "metric", text: `restart-feedback: drained restart ${tip}` }) + "\n", { flag: "a" });
+}
+function requestLoop(sb, clock, stamp) {
+  return createRestartRequestLoop({
+    home: sb.home,
+    teams: () => TEAMS,
+    now: () => clock.t,
+    listAgents: async () => [OVE, BUG],
+    heldList: async () => null,
+    runVs: async () => ({ ok: true }),
+    sync: async (req) => ({ ok: true, commit: TIP, built: true, tip: req?.tip }),
+    fire: async () => ({ ok: true }),
+    stampOf: () => stamp.commit && stamp,
+  });
+}
+const restartName = (ms) => `restart-${new Date(ms).toISOString().replace(/[:.]/g, "-")}.json`;
+
+test("H1 M1: the bound request aborts on a build-stamp mismatch after an ok:true restart record: request-aborted, never `restart ok`; a replacement restart ends the watch and says so", async () => {
+  const sb = sandbox();
+  try {
+    const t0 = at("20:32:24");
+    const stamp = { commit: STALE };
+    const { engine, delivered, clock } = engineFor(sb, t0);
+    const loop = requestLoop(sb, clock, stamp);
+    const first = createRestartRequest(sb.home, { tip: TIP.slice(0, 8), requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build,server-restart", urgent: true, now: t0, stamp });
+    const w = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: t0 + 4000 });
+    assert.equal(itemsOf(sb, w.id)[0].request, first.id);
+    await loop.tick();
+    clock.t = t0 + MIN;
+    drainLog(sb.home, "rn-bug", TIP.slice(0, 8), clock.t);
+    await loop.tick();
+    assert.equal(readRestartRequest(sb.home).state, "firing");
+    // The restart script reports ok:true, but the runtime build-stamp is still the old commit.
+    const s1 = t0 + MIN + 7000;
+    writeRec(sb, restartName(s1), { startedAt: new Date(s1).toISOString(), finishedAt: new Date(t0 + 11 * MIN).toISOString(), ok: true, dryRun: false, errors: [], cutAgents: ["a"], resumedAgents: ["a"], newHash: STALE });
+    clock.t = t0 + 11 * MIN + 10_000;
+    await loop.tick();
+    const doc = JSON.parse(readFileSync(join(sb.home, "restart-request.json"), "utf8"));
+    const req1 = [doc.current, ...(doc.history ?? [])].find((r) => r?.id === first.id);
+    assert.equal(req1?.state, "aborted");
+    assert.equal(req1.result.ok, false);
+    assert.match(req1.abortReason, /build-stamp mismatch/);
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.doesNotMatch(delivered[0].text, /restart ok/, delivered[0].text);
+    assert.match(delivered[0].text, /restart stalled \(request-aborted\)/);
+    assert.match(delivered[0].text, new RegExp(`restart request ${first.id} aborted: restart-done FAILED \\(build-stamp mismatch; runtime 9ca3c0c != tip 10351c0\\)`));
+    assert.equal(engine.get(w.id).items[0].state, "stalled");
+
+    // Hub re-requests; this time the build lands. The replacement finishes the watch, named as the new request (L2).
+    stamp.commit = TIP;
+    clock.t = t0 + 13 * MIN;
+    const second = createRestartRequest(sb.home, { tip: TIP.slice(0, 8), requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build,server-restart", urgent: true, now: clock.t, stamp });
+    await loop.tick();
+    clock.t = t0 + 14 * MIN;
+    drainLog(sb.home, "rn-bug", TIP.slice(0, 8), clock.t);
+    await loop.tick();
+    const s2 = t0 + 14 * MIN + 5000;
+    writeRec(sb, restartName(s2), { startedAt: new Date(s2).toISOString(), finishedAt: new Date(t0 + 20 * MIN).toISOString(), ok: true, dryRun: false, errors: [], cutAgents: ["a", "b"], resumedAgents: ["a", "b"], newHash: TIP });
+    clock.t = t0 + 20 * MIN + 10_000;
+    await loop.tick();
+    assert.equal(readRestartRequest(sb.home)?.state ?? "done", "done");
+    await engine.tick();
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[1].text, /restart: done — restart ok: cut 2, resumed 2, now 10351c071111/);
+    assert.match(delivered[1].text, new RegExp(`\\(${second.id}, after ${first.id} aborted, finished 20:52:24Z\\)`));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("H1 M2: while the bound request is firing, a direct restart that started before the request existed (inside the fire slack) is not its restart", async () => {
+  const sb = sandbox();
+  try {
+    const t0 = at("20:40:00");
+    const stamp = { commit: TIP };
+    const { engine, delivered, clock } = engineFor(sb, t0);
+    const loop = requestLoop(sb, clock, stamp);
+    // A direct `vs restart` started 30s before the request was created.
+    const s0 = t0 - 30_000;
+    const req = createRestartRequest(sb.home, { tip: TIP.slice(0, 8), requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build,server-restart", urgent: true, now: t0, stamp });
+    addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: t0 + 2000 });
+    await loop.tick();
+    clock.t = t0 + 10_000;
+    drainLog(sb.home, "rn-bug", TIP.slice(0, 8), clock.t);
+    clock.t = t0 + 20_000;
+    await loop.tick();
+    assert.equal(readRestartRequest(sb.home).state, "firing");
+    // The direct restart finishes after the fire (and after arming): fired - slack (20:39:20) is before its start (20:39:30).
+    writeRec(sb, restartName(s0), { startedAt: new Date(s0).toISOString(), finishedAt: new Date(t0 + 40_000).toISOString(), ok: true, dryRun: false, errors: [], cutAgents: ["old"], resumedAgents: [], newHash: STALE });
+    clock.t = t0 + 45_000;
+    await engine.tick();
+    assert.equal(delivered.length, 0, delivered.map((d) => d.text).join("\n"));
+    await loop.tick();
+    const cur = readRestartRequest(sb.home);
+    assert.equal(cur?.state, "firing", "the request must not claim the direct restart's record either");
+    // The request's own restart starts after the fire and finishes it.
+    const s1 = t0 + 50_000;
+    writeRec(sb, restartName(s1), { startedAt: new Date(s1).toISOString(), finishedAt: new Date(t0 + 5 * MIN).toISOString(), ok: true, dryRun: false, errors: [], cutAgents: ["a", "b", "c"], resumedAgents: ["a", "b", "c"], newHash: TIP });
+    clock.t = t0 + 5 * MIN + 5000;
+    await engine.tick();
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, new RegExp(`restart ok: cut 3, resumed 3, now 10351c071111 \\(${req.id}, finished 20:45:00Z\\)`));
+    await loop.tick();
+    assert.equal(readRestartRequest(sb.home)?.state ?? "done", "done");
   } finally {
     sb.cleanup();
   }
