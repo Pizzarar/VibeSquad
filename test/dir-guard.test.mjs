@@ -19,17 +19,20 @@ mkdirSync(join(repo, ".git"), { recursive: true });
 mkdirSync(join(repo, "src"), { recursive: true });
 mkdirSync(tmp);
 const env = { HOME: home, TMPDIR: tmp, VIBESQUAD_WORKTREES_DIR: join(root, "base", "worktrees") };
+// win32: temp paths are C:\Users\..., and these commands are bash text. Unquoted, bash eats the backslashes, so spell them as a Git Bash
+// user does (C:/Users/...), same trap as test/git-guard.test.mjs:34. fw() forward-slashes a path for use inside a command string.
+const fw = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p);
 const made = (command, cwd = repo) => dirsCreatedBy(command, { cwd, env });
 const call = (command, agent, cwd = repo, tool_name = "Bash") => hookRuleRefusal({ tool_name, cwd, tool_input: { command } }, { env: { ...env, VS_AGENT_ID: agent } });
 
 test("mkdir / git clone / cp -r targets are found, following cd", () => {
   assert.deepEqual(made("mkdir -p -m 755 a b/c"), [join(repo, "a"), join(repo, "b/c")]);
-  assert.deepEqual(made(`cd ${home} && git clone --depth 1 https://x.test/o/proj.git`), [join(home, "proj")]);
-  assert.deepEqual(made(`git -C ${home} clone -b main url dest`), [join(home, "dest")]);
-  assert.deepEqual(made(`cp -r src ${home}/copy`), [join(home, "copy")]);
-  assert.deepEqual(made(`cp -a src ${home}`), [join(home, "src")], "into an existing dir creates <dir>/<src>");
-  assert.deepEqual(made(`bash -c 'mkdir ${home}/in-sh'`), [join(home, "in-sh")]);
-  assert.deepEqual(made(`mkdir -p src; cp src/f ${home}/f; mkdir "$(x)"; echo mkdir ${home}/no; cat <<E\nmkdir ${home}/no\nE`), []);
+  assert.deepEqual(made(`cd ${fw(home)} && git clone --depth 1 https://x.test/o/proj.git`), [join(home, "proj")]);
+  assert.deepEqual(made(`git -C ${fw(home)} clone -b main url dest`), [join(home, "dest")]);
+  assert.deepEqual(made(`cp -r src ${fw(home)}/copy`), [join(home, "copy")]);
+  assert.deepEqual(made(`cp -a src ${fw(home)}`), [join(home, "src")], "into an existing dir creates <dir>/<src>");
+  assert.deepEqual(made(`bash -c 'mkdir ${fw(home)}/in-sh'`), [join(home, "in-sh")]);
+  assert.deepEqual(made(`mkdir -p src; cp src/f ${fw(home)}/f; mkdir "$(x)"; echo mkdir ${fw(home)}/no; cat <<E\nmkdir ${fw(home)}/no\nE`), []);
 });
 
 test("allowed: managed roots, tmpdir vs-*, inside a checkout; loose and tmp dirs are not", () => {
@@ -60,7 +63,7 @@ test("a symlink inside a managed root is judged by where it points", () => {
     const link = join(base, "lnk");
     symlinkSync(process.platform === "win32" ? tmp : "/tmp", link, "junction");
     assert.equal(isManagedDir(join(link, "escaped", "deep"), { env }), false, base);
-    assert.match(call(`mkdir ${link}/escaped`, `rn-lnk${i}`), /vs dir-guard: refused/, base);
+    assert.match(call(`mkdir ${fw(link)}/escaped`, `rn-lnk${i}`), /vs dir-guard: refused/, base);
     rmSync(link);
   }
   const into = join(root, "into-scratch");
@@ -70,14 +73,14 @@ test("a symlink inside a managed root is judged by where it points", () => {
 
 test("refuses only unmanaged dirs (no warn-once marker any more)", () => {
   assert.equal(call("mkdir -p newdir", "rn-a"), null);
-  for (let i = 0; i < 2; i++) assert.match(call(`mkdir ${tmp}/loose`, "rn-a"), /refused.*vs scratch create/s, "every time, not once");
-  assert.match(call(`git clone url ${home}/c`, "rn-b"), /vs dir-guard: refused/);
-  assert.equal(call(`mkdir ${tmp}/z`, "rn-a", repo, "Read"), null);
+  for (let i = 0; i < 2; i++) assert.match(call(`mkdir ${fw(tmp)}/loose`, "rn-a"), /refused.*vs scratch create/s, "every time, not once");
+  assert.match(call(`git clone url ${fw(home)}/c`, "rn-b"), /vs dir-guard: refused/);
+  assert.equal(call(`mkdir ${fw(tmp)}/z`, "rn-a", repo, "Read"), null);
 });
 
 test("hook: a worker is refused (exit 2); without --git-guard nothing is said", () => {
   const hook = fileURLToPath(new URL("../runner/drain-hook.mjs", import.meta.url));
-  const input = JSON.stringify({ tool_name: "Bash", cwd: repo, tool_input: { command: `mkdir ${tmp}/hooked` } });
+  const input = JSON.stringify({ tool_name: "Bash", cwd: repo, tool_input: { command: `mkdir ${fw(tmp)}/hooked` } });
   const run = (...flags) => spawnSync(process.execPath, [hook, "-", ...flags], { input, env: { ...env, PATH: process.env.PATH, VS_AGENT_ID: "rn-hook" }, encoding: "utf8" });
   const quiet = run();
   assert.equal(quiet.status, 0);
