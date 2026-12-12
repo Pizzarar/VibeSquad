@@ -309,8 +309,12 @@ export function leanAsk(text) {
 export function normalizeAsk(text) {
   const t = String(text).trim();
   const close = t.slice(-450).split(/\n\s*\n/).slice(-2).join(' ').toLowerCase();
-  const hit = OFFER_PATTERNS.map((p) => close.match(p)).find(Boolean);
-  return (hit ? hit[0] : t.slice(-150)).toLowerCase().replace(/\b[0-9a-f]{8,}\b/g, '~').replace(/\d+/g, '#').replace(/[^a-z#~]+/g, ' ').trim();
+  let best = null;
+  for (const p of OFFER_PATTERNS) { const m = close.match(p); if (m) { best = m; break; } }
+  // Stock closers ("Send it?", "ok with that?", "if you want, I can") say nothing about WHAT is asked, so a short match
+  // is keyed together with the ~150 chars before it; two different plans both ending "Send it?" stay separate.
+  const raw = !best ? t.slice(-150) : best[0].length >= 60 ? best[0] : close.slice(Math.max(0, best.index - 150), best.index + best[0].length);
+  return raw.toLowerCase().replace(/\b[0-9a-f]{8,}\b/g, '~').replace(/\d+/g, '#').replace(/[^a-z#~]+/g, ' ').trim();
 }
 const utcDay = (ts) => { try { return new Date(ts).toISOString().slice(0, 10); } catch { return 'unknown'; } };
 // Days whose agent-output count is under 25% of the median: idle (caps, no merges) or a logging gap. The first and last
@@ -328,7 +332,7 @@ export function lowDays(perDay) {
 // Headline total counts a repeated ask once per (lane, agent, normalized text, UTC day); `raw` keeps every hit.
 export function fixOfferBucket(dir, { since, until } = {}) {
   const r = { total: 0, raw: 0, collapsed: 0, topRepeater: null, leanAsks: 0, outputs: 0, perDay: {}, byLane: {}, byRole: {}, byLaneRole: {}, examples: [] };
-  const seen = new Set(), rawByAgent = {};
+  const seen = new Set(), rawByAgent = {}, repeatsByAgent = {};
   for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsonl'))) {
     let meta = {};
     for (const line of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
@@ -347,7 +351,7 @@ export function fixOfferBucket(dir, { since, until } = {}) {
       r.raw++;
       rawByAgent[agent] = (rawByAgent[agent] || 0) + 1;
       const key = `${lane}|${agent}|${day}|${normalizeAsk(e.text)}`;
-      if (seen.has(key)) { r.collapsed++; continue; }
+      if (seen.has(key)) { r.collapsed++; repeatsByAgent[agent] = (repeatsByAgent[agent] || 0) + 1; continue; }
       seen.add(key);
       if (kind === 'lean-ask') r.leanAsks++;
       r.total++;
@@ -357,8 +361,8 @@ export function fixOfferBucket(dir, { since, until } = {}) {
       r.examples.push({ kind, run: f.replace(/\.jsonl$/, ''), lane, role, ts: e.ts, tail: e.text.trim().slice(-200) });
     }
   }
-  const top = Object.entries(rawByAgent).sort((a, b) => b[1] - a[1])[0];
-  if (top && r.collapsed) r.topRepeater = { agent: top[0], n: top[1] };
+  const top = Object.entries(repeatsByAgent).sort((a, b) => b[1] - a[1])[0];
+  if (top) r.topRepeater = { agent: top[0], repeats: top[1], raw: rawByAgent[top[0]] };
   return r;
 }
 
@@ -591,7 +595,7 @@ function printWaste({ buckets, ownerInputs, stampsByLane, waste: { relay, handof
   console.log('    lane bounce:', JSON.stringify(fixers.laneBounce.slice(0, 10)));
   console.log('    fix after merge:', JSON.stringify(fixers.fixAfterMerge.slice(0, 10)));
   console.log(`(5) fix offered as a question (incl. ${fixOffers.leanAsks} lean-asks): ${fixOffers.total} of ${fixOffers.outputs} agent outputs`);
-  console.log(`    raw ${fixOffers.raw}, ${fixOffers.collapsed} repeats collapsed (same lane+agent+question+UTC day)${fixOffers.topRepeater ? `; top repeater ${fixOffers.topRepeater.agent} x${fixOffers.topRepeater.n}` : ''}`);
+  console.log(`    raw ${fixOffers.raw}, ${fixOffers.collapsed} repeats collapsed (same lane+agent+question+UTC day)${fixOffers.topRepeater ? `; top repeater ${fixOffers.topRepeater.agent} x${fixOffers.topRepeater.repeats} repeats (raw ${fixOffers.topRepeater.raw})` : ''}`);
   const pd = fixOffers.perDay, low = new Set(lowDays(pd)), part = new Set(partialEdgeDays(pd));
   console.log(`    agent outputs per UTC day: ${Object.keys(pd).sort().map((d) => `${d.slice(5)}=${pd[d]}${part.has(d) ? ' (partial)' : ''}${low.has(d) ? ' LOW (idle or logging gap)' : ''}`).join(' ')}`);
   console.log('    by lane:', JSON.stringify(fixOffers.byLane));

@@ -269,7 +269,7 @@ test('fixOfferBucket collapses a repeated ask once per agent per UTC day, keeps 
   assert.equal(r.raw, 4);
   assert.equal(r.total, 3); // rn-loop day1 =1, rn-loop day2 =1 (next day counts again), rn-other day1 =1 (separate agent)
   assert.equal(r.collapsed, 1);
-  assert.deepEqual(r.topRepeater, { agent: 'rn-loop', n: 3 });
+  assert.deepEqual(r.topRepeater, { agent: 'rn-loop', repeats: 1, raw: 3 });
   assert.equal(r.outputs, 4);
   assert.equal(r.byLane.usage, 3);
 });
@@ -294,4 +294,29 @@ test('lowDays ignores partial first/last days: never flagged, not in the median'
   const pd = { '12-05': 385, '12-06': 31703, '12-07': 143, '12-08': 4, '12-09': 19, '12-10': 7343, '12-11': 7245, '12-12': 924 };
   assert.deepEqual(lowDays(pd), ['12-07', '12-08', '12-09']); // 12-05=385 is an edge day: not flagged
   assert.deepEqual(lowDays({ '12-05': 1, '12-06': 7000, '12-07': 7100, '12-08': 7200, '12-09': 2 }), []); // low edges never flagged
+});
+test('fixOfferBucket keeps two different plans that both end "Send it?" separate', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-')); dirs.push(dir);
+  writeAgent(dir, 'rn-s', 'art', [
+    [D1, 'Plan for the timestamp fix is ready in docs/PLAN_A.md, two files touched.\n\nSend it?'],
+    [D1 + 1, 'Plan for the auth relay rewrite is in docs/PLAN_B.md, five files touched.\n\nSend it?'],
+  ]);
+  const r = fixOfferBucket(dir);
+  assert.equal(r.total, 2);
+  assert.equal(r.collapsed, 0);
+});
+test('fixOfferBucket collapses the same "Send it?" plan re-asked with only counts/ids changed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sq-')); dirs.push(dir);
+  const plan = (n, id) => `Plan for the timestamp fix is ready in docs/PLAN_A.md, ${n} files touched, build ${id}.\n\nSend it?`;
+  writeAgent(dir, 'rn-t', 'art', [[D1, plan(2, 'abcdef1234')], [D1 + 1, plan(3, '1234abcdef')]]);
+  const r = fixOfferBucket(dir);
+  assert.equal(r.total, 1);
+  assert.equal(r.collapsed, 1);
+});
+test('topRepeater ranks by repeats, not raw hits', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tr-')); dirs.push(dir);
+  writeAgent(dir, 'rn-a', 'usage', [[D1, FIX_OFFERS[7]], [D1 + 1, FIX_OFFERS[9]], [D1 + 2, FIX_OFFERS[3]], [D1 + 3, FIX_OFFERS[6]]]);
+  writeAgent(dir, 'rn-b', 'usage', [[D1, ASK(1)], [D1 + 1, ASK(2)]]);
+  const r = fixOfferBucket(dir);
+  assert.deepEqual(r.topRepeater, { agent: 'rn-b', repeats: 1, raw: 2 });
 });

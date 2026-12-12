@@ -37,7 +37,9 @@ Limits: relay cannot be proven for pre-marker data; bucket 4's unit id comes fro
 `--waste` now prints `(5)`; `--json` has `waste.fixOffers` (`total`, `outputs`, `byLane`, `byRole`, `byLaneRole`, `examples`). Counts agent `output` events whose closing two paragraphs (last ~450 chars) ask permission for a fix/step: "want me to / should I / shall I / can I …?", "Okay with that?", "Go on spawning …?", "Send it? / Send M3?", "say so/say the word and I'll …", "I can … if you'd like". Patterns: `OFFER_PATTERNS` in the script.
 Calibrated on @ui-bois transcripts (a naive "want me to / the real fix" regex had found only 5 and none from @ui-bois). Trimmed real snippets are fixtures in `test/audit-owner-stamps.test.mjs`.
 
-**Total: 50 of 33,546 agent outputs** (live data, run 2026-11-08; grows with the transcripts).
+From c5583176 the headline total is deduped per lane+agent+normalized question+UTC day (a looping agent counts once a day); compare against the 11-08 baseline below using `raw`. `--waste` prints a `raw N, M repeats collapsed; top repeater <agent> xK repeats (raw M)` line and a per-UTC-day agent-output line (first/last day marked `(partial)`, full days under 25% of the median flagged `LOW (idle or logging gap)`). `--json` `waste.fixOffers` gains `raw`, `collapsed`, `topRepeater` (`{agent, repeats, raw}`) and `perDay`.
+
+**Total: 50 of 33,546 agent outputs** (raw, live data, run 2026-11-08; grows with the transcripts).
 
 | Lane | Hits | | Role | Hits |
 |---|---|---|---|---|
