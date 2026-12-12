@@ -25,7 +25,9 @@ const STAKES = ["", "mechanical", "tierA-invariant"];
 
 /** A writer record that used the family's first review line only (another line is free at normal stakes). */
 const oneLine = (fam) => {
-  const l = familyLines(fam).reviewLines[0];
+  // flash-gone r2: the Gemini cheap tier is Neon-low (a neon-line model), so a Gemini writer that used neon has no free Gemini line to
+  // review it (that review waits; asserted below). The writer here used the retired flash line, leaving neon (the cheap tier) free.
+  const l = fam === "gemini" ? "flash" : familyLines(fam).reviewLines[0];
   return l ? { models: [l], records: [[l]], modelsKnown: true } : null;
 };
 const route = (writer, capped, stakes, data = oneLine(writer), extra = {}) =>
@@ -341,24 +343,25 @@ async function withHook(writer, fn) {
   }
 }
 const GEM_NEON = { provider: "antigravity-cli", model: "gemini-4-neon" };
+const GEM_FLASH = { provider: "antigravity-cli", model: "gemini-3.8-flash" }; // historical flash-line writer: neon (the cheap tier) is the free line
 
-test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini cheap-tier (Carbon-low, flash gone) cross-line reviewer, family label, metric, one card", async () => {
-  await withHook(GEM_NEON, async ({ create, created, cards, metrics, repo, tip }) => {
+test("B3 hook: Gemini Flash-written + claude & opencode capped -> Gemini neon-line cross-line reviewer, family label, metric, one card", async () => {
+  await withHook(GEM_FLASH, async ({ create, created, cards, metrics, repo, tip }) => {
     const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
     assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
-    assert.equal(out.config.model, "gemini-4-carbon-low");
+    assert.equal(out.config.model, "gemini-4-neon");
     const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
-    assert.equal(stamp, `reviewer=carbon mode=cross model=gemini-4-carbon-low writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+    assert.equal(stamp, `reviewer=neon mode=cross model=gemini-4-neon writers=flash scope=branch branch=${UNIT} tip=${tip} family=gemini`);
     const m = metrics();
-    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=carbon(gemini-4-carbon-low) writers=neon scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), m.join("\n"));
-    const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-4-carbon-low", cwd: repo, title: "Rev", labels: out.labels };
+    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), m.join("\n"));
+    const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, title: "Rev", labels: out.labels };
     await created(reviewer);
     await created(reviewer);
     // A Claude agent carrying the gemini label queues nothing (the reviewer must be of the label's family).
     await created({ ...reviewer, id: "rn-b3-cl", provider: "claude", model: "claude-opus-5-5" });
     assert.equal(cards.length, 1, JSON.stringify(cards));
     assert.equal(cards[0].scope.source, "cross-line");
-    assert.deepEqual(cards[0].scope.meta.crossLine, { family: "gemini", branch: UNIT, tip, reviewerId: "rn-b3-rev", reviewer: "carbon", mode: "cross", writers: ["neon"] });
+    assert.deepEqual(cards[0].scope.meta.crossLine, { family: "gemini", branch: UNIT, tip, reviewerId: "rn-b3-rev", reviewer: "neon", mode: "cross", writers: ["flash"] });
     assert.match(cards[0].body.ideas[0], /^Cross-family spot-check after merge \(B3 Gemini cross-line\)/);
   });
 });
@@ -366,14 +369,14 @@ test("B3 hook: Gemini Neon-written + claude & opencode capped -> Gemini cheap-ti
 // rn-f91a6592780e m4: the non-Claude old-name paths (agent-duties idea-1517 block) and the unresolved-reviewer refusal.
 
 test("B3 hook old name: Review - Sonnet (claude capped) on a Gemini-written branch -> Gemini cross-line route, legacy-review-cross-line", async () => {
-  await withHook(GEM_NEON, async ({ create, logs, tip }) => {
+  await withHook(GEM_FLASH, async ({ create, logs, tip }) => {
     const out = await create({ provider: "claude", model: "claude-sonnet-5-5" }, { profile: "Review - Sonnet" });
     assert.equal(out.refused, undefined, String(out.refused?.message));
     assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
-    assert.equal(out.config.model, "gemini-4-carbon-low");
-    assert.ok(logs.some((l) => /^legacy-review-cross-line: family=gemini Review - Sonnet -> .* model=gemini-4-carbon-low mode=cross$/.test(l)), logs.join("\n"));
+    assert.equal(out.config.model, "gemini-4-neon");
+    assert.ok(logs.some((l) => /^legacy-review-cross-line: family=gemini Review - Sonnet -> .* model=gemini-4-neon mode=cross$/.test(l)), logs.join("\n"));
     assert.ok(!logs.some((l) => l.startsWith("legacy-review-claude-cross:")), logs.join("\n"));
-    assert.equal(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), `reviewer=carbon mode=cross model=gemini-4-carbon-low writers=neon scope=branch branch=${UNIT} tip=${tip} family=gemini`);
+    assert.equal(String(out.labels[CLAUDE_CROSS_LABEL] ?? ""), `reviewer=neon mode=cross model=gemini-4-neon writers=flash scope=branch branch=${UNIT} tip=${tip} family=gemini`);
   });
 });
 
@@ -399,7 +402,7 @@ test("B3 hook final check: a pinned reviewer of unresolved family that may be th
   // An unregistered provider may be any family (gemini included); a GPT id on opencode (no GPT row: B6 moved agy GPT to a
   // resolved codex) may be codex (a codex writer).
   for (const [writer, pin, maybe] of [
-    [GEM_NEON, { provider: "mystery-cli", model: "m-1" }, "gemini"],
+    [GEM_FLASH, { provider: "mystery-cli", model: "m-1" }, "gemini"],
     [{ provider: "codex", model: "gpt-5.4-pro" }, { provider: "opencode", model: "gpt-6" }, "codex"],
   ]) {
     await withHook(writer, async ({ create, metrics }) => {
@@ -413,5 +416,13 @@ test("B3 hook final check: a pinned reviewer of unresolved family that may be th
   await withHook(GEM_NEON, async ({ create, metrics }) => {
     await create({ provider: "opencode", model: "gpt-6" }, { profile: "Review", "profile-override": "1" });
     assert.ok(!metrics().some((m) => m.includes("reviewer-family-unknown")), metrics().join("\n"));
+  });
+});
+
+test("B3 hook (flash-gone r2): Gemini Neon-written + claude & opencode capped -> review waits (the Neon-low cheap tier is the writer's own line)", async () => {
+  await withHook(GEM_NEON, async ({ create }) => {
+    const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
+    assert.ok(out.refused, JSON.stringify(out.config ?? out));
+    assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY");
   });
 });

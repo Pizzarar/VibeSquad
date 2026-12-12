@@ -14,7 +14,7 @@ const PROFILES = [
     name: "Lead - Gemini",
     role: "worker",
     provider: "antigravity-cli",
-    model: "gemini-4-carbon-low",
+    model: "gemini-4-neon-low",
     modeId: "accept-edits",
     thinkingOptionId: "medium",
     featureValues: { approvalPolicy: "skip" },
@@ -130,7 +130,7 @@ test(
     const h = harness({ cappedProviders: { claude: { capped: true } } });
     try {
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS() });
-      assert.equal(out.config.model, "gemini-4-carbon-low");
+      assert.equal(out.config.model, "gemini-4-neon-low");
       assert.match(routeMetrics(vsHome)[0], /reason=failover/);
     } finally {
       h.stop?.();

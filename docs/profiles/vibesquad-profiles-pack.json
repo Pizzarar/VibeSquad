@@ -194,7 +194,7 @@
       "icon": "search",
       "color": "emerald",
       "provider": "antigravity-cli",
-      "model": "gemini-4-carbon-low",
+      "model": "gemini-4-neon-low",
       "modeId": "default",
       "thinkingOptionId": "low",
       "featureValues": {
@@ -209,7 +209,7 @@
       "icon": "search",
       "color": "emerald",
       "provider": "antigravity-cli",
-      "model": "gemini-4-carbon-low",
+      "model": "gemini-4-neon-low",
       "modeId": "plan",
       "thinkingOptionId": "low",
       "featureValues": {

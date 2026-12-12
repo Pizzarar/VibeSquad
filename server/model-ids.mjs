@@ -13,11 +13,12 @@ export const GEMINI_TOP_MODEL = "gemini-4-neon";
  */
 export const GEMINI_CARBON_MODEL = "gemini-4-carbon";
 /**
- * Cheap-tier Gemini (scouts, pre-check, mechanical, digest). agy stopped listing gemini-3.8-flash (MODEL_CENSUS_1212); the cheapest id it lists
- * is gemini-4-carbon-low (exact id, not the bare family: pickModel would map bare carbon to -medium).
+ * Cheap-tier Gemini (scouts, pre-check, mechanical, digest). agy stopped listing gemini-3.8-flash (MODEL_CENSUS_1212).
+ * Workaround pick (Buddy lean): gemini-4-neon-low, an exact id agy lists (the bare family would map to -medium); per token Neon
+ * ($3/$15) is under Carbon ($4/$20), pricing.mjs. Final call in cheap-tier-final-pick with S3 data (routing study S4/S5).
  */
 // workaround: final cheap-tier pick lands in routing study S4/S5 (task cheap-tier-final-pick)
-export const GEMINI_CHEAP_MODEL = "gemini-4-carbon-low";
+export const GEMINI_CHEAP_MODEL = "gemini-4-neon-low";
 /** Top/mid-tier DeepSeek on opencode (Work Order - DSP, Senior Reasoning - DSP). */
 export const DEEPSEEK_TOP_MODEL = "deepseek/deepseek-v4-pro";
 /** Cheap-tier DeepSeek on opencode (mechanical stakes, cheap rung; Mechanical/Audit - DSF). R7 2026-11-25. */
@@ -28,6 +29,9 @@ export const RETIRED_MODEL_IDS = Object.freeze({
   "gemini-4-argon": GEMINI_TOP_MODEL, // N1: Argon deprecated, price doubles 2026-12-01
 });
 
+/** agy dropped gemini-3.8-flash (MODEL_CENSUS_1212): exact stored ids (bare or with an effort suffix) that migrate to the cheap-tier constant. */
+export const RETIRED_FLASH_MODEL_IDS = Object.freeze(["gemini-3.8-flash", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"]);
+
 /**
  * A retired model id -> its replacement, keeping a "provider/" prefix and an effort suffix: "gemini-4-argon" ->
  * "gemini-4-neon", "gemini-4-argon-high" -> "gemini-4-neon-high". Anything else (incl. non-strings) comes back as-is,
@@ -35,6 +39,9 @@ export const RETIRED_MODEL_IDS = Object.freeze({
  */
 export function migrateModelId(model) {
   if (typeof model !== "string") return model;
+  // exact-id match (optionally "provider/"-prefixed), not the generic suffix regex: "gemini-3.8-flash-low" must not become "<cheap>-low"
+  const bare = model.trim().toLowerCase().replace(/^[^/]+\//, "");
+  if (RETIRED_FLASH_MODEL_IDS.includes(bare)) return model.trim().toLowerCase().includes("/") ? `${model.trim().split("/")[0]}/${GEMINI_CHEAP_MODEL}` : GEMINI_CHEAP_MODEL;
   const m = /^((?:[^/]+\/)?)(.+?)(-(?:minimal|low|medium|high|xhigh|max))?$/i.exec(model.trim());
   if (!m) return model;
   const [, prefix, base, suffix = ""] = m;

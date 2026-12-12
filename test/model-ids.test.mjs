@@ -13,7 +13,7 @@ const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.ur
 
 test("constants: Neon is the top Gemini, cheap is Carbon-low (flash gone from agy), Argon is retired to Neon", () => {
   assert.equal(GEMINI_TOP_MODEL, "gemini-4-neon");
-  assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-carbon-low");
+  assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-neon-low");
   assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].top.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].mid.model, "gemini-4-neon");
@@ -35,7 +35,17 @@ test("migrateModelId: bare id, effort variants, provider prefix; everything else
     ["antigravity-cli/gemini-4-argon", "antigravity-cli/gemini-4-neon"],
     ["gemini-4-neon", "gemini-4-neon"],
     ["gemini-4-neon-xhigh", "gemini-4-neon-xhigh"],
-    ["gemini-3.8-flash", "gemini-3.8-flash"],
+    // flash-gone r2: exact retired-flash ids (bare or effort-suffixed, optional provider prefix) -> the cheap-tier constant, never "<cheap>-low"
+    ["gemini-3.8-flash", GEMINI_CHEAP_MODEL],
+    ["gemini-3.8-flash-low", GEMINI_CHEAP_MODEL],
+    ["gemini-3.8-flash-medium", GEMINI_CHEAP_MODEL],
+    ["gemini-3.8-flash-high", GEMINI_CHEAP_MODEL],
+    ["Gemini-3.8-Flash-Low", GEMINI_CHEAP_MODEL],
+    ["antigravity-cli/gemini-3.8-flash", `antigravity-cli/${GEMINI_CHEAP_MODEL}`],
+    ["gemini-3.8-flash-xhigh", "gemini-3.8-flash-xhigh"],
+    ["gemini-3.8-flash-lite", "gemini-3.8-flash-lite"],
+    ["gemini-2.5-flash", "gemini-2.5-flash"],
+    ["deepseek/deepseek-flash", "deepseek/deepseek-flash"],
     ["gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-argon"],
     ["claude-opus-5-5", "claude-opus-5-5"],
     ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-pro"],
@@ -56,7 +66,7 @@ test("migrateRetiredProfileModels: rewrites only retired models, reports change 
     { name: "Lead - Claude", model: "claude-opus-5-5" },
   ];
   assert.equal(migrateRetiredProfileModels(list), true);
-  assert.deepEqual(list.map((p) => p.model), ["gemini-4-neon", "gemini-3.8-flash", "claude-opus-5-5"]);
+  assert.deepEqual(list.map((p) => p.model), ["gemini-4-neon", GEMINI_CHEAP_MODEL, "claude-opus-5-5"]);
   assert.equal(migrateRetiredProfileModels(list), false);
 });
 
@@ -76,7 +86,7 @@ test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neo
     for (let i = 0; i < before.profiles.length; i++) {
       const b = before.profiles[i];
       const a = after.profiles[i];
-      const want = argon.includes(b.name) ? { ...b, model: "gemini-4-neon" } : b;
+      const want = argon.includes(b.name) ? { ...b, model: "gemini-4-neon" } : b.model === "gemini-3.8-flash" ? { ...b, model: GEMINI_CHEAP_MODEL } : b; // r2: a stored flash profile moves to the cheap tier
       assert.deepEqual({ ...a, notes: undefined }, { ...want, notes: undefined }, b.name);
     }
     assert.ok(!readFileSync(file, "utf8").includes("gemini-4-argon"));

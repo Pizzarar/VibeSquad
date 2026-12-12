@@ -150,7 +150,7 @@ test('acp cancel drops prompts queued behind the cancelled one', async () => {
 test('codex-style agent (model as a configOption): model set via session/set_config_option, unlisted id falls back to a catalog model', async () => {
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
-    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-5.5', options: [{ value: 'gpt-5.5' }, { value: 'gpt-5.4' }] }] } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-5.5', options: [{ value: 'gpt-5.4' }, { value: 'gpt-5.3-codex' }] }] } });
     if (m.method === 'session/set_config_option') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
   });
   const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
@@ -935,10 +935,15 @@ test('codex fallback: no catalog id advertised -> the session current model (whe
   assert.equal(r2.set, 'zeta-1');
   assert.ok(r2.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using zeta-1/.test(e.line)));
 });
-test('codex fallback: GPT-6.x census ids lead CODEX_FALLBACK_MODELS and win over the current model', async () => {
+test('codex fallback: the advertised current model wins; else GPT-6.x census ids (CODEX_FALLBACK_MODELS order); else advertised[0]', async () => {
   assert.deepEqual(CODEX_FALLBACK_MODELS.slice(0, 3), ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.3-astra']);
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.1-sol', 'gpt-6.3-astra'])).set, 'gpt-6.1-sol');
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.2-sol[medium]'])).set, 'gpt-6.2-sol[medium]');
+  // r2: current model first when advertised (the new package's list is the account's real catalog), even over a catalog id
+  const cur = await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.1-sol', 'gpt-6.3-astra']);
+  assert.equal(cur.set, undefined);
+  assert.equal(cur.tl.find((e) => e.type === 'session').model, 'cur');
+  // current not advertised -> catalog order
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.1-sol', 'gpt-6.3-astra'])).set, 'gpt-6.1-sol');
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.2-sol[medium]'])).set, 'gpt-6.2-sol[medium]');
 });
 test('codex fallback: bracketed catalog ids match (gpt-5.4[medium]); gpt-5.3-codex is second choice', async () => {
   assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.4[low]', 'gpt-5.4[medium]'])).set, 'gpt-5.4[medium]');
@@ -979,9 +984,10 @@ test('model guard: agy lists no gemini-3.8-flash -> log names provider/requested
   assert.ok(!r.tl.some((e) => e.type === 'stderr' && /using its default|using gemini-4-neon-high/.test(e.line)), 'no silent fallback to the default');
   const exit = r.tl.find((e) => e.type === 'exit');
   assert.ok(exit, 'the session start failure ends the process');
-  assert.equal(exit.upstream, true, 'failover-able: runner-backend providerFaultOf reads exit.upstream as an upstream fault');
+  assert.equal(exit.modelUnavailable, true, 'failover-able: the backend respawns this spawn on upstream_exit');
+  assert.equal(exit.upstream, undefined, 'but it is not an upstream failure: no provider cap');
   assert.match(exit.error, /after: model unavailable: antigravity-cli does not offer "gemini-3\.8-flash"/);
-  assert.equal(providerFaultOf(exit)?.kind, 'upstream');
+  assert.equal(providerFaultOf(exit), null, 'no provider fault -> capProviderOnUpstreamExit caps nothing');
 });
 test('model guard: a hit is unchanged (exact id, bare family -> -medium variant, already current)', async () => {
   const exact = await modelsRun('antigravity-cli', 'gemini-4-carbon-low', AGY_IDS);
@@ -1012,6 +1018,13 @@ test('redactStderr: short quoted JSON tokens go; ordinary "api_key: <word>" erro
   assert.equal(redactStderr('API_KEY=short'), 'API_KEY=[redacted]');
   assert.equal(redactStderr('api_key: sk-live1234567890abcd'), 'api_key=[redacted]');
   assert.equal(redactStderr('password: hunter2'), 'password=[redacted]');
+  // r2: pure-number values of count/limit fields are not secrets; secret-ish names keep theirs
+  assert.equal(redactStderr('max_tokens: 4096'), 'max_tokens: 4096');
+  assert.equal(redactStderr('input_tokens=120 max_tokens=4096'), 'input_tokens=120 max_tokens=4096');
+  assert.equal(redactStderr('password: 123456'), 'password=[redacted]');
+  assert.equal(redactStderr('API_KEY=12345678'), 'API_KEY=[redacted]');
+  assert.equal(redactStderr('{"secret":"1234"}'), '{secret=[redacted]}');
+  assert.equal(redactStderr('token=abc123'), 'token=[redacted]');
 });
 test('stderr tail reaches the agent error event on an RPC error without data', async () => {
   const spawnImpl = fakeSpawn((m, child) => {

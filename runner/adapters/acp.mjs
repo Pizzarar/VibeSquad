@@ -132,6 +132,8 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
   if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
   return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
 }
+// A pure-number value of a count/limit field (max_tokens: 4096, input_tokens=120) is not a secret; password/secret/key/token VALUES still are.
+const NUMERIC_FIELD_RE = /tokens$|(?:^|_)(?:max|min|num|count|limit|size|length|total)(?:_|$)/i;
 // Token-like strings out of agent stderr before it is quoted in an error (Bearer, sk-, *_TOKEN/KEY/SECRET= values, JWTs, long base64).
 export function redactStderr(line) {
   return String(line)
@@ -139,7 +141,7 @@ export function redactStderr(line) {
     // NAME=value, NAME: value and quoted JSON ("access_token":"abc"). A bare `:` followed by a plain word is ordinary error text
     // ("invalid api_key: missing"): only a value with a digit, 20+ chars, or in quotes is redacted there; `=` always is.
     .replace(/["']?\b([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Za-z0-9_]*)(["']?)\s*([=:])\s*(["']?)([^\s"',}]+)["']?/gi,
-      (all, name, nq, sep, vq, val) => (sep === '=' || nq || vq || /\d/.test(val) || val.length >= 20 ? `${name}=[redacted]` : all))
+      (all, name, nq, sep, vq, val) => (NUMERIC_FIELD_RE.test(name) && /^\d+$/.test(val) ? all : sep === '=' || nq || vq || /\d/.test(val) || val.length >= 20 ? `${name}=[redacted]` : all))
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[redacted]')
     .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]');
@@ -276,7 +278,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
-      let modelUnavailable = null; // the session advertised models and the profile's was not among them: the exit is an upstream-style failure (failover)
+      let modelUnavailable = null; // the session advertised models and the profile's was not among them: the exit is a model-unavailable failure: this one spawn fails over, the provider is not capped
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
@@ -342,7 +344,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // empty stderr. Say why on the exit so the status is loud and the server can cap the provider briefly.
         // modelUnavailable: our own killTree of a session that could not start ends with code null, so it counts without a non-zero code.
         const why = !stopped && !cancelling && lastError && ((code !== 0 && code !== null) || modelUnavailable);
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, upstream: !!modelUnavailable || UPSTREAM_FAILURE_RE.test(lastError) } : {}) });
+        // A model-unavailable start is this spawn's problem, not the provider's: `modelUnavailable` (never `upstream`) makes the backend fail this one spawn over without a provider cap.
+        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...(modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) }) } : {}) });
       });
 
       const ready = (async () => {
@@ -381,15 +384,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile
             else if (isCodex) {
-              // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 at the first prompt; pick a catalog one
-              // catalog ids first, then the session's own current model (the agent's working default) when it is advertised, then the first advertised
+              // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
+              // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-              const pick = CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? (current && ids.includes(current) ? current : ids[0]);
+              const pick = (current && ids.includes(current) ? current : null) ?? CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? ids[0];
               if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
             }
           }
           // Never fall back silently (flash-gone): the session advertises models, the profile's is not among them, and this is not codex's
-          // catalog fallback. Name it, then fail the session start as a model-unavailable upstream failure so provider failover routes past it.
+          // catalog fallback. Name it, then fail the session start as a model-unavailable exit: the server respawns this one spawn on another route, with no provider cap.
           if (!id && advertised.length) {
             const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
             modelUnavailable = modelUnavailableMessage(provider, model, ids);
