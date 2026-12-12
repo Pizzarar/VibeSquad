@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
-  buildCatalog, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
+  buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
   loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
@@ -1437,6 +1437,68 @@ test('usa-10: readMergedUnits parses --first-parent --numstat into locAdded/locD
   assert.equal(u.locAdded, 13);
   assert.equal(u.locDeleted, 2);
   assert.equal(u.filesChanged, 2);
+});
+
+test('usa-94: ledger day rows carry byPool (Go vs DeepSeek API vs claude) and byProvider is unchanged; old rows without byPool read', () => {
+  const row = (provider, model, o = {}) => ({ day: '2026-11-09', lane: 'usage', provider, model, turns: 2, costUsd: 1, inputTokens: 100, outputTokens: 10, agents: 1, ...o });
+  const rows = [
+    row('opencode', 'deepseek/deepseek-v4-pro', { agents: 1 }),
+    row('opencode', 'opencode-go/deepseek-v4-pro', { costUsd: 0, inputTokens: 300, outputTokens: 30 }),
+    row('opencode', 'opencode-go/glm-5', { costUsd: 0, inputTokens: 50, outputTokens: 5 }),
+    row('claude', 'claude-opus-5-5', { costUsd: 4 }),
+  ];
+  const ids = new Map([
+    ['opencode|deepseek/deepseek-v4-pro|usage|2026-11-09', new Set(['rn-1'])],
+    ['opencode|opencode-go/deepseek-v4-pro|usage|2026-11-09', new Set(['rn-2'])],
+    ['opencode|opencode-go/glm-5|usage|2026-11-09', new Set(['rn-3'])],
+    ['claude|claude-opus-5-5|usage|2026-11-09', new Set(['rn-4'])],
+  ]);
+  const snap = buildLedgerSnapshot([], rows, ids);
+  const day = snap.find((r) => r.kind === 'day');
+  assert.deepEqual(Object.keys(day.byProvider).sort(), ['claude', 'opencode']);
+  assert.equal(day.byProvider.opencode.totalTokens, 110 + 330 + 55, 'all opencode runs still fold into byProvider.opencode');
+  assert.equal(day.byPool.opencode.totalTokens, 110, 'direct DeepSeek API key = opencode');
+  assert.equal(day.byPool.opencode.runs, 1);
+  assert.equal(day.byPool['opencode-go'].totalTokens, 330 + 55, 'Go pool split out');
+  assert.equal(day.byPool['opencode-go'].runs, 2);
+  assert.equal(day.byPool['opencode-go'].costUsd, 0);
+  assert.equal(day.byPool.claude.costUsd, 4);
+  for (const k of ['turns', 'costUsd', 'totalTokens']) assert.equal(Object.values(day.byPool).reduce((a, x) => a + x[k], 0), Object.values(day.byProvider).reduce((a, x) => a + x[k], 0), `byPool ${k} sums to byProvider`);
+  // an old day row (no byPool) syncs, reads, and folds without error
+  const home = tmp();
+  fs.mkdirSync(path.join(home, 'runner'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'runner', 'usage-ledger.jsonl'), JSON.stringify({ kind: 'day', day: '2026-10-01', costUsd: 1, inputTokens: 10, outputTokens: 1, turns: 3, byProvider: { claude: { turns: 3, costUsd: 1, totalTokens: 11 } } }) + '\n');
+  const old = readUsageLedger(home);
+  assert.equal(old.length, 1);
+  assert.equal(old[0].byPool, undefined);
+  assert.equal(syncUsageLedger(home, snap, () => Date.UTC(2026, 10, 10, 12)), 1, 'new day appended; old row untouched');
+  const after = readUsageLedger(home);
+  assert.equal(after[0].byPool, undefined, 'past row not rewritten');
+  assert.ok(after[1].byPool['opencode-go']);
+});
+
+test('usa-94 r1: byPool.runs = distinct agent ids per pool/day; agy-claude pool split from Gemini', () => {
+  const row = (provider, model, lane, o = {}) => ({ day: '2026-11-09', lane, provider, model, turns: 1, costUsd: 1, inputTokens: 10, outputTokens: 1, agents: 1, ...o });
+  const k = (r) => `${r.provider}|${r.model}|${r.lane}|${r.day}`;
+  const a = row('claude', 'claude-opus-5-5', 'usage', { agents: 4 });
+  const solo = row('claude', 'claude-sonnet-5-5', 'usage');
+  const solo2 = row('claude', 'claude-sonnet-5-5', 'bug'); // same agent id as solo: one agent in two lanes
+  const agy1 = row('antigravity-cli', 'claude-opus-5-5', 'usage');
+  const agy2 = row('antigravity-cli', 'gemini-3-pro', 'usage');
+  const ids = new Map([
+    [k(a), new Set(['a1', 'a2', 'a3', 'a4'])],
+    [k(solo), new Set(['a1'])], // a1 also appears in the opus bucket: shared agent counted once
+    [k(solo2), new Set(['a1'])],
+    [k(agy1), new Set(['g1'])],
+    [k(agy2), new Set(['g2'])],
+  ]);
+  const day = buildLedgerSnapshot([], [a, solo, solo2, agy1, agy2], ids).find((r) => r.kind === 'day');
+  assert.equal(day.byPool.claude.runs, 4, '4 agents (a1 spans three buckets) = 4 runs');
+  assert.equal(day.byPool['agy-claude'].runs, 1);
+  assert.equal(day.byPool['antigravity-cli'].runs, 1, 'Gemini-on-agy stays in its runner pool');
+  const only = buildLedgerSnapshot([], [solo, solo2], new Map([[k(solo), new Set(['x'])], [k(solo2), new Set(['x'])]])).find((r) => r.kind === 'day');
+  assert.equal(only.byPool.claude.runs, 1, 'one agent in two lanes = 1 run');
+  for (const key of ['turns', 'costUsd', 'totalTokens']) assert.equal(Object.values(day.byPool).reduce((s, x) => s + x[key], 0), Object.values(day.byProvider).reduce((s, x) => s + x[key], 0));
 });
 
 test('usa-10: usage-ledger write/read/fold, idempotent sync, no double count, forbidden-home guard', () => {
