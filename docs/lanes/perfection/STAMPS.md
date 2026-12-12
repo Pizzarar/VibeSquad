@@ -99,3 +99,4 @@ Trend evidence (audit cards from the 11-12 to 11-17 daily audits, 1-2 hits each 
 
 - 2026-12-07 Per5 (idea-1876): bucket 5 rate 7d (since 11-30 13:00Z) 49 of 101,043 = 0.048% (10 lean-asks); 24h 11 of 11,516 = 0.096%. Baseline 0.15%, 11-08..17 window 0.045%. Verdict keep: holding at the post-plan level, no new rule.
 - 2026-12-11 Per5 (idea-1885): bucket 5 since 12-10 00:00Z 13 of 11,181 = 0.116% (2 lean-asks). 24h reads 0.096% (12-07), 0.116% (12-11): above the 0.048% 7d level, under the 0.15% baseline. Keep; re-check 7d rate at the next card.
+- 2026-12-12 Per5 (idea-2294): bucket 5 7d (since 12-05T04:17Z) 74 of 47,687 = 0.155% (12 lean-asks); 24h 28 of 7,213 = 0.388% (3 lean-asks). Above 0.15% baseline; 7d denominator fell from 101k (12-07), breakdown by lane asked of Pre-check.
