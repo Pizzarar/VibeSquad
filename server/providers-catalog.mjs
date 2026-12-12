@@ -4307,8 +4307,10 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const id = providerRowId(k, ids);
     if (id) { cappedIds.set(id, v); continue; }
     const key = String(k).trim().toLowerCase();
-    const owner = [...ids].filter((i) => key.startsWith(`${i}-`)).sort((a, b) => b.length - a.length)[0];
-    if (owner) subCapsOf.set(owner, [...(subCapsOf.get(owner) ?? []), { id: key, sub: key.slice(owner.length + 1), reason: String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped" }]);
+    // `vs cap add qwen` stores "qwen" as typed: its capKin reaches the "opencode-qwen" pool, so it belongs to the same row
+    const pool = [key, ...capKin(key)].find((kin) => [...ids].some((i) => kin.startsWith(`${i}-`)));
+    const owner = pool ? [...ids].filter((i) => pool.startsWith(`${i}-`)).sort((a, b) => b.length - a.length)[0] : null;
+    if (owner && !(subCapsOf.get(owner) ?? []).some((x) => x.sub === pool.slice(owner.length + 1))) subCapsOf.set(owner, [...(subCapsOf.get(owner) ?? []), { id: pool, sub: pool.slice(owner.length + 1), reason: String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped" }]);
   }
   const by = new Map(defs.map((d) => [d.id, {
     ...d, limits: [], credits: [], live: 0, byRole: {}, today: 0, week: 0, total: 0, units: 0, implCost: 0, costUnits: 0, ftPass: 0, ftKnown: 0,

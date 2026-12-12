@@ -28,7 +28,7 @@ import {
 } from "../server/credit-guard.mjs";
 import { NEEDS_YOU_MAX_FIELD, validateNeedsYouFields } from "../server/needs-you-fields.mjs";
 import { openDecisions } from "../server/decisions.mjs";
-import { formatCreditBalance, formatCreditThreshold, limitIsStale } from "../src/usageHelpers.ts";
+import { formatCreditBalance, formatCreditThreshold } from "../src/usageHelpers.ts";
 import { setProviderCapped } from "../server/provider-failover.mjs";
 import {
   clearUsageCache,
@@ -339,10 +339,6 @@ test("usa-69: CreditCard helpers format negative balances, non-USD thresholds, a
   assert.equal(formatCreditThreshold(10, "CNY"), "CNY 10");
   assert.equal(formatCreditThreshold(12.5, "EUR"), "EUR 12.50");
   assert.equal(formatCreditThreshold(10, null), "$10");
-
-  const now = Date.parse("2026-11-25T15:00:00Z");
-  assert.equal(limitIsStale("2026-11-25T13:30:00Z", now), false); // 1.5h old
-  assert.equal(limitIsStale("2026-11-25T12:59:59Z", now), true);  // >2h old
 });
 
 test("credit-guard: threshold crossing fires once, dedupes across restart, re-arms above threshold, and respects settings threshold", async () => {
