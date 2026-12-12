@@ -910,3 +910,54 @@ test('codexAcpLaunch: bin on PATH wins, else npx -y package', () => {
   const npx = codexAcpLaunch({ resolveImpl: () => { throw new Error('no'); } });
   assert.equal(npx.via, 'npx'); assert.deepEqual(npx.args, ['-y', '@agentclientprotocol/codex-acp']);
 });
+
+// codex-acp-live-fix r2: fallback scope, bracket ids, stderr redaction.
+async function cfgModelRun(provider, wantModel, options) {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'cur', options: options.map((value) => ({ value })) }] } });
+    if (m.method === 'session/set_config_option') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+  const id = runner.create({ provider, model: wantModel, cwd: '.' });
+  await tick(); await tick(); await tick();
+  const set = spawnImpl.last.written.find((m) => m.method === 'session/set_config_option');
+  return { set: set?.params?.value, tl: runner.timeline(id) };
+}
+test('codex fallback: no gpt-5.4/5.3-codex advertised -> first advertised; log names the provider', async () => {
+  const r = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2']);
+  assert.equal(r.set, 'zeta-1');
+  assert.ok(r.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using zeta-1/.test(e.line)));
+});
+test('codex fallback: bracketed catalog ids match (gpt-5.4[medium]); gpt-5.3-codex is second choice', async () => {
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.4[low]', 'gpt-5.4[medium]'])).set, 'gpt-5.4[medium]');
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.3-codex'])).set, 'gpt-5.3-codex');
+  assert.equal(pickModel('gpt-5.4', [{ modelId: 'gpt-5.4[high]' }]), 'gpt-5.4[high]');
+});
+test('config-option agent with an empty list trusts the profile; a non-codex provider keeps trust-the-profile', async () => {
+  assert.equal((await cfgModelRun('codex', 'gpt-5.6-sol', [])).set, 'gpt-5.6-sol');
+  const r = await cfgModelRun('opencode', 'gpt-5.6-sol', ['a', 'b']);
+  assert.equal(r.set, 'gpt-5.6-sol');
+  assert.ok(!r.tl.some((e) => e.type === 'stderr' && /catalog/.test(e.line)));
+});
+test('redactStderr / rpcErrorText: token-like strings never reach the error text', () => {
+  const lines = ['Authorization: Bearer abc.def-123', 'OPENAI_API_KEY=sk-live1234567890abcd', 'tok eyJhbGciOiJIUzI1.eyJzdWIiOiIx.sig_nat', 'blob ' + 'A'.repeat(48), 'plain failure'];
+  const t = rpcErrorText({ message: 'Internal error' }, lines);
+  for (const bad of ['abc.def-123', 'sk-live', 'eyJhbGci', 'AAAAAAAAAAAA']) assert.ok(!t.includes(bad), bad);
+  assert.match(t, /plain failure/);
+});
+test('stderr tail reaches the agent error event on an RPC error without data', async () => {
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S' } });
+    if (m.method === 'session/prompt') { child.stderr.write('ERROR 400 model_not_found token=sk-secret123456789\n'); setTimeout(() => child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'Internal error' } }), 20); }
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
+  const id = runner.create({ provider: 'codex', cwd: '.' });
+  await tick(); await tick();
+  runner.send(id, 'hi');
+  await new Promise((r) => setTimeout(r, 150));
+  const err = runner.timeline(id).find((e) => e.type === 'error');
+  assert.match(err.message, /Internal error: stderr: .*model_not_found/);
+  assert.ok(!err.message.includes('sk-secret'));
+});

@@ -130,6 +130,15 @@ export function codexAcpLaunch({ resolveImpl = resolveExecutable } = {}) {
   if (!resolved) { try { resolved = resolveImpl('npx'); } catch { /* none */ } }
   return { via: 'npx', command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolved };
 }
+// Token-like strings out of agent stderr before it is quoted in an error (Bearer, sk-, *_TOKEN/KEY/SECRET= values, JWTs, long base64).
+export function redactStderr(line) {
+  return String(line)
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\b([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Za-z0-9_]*)\s*[=:]\s*\S+/gi, '$1=[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[redacted]')
+    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]');
+}
 // An ACP error response as text: message plus its data (string or {message|details|error}) and, when that adds nothing, the stderr tail.
 export function rpcErrorText(err, stderrTail = []) {
   const base = String(err?.message ?? 'error');
@@ -137,7 +146,7 @@ export function rpcErrorText(err, stderrTail = []) {
   const detail = typeof d === 'string' ? d : (d && (d.message ?? d.details ?? d.error)) ? String(d.message ?? d.details ?? d.error) : '';
   const parts = [base];
   if (detail && detail !== base) parts.push(detail);
-  else if (!detail && stderrTail.length) parts.push(`stderr: ${stderrTail.join(' | ').slice(-600)}`);
+  else if (!detail && stderrTail.length) parts.push(`stderr: ${stderrTail.map(redactStderr).join(' | ').slice(-600)}`);
   return parts.join(': ');
 }
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
@@ -148,8 +157,8 @@ export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
 export function pickModel(want, available = []) {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
-  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`));
-  return variants.find((i) => /medium$/.test(i)) ?? variants[0] ?? null;
+  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
 // A model-API failure relayed by the agent (not our bug, not the task's): worth a short provider cap so failover routes around it.
@@ -356,11 +365,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
           let id = advertised.length ? pickModel(model, advertised) : null;
           if (!id && viaConfig) {
-            if (!advertised.length) id = model; // no list to check against: trust the profile
+            const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
+            if (!advertised.length || !isCodex) id = model; // no list to check against: trust the profile
             else {
-              // codex: a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 at the first prompt; pick a catalog one
+              // codex only (other config-option providers trust the profile): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 at the first prompt; pick a catalog one
               const pick = CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? (advertised[0]?.modelId ?? advertised[0]?.id);
-              if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${name}'s catalog; using ${pick}` }); }
+              if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
             }
           }
           if (!id) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
