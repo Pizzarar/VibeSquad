@@ -3407,7 +3407,10 @@ function usageKpisSince(u, sinceAt) {
     const m = unitMergedAtMs(x);
     return m !== null && m > cutoff;
   });
-  return usageKpis(merged);
+  // usa-85: only units with a known review outcome count as merged; the rest are reported apart so unreviewed repo
+  // merges cannot inflate the count or dilute avgReviewRounds / cost / fix rates.
+  const reviewed = merged.filter((x) => unitFirstTry(x) !== null);
+  return { ...kpisForUnits(reviewed), unitsUnreviewed: merged.length - reviewed.length };
 }
 
 // ---------------------------------------------------------------- periodic Opus + Gemini usage review (usa-7)
@@ -3598,10 +3601,10 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     if (sinceKpis) {
       const n = sinceKpis.unitsMerged;
       if (n === 0) {
-        out.push(`Since last review (0 units merged since ${previousReview.at}): no units merged.`);
+        out.push(`Since last review (0 reviewed units merged since ${previousReview.at}${sinceKpis.unitsUnreviewed ? `, ${sinceKpis.unitsUnreviewed} unreviewed` : ""}): no reviewed units merged.`);
       } else {
         const sampleTag = n < SMALL_KPI_WINDOW_N ? " (small sample)" : "";
-        out.push(`Since last review (${n} unit${n === 1 ? "" : "s"} merged since ${previousReview.at}): firstTryPassRate ${sinceKpis.firstTryPassRate ?? "-"} (lifetime ${cur.firstTryPassRate ?? "-"}), avgReviewRounds ${sinceKpis.avgReviewRounds ?? "-"} (lifetime ${cur.avgReviewRounds ?? "-"}), costPerUnit ${sinceKpis.costPerUnit ?? "-"} (lifetime ${cur.costPerUnit ?? "-"}), fixAfterMergeRate ${sinceKpis.fixAfterMergeRate ?? "-"} (lifetime ${cur.fixAfterMergeRate ?? "-"})${sampleTag}.`);
+        out.push(`Since last review (${n} reviewed unit${n === 1 ? "" : "s"} merged since ${previousReview.at}${sinceKpis.unitsUnreviewed ? `, +${sinceKpis.unitsUnreviewed} unreviewed excluded` : ""}): firstTryPassRate ${sinceKpis.firstTryPassRate ?? "-"} (lifetime ${cur.firstTryPassRate ?? "-"}), avgReviewRounds ${sinceKpis.avgReviewRounds ?? "-"} (lifetime ${cur.avgReviewRounds ?? "-"}), costPerUnit ${sinceKpis.costPerUnit ?? "-"} (lifetime ${cur.costPerUnit ?? "-"}), fixAfterMergeRate ${sinceKpis.fixAfterMergeRate ?? "-"} (lifetime ${cur.fixAfterMergeRate ?? "-"})${sampleTag}.`);
       }
     }
     if (prevKpis) {
@@ -3877,6 +3880,7 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         turnsAtRun: usage?.totals?.turns ?? 0,
         kpis: usageKpis(usage),
         kpisSinceLast: usageKpisSince(usage, last?.at),
+        window: { since: toMs(last?.at) === null ? null : new Date(toMs(last.at)).toISOString(), until: new Date(now()).toISOString() },
         opus: results[0],
         gemini: results[1],
         sentCardIds,
