@@ -1722,6 +1722,8 @@ test("escalation: idle-no-report stall ping, then owner re-ping 25 min later, th
     assert.equal(nudges.length, 1);
     assert.equal(nudges[0].ref, "w-idle");
     assert.match(nudges[0].text, /went idle without a report/);
+    assert.doesNotMatch(nudges[0].text, /push your|commit \+ push/i, "idea-2037: the nudge must never tell a worker to push");
+    assert.match(nudges[0].text, /never push/i);
     clock.t += 24 * MIN;
     await engine.tick();
     assert.equal(delivered.length, 2);
