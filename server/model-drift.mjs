@@ -104,6 +104,7 @@ export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(),
   return out;
 }
 
+const LIST_POINTER = { "antigravity-cli": "`agy models`", opencode: "`opencode models`", codex: "`~/.codex/models_cache.json`" }; // where the full id list of a "+N more" card lives
 const cut = (s, n = 240) => String(s).slice(0, n);
 /** ids sharing a "vendor/" prefix print once: opencode-go/{a, b}; keeps 8 ids inside the 240-char field. */
 const groupIds = (ids) => {
@@ -128,7 +129,7 @@ export function needsYouFor(c) {
   if (c.kind === "new") {
     text = newText(c.provider, c.ids?.length ? c.ids : [c.id]);
     const many = (c.ids?.length ?? 1) > 1;
-    decides = `Whether the model enters the registry (watch rows never route).${many ? ` Full list: \`${c.provider === "agy" ? "agy" : "opencode"} models\`.` : ""}`;
+    decides = `Whether the model enters the registry (watch rows never route).${many && LIST_POINTER[c.provider] ? ` Full list: ${LIST_POINTER[c.provider]}.` : ""}`;
     lean = (c.ids?.length ?? 1) > 1 ? "add all as watch rows" : "add as watch row"; alts = ["ignore: leave them unlisted"]; kind = "yesno";
   } else if (c.kind === "new-on-sub") {
     text = `Model drift: ${c.id} (a watch row, not subscribed) now shows on the ${c.provider} list.`;

@@ -64,5 +64,6 @@ test("watch rows never widen what a provider serves (B3 fail-closed family stays
   assert.equal(familyOfProviderModel("opencode", "claude-sonnet-5-5"), "");
   assert.equal(familyOfProviderModel("opencode", "gemini-4-neon"), "");
   assert.ok(!servedFamilies("opencode").includes("claude"));
-  assert.equal(modelRowOf("claude-sonnet-5-5")?.status === "watch", false);
+  assert.equal(modelRowOf("opencode-go/gpt-5.6-luna"), null);
+  assert.ok(modelRows().some((r) => r.id === "opencode-go/gpt-5.6-luna" && r.status === "watch"), "the watch row stays in modelRows()");
 });

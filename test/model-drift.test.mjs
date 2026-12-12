@@ -196,3 +196,12 @@ test("duty hook: boot tick runs the injected probe once, logs needs-you to the t
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("multi-id new card points at the full list per provider", () => {
+  const want = { "antigravity-cli": "`agy models`", opencode: "`opencode models`", codex: "models_cache.json" };
+  for (const [provider, ptr] of Object.entries(want)) {
+    const n = needsYouFor({ kind: "new", provider, ids: ["m/a", "m/b"] });
+    assert.ok(n.decides.includes(`Full list: `) && n.decides.includes(ptr), `${provider}: ${n.decides}`);
+    if (provider !== "opencode") assert.ok(!n.decides.includes("`opencode models`"), provider);
+  }
+});
