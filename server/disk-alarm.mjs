@@ -5,11 +5,14 @@
 // off win32 the tmpdir and the literal /tmp (tmpfs) are targets.
 // The needs-you names the biggest dirs under the managed roots (<project>/<unit> of the worktree sanctuary and its
 // `scratch` sibling): sampled and time-capped, walked only when an alarm is about to be raised.
-// mediapp (Windows, no inodes) is probed over `vs remote` at most every 30 min; a busy slot or offline host is a skip.
+// A remote Windows host (no inodes) is probed over `vs remote` at most every 30 min, but only a host the user opted in with
+// `"diskAlarm": true` in <VIBESQUAD_HOME>/remote-hosts.json (0.4.1-beta.1 H1: no built-in host, so no config = no probe and
+// no ssh spawn). A busy slot or offline host is a skip.
 // Same shape as idle-lane-kick.mjs: setInterval tick, errors caught, VS_DISK_ALARM=0 opts out. All I/O injectable for tests.
 import { lstat, readdir, stat as fsStat, statfs } from "node:fs/promises";
 import { dirname, join, parse, resolve } from "node:path";
 import { homedir } from "node:os";
+import { loadHostMap } from "../cli/remote.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { primaryProjectsDir } from "./brief-path.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
@@ -26,7 +29,6 @@ const GB = 1024 ** 3;
 export const TOP_DIRS = 5;
 export const TOP_CAP_MS = 20_000;
 export const NEEDS_YOU_MAX = 240; // appendVsLogEntry cuts longer text
-export const REMOTE_HOST = "mediapp";
 export const REMOTE_PROBE_EVERY_MS = 30 * 60_000;
 export const REMOTE_TIMEOUT_SEC = 60;
 export const REMOTE_WALK_CAP_MS = 20_000;
@@ -179,7 +181,7 @@ export function formatTop(prefix, dirs, max = NEEDS_YOU_MAX) {
  * PowerShell for one probe of the user-profile drive: `VSDISK|C:|<free>|<total>`, then (only when `want` and free is
  * below `lowPct`) one `VSDIR|<bytes>|<partial>|<name>` per <project>/<unit> under vs-scratch and the worktree sanctuary.
  */
-export function mediappScript({ want = true, lowPct = DISK_LOW_PCT, capMs = REMOTE_WALK_CAP_MS } = {}) {
+export function remoteDiskScript({ want = true, lowPct = DISK_LOW_PCT, capMs = REMOTE_WALK_CAP_MS } = {}) {
   return `$u=$env:USERPROFILE
 $d=Get-PSDrive -Name $u.Substring(0,1)
 $t=$d.Used+$d.Free
@@ -207,7 +209,7 @@ if($w.ElapsedMilliseconds -ge $end){$cut=1;break}
 }
 
 /** `{ drive, free, total, dirs }` from the probe's stdout, or null when it carries no usable disk line. */
-export function parseMediappProbe(out) {
+export function parseRemoteDiskProbe(out) {
   let disk = null;
   const dirs = [];
   for (const line of String(out ?? "").split(/\r?\n/)) {
@@ -221,12 +223,37 @@ export function parseMediappProbe(out) {
   return { ...disk, dirs: dirs.sort((a, b) => b.bytes - a.bytes).slice(0, TOP_DIRS) };
 }
 
-/** One `vs remote` call in a child (off the server loop, own slot lock and signal handling). Any failure is null. */
-export async function probeMediapp({ want = true, exec = execOffLoop, env = process.env } = {}) {
-  const r = await exec(process.execPath, [VS_CLI, "remote", REMOTE_HOST, "--ps", "--timeout", String(REMOTE_TIMEOUT_SEC), "--", mediappScript({ want })], {
+/** One `vs remote <host>` call in a child (off the server loop, own slot lock and signal handling). Any failure is null. */
+export async function probeRemoteDisk(host, { want = true, exec = execOffLoop, env = process.env } = {}) {
+  if (!host) return null;
+  const r = await exec(process.execPath, [VS_CLI, "remote", host, "--ps", "--timeout", String(REMOTE_TIMEOUT_SEC), "--", remoteDiskScript({ want })], {
     env: { ...env }, timeoutMs: (REMOTE_TIMEOUT_SEC + 30) * 1000,
   });
-  return r?.ok ? parseMediappProbe(r.out) : null; // exit 75 busy, 255 offline, 124 timeout
+  return r?.ok ? parseRemoteDiskProbe(r.out) : null; // exit 75 busy, 255 offline, 124 timeout
+}
+
+/**
+ * 0.4.1-beta.1 H1: the remote hosts the disk alarm may probe, i.e. remote-hosts.json object entries with `"diskAlarm": true`
+ * (sorted). No config, no flag or an unreadable config = [] (never a built-in default host).
+ */
+export function diskAlarmHosts({ env = process.env, configPath } = {}) {
+  try {
+    return Object.entries(loadHostMap({ env, configPath }))
+      .filter(([, v]) => v?.diskAlarm === true)
+      .map(([k]) => k)
+      .sort();
+  } catch (e) {
+    console.warn(`[vibesquad] disk-alarm: remote host config unreadable, no remote probe: ${e?.message ?? e}`);
+    return [];
+  }
+}
+
+/** Live remote wiring for createDiskAlarm: hosts re-read from config each probe window, one `vs remote` probe per host. */
+export function remoteProbeWiring({ env = process.env, configPath, exec = execOffLoop } = {}) {
+  return {
+    remoteHosts: () => diskAlarmHosts({ env, configPath }),
+    remote: ({ host, want }) => probeRemoteDisk(host, { want, exec, env }),
+  };
 }
 
 export function createDiskAlarm({
@@ -241,7 +268,8 @@ export function createDiskAlarm({
   // keep counting after stop() (test/disk-alarm.test.mjs:116 flaked on exactly that race).
   shouldRun = () => true,
   top = null, // () => Promise<{name, bytes, partial}[]>, the biggest managed dirs on this host
-  remote = null, // ({ want }) => Promise<parseMediappProbe result | null>; `want` asks for the dir sizes
+  remote = null, // ({ host, want }) => Promise<parseRemoteDiskProbe result | null>; `want` asks for the dir sizes
+  remoteHosts = () => [], // () => host names to probe (diskAlarmHosts); empty = no remote probe at all
 } = {}) {
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
   let probedAt = -Infinity;
@@ -309,15 +337,25 @@ export function createDiskAlarm({
     }
     if (remote && shouldRun() && now() - probedAt >= REMOTE_PROBE_EVERY_MS) {
       probedAt = now();
-      let m = null;
+      let hosts = [];
       try {
-        m = await remote({ want: !state.get(REMOTE_HOST)?.alarmed });
+        hosts = (await remoteHosts()) ?? [];
       } catch (e) {
-        console.warn(`[vibesquad] disk-alarm: ${REMOTE_HOST} probe failed: ${e?.message ?? e}`);
+        console.warn(`[vibesquad] disk-alarm: remote hosts failed: ${e?.message ?? e}`);
       }
-      if (m && shouldRun()) {
-        const r = await judge(REMOTE_HOST, `${REMOTE_HOST} ${m.drive}`, m, async () => m.dirs);
-        if (r) results.push(r);
+      for (const host of hosts) {
+        if (!shouldRun()) return results;
+        const key = `remote:${host}`; // never collides with a local drive/volume key
+        let m = null;
+        try {
+          m = await remote({ host, want: !state.get(key)?.alarmed });
+        } catch (e) {
+          console.warn(`[vibesquad] disk-alarm: ${host} probe failed: ${e?.message ?? e}`);
+        }
+        if (m && shouldRun()) {
+          const r = await judge(key, `${host} ${m.drive}`, m, async () => m.dirs);
+          if (r) results.push(r);
+        }
       }
     }
     return results;
@@ -329,8 +367,9 @@ export function createDiskAlarm({
 export function startDiskAlarm({ tickMs = DISK_ALARM_TICK_MS, env = process.env, ...rest } = {}) {
   if (env.VS_DISK_ALARM === "0") return { stop() {}, tick: async () => [], disabled: true };
   let stopped = false;
-  // Real-host walks and the ssh probe never run from a test process.
-  const live = underTestRunner() ? {} : { top: () => biggestDirs(managedRoots(env)), remote: (o) => probeMediapp(o) };
+  // Real-host walks and the ssh probe never run from a test process. The ssh probe only reaches hosts the user flagged
+  // with "diskAlarm": true in remote-hosts.json (remoteProbeWiring); no flagged host = no spawn.
+  const live = underTestRunner() ? {} : { top: () => biggestDirs(managedRoots(env)), ...remoteProbeWiring({ env }) };
   const alarm = createDiskAlarm({ ...live, ...rest, shouldRun: () => !stopped });
   let running = false;
   const run = () => {

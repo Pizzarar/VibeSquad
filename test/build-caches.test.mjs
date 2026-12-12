@@ -63,7 +63,7 @@ test("runner agentEnv sets the cache env for the agent's cwd", () => {
 });
 
 test("vs remote --build-clone: one clone and cargo target per project (ps and sh), never per unit", () => {
-  const opts = parseRemoteArgs(["mediapp", "--build-clone", "--ref", "abc1234", "--project", "drat", "--", "cargo build"]);
+  const opts = parseRemoteArgs(["winbox", "--build-clone", "--ref", "abc1234", "--project", "drat", "--", "cargo build"]);
   assert.equal(opts.buildClone, true);
   assert.equal(opts.scratchProject, "drat");
   const ps = buildPsWrapper(opts.cmd, { pidFileName: "p.pid", buildProject: "drat", buildRef: opts.buildRef });
@@ -75,17 +75,17 @@ test("vs remote --build-clone: one clone and cargo target per project (ps and sh
   assert.ok(sh.includes('cd /d "%USERPROFILE%\\vs-cache\\drat\\clone" && git fetch --quiet --prune origin && (git rev-parse'), sh);
   assert.ok(!buildPsWrapper("x", { pidFileName: "p.pid" }).includes("vs-cache"), "off by default");
   assert.throws(() => buildPsWrapper("x", { buildProject: "../up", buildRef: "main" }), /refused scratch project/);
-  assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--scratch", "--", "x"]), /cannot be combined/);
-  assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--unit", "u", "--", "x"]), /need --scratch/);
+  assert.throws(() => parseRemoteArgs(["winbox", "--build-clone", "--scratch", "--", "x"]), /cannot be combined/);
+  assert.throws(() => parseRemoteArgs(["winbox", "--build-clone", "--unit", "u", "--", "x"]), /need --scratch/);
 });
 
 test("vs remote --build-clone --ref: required, validated, checked out before the command (ps and sh)", () => {
-  assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--", "x"]), /--build-clone needs --ref/);
-  assert.throws(() => parseRemoteArgs(["mediapp", "--ref", "main", "--", "x"]), /--ref needs --build-clone/);
+  assert.throws(() => parseRemoteArgs(["winbox", "--build-clone", "--", "x"]), /--build-clone needs --ref/);
+  assert.throws(() => parseRemoteArgs(["winbox", "--ref", "main", "--", "x"]), /--ref needs --build-clone/);
   for (const bad of ["a b", "x;rm", "a'b", "a&b", "-f", "a..b"]) {
-    assert.throws(() => parseRemoteArgs(["mediapp", "--build-clone", "--ref", bad, "--", "x"]), /refused --ref/, bad);
+    assert.throws(() => parseRemoteArgs(["winbox", "--build-clone", "--ref", bad, "--", "x"]), /refused --ref/, bad);
   }
-  assert.equal(parseRemoteArgs(["mediapp", "--build-clone", "--ref=origin/feat/x", "--", "x"]).buildRef, "feat/x");
+  assert.equal(parseRemoteArgs(["winbox", "--build-clone", "--ref=origin/feat/x", "--", "x"]).buildRef, "feat/x");
   const ps = buildPsWrapper("cargo build", { pidFileName: "p.pid", buildProject: "drat", buildRef: "feat/x" });
   assert.ok(ps.includes("git checkout --quiet --force --detach 'refs/remotes/origin/feat/x'"), ps);
   assert.ok(ps.indexOf("git fetch") < ps.indexOf("git checkout") && ps.indexOf("git checkout") < ps.indexOf("\ncargo build\n"), ps);
@@ -125,7 +125,7 @@ test("vs remote --build-clone is refused, before any ssh, when the host's slot p
     let err = "";
     let spawned = 0;
     const code = await runRemote(
-      parseRemoteArgs(["mediapp", "--build-clone", "--ref", "main", "--project", "drat", "--", "x"]),
+      parseRemoteArgs(["winbox", "--build-clone", "--ref", "main", "--project", "drat", "--", "x"]),
       {
         env: { ...env, ...extra },
         configPath: join(root, "no-hosts.json"),
@@ -137,10 +137,10 @@ test("vs remote --build-clone is refused, before any ssh, when the host's slot p
     );
     return { code, err, spawned };
   };
-  for (const extra of [{ VS_SLOT_MAX_REMOTE_MEDIAPP: "2" }, { VS_REMOTE_HOSTS: "mediapp=devpc:3" }]) {
+  for (const extra of [{ VS_REMOTE_HOSTS: "winbox=winbox-ssh", VS_SLOT_MAX_REMOTE_WINBOX: "2" }, { VS_REMOTE_HOSTS: "winbox=winbox-ssh:3" }]) {
     const got = await run(extra);
     assert.equal(got.code, 2);
     assert.equal(got.spawned, 0);
-    assert.match(got.err, /--build-clone refused: mediapp has [23] slots/);
+    assert.match(got.err, /--build-clone refused: winbox has [23] slots/);
   }
 });

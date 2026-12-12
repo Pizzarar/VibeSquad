@@ -64,7 +64,7 @@ async function call(headers, method, route, body) {
   return { status: r.status, body: json };
 }
 const G = (action) => `/__vibesquad/remote-gui/${action}`;
-const RUN = { host: "mediapp", argv: ["notepad.exe", "--token=supersecretvalue99"], timeoutSec: 30, screenshotSec: 10 };
+const RUN = { host: "winbox", argv: ["notepad.exe", "--token=supersecretvalue99"], timeoutSec: 30, screenshotSec: 10 };
 const answer = (headers, id, choice) => call(headers, "POST", "/__vibesquad/decisions/answer", { answers: [{ id, choice }] });
 
 let clock = Date.now();
@@ -101,7 +101,7 @@ test("the card is built server-side: lean is No, the only alt is Yes, the comman
   assert.equal(card.lean, gui.GUI_NO);
   assert.deepEqual(card.alts, [gui.GUI_YES]);
   assert.equal(card.kind, "yesno");
-  assert.match(card.ask, /Launch 'notepad\.exe .*' on your mediapp screen for 30s, screenshot at 10s\? from rn-w1 \(worker @for\)/);
+  assert.match(card.ask, /Launch 'notepad\.exe .*' on your winbox screen for 30s, screenshot at 10s\? from rn-w1 \(worker @for\)/);
   assert.doesNotMatch(JSON.stringify(card), /supersecretvalue99/);
   assert.equal(card.asker.id, "rn-w1");
 });

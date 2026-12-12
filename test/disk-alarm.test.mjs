@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, mediappScript, parseMediappProbe, probeMediapp } from "../server/disk-alarm.mjs";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring } from "../server/disk-alarm.mjs";
 import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
 const MIN = 60_000;
@@ -269,33 +269,38 @@ test("biggestDirs stops at its time cap and marks what it did not finish", async
   assert.deepEqual(top.map((d) => [d.name, d.partial]).sort(), [["u-p1", true], ["u-p2", true]]);
 });
 
-test("parseMediappProbe reads the disk and dir lines; noise or no disk line is null", () => {
+test("parseRemoteDiskProbe reads the disk and dir lines; noise or no disk line is null", () => {
   const out = `banner\r\nVSDISK|C:|${50 * G}|${1000 * G}\r\nVSDIR|${G}|0|small\r\nVSDIR|0|0|empty\r\nVSDIR|${300 * G}|1|drat build\r\n`;
-  assert.deepEqual(parseMediappProbe(out), { drive: "C:", free: 50 * G, total: 1000 * G, dirs: [{ name: "drat build", bytes: 300 * G, partial: true }, { name: "small", bytes: G, partial: false }] });
-  for (const bad of ["", "vs remote: mediapp is busy", "VSDISK|C:|0|0", null]) assert.equal(parseMediappProbe(bad), null);
+  assert.deepEqual(parseRemoteDiskProbe(out), { drive: "C:", free: 50 * G, total: 1000 * G, dirs: [{ name: "drat build", bytes: 300 * G, partial: true }, { name: "small", bytes: G, partial: false }] });
+  for (const bad of ["", "vs remote: winbox is busy", "VSDISK|C:|0|0", null]) assert.equal(parseRemoteDiskProbe(bad), null);
 });
 
-test("probeMediapp goes through vs remote; a busy or offline host is null", async () => {
+test("probeRemoteDisk goes through vs remote <host>; a busy or offline host is null; no host spawns nothing", async () => {
   const calls = [];
   const exec = (r) => async (file, args) => { calls.push(args); return r; };
-  assert.equal((await probeMediapp({ exec: exec({ ok: true, out: "VSDISK|C:|5|10" }) })).free, 5);
-  assert.deepEqual(calls[0].slice(1, 3), ["remote", "mediapp"]);
-  for (const code of [75, 255, 124]) assert.equal(await probeMediapp({ exec: exec({ ok: false, code, out: "VSDISK|C:|5|10" }) }), null);
+  assert.equal((await probeRemoteDisk("winbox", { exec: exec({ ok: true, out: "VSDISK|C:|5|10" }) })).free, 5);
+  assert.deepEqual(calls[0].slice(1, 3), ["remote", "winbox"]);
+  for (const code of [75, 255, 124]) assert.equal(await probeRemoteDisk("winbox", { exec: exec({ ok: false, code, out: "VSDISK|C:|5|10" }) }), null);
+  const n = calls.length;
+  for (const h of [undefined, null, ""]) assert.equal(await probeRemoteDisk(h, { exec: exec({ ok: true, out: "VSDISK|C:|5|10" }) }), null);
+  assert.equal(calls.length, n);
 });
 
-test("the mediapp script fits the remote command limit", () => {
-  const wrapped = buildPsWrapper(mediappScript(), { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: makeStartMarker() });
+test("the remote disk script fits the remote command limit", () => {
+  const wrapped = buildPsWrapper(remoteDiskScript(), { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: makeStartMarker() });
   const len = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(wrapped)}`.length;
   assert.ok(len < MAX_WIN_CMD_LEN, `${len}`);
-  assert.ok(mediappScript({ want: false }).includes("if($false)"));
+  assert.ok(remoteDiskScript({ want: false }).includes("if($false)"));
 });
 
-test("mediapp is probed at most every 30 min, alarms once with its dirs, and skips never alarm", async () => {
+test("a flagged remote host is probed at most every 30 min, alarms once with its dirs, and skips never alarm", async () => {
   let t = 1_000_000, free = null;
   const wants = [], logs = [];
   const alarm = createDiskAlarm({
     targets: [], now: () => t, log: async (type, text) => logs.push({ type, text }),
-    remote: async ({ want }) => {
+    remoteHosts: () => ["winbox"],
+    remote: async ({ host, want }) => {
+      assert.equal(host, "winbox");
       wants.push(want);
       if (free === "throw") throw new Error("ssh");
       return free === null ? null : { drive: "C:", free: free * G, total: 1000 * G, dirs: [{ name: "drat-build", bytes: 300 * G, partial: false }] };
@@ -311,7 +316,7 @@ test("mediapp is probed at most every 30 min, alarms once with its dirs, and ski
   t += 30 * MIN; await tick();
   const needs = logs.filter((l) => l.type === "needs-you");
   assert.equal(needs.length, 1);
-  assert.equal(needs[0].text, "Disk low on mediapp C: 100.0 GB free (10%). Biggest: drat-build 300G");
+  assert.equal(needs[0].text, "Disk low on winbox C: 100.0 GB free (10%). Biggest: drat-build 300G");
   assert.deepEqual(wants.slice(-2), [true, false]); // no walk while the episode is already raised
 });
 
@@ -329,4 +334,49 @@ test("two volumes crossing in one tick walk the dirs once", async () => {
   await alarm.tick();
   assert.equal(logs.filter((l) => l.type === "needs-you" && l.text.endsWith("Biggest: drat-build 300G")).length, 2);
   assert.equal(walks, 1);
+});
+
+// 0.4.1-beta.1 H1 (rn-234f57b14a48): no built-in remote host. Empty config = no remote probe and no ssh/vs-remote spawn.
+async function hostsHome(json) {
+  const home = await mkdtemp(join(tmpdir(), "vs-h1-"));
+  if (json !== undefined) await writeFile(join(home, "remote-hosts.json"), typeof json === "string" ? json : JSON.stringify(json));
+  return home;
+}
+
+test("H1: no remote-hosts.json, no flag or a broken config = no remote probe host, and a tick spawns nothing", async () => {
+  const homes = [await hostsHome(), await hostsHome({}), await hostsHome({ winbox: { sshHost: "winbox-ssh" } }), await hostsHome({ winbox: "winbox-ssh" }), await hostsHome("{nope")];
+  try {
+    for (const home of homes) {
+      const env = { VIBESQUAD_HOME: home };
+      assert.deepEqual(diskAlarmHosts({ env }), [], home);
+      const spawns = [];
+      const wiring = remoteProbeWiring({ env, exec: async (file, args) => { spawns.push(args); return { ok: true, out: "VSDISK|C:|1|10" }; } });
+      const logs = [];
+      const alarm = createDiskAlarm({ targets: [], now: () => 1_000_000, log: async (type, text) => logs.push({ type, text }), ...wiring });
+      assert.deepEqual(await alarm.tick(), []);
+      assert.equal(spawns.length, 0, "no vs remote / ssh child without a configured host");
+      assert.equal(logs.length, 0);
+    }
+  } finally {
+    for (const h of homes) await rm(h, { recursive: true, force: true });
+  }
+});
+
+test("H1: a host with \"diskAlarm\": true in remote-hosts.json is still probed through vs remote <host>", async () => {
+  const home = await hostsHome({ winbox: { sshHost: "winbox-ssh", max: 1, diskAlarm: true }, other: { sshHost: "other-ssh" } });
+  try {
+    const env = { VIBESQUAD_HOME: home };
+    assert.deepEqual(diskAlarmHosts({ env }), ["winbox"]);
+    const spawns = [];
+    const wiring = remoteProbeWiring({ env, exec: async (file, args) => { spawns.push(args); return { ok: true, out: `VSDISK|C:|${100 * G}|${1000 * G}` }; } });
+    const logs = [];
+    const alarm = createDiskAlarm({ targets: [], now: () => 1_000_000, log: async (type, text) => logs.push({ type, text }), ...wiring });
+    const res = await alarm.tick();
+    assert.equal(spawns.length, 1);
+    assert.deepEqual(spawns[0].slice(1, 4), ["remote", "winbox", "--ps"]);
+    assert.equal(res[0].drive, "winbox C:");
+    assert.ok(logs.some((l) => l.type === "needs-you" && l.text.startsWith("Disk low on winbox C: 100.0 GB free (10%)")), JSON.stringify(logs));
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
