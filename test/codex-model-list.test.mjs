@@ -1,0 +1,57 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { CODEX_LISTED_FALLBACK, codexListedModels, parseCodexModelsCache } from '../server/codex-models.mjs';
+import { buildCatalog } from '../server/providers-catalog.mjs';
+import { estimateCostUsd, priceFor } from '../runner/adapters/pricing.mjs';
+
+const CACHE = JSON.stringify({ models: [
+  { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list' },
+  { slug: 'gpt-5.6-sol', display_name: 'old', visibility: 'hide' },
+  { slug: 'gpt-reserve', visibility: 'hide' },
+  { slug: 'gpt-6-luna', visibility: 'list' },
+  { slug: 'gpt-6-luna', visibility: 'list' },
+  { slug: 'bad id', visibility: 'list' },
+] });
+const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'codex-models-'));
+test.after(() => rmSync(dir, { recursive: true, force: true }));
+
+test('parseCodexModelsCache keeps visibility=list only, deduped, labelled', () => {
+  assert.deepEqual(parseCodexModelsCache(CACHE), [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }, { id: 'gpt-6-luna', label: 'gpt-6-luna' }]);
+  assert.deepEqual(parseCodexModelsCache('not json'), []);
+  assert.deepEqual(parseCodexModelsCache('{}'), []);
+});
+
+test('codexListedModels reads the file, falls back when missing/unreadable/empty', () => {
+  const f = join(dir, 'models_cache.json');
+  writeFileSync(f, CACHE);
+  const a = codexListedModels({ path: f });
+  assert.equal(a.source, 'codex cache');
+  assert.deepEqual(a.models.map((m) => m.id), ['gpt-6.2-sol', 'gpt-6-luna']);
+  assert.equal(codexListedModels({ path: join(dir, 'nope.json') }).source, 'fallback');
+  writeFileSync(f, '{broken');
+  assert.deepEqual(codexListedModels({ path: f }).models.map((m) => m.id), [...CODEX_LISTED_FALLBACK]);
+  writeFileSync(f, JSON.stringify({ models: [{ slug: 'x', visibility: 'hide' }] }) + ' ');
+  assert.equal(codexListedModels({ path: f }).source, 'fallback');
+});
+
+test('catalog codex models come from the cache file; hidden gpt-5.6 not listed; no gpt-4o', () => {
+  const f = join(dir, 'c2.json');
+  writeFileSync(f, CACHE);
+  const c = buildCatalog({ home: dir, probes: [{ provider: 'codex', available: true }], codexCachePath: f });
+  const ids = c.codex.models.map((m) => m.id);
+  assert.ok(ids.includes('gpt-6.2-sol') && ids.includes('gpt-6-luna'));
+  assert.ok(!ids.includes('gpt-5.6-sol') && !ids.includes('gpt-4o'));
+  const fb = buildCatalog({ home: dir, probes: [], codexCachePath: join(dir, 'missing.json') });
+  assert.ok(fb.codex.models.some((m) => m.id === 'gpt-6.3-astra'));
+});
+
+test('pricing: gpt-6 rows only where census priced; gpt-5 prefix never prices other gpt-6 ids', () => {
+  assert.deepEqual([priceFor('gpt-6.2-sol').input, priceFor('gpt-6.2-sol').output], [2, 10]);
+  assert.equal(priceFor('gpt-6.2-astra').input, 8);
+  for (const id of ['gpt-6.3-astra', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol']) assert.equal(priceFor(id), null, id);
+  assert.equal(estimateCostUsd('gpt-6.3-astra', { inputTokens: 1 }), null);
+  assert.equal(priceFor('gpt-5.4').input, 1.25);
+});

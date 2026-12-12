@@ -48,7 +48,7 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
 
   const codexOpts = buildProviderModelOptions("codex", "gpt-5.4");
   assert.ok(codexOpts.length >= 4, `Expected >= 4 codex options, got ${codexOpts.length}`);
-  assert.ok(codexOpts.includes("gpt-5.3-codex"));
+  assert.ok(codexOpts.includes("gpt-6.2-sol") && !codexOpts.includes("gpt-4o"), "codex fallback = the census-listed gpt-6.x ids");
 
   const opencodeOpts = buildProviderModelOptions("opencode", "deepseek/deepseek-v4-pro");
   assert.ok(opencodeOpts.length >= 2, `Expected >= 2 opencode options, got ${opencodeOpts.length}`);

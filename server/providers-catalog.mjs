@@ -18,6 +18,7 @@ import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, customProviders } from "
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // runner.mjs is import-safe here: it (and its deps — adapters, log, limits) only declare factories/constants, no
 // import-time side effects, and none of them import back into this module (no cycle). turnCapsFromEnv is a pure env read.
+import { codexListedModels } from "./codex-models.mjs";
 import { turnCapsFromEnv } from "../runner/runner.mjs";
 import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./profiles.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
@@ -308,7 +309,7 @@ function profileList(home) {
   return list.length ? list : DEFAULT_PACK_PROFILES.map(normalizeProfile).filter(Boolean);
 }
 
-export function buildCatalog({ probes, home } = {}) {
+export function buildCatalog({ probes, home, codexCachePath } = {}) {
   const settings = loadRunnerSettings(home);
   const profiles = profileList(home);
   const probeBy = new Map((probes ?? []).map((p) => [p.provider, p]));
@@ -323,6 +324,10 @@ export function buildCatalog({ probes, home } = {}) {
     };
     for (const [mid, label] of BASE_MODELS[id] ?? []) add(mid, label, "built-in");
     for (const m of cachedModelLists()[id]?.models ?? []) add(m.id, m.label, "cli probe");
+    if (id === "codex") { // codex-model-list-refresh: the account catalog file (listed rows), else the typed gpt-6.x fallback
+      const c = codexListedModels(codexCachePath ? { path: codexCachePath } : {});
+      for (const m of c.models) add(m.id, m.label, c.source);
+    }
     for (const p of profiles) if (canon(p.provider) === id && p.model) add(p.model, p.model, `profile ${p.name}`);
     for (const mid of cfg.models ?? []) add(mid, mid, "settings.json");
     for (const m of customProviders().get(id)?.models ?? []) add(m.id, m.id, "providers.custom");
