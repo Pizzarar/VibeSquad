@@ -313,9 +313,12 @@ export function normalizeAsk(text) {
   return (hit ? hit[0] : t.slice(-150)).toLowerCase().replace(/\b[0-9a-f]{8,}\b/g, '~').replace(/\d+/g, '#').replace(/[^a-z#~]+/g, ' ').trim();
 }
 const utcDay = (ts) => { try { return new Date(ts).toISOString().slice(0, 10); } catch { return 'unknown'; } };
-// Days whose agent-output count is under 25% of the window median (needs 3+ days): idle (caps, no merges) or a logging gap.
+// Days whose agent-output count is under 25% of the median: idle (caps, no merges) or a logging gap. The first and last
+// UTC day of the window are usually partial, so they stay out of the median and are never flagged (needs 3+ full days).
+export const partialEdgeDays = (perDay) => { const d = Object.keys(perDay).sort(); return d.length > 1 ? [d[0], d[d.length - 1]] : []; };
 export function lowDays(perDay) {
-  const days = Object.keys(perDay).sort();
+  const edges = new Set(partialEdgeDays(perDay));
+  const days = Object.keys(perDay).sort().filter((d) => !edges.has(d));
   if (days.length < 3) return [];
   const v = days.map((d) => perDay[d]).sort((a, b) => a - b);
   const med = v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
@@ -589,8 +592,8 @@ function printWaste({ buckets, ownerInputs, stampsByLane, waste: { relay, handof
   console.log('    fix after merge:', JSON.stringify(fixers.fixAfterMerge.slice(0, 10)));
   console.log(`(5) fix offered as a question (incl. ${fixOffers.leanAsks} lean-asks): ${fixOffers.total} of ${fixOffers.outputs} agent outputs`);
   console.log(`    raw ${fixOffers.raw}, ${fixOffers.collapsed} repeats collapsed (same lane+agent+question+UTC day)${fixOffers.topRepeater ? `; top repeater ${fixOffers.topRepeater.agent} x${fixOffers.topRepeater.n}` : ''}`);
-  const pd = fixOffers.perDay, low = new Set(lowDays(pd));
-  console.log(`    agent outputs per UTC day: ${Object.keys(pd).sort().map((d) => `${d.slice(5)}=${pd[d]}${low.has(d) ? ' LOW (idle or logging gap)' : ''}`).join(' ')}`);
+  const pd = fixOffers.perDay, low = new Set(lowDays(pd)), part = new Set(partialEdgeDays(pd));
+  console.log(`    agent outputs per UTC day: ${Object.keys(pd).sort().map((d) => `${d.slice(5)}=${pd[d]}${part.has(d) ? ' (partial)' : ''}${low.has(d) ? ' LOW (idle or logging gap)' : ''}`).join(' ')}`);
   console.log('    by lane:', JSON.stringify(fixOffers.byLane));
   console.log('    by role:', JSON.stringify(fixOffers.byRole));
   for (const x of fixOffers.examples.slice(0, 3)) console.log(`    e.g. ${x.run} ${x.lane}/${x.role}: ...${x.tail.slice(-120).replace(/\n/g, ' ')}`);

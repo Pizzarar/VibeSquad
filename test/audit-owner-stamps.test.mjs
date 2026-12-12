@@ -281,7 +281,7 @@ test('fixOfferBucket keeps different questions from one agent separate', () => {
   assert.equal(r.collapsed, 0);
 });
 test('lowDays flags a logging-gap day under 25% of median, not a flat window', () => {
-  assert.deepEqual(lowDays({ '12-06': 7000, '12-07': 143, '12-08': 4, '12-09': 7100, '12-10': 7343, '12-11': 7245 }), ['12-07', '12-08']);
+  assert.deepEqual(lowDays({ '12-06': 7000, '12-07': 143, '12-08': 4, '12-09': 7100, '12-10': 7343, '12-11': 7245, '12-12': 9 }), ['12-07', '12-08']);
   assert.deepEqual(lowDays({ '12-09': 7000, '12-10': 7343, '12-11': 7245 }), []);
   assert.deepEqual(lowDays({ '12-10': 7343, '12-11': 5 }), []); // too few days to judge
 });
@@ -289,4 +289,9 @@ test('fixOfferBucket reports per-day output counts', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
   writeAgent(dir, 'rn-p', 'usage', [[D1, 'ok'], [D1 + 5, 'ok'], [D2, 'ok']]);
   assert.deepEqual(fixOfferBucket(dir).perDay, { '2026-12-11': 2, '2026-12-12': 1 });
+});
+test('lowDays ignores partial first/last days: never flagged, not in the median', () => {
+  const pd = { '12-05': 385, '12-06': 31703, '12-07': 143, '12-08': 4, '12-09': 19, '12-10': 7343, '12-11': 7245, '12-12': 924 };
+  assert.deepEqual(lowDays(pd), ['12-07', '12-08', '12-09']); // 12-05=385 is an edge day: not flagged
+  assert.deepEqual(lowDays({ '12-05': 1, '12-06': 7000, '12-07': 7100, '12-08': 7200, '12-09': 2 }), []); // low edges never flagged
 });
