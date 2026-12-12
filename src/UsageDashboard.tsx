@@ -159,7 +159,7 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
         <button type="button" className="usage-prov-close" onClick={onClose} aria-label="Close provider detail">Close</button>
       </div>
       <div className="usage-prov-detail-grid">
-        <div className="usage-prov-block" data-testid="usage-provider-detail-limits">
+        <div data-testid="usage-provider-detail-limits">
           <div className="usage-panel-head">Limit windows</div>
           {limits.length === 0 ? <div className="small muted" data-testid="usage-provider-no-limits">no limit data yet</div> : (
             <ul className="usage-prov-limits">
@@ -570,7 +570,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
       </div>
   );
   const secProvStrip = (
-    <section className="usage-prov-strip" data-testid="usage-providers-strip" aria-label="Providers">
+    <section data-testid="usage-providers-strip" aria-label="Providers">
       {providerRows.length === 0 ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div> : (
         <ul className="usage-prov-list">
           {providerRows.map((r) => (
@@ -593,7 +593,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   const onProvEsc = (e: React.KeyboardEvent) => { if (e.key === "Escape" && provId) { e.stopPropagation(); e.nativeEvent.stopImmediatePropagation?.(); pickProvider(null); } };
   const secProviders = (
     <>
-      <section className="usage-prov-table-wrap" data-testid="usage-providers-table-wrap" onKeyDown={onProvEsc}>
+      <section data-testid="usage-providers-table-wrap" onKeyDown={onProvEsc}>
         {providerRows.length === 0 ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div> : (
           <div className="usage-table-wrap">
             <table className="usage-table usage-prov-table" data-testid="usage-providers-table">
@@ -603,7 +603,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                   <tr key={r.id} className={`usage-prov-tr${r.id === provId ? " is-selected" : ""}`} data-testid="usage-provider-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id === provId ? null : r.id)}>
                     <td>
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
-                      {r.custom && <span className="usage-prov-custom small muted"> custom</span>}
+                      {r.custom && <span className="small muted"> custom</span>}
                     </td>
                     <td><span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>{r.status !== "ok" && r.statusDetail && <div className="usage-prov-why small muted">{r.statusDetail}</div>}</td>
                     <td>{providerLimitText(r)}</td>
