@@ -21,9 +21,10 @@ export function parseCodexModelsCache(text) {
   const out = [];
   for (const m of Array.isArray(j?.models) ? j.models : []) {
     const id = typeof m?.slug === "string" ? m.slug.trim() : "";
-    if (!id || m.visibility !== "list" || seen.has(id) || !/^[A-Za-z0-9][\w.:/@+-]*$/.test(id)) continue;
+    if (!id || id.length > 128 || m.visibility !== "list" || seen.has(id) || !/^[A-Za-z0-9][\w.:/@+-]*$/.test(id)) continue;
     seen.add(id);
-    out.push({ id, label: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : id });
+    const label = typeof m.display_name === "string" ? m.display_name.trim().slice(0, 128) : "";
+    out.push({ id, label: label || id });
   }
   return out;
 }
@@ -34,6 +35,7 @@ const fileCache = new Map(); // path -> { mtimeMs, size, models }
 export function codexListedModels({ path = codexModelsCachePath() } = {}) {
   try {
     const st = statSync(path);
+    if (st.size > 2 * 1024 * 1024) return fallbackModels();
     const hit = fileCache.get(path);
     let models = hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size ? hit.models : null;
     if (!models) {
@@ -42,5 +44,9 @@ export function codexListedModels({ path = codexModelsCachePath() } = {}) {
     }
     if (models.length) return { models, source: "codex cache" };
   } catch { /* missing / unreadable: fall through */ }
+  return fallbackModels();
+}
+
+function fallbackModels() {
   return { models: CODEX_LISTED_FALLBACK.map((id) => ({ id, label: id })), source: "fallback" };
 }
