@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { DEMO } from "./demoFlag";
 import { vsListScripts, vsScriptLogsUrl, vsStartScript, vsStopScript, vsStream } from "./vsShells";
-import { logStreamRetryNote } from "./terminalStream";
+import { logStreamRetryNote, logStreamStoppedNote } from "./terminalStream";
 
 type ScriptInfo = {
   scriptName: string;
@@ -41,7 +41,7 @@ export function ScriptsPanel({ agent }: { agent: PaseoAgent }) {
       onData: (d) => set((l) => ({ ...l, text: l.text + d })),
       onOpen: () => set((l) => ({ ...l, text: "", note: undefined })), // each subscribe replays the whole log
       onRetry: (status) => set((l) => ({ ...l, note: logStreamRetryNote(status) })),
-      onStopped: (why) => set((l) => ({ ...l, note: why === "gone" ? "No logs: this script hasn't run since the server started." : "Log stream stopped after repeated refusals. Close and reopen Logs to try again." })),
+      onStopped: (why, status) => set((l) => ({ ...l, note: logStreamStoppedNote(why, status) })),
     });
   };
   useEffect(() => closeLogs, [agent.id, agentCwd]); // eslint-disable-line react-hooks/exhaustive-deps
