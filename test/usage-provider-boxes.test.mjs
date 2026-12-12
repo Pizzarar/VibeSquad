@@ -1,0 +1,96 @@
+// usa-87: one box per provider on Overview. Pure model (providerBoxes) from the real module; no provider is named by the code under test
+// except the sub-account labels.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { providerBoxes, boxStatus } from "../src/usageHelpers.ts";
+
+const NOW = Date.parse("2026-12-12T16:00:00Z");
+const iso = (ms) => new Date(ms).toISOString();
+const row = (id, over = {}) => ({
+  id, label: id, custom: false, status: "ok", statusDetail: "", limits: [], credits: [], agents: { live: 0, byRole: {} },
+  spendTodayUsd: 0, spend7dUsd: 0, spendUsd: 0, costPerUnit: null, firstTryPassRate: null, reviews: { given: 0, received: 0 },
+  failovers: { in: 0, out: 0, allCapped: 0, windowDays: 7 }, readyTime: null, ...over,
+});
+const lim = (provider, window, usedPct, over = {}) => ({ provider, window, usedPct, resetsAt: iso(NOW + 3 * 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 60_000), ...over });
+
+test("usa-87: a provider at 99% used shows 'near cap', not ok, and the bar says '1% left'", () => {
+  const [b] = providerBoxes([row("g", { limits: [lim("g", "weekly", 99)] })], NOW);
+  assert.equal(b.status, "near cap");
+  assert.equal(b.bars[0].leftText, "1% left");
+  assert.doesNotMatch(JSON.stringify(b.bars), /% used|used/);
+});
+
+test("usa-87: ETA-to-cap before the reset is near cap even at 66% used; an ETA after the reset is not", () => {
+  const early = row("c", { limits: [lim("c", "weekly", 66, { etaToCap: iso(NOW + 3600_000) })] });
+  const late = row("d", { limits: [lim("d", "weekly", 66, { etaToCap: iso(NOW + 9 * 3600_000) })] });
+  assert.equal(boxStatus(early, NOW), "near cap");
+  assert.equal(boxStatus(late, NOW), "ok");
+});
+
+test("usa-87: status order is capped > near cap > stale > ok, then off / not installed last", () => {
+  const rows = [
+    row("ok", { limits: [lim("ok", "weekly", 10)] }),
+    row("stale", { status: "stale", statusDetail: "no limit reading in the last 5h", limits: [lim("stale", "weekly", 5)] }),
+    row("near", { limits: [lim("near", "5h", 95)] }),
+    row("full", { status: "capped", statusDetail: "weekly window at 100%", limits: [lim("full", "weekly", 100)] }),
+    row("gone", { status: "not installed" }),
+    row("off", { status: "off" }),
+  ];
+  assert.deepEqual(providerBoxes(rows, NOW).map((b) => b.id), ["full", "near", "stale", "ok", "off", "gone"]);
+});
+
+test("usa-87: same status sorts by the lowest '% left', boxes with no window data after those with data", () => {
+  const rows = [row("none"), row("b", { limits: [lim("b", "weekly", 40)] }), row("a", { limits: [lim("a", "weekly", 60), lim("a", "5h", 20)] })];
+  assert.deepEqual(providerBoxes(rows, NOW).map((b) => b.id), ["a", "b", "none"]);
+});
+
+test("usa-87: Gemini 5h and weekly land in one box, 5h first; the 3rd-party pool nests under it as its own indented sub-account", () => {
+  const r = row("antigravity-cli", { label: "Gemini", limits: [
+    lim("antigravity-cli", "weekly", 99), lim("antigravity-cli", "5h", 0),
+    lim("antigravity-cli/claude-gpt", "weekly", 87, { pool: "claude-gpt" }), lim("antigravity-cli/claude-gpt", "5h", 0, { pool: "claude-gpt", resetsAt: null }),
+  ] });
+  const boxes = providerBoxes([r], NOW);
+  assert.equal(boxes.length, 1);
+  assert.deepEqual(boxes[0].bars.map((x) => x.window), ["5h", "weekly"]);
+  assert.equal(boxes[0].subs.length, 1);
+  assert.equal(boxes[0].subs[0].label, "3rd-party pool (Claude/GPT)");
+  assert.deepEqual(boxes[0].subs[0].bars.map((x) => x.leftText), ["100% left", "13% left"]);
+  assert.equal(boxes[0].subs[0].bars[0].resetText, "reset unknown");
+  assert.equal(boxes[0].status, "near cap", "the pool at 87% never counts toward the box; the own weekly 99% does");
+});
+
+test("usa-87: the DeepSeek credit sits under OpenCode with its own bar, capped, negative balance kept", () => {
+  const r = row("opencode", { label: "OpenCode", status: "capped", statusDetail: "cli cap · DeepSeek credit −$0.06", credits: [{ provider: "deepseek", balance: -0.06, currency: "USD", checkedAt: iso(NOW - 60_000), status: "ok", capped: true }] });
+  const [b] = providerBoxes([r], NOW, 10);
+  assert.equal(b.status, "capped");
+  assert.equal(b.subs.length, 1);
+  assert.equal(b.subs[0].label, "DeepSeek credit");
+  assert.equal(b.subs[0].bars[0].kind, "credit");
+  assert.equal(b.subs[0].bars[0].leftText, "-$0.06 left");
+  assert.equal(b.subs[0].bars[0].leftPct, 0);
+  assert.equal(b.subs[0].bars[0].capped, true);
+});
+
+test("usa-87: a custom provider the code has never seen gets a box; no-key credits are skipped", () => {
+  const [b] = providerBoxes([row("brand-new", { label: "Brand New", custom: true, credits: [{ provider: "x", balance: null, currency: null, checkedAt: null, status: "no-key" }] })], NOW);
+  assert.equal(b.id, "brand-new");
+  assert.equal(b.label, "Brand New");
+  assert.equal(b.custom, true);
+  assert.equal(b.subs.length, 0);
+  assert.equal(b.bars.length, 0, "no limit rows: the box renders 'no limit data yet', never 0%");
+});
+
+test("usa-87: a disabled provider sorts last even with the lowest % left, and keeps its why-line", () => {
+  const rows = [row("off", { status: "off", statusDetail: "disabled in profiles.json", limits: [lim("off", "weekly", 98)] }), row("fine", { limits: [lim("fine", "weekly", 5)] })];
+  const out = providerBoxes(rows, NOW);
+  assert.deepEqual(out.map((b) => b.id), ["fine", "off"]);
+  assert.equal(out[1].status, "off");
+  assert.equal(out[1].why, "disabled in profiles.json");
+});
+
+test("usa-87: spend and live agents by role come from the row", () => {
+  const [b] = providerBoxes([row("c", { spendTodayUsd: 256.87, spend7dUsd: 3163.6, agents: { live: 4, byRole: { lead: 3, worker: 1 } } })], NOW);
+  assert.match(b.spendTodayText, /257/);
+  assert.match(b.spend7dText, /3,?164/);
+  assert.equal(b.agentsText, "3 lead · 1 worker");
+});

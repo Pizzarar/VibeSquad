@@ -166,7 +166,7 @@ async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) 
   await page.getByRole("button", { name: "Usage & workflows" }).first().click();
   await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
 }
-const rowStatus = (page, tid = "usage-provider-strip-row") => page.locator(`[data-testid="${tid}"]`).evaluateAll((els) => Object.fromEntries(els.map((e) => [e.getAttribute("data-provider"), e.getAttribute("data-status")])));
+const rowStatus = (page, tid = "usage-provider-box") => page.locator(`[data-testid="${tid}"]`).evaluateAll((els) => Object.fromEntries(els.map((e) => [e.getAttribute("data-provider"), e.getAttribute("data-status")])));
 const routingTab = async (page) => { await page.locator('[data-testid="usage-tab-routing"]').click(); await page.waitForSelector('[data-testid="usage-routing-grid"]'); };
 
 test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix with self-review cells", async (t) => {
@@ -274,8 +274,8 @@ test("usa-84 e2e: usa-83 R2 leftovers: n1 focus return, m3 stale age, n4 why lin
   try {
     await openDesktopUsage(page);
     // m3: antigravity's reading is old in the fixture -> strip + table say so
-    const ag = page.locator('[data-testid="usage-provider-strip-row"][data-provider="antigravity-cli"]');
-    assert.match(await ag.locator('[data-testid="usage-provider-limit"]').innerText(), /sampled .*ago/);
+    const ag = page.locator('[data-testid="usage-provider-box"][data-provider="antigravity-cli"]');
+    assert.match(await ag.locator(".usage-pbar-reset").first().innerText(), /stale/);
     // n4: "weekly window at 100%" restating "100% · weekly" is not shown twice
     const caps = BASE.providers.find((p) => p.id === "antigravity-cli");
     const strip = await ag.innerText();
