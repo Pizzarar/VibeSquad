@@ -1142,7 +1142,8 @@ test(
     write("rn-gemini1", [
       { ts: T0, type: "created", cwd: repo },
       { ts: T0 + MIN, type: "tool", phase: "call", kind: "execute", name: "git log", command: "git log --oneline" },
-      { ts: T0 + 2 * MIN, type: "tool", phase: "call", kind: "edit", name: "File /home/u/.gemini/antigravity-cli/brain/x/scratch/p.gd" },
+      // The host's own spelling (C:\home\u\... on win32: a driveless /home/... beside a C:\ cwd fails closed, rn-dd18749cdafb M1).
+      { ts: T0 + 2 * MIN, type: "tool", phase: "call", kind: "edit", name: `File ${path.resolve("/home/u/.gemini/antigravity-cli/brain/x/scratch/p.gd")}` },
       { ts: T0 + 3 * MIN, type: "turn_done" },
     ]);
     write("rn-claude1", [
