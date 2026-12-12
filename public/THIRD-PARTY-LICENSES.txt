@@ -177,7 +177,7 @@ combine@4.6.9  MIT
 concurrent-queue@2.5.0  Apache-2.0 OR MIT
 const-random@0.1.18  MIT OR Apache-2.0
 const-random-macro@0.1.16  MIT OR Apache-2.0
-cookie@0.18.2  MIT OR Apache-2.0
+cookie@0.18.4  MIT OR Apache-2.0
 core-foundation@0.10.1  MIT OR Apache-2.0
 core-foundation@0.9.4  MIT OR Apache-2.0
 core-foundation-sys@0.8.7  MIT OR Apache-2.0
@@ -239,7 +239,7 @@ foldhash@0.2.0  Zlib
 foreign-types@0.5.0  MIT/Apache-2.0
 foreign-types-macros@0.2.4  MIT/Apache-2.0
 foreign-types-shared@0.3.1  MIT/Apache-2.0
-form_urlencoded@1.2.2  MIT OR Apache-2.0
+form_urlencoded@1.2.3  MIT OR Apache-2.0
 futures-channel@0.3.34  MIT OR Apache-2.0
 futures-core@0.3.34  MIT OR Apache-2.0
 futures-executor@0.3.34  MIT OR Apache-2.0
@@ -462,7 +462,7 @@ serde-untagged@0.1.9  MIT OR Apache-2.0
 serde_core@1.0.229  MIT OR Apache-2.0
 serde_derive@1.0.229  MIT OR Apache-2.0
 serde_derive_internals@0.29.1  MIT OR Apache-2.0
-serde_json@1.0.154  MIT OR Apache-2.0
+serde_json@1.0.157  MIT OR Apache-2.0
 serde_path_to_error@0.1.20  MIT OR Apache-2.0
 serde_repr@0.1.21  MIT OR Apache-2.0
 serde_spanned@0.6.9  MIT OR Apache-2.0
@@ -563,7 +563,7 @@ uds_windows@1.2.1  MIT
 unicode-ident@1.0.27  (MIT OR Apache-2.0) AND Unicode-3.0
 unicode-segmentation@1.13.3  MIT OR Apache-2.0
 untrusted@0.9.0  ISC
-url@2.5.8  MIT OR Apache-2.0
+url@2.5.9  MIT OR Apache-2.0
 urlpattern@0.6.0  MIT
 utf-8@0.7.6  MIT OR Apache-2.0
 utf8_iter@1.1.0  Apache-2.0 OR MIT
