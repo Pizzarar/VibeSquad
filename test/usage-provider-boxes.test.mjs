@@ -2,7 +2,7 @@
 // except the sub-account labels.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { providerBoxes, boxStatus, providerLimitText } from "../src/usageHelpers.ts";
+import { providerBoxes, boxStatus, providerLimitText, overviewMeter, fillBarTone, drainBarTone } from "../src/usageHelpers.ts";
 
 const NOW = Date.parse("2026-12-12T16:00:00Z");
 const iso = (ms) => new Date(ms).toISOString();
@@ -13,11 +13,11 @@ const row = (id, over = {}) => ({
 });
 const lim = (provider, window, usedPct, over = {}) => ({ provider, window, usedPct, resetsAt: iso(NOW + 3 * 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 60_000), ...over });
 
-test("usa-87: a provider at 99% used shows 'near cap', not ok, and the bar says '1% left'", () => {
+test("usa-87: a provider at 99% used shares near-cap status and has a red fill meter", () => {
   const [b] = providerBoxes([row("g", { limits: [lim("g", "weekly", 99)] })], NOW);
   assert.equal(b.status, "near cap");
   assert.equal(b.bars[0].leftText, "1% left");
-  assert.doesNotMatch(JSON.stringify(b.bars), /% used|used/);
+  assert.deepEqual(overviewMeter(b.bars[0]), { mode: "fill", pct: 99, text: "99% used", tone: "red" });
 });
 
 test("usa-87: ETA-to-cap before the reset is near cap even at 66% used; an ETA after the reset is not", () => {
@@ -25,6 +25,18 @@ test("usa-87: ETA-to-cap before the reset is near cap even at 66% used; an ETA a
   const late = row("d", { limits: [lim("d", "weekly", 66, { etaToCap: iso(NOW + 9 * 3600_000) })] });
   assert.equal(boxStatus(early, NOW), "near cap");
   assert.equal(boxStatus(late, NOW), "ok");
+  assert.equal(providerBoxes([early], NOW)[0].bars[0].etaText, "hits cap in 1h 0m");
+  assert.equal(providerBoxes([late], NOW)[0].bars[0].etaText, "");
+});
+
+test("usa-92: imminent cap ETAs are relative and a cap 24h away uses the weekday", () => {
+  const hour = 3600_000;
+  const limits = [
+    lim("g", "5h", 92, { etaToCap: iso(NOW + hour + 36 * 60_000) }),
+    lim("g", "weekly", 92, { etaToCap: iso(NOW + 24 * hour), resetsAt: iso(NOW + 48 * hour) }),
+  ];
+  const [box] = providerBoxes([row("g", { limits })], NOW);
+  assert.deepEqual(box.bars.map((bar) => bar.etaText), ["hits cap in 1h 36m", "hits cap ~Sun"]);
 });
 
 test("usa-87: status order is capped > near cap > stale > ok, then off / not installed last", () => {
@@ -69,9 +81,20 @@ test("usa-87: the DeepSeek credit sits under OpenCode with its own bar, capped, 
   assert.equal(b.subs[0].bars[0].leftText, "exhausted");
   assert.match(b.subs[0].bars[0].resetText, /-\$0\.06/);
   assert.equal(b.why, "DeepSeek credit exhausted", "the credit is stated once on its sub-line; the why-line only names it, no second amount or minus glyph");
-  assert.equal(b.subs[0].bars[0].level, "hot");
+  assert.deepEqual(overviewMeter(b.subs[0].bars[0]), { mode: "drain", pct: 0, text: "exhausted", tone: "red" });
   assert.equal(b.subs[0].bars[0].leftPct, 0);
   assert.equal(b.subs[0].bars[0].capped, true);
+});
+
+test("usa-92: credit meters show the remaining balance against the alert threshold", () => {
+  for (const [balance, pct, text, tone] of [
+    [12.34, 100, "$12.34 left", "teal"],
+    [2.50, 25, "$2.50 left", "amber"],
+    [0, 0, "exhausted", "red"],
+  ]) {
+    const [box] = providerBoxes([row("opencode", { credits: [{ provider: "deepseek", balance, currency: "USD", status: "ok" }] })], NOW, 10);
+    assert.deepEqual(overviewMeter(box.subs[0].bars[0]), { mode: "drain", pct, text, tone });
+  }
 });
 
 test("usa-87: a custom provider the code has never seen gets a box; no-key credits are skipped", () => {
@@ -130,13 +153,15 @@ test("usa-87 f1: a Qwen pool cap gives a capped Qwen sub-line while the OpenCode
   assert.equal(b.subs.find((x) => x.label === "DeepSeek credit").capReason, undefined);
 });
 
-test("usa-87 f1: bar fill level follows the chip: pink only at 100%, amber for near cap and 70-89%, ok below", () => {
-  const lv = (used, over = {}) => providerBoxes([row("p", { limits: [lim("p", "weekly", used, over)] })], NOW)[0].bars[0].level;
-  assert.equal(lv(100), "hot");
-  assert.equal(lv(99), "warn");
-  assert.equal(lv(75), "warn");
-  assert.equal(lv(40), "ok");
-  assert.equal(lv(66, { etaToCap: iso(NOW + 3600_000) }), "warn", "ETA before the reset is near cap = amber");
+test("usa-92: fill and drain thresholds include their boundary values", () => {
+  assert.deepEqual([0, 69.99, 70, 89.99, 90, 92, 100].map(fillBarTone), ["teal", "teal", "amber", "amber", "red", "red", "red"]);
+  assert.deepEqual([0, 8, 9.99, 10, 25, 29.99, 30, 100].map(drainBarTone), ["red", "red", "red", "gray", "gray", "gray", "teal", "teal"]);
+});
+
+test("usa-92: 5h limits drain, including a 5h pool, and weekly limits fill", () => {
+  const [b] = providerBoxes([row("p", { limits: [lim("p", "weekly", 92), lim("p/pool", "5h", 75)] })], NOW);
+  assert.deepEqual(b.bars.map(overviewMeter), [{ mode: "fill", pct: 92, text: "92% used", tone: "red" }]);
+  assert.deepEqual(b.subs[0].bars.map(overviewMeter), [{ mode: "drain", pct: 25, text: "25% left", tone: "gray" }]);
 });
 
 test("usa-87 f1: a provider with no readings is 'no data' (not ok), ranked after ok and before off", () => {
