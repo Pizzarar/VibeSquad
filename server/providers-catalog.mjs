@@ -2898,7 +2898,10 @@ function buildByWorkflow(merged, agentById) {
       const w = p.w;
       const workflowMode = p.workflowMode ?? unitMode;
       const g = getOrSet(groups, workflowMode, () => ({
-        workflowMode, implementerModel: u.implementerModel ?? (implementer?.model ? baseModel(implementer.model) : null), stakes: u.stakes ?? (implementer ? (implementer.stakes ?? "normal") : null), reviewerFamily: u.reviewerFamily ?? null,
+        workflowMode, implementerModel: u.implementerModel ?? (implementer?.model ? baseModel(implementer.model) : null), stakes: u.stakes ?? (implementer ? (implementer.stakes ?? "normal") : null),
+        // usa-86 (lead decision, keep): same wfReviewerFamily shim as the mode name, so reviewer-less units stay "-> gemini-review"
+        // and the owner's era cohorts do not split; the unit's own reviewerFamily still says "unknown-review".
+        reviewerFamily: (u.reviewerFamily === "unknown-review" ? "gemini-review" : u.reviewerFamily) ?? null,
         wfSources: new Set(),
         families: new Map(),
         units: 0, firstTryPassCount: 0, firstTryKnown: 0, reviewRoundsSum: 0, costUsd: 0,

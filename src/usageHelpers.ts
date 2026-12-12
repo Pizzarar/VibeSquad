@@ -1440,7 +1440,7 @@ export function failoverMoveText(f: Pick<FailoverRow, "from" | "to" | "why">, la
   return `${f.from ? label(f.from) : "unknown"} → ${label(f.to)}`;
 }
 /** Writer family x reviewer family. Same-family cells are flagged self-review. Null when there are no reviewed units. */
-export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: string[]; reviewers: string[]; cell: (w: string, r: string) => number; total: number; self: number; selfPct: number | null } | null {
+export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: string[]; reviewers: string[]; cell: (w: string, r: string) => number; total: number; self: number; selfPct: number | null; unknownReviewer: number } | null {
   const entries = Object.entries(m ?? {}).flatMap(([w, row]) => Object.entries(row ?? {}).filter(([, n]) => n > 0).map(([r, n]) => [w, r, n] as const));
   if (!entries.length) return null;
   // one order for both axes (family volume as writer + reviewer), so same-family cells sit on the diagonal
@@ -1448,8 +1448,8 @@ export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: strin
   for (const e of entries) { vol.set(e[0], (vol.get(e[0]) ?? 0) + e[2]); vol.set(e[1], (vol.get(e[1]) ?? 0) + e[2]); }
   const order = [...vol].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]);
   const total = entries.reduce((s, e) => s + e[2], 0);
-  const self = entries.filter((e) => e[0] === e[1]).reduce((s, e) => s + e[2], 0);
-  return { writers: order.filter((f) => entries.some((e) => e[0] === f)), reviewers: order.filter((f) => entries.some((e) => e[1] === f)), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: total ? self / total : null };
+  const self = entries.filter((e) => e[0] === e[1] && e[0] !== "unknown").reduce((s, e) => s + e[2], 0);
+  return { writers: order.filter((f) => entries.some((e) => e[0] === f)), reviewers: order.filter((f) => entries.some((e) => e[1] === f)), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: total ? self / total : null, unknownReviewer: entries.filter((e) => e[1] === "unknown").reduce((s, e) => s + e[2], 0) };
 }
 
 /** Review-matrix family key -> label. Keys are workflow families (providerFamily), not provider ids. */
@@ -1464,7 +1464,7 @@ export function failoverHeaderText(listLen: number, totals: FailoverTotals | und
   const total = totals?.total7d ?? listLen;
   const capped = totals?.byWhy?.["all-capped"] ?? 0;
   // usa-86 r3 m1: collapsed, say what is on screen ("20 of 418 shown"); the loaded list size follows when it differs
-  const head = shown < listLen ? `${shown} of ${total} shown (7d)${listLen < total ? ` · ${listLen} loaded` : ""}` : `Showing ${listLen} of ${total} (7d)`;
+  const head = shown < listLen ? `Showing ${shown} of ${total} (7d)${listLen < total ? ` · ${listLen} in this list` : ""}` : `Showing ${listLen} of ${total} (7d)`;
   return `${head}${capped ? ` · ${capped} all capped` : ""}`;
 }
 /** usa-86 r3 m3: the server keeps each kind (failover / soft / all-capped) as its own capped bucket, so in the merged newest-first

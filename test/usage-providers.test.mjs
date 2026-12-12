@@ -271,6 +271,12 @@ test("usa-83 shots: Overview / Providers / detail, 1080p + 390px, dark + light (
         await page.locator('[data-testid="usage-tab-providers"]').click();
         await page.waitForTimeout(250);
         await page.screenshot({ path: path.join(SHOTS, `${tag}-providers.png`) });
+        if (phone) {
+          await page.evaluate(() => { const w = document.querySelector('[data-testid="usage-providers-table"]')?.closest(".usage-table-wrap"); if (w) w.scrollLeft = 60; });
+          await page.waitForTimeout(150);
+          await page.screenshot({ path: path.join(SHOTS, `${tag}-providers-mid.png`) });
+          await page.evaluate(() => { const w = document.querySelector('[data-testid="usage-providers-table"]')?.closest(".usage-table-wrap"); if (w) w.scrollLeft = 0; });
+        }
         await page.locator('[data-testid="usage-provider-row"][data-provider="antigravity-cli"] .usage-prov-pick').click();
         await page.waitForSelector('[data-testid="usage-provider-detail"]');
         await page.waitForTimeout(250);

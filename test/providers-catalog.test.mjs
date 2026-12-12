@@ -3362,7 +3362,7 @@ test('usa-29: byWorkflow derives implModel · stakes -> reviewerFamily pairs; [w
   assert.equal(u.merged.units.find((x) => x.unit === 'unit-a').reviewerFamily, 'claude-review');
   // usa-86: no reviewer run found -> "unknown-review" (not an assumed Gemini review); the workflow-mode name keeps its legacy suffix
   assert.equal(u.merged.units.find((x) => x.unit === 'unit-b').reviewerFamily, 'unknown-review');
-  assert.equal(b.reviewerFamily, 'unknown-review');
+  assert.equal(b.reviewerFamily, 'gemini-review', 'usa-86 r1: group reviewerFamily follows the mode name (wfReviewerFamily shim), not the unit field');
 });
 
 test('usa-34: byWorkflow wf label precedence tag > label > derived; invalid/unknown label falls back', () => {

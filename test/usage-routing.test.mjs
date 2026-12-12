@@ -67,10 +67,19 @@ test("usa-84 r1: matrix labels map families, rows and columns share one order (d
   assert.deepEqual(m.writers, ["claude", "gemini", "dsp"]);
 });
 
+test("usa-86 r1 M1: unknown x unknown is not self-review; unknown reviewer count is reported", () => {
+  const m = reviewMatrixModel({ claude: { claude: 100, unknown: 46, gemini: 40 }, unknown: { unknown: 17, claude: 7, gemini: 3 }, gemini: { claude: 19, unknown: 1, gemini: 3 } });
+  assert.equal(m.total, 236);
+  assert.equal(m.self, 103, "claude x claude + gemini x gemini only");
+  assert.equal(m.unknownReviewer, 64);
+  assert.equal(reviewMatrixModel({ unknown: { unknown: 5 } }).self, 0);
+  assert.equal(reviewMatrixModel({ claude: { claude: 1 } }).unknownReviewer, 0);
+});
+
 test("usa-84 r1 M1: failover header never presents the list length as the total; summary groups by move", () => {
   const totals = BASE.routing.failoverTotals;
   assert.equal(failoverHeaderText(26, totals), "Showing 26 of 140 (7d) · 8 all capped");
-  assert.equal(failoverHeaderText(26, totals, 20), "20 of 140 shown (7d) · 26 loaded · 8 all capped", "collapsed: says what is visible");
+  assert.equal(failoverHeaderText(26, totals, 20), "Showing 20 of 140 (7d) · 26 in this list · 8 all capped", "collapsed: says what is visible");
   assert.equal(failoverHeaderText(26, totals, 26), "Showing 26 of 140 (7d) · 8 all capped", "expanded: unchanged");
   assert.equal(failoverHeaderText(3, { total7d: 3, byWhy: { failover: 3 }, byMove: [] }), "Showing 3 of 3 (7d)");
   assert.equal(failoverHeaderText(5, undefined), "Showing 5 of 5 (7d)", "older server: falls back to the list length, labelled the same way");
@@ -186,7 +195,7 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     await page.locator('[data-testid="usage-routing-failover-more"]').click();
     assert.equal(await page.locator('[data-testid="usage-routing-failover-row"]').count(), 20);
     // r1 M1: header says newest N of TOTAL (7d), summary line groups by move, all-capped row is kept
-    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /20 of 140 shown \(7d\) · 26 loaded · 8 all capped/);
+    assert.match(await page.locator('[data-testid="usage-routing-failover-head"]').innerText(), /Showing 20 of 140 \(7d\) · 26 in this list · 8 all capped/);
     assert.match(await page.locator('[data-testid="usage-routing-failover-summary"]').innerText(), /120/);
     // r1 m1/m2: family labels (not raw ids), shared order, window stated and 7d by default
     const heads2 = await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family]').evaluateAll((e) => e.map((x) => x.textContent));
@@ -298,6 +307,13 @@ test("usa-84 shots: Routing tab, 1080p + 390px, dark + light (USA84_SHOTS=<exist
           await page.waitForTimeout(400);
           await page.screenshot({ path: path.join(SHOTS, `${tag}-routing.png`) });
           await page.screenshot({ path: path.join(SHOTS, `${tag}-routing-full.png`), fullPage: !phone });
+          if (variant === "full") {
+            const mx = page.locator('[data-testid="usage-routing-matrix"]');
+            await mx.scrollIntoViewIfNeeded();
+            await mx.screenshot({ path: path.join(SHOTS, `${tag}-matrix.png`) });
+            const m = await page.evaluate(() => { const w = document.querySelector('[data-testid="usage-routing-matrix-table"]')?.closest(".usage-table-wrap"); return w ? { sw: w.scrollWidth, cw: w.clientWidth } : null; });
+            if (phone) assert.ok(m && m.sw <= m.cw, `usa-86 r1 m2: phone matrix fits (${JSON.stringify(m)})`);
+          }
         } finally { await context.close(); }
       }
     }

@@ -588,7 +588,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               <button type="button" className="usage-prov-row" data-testid="usage-provider-strip-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id, "providers")} title={r.statusDetail || undefined}>
                 <span className="usage-prov-name">{r.label || providerLabel(r.id)}</span>
                 <span className={`usage-prov-status is-${r.status.replace(" ", "-")}`} data-testid="usage-provider-status">{r.status}</span>
-                <span className="usage-prov-limit" data-testid="usage-provider-limit">{providerLimitText(r, now)}</span>
+                <span className="usage-prov-limit" data-testid="usage-provider-limit" title={providerLimitText(r, now)}>{providerLimitText(r, now)}</span>
                 {providerWhyText(r) && <span className="usage-prov-why small muted" data-testid="usage-provider-why">{providerWhyText(r)}</span>}
                 <span className="usage-prov-spend" data-testid="usage-provider-spend" title="Spend today">{providerSpendText(r.spendTodayUsd)} today</span>
               </button>
@@ -705,7 +705,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         )}
       </section>
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-matrix" aria-labelledby="usage-routing-mx-h">
-        <div className="usage-panel-head" id="usage-routing-mx-h">Writer family × reviewer family<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {matrix.total} reviewed unit{matrix.total === 1 ? "" : "s"}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} self-review` : ""}</span>}</div>
+        <div className="usage-panel-head" id="usage-routing-mx-h">Writer family × reviewer family<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {matrix.total} reviewed unit{matrix.total === 1 ? "" : "s"}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} self-review` : ""}{matrix.unknownReviewer > 0 ? ` · ${matrix.unknownReviewer} reviewer unknown` : ""}</span>}</div>
         {has7d && (
           <button type="button" className="usage-routing-more" data-testid="usage-routing-matrix-window-toggle" aria-pressed={mxAll} onClick={() => setMxAll((v) => !v)}>{mxAll ? "Show last 7 days" : "Show all time"}</button>
         )}
@@ -714,15 +714,15 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         ) : (
           <div className="usage-table-wrap usage-routing-wrap">
             <table className="usage-table usage-routing-table" data-testid="usage-routing-matrix-table">
-              <caption className="usage-sr">Merged units by the family that wrote them (rows) and the family that reviewed them (columns). Cells where both are the same family are self-review.</caption>
-              <thead><tr><th scope="col">Written by ↓ / reviewed by →</th>{matrix.reviewers.map((r) => <th scope="col" className="num" key={r} data-family={r}>{familyLabel(r, data.providers)}</th>)}</tr></thead>
+              <caption className="usage-sr">Merged units by the family that wrote them (rows) and the family that reviewed them (columns). Cells where both are the same known family are self-review. Unknown means no run was found for that side.</caption>
+              <thead><tr><th scope="col">Written by ↓ / reviewed by →</th>{matrix.reviewers.map((r) => <th scope="col" className="num" key={r} data-family={r} title={r === "unknown" ? "No reviewer run found for this unit" : undefined}>{familyLabel(r, data.providers)}</th>)}</tr></thead>
               <tbody>
                 {matrix.writers.map((w) => (
                   <tr key={w} data-writer={w}>
-                    <th scope="row" title={w === "unknown" ? "Merged before the implementer provider was recorded" : undefined}>{familyLabel(w, data.providers)}</th>
+                    <th scope="row" title={w === "unknown" ? "No implementer run found for this unit" : undefined}>{familyLabel(w, data.providers)}</th>
                     {matrix.reviewers.map((r) => {
                       const n = matrix.cell(w, r);
-                      const self = w === r && n > 0;
+                      const self = w === r && n > 0 && w !== "unknown";
                       return (
                         <td key={r} className={`num usage-matrix-cell${self ? " is-self" : n === 0 ? " is-none" : ""}`} data-writer={w} data-reviewer={r} data-self={self ? "true" : undefined} data-n={n}>
                           {n === 0 ? <span className="muted">–</span> : <b>{n}</b>}{self && <span className="usage-matrix-self small"> self-review</span>}
@@ -735,6 +735,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
             </table>
           </div>
         )}
+        {matrix && <div className="usage-matrix-legend small muted" data-testid="usage-routing-matrix-legend">Outlined cell = self-review (same known family wrote and reviewed). Unknown = no run found for that side.</div>}
       </section>
     </>
   );
