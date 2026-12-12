@@ -179,8 +179,8 @@ test('createHealthSnapshotCache: coalesces concurrent calls, caches within TTL, 
 
 test('redactCmdSecrets: redacts flags, leading env prefixes, and Bearer tokens in heldCmd and orphan cmd', () => {
   assert.equal(
-    redactCmdSecrets('API_KEY=sk-123 DB_PASS="p@ss word" curl -H "Authorization: Bearer tok_abc.xyz" --auth-token=secret1 --api-key secret2 --client-secret=\'s3\' --password mypw https://example.test'),
-    'API_KEY=[REDACTED] DB_PASS=[REDACTED] curl -H "Authorization: Bearer [REDACTED]" --auth-token=[REDACTED] --api-key [REDACTED] --client-secret=[REDACTED] --password [REDACTED] https://example.test',
+    redactCmdSecrets('API_KEY=sk-123 DB_PASS="p@ss word" curl -H "Authorization: Bearer tok_abc.xyz" --auth-token=secret1 --api-key secret2 --client-secret=\'s3\' --password mypw https://example.test'), // gitleaks:allow fake tokens: redaction test input
+    'API_KEY=[REDACTED] DB_PASS=[REDACTED] curl -H "Authorization: Bearer [REDACTED]" --auth-token=[REDACTED] --api-key [REDACTED] --client-secret=[REDACTED] --password [REDACTED] https://example.test', // gitleaks:allow expected redacted output, no secret
   );
 
   const held = formatHeldCmd([{ pid: 10, name: 'bash', cmd: 'TOKEN=abc123 curl -H "Authorization: Bearer live_tok" --api-key=k999 http://127.0.0.1' }]);

@@ -289,11 +289,11 @@ mod tests {
     #[test]
     fn local_proof_matches_the_node_server() {
         // node -e 'createHmac("sha256","ab".repeat(32)).update("vs-local-proof\0"+nonce+"\x004180").digest("hex")'
-        let got = local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 4180);
+        let got = local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 4180); // gitleaks:allow fixed test nonce in #[cfg(test)], not key material
         assert_eq!(hex(&got), "7be4843278cb8168fb7fd0aba8a9152f7ec7aaf287275f4376ce6e5e47045ea4");
         // The port is part of the MAC: a relay from another port cannot reuse an answer.
-        assert_ne!(local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 4181), got);
-        assert_ne!(local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 418), got);
+        assert_ne!(local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 4181), got); // gitleaks:allow fixed test nonce in #[cfg(test)], not key material
+        assert_ne!(local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 418), got); // gitleaks:allow fixed test nonce in #[cfg(test)], not key material
     }
 
     #[test]
@@ -436,7 +436,7 @@ mod tests {
         assert!(matches!(dial_proven(&host, TOKEN).await, Err(ProofError::ProofFailed(_))));
 
         // Replay of a proof for an old nonce.
-        let stale = hex(&local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 4180));
+        let stale = hex(&local_proof(TOKEN, "0123456789abcdef0123456789abcdef", 4180)); // gitleaks:allow fixed test nonce in #[cfg(test)], not key material
         let (host, _) = listener(move |_, _| format!("{{\"proof\":\"{}\"}}", stale)).await;
         assert!(matches!(dial_proven(&host, TOKEN).await, Err(ProofError::ProofFailed(_))));
 

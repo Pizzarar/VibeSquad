@@ -229,7 +229,7 @@ describe("loopback /ws upgrade (none)", () => {
     new Promise((ok, fail) => {
       const s = connect(port, "127.0.0.1", () => {
         sockets.add(s);
-        let raw = `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n`;
+        let raw = `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n`; // gitleaks:allow RFC 6455 sample Sec-WebSocket-Key nonce
         for (const [k, v] of Object.entries(headers)) raw += `${k}: ${v}\r\n`;
         s.write(raw + "\r\n");
       });

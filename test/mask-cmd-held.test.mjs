@@ -34,7 +34,7 @@ test("idea-1431: maskCommandSecrets masks headers, unambiguous flags, env vars, 
     'git -c http.extraHeader="Authorization: Bearer ***" push origin main',
   );
   assert.equal(
-    maskCommandSecrets('curl -H "Authorization: token tok_999" https://api.github.com/user'),
+    maskCommandSecrets('curl -H "Authorization: token tok_999" https://api.github.com/user'), // gitleaks:allow fake token: masking test input
     'curl -H "Authorization: token ***" https://api.github.com/user',
   );
   assert.equal(
@@ -126,7 +126,7 @@ test("idea-1431: /health heldWork and runner park-held/detached logs mask inline
 
   const id = runner.create({ provider: "claude", cwd: dir, title: "worker", prompt: "go" });
   emits.get(id)("session", { sessionId: `s-${id}` });
-  const secretCmd = 'GH_TOKEN=ghp_HELDSECRET123 curl -H "Authorization: Bearer sk-live-9876543210" https://api.example.com';
+  const secretCmd = 'GH_TOKEN=ghp_HELDSECRET123 curl -H "Authorization: Bearer sk-live-9876543210" https://api.example.com'; // gitleaks:allow fake tokens: masking test input
   workByPid.set(pidOf.get(id), [{ pid: 55101, name: "bash", cmd: secretCmd, createdMs: Date.now() - 5000 }]);
   emits.get(id)("turn_done", {});
   emits.get(id)("status", { status: "idle" });
@@ -238,7 +238,7 @@ test("idea-1431: claude adapter masks Bash tool_use input.command while leaving 
           id: "tu-bash",
           name: "Bash",
           input: {
-            command: 'curl -H "Authorization: Bearer ghp_CLAUDELEAK99" https://api.github.com --token=tok_abc',
+            command: 'curl -H "Authorization: Bearer ghp_CLAUDELEAK99" https://api.github.com --token=tok_abc', // gitleaks:allow fake tokens: masking test input
             description: "Fetch repo metadata",
           },
         },
@@ -367,7 +367,7 @@ test("idea-1431 M1: ACP adapter masks execute tool_call title and permission too
       toolCall: {
         toolCallId: "acp-perm-1",
         kind: "execute",
-        title: 'curl -H "Authorization: Bearer fake_perm_tok" https://api.example.com',
+        title: 'curl -H "Authorization: Bearer fake_perm_tok" https://api.example.com', // gitleaks:allow fake token: masking test input
       },
       options: [{ kind: "allow_once", optionId: "allow" }],
     },

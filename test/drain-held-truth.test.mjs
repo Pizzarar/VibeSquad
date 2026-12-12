@@ -370,7 +370,7 @@ test('idea-1408 (M2): maskCommandSecrets masks URL userinfo and env-style secret
     'git push https://***@example.com/r.git',
   );
   assert.equal(
-    maskCommandSecrets('GH_TOKEN=ghp_ABCDEF123456 API_KEY=k999 MY_SECRET="s 1" DB_PASSWORD=hunter2 gh pr merge 3'),
+    maskCommandSecrets('GH_TOKEN=ghp_ABCDEF123456 API_KEY=k999 MY_SECRET="s 1" DB_PASSWORD=hunter2 gh pr merge 3'), // gitleaks:allow fake tokens: masking test input
     'GH_TOKEN=*** API_KEY=*** MY_SECRET=*** DB_PASSWORD=*** gh pr merge 3',
   );
   assert.equal(maskCommandSecrets('git push origin main'), 'git push origin main');
