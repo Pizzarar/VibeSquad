@@ -1446,13 +1446,18 @@ function limitBar(l: ProviderLimit, now: number): BoxBar {
   const used = Math.max(0, Math.min(100, l.usedPct));
   const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
   const eta = capEtaBeforeReset(l);
+  let etaText = "";
+  if (eta !== null) {
+    const relative = eta >= now && eta - now < 24 * 3600_000;
+    etaText = relative ? `hits cap ${relTime(eta, now)}` : `hits cap ~${capDay.format(eta)}`;
+  }
   return {
     key: `${l.provider}|${l.window}`, window: l.window, kind: "limit",
     leftPct: 100 - used, leftText: `${100 - Math.round(used)}% left`,
     resetText: Number.isFinite(reset) ? `resets ${relTime(reset, now).replace(/h 0m(?= |$)/, "h")}` : "reset unknown",
     resetTitle: Number.isFinite(reset) ? etDateTime(reset) || undefined : undefined,
     stale: boxLimitStale(l, now), capped: used >= 100,
-    etaText: eta !== null ? `hits cap ~${capDay.format(eta)}` : "",
+    etaText,
   };
 }
 /** Credit bar: balance vs the low-credit threshold, full at or above it. A balance has no reset; the text says when it was read. */

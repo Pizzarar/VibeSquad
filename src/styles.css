@@ -5936,6 +5936,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .phone-usage-body .usage-squad-pill { flex: none; }
 
 /* Usage Overview provider rows and the Providers table/detail. */
+.usage-limits { container-type: inline-size; }
 .usage-pbox {
   display: grid;
   grid-template-columns: minmax(200px, .8fr) minmax(0, 2.8fr) 142px;
@@ -5962,7 +5963,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-limits-caption { grid-column: 1 / -1; }
 .usage-pbar {
   display: grid;
-  grid-template-columns: minmax(48px, 7ch) minmax(0, 1fr) minmax(0, 30ch);
+  grid-template-columns: minmax(48px, 7ch) minmax(96px, 1fr) minmax(0, 30ch);
   align-items: baseline;
   gap: 8px;
   font-size: 12px;
@@ -5988,9 +5989,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-pbar-reading { grid-column: 3; grid-row: 1; min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
 .usage-pbar-value { font-weight: 700; font-variant-numeric: tabular-nums; }
 .usage-pbar-reset { display: block; color: var(--muted); }
-.usage-pbar-drain-reading { white-space: nowrap; }
 .usage-pbar-drain-reading .usage-pbar-reset { display: inline; }
-.usage-pbar-stale { white-space: normal; }
 .usage-pbar-cap-reason { grid-column: 2 / -1; grid-row: 2; margin-top: -4px; overflow-wrap: anywhere; }
 .usage-pbar-eta { color: var(--amber-t); }
 .usage-prov-subcap { color: var(--pink-t); font-weight: 600; }
@@ -6014,7 +6013,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .usage-pbox-spend-totals > span { white-space: nowrap; }
 .usage-pbox-spend .usage-prov-spark { width: min(100%, 142px); height: 28px; margin: 0; }
 .usage-prov-spark-bar[data-today] { background: var(--amber-t); }
-@media (max-width: 680px) {
+@container (max-width: 760px) {
   .usage-pbox { grid-template-columns: minmax(0, 1fr); padding: 10px 12px; }
   .usage-pbox-body:empty { display: none; }
   .usage-pbox-sub { grid-template-columns: minmax(0, 1fr); gap: 4px; padding-inline-start: 10px; }

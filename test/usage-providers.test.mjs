@@ -337,7 +337,7 @@ test("usa-92 e2e: Overview rows share status order, with fill and drain meters, 
     await assertMeter(agy.locator('.usage-pbox-body [data-window="weekly"]'), "fill", "red", 92, "92% used");
     const agy5h = agy.locator('.usage-pbox-body [data-window="5h"]');
     await assertMeter(agy5h, "drain", "red", 8, "8% left");
-    assert.match(await agy5h.innerText(), /8% left · resets in /);
+    assert.match(await agy5h.innerText(), /8% left\s·\sresets in /);
     const pool = agy.locator('[data-testid="usage-pbox-sub"]');
     await assertMeter(pool.locator('[data-window="5h"]'), "drain", "gray", 25, "25% left");
     assert.match(await pool.innerText(), /3rd-party pool \(Claude\/GPT\)/);
@@ -406,7 +406,7 @@ test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), 
     assert.equal(box.match(/exhausted/g)?.length, 1);
     assert.match(box, /no spend in 7d/);
     const agy = page.locator('[data-provider="antigravity-cli"]');
-    assert.match(await agy.locator('.usage-pbox-body [data-window="5h"]').innerText(), /hits cap ~/);
+    assert.match(await agy.locator('.usage-pbox-body [data-window="5h"]').innerText(), /hits cap in 1h/);
     assert.equal(await agy.locator('[data-testid="usage-overview-spark"] [data-today]').count(), 1);
     assert.match(await agy.locator(".usage-pbox-spend").innerText(), /peak \$/);
     const cap = page.locator('[data-sub="cap|qwen"]');
@@ -595,34 +595,115 @@ test("usa-89 f1 e2e: the sub-account rule, label spacing and toned value contras
   }
 });
 
-test("usa-92 shots: provider rows at 1920x1080 and 390px (USA92_SHOTS=<existing dir>)", async (t) => {
+test("usa-92 e2e: Boring with its sidebar keeps bars visible and readings intact at 1920×1080 and 1024×768", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const now = NOW87();
+  const { context, page, errs } = await newPage({ scheme: "light", mutate: (data) => {
+    opencode88(data);
+    const [ , weekly ] = data.providers.find((p) => p.id === "antigravity-cli").limits;
+    weekly.resetsAt = new Date(now - 54 * 60_000).toISOString();
+    weekly.checkedAt = new Date(now - 6 * 3600_000).toISOString();
+  } });
+  try {
+    await page.clock.setFixedTime(now);
+    for (const viewport of [{ width: 1920, height: 1080 }, { width: 1024, height: 768 }]) {
+      await page.setViewportSize(viewport);
+      await openDesktopUsage(page);
+      await page.locator(".boring-sidebar").waitFor({ state: "visible" });
+      const section = page.getByTestId("usage-limits");
+      await section.getByTestId("usage-provider-box").last().waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      const readings = await section.locator(".usage-pbar-reading").evaluateAll((elements) => elements.map((reading) => {
+        const box = reading.closest(".usage-pbox");
+        const spend = box.querySelector(".usage-pbox-spend").getBoundingClientRect();
+        const boxRight = box.getBoundingClientRect().right;
+        const bar = reading.parentElement.querySelector(".usage-bar");
+        const walker = document.createTreeWalker(reading, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        const lines = new Map();
+        let overlapsSpend = false;
+        let spillsPastBox = false;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          for (let i = 0; i < node.length; i++) {
+            range.setStart(node, i);
+            range.setEnd(node, i + 1);
+            const rect = range.getBoundingClientRect();
+            if (!rect.width) continue;
+            // Align the value and the smaller reset text by their shared baseline.
+            const y = [...lines.keys()].find((bottom) => Math.abs(bottom - rect.bottom) <= 2) ?? rect.bottom;
+            lines.set(y, (lines.get(y) ?? "") + node.data[i]);
+            overlapsSpend ||= rect.right > spend.left && rect.top < spend.bottom && rect.bottom > spend.top;
+            spillsPastBox ||= rect.right > boxRight;
+          }
+        }
+        return {
+          width: bar?.getBoundingClientRect().width,
+          overlapsSpend, spillsPastBox,
+          resets: reading.textContent.match(/resets in \d+[hdm](?: \d+m)?/g) ?? [],
+          lines: [...lines.values()].map((line) => line.trim()),
+        };
+      }));
+      const bars = readings.flatMap(({ width }) => width === undefined ? [] : [width]);
+      const size = `${viewport.width}×${viewport.height}`;
+      assert.ok(bars.length > 5);
+      assert.ok(Math.min(...bars) >= 96, `${size} bar widths: ${bars.join(", ")}`);
+      assert.ok(readings.every((r) => !r.overlapsSpend && !r.spillsPastBox), `${size}: ${JSON.stringify(readings)}`);
+      const lines = readings.flatMap((r) => r.lines);
+      assert.ok(readings.some((r) => r.resets.includes("resets in 3h")));
+      for (const reading of readings) {
+        for (const reset of reading.resets) {
+          assert.ok(reading.lines.some((line) => line.includes(reset)), `${size}: ${reading.lines.join(" / ")}`);
+        }
+      }
+      assert.ok(lines.includes("resets 54m ago\u00a0(stale)"), `${size}: ${lines.join(" / ")}`);
+      assert.ok(lines.every((line) => !/^·|·$/.test(line)), `${size}: ${lines.join(" / ")}`);
+    }
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+test("usa-92 shots: provider rows at 1920x1080, 1024x768, and 390px (USA92_SHOTS=<existing dir>)", async (t) => {
   if (unavailable) return t.skip(unavailable);
   const dir = process.env.USA92_SHOTS;
   if (!dir) return t.skip("set USA92_SHOTS to an existing directory to write screenshots");
-  for (const [vibe, scheme] of [["boring", "dark"], ["fun", "light"]]) for (const phone of [false, true]) {
+  for (const [vibe, scheme, width] of [
+    ["boring", "dark", 1920], ["boring", "dark", 390],
+    ["fun", "light", 1920], ["fun", "light", 390],
+    ["boring", "light", 1024],
+  ]) {
+    const phone = width === 390;
     const { context, page } = await newPage({ phone, scheme, mutate: (data) => {
       allProviders87(data);
       const [fiveHour, , poolFiveHour] = data.providers.find((p) => p.id === "antigravity-cli").limits;
       poolFiveHour.usedPct = 100;
-      fiveHour.etaToCap = new Date(NOW87() + 4 * 3600_000).toISOString();
+      fiveHour.etaToCap = new Date(NOW87() + 3600_000).toISOString();
       data.providers.find((p) => p.id === "opencode").subCaps = [
         { id: "qwen", sub: "qwen", reason: "plan cap" },
         { id: "opencode-llama", sub: "llama", reason: "daily request cap reached" },
       ];
     } });
     try {
-      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" }); else await openDesktopUsage(page);
+      await context.addInitScript(({ vibe, scheme }) => {
+        localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": vibe, "app.theme": scheme }));
+      }, { vibe, scheme });
+      if (width === 1024) await page.setViewportSize({ width, height: 768 });
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+      else if (vibe === "fun") {
+        await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+        await page.locator("nav, header").getByText("Squads", { exact: true }).first().click();
+      } else await openDesktopUsage(page);
       const section = page.getByTestId("usage-limits");
       await section.getByTestId("usage-provider-box").last().waitFor();
-      await page.evaluate((v) => { if (v === "boring") document.documentElement.setAttribute("data-vibe", "boring"); else document.documentElement.removeAttribute("data-vibe"); }, vibe);
       await page.evaluate(() => document.fonts.ready);
-      const name = `${vibe}-${scheme}-${phone ? "390" : "1080"}.png`;
+      const name = `${vibe}-${scheme}-${width === 1920 ? "1080" : width}.png`;
       const ids = await section.getByTestId("usage-provider-box").evaluateAll((rows) => rows.map((row) => row.dataset.provider));
       for (const id of ["claude", "codex", "antigravity-cli", "opencode"]) assert.ok(ids.includes(id), `${id} is visible in ${name}`);
-      if (phone) {
-        // Keep the 390px layout while allowing the entire scrollable section into the capture.
+      if (width !== 1920) {
+        // Keep the requested width while fitting all provider rows inside the scroll pane.
         const bounds = await section.boundingBox();
-        await page.setViewportSize({ width: 390, height: Math.max(844, Math.ceil(bounds.y + bounds.height + 24)) });
+        const height = Math.max(page.viewportSize().height, Math.ceil(bounds.y + bounds.height + 24));
+        await page.setViewportSize({ width, height });
       }
       await section.screenshot({ path: path.join(dir, name), animations: "disabled" });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} no sideways scroll`);

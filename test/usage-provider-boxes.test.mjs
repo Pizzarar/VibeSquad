@@ -25,8 +25,18 @@ test("usa-87: ETA-to-cap before the reset is near cap even at 66% used; an ETA a
   const late = row("d", { limits: [lim("d", "weekly", 66, { etaToCap: iso(NOW + 9 * 3600_000) })] });
   assert.equal(boxStatus(early, NOW), "near cap");
   assert.equal(boxStatus(late, NOW), "ok");
-  assert.match(providerBoxes([early], NOW)[0].bars[0].etaText, /^hits cap ~/);
+  assert.equal(providerBoxes([early], NOW)[0].bars[0].etaText, "hits cap in 1h 0m");
   assert.equal(providerBoxes([late], NOW)[0].bars[0].etaText, "");
+});
+
+test("usa-92: imminent cap ETAs are relative and a cap 24h away uses the weekday", () => {
+  const hour = 3600_000;
+  const limits = [
+    lim("g", "5h", 92, { etaToCap: iso(NOW + hour + 36 * 60_000) }),
+    lim("g", "weekly", 92, { etaToCap: iso(NOW + 24 * hour), resetsAt: iso(NOW + 48 * hour) }),
+  ];
+  const [box] = providerBoxes([row("g", { limits })], NOW);
+  assert.deepEqual(box.bars.map((bar) => bar.etaText), ["hits cap in 1h 36m", "hits cap ~Sun"]);
 });
 
 test("usa-87: status order is capped > near cap > stale > ok, then off / not installed last", () => {

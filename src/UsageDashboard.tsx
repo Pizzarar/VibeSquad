@@ -204,9 +204,9 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
 const creditText = (bar: BoxBar): string => (bar.capped ? `${bar.leftText} · ${bar.resetText}` : bar.leftText);
 const subCapText = (s: BoxSub): string => `${s.label} · capped: ${s.capReason}`;
 
-/** Keep reset times and credit notices intact when the reading wraps. */
+/** Keep reset times, ETA phrases and credit notices intact when the reading wraps. */
 function NoBreak({ text }: { text: string }) {
-  return <>{text.split(/(resets (?:in )?\d+[mhd](?: \d+m)?(?: ago)?|(?:balance \S+|capped) · alerts paused)/).map((p, i) => (i % 2 ? <span key={i} style={{ whiteSpace: "nowrap" }}>{p}</span> : p))}</>;
+  return <>{text.split(/((?:(?:resets (?:in )?\d+[mhd](?: \d+m)?(?: ago)?|reset unknown)(?:\u00a0\(stale\))?|hits cap (?:in \d+[mh](?: \d+m)?|~\w+)|(?:balance \S+|capped) · alerts paused))/).map((p, i) => (i % 2 ? <span key={i} style={{ whiteSpace: "nowrap" }}>{p}</span> : p))}</>;
 }
 
 function SpendSparkline({ spark, testId }: { spark: NonNullable<ReturnType<typeof spendSparkline>>; testId: string }) {
@@ -240,13 +240,12 @@ function BoxBarRow({ bar, account }: { bar: BoxBar; account?: string }) {
           <span className="usage-pbar-value" data-testid="usage-pbar-value">{value}</span>
           {bar.kind !== "cap" && (resetText || bar.stale) && (
             <span className="usage-pbar-reset small" title={bar.resetTitle}>
-              {drainReading && <span aria-hidden="true"> · </span>}
-              <NoBreak text={resetText} />
-              {bar.stale && <span className="usage-pbar-stale">{resetText && " "}stale</span>}
+              {drainReading && <span aria-hidden="true">{"\u00a0·\u00a0"}</span>}
+              <NoBreak text={bar.stale ? (resetText ? `${resetText}\u00a0(stale)` : "(stale)") : resetText} />
             </span>
           )}
         </div>
-        {bar.etaText && <div className="usage-pbar-eta small">{bar.etaText}</div>}
+        {bar.etaText && <div className="usage-pbar-eta small"><NoBreak text={bar.etaText} /></div>}
       </div>
       {bar.kind === "cap" && <div className="usage-pbar-cap-reason usage-pbox-sub-cap small" data-testid="usage-pbox-sub-cap">{resetText}</div>}
     </li>
