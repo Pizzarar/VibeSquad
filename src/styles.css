@@ -5937,6 +5937,74 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .phone-usage-body .usage-squad-filter { scrollbar-width: none; flex-wrap: nowrap; overflow-x: auto; max-width: 100%; padding-bottom: var(--sp-1, 4px); }
 .phone-usage-body .usage-squad-pill { flex: none; }
 
+/* usa-83: provider overview (Providers table + detail); usa-87: Overview is one box per provider. Tables scroll inside their own box. */
+/* usa-88: the box owns the three bar columns (subgrid below), so every bar in a box, sub-accounts included, is one length */
+.usage-pbox { display: grid; grid-template-columns: 4.2em minmax(40px, 1fr) fit-content(14ch); align-content: start; gap: var(--sp-2, 8px) var(--sp-2, 8px); min-width: 0; padding: var(--sp-3, 12px); background: var(--navy); border: 1px solid var(--line); border-radius: 10px; --usage-c: var(--emerald); }
+.usage-pbox > * { grid-column: 1 / -1; min-width: 0; }
+.usage-pbox.is-capped { border-color: var(--hot-pink); }
+.usage-pbox.is-near-cap { border-color: var(--amber); }
+.usage-pbox.is-off, .usage-pbox.is-not-installed { border-style: dashed; opacity: 0.6; }
+.usage-pbox-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2, 8px); min-width: 0; }
+.usage-pbox-name { flex: 1 1 auto; min-width: 0; min-height: 28px; padding: 0; font: inherit; font-weight: 700; text-align: left; color: var(--text); background: none; border: 0; cursor: pointer; overflow-wrap: anywhere; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.usage-pbox-name:hover, .usage-pbox-name:focus-visible { color: var(--cyan-t); text-decoration-color: currentColor; }
+.usage-pbox-why, .usage-pbox-none { line-height: 1.3; }
+/* usa-88: the rows of one box share three columns (subgrid), so every bar in the list is the same length; the value column grows to its widest text (up to 14ch, then wraps) instead of a fixed 9ch */
+.usage-pbars { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; gap: var(--sp-1, 4px) var(--sp-2, 8px); }
+.usage-limits-caption { grid-column: 1 / -1; }
+.usage-pbar { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; row-gap: 2px; font-size: 12px; --usage-c: var(--emerald); }
+.usage-pbar.usage-warn { --usage-c: var(--amber); }
+.usage-pbar.usage-hot { --usage-c: var(--hot-pink); }
+.usage-pbar-win { color: var(--cyan-t); font-family: var(--arcade); font-size: 10px; text-transform: uppercase; }
+.usage-pbar-left { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; min-width: 9ch; overflow-wrap: anywhere; color: var(--mint-t); }
+.usage-pbar.usage-warn .usage-pbar-left { color: var(--amber-t); }
+.usage-pbar.usage-hot .usage-pbar-left { color: var(--pink-t); }
+/* usa-87 f1: the fill carries the status too (amber near cap, pink capped); stale stays teal so it never reads as healthy or alarmed */
+.usage-pbar.usage-warn .usage-bar-fill { background-image: var(--u3-meter-amber); }
+.usage-pbar.usage-hot .usage-bar-fill { background-image: var(--u3-meter-pink); }
+.usage-pbar.is-stale .usage-bar-fill { background-image: var(--u3-meter-teal); }
+/* usa-88: the light-theme amber sprite is as bright as the lilac track (1.01:1): paint flat, darker fills instead (amber 3.2:1, pink 3.3:1 against the track) */
+:root[data-theme="light"] .usage-pbar.usage-warn .usage-bar-fill { background-image: none; background-color: #9a5a00; }
+:root[data-theme="light"] .usage-pbar.usage-hot .usage-bar-fill { background-image: none; background-color: var(--pink-fill); }
+.usage-prov-subcap { color: var(--pink-t); font-weight: 600; }
+.usage-pbar-reset, .usage-pbar-eta { grid-column: 2 / -1; line-height: 1.25; }
+.usage-pbar-eta { color: var(--amber-t); }
+.usage-pbar.is-stale .usage-pbar-left { color: var(--muted); }
+.usage-pbox-sub { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; gap: var(--sp-1, 4px) var(--sp-2, 8px); }
+.usage-pbox-sub > * { grid-column: 1 / -1; }
+.usage-pbox-sub-name { margin-left: var(--sp-3, 12px); padding-left: var(--sp-2, 8px); border-left: 2px solid var(--line); }
+.usage-pbox-sub-name { font-weight: 600; color: var(--muted); }
+.usage-pbox-sub-cap { color: var(--pink-t); font-weight: 600; }
+.usage-pbox-foot { display: flex; flex-wrap: wrap; gap: 2px var(--sp-3, 12px); align-self: end; padding-top: var(--sp-1, 4px); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.usage-prov-status { display: inline-block; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.usage-prov-status.is-ok { color: var(--cyan-t); border-color: var(--cyan-t); }
+.usage-prov-status.is-capped { color: var(--pink-t); border-color: currentColor; }
+.usage-prov-status.is-stale, .usage-prov-status.is-near-cap { color: var(--amber-t); border-color: currentColor; }
+.usage-prov-status.is-off, .usage-prov-status.is-not-installed, .usage-prov-status.is-no-data { color: var(--muted); }
+.usage-prov-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-prov-pick { font: inherit; color: var(--cyan-t); background: none; border: 0; padding: var(--sp-1, 4px) 0; min-height: 28px; cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
+.usage-prov-pick[aria-pressed="true"] { font-weight: 700; }
+.usage-prov-tr.is-selected td { background: var(--well); }
+.usage-prov-detail { display: flex; flex-direction: column; gap: var(--sp-2, 8px); border: 1px solid var(--cyan-t); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); min-width: 0; }
+.usage-prov-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2, 8px); }
+.usage-prov-detail-head h3 { margin: 0; font-size: 14px; }
+.usage-prov-close { margin-left: auto; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); min-height: 28px; padding: 0 var(--sp-3, 12px); cursor: pointer; }
+.usage-prov-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--sp-3, 12px); }
+.usage-prov-tr { cursor: pointer; }
+.usage-prov-tr:hover td { background: var(--well); }
+.usage-prov-spark { display: inline-flex; align-items: flex-end; gap: 2px; height: 22px; width: 70px; margin-left: var(--sp-2, 8px); vertical-align: middle; border-bottom: 1px solid var(--line); }
+.usage-prov-spark-bar { flex: 1; min-height: 0; background: var(--cyan-t); }
+@media (min-width: 1200px) { .usage-prov-detail-grid { grid-template-columns: minmax(260px, 1fr) 2fr; } }
+.usage-prov-limits { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
+.usage-prov-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-1, 4px) var(--sp-3, 12px); margin: 0; }
+.usage-prov-facts dt { color: var(--muted); }
+.usage-prov-facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .usage-prov-pick, .usage-prov-close, .usage-pbox-name { min-height: 44px; }
+  .usage-pbox { grid-template-columns: 3.8em minmax(30px, 1fr) fit-content(14ch); }
+  .usage-prov-table .usage-prov-opt { display: none; }
+}
+
+
 /* U3e: chat text scrolling under the bar fades out over its first 4 kit px instead of being cut mid-glyph */
 
 /* ======================================================================
@@ -6649,63 +6717,6 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-panel-head { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .squads-dashboard.is-stale .usage-panel { opacity: 0.55; }
 @media (max-width: 600px) { .usage-tab { min-height: 44px; } }
-
-/* usa-83: provider overview (Providers table + detail); usa-87: Overview is one box per provider. Tables scroll inside their own box. */
-.usage-pbox { display: flex; flex-direction: column; gap: var(--sp-2, 8px); min-width: 0; padding: var(--sp-3, 12px); background: var(--navy); border: 1px solid var(--line); border-radius: 10px; --usage-c: var(--emerald); }
-.usage-pbox.is-capped { border-color: var(--hot-pink); }
-.usage-pbox.is-near-cap { border-color: var(--amber); }
-.usage-pbox.is-off, .usage-pbox.is-not-installed { border-style: dashed; opacity: 0.6; }
-.usage-pbox-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2, 8px); min-width: 0; }
-.usage-pbox-name { flex: 1 1 auto; min-width: 0; min-height: 28px; padding: 0; font: inherit; font-weight: 700; text-align: left; color: var(--text); background: none; border: 0; cursor: pointer; overflow-wrap: anywhere; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
-.usage-pbox-name:hover, .usage-pbox-name:focus-visible { color: var(--cyan-t); text-decoration-color: currentColor; }
-.usage-pbox-why, .usage-pbox-none { line-height: 1.3; }
-.usage-pbars { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
-.usage-pbar { display: grid; grid-template-columns: 4.2em minmax(40px, 1fr) 9ch; align-items: center; gap: 2px var(--sp-2, 8px); font-size: 12px; --usage-c: var(--emerald); }
-.usage-pbar.usage-warn { --usage-c: var(--amber); }
-.usage-pbar.usage-hot { --usage-c: var(--hot-pink); }
-.usage-pbar-win { color: var(--cyan-t); font-family: var(--arcade); font-size: 10px; text-transform: uppercase; }
-.usage-pbar-left { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--mint-t); }
-.usage-pbar.usage-warn .usage-pbar-left { color: var(--amber-t); }
-.usage-pbar.usage-hot .usage-pbar-left { color: var(--pink-t); }
-/* usa-87 f1: the fill carries the status too (amber near cap, pink capped); stale stays teal so it never reads as healthy or alarmed */
-.usage-pbar.usage-warn .usage-bar-fill { background-image: var(--u3-meter-amber); }
-.usage-pbar.usage-hot .usage-bar-fill { background-image: var(--u3-meter-pink); }
-.usage-pbar.is-stale .usage-bar-fill { background-image: var(--u3-meter-teal); }
-.usage-pbar-reset, .usage-pbar-eta { grid-column: 2 / -1; line-height: 1.25; }
-.usage-pbar-eta { color: var(--amber-t); }
-.usage-pbar.is-stale .usage-pbar-left { color: var(--muted); }
-.usage-pbox-sub { margin-left: var(--sp-3, 12px); padding-left: var(--sp-2, 8px); border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
-.usage-pbox-sub-name { font-weight: 600; color: var(--muted); }
-.usage-pbox-sub-cap { color: var(--pink-t); font-weight: 600; }
-.usage-pbox-foot { display: flex; flex-wrap: wrap; gap: 2px var(--sp-3, 12px); margin-top: auto; padding-top: var(--sp-1, 4px); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
-.usage-prov-status { display: inline-block; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
-.usage-prov-status.is-ok { color: var(--cyan-t); border-color: var(--cyan-t); }
-.usage-prov-status.is-capped { color: var(--pink-t); border-color: currentColor; }
-.usage-prov-status.is-stale, .usage-prov-status.is-near-cap { color: var(--amber-t); border-color: currentColor; }
-.usage-prov-status.is-off, .usage-prov-status.is-not-installed, .usage-prov-status.is-no-data { color: var(--muted); }
-.usage-prov-table .num { text-align: right; font-variant-numeric: tabular-nums; }
-.usage-prov-pick { font: inherit; color: var(--cyan-t); background: none; border: 0; padding: var(--sp-1, 4px) 0; min-height: 28px; cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
-.usage-prov-pick[aria-pressed="true"] { font-weight: 700; }
-.usage-prov-tr.is-selected td { background: var(--well); }
-.usage-prov-detail { display: flex; flex-direction: column; gap: var(--sp-2, 8px); border: 1px solid var(--cyan-t); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); min-width: 0; }
-.usage-prov-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2, 8px); }
-.usage-prov-detail-head h3 { margin: 0; font-size: 14px; }
-.usage-prov-close { margin-left: auto; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); min-height: 28px; padding: 0 var(--sp-3, 12px); cursor: pointer; }
-.usage-prov-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--sp-3, 12px); }
-.usage-prov-tr { cursor: pointer; }
-.usage-prov-tr:hover td { background: var(--well); }
-.usage-prov-spark { display: inline-flex; align-items: flex-end; gap: 2px; height: 22px; width: 70px; margin-left: var(--sp-2, 8px); vertical-align: middle; border-bottom: 1px solid var(--line); }
-.usage-prov-spark-bar { flex: 1; min-height: 0; background: var(--cyan-t); }
-@media (min-width: 1200px) { .usage-prov-detail-grid { grid-template-columns: minmax(260px, 1fr) 2fr; } }
-.usage-prov-limits { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
-.usage-prov-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-1, 4px) var(--sp-3, 12px); margin: 0; }
-.usage-prov-facts dt { color: var(--muted); }
-.usage-prov-facts dd { margin: 0; overflow-wrap: anywhere; }
-@media (max-width: 600px) {
-  .usage-prov-pick, .usage-prov-close, .usage-pbox-name { min-height: 44px; }
-  .usage-pbar { grid-template-columns: 3.8em minmax(30px, 1fr) 9ch; }
-  .usage-prov-table .usage-prov-opt { display: none; }
-}
 
 .usage-prov-spark-cap { margin-left: var(--sp-2, 8px); white-space: nowrap; }
 .usage-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

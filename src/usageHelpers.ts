@@ -251,15 +251,6 @@ export function etaText(l: LimitRow): string {
 
 // ---- usa-45: limit sample age (last *check*, not last *change*)
 
-/** A limit sample is "stale" when the last check is more than this long ago. */
-export const LIMIT_STALE_MS = 2 * 3600_000;
-
-/** True when the last check is older than LIMIT_STALE_MS. Missing checkedAt is never stale (no signal to judge). */
-export function limitIsStale(checkedAt: string | null | undefined, now: number): boolean {
-  const t = checkedAt ? Date.parse(checkedAt) : NaN;
-  return Number.isFinite(t) && now - t > LIMIT_STALE_MS;
-}
-
 /** "sampled Xh ago" line from the last check time; "" when unknown. */
 export function limitSampledText(checkedAt: string | null | undefined, now: number): string {
   const t = checkedAt ? Date.parse(checkedAt) : NaN;

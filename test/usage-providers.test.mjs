@@ -356,15 +356,88 @@ test("usa-87 e2e: Overview is one box per provider, worst first, nested sub-acco
   } finally { await context.close(); }
 });
 
-test("usa-87 f1 e2e: with a Squad filter the spend line carries a visible Squad tag so $0 does not look like a bug", async (t) => {
+test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, not in every box", async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: (d) => { d.squad = "vibesquad"; d.squads = ["vibesquad"]; allProviders87(d); } });
   try {
     await context.addInitScript(`try{ localStorage.setItem("vs.usage.squad","vibesquad"); }catch{}`);
     await openDesktopUsage(page);
     await page.waitForSelector('[data-testid="usage-provider-box"]');
-    const txt = await page.locator('[data-testid="usage-provider-box"][data-provider="codex"] [data-testid="usage-provider-spend"]').innerText();
-    assert.match(txt, /today \$[\d.]+ · squad Vibesquad/);
+    assert.equal(await page.locator('[data-testid="usage-limits-squad"]').count(), 1);
+    assert.match(await page.locator('[data-testid="usage-limits-squad"]').innerText(), /spend: squad Vibesquad/);
+    assert.doesNotMatch(await page.locator('[data-testid="usage-provider-spend"]').first().innerText(), /squad/);
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+/** usa-88: OpenCode with a capped DeepSeek credit, Qwen / Llama sub-caps, and a failed + a positive credit check in other boxes. */
+function opencode88(d) {
+  allProviders87(d);
+  const oc = d.providers.find((p) => p.id === "opencode");
+  oc.statusDetail = "cli cap · DeepSeek credit \u2212$0.06";
+  oc.subCaps = [{ id: "qwen", sub: "qwen", reason: "plan cap" }, { id: "opencode-llama", sub: "llama", reason: "daily request cap reached" }];
+  const codex = d.providers.find((p) => p.id === "codex");
+  codex.credits = [{ provider: "kimi", balance: 12.34, currency: "USD", checkedAt: new Date(NOW87() - 60_000).toISOString(), status: "ok" }, { provider: "mistral", balance: null, currency: "USD", checkedAt: new Date(NOW87() - 60_000).toISOString(), status: "error" }];
+}
+
+test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), the row shows the sub-caps, no 'cli cap' anywhere", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: opencode88 });
+  try {
+    await openDesktopUsage(page);
+    await page.waitForSelector('[data-testid="usage-provider-box"]');
+    const box = await page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]').innerText();
+    assert.match(box, /DeepSeek credit exhausted/);
+    assert.match(box, /Qwen · capped: plan cap/);
+    await page.locator('[data-testid="usage-tab-providers"]').click();
+    const row = await page.locator('[data-testid="usage-provider-row"][data-provider="opencode"]').innerText();
+    assert.match(row, /DeepSeek credit exhausted/);
+    assert.match(row, /Qwen · capped: plan cap/);
+    assert.match(row, /Llama · capped: daily request cap reached/);
+    await page.locator('[data-testid="usage-provider-row"][data-provider="opencode"] .usage-prov-pick').click();
+    const det = await page.locator('[data-testid="usage-provider-detail"]').innerText();
+    assert.match(det, /DeepSeek credit exhausted/);
+    assert.match(det, /exhausted · balance -\$0\.06 · alerts paused/);
+    assert.match(det, /Qwen · capped: plan cap/);
+    assert.match(det, /Llama · capped: daily request cap reached/);
+    for (const txt of [box, row, det]) assert.doesNotMatch(txt, /cli cap|\u2212/);
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+test("usa-88 e2e: long credit text ('$12.34 left', 'balance check failed') stays inside its box and bars in one box share one length", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const phone of [false, true]) {
+    const { context, page, errs } = await newPage({ phone, mutate: opencode88 });
+    try {
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" }); else await openDesktopUsage(page);
+      await page.waitForSelector('[data-testid="usage-provider-box"][data-provider="codex"]');
+      const m = await page.locator('[data-testid="usage-provider-box"][data-provider="codex"]').evaluate((box) => {
+        const bx = box.getBoundingClientRect();
+        const rows = [...box.querySelectorAll('[data-testid="usage-pbar"]')];
+        return { texts: rows.map((r) => r.innerText), spill: rows.flatMap((r) => [...r.children].map((c) => c.getBoundingClientRect().right - bx.right)).filter((x) => x > 0.5), widths: rows.map((r) => Math.round(r.querySelector(".usage-bar").getBoundingClientRect().width)) };
+      });
+      assert.ok(m.texts.some((x) => /\$12\.34 left/.test(x)) && m.texts.some((x) => /balance check failed/.test(x)), `both texts shown (${phone ? "phone" : "desktop"}): ${JSON.stringify(m.texts)}`);
+      assert.deepEqual(m.spill, [], "nothing spills past the box");
+      assert.equal(new Set(m.widths).size, 1, `bars in one list share one length: ${m.widths}`);
+      assert.deepEqual(errs, []);
+    } finally { await context.close(); }
+  }
+});
+
+test("usa-88 e2e: a light-theme amber / pink bar fill is a flat colour at least 3:1 against its track, with a 2px floor", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ scheme: "light", mutate: allProviders87 });
+  try {
+    await openDesktopUsage(page);
+    await page.waitForSelector('[data-testid="usage-provider-box"]');
+    const r = await page.evaluate(() => {
+      const lum = (c) => { const [R, G, B] = c.match(/[\d.]+/g).slice(0, 3).map(Number).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * R + 0.7152 * G + 0.0722 * B; };
+      const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+      const mk = (cls) => { const li = document.createElement("li"); li.className = `usage-pbar ${cls}`; li.innerHTML = '<div class="usage-bar usage-bar-thin"><div class="usage-bar-fill" style="width:1%;min-width:2px"></div></div>'; document.querySelector(".usage-pbars").appendChild(li); const f = li.querySelector(".usage-bar-fill"), tr = li.querySelector(".usage-bar"); const cs = getComputedStyle(f); const out = { img: cs.backgroundImage, ratio: ratio(cs.backgroundColor, getComputedStyle(tr).backgroundColor), w: f.getBoundingClientRect().width }; li.remove(); return out; };
+      return { warn: mk("usage-warn"), hot: mk("usage-hot") };
+    });
+    for (const k of ["warn", "hot"]) { assert.equal(r[k].img, "none", `${k}: no sprite in light`); assert.ok(r[k].ratio >= 3, `${k} contrast ${r[k].ratio}`); assert.ok(r[k].w >= 2, `${k} width ${r[k].w}`); }
     assert.deepEqual(errs, []);
   } finally { await context.close(); }
 });

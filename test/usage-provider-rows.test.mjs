@@ -218,3 +218,15 @@ test('usa-87 f1: an opencode-qwen / opencode-llama pool cap is listed as the ope
     assert.deepEqual(none.subCaps, [], 'no cap, no sub-line data');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('usa-88: a plain `vs cap add qwen` / llama key (stored as typed) lands in the opencode row\'s subCaps, once, without capping the row', () => {
+  const home = makeHome();
+  try {
+    writeFileSync(join(home, 'capped-providers.json'), JSON.stringify({ capped: { qwen: { reason: 'plan cap', updatedAt: '2026-12-12T09:00:00Z' }, llama: 'rate limit', 'opencode-llama': { reason: 'rate limit', updatedAt: '2026-12-12T09:00:00Z' } } }));
+    const rows = providerOverviewTestHooks.buildProviderOverview({ agents: [], rows: [], providerFamilies: new Map(), merged: [], readyTime: null, limits: [], credits: [], home, now: NOW, probed: new Map() });
+    const oc = rows.find((p) => p.id === 'opencode');
+    assert.equal(oc.status, 'ok');
+    assert.deepEqual(oc.subCaps.map((c) => [c.sub, c.reason]).sort(), [['llama', 'rate limit'], ['qwen', 'plan cap']], 'qwen and llama once each, even with both spellings of llama');
+    assert.ok(rows.filter((p) => p.id !== 'opencode').every((p) => p.subCaps.length === 0));
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
