@@ -1,11 +1,13 @@
 # Model scorecard (block S2 of docs/PLAN_MODEL_ROUTING_STUDY_1212.md), 12-12
 
 Scope: per model x role, from VS history: runs, first-try review PASS (writers), rework, review findings per run (c/M/m),
-reviewer misses, $/run, peak context, cap hits. Sources are the runner agent records (23,531 runs on disk), the team logs
-(3,486 verdict lines, 11-01 to 12-12) and the perfection EXP docs. Any cell with fewer than 5 runs is marked **thin**.
+reviewer misses, $/run, peak context, cap hits. Sources are the runner agent records (23,542 runs on disk), the team logs
+(3,488 verdict lines, 11-01 to 12-12) and the perfection EXP docs. Any cell with fewer than 5 runs is marked **thin**.
 
 Re-run: `python3 -I docs/lanes/model-agnostic-ops/scripts/model_scorecard.py` (read-only, about 6 s). The script
-docstring has the definitions. The generated tables are in the Appendix below, unedited.
+docstring has the definitions. The generated tables are in the Appendix below, unedited. Snapshot: one run at
+12-12 03:47 UTC (10:47 PM ET 12-11). The headline numbers below come from that same run. The logs are live, so a re-run
+will drift by a few runs.
 
 ## Headline (routing-relevant rows)
 
@@ -19,10 +21,10 @@ VibeSquad repo.
 | Gemini 4 Carbon (agy) | Implement | 132 | L 90% (42); E .79 n29 (EXP13), .69 n48 (SUBS) | 0/29, 2/48 | .00/.40/1.81 | 2.35 | largest diffs (median 397 LOC) |
 | Gemini 3.8 Flash (agy) | Implement | 371 | L 92% (242, 227 of them game repos); E .74 n42 (SUBS) | 2/42 | .03/.15/.74 | 0.90 | small units on game repos |
 | Gemini 4 Argon (agy) | Implement | 24 | E .50 server n10, .78 ui n9* (EXP10) | 10% | - | 0.51 | retired arm |
-| Gemini 4 Neon (agy) | Review | 1,782 / 1,726 verdicts | PASS rate 75% | 1.4% n141 (EXP12) | .16/.46/1.22 per verdict | 0.58 | PASS later overturned 269/1295 (21%), same tip 12 (0.9%) |
-| Gemini 4 Argon (agy) | Review | 810 / 230 | 80% | - | .17/.28/.56 | 0.42 | overturned 49/185, same tip 3 |
-| Gemini 3.8 Flash (agy) | Review (mechanical) | 145 / 110 | 92% | - | .07/.05/.21 | 0.11 | overturned 31/102, same tip 0 |
-| Gemini 3.8 Flash (agy) | Pre-check | 89 | no verdict line (1 parsed) | - | - | 0.29 | quality not measurable from logs |
+| Gemini 4 Neon (agy) | Review | 1,782 / 1,726 verdicts | PASS rate 75% | 1.4% n141 (EXP12) | .16/.46/1.22 per verdict | 0.58 | PASS later overturned 54/1295 (4.2%), same tip 4 (0.3%) |
+| Gemini 4 Argon (agy) | Review | 810 / 230 | 80% | - | .17/.28/.56 | 0.42 | overturned 19/185 (10.3%), same tip 2 |
+| Gemini 3.8 Flash (agy) | Review (mechanical) | 145 / 110 | 92% | - | .07/.05/.21 | 0.11 | overturned 6/102 (5.9%), same tip 0 |
+| Gemini 3.8 Flash (agy) | Pre-check (+ Scout) | 89 (+24) | no verdict line (1 parsed) | - | - | 0.29 | quality not measurable from logs; the ~1,075 routes in EXP12 are mostly digests (caveat 6) |
 | Gemini 4 Neon (agy) | UX Review | 5 **thin** / 3 verdicts | 33% | - | 0/1/2.3 | 1.15 | |
 | Gemini 4 Argon / Neon (agy) | Lead | 108 / 27 | no quality metric | - | - | 6.47 / 6.58 | EXP8 lead proxy not computed per model |
 | Gemini 4 Argon / Neon (agy) | Buddy | 81 / 20 | no quality metric | - | - | 1.06 / 4.82 | |
@@ -31,13 +33,13 @@ VibeSquad repo.
 | DeepSeek Flash (opencode) | Mechanical | 82 | L 90% (21); E .92 n25 (SUBS) | 0/25 | .05/.10/.29 | 0.01 | |
 | DeepSeek (any) | Review / UX / Pre-check / Planner / Lead / Buddy / Art | **0** | - | - | - | - | never routed |
 | GPT / codex | any | **1 record, 0 turns** | - | - | - | - | never run (GPT_CENSUS_1211); agy gpt-* 0 runs |
-| Claude Sonnet 5.5 | Implement | 2,290 | L 68% (509; 57% VS repo); E .57 n463 (SUBS) | 22/463 (4.8%) | .20/.61/1.58 | 0.55 | baseline |
-| Claude Opus 5.5 | Implement (Tier A heavy) | 932 | L 67% (237); E .44 n199 (SUBS) | 5/199 | .20/.58/1.48 | 2.57 | |
-| Claude Haiku 5.5 | Implement | 305 | L 89% (175, game repos: VS repo 3 **thin**); E .78 n32 (SUBS) | 2/32 | .02/.14/.93 | 0.05 | |
-| Claude Sonnet 5.5 | Review | 761 / 638 | 90% | 7.1% n28 (EXP12) | .03/.27/1.23 | 0.26 | overturned 85/577, same tip 5 |
-| Claude Opus 5.5 | Review | 431 / 266 | 77% | - | .06/.42/2.32 | 0.78 | overturned 60/207, same tip 15 (7.2%, highest) |
+| Claude Sonnet 5.5 | Implement | 2,310 | L 68% (510; 57% VS repo); E .57 n463 (SUBS) | 22/463 (4.8%) | .20/.61/1.58 | 0.54 | baseline |
+| Claude Opus 5.5 | Implement (Tier A heavy) | 947 | L 68% (238); E .44 n199 (SUBS) | 5/199 | .20/.58/1.48 | 2.56 | |
+| Claude Haiku 5.5 | Implement | 306 | L 89% (175, game repos: VS repo 3 **thin**); E .78 n32 (SUBS) | 2/32 | .02/.14/.93 | 0.05 | |
+| Claude Sonnet 5.5 | Review | 780 / 639 | 90% | 7.1% n28 (EXP12) | .03/.27/1.23 | 0.26 | overturned 14/578 (2.4%), same tip 2 |
+| Claude Opus 5.5 | Review | 468 / 267 | 77% | - | .06/.42/2.31 | 0.78 | overturned 15/208 (7.2%), same tip 3 (1.4%, highest) |
 | Claude Opus 5.5 | UX Review | 252 / 132 | 53% | - | .02/.65/2.57 | 1.60 | only model with UX Review data |
-| Claude Opus 5.5 | Lead / Buddy | 518 / 238 | no quality metric | - | - | 7.21 / 2.12 | |
+| Claude Opus 5.5 | Lead / Buddy | 519 / 238 | no quality metric | - | - | 7.19 / 2.12 | |
 | Claude via agy (agy-claude) | Implement | 87 | L 60% Sonnet n15, 40% Opus n5 **thin** | - | - | unknown | pricing.mjs has no row, so cost reads 0; burned a 5h window in 23 min (SUBS) |
 
 Cap hits (per provider account, not per model):
@@ -83,8 +85,10 @@ Ordered by how much a routing decision depends on them:
 2. **Game repos inflate first-try.** EFI and the other game teams carry 227 of 242 Flash units and 172 of 175 Haiku
    units. Their reviewers and their task size differ from the VibeSquad repo. Use the "VibeSquad repo only" column
    (Appendix B).
-3. **Reviewer miss is a proxy.** "Overturned" means a later FAIL with c+M on the same worktree, which can be new code.
-   Only "same tip" (the same sha FAILed later by another reviewer) is a clear miss.
+3. **Reviewer miss is a proxy.** "Overturned" means a later code-Review FAIL with c+M on the same worktree, which can be
+   new code. Each FAIL is charged only to the nearest earlier PASS from another review run. UX Review and Art verdicts
+   never count. Only "same tip" (the same sha FAILed later by another reviewer) is a clear miss. (Before the fix
+   round, every earlier PASS was charged and UX Review FAILs counted: Neon showed 269/1295.)
    - Suite or CI catches are not in the logs per reviewer, so they are not counted.
    - Fix-after-merge is not derivable from the logs, so it is cited from the EXP docs (E).
 4. **Cost.** agy costs are VS estimates (pricing.mjs), not billed amounts. agy-claude has no pricing row. claude and
@@ -94,8 +98,15 @@ Ordered by how much a routing decision depends on them:
    `limits.jsonl` starts 11-23. Cap logging (`capped for N min`) began late, so cap counts are lower bounds.
 6. **Roles come from the profile name** (role= label as fallback). Pre-check verdicts are almost never verdict lines,
    so Pre-check has runs and cost but no quality data.
+   - Gemini Pre-check is 89 runs plus 24 Scout runs. EXP12 counted about 1,075 Pre-check/Scout routes in 7 days
+     (`EXP12_GEMINI_SHARE.md:38`). That count comes from the route-agent `role=pre-check` metric, which digests also
+     carry (legacy-name route).
+   - Joining every route-agent `role=pre-check` id to its runner record gives 9,040 ids: 8,854 digests (`labels.digestFor`,
+     98%), 154 Pre-check, 19 Scout, 6 not on disk, 7 other.
+   - The script's role detection is right, so the 89 stands. EXP12's Pre-check row overcounts because its digest
+     split missed most digests.
 
-## Appendix: script output (12-12)
+## Appendix: script output (12-12 03:47 UTC)
 
 
 ### A. Runs, cost and context per model x role
@@ -104,15 +115,15 @@ Ordered by how much a routing decision depends on them:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | claude | claude:claude-sonnet-5-5 | Art Director | 50 | 3.9 | 0.13 | 0.27 | 39904 | 0 |
 | claude | claude:claude-opus-5-5 | Art Painter | 195 | 1.7 | 2.82 | 3.04 | 149384 | 2 |
-| claude | claude:claude-opus-5-5 | Buddy | 238 | 24.2 | 2.12 | 4.96 | 83476 | 11 |
-| claude | claude:claude-haiku-5-5 | Digest | 1929 | 1.0 | 0.01 | 0.01 | 32670 | 38 |
-| claude | claude:claude-sonnet-5-5 | Implement | 2307 | 1.9 | 0.54 | 0.72 | 79394 | 3 |
-| claude | claude:claude-opus-5-5 | Implement | 947 | 1.5 | 2.56 | 2.47 | 132533 | 1 |
+| claude | claude:claude-opus-5-5 | Buddy | 238 | 24.2 | 2.12 | 4.97 | 83476 | 11 |
+| claude | claude:claude-haiku-5-5 | Digest | 1933 | 1.0 | 0.01 | 0.01 | 32682 | 38 |
+| claude | claude:claude-sonnet-5-5 | Implement | 2310 | 1.9 | 0.54 | 0.72 | 79383 | 3 |
+| claude | claude:claude-opus-5-5 | Implement | 947 | 1.5 | 2.56 | 2.47 | 132445 | 1 |
 | claude | claude:claude-haiku-5-5 | Implement | 306 | 1.3 | 0.05 | 0.08 | 87295 | 2 |
 | claude | agy:claude-sonnet-5-5-medium | Implement | 67 | 1.1 | - | - | 66474 | 0 |
 | claude | agy:claude-opus-5-5-high | Implement | 20 | 1.6 | - | - | 119856 | 0 |
 | claude | claude:claude-fable-5-1 | Implement | 15 | 3.6 | 12.64 | 15.14 | 265112 | 0 |
-| claude | claude:claude-opus-5-5 | Lead | 518 | 49.6 | 7.21 | 10.05 | 152979 | 3 |
+| claude | claude:claude-opus-5-5 | Lead | 519 | 49.5 | 7.19 | 10.04 | 152961 | 3 |
 | claude | claude:claude-sonnet-5-5 | Other | 18 | 2.4 | 0.97 | 1.79 | 0 | 0 |
 | claude | claude:claude-opus-5-5 | Other | 11 | 2.5 | 2.77 | 2.84 | 156013 | 0 |
 | claude | claude:claude-haiku-5-5 | Other | 4 thin | 0.8 | 0.00 | 0.00 | 0 | 0 |
@@ -125,8 +136,8 @@ Ordered by how much a routing decision depends on them:
 | claude | claude:claude-haiku-5-5 | Pre-check | 55 | 1.1 | 0.02 | 0.03 | 57261 | 0 |
 | claude | claude:claude-opus-5-5 | Pre-check | 32 | 1.4 | 0.98 | 1.14 | 72677 | 0 |
 | claude | claude:claude-sonnet-5-5 | Pre-check | 9 | 1.0 | 0.24 | 0.25 | 50219 | 0 |
-| claude | claude:claude-sonnet-5-5 | Review | 779 | 1.1 | 0.26 | 0.33 | 54405 | 2 |
-| claude | claude:claude-opus-5-5 | Review | 466 | 1.1 | 0.78 | 0.92 | 62542 | 0 |
+| claude | claude:claude-sonnet-5-5 | Review | 780 | 1.1 | 0.26 | 0.33 | 54471 | 2 |
+| claude | claude:claude-opus-5-5 | Review | 468 | 1.1 | 0.78 | 0.91 | 62492 | 0 |
 | claude | claude:claude-haiku-5-5 | Review | 81 | 1.2 | 0.01 | 0.02 | 49298 | 1 |
 | claude | claude:claude-fable-5-1 | Review | 6 | 2.7 | 8.29 | 9.02 | 174062 | 0 |
 | claude | agy:claude-sonnet-5-5-medium | Review | 2 thin | 1.0 | - | - | 40460 | 0 |
@@ -162,8 +173,8 @@ Ordered by how much a routing decision depends on them:
 
 | family | writer model | role | units (with a code verdict / all worktrees written) | first-try PASS | VibeSquad repo only | cross-family first reviewer only | rework FAILs/unit | first-review c/M/m per unit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| claude | claude:claude-sonnet-5-5 | Implement | 509 / 1192 | 348/509 (68%) | 94/163 (57%) | 293/440 (66%) | 0.38 | 0.20/0.61/1.58 |
-| claude | claude:claude-opus-5-5 | Implement | 237 / 380 | 161/237 (67%) | 53/87 (60%) | 136/201 (67%) | 0.38 | 0.20/0.58/1.48 |
+| claude | claude:claude-sonnet-5-5 | Implement | 510 / 1195 | 349/510 (68%) | 95/164 (57%) | 293/440 (66%) | 0.37 | 0.20/0.61/1.58 |
+| claude | claude:claude-opus-5-5 | Implement | 238 / 380 | 162/238 (68%) | 54/88 (61%) | 136/201 (67%) | 0.37 | 0.20/0.58/1.48 |
 | claude | claude:claude-haiku-5-5 | Implement | 175 / 234 | 157/175 (89%) | 3/3 (100%) thin | 152/168 (90%) | 0.11 | 0.02/0.14/0.93 |
 | claude | agy:claude-sonnet-5-5-medium | Implement | 15 / 26 | 9/15 (60%) | 1/3 (33%) thin | 3/6 (50%) | 0.53 | 0.13/0.67/2.27 |
 | claude | agy:claude-opus-5-5-high | Implement | 5 / 5 | 2/5 (40%) | 1/4 (25%) thin | 2/5 (40%) | 1.00 | 0.80/0.60/1.00 |
@@ -180,16 +191,16 @@ Ordered by how much a routing decision depends on them:
 | family | reviewer model | role | verdicts | PASS rate | c/M/m per verdict | PASSes later overturned (any tip) | same-tip overturned |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | claude | claude:claude-opus-5-5 | Art Painter | 4 thin | 75% | 0.00/2.50/2.50 | - | - |
-| claude | claude:claude-sonnet-5-5 | Review | 638 | 90% | 0.03/0.27/1.23 | 85/577 | 5/577 |
-| claude | claude:claude-opus-5-5 | Review | 266 | 77% | 0.06/0.42/2.32 | 60/207 | 15/207 |
-| claude | claude:claude-haiku-5-5 | Review | 64 | 78% | 0.11/0.45/1.08 | 13/50 | 0/50 |
+| claude | claude:claude-sonnet-5-5 | Review | 639 | 90% | 0.03/0.27/1.23 | 14/578 | 2/578 |
+| claude | claude:claude-opus-5-5 | Review | 267 | 77% | 0.06/0.42/2.31 | 15/208 | 3/208 |
+| claude | claude:claude-haiku-5-5 | Review | 64 | 78% | 0.11/0.45/1.08 | 1/50 | 0/50 |
 | claude | claude:claude-opus-5-5 | UX Review | 132 | 53% | 0.02/0.65/2.57 | - | - |
 | claude | agy:claude-opus-5-5-high | UX Review | 2 thin | 100% | 0.00/0.00/0.50 | - | - |
 | gemini | agy:gemini-4-neon | Art Director | 2 thin | 100% | 0.00/1.00/3.00 | - | - |
 | gemini | agy:gemini-3.8-flash | Pre-check | 1 thin | 100% | 0.00/0.00/0.00 | - | - |
-| gemini | agy:gemini-4-neon | Review | 1726 | 75% | 0.16/0.46/1.22 | 269/1295 | 12/1295 |
-| gemini | agy:gemini-4-argon | Review | 230 | 80% | 0.17/0.28/0.56 | 49/185 | 3/185 |
-| gemini | agy:gemini-3.8-flash | Review | 110 | 92% | 0.07/0.05/0.21 | 31/102 | 0/102 |
+| gemini | agy:gemini-4-neon | Review | 1726 | 75% | 0.16/0.46/1.22 | 54/1295 | 4/1295 |
+| gemini | agy:gemini-4-argon | Review | 230 | 80% | 0.17/0.28/0.56 | 19/185 | 2/185 |
+| gemini | agy:gemini-3.8-flash | Review | 110 | 92% | 0.07/0.05/0.21 | 6/102 | 0/102 |
 | gemini | agy:gemini-4-neon | UX Review | 3 thin | 33% | 0.00/1.00/2.33 | - | - |
 
 ### D. Cap hits

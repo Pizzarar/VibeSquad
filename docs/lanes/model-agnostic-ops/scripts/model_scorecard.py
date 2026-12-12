@@ -23,8 +23,9 @@ Definitions:
   first-try PASS   the unit's first code-Review verdict is PASS. Credited to the writer model when every writer run
                    of the unit is one model; units with mixed writer models go to `mixed`.
   rework           FAIL verdicts on the unit before its first PASS (0 = first try).
-  reviewer miss    a reviewer's PASS on a unit followed by a later FAIL (c+M > 0) on the same unit from another
-                   review run. `same-tip` = the later FAIL names the same sha (no new code: a clear miss).
+  reviewer miss    a code-Review PASS on a unit that is the nearest earlier PASS (from another review run) to a later
+                   code-Review FAIL (c+M > 0) on the same unit; each FAIL is charged to one PASS only. UX Review / Art
+                   verdicts never count. `same-tip` = the FAIL names the same sha (no new code: a clear miss).
   cost             costUsd from turn_done. agy turns (costEstimated) are per-turn and summed; claude/opencode report
                    a session-cumulative total, so positive deltas are summed (a drop = session reset, add it whole).
                    agy costs are VS estimates from runner/adapters/pricing.mjs, not billed amounts.
@@ -204,13 +205,21 @@ def main():
         s = rev[(v["rmodel"], v["rrole"])]
         s["n"] += 1; s["pass"] += v["pass"]; s["c"] += v["c"]; s["M"] += v["M"]; s["m"] += v["m"]
     for unit, lst in by_unit.items():
-        for i, v in enumerate(lst):
-            if not v["pass"] or v["rrole"] != "Review": continue
-            s = rev[(v["rmodel"], v["rrole"])]
-            s["passes"] += 1
-            later = [w for w in lst[i + 1:] if not w["pass"] and (w["c"] + w["M"]) > 0 and w["reviewer"] != v["reviewer"]]
-            if later: s["miss"] += 1
-            if any(w["sha"] == v["sha"] for w in later): s["miss_same"] += 1
+        code = [v for v in lst if v["rrole"] == "Review"]  # UX Review / Art verdicts judge other things: never overturns
+        for v in code:
+            if v["pass"]: rev[(v["rmodel"], "Review")]["passes"] += 1
+        overturned, same_tip = set(), set()
+        for j, w in enumerate(code):
+            if w["pass"] or (w["c"] + w["M"]) == 0: continue
+            # charge each later FAIL to the nearest earlier PASS from another review run only
+            for k in range(j - 1, -1, -1):
+                v = code[k]
+                if v["pass"] and v["reviewer"] != w["reviewer"]:
+                    overturned.add(k)
+                    if v["sha"] == w["sha"]: same_tip.add(k)
+                    break
+        for k in overturned: rev[(code[k]["rmodel"], "Review")]["miss"] += 1
+        for k in same_tip: rev[(code[k]["rmodel"], "Review")]["miss_same"] += 1
 
     # per writer model: first-try PASS, rework, first-review findings
     wr = collections.defaultdict(lambda: {"units": 0, "first_pass": 0, "rework": 0, "c": 0, "M": 0, "m": 0,
