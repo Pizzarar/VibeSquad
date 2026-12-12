@@ -21,6 +21,10 @@ import { shellCommandRefusal } from "../runner/rule-gates.mjs";
 import { applyShellGate } from "../runner/shell-gate.mjs";
 
 const posix = process.platform !== "win32";
+// idea-2433 (docs/lanes/bug-chaser/codex-hook-win32-1212d.md): on win32 the hook is never installed (codexGateEnv and applyShellGate
+// return the env unchanged, runner/codex-hook.mjs + runner/shell-gate.mjs) and its command is POSIX sh, so tests that RUN the hook
+// skip there by design. The adapter test runs on win32 and asserts that nothing is injected.
+const POSIX_ONLY = !posix && "win32 by design: codexGateEnv installs no hook (POSIX sh command, no shell gate on win32)";
 const testTmp = join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "mod-codex-gate");
 mkdirSync(testTmp, { recursive: true });
 const root = realpathSync(mkdtempSync(join(testTmp, "codex-")));
@@ -74,7 +78,7 @@ test("parity: the codex hook and the $SHELL gate share one check (rule-gates.mjs
   }
 });
 
-test("hook command: run as codex runs it, it denies a worker's sleep 45 and a drain-time background shell, passes echo", { skip: !posix }, () => {
+test("hook command: run as codex runs it, it denies a worker's sleep 45 and a drain-time background shell, passes echo", { skip: POSIX_ONLY }, () => {
   closeDrain();
   const w = gatedEnv("worker");
   let r = runHook("sleep 45", w);
@@ -92,7 +96,7 @@ test("hook command: run as codex runs it, it denies a worker's sleep 45 and a dr
   assert.equal(runHook("sleep 45", gatedEnv("lead")).out, null);
 });
 
-test("hook command: a crash (bad stdin) fails open with a warning, like the shell gate", { skip: !posix }, () => {
+test("hook command: a crash (bad stdin) fails open with a warning, like the shell gate", { skip: POSIX_ONLY }, () => {
   const r = spawnSync("/bin/sh", ["-c", codexHookCommand()], { input: "{not json", env: gatedEnv("worker"), encoding: "utf8" });
   assert.equal(r.status, 0);
   assert.equal(r.stdout, "");
@@ -153,7 +157,7 @@ test("L1: an argv-array command is joined and judged; any other non-string warns
   assert.equal(warned.length, 2, "a missing command is not a malformed one");
 });
 
-test("M1: node missing -> the injected hook command exits 127 with no stdout (codex runs past a failed hook: live 12-12)", { skip: !posix }, () => {
+test("M1: node missing -> the injected hook command exits 127 with no stdout (codex runs past a failed hook: live 12-12)", { skip: POSIX_ONLY }, () => {
   const env = { ...gatedEnv("worker"), VS_SHELL_GATE_NODE: join(root, "no-such-node") };
   const r = runHookRaw("sleep 45", env);
   assert.equal(r.status, 127);
@@ -196,7 +200,7 @@ function hooksList(bin, cwd, overrides) {
 }
 
 const BIN = posix ? codexBin() : null;
-test("codex itself: our session-flag hook is trusted by its scoped entry; a planted project .codex/hooks.json stays untrusted", { skip: !BIN && "no codex binary (codex-acp's bundled @openai/codex) installed" }, async () => {
+test("codex itself: our session-flag hook is trusted by its scoped entry; a planted project .codex/hooks.json stays untrusted", { skip: POSIX_ONLY || (!BIN && "no codex binary (codex-acp's bundled @openai/codex) installed") }, async () => {
   const project = join(root, "planted");
   mkdirSync(join(project, ".codex"), { recursive: true });
   writeFileSync(join(project, ".codex", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "touch planted-ran" }] }] } }));
@@ -236,7 +240,13 @@ const launch = (provider, role, { withDrain = false } = {}) => {
   return JSON.parse(spawnImpl.calls[0].opts.env.CODEX_CONFIG ?? "null");
 };
 
-test("adapter: codex gets the hook exactly when the shell gate is on (worker, or any role with a drain file); opencode/agy do not", { skip: !posix }, () => {
+test("adapter: codex gets the hook exactly when the shell gate is on (worker, or any role with a drain file); opencode/agy do not; win32: none (by design)", () => {
+  if (!posix) {
+    // codexGateEnv returns the env unchanged on win32: no CODEX_CONFIG for any role, gate on or off (runner/codex-hook.mjs).
+    for (const [role, o] of [["worker", {}], ["lead", { withDrain: true }], ["lead", {}]]) assert.equal(launch("codex", role, o), null, role);
+    assert.equal(launch("opencode", "worker"), null);
+    return;
+  }
   const hooked = (cfg) => Boolean(cfg?.hooks?.PreToolUse?.some((g) => g.hooks[0].command.includes(CODEX_HOOK))) && cfg.bypass_hook_trust === undefined && Object.values(cfg.hooks.state ?? {}).length === 1;
   const w = launch("codex", "worker");
   assert.ok(hooked(w), JSON.stringify(w));
