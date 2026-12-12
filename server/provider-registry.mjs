@@ -357,7 +357,7 @@ let explicitRev = 0;
 const builtinFamily = (name) => FAMILY_BY_NAME.get(String(name ?? "").trim().toLowerCase()) ?? "";
 // Names the runners and the local route read that resolve to no family by themselves ("agy", "codex-acp", "ollama").
 const BUILTIN_CLI_PROVIDER = new Map(Object.entries(PROVIDERS).map(([id, p]) => [p.cli, id]));
-const BUILTIN_MODEL_IDS = new Set(Object.values(PROVIDERS).flatMap((p) => p.models.map((r) => r.id.toLowerCase())));
+const BUILTIN_MODEL_IDS = new Set(Object.values(PROVIDERS).flatMap((p) => p.models.filter((r) => r.status !== "watch").map((r) => r.id.toLowerCase())));
 
 /**
  * r1 (rn-4ce9e688b6a3 M1): what the built-in resolution reads `name` as, custom providers ignored: { family, route } through
@@ -503,7 +503,7 @@ export function servedFamilies(providerOrPool) {
   const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
   // r1: a custom provider's claims (built-in families it named) are families it may serve (fail-closed set).
-  return [...new Set([p.family, ...p.models.map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
+  return [...new Set([p.family, ...p.models.filter((r) => r.status !== "watch").map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
 }
 
 /**
@@ -695,7 +695,7 @@ export function modelRows() {
 /** The row of an exact model id (case-insensitive); null when none. */
 export function modelRowOf(id) {
   const m = String(id ?? "").trim().toLowerCase();
-  return m ? (modelRows().find((r) => r.id.toLowerCase() === m) ?? null) : null;
+  return m ? (modelRows().find((r) => r.status !== "watch" && r.id.toLowerCase() === m) ?? null) : null; // watch rows are tracked, not routable
 }
 /** The row backing a model-ids.mjs constant ("GEMINI_TOP_MODEL"); throws when the registry lacks it (a build-time bug, not a runtime state). */
 export function modelRowByKey(key) {

@@ -5804,7 +5804,7 @@ ${detail}` : text, refs: [d.setId] };
     let driftBootDone = false;
     async function driftTick(): Promise<void> {
       if (!driftCfg || driftRunning) return;
-      if (!driftCfg.probe && process.env.NODE_TEST_CONTEXT) return; // test duties never shell out to the real CLIs
+      if (!driftCfg.probe && (process.env.NODE_TEST_CONTEXT || process.env.VS_NO_MODEL_DRIFT === "1")) return; // test duties never shell out to the real CLIs; e2e/Playwright servers (no NODE_TEST_CONTEXT) set VS_NO_MODEL_DRIFT=1
       const boot = !driftBootDone;
       if (boot && Date.now() - driftStartedAt < (driftCfg.bootDelayMs ?? 60_000)) return;
       driftBootDone = true;

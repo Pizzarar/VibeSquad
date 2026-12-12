@@ -58,3 +58,11 @@ test("model-ids.mjs constants read the registry with unchanged values (R1 change
   assert.deepEqual([...ids.RETIRED_FLASH_MODEL_IDS], ["gemini-3.8-flash", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"]);
   assert.deepEqual([ids.AGY_CLAUDE_FAMILY, ids.OPENCODE_QWEN_POOL, ids.OPENCODE_LLAMA_POOL, ids.OPENCODE_GO_POOL, ids.OPENCODE_GO_PREFIX], ["agy-claude", "opencode-qwen", "opencode-llama", "opencode-go", "opencode-go/"]);
 });
+
+test("watch rows never widen what a provider serves (B3 fail-closed family stays \"\")", async () => {
+  const { familyOfProviderModel, servedFamilies } = await import("../server/provider-registry.mjs");
+  assert.equal(familyOfProviderModel("opencode", "claude-sonnet-5-5"), "");
+  assert.equal(familyOfProviderModel("opencode", "gemini-4-neon"), "");
+  assert.ok(!servedFamilies("opencode").includes("claude"));
+  assert.equal(modelRowOf("claude-sonnet-5-5")?.status === "watch", false);
+});

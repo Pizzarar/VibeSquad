@@ -127,7 +127,8 @@ export function needsYouFor(c) {
   let text; let decides; let lean; let alts; let kind = "answer";
   if (c.kind === "new") {
     text = newText(c.provider, c.ids?.length ? c.ids : [c.id]);
-    decides = "Whether the model enters the registry (trial rows never route; only an explicit pick or a bake-off uses them).";
+    const many = (c.ids?.length ?? 1) > 1;
+    decides = `Whether the model enters the registry (watch rows never route).${many ? ` Full list: \`${c.provider === "agy" ? "agy" : "opencode"} models\`.` : ""}`;
     lean = (c.ids?.length ?? 1) > 1 ? "add all as watch rows" : "add as watch row"; alts = ["ignore: leave them unlisted"]; kind = "yesno";
   } else if (c.kind === "new-on-sub") {
     text = `Model drift: ${c.id} (a watch row, not subscribed) now shows on the ${c.provider} list.`;
