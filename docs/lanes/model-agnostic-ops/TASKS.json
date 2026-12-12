@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T19:13:16.469Z",
+  "updatedAt": "2026-12-12T19:39:35.186Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -234,6 +234,16 @@
       "files": [
         "runner/codex-hook.mjs",
         "runner/adapters/acp.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "registry-r2-ladder-trial-check",
+      "goal": "R1 review rn-937ef8023971 M1: validateModelRegistry checks bestRoles only, not STAKES_LADDER; qwen local is trial but still on the opencode-qwen cheap rung (stakes-ladder.mjs:125). R2 must take trial rows off the ladder and make the validator/test read the real ladder; also R1 lows (see that report)",
+      "files": [
+        "server/provider-registry.mjs",
+        "server/stakes-ladder.mjs"
       ],
       "doneCheck": "",
       "status": "todo"
