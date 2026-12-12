@@ -402,7 +402,7 @@ export function resolveWorktreeBase(
   }
 
   // Default branch name (idea-332 + idea-1376):
-  // 1. refs/remotes/origin/HEAD symbolic target (set by `git clone` / `git remote set-head`),
+  // 1. refs/remotes/origin/HEAD symbolic target (set by `git clone` / `git remote set-head`) unless stale (idea-2001, below),
   // 2. when origin exists: main checkout's current branch if it exists on origin, else master/main on origin,
   // 3. main checkout's current local branch (idea-332: e.g. `dev` beats a stray `master`),
   // 4. local `master` / `main`, else null (`HEAD`).
@@ -410,8 +410,22 @@ export function resolveWorktreeBase(
   const originHeadName = symOrigin.startsWith("origin/") ? symOrigin.slice("origin/".length) : "";
   const curBranch = tryGit(git, ["symbolic-ref", "--quiet", "--short", "HEAD"], repoRoot)?.trim() ?? "";
 
+  // idea-2001/2037: a stale origin/HEAD (e.g. Back-Room-Games: origin/HEAD -> origin/tui-b7f, 255 commits behind the
+  // real `main`, which lives on another remote) must not beat the main checkout's own branch. Trust origin/HEAD unless
+  // its target is a strict ancestor of the checked-out branch AND that branch has no origin counterpart (so nothing
+  // on origin can stand in for it). VibeSquad's own case (checkout on master == origin/HEAD) never trips this.
+  const headTargetSha = originHeadName ? commitOf(`refs/remotes/origin/${originHeadName}`) || commitOf(`refs/heads/${originHeadName}`) : null;
+  const curSha = curBranch ? commitOf(`refs/heads/${curBranch}`) : null;
+  const originHeadStale =
+    !!headTargetSha &&
+    !!curSha &&
+    curBranch !== originHeadName &&
+    !commitOf(`refs/remotes/origin/${curBranch}`) &&
+    headTargetSha !== curSha &&
+    tryGit(git, ["merge-base", "--is-ancestor", headTargetSha, curSha], repoRoot) !== null;
+
   let defaultBranch = null;
-  if (originHeadName && (commitOf(`refs/remotes/origin/${originHeadName}`) || commitOf(`refs/heads/${originHeadName}`))) {
+  if (headTargetSha && !originHeadStale) {
     defaultBranch = originHeadName;
   } else if (hasOrigin && curBranch && commitOf(`refs/remotes/origin/${curBranch}`)) {
     defaultBranch = curBranch;
