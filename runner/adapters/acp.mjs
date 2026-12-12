@@ -168,10 +168,14 @@ export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-export function pickModel(want, available = []) {
+// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
+// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
+// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
+export function pickModel(want, available = [], effort = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
@@ -384,7 +388,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         let configOptions = s.configOptions ?? []; // the newest list: a model change re-offers the model's own effort levels
         if (model) {
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
-          let id = advertised.length ? pickModel(model, advertised) : null;
+          let id = advertised.length ? pickModel(model, advertised, meta.thinkingOptionId) : null;
+          if (id && meta.thinkingOptionId && !viaConfig && id.startsWith(`${model}[`) && id !== `${model}[${meta.thinkingOptionId}]`) {
+            const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
+            emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
+          }
           if (!id && viaConfig) {
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile

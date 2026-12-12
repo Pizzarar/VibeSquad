@@ -1073,3 +1073,45 @@ test('codex effort: already at the asked level -> no extra call; max reachable; 
   assert.ok(bad.tl.some((e) => e.type === 'stderr' && /effort "max" not offered/.test(e.line)));
   assert.equal((await effortRun(['low', 'medium'], undefined, 'high')).sets.length, 1);
 });
+
+// astra-a0 H1: the real codex-acp 2.14.1 newSession shape: `models` with one bracketed id per effort AND configOptions (model, reasoning_effort).
+// Models present => the set_model path; the effort rides in the bracketed id.
+const realCodexRun = async ({ model = 'gpt-6.3-astra', thinkingOptionId, levels = ['low', 'medium', 'high', 'max'], provider = 'codex' }) => {
+  const ids = levels.map((l) => `${model}[${l}]`);
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S',
+      models: { currentModelId: 'gpt-6.2-sol[medium]', availableModels: [{ modelId: 'gpt-6.2-sol[medium]' }, ...ids.map((modelId) => ({ modelId }))] },
+      configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-6.2-sol', options: [{ value: 'gpt-6.2-sol' }, { value: model }] },
+        { id: 'reasoning_effort', category: 'thought_level', currentValue: 'medium', options: levels.map((value) => ({ value })) }] } });
+    if (m.method === 'session/set_model' || m.method === 'session/set_config_option') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+  const id = runner.create({ provider, model, meta: { thinkingOptionId }, cwd: '.' });
+  await tick(); await tick(); await tick(); await tick();
+  const w = spawnImpl.last.written;
+  return { models: w.filter((m) => m.method === 'session/set_model').map((m) => m.params.modelId), cfg: w.filter((m) => m.method === 'session/set_config_option'), tl: runner.timeline(id) };
+};
+
+test('codex real shape (models + configOptions): effort max -> set_model gpt-6.3-astra[max]; medium -> [medium]; no effort -> [medium]', async () => {
+  assert.deepEqual((await realCodexRun({ thinkingOptionId: 'max' })).models, ['gpt-6.3-astra[max]']);
+  assert.deepEqual((await realCodexRun({ thinkingOptionId: 'medium' })).models, ['gpt-6.3-astra[medium]']);
+  const none = await realCodexRun({});
+  assert.deepEqual(none.models, ['gpt-6.3-astra[medium]']);
+  assert.equal(none.cfg.length, 0);
+});
+
+test('codex real shape: a level the model does not list is named on stderr and falls back to medium', async () => {
+  const r = await realCodexRun({ thinkingOptionId: 'max', levels: ['low', 'medium', 'high'] });
+  assert.deepEqual(r.models, ['gpt-6.3-astra[medium]']);
+  assert.ok(r.tl.some((e) => e.type === 'stderr' && /effort "max" not offered for gpt-6.3-astra \(low, medium, high\); using gpt-6.3-astra\[medium\]/.test(e.line)));
+});
+
+test('pickModel: effort is ignored by unbracketed families (gemini -medium, opencode slash ids)', () => {
+  const gem = [{ modelId: 'gemini-4-neon-low' }, { modelId: 'gemini-4-neon-medium' }];
+  assert.equal(pickModel('gemini-4-neon', gem, 'max'), 'gemini-4-neon-medium');
+  assert.equal(pickModel('gemini-4-neon', gem, 'low'), 'gemini-4-neon-medium');
+  assert.equal(pickModel('gemini-4-neon', gem), 'gemini-4-neon-medium');
+  assert.equal(pickModel('deepseek/flash', [{ modelId: 'deepseek/flash' }], 'high'), 'deepseek/flash');
+  assert.equal(pickModel('m', [{ modelId: 'm[low]' }, { modelId: 'm[medium]' }, { modelId: 'm[max]' }], 'max'), 'm[max]');
+});
