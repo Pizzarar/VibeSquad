@@ -4180,6 +4180,60 @@ function reviewerFamilyProvider(reviewerFamily, ids) {
 /** A role key's default provider (its chain's first hop). Route labels carry no from-provider, so failover "out" is derived from it. */
 const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
 
+/** The provider a failover/soft spawn skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner);
+ * a tier-forced run follows that tier's chain; else the role's default chain head. */
+const failoverFromProvider = (a) => (a.family === "claude" ? "antigravity-cli" : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole)));
+
+const ROUTING_FAILOVER_LIMIT = 200;
+
+/**
+ * usa-81: getUsage().routing health. Built from the already-folded agents + merged units (squad filter applies upstream).
+ *   roleProvider7d: [{ role, provider, runs, costUsd, turns }] runs created in the last 7 days, role = vs.route role= (else the run role).
+ *   failovers: newest 200 spawns with why=failover|soft|all-capped: { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
+ *     all-capped ran on `to` though capped, from = to).
+ *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
+ */
+function buildRoutingHealth({ agents, merged, now, since, until }) {
+  const ids = new Set([...PROVIDER_IDS, ...customProviders().keys()]);
+  const idOf = (raw) => providerRowId(raw, ids) ?? (String(raw ?? "").trim().toLowerCase().split("/")[0] || "unknown");
+  const weekAgo = now - PROVIDER_ROW_WINDOW_DAYS * 86400_000;
+  const rp = new Map();
+  const fo = [];
+  for (const a of agents) {
+    if (a.createdAt === null || a.createdAt === undefined) continue;
+    if (a.createdAt >= weekAgo) {
+      const role = a.routeRole || a.role || "unknown";
+      const provider = idOf(a.provider);
+      const g = getOrSet(rp, `${role}\u0000${provider}`, () => ({ role, provider, runs: 0, costUsd: 0, turns: 0 }));
+      g.runs += 1; g.costUsd += a.costUsd ?? 0; g.turns += a.turns ?? 0;
+    }
+    if (FAILOVER_WHYS.has(a.routeWhy)) {
+      const to = idOf(a.provider);
+      const from = a.routeWhy === "all-capped" ? to : (failoverFromProvider(a) ?? null);
+      fo.push({ at: a.createdAt, agentId: a.agentId, lane: a.lane ?? null, role: a.routeRole || a.role || "unknown", why: a.routeWhy, from, to, tier: a.routeTier || null });
+    }
+  }
+  const roleProvider7d = [...rp.values()].map((g) => ({ ...g, costUsd: round4(g.costUsd) })).sort((x, y) => x.role.localeCompare(y.role) || y.runs - x.runs || x.provider.localeCompare(y.provider));
+  const failovers = fo.sort((x, y) => y.at - x.at).slice(0, ROUTING_FAILOVER_LIMIT).map((f) => ({ ...f, at: new Date(f.at).toISOString() }));
+  const reviewMatrix = {};
+  const seen = new Set();
+  for (const u of merged) {
+    if (since || until) {
+      const d = typeof u.mergedAt === "string" && u.mergedAt.length >= 10 ? u.mergedAt.slice(0, 10) : null;
+      if (!d || (since && d < since) || (until && d > until)) continue;
+    }
+    if (!u.reviewerFamily || u.reviewerFamily === "no-review") continue;
+    const key = u.sha ?? `${u.repo ?? ""}|${u.unit ?? ""}|${u.mergedAt ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const writer = providerFamily(u.implementerProvider, u.implementerModel) ?? "unknown";
+    const reviewer = String(u.reviewerFamily).replace(/-review$/, "");
+    const row = (reviewMatrix[writer] ??= {});
+    row[reviewer] = (row[reviewer] ?? 0) + 1;
+  }
+  return { roleProvider7d, failovers, reviewMatrix };
+}
+
 /**
  * One row per registry provider (PROVIDER_IDS + customProviders()). Built from the passes getUsage already ran (agents, rows,
  * providerFamilies, merged, readyTime) plus the small limits/credits/caps reads, so it adds no log scan.
@@ -4230,7 +4284,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
         r.fin += 1;
         // which provider was skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner); a tier-forced run
         // follows that tier's chain; else the role's default chain head.
-        const from = a.family === "claude" ? "antigravity-cli" : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole));
+        const from = failoverFromProvider(a);
         const out = from && from !== r.id ? by.get(from) : null;
         if (out) out.fout += 1;
       }
@@ -4289,7 +4343,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
 }
 
 /** Test seam (test/usage-provider-rows.test.mjs). */
-export const providerOverviewTestHooks = { buildProviderOverview };
+export const providerOverviewTestHooks = { buildProviderOverview, buildRoutingHealth };
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
 function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now = Date.now, warmed, noSyncGit = false } = {}) {
@@ -4865,7 +4919,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     cohorts,
     burstCohorts,
     floor,
-    routing: { routeChangedAt },
+    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }) },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
@@ -4952,6 +5006,27 @@ export function usageToMarkdown(u) {
     lines.push("| provider | status | live | spend today | spend 7d | $/unit | 1st-pass | reviews given/received | failovers in/out | limits |");
     lines.push("|---|---|---|---|---|---|---|---|---|---|");
     for (const p of pv) lines.push(`| ${p.label} (${p.id}) | ${p.status} | ${p.agents.live} | ${usd(p.spendTodayUsd)} | ${usd(p.spend7dUsd)} | ${p.costPerUnit === null ? "-" : usd(p.costPerUnit)} | ${p.firstTryPassRate ?? "-"} | ${p.reviews.given}/${p.reviews.received} | ${p.failovers.in}/${p.failovers.out} | ${p.limits.length ? p.limits.map((l) => `${l.pool ? `${l.pool} ` : ""}${l.window} ${l.usedPct}%`).join(", ") : "-"} |`);
+  }
+  const rtg = u.routing;
+  if (rtg?.roleProvider7d?.length || rtg?.failovers?.length || Object.keys(rtg?.reviewMatrix ?? {}).length) {
+    lines.push("");
+    lines.push("## Routing health");
+    if (rtg.roleProvider7d?.length) {
+      lines.push("| role | provider | runs 7d | cost | turns |");
+      lines.push("|---|---|---|---|---|");
+      for (const g of rtg.roleProvider7d) lines.push(`| ${g.role} | ${g.provider} | ${g.runs} | $${round2(g.costUsd)} | ${g.turns} |`);
+    }
+    const mx = Object.entries(rtg.reviewMatrix ?? {});
+    if (mx.length) {
+      lines.push("");
+      lines.push("Review matrix (writer -> reviewer: units):");
+      for (const [w, r] of mx) lines.push(`- ${w}: ${Object.entries(r).map(([k, n]) => `${k} ${n}`).join(", ")}`);
+    }
+    if (rtg.failovers?.length) {
+      lines.push("");
+      lines.push(`Failovers (newest ${Math.min(rtg.failovers.length, 20)} of ${rtg.failovers.length}):`);
+      for (const f of rtg.failovers.slice(0, 20)) lines.push(`- ${f.at} ${f.lane ?? "-"} ${f.role} ${f.why}: ${f.from ?? "?"} -> ${f.to}`);
+    }
   }
   const rt = u.readyTime;
   if (rt?.overall?.count) {
