@@ -25,5 +25,6 @@ child.on("error", (e) => { console.error(`pnpm install failed to start: ${e?.mes
 child.on("exit", (code, sig) => {
   clearTimeout(capTimer);
   clearTimeout(killTimer);
+  if (capped && !win) killGroup("SIGKILL"); // SIGTERM-ignoring grandchildren
   process.exit(capped ? 124 : code ?? (sig ? 1 : 0));
 });

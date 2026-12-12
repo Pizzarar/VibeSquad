@@ -2565,13 +2565,13 @@ export function restoreArchivedWorktree(unit, { root = resolveManagedWorktreeRoo
   const release = lock ? acquireSweepLock(root) : () => {};
   if (!release) return fail("sweep-lock-busy");
   try {
-    return restoreUnlocked(name, ref, repo, { root, git, now, fail });
+    return restoreUnlocked(name, ref, repo, { root, git, now, fail, env, pnpmInstall });
   } finally {
     release();
   }
 }
 
-function restoreUnlocked(unit, ref, repo, { root, git, now, fail }) {
+function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInstall }) {
   let commit, meta, parents;
   try {
     commit = String(git(["rev-parse", "--verify", `${ref}^{commit}`], repo)).trim();
@@ -2646,17 +2646,20 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail }) {
       links.skipped.push({ rel: l.rel, why: `link-failed (${e?.code ?? "error"})` });
     }
   }
-  try {
-    if (!isPnpmRepo(dest)) linkNodeModules(repo, dest, git);
-    else {
-      // idea-1801: pnpm repos need a real install, never a junction; same background install as create
+  if (isPnpmRepo(dest)) {
+    // idea-1801: pnpm repos need a real install, never a junction; same background install as create
+    try {
       const r = pnpmInstall({ cwd: dest, env: { ...env, ...buildCacheEnv(env, { cwd: dest }) }, logPath: pnpmInstallLogPath(dest, env) });
       out.nodeModules = r?.started ? "pnpm-installing" : "pnpm-manual";
       if (r?.note) out.nodeModulesNote = r.note;
+    } catch (e) {
+      out.nodeModules = "pnpm-manual";
+      out.nodeModulesNote = `pnpm install not started (${e?.message ?? e}): run \`pnpm install --frozen-lockfile --prefer-offline\` in the worktree`;
     }
-  } catch (e) {
-    out.nodeModules = "pnpm-manual";
-    out.nodeModulesNote = `pnpm install not started (${e?.message ?? e}): run \`pnpm install --frozen-lockfile --prefer-offline\` in the worktree`;
+  } else {
+    try {
+      linkNodeModules(repo, dest, git);
+    } catch {}
   }
   try {
     linkVenv(repo, dest, git); // idea-1090: ignored, so not archived; recreated like node_modules

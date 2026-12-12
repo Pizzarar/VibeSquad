@@ -112,7 +112,7 @@ console.log(JSON.stringify(r.started));`;
     assert.ok(Date.now() - t0 < 8000, `parent held open ${Date.now() - t0}ms`);
     // stop the detached fake install by its own pid
     try { process.kill(Number(readFileSync(join(root, "pid"), "utf8")), "SIGKILL"); } catch {}
-  } finally { spawnSync("pkill", ["-f", `${root}/bin`]); cleanup(root); }
+  } finally { cleanup(root); }
 });
 
 test("watchdog cap kills pnpm's process group including lifecycle children", { skip: !posix }, async () => {
