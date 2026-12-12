@@ -17,7 +17,7 @@ export type TerminalStreamHandlers = {
 };
 
 export type TerminalStreamDeps = {
-  fetchImpl?: (url: string, init: { signal: AbortSignal }) => Promise<Response>;
+  fetchImpl?: (url: string, init: { signal: AbortSignal; headers: Record<string, string> }) => Promise<Response>;
   /** Waits ms, resolving early when signal aborts. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   backoffMs?: number[];
@@ -29,6 +29,12 @@ const abortableSleep = (ms: number, signal: AbortSignal) =>
     function finish() { clearTimeout(timer); signal.removeEventListener("abort", finish); done(); }
     signal.addEventListener("abort", finish, { once: true });
   });
+
+/**
+ * Sent with every subscribe. Over the relay (src/relayFetchShim.ts isRelayStreamRequest, idea-2375) this Accept is what
+ * routes the fetch to the streaming bridge instead of the buffered http frame that 504s at 60 s; elsewhere it is inert.
+ */
+export const STREAM_ACCEPT = { accept: "text/event-stream" };
 
 export const terminalStreamUrl = (baseUrl: string, since: number | null) => (since == null ? baseUrl : `${baseUrl}?since=${since}`);
 
@@ -79,7 +85,7 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
     let attempt = 0;
     while (live()) {
       let res: Response | null = null;
-      try { res = await fetchImpl(terminalStreamUrl(baseUrl, cursor), { signal: ctl.signal }); } catch { res = null; }
+      try { res = await fetchImpl(terminalStreamUrl(baseUrl, cursor), { signal: ctl.signal, headers: STREAM_ACCEPT }); } catch { res = null; }
       if (!live()) return;
       if (res?.status === 404) { h.onGone(); return; }
       if (res?.ok && res.body) {

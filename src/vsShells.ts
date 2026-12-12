@@ -1,7 +1,7 @@
 // Client for /__vibesquad/terminals/* and /__vibesquad/workspace-scripts/* (server/terminals-api.mjs): shells and
 // package.json scripts keyed by directory, so runner agents (no Paseo workspaceId) get them too.
 import { isRunnerId } from "./runnerBridge";
-import { resumableTerminalStream, type TerminalStreamHandlers } from "./terminalStream";
+import { resumableTerminalStream, STREAM_ACCEPT, type TerminalStreamHandlers } from "./terminalStream";
 
 const T = "/__vibesquad/terminals";
 const S = "/__vibesquad/workspace-scripts";
@@ -37,7 +37,7 @@ export function vsStream(url: string, onData: (d: string) => void, onExit?: (cod
   void (async () => {
     let sawExit = false;
     try {
-      const res = await fetch(url, { signal: ctl.signal });
+      const res = await fetch(url, { signal: ctl.signal, headers: STREAM_ACCEPT }); // streams over the relay too (idea-2375)
       if (!res.ok || !res.body) return;
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let buf = "";
