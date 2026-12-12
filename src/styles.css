@@ -6671,6 +6671,37 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .squads-dashboard.is-stale .usage-panel { opacity: 0.55; }
 @media (max-width: 600px) { .usage-tab { min-height: 44px; } }
 
+/* usa-83: provider overview (Overview strip, Providers table + detail). One compact row per provider; tables scroll inside their own box. */
+.usage-prov-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: var(--sp-1, 4px) var(--sp-3, 12px); }
+.usage-prov-row { display: grid; grid-template-columns: minmax(0, 1.2fr) auto minmax(0, 1fr) auto; align-items: center; gap: var(--sp-2, 8px); width: 100%; min-height: 32px; padding: var(--sp-1, 4px) var(--sp-2, 8px); font: inherit; font-size: 12px; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); text-align: left; cursor: pointer; }
+.usage-prov-row:hover, .usage-prov-row:focus-visible { border-color: var(--cyan-t); }
+.usage-prov-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-prov-limit, .usage-prov-spend { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-prov-status { display: inline-block; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.usage-prov-status.is-ok { color: var(--cyan-t); border-color: var(--cyan-t); }
+.usage-prov-status.is-capped, .usage-prov-status.is-not-installed { color: var(--pink-t); border-color: currentColor; }
+.usage-prov-status.is-stale { color: var(--amber-t); border-color: currentColor; }
+.usage-prov-status.is-off { color: var(--muted); }
+.usage-prov-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-prov-pick { font: inherit; color: var(--cyan-t); background: none; border: 0; padding: var(--sp-1, 4px) 0; min-height: 28px; cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
+.usage-prov-pick[aria-pressed="true"] { font-weight: 700; }
+.usage-prov-tr.is-selected td { background: var(--well); }
+.usage-prov-detail { display: flex; flex-direction: column; gap: var(--sp-2, 8px); border: 1px solid var(--cyan-t); background: var(--well); padding: var(--sp-2, 8px) var(--sp-3, 12px); min-width: 0; }
+.usage-prov-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2, 8px); }
+.usage-prov-detail-head h3 { margin: 0; font-size: 14px; }
+.usage-prov-close { margin-left: auto; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-alt); border: 1px solid var(--line); min-height: 28px; padding: 0 var(--sp-3, 12px); cursor: pointer; }
+.usage-prov-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--sp-3, 12px); }
+.usage-prov-limits { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-1, 4px); }
+.usage-prov-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-1, 4px) var(--sp-3, 12px); margin: 0; }
+.usage-prov-facts dt { color: var(--muted); }
+.usage-prov-facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .usage-prov-list { grid-template-columns: minmax(0, 1fr); }
+  .usage-prov-row { grid-template-columns: minmax(0, 1fr) auto; min-height: 44px; }
+  .usage-prov-row .usage-prov-limit, .usage-prov-row .usage-prov-spend { grid-column: 1 / -1; }
+  .usage-prov-pick, .usage-prov-close { min-height: 44px; }
+}
+
 /* ---- Desk Psycho U2: cross-squad Needs-you spine in the left sidebar (BoringInbox, src/BoringInbox.tsx) ------------------------
    PC-98 Hypnospace chrome: 1-2px bevels on panel/well fills. Dim text = var(--muted) colour, fully opaque; muted/panel is >= 4.5:1 in
    dark (#b5a5d8 on #21163d) and light (#574268 on #ebe0e8). Scoped to .sidebar so Normal (html[data-vibe="boring"], boring.css) is untouched. */

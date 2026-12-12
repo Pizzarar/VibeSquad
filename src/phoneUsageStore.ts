@@ -2,6 +2,7 @@
 // the URL (?usage=1) with one pushed history entry, so Back / browser Back / Esc close it and a reload keeps it.
 // usa-82 r1: tab switches inside the view push further entries (state {usage:1, usageDepth:n}); closing goes back depth+1 entries in one go.
 import { useSyncExternalStore } from "react";
+const USAGE_PROVIDER_PARAM = "usageProvider"; // = usageHelpers USAGE_PROVIDER_PARAM
 const USAGE_TAB_PARAM = "usageTab"; // = usageHelpers USAGE_TAB_PARAM (not imported: this module is loaded bare by node tests)
 
 let open = false;
@@ -11,7 +12,7 @@ const emit = () => subs.forEach((f) => f());
 const urlOpen = (): boolean => typeof location !== "undefined" && new URLSearchParams(location.search).get("usage") === "1";
 const withUsage = (on: boolean): string => {
   const p = new URLSearchParams(location.search);
-  if (on) p.set("usage", "1"); else { p.delete("usage"); p.delete(USAGE_TAB_PARAM); p.delete("provider"); }
+  if (on) p.set("usage", "1"); else { p.delete("usage"); p.delete(USAGE_TAB_PARAM); p.delete(USAGE_PROVIDER_PARAM); }
   const q = p.toString();
   return `${location.pathname}${q ? `?${q}` : ""}${location.hash}`;
 };

@@ -32,7 +32,8 @@ const PROVIDER_LABEL: Record<string, string> = {
   "antigravity-cli": "Gemini",
   "antigravity-cli/claude-gpt": "Gemini plan · 3rd-party models (Claude/GPT)",
 };
-export const providerLabel = (p: string): string => PROVIDER_LABEL[p] ?? p;
+/** Label for a provider id: the registry label from getUsage().providers[] first, the small built-in map only as a fallback. */
+export const providerLabel = (p: string, providers?: ProviderRow[] | null): string => providers?.find((r) => r.id === p)?.label || PROVIDER_LABEL[p] || p;
 
 /** Hover text for a limit card's name; only the Antigravity 3rd-party pool needs one. */
 export function limitTooltip(l: Pick<LimitRow, "provider" | "poolAgents">): string | undefined {
@@ -187,6 +188,22 @@ export type UsageData = {
   readyTime?: ReadyTime | null;
   compaction?: CompactionStats | null;
   routing?: { routeChangedAt: RouteChangedAt };
+  /** usa-80: one row per registry + custom provider (server/providers-catalog.mjs buildProviderOverview). */
+  providers?: ProviderRow[];
+};
+
+/** usa-80 provider row. Spend/units follow the squad filter; limits, credits and status are global. */
+export type ProviderStatus = "ok" | "capped" | "off" | "stale" | "not installed";
+export type ProviderLimit = { provider: string; pool?: string; window: string; usedPct: number; resetsAt?: string | null; burnPctPerHour?: number; etaToCap?: string | null; checkedAt?: string | null };
+export type ProviderRow = {
+  id: string; label: string; family?: string; custom?: boolean; status: ProviderStatus; statusDetail?: string;
+  limits: ProviderLimit[]; credits?: CreditRow[];
+  agents: { live: number; byRole: Record<string, number> };
+  spendTodayUsd: number; spend7dUsd: number; spendUsd: number; units?: number;
+  costPerUnit: number | null; firstTryPassRate: number | null;
+  reviews: { given: number; received: number };
+  failovers: { in: number; out: number; allCapped: number; windowDays: number };
+  readyTime: { count: number; medianFirstResponseExclQueueMs: number | null; p90FirstResponseExclQueueMs: number | null; medianQueuedMs: number | null } | null;
 };
 
 /** usa-24 autonomy block (server/providers-catalog.mjs getUsage). Ratios are null when their denominator is 0. */
@@ -1259,7 +1276,7 @@ export function buildQualityByModel(units: readonly MergedUnit[] | null | undefi
     });
 }
 
-// usa-82: usage dashboard tabs. State lives in the URL (?usageTab=, ?provider= reserved for usa-83) and localStorage.
+// usa-82: usage dashboard tabs. State lives in the URL (?usageTab=, ?usageProvider= for usa-83) and localStorage.
 // ?usageTab= is its own key: ?tab= belongs to the App URL router (CommandPalette parseUrlState/serializeUrlState: the Overview sub-tab), which
 // strips it. serializeUrlState keeps keys it does not own, so ?usageTab= survives App's URL sync.
 export const USAGE_TABS = [
@@ -1280,7 +1297,7 @@ export const parseUsageTab = (v: string | null | undefined): UsageTab | null => 
 export function resolveUsageTab(search: string, stored: string | null): UsageTab {
   return parseUsageTab(new URLSearchParams(search).get(USAGE_TAB_PARAM)) ?? parseUsageTab(stored) ?? DEFAULT_USAGE_TAB;
 }
-/** URL for a tab: keeps every other param (?usage=1, ?provider=); Overview drops ?usageTab= so the default URL stays clean. */
+/** URL for a tab: keeps every other param (?usage=1, ?usageProvider=); Overview drops ?usageTab= so the default URL stays clean. */
 export function usageTabUrl(loc: { pathname: string; search: string; hash: string }, tab: UsageTab): string {
   const p = new URLSearchParams(loc.search);
   if (tab === DEFAULT_USAGE_TAB) p.delete(USAGE_TAB_PARAM); else p.set(USAGE_TAB_PARAM, tab);
@@ -1296,4 +1313,54 @@ export function nextUsageTab(cur: UsageTab, key: string): UsageTab | null {
   if (key === "Home") return USAGE_TABS[0].key;
   if (key === "End") return USAGE_TABS[n - 1].key;
   return null;
+}
+
+// usa-83: provider overview. Rows, labels and limit order come from getUsage().providers[]; nothing here names a provider.
+/** Nearest-to-cap first (highest usedPct); pool rows (a model pool inside another provider's plan, id "a/b") after the provider's own. */
+export function sortProviderLimits<T extends { provider: string; window: string; usedPct: number; pool?: string }>(limits: readonly T[]): T[] {
+  const pool = (l: T) => (l.pool || l.provider.includes("/") ? 1 : 0);
+  return [...limits].sort((a, b) => pool(a) - pool(b) || b.usedPct - a.usedPct || a.provider.localeCompare(b.provider) || a.window.localeCompare(b.window));
+}
+/** The provider's own limit closest to its cap (pool rows never count), or null when it has none. */
+export function nearestLimit(r: Pick<ProviderRow, "limits">): ProviderLimit | null {
+  const own = r.limits.filter((l) => !l.pool && !l.provider.includes("/"));
+  return own.length ? sortProviderLimits(own)[0] : null;
+}
+/** "62% · 5h", or "no limit data yet" (never 0%) when the provider reports no limit rows. */
+export function providerLimitText(r: Pick<ProviderRow, "limits">): string {
+  const n = nearestLimit(r);
+  return n ? `${Math.round(n.usedPct)}% · ${n.window}` : "no limit data yet";
+}
+export const providerSpendText = (usd: number): string => (usd > 0 ? usdText(usd) : "$0");
+/** Live agents by role as "2 implement · 1 review", biggest first. */
+export function providerRolesText(byRole: Record<string, number> | undefined): string {
+  const e = Object.entries(byRole ?? {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return e.length ? e.map(([k, n]) => `${n} ${k}`).join(" · ") : "none live";
+}
+/** Provider rows in the order the server sent them (registry, then custom); capped first so a problem is never below the fold. */
+export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {
+  const rank = (r: ProviderRow) => (r.status === "capped" ? 0 : r.status === "stale" ? 1 : r.status === "ok" ? 2 : 3);
+  return (rows ?? []).map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).map((x) => x.r);
+}
+
+// usa-83: selected provider. Own URL key (?provider= would collide with the App router like ?tab= did for usa-82) + localStorage.
+export const USAGE_PROVIDER_PARAM = "usageProvider";
+export const USAGE_PROVIDER_KEY = "vs.usage.provider";
+const cleanProvider = (v: string | null | undefined): string | null => (v && /^[A-Za-z0-9._\-\/]{1,64}$/.test(v) ? v : null);
+/** Provider from the URL query, else the stored one, else none (no row selected). */
+export function resolveUsageProvider(search: string, stored: string | null): string | null {
+  return cleanProvider(new URLSearchParams(search).get(USAGE_PROVIDER_PARAM)) ?? cleanProvider(stored);
+}
+/** URL with the provider set (or removed for null); every other param is kept. */
+export function usageProviderUrl(loc: { pathname: string; search: string; hash: string }, id: string | null): string {
+  const p = new URLSearchParams(loc.search);
+  if (id) p.set(USAGE_PROVIDER_PARAM, id); else p.delete(USAGE_PROVIDER_PARAM);
+  const q = p.toString();
+  return `${loc.pathname}${q ? `?${q}` : ""}${loc.hash}`;
+}
+/** Models a provider ran (from byProfile, most runs first). Matches by provider id or family so a custom provider needs no mapping. */
+export function providerModels(profiles: readonly Pick<ProfileRow, "provider" | "model" | "runs">[] | undefined, r: Pick<ProviderRow, "id" | "family">): { model: string; runs: number }[] {
+  const m = new Map<string, number>();
+  for (const p of profiles ?? []) if (p.provider === r.id || (r.family && p.provider === r.family)) { const k = p.model ?? "unknown"; m.set(k, (m.get(k) ?? 0) + p.runs); }
+  return [...m].map(([model, runs]) => ({ model, runs })).sort((a, b) => b.runs - a.runs || a.model.localeCompare(b.model));
 }
