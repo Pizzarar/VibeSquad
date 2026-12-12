@@ -39,12 +39,9 @@ export const PROFILES_BACKUP_SUFFIX = ".bak-p5";
  * pack). The same profiles ROLE_TABLE's modes were taken from, i.e. where today's failover lands for that role.
  */
 export const ROLE_MODE_SOURCES = deepFreeze({
-  lead: { claude: ["Lead - Claude"], "antigravity-cli": ["Lead - Gemini"], opencode: ["Senior Reasoning - DSP"] },
-  brainstorm: {
-    claude: ["Brainstorm - Claude"],
-    "antigravity-cli": ["Brainstorm - Gemini"],
-    opencode: ["Senior Reasoning - DSP"],
-  },
+  ...Object.fromEntries(["lead", "brainstorm"].map(role => [role, Object.fromEntries(
+    DEFAULT_PACK_PROFILES.filter(p => p.role === role).map(p => [p.provider, [p.name]]),
+  )])),
   planner: { claude: ["Planner - Sonnet"], "antigravity-cli": ["Lead - Gemini"], opencode: ["Senior Reasoning - DSP"] },
   implement: {
     claude: ["Implement - Sonnet"],
@@ -132,7 +129,8 @@ export function buildRolesFromProfiles(profilesInput) {
     const modes = {};
     let primary = null;
     const own = {}; // provider -> same-role source (its prompt/tools may differ per provider)
-    for (const fam of def.providers) {
+    // Carry explicit-only modes too, without adding trial providers to automatic routing.
+    for (const fam of new Set([...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
       const src = pick(ROLE_MODE_SOURCES[key]?.[fam] ?? []);
       const fallback = def.modes[fam] ?? {};
       if (!src || routeProviderFamily(src.p.provider) !== fam) {
@@ -147,7 +145,7 @@ export function buildRolesFromProfiles(profilesInput) {
       m.from = src.from;
       modes[fam] = m;
       sources[key][fam] = src.where;
-      if (legacyProfileRole(src.from)?.role === key) {
+      if (src.p.role === key || legacyProfileRole(src.from)?.role === key) {
         own[fam] = src;
         primary ??= src;
       }

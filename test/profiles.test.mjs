@@ -1,3 +1,4 @@
+import { COORDINATOR_PROFILES, coordinatorBody } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,7 +72,7 @@ test("1. Golden fixture round-trips all 20 profiles with every Paseo field ident
   }
 });
 
-test("2. Fresh install with empty Paseo seeds 20-profile default pack with 0 EFI/ord38/C:\\ leaks and warns on project-specific notes", () => {
+test("2. Fresh install with empty Paseo seeds the default pack with 0 EFI/ord38/C:\\ leaks and warns on project-specific notes", () => {
   const env = makeTempEnv();
   try {
     const loaded = loadProfiles(env.profilesPath, {
@@ -81,7 +82,7 @@ test("2. Fresh install with empty Paseo seeds 20-profile default pack with 0 EFI
     assert.equal(loaded.exists, true);
     assert.equal(loaded.seeded, true);
     assert.equal(loaded.needsSetup, false);
-    assert.equal(loaded.profiles.length, 20);
+    assert.equal(loaded.profiles.length, DEFAULT_PACK_PROFILES.length);
 
     const forbidden = /[A-Za-z]:\\/i;
     for (const p of loaded.profiles) {
@@ -420,7 +421,7 @@ test("7. R5: loadProfiles auto-imports Paseo profiles on first run (merging miss
     assert.equal(unimported.seeded, false);
     assert.equal(unimported.source, "paseo-unimported");
 
-    // Default / autoImportPaseo: true imports Paseo profiles + merges missing 20 default pack profiles and persists
+    // Default / autoImportPaseo: true imports Paseo profiles + merges missing default pack profiles and persists
     const imported = loadProfiles(env.profilesPath, {
       paseoConfigPath: env.paseoConfigPath,
       autoImportPaseo: true,
@@ -429,7 +430,7 @@ test("7. R5: loadProfiles auto-imports Paseo profiles on first run (merging miss
     assert.equal(imported.needsSetup, false);
     assert.equal(imported.seeded, true);
     assert.equal(imported.source, "paseo-imported");
-    assert.equal(imported.profiles.length, 21);
+    assert.equal(imported.profiles.length, DEFAULT_PACK_PROFILES.length + 1);
     assert.equal(imported.profiles[0].name, "Custom Paseo Worker");
 
     // When profiles.json already exists on disk and a new profile appears in Paseo config, loadProfiles appends & persists it
@@ -465,7 +466,7 @@ test("7. R5: loadProfiles auto-imports Paseo profiles on first run (merging miss
       paseoConfigPath: env.paseoConfigPath,
       autoImportPaseo: true,
     });
-    assert.equal(notResurrected.profiles.length, 21);
+    assert.equal(notResurrected.profiles.length, DEFAULT_PACK_PROFILES.length + 1);
     assert.equal(notResurrected.profiles.some((p) => p.name === "Second Paseo Agent"), false);
 
     const reloaded = loadProfiles(env.profilesPath, {
@@ -473,10 +474,10 @@ test("7. R5: loadProfiles auto-imports Paseo profiles on first run (merging miss
       mergePaseoIntoExisting: true,
     });
     assert.equal(reloaded.source, "vibesquad");
-    assert.equal(reloaded.profiles.length, 22);
+    assert.equal(reloaded.profiles.length, DEFAULT_PACK_PROFILES.length + 2);
     assert.ok(reloaded.profiles.some((p) => p.name === "Second Paseo Agent"));
     const onDisk = JSON.parse(readFileSync(env.profilesPath, "utf8"));
-    assert.equal(onDisk.profiles.length, 22);
+    assert.equal(onDisk.profiles.length, DEFAULT_PACK_PROFILES.length + 2);
   } finally {
     env.cleanup();
   }
@@ -519,7 +520,7 @@ test("7c. every reviewer/checker profile note carries the cause-vs-symptom gate,
     mkdirSync(join(env.dir, ".paseo"), { recursive: true });
     writeFileSync(env.paseoConfigPath, JSON.stringify({ daemon: { agentProfiles: [] } }), "utf8");
     const synced = syncProfilesToPaseo(DEFAULT_PACK_PROFILES, env.paseoConfigPath);
-    assert.equal(synced.agentProfiles.length, 20);
+    assert.equal(synced.agentProfiles.length, DEFAULT_PACK_PROFILES.length);
     for (const name of gated) {
       assert.ok(synced.agentProfiles.find((p) => p.name === name)?.notes.includes(question), `${name} synced with gate`);
     }
@@ -528,7 +529,7 @@ test("7c. every reviewer/checker profile note carries the cause-vs-symptom gate,
   }
 });
 
-test("8. DEFAULT_PROFILES in src/profiles.ts has all 20 default pack profiles matching DEFAULT_PACK_PROFILES and TeamSettingsModal renders visible profile roster", async () => {
+test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles matching DEFAULT_PACK_PROFILES and TeamSettingsModal renders visible profile roster", async () => {
   const { stripTypeScriptTypes } = await import("node:module");
   const tsPath = resolve(import.meta.dirname, "..", "src", "profiles.ts");
   const tsRaw = readFileSync(tsPath, "utf8");
@@ -540,10 +541,10 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all 20 default pack profiles ma
   const jsSlice = stripTypeScriptTypes(tsRaw.slice(startIdx, endIdx))
     .replace(/^export\s+/gm, "");
   // src/profiles.ts imports GEMINI_TOP_MODEL / GEMINI_CHEAP_MODEL from server/model-ids.mjs: pass the same value into the evaluated slice.
-  const evaluated = new Function("GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL);
+  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL);
 
-  assert.equal(evaluated.DEFAULT_PROFILES.length, 20);
-  assert.equal(DEFAULT_PACK_PROFILES.length, 20);
+  assert.equal(evaluated.DEFAULT_PROFILES.length, DEFAULT_PACK_PROFILES.length);
+  assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);
 
   for (let i = 0; i < DEFAULT_PACK_PROFILES.length; i++) {
     const serverProf = DEFAULT_PACK_PROFILES[i];
@@ -571,7 +572,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all 20 default pack profiles ma
 
   const modalSrc = readFileSync(resolve(import.meta.dirname, "..", "src", "TeamSettingsModal.tsx"), "utf8");
   assert.ok(modalSrc.includes('data-testid="settings-profile-roster"'), "Missing settings-profile-roster in TeamSettingsModal.tsx");
-  assert.ok(modalSrc.includes("Seed Default Pack (20)"), "Missing Seed Default Pack (20) button in TeamSettingsModal.tsx");
+  assert.ok(modalSrc.includes("Seed Default Pack ({DEFAULT_PROFILES.length})"), "Missing Seed Default Pack ({DEFAULT_PROFILES.length}) button in TeamSettingsModal.tsx");
   assert.ok(modalSrc.includes("+ New Profile"), "Missing + New Profile button in TeamSettingsModal.tsx");
 });
 
@@ -852,4 +853,22 @@ test("R19 managed-scratch rule: same text in all sources, after R18 (idea-2040, 
     const src = readFileSync(join(root, rel), "utf8").replace(/\\(['"])/g, "$1");
     assert.ok(src.includes(RULE), `${rel}: missing R19`);
   }
+});
+
+test("coordinator choices exclude watch/off, allow trial explicitly and reconcile stale selections", async () => {
+  const { coordinatorProviders } = await import("../server/coordinator-profiles.mjs");
+  const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");
+  const provider = (...statuses) => ({ label: "Test", models: statuses.map(status => ({ id: status, status })) });
+  const providers = coordinatorProviders({
+    hidden: provider("watch", "off"), trial: provider("off", "trial"), live: provider("watch", "trial", "active"),
+  });
+  assert.deepEqual(providers.map(p => [p.id, p.model]), [["trial", "trial"], ["live", "active"]]);
+  const profiles = ["hidden", "trial", "live", "live"].map((provider, i) => ({ role: "brainstorm", provider, name: String(i) }));
+  const choose = preferred => coordinatorChoices({ providers, profiles }, "brainstorm", preferred);
+  assert.equal(choose("0").selectedProfile, "2");
+  assert.equal(choose("3").choices.length, 2);
+  assert.equal(choose("3").selectedProfile, "3");
+  providers[1].disabled = true;
+  assert.equal(choose("3").selectedProfile, "");
+  assert.equal(choose("1").selectedProfile, "1");
 });

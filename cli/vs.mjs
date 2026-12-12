@@ -1614,9 +1614,10 @@ function commandProfiles(flags) {
       // Roles only: custom (non-legacy) profiles are still spawnable by name, so they stay listed; old names are counted.
       // R1 fu: UX Reviewer - Opus is now a hidden alias of the UX Review role (was listed by name, idea-732).
       const legacy = matched.filter((p) => aliasOf(p));
-      shown = matched.filter((p) => !aliasOf(p));
       const builtinNames = new Set(DEFAULT_PACK_PROFILES.map((d) => String(d.name).toLowerCase()));
       const isBuiltin = (p) => builtinNames.has(String(p.name).toLowerCase());
+      // Explicit coordinator picks already have a role row. Keep them in --role, --name and --json.
+      shown = matched.filter(p => !aliasOf(p) && !(isBuiltin(p) && (p.role === "lead" || p.role === "brainstorm")));
       if (shown.length) process.stdout.write("\nOther profiles (spawn by exact name; [built-in] ships with the server, no role label):\n");
       for (const p of shown) writeProfileRow(p, isBuiltin(p) ? " [built-in]" : "", includeNotes);
       process.stdout.write(`\n${legacy.length} legacy alias${legacy.length === 1 ? "" : "es"} hidden (--aliases)\n`);

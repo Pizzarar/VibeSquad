@@ -67,7 +67,7 @@ test("vs profiles --role / --name / --json keep today's profile rows (lead hando
   assert.equal(lead.status, 0);
   assert.deepEqual(
     lead.stdout.trim().split("\n").map((l) => l.split(" · ")[0]),
-    ["Lead - Claude", "Lead - Gemini"],
+    DEFAULT_PACK_PROFILES.filter(p => p.role === "lead").map(p => p.name),
   );
   const named = run(["--name", "planner"]);
   assert.match(named.stdout, /^Planner - Sonnet · /m);

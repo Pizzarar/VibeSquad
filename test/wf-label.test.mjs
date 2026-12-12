@@ -12,6 +12,10 @@ import { deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../server/wf-labe
 
 test("deriveWfArm: every default pack profile maps to its arm", () => {
   const want = {
+    "Lead - Codex": "codex",
+    "Brainstorm - Codex": "codex",
+    "Lead - OpenCode": "dsp",
+    "Brainstorm - OpenCode": "dsp",
     "Lead - Claude": "opus",
     "Lead - Gemini": "gemini",
     "Brainstorm - Claude": "opus",

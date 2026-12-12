@@ -9,6 +9,7 @@
 // Errors: bad input = 400 with a path-free message; a corrupt file = 500 with a fix-it message (never overwritten); any
 // other fault (fs, lock) = the caller's serverError (500, logged, generic). Writes run under a file lock (handler).
 import { existsSync, readFileSync } from "node:fs";
+import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -126,7 +127,7 @@ function validateRole(label, raw, fallback) {
   if (own(raw, "modes")) {
     if (!isObj(raw.modes)) throw bad(`Role "${label}": modes must be an object`);
     for (const [prov, mode] of Object.entries(raw.modes)) {
-      if (!knownFamily(prov)) throw bad(`Role "${label}": unknown provider "${prov}" in modes`);
+      if (!knownFamily(prov) && !COORDINATOR_PROVIDERS.some(p => p.id === prov)) throw bad(`Role "${label}": unknown provider "${prov}" in modes`);
       if (!isObj(mode)) throw bad(`Role "${label}": mode for ${prov} must be an object`);
       checkEffort(mode.effort, `Role "${label}" ${prov}`);
     }

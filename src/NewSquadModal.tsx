@@ -1,11 +1,12 @@
 // New squad creation modal: add a local folder or clone a GitHub repo (idea-343), auto-fill name, optionally start a Buddy.
+import { coordinatorChoices } from "./coordinatorChoices";
 import { useEffect, useMemo, useState } from "react";
 import {
   getTeams,
   saveTeams,
   type TeamDef,
 } from "./teams";
-import { DEFAULT_PIN_PROFILE, slugLaneId, type Pin, type PinLane } from "./pins";
+import { slugLaneId, type Pin, type PinLane } from "./pins";
 import { useProfiles } from "./profiles";
 import { Modal } from "./TeamActions";
 import { buildNewSquadTeamDef } from "./newSquadDef";
@@ -133,7 +134,6 @@ export function NewSquadModal({
   const [squadName, setSquadName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
   const [startBuddy, setStartBuddy] = useState(true);
-  const [selectedProfile, setSelectedProfile] = useState(DEFAULT_PIN_PROFILE);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [source, setSource] = useState<"path" | "github">("path");
@@ -143,12 +143,8 @@ export function NewSquadModal({
   const [ghDir, setGhDir] = useState("");
   const [ghErr, setGhErr] = useState("");
 
-  const { profiles } = useProfiles();
-  const bsProfiles = useMemo(() => {
-    const bs = profiles.filter((p) => p.role === "brainstorm");
-    return bs.length > 0 ? bs : [{ name: "Brainstorm - Claude" }, { name: "Brainstorm - Gemini" }];
-  }, [profiles]);
-
+  const [preferred, setSelectedProfile] = useState("");
+  const { choices: bsProfiles, selectedProfile } = coordinatorChoices(useProfiles(), "brainstorm", preferred);
   const remote = isRemote();
   // idea-343: From GitHub works on a remote owner device too (the host clones into its own projects folder).
   const github = source === "github";
@@ -198,9 +194,10 @@ export function NewSquadModal({
   }, [ghRepos, ghQuery, ghPicked]);
 
   const errSlots = ghErrorSlots(github ? ghErr : "", err);
-  const canSubmit = github ? ghSpec !== null : remote ? squadName.trim().length > 0 : folderPath.trim().length > 0;
+  const canSubmit = (!startBuddy || !!selectedProfile) && (github ? ghSpec !== null : remote ? squadName.trim().length > 0 : folderPath.trim().length > 0);
 
   const create = async () => {
+    if (!canSubmit) return;
     setBusy(true);
     setErr("");
     try {
@@ -403,10 +400,11 @@ export function NewSquadModal({
               type="button"
               data-testid={`new-squad-profile-${p.name}`}
               className={`tchip ${selectedProfile === p.name ? "on" : ""}`}
+              disabled={p.disabled}
               aria-pressed={selectedProfile === p.name}
               onClick={() => setSelectedProfile(p.name)}
             >
-              {p.name}
+              {p.label}{p.disabled && <small> off</small>}
             </button>
           ))}
         </div>

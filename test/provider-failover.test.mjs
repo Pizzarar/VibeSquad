@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -150,8 +151,8 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   assert.equal(stuckRes.profile.provider, "opencode");
 });
 
-test("4. toPaseoSpawnConfig with usageProviders fails over automatically and preserves 20 default profiles + aliases", () => {
-  assert.equal(DEFAULT_PACK_PROFILES.length, 20);
+test("4. toPaseoSpawnConfig with usageProviders fails over automatically and preserves default profiles + aliases", () => {
+  assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);
   assert.equal(LEGACY_PROFILE_ALIASES["Builder - Gemini"], "Lead - Gemini");
   assert.equal(LEGACY_PROFILE_ALIASES["Reviewer - Gemini"], "Review - Gemini");
   assert.equal(findProfile("Builder - Gemini", DEFAULT_PACK_PROFILES)?.name, "Lead - Gemini");

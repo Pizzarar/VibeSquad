@@ -89,3 +89,29 @@ test("POST /profiles after migration: a role-changing legacy write is a 409 with
   assert.match(r.json?.error ?? "", /Edit Roles and Tier Ladder/);
   assert.equal(readFileSync(PROFILES, "utf8"), migrated, "the refused write left the file alone");
 });
+
+test("profiles GET includes eligible providers and respects providers.disabled without migrating the stored pack", async () => {
+  const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");
+  const { PROVIDERS } = await import("../server/provider-registry.mjs");
+  const before = readFileSync(PROFILES);
+  try {
+    const data = JSON.parse(before);
+    data.providers = { disabled: ["claude"] };
+    writeFileSync(PROFILES, JSON.stringify(data));
+    for (const path of ["/api/profiles", "/__vibesquad/profiles"]) {
+      const { status, json } = await as("owner", "GET", path);
+      assert.equal(status, 200);
+      const { choices, selected } = coordinatorChoices(json, "brainstorm", "Brainstorm - Claude");
+      assert.deepEqual(choices.map(p => p.profile.provider), Object.keys(PROVIDERS).filter(id =>
+        PROVIDERS[id].models.some(m => ["active", "trial"].includes(m.status))));
+      assert.equal(choices.find(p => p.profile.provider === "claude").disabled, true);
+      assert.equal(choices.find(p => p.profile.provider === "codex").disabled, false);
+      assert.equal(selected.disabled, false);
+      assert.equal(selected.status, "active");
+      assert.equal(coordinatorChoices(json, "brainstorm", "Brainstorm - Codex").selected.profile.provider, "codex");
+    }
+    assert.deepEqual(JSON.parse(readFileSync(PROFILES)).profiles.map(p => p.name), data.profiles.map(p => p.name));
+  } finally {
+    writeFileSync(PROFILES, before);
+  }
+});

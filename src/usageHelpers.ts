@@ -1,5 +1,6 @@
 // Pure helpers for UsageDashboard (.ts so node tests can import them).
 
+import { registryLabel } from "../server/coordinator-profiles.mjs";
 import type { InboxCard } from "./types";
 import { etDateTime } from "./etTime.ts";
 
@@ -25,16 +26,10 @@ export type LimitRow = {
   poolAgents?: { count: number; agentIds: string[]; text: string };
 };
 
-const PROVIDER_LABEL: Record<string, string> = {
-  claude: "Claude",
-  deepseek: "DeepSeek",
-  codex: "Codex",
-  opencode: "OpenCode",
-  "antigravity-cli": "Gemini",
-  "antigravity-cli/claude-gpt": "Gemini plan · 3rd-party models (Claude/GPT)",
-};
-/** Label for a provider id: the registry label from getUsage().providers[] first, the small built-in map only as a fallback. */
-export const providerLabel = (p: string, providers?: ProviderRow[] | null): string => providers?.find((r) => r.id === p)?.label || PROVIDER_LABEL[p] || p;
+/** Usage can supply custom labels. The shared plan has its own billing description. */
+export const providerLabel = (p: string, providers?: ProviderRow[] | null): string =>
+  providers?.find(r => r.id === p)?.label ||
+  (p === "antigravity-cli/claude-gpt" ? "Gemini plan · 3rd-party models (Claude/GPT)" : registryLabel(p)) || p;
 
 /** Hover text for a limit card's name; only the Antigravity 3rd-party pool needs one. */
 export function limitTooltip(l: Pick<LimitRow, "provider" | "poolAgents">): string | undefined {
@@ -1685,9 +1680,9 @@ export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: strin
 /** Review-matrix family key -> label. Keys are workflow families (providerFamily), not provider ids. */
 export function familyLabel(key: string, providers?: readonly { id: string; label?: string }[]): string {
   const k = String(key ?? "").trim();
-  const known: Record<string, string> = { claude: "Claude", gemini: "Gemini", dsp: "DeepSeek/OpenCode", codex: "Codex", unknown: "Unknown" };
-  if (known[k.toLowerCase()]) return known[k.toLowerCase()];
-  return providers?.find((p) => p.id === k)?.label ?? k;
+  const id = k.toLowerCase();
+  if (id === "unknown") return "Unknown";
+  return registryLabel(id === "dsp" ? "deepseek" : id, true) ?? providers?.find(p => p.id === k)?.label ?? k;
 }
 /** Failover header: "Showing N of TOTAL (7d) · K all capped" (never presents the list length as the total or as "newest N"). */
 export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined, shown: number = listLen): string {

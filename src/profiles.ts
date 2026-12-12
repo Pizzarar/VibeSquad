@@ -1,3 +1,4 @@
+import { COORDINATOR_PROFILES, coordinatorBody, COORDINATOR_PROVIDERS, type CoordinatorProvider } from "../server/coordinator-profiles.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
@@ -97,6 +98,7 @@ export type ProfilesState = {
   paseoProfiles: Profile[];
   diff: ProfileDiffEntry[];
   warningsByProfile: Record<string, string[]>;
+  providers: CoordinatorProvider[];
   installedProviders: string[];
   /** Schema v2 (P5b): set once the server sends roles (P5d); absent = v1. */
   schemaVersion?: number;
@@ -227,60 +229,11 @@ const UX_REVIEWER_NOTE_BODY = [
 const note = (body: string) => `${SHARED_NOTE_PREFIX}\n\n${body}`;
 
 export const DEFAULT_PROFILES: Profile[] = [
-  {
-    id: "agent_profile_mut29zs5_43hj7ob2leq",
-    name: "Lead - Claude",
-    role: "lead",
-    icon: "brain",
-    color: "orange",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: note(LEAD_NOTE_BODY),
-    brief: LEAD_BRIEF,
-  },
-  {
-    id: "agent_profile_mvvfgdj7_7n0kl0cefr6",
-    name: "Lead - Gemini",
-    role: "lead",
-    icon: "brain",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: { approvalPolicy: "skip", shareMcp: "on" },
-    notes: note(`${LEAD_NOTE_BODY}\nYour planning docs are Gemini-written, so Review with provider=claude reviews them.`),
-    brief: LEAD_BRIEF,
-  },
-  {
-    id: "agent_profile_mvtxojgu_d9xphn5qczt",
-    name: "Brainstorm - Claude",
-    role: "brainstorm",
-    icon: "flask",
-    color: "orange",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: note(BRAINSTORM_NOTE_BODY),
-    brief: BRAINSTORM_BRIEF,
-  },
-  {
-    id: "agent_profile_mvvfejr0_bsr00nolmzo",
-    name: "Brainstorm - Gemini",
-    role: "brainstorm",
-    icon: "flask",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: { approvalPolicy: "skip", shareMcp: "on" },
-    notes: note(`${BRAINSTORM_NOTE_BODY}\nBrainstorm on Gemini: the failover when Claude is capped, or picked with provider=antigravity-cli. Judge it like any role: first-try results, then fix-after-merge, then fit; $ only breaks ties.`),
-    brief: BRAINSTORM_BRIEF,
-  },
+  ...COORDINATOR_PROFILES.map(p => ({
+    ...p,
+    notes: note(coordinatorBody(p, LEAD_NOTE_BODY, BRAINSTORM_NOTE_BODY)),
+    brief: p.role === "lead" ? LEAD_BRIEF : BRAINSTORM_BRIEF,
+  })),
   {
     id: "agent_profile_mvudgq9z_vbjndxtxxfg",
     name: "Spec - Opus",
@@ -586,7 +539,8 @@ let state: ProfilesState = {
   paseoProfiles: DEFAULT_PROFILES,
   diff: [],
   warningsByProfile: {},
-  installedProviders: ["claude", "antigravity-cli", "opencode", "codex", "codewhale"],
+  providers: COORDINATOR_PROVIDERS,
+  installedProviders: COORDINATOR_PROVIDERS.map(p => p.id),
 };
 
 /** Shipped role table (mirror of server/role-route.mjs ROLE_TABLE) for the demo build and an offline Settings screen. */
@@ -687,6 +641,7 @@ export async function fetchProfiles(): Promise<ProfilesState> {
       paseoProfiles,
       diff: Array.isArray(body.diff) ? body.diff : [],
       warningsByProfile: body.warningsByProfile ?? {},
+      providers: Array.isArray(body.providers) ? body.providers : COORDINATOR_PROVIDERS,
       installedProviders:
         Array.isArray(body.installedProviders) && body.installedProviders.length
           ? body.installedProviders

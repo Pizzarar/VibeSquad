@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
@@ -18,6 +19,7 @@ const toastCalls = [];
 let nextSpinUpError = null;
 
 globalThis.__vsTestMocks = {
+  profiles: { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS.map(p => ({ ...p, disabled: p.id === "claude" })) },
   isRemote: () => mockRemote,
   spinUpPin: async (pin, profile) => {
     spinUpCalls.push({ pin, profile });
@@ -49,7 +51,7 @@ function stubModuleFor(specifier) {
   }
   if (specifier === "./profiles") {
     return [
-      "export const useProfiles = () => ({ profiles: [{ name: 'Brainstorm - Claude', role: 'brainstorm' }, { name: 'Brainstorm - Gemini', role: 'brainstorm' }] });",
+      "export const useProfiles = () => globalThis.__vsTestMocks.profiles;",
       "export const findProfile = () => undefined;",
       "export const getProfiles = () => [];",
     ].join("\n");
@@ -244,6 +246,9 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
     assert.match(localHtml, /data-testid="new-squad-profile-chips"/);
     assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Gemini"/);
 
+    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Codex"/);
+    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Claude"[^>]*disabled=""[^>]*aria-pressed="false"[^>]*>Claude<small> off/);
+    assert.equal((localHtml.match(/data-testid="new-squad-profile-Brainstorm/g) ?? []).length, COORDINATOR_PROVIDERS.length);
     mockRemote = true;
     try {
       const remoteHtml = renderToStaticMarkup(React.createElement(NewSquadModal, { onClose: () => {}, onCreated: () => {} }));

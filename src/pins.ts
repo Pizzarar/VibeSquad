@@ -2,6 +2,7 @@
 // clicks; its Brainstorm, Lead and Workers are swappable occupants behind it.
 // This file is the shared contract for the pinned-team UI. Keep it pure (no fetch, no React):
 // steps 1 (sidebar + grid), 2 (focus rail) and 3 (resolver + quick start) all build on it.
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import type { LaneDef, Member, TeamDef, TeamView } from "./teams.ts";
 import { attentionItems, countedItems } from "./attentionItems.ts";
 import { UNASSIGNED, brainstormUsedTokens, findAuditLane, countsAsNeedsYou, formerNewest, isFormerBrainstormMember, isHiddenLane, isHubLane, isTopicBrainstorm } from "./teams.ts";
@@ -256,7 +257,9 @@ export function resolvePin(pin: Pin): PinResolution {
 }
 
 /** Profile a pin quick-starts with when it has no `lastProfile` yet. */
-export const DEFAULT_PIN_PROFILE = "Brainstorm - Claude";
+export const DEFAULT_PIN_PROFILE = COORDINATOR_PROFILES.find(p =>
+  p.role === "brainstorm" && COORDINATOR_PROVIDERS.some(row => row.id === p.provider && row.status === "active"),
+)?.name ?? "";
 
 /** Returns a copy of the squad list with one lane's pin fields (or its display name) patched (for saveTeams). */
 export function patchLane(

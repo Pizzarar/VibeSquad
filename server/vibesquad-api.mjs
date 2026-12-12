@@ -1,4 +1,6 @@
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { isProfileDisabled } from "./provider-failover.mjs";
 import { PROVIDER_IDS } from "./provider-registry.mjs";
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
@@ -1716,6 +1718,7 @@ async function handleProfiles(req, res) {
   try {
     if (req.method === "GET") {
       const state = loadProfiles(undefined, { autoImportPaseo: true, listBuiltins: true }); // idea-274
+      const disabledProviders = readDisabledProviders();
       const diff = diffProfiles(state.profiles, state.paseoProfiles);
       const warningsByProfile = { ...(state.warningsByProfile ?? {}) };
       for (const d of diff) {
@@ -1732,6 +1735,9 @@ async function handleProfiles(req, res) {
         providerOverrides: state.providerOverrides ?? {},
         diff,
         warningsByProfile,
+        providers: COORDINATOR_PROVIDERS.map(p => ({
+          ...p, disabled: isProfileDisabled({ provider: p.id, model: p.model }, { disabledProviders }),
+        })),
         installedProviders: state.installedProviders,
       });
     }

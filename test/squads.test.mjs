@@ -1,3 +1,4 @@
+import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -47,7 +48,7 @@ test("1. Prompt layers and default profiles include Buddy mascot and spin-up-a-b
 
   // DEFAULT_PROFILES in server/profiles.mjs
   assert.equal(Array.isArray(DEFAULT_PROFILES), true);
-  assert.equal(DEFAULT_PROFILES.length, 20);
+  assert.equal(DEFAULT_PROFILES.length, 16 + COORDINATOR_PROFILES.length);
   assert.equal(DEFAULT_PROFILES, DEFAULT_PACK_PROFILES);
 
   const forbidden = /[A-Za-z]:\\/i;
