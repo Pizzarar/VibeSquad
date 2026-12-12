@@ -187,7 +187,7 @@ export type UsageData = {
   burstCohorts?: BurstCohorts;
   readyTime?: ReadyTime | null;
   compaction?: CompactionStats | null;
-  routing?: { routeChangedAt: RouteChangedAt };
+  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: { role: string; provider: string; runs: number; costUsd: number; turns: number }[] };
   /** usa-80: one row per registry + custom provider (server/providers-catalog.mjs buildProviderOverview). */
   providers?: ProviderRow[];
 };
@@ -200,6 +200,8 @@ export type ProviderRow = {
   limits: ProviderLimit[]; credits?: CreditRow[];
   agents: { live: number; byRole: Record<string, number> };
   spendTodayUsd: number; spend7dUsd: number; spendUsd: number; units?: number;
+  /** usa-83 r1: last 7 days, oldest first, zero days kept. */
+  spendByDay?: { day: string; costUsd: number }[];
   costPerUnit: number | null; firstTryPassRate: number | null;
   reviews: { given: number; received: number };
   failovers: { in: number; out: number; allCapped: number; windowDays: number };
@@ -1337,6 +1339,21 @@ export function providerRolesText(byRole: Record<string, number> | undefined): s
   const e = Object.entries(byRole ?? {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return e.length ? e.map(([k, n]) => `${n} ${k}`).join(" · ") : "none live";
 }
+/** Roles a provider filled in the last 7d (routing.roleProvider7d), most runs first: "implement 120 · review 80". "none in 7d" when empty. */
+export function providerRoles7dText(rp: readonly { role: string; provider: string; runs: number }[] | undefined, id: string): string {
+  const m = new Map<string, number>();
+  for (const g of rp ?? []) if (g.provider === id && g.runs > 0) m.set(g.role, (m.get(g.role) ?? 0) + g.runs);
+  const e = [...m].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return e.length ? e.map(([k, n]) => `${k} ${n}`).join(" · ") : "none in 7d";
+}
+/** Sparkline geometry for spendByDay: bar heights as 0..100 percentages of the max, plus a text total for screen readers. */
+export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string } | null {
+  if (!days || !days.length) return null;
+  const max = Math.max(...days.map((d) => d.costUsd), 0);
+  const bars = days.map((d) => ({ day: d.day, costUsd: d.costUsd, pct: max > 0 ? Math.max(d.costUsd > 0 ? 6 : 0, Math.round((d.costUsd / max) * 100)) : 0 }));
+  const total = days.reduce((a, d) => a + d.costUsd, 0);
+  return { bars, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
+}
 /** Provider rows in the order the server sent them (registry, then custom); capped first so a problem is never below the fold. */
 export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {
   const rank = (r: ProviderRow) => (r.status === "capped" ? 0 : r.status === "stale" ? 1 : r.status === "ok" ? 2 : 3);
@@ -1359,8 +1376,10 @@ export function usageProviderUrl(loc: { pathname: string; search: string; hash: 
   return `${loc.pathname}${q ? `?${q}` : ""}${loc.hash}`;
 }
 /** Models a provider ran (from byProfile, most runs first). Matches by provider id or family so a custom provider needs no mapping. */
-export function providerModels(profiles: readonly Pick<ProfileRow, "provider" | "model" | "runs">[] | undefined, r: Pick<ProviderRow, "id" | "family">): { model: string; runs: number }[] {
+export function providerModels(profiles: readonly Pick<ProfileRow, "provider" | "model" | "runs">[] | undefined, r: Pick<ProviderRow, "id" | "family">, allIds?: readonly string[]): { model: string; runs: number }[] {
   const m = new Map<string, number>();
-  for (const p of profiles ?? []) if (p.provider === r.id || (r.family && p.provider === r.family)) { const k = p.model ?? "unknown"; m.set(k, (m.get(k) ?? 0) + p.runs); }
+  // family only matches when it is not itself a provider id (a custom provider with family=claude must not list Claude's models)
+  const famOk = !!r.family && r.family !== r.id && !(allIds ?? []).includes(r.family);
+  for (const p of profiles ?? []) if (p.provider === r.id || (famOk && p.provider === r.family)) { const k = p.model ?? "unknown"; m.set(k, (m.get(k) ?? 0) + p.runs); }
   return [...m].map(([model, runs]) => ({ model, runs })).sort((a, b) => b.runs - a.runs || a.model.localeCompare(b.model));
 }

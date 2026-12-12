@@ -7,7 +7,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 import {
-  sortProviderLimits, nearestLimit, providerLimitText, providerLabel, sortProviders, providerModels, providerRolesText,
+  providerRoles7dText, spendSparkline, sortProviderLimits, nearestLimit, providerLimitText, providerLabel, sortProviders, providerModels, providerRolesText,
   USAGE_PROVIDER_PARAM, resolveUsageProvider, usageProviderUrl,
 } from "../src/usageHelpers.ts";
 
@@ -46,6 +46,19 @@ test("usa-83: capped rows sort first, server order kept inside a status; models 
   assert.deepEqual(providerModels([{ provider: "qwen-local", model: "m1", runs: 2 }, { provider: "qwen-local", model: "m2", runs: 5 }, { provider: "x", model: "m3", runs: 9 }], { id: "qwen-local" }), [{ model: "m2", runs: 5 }, { model: "m1", runs: 2 }]);
   assert.equal(providerRolesText({ review: 1, implement: 2 }), "2 implement · 1 review");
   assert.equal(providerRolesText({}), "none live");
+});
+
+test("usa-83 r1: roles (7d) text per provider, sparkline geometry, providerModels family guard", () => {
+  const rp = [{ role: "review", provider: "x", runs: 80 }, { role: "implement", provider: "x", runs: 120 }, { role: "implement", provider: "y", runs: 5 }];
+  assert.equal(providerRoles7dText(rp, "x"), "implement 120 · review 80");
+  assert.equal(providerRoles7dText(rp, "z"), "none in 7d");
+  const sp = spendSparkline([{ day: "2026-12-11", costUsd: 0 }, { day: "2026-12-12", costUsd: 4 }]);
+  assert.deepEqual(sp.bars.map((b) => b.pct), [0, 100]);
+  assert.match(sp.label, /total \$4/);
+  assert.equal(spendSparkline([]), null);
+  const profs = [{ provider: "claude", model: "opus", runs: 3 }, { provider: "q", model: "m", runs: 1 }];
+  assert.deepEqual(providerModels(profs, { id: "custom-c", family: "claude" }, ["claude", "custom-c"]), [], "family that is itself a provider id is not borrowed");
+  assert.deepEqual(providerModels(profs, { id: "custom-c", family: "q" }, ["claude", "custom-c"]), [{ model: "m", runs: 1 }]);
 });
 
 test("usa-83: ?usageProvider= is its own key, keeps other params, and round-trips", () => {
@@ -188,6 +201,28 @@ test("usa-83 e2e: Providers table, row click opens detail + sets ?usageProvider=
     await page.locator(".usage-prov-close").click();
     assert.equal(await page.locator('[data-testid="usage-provider-detail"]').count(), 0);
     assert.equal(await provParam(page), null);
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+test("usa-83 r1 e2e: detail shows Roles (7d) for a provider with zero live agents, a spend sparkline, and Escape closes it", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: (d) => { d.providers.find((p) => p.id === "codex").agents = { live: 0, byRole: {} }; } });
+  try {
+    await openDesktopUsage(page);
+    await page.locator('[data-testid="usage-tab-providers"]').click();
+    // clicking the row's number cell (not the name button) opens the detail
+    await page.locator('[data-testid="usage-provider-row"][data-provider="codex"] td').nth(2).click();
+    const d = page.locator('[data-testid="usage-provider-detail"]');
+    assert.equal(await d.getAttribute("data-provider"), "codex");
+    assert.equal((await d.locator('[data-testid="usage-provider-roles7d"]').innerText()).trim(), "implement 9 · review 4");
+    await page.locator('[data-testid="usage-provider-row"][data-provider="claude"] .usage-prov-pick').click();
+    const sp = d.locator('[data-testid="usage-provider-spark"]');
+    assert.equal(await sp.locator(".usage-prov-spend-bar, .usage-prov-spark-bar").count(), 7);
+    assert.match(await sp.getAttribute("aria-label"), /last 7 days.*total \$/);
+    await page.locator('[data-testid="usage-provider-row"][data-provider="claude"] .usage-prov-pick').focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator('[data-testid="usage-provider-detail"]').count(), 0, "Escape closes the detail");
     assert.deepEqual(errs, []);
   } finally { await context.close(); }
 });

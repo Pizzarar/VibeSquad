@@ -2509,7 +2509,7 @@
     "reviewRounds": 33,
     "mergedAt": "2026-11-25T19:08:05.000Z",
     "firstBranchCtMs": 1795622262000,
-    "subject": "Merge unit-ui-project-order: Main project pinned atop the Normal sidebar (one Main per install in local teams.json; compact header with Open to its Buddy, sticky, sized by content with footer kept on-screen) + project reorder (drag within folder, \u22ef Move up/down, Escape cancels); phone picker lists Main first then saved order (@ui-bois PLAN_PROJECT_ORDER O1+O2; Review-Gemini PASS 0/0/0 ba32dc73 rn-02d6c52c609a, vs verdict ok; UX R33e PASS 0/0/0 8d9d7948 rn-6e5d707dc607 after R33-R33d fix rounds, ui:clicks boring 0 hits; suite on merged tree 722b01b6 6129/6056/0 fail)",
+    "subject": "Merge unit-ui-project-order: Main project pinned atop the Normal sidebar (one Main per install in local teams.json; compact header with Open to its Buddy, sticky, sized by content with footer kept on-screen) + project reorder (drag within folder, ⋯ Move up/down, Escape cancels); phone picker lists Main first then saved order (@ui-bois PLAN_PROJECT_ORDER O1+O2; Review-Gemini PASS 0/0/0 ba32dc73 rn-02d6c52c609a, vs verdict ok; UX R33e PASS 0/0/0 8d9d7948 rn-6e5d707dc607 after R33-R33d fix rounds, ui:clicks boring 0 hits; suite on merged tree 722b01b6 6129/6056/0 fail)",
     "locAdded": 0,
     "locDeleted": 0,
     "filesChanged": 0,
@@ -3111,7 +3111,7 @@
     "reviewRounds": 10,
     "mergedAt": "2026-11-25T16:42:59.000Z",
     "firstBranchCtMs": 1795617545000,
-    "subject": "Merge unit-per-r2-spawn-transparency: spawn result + drawer/phone chips show Role \u00b7 model \u00b7 reason, vs.model = model actually run, New Agent badge matches server walk (@per PLAN_PER_ROLES_LADDER_1125 R2 + R0 lows + idea-962; Tier A Review-Gemini PASS 0/0/0 ad302f1f rn-a610873c8f71 + Review-Opus PASS 0/0/0 rn-42581f956c61; UX PASS 0/0/1 rn-50ac8369379f; vs verdict ok)",
+    "subject": "Merge unit-per-r2-spawn-transparency: spawn result + drawer/phone chips show Role · model · reason, vs.model = model actually run, New Agent badge matches server walk (@per PLAN_PER_ROLES_LADDER_1125 R2 + R0 lows + idea-962; Tier A Review-Gemini PASS 0/0/0 ad302f1f rn-a610873c8f71 + Review-Opus PASS 0/0/0 rn-42581f956c61; UX PASS 0/0/1 rn-50ac8369379f; vs verdict ok)",
     "locAdded": 0,
     "locDeleted": 0,
     "filesChanged": 0,
@@ -3257,7 +3257,7 @@
     "reviewRounds": 23,
     "mergedAt": "2026-11-25T15:54:35.000Z",
     "firstBranchCtMs": 1795615756000,
-    "subject": "Merge unit-ui-crunch-toggle: Crunch mode toggle on every surface (Normal topbar pill \"Crunch off/on\" last in actions, Psycho chip, Squad settings, phone drawer row, Settings search, palette \"Turn Crunch on/off \u00b7 <Squad>\"); per-Squad serialized writes with failed-save rollback; Storybook-aware current Squad (@ui-bois PLAN_CRUNCH_MODE C3; Review-Gemini r4 PASS 0/0/0 10eb3a72 rn-f969ef18818e + delta r5 PASS 0/0/0 6e664aec rn-69fdb561695a, vs verdict ok; UX R26c PASS 0/0/1 rn-7e33a825bd77; suite on merged tree 47abbe9e 6052/5979/0 fail)",
+    "subject": "Merge unit-ui-crunch-toggle: Crunch mode toggle on every surface (Normal topbar pill \"Crunch off/on\" last in actions, Psycho chip, Squad settings, phone drawer row, Settings search, palette \"Turn Crunch on/off · <Squad>\"); per-Squad serialized writes with failed-save rollback; Storybook-aware current Squad (@ui-bois PLAN_CRUNCH_MODE C3; Review-Gemini r4 PASS 0/0/0 10eb3a72 rn-f969ef18818e + delta r5 PASS 0/0/0 6e664aec rn-69fdb561695a, vs verdict ok; UX R26c PASS 0/0/1 rn-7e33a825bd77; suite on merged tree 47abbe9e 6052/5979/0 fail)",
     "locAdded": 0,
     "locDeleted": 0,
     "filesChanged": 0,
@@ -3677,7 +3677,7 @@
    "model": "claude-opus-5-5",
    "stakes": "normal",
    "jobKind": "lead",
-   "profile": "claude-opus-5-5 \u00b7 normal (lead)",
+   "profile": "claude-opus-5-5 · normal (lead)",
    "role": "lead",
    "runs": 396,
    "turns": 13815,
@@ -3715,7 +3715,7 @@
    "model": "claude-opus-5-5",
    "stakes": "tierA-invariant",
    "jobKind": "implementer",
-   "profile": "claude-opus-5-5 \u00b7 tierA-invariant (implementer)",
+   "profile": "claude-opus-5-5 · tierA-invariant (implementer)",
    "role": "worker",
    "runs": 438,
    "turns": 708,
@@ -3753,7 +3753,7 @@
    "model": "claude-sonnet-5-5",
    "stakes": "normal",
    "jobKind": "implementer",
-   "profile": "claude-sonnet-5-5 \u00b7 normal (implementer)",
+   "profile": "claude-sonnet-5-5 · normal (implementer)",
    "role": "worker",
    "runs": 1272,
    "turns": 2998,
@@ -3791,7 +3791,7 @@
    "model": "claude-opus-5-5",
    "stakes": "normal",
    "jobKind": "brainstorm",
-   "profile": "claude-opus-5-5 \u00b7 normal (brainstorm)",
+   "profile": "claude-opus-5-5 · normal (brainstorm)",
    "role": "brainstorm",
    "runs": 181,
    "turns": 2821,
@@ -3829,7 +3829,7 @@
    "model": "gemini-3.8-flash",
    "stakes": "normal",
    "jobKind": "digest",
-   "profile": "gemini-3.8-flash \u00b7 normal (digest)",
+   "profile": "gemini-3.8-flash · normal (digest)",
    "role": "worker",
    "runs": 6971,
    "turns": 6658,
@@ -3867,7 +3867,7 @@
    "model": "gemini-4-argon",
    "stakes": "normal",
    "jobKind": "reviewer",
-   "profile": "gemini-4-argon \u00b7 normal (reviewer)",
+   "profile": "gemini-4-argon · normal (reviewer)",
    "role": "worker",
    "runs": 691,
    "turns": 1341,
@@ -3905,7 +3905,7 @@
    "model": "gemini-4-neon",
    "stakes": "normal",
    "jobKind": "reviewer",
-   "profile": "gemini-4-neon \u00b7 normal (reviewer)",
+   "profile": "gemini-4-neon · normal (reviewer)",
    "role": "worker",
    "runs": 666,
    "turns": 910,
@@ -3943,7 +3943,7 @@
    "model": "claude-opus-5-5",
    "stakes": "normal",
    "jobKind": "implementer",
-   "profile": "claude-opus-5-5 \u00b7 normal (implementer)",
+   "profile": "claude-opus-5-5 · normal (implementer)",
    "role": "worker",
    "runs": 150,
    "turns": 287,
@@ -4577,7 +4577,7 @@
    "costCoverage": 0
   },
   {
-   "workflowMode": "claude-sonnet-5-5 \u00b7 normal -> gemini-review",
+   "workflowMode": "claude-sonnet-5-5 · normal -> gemini-review",
    "wfSource": "derived",
    "implementerModel": "claude-sonnet-5-5",
    "stakes": "normal",
@@ -4649,7 +4649,7 @@
    "costCoverage": 0.857
   },
   {
-   "workflowMode": "claude-opus-5-5 \u00b7 tierA-invariant -> gemini-review",
+   "workflowMode": "claude-opus-5-5 · tierA-invariant -> gemini-review",
    "wfSource": "derived",
    "implementerModel": "claude-opus-5-5",
    "stakes": "tierA-invariant",
@@ -4667,7 +4667,7 @@
    "costCoverage": 1
   },
   {
-   "workflowMode": "deepseek/deepseek-v4-pro \u00b7 normal -> gemini-review",
+   "workflowMode": "deepseek/deepseek-v4-pro · normal -> gemini-review",
    "wfSource": "derived",
    "implementerModel": "deepseek/deepseek-v4-pro",
    "stakes": "normal",
@@ -4764,7 +4764,7 @@
    },
    {
     "key": "2-3",
-    "label": "2\u20133",
+    "label": "2–3",
     "units": 380,
     "insufficient": false,
     "firstTryPassRate": 0.55,
@@ -4802,7 +4802,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 280,
       "insufficient": false,
       "firstTryPassRate": 0.49,
@@ -4838,7 +4838,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 11,
       "insufficient": false,
       "firstTryPassRate": 0.45,
@@ -4874,7 +4874,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 67,
       "insufficient": false,
       "firstTryPassRate": 0.65,
@@ -4910,7 +4910,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 22,
       "insufficient": false,
       "firstTryPassRate": 0.78,
@@ -4948,7 +4948,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 152,
       "insufficient": false,
       "firstTryPassRate": 0.52,
@@ -4984,7 +4984,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 30,
       "insufficient": false,
       "firstTryPassRate": 0.55,
@@ -5020,7 +5020,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 13,
       "insufficient": false,
       "firstTryPassRate": 0.67,
@@ -5056,7 +5056,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 17,
       "insufficient": false,
       "firstTryPassRate": 0.59,
@@ -5092,7 +5092,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 20,
       "insufficient": false,
       "firstTryPassRate": 0.69,
@@ -5128,7 +5128,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 9,
       "insufficient": false,
       "firstTryPassRate": 0.5,
@@ -5164,7 +5164,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 21,
       "insufficient": false,
       "firstTryPassRate": 0.06,
@@ -5200,7 +5200,7 @@
      },
      {
       "key": "2-3",
-      "label": "2\u20133",
+      "label": "2–3",
       "units": 11,
       "insufficient": false,
       "firstTryPassRate": null,
@@ -5281,12 +5281,42 @@
     "medianFirstResponseExclQueueMs": 4000,
     "p90FirstResponseExclQueueMs": 9000,
     "medianQueuedMs": 1200
-   }
+   },
+   "spendByDay": [
+    {
+     "day": "2026-12-06",
+     "costUsd": 0.5
+    },
+    {
+     "day": "2026-12-07",
+     "costUsd": 1.0
+    },
+    {
+     "day": "2026-12-08",
+     "costUsd": 1.5
+    },
+    {
+     "day": "2026-12-09",
+     "costUsd": 2.0
+    },
+    {
+     "day": "2026-12-10",
+     "costUsd": 2.5
+    },
+    {
+     "day": "2026-12-11",
+     "costUsd": 3.0
+    },
+    {
+     "day": "2026-12-12",
+     "costUsd": 3.5
+    }
+   ]
   },
   {
    "id": "antigravity-cli",
    "label": "Gemini",
-   "family": "antigravity-cli",
+   "family": "gemini",
    "custom": false,
    "status": "capped",
    "statusDetail": "5h window at 100%",
@@ -5345,7 +5375,37 @@
     "medianFirstResponseExclQueueMs": 4000,
     "p90FirstResponseExclQueueMs": 9000,
     "medianQueuedMs": 1200
-   }
+   },
+   "spendByDay": [
+    {
+     "day": "2026-12-06",
+     "costUsd": 0.5
+    },
+    {
+     "day": "2026-12-07",
+     "costUsd": 1.0
+    },
+    {
+     "day": "2026-12-08",
+     "costUsd": 1.5
+    },
+    {
+     "day": "2026-12-09",
+     "costUsd": 2.0
+    },
+    {
+     "day": "2026-12-10",
+     "costUsd": 2.5
+    },
+    {
+     "day": "2026-12-11",
+     "costUsd": 3.0
+    },
+    {
+     "day": "2026-12-12",
+     "costUsd": 3.5
+    }
+   ]
   },
   {
    "id": "codex",
@@ -5383,7 +5443,37 @@
     "medianFirstResponseExclQueueMs": 4000,
     "p90FirstResponseExclQueueMs": 9000,
     "medianQueuedMs": 1200
-   }
+   },
+   "spendByDay": [
+    {
+     "day": "2026-12-06",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-07",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-08",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-09",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-10",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-11",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-12",
+     "costUsd": 0
+    }
+   ]
   },
   {
    "id": "deepseek",
@@ -5419,7 +5509,37 @@
     "medianFirstResponseExclQueueMs": 4000,
     "p90FirstResponseExclQueueMs": 9000,
     "medianQueuedMs": 1200
-   }
+   },
+   "spendByDay": [
+    {
+     "day": "2026-12-06",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-07",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-08",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-09",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-10",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-11",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-12",
+     "costUsd": 0
+    }
+   ]
   },
   {
    "id": "opencode",
@@ -5455,7 +5575,37 @@
     "medianFirstResponseExclQueueMs": 4000,
     "p90FirstResponseExclQueueMs": 9000,
     "medianQueuedMs": 1200
-   }
+   },
+   "spendByDay": [
+    {
+     "day": "2026-12-06",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-07",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-08",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-09",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-10",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-11",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-12",
+     "costUsd": 0
+    }
+   ]
   },
   {
    "id": "qwen-local",
@@ -5501,7 +5651,62 @@
     "medianFirstResponseExclQueueMs": 4000,
     "p90FirstResponseExclQueueMs": 9000,
     "medianQueuedMs": 1200
-   }
+   },
+   "spendByDay": [
+    {
+     "day": "2026-12-06",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-07",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-08",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-09",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-10",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-11",
+     "costUsd": 0
+    },
+    {
+     "day": "2026-12-12",
+     "costUsd": 0
+    }
+   ]
   }
- ]
+ ],
+ "routing": {
+  "roleProvider7d": [
+   {
+    "role": "implement",
+    "provider": "codex",
+    "runs": 9,
+    "costUsd": 0,
+    "turns": 3
+   },
+   {
+    "role": "review",
+    "provider": "codex",
+    "runs": 4,
+    "costUsd": 0,
+    "turns": 1
+   },
+   {
+    "role": "implement",
+    "provider": "claude",
+    "runs": 20,
+    "costUsd": 1,
+    "turns": 5
+   }
+  ]
+ }
 }

@@ -27,9 +27,9 @@ export function openPhoneUsage(): void {
 /** A usage tab switch. With the phone view open the switch is its own history entry (Back steps tab by tab, then out), tagged with its
  * depth so close can undo them all; otherwise (desktop Usage is not a routed screen: Back there would leave it for the project page)
  * the entry is replaced in place, so Back never lands on a dead duplicate. */
-export function navigateUsageTab(url: string): void {
+export function navigateUsageTab(url: string, replace = false): void {
   const st = history.state;
-  if (open && urlOpen() && st?.usage === 1) history.pushState({ ...st, usage: 1, usageDepth: (st.usageDepth ?? 0) + 1 }, "", url);
+  if (!replace && open && urlOpen() && st?.usage === 1) history.pushState({ ...st, usage: 1, usageDepth: (st.usageDepth ?? 0) + 1 }, "", url);
   else history.replaceState(st ?? null, "", url);
 }
 /** User Back/Esc/close button: undo our own pushed entries (the open entry plus any tab entries) while they are current; otherwise strip ?usage= in place. */

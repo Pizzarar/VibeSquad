@@ -4270,7 +4270,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
   for (const [k, v] of Object.entries(caps)) { const id = providerRowId(k, ids); if (id) cappedIds.set(id, v); }
   const by = new Map(defs.map((d) => [d.id, {
     ...d, limits: [], credits: [], live: 0, byRole: {}, today: 0, week: 0, total: 0, units: 0, implCost: 0, costUnits: 0, ftPass: 0, ftKnown: 0,
-    given: 0, received: 0, fin: 0, fout: 0, allCapped: 0,
+    given: 0, received: 0, fin: 0, fout: 0, allCapped: 0, byDay: new Map(),
   }]));
   const at = (raw) => by.get(providerRowId(raw, ids));
   for (const l of limits) { const r = at(l.provider); if (r) r.limits.push({ provider: l.provider, pool: String(l.provider).includes("/") ? String(l.provider).split("/").slice(1).join("/") : undefined, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, burnPctPerHour: l.burnPctPerHour, etaToCap: l.etaToCap, checkedAt: l.checkedAt }); }
@@ -4280,8 +4280,10 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     if (!r) continue;
     r.total += w.costUsd;
     if (w.day === today) r.today += w.costUsd;
-    if (w.day >= weekAgo && w.day <= today) r.week += w.costUsd;
+    if (w.day >= weekAgo && w.day <= today) { r.week += w.costUsd; r.byDay.set(w.day, (r.byDay.get(w.day) ?? 0) + w.costUsd); }
   }
+  // usa-83 r1: last PROVIDER_ROW_WINDOW_DAYS days oldest first (zero days kept so the sparkline has a fixed width)
+  const dayList = Array.from({ length: PROVIDER_ROW_WINDOW_DAYS }, (_, i) => dayOf(now - (PROVIDER_ROW_WINDOW_DAYS - 1 - i) * 86400_000));
   const agentById = new Map();
   for (const a of agents) {
     agentById.set(a.agentId, a);
@@ -4342,6 +4344,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       limits: r.limits, credits: r.credits,
       agents: { live: r.live, byRole: r.byRole },
       spendTodayUsd: round4(r.today), spend7dUsd: round4(r.week), spendUsd: round4(r.total),
+      spendByDay: dayList.map((day) => ({ day, costUsd: round4(r.byDay.get(day) ?? 0) })),
       units: Math.round(r.units * 1e6) / 1e6,
       costPerUnit: r.costUnits ? round4(r.implCost / r.costUnits) : null,
       firstTryPassRate: r.ftKnown ? Math.round((r.ftPass / r.ftKnown) * 1000) / 1000 : null,
