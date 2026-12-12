@@ -168,10 +168,14 @@ export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
 // ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-export function pickModel(want, available = []) {
+// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
+// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
+// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
+export function pickModel(want, available = [], effort = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
@@ -381,9 +385,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const opt = (s.configOptions ?? []).find((o) => o.id === 'model' || o.category === 'model');
         const viaConfig = !s.models && !!opt;
         let current = s.models?.currentModelId ?? opt?.currentValue;
+        let configOptions = s.configOptions ?? []; // the newest list: a model change re-offers the model's own effort levels
         if (model) {
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
-          let id = advertised.length ? pickModel(model, advertised) : null;
+          let id = advertised.length ? pickModel(model, advertised, meta.thinkingOptionId) : null;
+          if (id && meta.thinkingOptionId && !viaConfig && id.startsWith(`${model}[`) && id !== `${model}[${meta.thinkingOptionId}]`) {
+            const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
+            emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
+          }
           if (!id && viaConfig) {
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile
@@ -406,10 +415,24 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (!id) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
           else if (id !== current) {
             try {
-              if (viaConfig) await request('session/set_config_option', { sessionId, configId: opt.id, value: id });
+              if (viaConfig) { const r = await request('session/set_config_option', { sessionId, configId: opt.id, value: id }); if (Array.isArray(r?.configOptions)) configOptions = r.configOptions; }
               else await request('session/set_model', { sessionId, modelId: id });
               current = id;
             } catch (e) { emit('stderr', { line: `set model ${id} failed: ${e.message}` }); }
+          }
+        }
+        // astra-a0: codex-acp (@agentclientprotocol/codex-acp 2.14.1, dist/index.js REASONING_EFFORT_CONFIG_ID) advertises effort as a select configOption
+        // { id: 'reasoning_effort', category: 'thought_level' } whose values are the model's own levels; the spawn's thinkingOptionId is set through it
+        // (session/set_config_option), after the model so the list is the chosen model's. A level the model does not offer is named, never silently swapped.
+        const effort = meta.thinkingOptionId;
+        if (viaConfig && effort) {
+          const eopt = configOptions.find((o) => o.id === 'reasoning_effort' || o.category === 'thought_level');
+          const levels = (eopt?.options ?? []).map((o) => o.value);
+          if (!eopt) emit('stderr', { line: `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option` });
+          else if (levels.length && !levels.includes(effort)) emit('stderr', { line: `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ')}); using ${eopt.currentValue ?? 'its default'}` });
+          else if (effort !== eopt.currentValue) {
+            try { await request('session/set_config_option', { sessionId, configId: eopt.id, value: effort }); }
+            catch (e) { emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` }); }
           }
         }
         // The profile mode is this provider's own ACP mode (meta.acpMode); apply it only if the agent advertises it.

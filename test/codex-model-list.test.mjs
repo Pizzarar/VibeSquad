@@ -51,7 +51,9 @@ test('catalog codex models come from the cache file; hidden gpt-5.6 not listed; 
 test('pricing: gpt-6 rows only where census priced; gpt-5 prefix never prices other gpt-6 ids', () => {
   assert.deepEqual([priceFor('gpt-6.2-sol').input, priceFor('gpt-6.2-sol').output], [2, 10]);
   assert.equal(priceFor('gpt-6.2-astra').input, 8);
-  for (const id of ['gpt-6.3-astra', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol']) assert.equal(priceFor(id), null, id);
-  assert.equal(estimateCostUsd('gpt-6.3-astra', { inputTokens: 1 }), null);
+  assert.deepEqual([priceFor('gpt-6.3-astra').input, priceFor('gpt-6.3-astra').output], [8, 40]);
+  assert.deepEqual([priceFor('claude-fable-5-2').input, priceFor('claude-fable-5-2').output], [8, 40]);
+  for (const id of ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol']) assert.equal(priceFor(id), null, id);
+  assert.equal(estimateCostUsd('gpt-6.1-terra', { inputTokens: 1 }), null);
   assert.equal(priceFor('gpt-5.4').input, 1.25);
 });
