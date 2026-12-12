@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
+import { redactSecrets } from './log.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
 
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
@@ -574,5 +575,165 @@ export function createCreditPoller({
   };
   poll.shutdown = () => { stopped = true; };
   poll.cached = () => [...cached];
+  return poll;
+}
+
+// ---- OpenCode Go usage (usa-93) -------------------------------------------------------------------------------------
+// GET https://opencode.ai/inference/go/v1/usage with Bearer = the stored opencode Go auth. Live shape (12-12, 200):
+//   { usage: { rolling: { status: "ok"|"rate-limited", percent: <int used %>, resetsAt: ISO }, weekly: {...}, monthly: {...} } }
+// `rolling` is the 5h window. Samples go to limits.jsonl as provider `opencode-go`, windows 5h / weekly / monthly through
+// LimitStore (dedupe + limits-checked.json). The last poll's outcome (status, rate-limited windows) goes to
+// <runner home>/opencode-go-usage.json so the UI can show the Go chip as capped and the "no limit data yet" fallback.
+// The token is never logged, returned or written: every error path runs through redactSecrets.
+
+export const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
+export const OPENCODE_GO_PROVIDER = 'opencode-go';
+export const GO_USAGE_POLL_INTERVAL_MS = 30 * 60_000;
+export const GO_USAGE_MAX_BACKOFF_MS = 6 * 3600_000;
+export const GO_USAGE_STATE_FILE = 'opencode-go-usage.json';
+const GO_FETCH_TIMEOUT_MS = 15_000;
+const GO_WINDOW_KEYS = Object.freeze({
+  rolling: '5h', '5h': '5h', five_hour: '5h', fiveHour: '5h',
+  weekly: 'weekly', week: 'weekly', seven_day: 'weekly',
+  monthly: 'monthly', month: 'monthly',
+});
+const GO_RATE_LIMITED_RE = /^rate[-_ ]?limited$/i;
+
+/** Go usage body -> [{ window, usedPct, resetsAt, rateLimited }], or null when the shape is not the documented one. */
+export function parseOpencodeGoUsage(body) {
+  let data = body;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch { return null; }
+  }
+  const meters = data && typeof data === 'object' && data.usage && typeof data.usage === 'object' && !Array.isArray(data.usage) ? data.usage : data;
+  if (!meters || typeof meters !== 'object' || Array.isArray(meters)) return null;
+  const out = [];
+  for (const [k, m] of Object.entries(meters)) {
+    const window = GO_WINDOW_KEYS[k];
+    if (!window || !m || typeof m !== 'object') continue;
+    const pct = typeof m.percent === 'number' ? m.percent : typeof m.percent === 'string' && m.percent.trim() ? Number(m.percent) : NaN;
+    if (!Number.isFinite(pct)) continue;
+    if (out.some((o) => o.window === window)) continue;
+    out.push({ window, usedPct: round1(Math.max(0, Math.min(100, pct))), resetsAt: normalizeResetsAt(m.resetsAt), rateLimited: GO_RATE_LIMITED_RE.test(String(m.status ?? '')) });
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * One Go usage call. Resolves (never throws) to { status, httpStatus, windows }:
+ *   ok | rate-limited (any meter rate-limited) | no-key | not-found (404) | bad-shape | http-error | timeout | error.
+ * Refuses a real network call under a test runner when no fetchImpl is injected. `warn` gets a redacted one-line reason.
+ */
+export async function fetchOpencodeGoUsage({ key, fetchImpl, timeoutMs = GO_FETCH_TIMEOUT_MS, url = OPENCODE_GO_USAGE_URL, warn = () => {} } = {}) {
+  const token = typeof key === 'string' ? key.trim() : '';
+  if (!token) return { status: 'no-key', httpStatus: null, windows: [] };
+  const say = (msg) => { try { warn(redactSecrets(`opencode-go usage: ${msg}`, [token])); } catch { /* never let logging throw */ } };
+  if (!fetchImpl && underTestRunner()) throw new Error('refusing to fetch OpenCode Go usage under a test runner');
+  const doFetch = fetchImpl ?? globalThis.fetch;
+  if (typeof doFetch !== 'function') { say('no fetch available'); return { status: 'error', httpStatus: null, windows: [] }; }
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await doFetch(url, { method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: ac.signal });
+    const httpStatus = Number.isFinite(res?.status) ? res.status : null;
+    if (httpStatus === 404) { say('endpoint 404 (no limit data yet)'); return { status: 'not-found', httpStatus, windows: [] }; }
+    if (!res?.ok) { say(`HTTP ${httpStatus ?? '?'}`); return { status: 'http-error', httpStatus, windows: [] }; }
+    let body;
+    try { body = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text()); } catch { body = null; }
+    const windows = parseOpencodeGoUsage(body);
+    if (!windows) { say('unexpected response shape (no limit data yet)'); return { status: 'bad-shape', httpStatus, windows: [] }; }
+    return { status: windows.some((w) => w.rateLimited) ? 'rate-limited' : 'ok', httpStatus, windows };
+  } catch (e) {
+    if (timedOut) { say(`timed out after ${timeoutMs}ms`); return { status: 'timeout', httpStatus: null, windows: [] }; }
+    say(`request failed: ${e?.message ?? e}`);
+    return { status: 'error', httpStatus: null, windows: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Last Go poll outcome at <runner home>/opencode-go-usage.json (atomic, strict field allowlist: no token can land here). */
+export class GoUsageStateStore {
+  constructor(file) { this.file = file; }
+  record({ status, httpStatus = null, checkedAt, rateLimited = [] }, now = Date.now()) {
+    if (isForbiddenRealHome(this.file)) return null;
+    const rec = {
+      provider: OPENCODE_GO_PROVIDER,
+      status: typeof status === 'string' && /^[a-z-]{1,24}$/.test(status) ? status : 'error',
+      httpStatus: Number.isInteger(httpStatus) ? httpStatus : null,
+      checkedAt: typeof checkedAt === 'string' && checkedAt ? checkedAt : new Date(now).toISOString(),
+      rateLimited: (Array.isArray(rateLimited) ? rateLimited : [])
+        .filter((w) => w && typeof w.window === 'string' && GO_WINDOW_KEYS[w.window])
+        .map((w) => ({ window: GO_WINDOW_KEYS[w.window], resetsAt: normalizeResetsAt(w.resetsAt) })),
+    };
+    mkdirSync(path.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(rec, null, 2) + '\n');
+    renameSync(tmp, this.file);
+    return rec;
+  }
+}
+
+/**
+ * Go usage poller: at most one call per minIntervalMs (30 min), one in flight, also when triggered by a Go run end.
+ * Consecutive failures back off (interval x 2^n, capped at GO_USAGE_MAX_BACKOFF_MS); `no-key` is quiet (no warning).
+ * ok / rate-limited samples go to limitStore as provider `opencode-go`; the outcome goes to stateStore.
+ */
+export function createOpencodeGoUsagePoller({
+  limitStore = null,
+  stateStore = null,
+  minIntervalMs = GO_USAGE_POLL_INTERVAL_MS,
+  maxBackoffMs = GO_USAGE_MAX_BACKOFF_MS,
+  now = Date.now,
+  fetchImpl,
+  resolveKey,
+  warn = (m) => console.warn(`[vibesquad] ${m}`),
+  env = process.env,
+  realHome = os.homedir(),
+  url,
+  timeoutMs,
+} = {}) {
+  let busy = false;
+  let lastAt = -Infinity;
+  let failures = 0;
+  let stopped = false;
+  let last = null;
+  const gapMs = () => Math.min(maxBackoffMs, minIntervalMs * 2 ** failures);
+
+  const poll = async function poll({ force = false } = {}) {
+    if (stopped || busy) return last;
+    const t = now();
+    // force (the periodic tick) still honours the failure backoff; run-end triggers honour the 30 min minimum too.
+    if (t - lastAt < (force && !failures ? 0 : gapMs())) return last;
+    busy = true;
+    lastAt = t;
+    let key = null;
+    try {
+      try { key = resolveKey ? await resolveKey() : await findOpencodeGoAuth({ env, realHome }); } catch { key = null; }
+      const res = await fetchOpencodeGoUsage({ key, fetchImpl, warn, ...(url ? { url } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
+      const checkedAt = new Date(now()).toISOString();
+      if (res.status === 'ok' || res.status === 'rate-limited') {
+        failures = 0;
+        for (const w of res.windows) {
+          try { limitStore?.record({ provider: OPENCODE_GO_PROVIDER, window: w.window, usedPct: w.usedPct, resetsAt: w.resetsAt, source: 'provider' }, now()); } catch { /* best-effort */ }
+        }
+      } else if (res.status !== 'no-key') failures += 1;
+      const rec = { status: res.status, httpStatus: res.httpStatus, checkedAt, rateLimited: res.windows.filter((w) => w.rateLimited) };
+      try { stateStore?.record(rec, now()); } catch { /* best-effort */ }
+      last = rec;
+      return last;
+    } catch (e) {
+      failures += 1;
+      try { warn(redactSecrets(`opencode-go usage: ${e?.message ?? e}`, key ? [key] : [])); } catch { /* ignore */ }
+      return last;
+    } finally {
+      busy = false;
+    }
+  };
+  poll.shutdown = () => { stopped = true; };
+  poll.last = () => last;
+  poll.failures = () => failures;
   return poll;
 }

@@ -192,3 +192,21 @@ export function readCredits(home) {
   }
   return out.sort((a, b) => a.provider.localeCompare(b.provider));
 }
+
+/**
+ * usa-93: the last OpenCode Go usage poll (<runner home>/runner/opencode-go-usage.json, written by runner/limits.mjs
+ * GoUsageStateStore): { status, httpStatus, checkedAt, rateLimited: [{ window, resetsAt }] }, or null when never polled.
+ */
+export function readGoUsageState(home) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return null;
+  let doc;
+  try { doc = JSON.parse(readFileSync(join(dir, "runner", "opencode-go-usage.json"), "utf8")); } catch { return null; }
+  if (!doc || typeof doc !== "object" || typeof doc.status !== "string") return null;
+  return {
+    status: doc.status,
+    httpStatus: Number.isInteger(doc.httpStatus) ? doc.httpStatus : null,
+    checkedAt: typeof doc.checkedAt === "string" ? doc.checkedAt : null,
+    rateLimited: (Array.isArray(doc.rateLimited) ? doc.rateLimited : []).filter((w) => w && typeof w.window === "string").map((w) => ({ window: w.window, resetsAt: typeof w.resetsAt === "string" ? w.resetsAt : null })),
+  };
+}

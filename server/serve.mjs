@@ -47,6 +47,7 @@ import { requestLocalLoginUrl } from "./local-token.mjs";
 import { startPushWatcher, broadcastWebPush, pushKindEnabled } from "./push.mjs";
 import { startQuotaAlertWatcher } from "./quota-alert.mjs";
 import { startCreditGuardWatcher } from "./credit-guard.mjs";
+import { startOpencodeGoUsageWatcher } from "./go-usage-guard.mjs";
 import { loadRunnerSettings, readLimits } from "./providers-catalog.mjs";
 import { runVsAsync } from "./restart-request.mjs";
 import { startTokenWatcher } from "./token-watch.mjs";
@@ -584,6 +585,10 @@ if (isMain) {
     }
     if (process.env.VS_CREDIT_GUARD !== "0" && !underTestRunner()) {
       try { const cg = startCreditGuardWatcher({ getThreshold: () => loadRunnerSettings().creditGuard.thresholdUsd }); server.once("close", () => cg.stop()); } catch (err) { console.warn("credit guard not started:", err?.message ?? err); }
+    }
+    // usa-93: OpenCode Go usage meters (5h / weekly / monthly) -> limits.jsonl as provider opencode-go, every 30 min + on Go run end.
+    if (process.env.VS_GO_USAGE !== "0" && !underTestRunner()) {
+      try { const gu = startOpencodeGoUsageWatcher(); server.once("close", () => gu.stop()); } catch (err) { console.warn("opencode-go usage poller not started:", err?.message ?? err); }
     }
     // Context budget duties for runner agents (lead nudge / successor handoff, Buddy warn / retire).
     if (process.env.VS_TOKEN_WATCH !== "0") {

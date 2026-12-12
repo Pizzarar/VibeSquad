@@ -22,6 +22,7 @@ import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL } from "../model-ids.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
+import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
@@ -2016,6 +2017,7 @@ export class RunnerBackend {
       // an upstream failure, missing CLI binary (idea-821), or quota/credit wall (idea-1101) is routed past the capped provider.
       // R10: the spawn family (antigravity-cli + a Claude id = agy-claude), so an agy-claude death caps agy-claude only, never Gemini.
       const fam = capFamilyOf(agent);
+      if (fam === OPENCODE_GO_POOL) noteGoRunEnded(); // usa-93: refresh the Go usage meters (throttled to 30 min)
       const capped = capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
       const rawFault = providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(fam) });
       const fault = capped?.kind ?? (rawFault && faultMatchesFamily(rawFault, normalizeProviderFamily(fam)) ? rawFault.kind : undefined);
