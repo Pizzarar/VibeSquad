@@ -12,6 +12,7 @@ import { localRouteOf, localRouteOpencodeConfig } from '../../server/provider-re
 import { isWorkerAgent } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
+import { codexGateEnv } from '../codex-hook.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -250,6 +251,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
       const gate = Boolean(env) && (Boolean(drainFile) || isWorkerAgent(meta, env));
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
+      // acp-shell-gate-codex: codex runs a literal `/bin/bash -lc` and ignores $SHELL, so the same checks reach it through its native
+      // PreToolUse hook instead, injected via codex-acp's CODEX_CONFIG (runner/codex-hook.mjs; workers also lose TTY exec sessions).
+      if (env && def === ACP_PROVIDERS.codex) env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env) });
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
       const spawnArgs = def === ACP_PROVIDERS['antigravity-cli'] ? agyGateArgs(args, { gate }) : args;
@@ -572,8 +576,9 @@ export function acpMcpServer(spec, env = {}) {
 // equivalent, and `session/request_permission` (permissionOutcome below) is sent only when the provider's own policy asks, with a
 // title rather than a guaranteed command, so it cannot veto. Instead start() points $SHELL at the shell gate
 // (runner/shell-gate.mjs applyShellGate, acp-mid-turn-drain-gate): each command the agent hands `$SHELL -c` is judged once, at
-// depth 0, by the hook's own checks (a self-backgrounding command during a drain; a worker's long sleep / poll loop). A
-// provider-native async run (no `&` in the text) and providers that ignore $SHELL stay turn-end only: Runner._drainRefusesHold
+// depth 0, by the hook's own checks (a self-backgrounding command during a drain; a worker's long sleep / poll loop). agy and codex
+// ignore $SHELL and get the same checks from their native PreToolUse hooks (runner/agy-hook.mjs, runner/codex-hook.mjs). A
+// provider-native async run (no `&` in the text) and other providers that ignore $SHELL stay turn-end only: Runner._drainRefusesHold
 // stops background shells started after the drain began and tells the agent why on its next input
 // (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
