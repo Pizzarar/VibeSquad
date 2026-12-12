@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CODEX_LISTED_FALLBACK, codexListedModels, parseCodexModelsCache } from '../server/codex-models.mjs';
@@ -22,6 +22,36 @@ test('parseCodexModelsCache keeps visibility=list only, deduped, labelled', () =
   assert.deepEqual(parseCodexModelsCache(CACHE), [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }, { id: 'gpt-6-luna', label: 'gpt-6-luna' }]);
   assert.deepEqual(parseCodexModelsCache('not json'), []);
   assert.deepEqual(parseCodexModelsCache('{}'), []);
+});
+
+test('parseCodexModelsCache skips oversized ids and truncates labels at 128 characters', () => {
+  const id = 'a'.repeat(128);
+  const label = 'b'.repeat(128);
+  const cache = JSON.stringify({ models: [
+    { slug: id + 'x', visibility: 'list' },
+    { slug: id, display_name: label + 'x', visibility: 'list' },
+  ] });
+  assert.deepEqual(parseCodexModelsCache(cache), [{ id, label }]);
+});
+
+test('codexListedModels accepts 2 MiB and falls back above it, even for valid JSON', () => {
+  const path = join(dir, 'size.json');
+  const limit = CACHE.padEnd(2 * 1024 * 1024);
+  writeFileSync(path, limit);
+  assert.equal(codexListedModels({ path }).source, 'codex cache');
+  writeFileSync(path, limit + ' ');
+  const fallback = { source: 'fallback', models: CODEX_LISTED_FALLBACK.map(id => ({ id, label: id })) };
+  assert.deepEqual(codexListedModels({ path }), fallback);
+  assert.deepEqual(codexListedModels({ path }), fallback);
+  writeFileSync(path, CACHE);
+  assert.equal(codexListedModels({ path }).source, 'codex cache');
+});
+
+test('DrawerHeader codex hints match the server fallback in order', () => {
+  const source = readFileSync(new URL('../src/DrawerHeader.tsx', import.meta.url), 'utf8');
+  const hints = source.match(/const PROVIDER_MODEL_HINTS\b[^}]*?\bcodex:\s*(\[[^\]]*\])/);
+  assert.ok(hints, 'expected PROVIDER_MODEL_HINTS.codex array');
+  assert.deepEqual(JSON.parse(hints[1]), CODEX_LISTED_FALLBACK);
 });
 
 test('codexListedModels reads the file, falls back when missing/unreadable/empty', () => {
