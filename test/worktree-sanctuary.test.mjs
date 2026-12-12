@@ -489,12 +489,13 @@ function initOriginAndClone(root, { branch = "master" } = {}) {
   const clone = join(root, "clone");
   execFileSync("git", ["init", "-q", "--bare", `-b`, branch, origin], { windowsHide: true });
   execFileSync("git", ["init", "-q", `-b`, branch, pusher], { windowsHide: true });
+  runGit(["config", "core.autocrlf", "false"], pusher); // Windows autocrlf would turn the fixtures' LF into CRLF
   runGit(["remote", "add", "origin", origin], pusher);
   writeFileSync(join(pusher, "file.txt"), "v1\n");
   runGit(["add", "file.txt"], pusher);
   runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c1"], pusher);
   runGit(["push", "-q", "-u", "origin", branch], pusher);
-  execFileSync("git", ["clone", "-q", origin, clone], { windowsHide: true });
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", origin, clone], { windowsHide: true });
   return { origin, pusher, clone, baseSha: runGit(["rev-parse", "HEAD"], clone) };
 }
 

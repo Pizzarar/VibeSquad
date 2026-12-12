@@ -9,8 +9,8 @@ import test from "node:test";
 import { resolveWorktreeBase } from "../server/team-worktrees.mjs";
 
 const g = (cwd, ...a) =>
-  execFileSync("/usr/bin/git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-const spawnOk = (cwd, ...a) => spawnSync("/usr/bin/git", a, { cwd }).status;
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const spawnOk = (cwd, ...a) => spawnSync("git", a, { cwd }).status;
 const commit = (cwd, name) => {
   writeFileSync(join(cwd, `${name}.txt`), name);
   g(cwd, "add", ".");

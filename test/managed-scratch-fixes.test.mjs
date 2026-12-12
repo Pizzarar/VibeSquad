@@ -84,7 +84,8 @@ test("H2 scratchDirt: clones at any depth, detached HEAD commits, stashes, unrea
     assert.equal(scratchDirt(many, { maxDirs: 3 }).reason, "scan-capped");
     assert.deepEqual(scratchDirt(many, { maxDirs: 50 }), { dirty: false, reason: null });
     // L2: a subdir that cannot be read is not known to be clean.
-    if (process.getuid?.() !== 0) {
+    // chmod 000 is a no-op on NTFS, so the unreadable branch cannot be reached there.
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
       const ur = unit("u-unreadable");
       mkdirSync(join(ur, "locked", "inner"), { recursive: true });
       chmodSync(join(ur, "locked"), 0o000);
@@ -180,21 +181,22 @@ test("H4 record: onBranchChange update moves the record to the branch in use and
   }));
 
 test("M1 scratchRepoRootFor: the cwd repo only when named for the project, else the one sanctuary repo of that name, else null", () => {
-  const proj = (p) => ({ repoRoot: p, name: p.split("/").pop() });
+  const R = (p) => resolve(p); // win32 resolves "/r/Game" to "C:\\r\\Game"
+  const proj = (p) => ({ repoRoot: R(p), name: p.split("/").pop() });
   // cwd repo named for the project: used
-  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: "/r/Game", sanctuaryRepos: [proj("/x/Game")] }), "/r/Game");
+  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: R("/r/Game"), sanctuaryRepos: [proj("/x/Game")] }), R("/r/Game"));
   // --project names another project than the cwd repo: never the cwd repo; the sanctuary repo of that name
-  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: "/r/VibeSquad", sanctuaryRepos: [proj("/r/VibeSquad"), proj("/p/Game")] }), "/p/Game");
+  assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: R("/r/VibeSquad"), sanctuaryRepos: [proj("/r/VibeSquad"), proj("/p/Game")] }), R("/p/Game"));
   // cwd not a repo, no sanctuary repo of that name: null (kept), not VibeSquad's own checkout
   assert.equal(scratchRepoRootFor({ project: "Game", cwdRepoRoot: null, sanctuaryRepos: [proj("/r/VibeSquad")] }), null);
   // two sanctuary repos share the name: ambiguous, null
   assert.equal(scratchRepoRootFor({ project: "Game", sanctuaryRepos: [proj("/a/Game"), proj("/b/Game")] }), null);
   // the same repo listed twice is one hit
-  assert.equal(scratchRepoRootFor({ project: "Game", sanctuaryRepos: [proj("/a/Game"), proj("/a/Game")] }), "/a/Game");
+  assert.equal(scratchRepoRootFor({ project: "Game", sanctuaryRepos: [proj("/a/Game"), proj("/a/Game")] }), R("/a/Game"));
   // a bad project name: null
-  assert.equal(scratchRepoRootFor({ project: "../x", cwdRepoRoot: "/r/x" }), null);
+  assert.equal(scratchRepoRootFor({ project: "../x", cwdRepoRoot: R("/r/x") }), null);
   // case differs: not the same project
-  assert.equal(scratchRepoRootFor({ project: "game", cwdRepoRoot: "/r/Game" }), null);
+  assert.equal(scratchRepoRootFor({ project: "game", cwdRepoRoot: R("/r/Game") }), null);
 });
 
 test("decision 1 scratchDirt: build-output dirs are not entered (no scan-capped), but a .git directly inside one still counts", () =>
@@ -260,14 +262,20 @@ test("L3 case collisions on a remote host: recordScratch refuses the second spel
     rec("mediapp", "Proj", "unit-b");
     rec("otherhost", "proj", "Unit-A"); // another host is another namespace
     rec("local", "proj", "Unit-A"); // forge is case-sensitive
-    // Records that collide anyway (written before this check): both kept.
-    const base = { host: "mediapp", branch: "x", repoRoot: tmp, path: null, createdAt: new Date(OLD).toISOString() };
-    mkdirSync(join(root, ".registry", "mediapp", "proj"), { recursive: true });
-    writeFileSync(join(root, ".registry", "mediapp", "proj", "unit-b.json"), JSON.stringify({ ...base, project: "proj", unit: "unit-b" }));
+    // Records that collide anyway (written before this check): both kept. Only possible on a case-sensitive FS:
+    // on NTFS the second file lands in the existing Proj dir (project "proj" no longer matches its dir name).
+    const caseSensitiveFs = process.platform !== "win32" && process.platform !== "darwin";
+    if (caseSensitiveFs) {
+      const base = { host: "mediapp", branch: "x", repoRoot: tmp, path: null, createdAt: new Date(OLD).toISOString() };
+      mkdirSync(join(root, ".registry", "mediapp", "proj"), { recursive: true });
+      writeFileSync(join(root, ".registry", "mediapp", "proj", "unit-b.json"), JSON.stringify({ ...base, project: "proj", unit: "unit-b" }));
+    }
     const res = sweepScratch({ root, now: NOW, liveCwds: [], worktreeRoot: join(tmp, "none") });
     const reasons = Object.fromEntries(res.results.map((r) => [`${r.host}/${r.project}/${r.unit}`, r.reason]));
-    assert.equal(reasons["mediapp/Proj/unit-b"], "case-collision");
-    assert.equal(reasons["mediapp/proj/unit-b"], "case-collision");
+    if (caseSensitiveFs) {
+      assert.equal(reasons["mediapp/Proj/unit-b"], "case-collision");
+      assert.equal(reasons["mediapp/proj/unit-b"], "case-collision");
+    }
     assert.notEqual(reasons["mediapp/Proj/unit-a"], "case-collision");
     assert.ok(!res.remote.some((c) => c.unit === "unit-b"), "never handed to the remote phase");
   }));

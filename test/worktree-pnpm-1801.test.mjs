@@ -1,7 +1,7 @@
 // idea-1801: pnpm repos get a real (background) install in a new worktree, never a node_modules junction.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync, existsSync, lstatSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, lstatSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -73,7 +73,7 @@ test("sweep removal deletes a real node_modules in the worktree (pnpm links insi
     const outside = join(root, "outside");
     mkdirSync(outside);
     writeFileSync(join(outside, "keep.txt"), "k");
-    execFileSync("ln", ["-s", outside, join(nm, "lnk")]);
+    symlinkSync(outside, join(nm, "lnk"), "junction"); // junction on win32 (no `ln`, no symlink privilege); plain dir symlink elsewhere
     const res = removeSweptWorktree(repo, r.path, { buildOutput: ["node_modules"] });
     assert.equal(res.removed, true, JSON.stringify(res));
     assert.equal(existsSync(r.path), false);
