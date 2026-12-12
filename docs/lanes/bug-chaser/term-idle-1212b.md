@@ -76,3 +76,16 @@ Queue this as a separate @bug item (relay plus client; tierA-security if the shi
    frontend-reload, plus a desktop release for the proxy fix.
 
 Repro: `VIBESQUAD_HOME=<scratch> node scripts/repro-term-idle.mjs [idleMs]` (default 200000).
+
+## T2 as built (2026-12-12)
+- Proxy (2350e8f4): `pooled_client_options()` sets `.read_timeout(POOLED_READ_TIMEOUT)` = **120 s** (not the 60 s
+  proposed above). An idle gap can never be longer than the whole request, so any call that finished inside the old
+  120 s total still can't trip it, and streams that ping every 20 s never will. Only `send_upstream` (proxy) relied on
+  the global deadline; every other pooled caller sets its own `.timeout` (main.rs check_local_server_healthy 1.8 s,
+  check_shell_ready 1.8 s, the /ca.crt probes 1.2 s, fetch_and_pin_remote_ca 2 s). Built and tested on mediapp
+  (cargo 1.99.1, scratch clone): main.rs tests 58 pass / 0 fail / 1 ignored. The `.timeout(read_timeout)` mutant fails the
+  new test.
+- Server (5ff56ba0): `subscribe(id, h, { since })`; data events are `{d, n}`; `event: gap` `{from,to}` when the cursor
+  scrolled out; no `since` keeps the full replay.
+- Client (3fe2219d): src/terminalStream.ts `resumableTerminalStream`, used by TerminalPanel through `vsTerminalStream`.
+  The script-log `vsStream` is unchanged.
