@@ -3597,7 +3597,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const routeText = String(labels[ROUTE_LABEL] ?? "").trim();
           if (routeText && agent?.id && !routeLogged.has(agent.id)) {
             routeLogged.add(agent.id);
-            logProfileMetric(labels, agent.cwd ?? me?.cwd ?? "", `route-agent: id=${agent.id} ${routeText}`, [agent.id]);
+            const pool = spawnFamily(me?.provider ?? agent.provider, me?.model ?? agent.model) || "?";
+            logProfileMetric(labels, agent.cwd ?? me?.cwd ?? "", `route-agent: id=${agent.id} ${routeText} pool=${pool}`, [agent.id]);
           }
           await queueClaudeCrossSpotCheck(agent, me, labels);
           const parentId = agent.parentAgentId || labels["vs.parent"];
