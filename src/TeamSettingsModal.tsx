@@ -1,3 +1,4 @@
+import { coordinatorChoices } from "./coordinatorChoices";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { getUserName, loadDesktopStatus, loadUpdaterStatus, loadUserName, saveLanEnabled, saveRemoteEnabled, saveUpdateChannel, saveUserName, useConfigWarnings, useDesktopStatus, useExposedIpsStore, useLanEnabled, useRemoteEnabled, useUpdaterStatus } from "./userName";
@@ -31,6 +32,7 @@ import {
   saveProfile,
   seedDefaultPack,
   pickableProfiles,
+  DEFAULT_PROFILES,
   profileRoleName,
   useProfiles,
   type Profile,
@@ -109,13 +111,13 @@ export function ProfileImportModal({ onClose }: { onClose: () => void }) {
             Later
           </button>
           <button type="button" className="btn ok" disabled={busy} data-testid="profiles-seed-default-btn" onClick={onSeedDefault}>
-            {busy ? "Seeding…" : "Seed Default Pack (20)"}
+            {busy ? "Seeding…" : `Seed Default Pack (${DEFAULT_PROFILES.length})`}
           </button>
         </>
       }
     >
       <div className="muted small">
-        VibeSquad stores profiles in <code>~/.vibesquad/profiles.json</code>. Seed the 19-profile project-neutral default pack to get started; you can edit or add profiles in Settings → Profiles.
+        VibeSquad stores profiles in <code>~/.vibesquad/profiles.json</code>. Seed the project-neutral default pack to get started; you can edit or add profiles in Settings → Profiles.
       </div>
     </Modal>
   );
@@ -212,11 +214,12 @@ export function TeamSettingsModal({
   // Settings search "Crunch mode" lands on the current Squad's checkbox (first Squad when the current one is not listed).
   const crunchTargetId = (teams.some((x) => x.id === getCurrentSquadId()) ? getCurrentSquadId() : teams[0]?.id) ?? null;
   const [msg, setMsg] = useDraft("settings:msg");
-  const { profiles, installedProviders, schemaVersion } = useProfiles();
+  const { profiles, providers, installedProviders, schemaVersion } = useProfiles();
   // P5d C2: once profiles.json is v2 (a role was saved), the legacy editor is read-only: the server 409s role-changing writes.
   const legacyReadOnly = (schemaVersion ?? 0) >= 2;
   const [profileSaveError, setProfileSaveError] = useState<string | null>(null);
-  const [selectedProfileName, setSelectedProfileName] = useState<string>(() => profiles[0]?.name ?? "Lead - Claude");
+  const [editName, setSelectedProfileName] = useState("");
+  const selectedProfileName = editName || coordinatorChoices({ profiles, providers }, "lead").selectedProfile || profiles[0]?.name || "";
   const activeProfile = profiles.find((p) => p.name === selectedProfileName) ?? profiles[0];
   const [draftProfile, setDraftProfile] = useState<Profile | null>(() => (activeProfile ? { ...activeProfile } : null));
   const [featuresJson, setFeaturesJson] = useState<string>(() =>
@@ -644,7 +647,7 @@ export function TeamSettingsModal({
               data-testid="settings-seed-default-pack-btn"
               onClick={() => void onSeedDefaultPackInSettings()}
             >
-              Seed Default Pack (20)
+              Seed Default Pack ({DEFAULT_PROFILES.length})
             </button>
             <button
               type="button"

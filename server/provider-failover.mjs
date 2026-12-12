@@ -1,3 +1,4 @@
+import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -112,27 +113,13 @@ export const COUNTERPART_PROFILES = {
 // Old/short names -> canonical old profile name: the one table in profile-aliases.mjs (P5c dedupe). Removed in P5f.
 const BUILTIN_ALIASES = LEGACY_PROFILE_ALIASES;
 
+// Adding a manual picker entry must never extend an automatic chain or route a trial.
+const manualOnly = new Set(COORDINATOR_PROFILES.filter(p =>
+  !automaticCoordinator(p.role, COORDINATOR_PROVIDERS.find(row => row.id === p.provider)),
+).map(p => p.name));
+
 const BUILTIN_FALLBACK_PROFILES = [
-  { name: "Lead - Claude", role: "lead", provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  {
-    name: "Lead - Gemini",
-    role: "lead",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: { approvalPolicy: "skip", shareMcp: "on" },
-  },
-  { name: "Brainstorm - Claude", role: "brainstorm", provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  {
-    name: "Brainstorm - Gemini",
-    role: "brainstorm",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: { approvalPolicy: "skip", shareMcp: "on" },
-  },
+  ...COORDINATOR_PROFILES,
   { name: "Spec - Opus", role: "worker", provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "medium" },
   { name: "Planner - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
   { name: "Implement - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
@@ -256,7 +243,8 @@ export function pickRoleProfile(profiles, role, provider = "", opts = {}) {
     if (own) return own;
   }
   const rank = (p) => (chain.includes(famOf(p)) ? chain.indexOf(famOf(p)) : chain.length);
-  return ofRole.reduce((best, p) => (rank(p) < rank(best) ? p : best));
+  const automatic = ofRole.filter(p => !manualOnly.has(p.name));
+  return automatic.length ? automatic.reduce((best, p) => (rank(p) < rank(best) ? p : best)) : null;
 }
 
 export function counterpartProfileName(profileName) {
@@ -974,7 +962,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       lookupProfileInList(name, effectiveProfiles) ||
       lookupProfileInList(name, defaultPool);
     if (!cand || !cand.provider) continue;
-    if (cand.name === profile.name) continue;
+    if (cand.name === profile.name || manualOnly.has(cand.name)) continue;
     if (typeof skipCandidate === "function" && skipCandidate(cand)) continue;
     if (isProfileDisabled(cand, checkOpts)) continue;
     const candCheck = isProviderOverQuota(cand.provider, usageProviders, threshold, checkOpts);

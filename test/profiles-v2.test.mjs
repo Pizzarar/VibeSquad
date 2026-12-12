@@ -224,8 +224,8 @@ test("migrated real-pack roles: sources, prompts, tools, and routing identical t
   assert.equal(roles.lead.prompt, byName["Lead - Claude"].notes);
   assert.equal(roles.lead.modes[A].prompt, byName["Lead - Gemini"].notes);
   assert.deepEqual(roles.lead.modes[A].featureValues, { approvalPolicy: "skip", shareMcp: "on" });
-  assert.equal(roles.lead.modes[O].prompt, undefined, "cross-role hop (Senior Reasoning) keeps the role prompt");
-  assert.equal(roles.lead.modes[O].from, "Senior Reasoning - DSP");
+  assert.equal(roles.lead.modes[O].from, "Lead - OpenCode");
+  assert.equal(roles.lead.modes[O].prompt ?? roles.lead.prompt, DEFAULT_PACK_PROFILES.find(p => p.name === "Lead - OpenCode").notes);
   assert.equal(sources.lead[O], "pack");
   assert.equal(roles.implement.modes[A].from, "Implement - Gemini (trial)");
   assert.equal(roles.implement.modes[A].prompt, byName["Implement - Gemini (trial)"].notes);
@@ -362,9 +362,13 @@ test("legacy names: every old name and alias resolves to the P5a golden-table ro
   assert.equal(legacyProfileRole("lead"), null);
   assert.equal(lookupRole("lead")?.legacy, null);
   assert.equal(legacyProfileRole("Nope"), null);
-  // coverage: the shipped pack, the failover tables (keys and hops), all have a role + route
+  // New explicit coordinator profiles have a v2 mode, no legacy failover route.
+  for (const p of DEFAULT_PACK_PROFILES.filter(p => !ALL_ROLES[p.name])) {
+    assert.equal(buildRolesFromProfiles([]).roles[p.role].modes[p.provider].from, p.name);
+  }
+  // coverage: the legacy pack, the failover tables (keys and hops), all have a role + route
   const names = new Set([
-    ...DEFAULT_PACK_PROFILES.map((p) => p.name),
+    ...DEFAULT_PACK_PROFILES.filter(p => ALL_ROLES[p.name]).map(p => p.name),
     ...Object.keys(ROLE_FAILOVER_CHAINS),
     ...Object.values(ROLE_FAILOVER_CHAINS).flat(),
     ...Object.keys(COUNTERPART_PROFILES),

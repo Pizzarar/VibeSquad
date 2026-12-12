@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,6 +14,7 @@ import {
   ROLE_FAILOVER_CHAINS,
   counterpartProfileName,
   isProviderOverQuota,
+  pickRoleProfile,
   readCappedProviders,
   resolveCappedProvidersPath,
   resolveProfileWithFailover,
@@ -150,8 +152,27 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   assert.equal(stuckRes.profile.provider, "opencode");
 });
 
-test("4. toPaseoSpawnConfig with usageProviders fails over automatically and preserves 20 default profiles + aliases", () => {
-  assert.equal(DEFAULT_PACK_PROFILES.length, 20);
+test("manual-only coordinators are explicit choices, never a default or failover hop", () => {
+  const capped = ["claude", "antigravity-cli"].map(id => ({ id, status: "ok", usedPct: 99 }));
+  for (const role of ["lead", "brainstorm"]) {
+    const manual = COORDINATOR_PROFILES.filter(p => p.role === role && ["codex", "opencode"].includes(p.provider));
+    assert.equal(manual.length, 2);
+    assert.equal(pickRoleProfile(manual, role), null);
+    for (const p of manual) assert.equal(pickRoleProfile(manual, role, p.provider), p);
+
+    const primary = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === "claude");
+    // Exclude the separate legacy DSP hop so only the manual coordinator profiles have spare capacity.
+    const result = resolveProfileWithFailover(primary.name, COORDINATOR_PROFILES, capped, {
+      skipCandidate: p => p.name === "Senior Reasoning - DSP",
+    });
+    assert.equal(result.failedOver, false);
+    assert.equal(result.profile.name, primary.name);
+    assert.equal(result.toProfile, null);
+  }
+});
+
+test("4. toPaseoSpawnConfig with usageProviders fails over automatically and preserves default profiles + aliases", () => {
+  assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);
   assert.equal(LEGACY_PROFILE_ALIASES["Builder - Gemini"], "Lead - Gemini");
   assert.equal(LEGACY_PROFILE_ALIASES["Reviewer - Gemini"], "Review - Gemini");
   assert.equal(findProfile("Builder - Gemini", DEFAULT_PACK_PROFILES)?.name, "Lead - Gemini");

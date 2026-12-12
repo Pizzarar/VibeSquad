@@ -2,7 +2,8 @@
 // Brainstorm is the real drawer in the middle (an ordinary panes.ts tab); every pin of the squad
 // stays in a scrollable right rail in fixed pin order. Clicking a rail tile swaps it in. Needs-you is
 // a badge and never reorders the rail. The bar on top of the drawer is the only route to the plumbing.
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { coordinatorChoices } from "./coordinatorChoices";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { getDraft, useDraft } from "./drafts";
 import { markPinRead, NeedsBadge, NeedsBadgeInline, PinDot, PinTeamTree, setFullView, usePreview } from "./PinGrid";
 import { PixelIcon } from "./PixelIcon";
@@ -10,7 +11,7 @@ import { exitPinFocus, type PinFocus } from "./pinFocus";
 import { PinMenu } from "./PinMenu";
 import { TopBreadcrumb } from "./Breadcrumb";
 import { escGoesHome } from "./pinFocusLogic";
-import { DEFAULT_PIN_PROFILE, getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions";
+import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions";
 import { hubPinForSquad, isHubPin, pinsForSquad, type Pin } from "./pins";
 import { SendToBar } from "./PinIdeas";
 import { useProfiles } from "./profiles";
@@ -291,21 +292,12 @@ export function PinFocusHeader(props: {
   const hubPin = hubPinForSquad(view);
   const allPins = pinsForSquad(view, { includeHidden: true });
   const pin = allPins.pinned.find((p) => p.lane.id === focus.laneId) ?? allPins.done.find((p) => p.lane.id === focus.laneId) ?? (hubPin?.lane.id === focus.laneId ? hubPin : undefined);
-  const { profiles } = useProfiles();
-  const brainstormProfiles = useMemo(() => {
-    const names = profiles.filter((p) => p.role === "brainstorm").map((p) => p.name);
-    const list = names.length > 0 ? names : ["Brainstorm - Claude", "Brainstorm - Gemini"];
-    const last = pin?.lane?.lastProfile?.trim();
-    if (last && !list.includes(last)) return [...list, last];
-    return list;
-  }, [profiles, pin?.lane?.lastProfile]);
   const pinKey = `${focus.squadId}:${focus.laneId}`;
-  const [selectedProfile, setSelectedProfile] = useState(
-    () => pin?.lane?.lastProfile || getLastBrainstormProfile(DEFAULT_PIN_PROFILE),
-  );
+  const [preferred, setSelectedProfile] = useState(() => pin?.lane.lastProfile || getLastBrainstormProfile(""));
   useEffect(() => {
-    setSelectedProfile(pin?.lane?.lastProfile || getLastBrainstormProfile(DEFAULT_PIN_PROFILE));
-  }, [pinKey, pin?.lane?.lastProfile]);
+    setSelectedProfile(pin?.lane.lastProfile || getLastBrainstormProfile(""));
+  }, [pinKey, pin?.lane.lastProfile]);
+  const { choices: brainstormProfiles, selectedProfile } = coordinatorChoices(useProfiles(), "brainstorm", preferred);
   // A closed Buddy with history: the history shows in the drawer below, the picker sits above it in the header cell.
   const history = !!focus.agentId && focus.gone;
   const panel = (
@@ -327,14 +319,15 @@ export function PinFocusHeader(props: {
               {pin && (
                 <>
                   <div className="pin-profile-chips" data-testid="pin-spin-up-profile-chips">
-                    {brainstormProfiles.map((name) => {
+                    {brainstormProfiles.map(({ name, disabled, label, status, title }) => {
                       const active = selectedProfile === name;
-                      const shortName = stripProfilePrefix(name);
                       return (
                         <button
                           type="button"
                           key={name}
                           className={"idea-box-profile-chip" + (active ? " is-active" : "")}
+                          disabled={disabled}
+                          title={title}
                           aria-pressed={active}
                           data-testid={`pin-spin-up-profile-chip-${name}`}
                           onClick={() => {
@@ -343,12 +336,12 @@ export function PinFocusHeader(props: {
                             onStart(pin, name);
                           }}
                         >
-                          {shortName}
+                          {label}{status === "trial" && <small> trial</small>}{disabled && <small> off</small>}
                         </button>
                       );
                     })}
                   </div>
-                  <button type="button" className="btn ok" data-testid="pin-start-fresh" onClick={() => onStart(pin, selectedProfile)}>
+                  <button type="button" className="btn ok" disabled={!selectedProfile} data-testid="pin-start-fresh" onClick={() => onStart(pin, selectedProfile)}>
                     {isHubPin(pin) ? "Spin Up RiffBot" : "Spin Up Brainstorm"}
                   </button>
                 </>

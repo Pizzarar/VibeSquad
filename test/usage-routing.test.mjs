@@ -58,8 +58,10 @@ test("usa-84: review matrix flags same-family cells and counts self-review share
 });
 
 test("usa-84 r1: matrix labels map families, rows and columns share one order (diagonal)", () => {
-  assert.deepEqual(["gemini", "dsp", "codex", "claude", "unknown"].map((k) => familyLabel(k)), ["Gemini", "DeepSeek/OpenCode", "Codex", "Claude", "Unknown"]);
+  assert.deepEqual(["gemini", "dsp", "codex", "claude", "unknown"].map((k) => familyLabel(k)), ["Gemini", "DeepSeek", "GPT", "Claude", "Unknown"]);
   assert.equal(familyLabel("qwen-local", [{ id: "qwen-local", label: "Qwen Local" }]), "Qwen Local");
+  assert.equal(familyLabel("opencode-qwen"), "Qwen");
+  assert.equal(familyLabel("opencode-go"), "OpenCode Go");
   assert.equal(familyLabel("qwen-local"), "qwen-local");
   const m = reviewMatrixModel({ claude: { gemini: 12, claude: 3 }, gemini: { claude: 4 }, dsp: { gemini: 1 } });
   assert.deepEqual(m.writers.filter((f) => m.reviewers.includes(f)), m.reviewers.filter((f) => m.writers.includes(f)), "shared order");
@@ -201,7 +203,7 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     const heads2 = await page.locator('[data-testid="usage-routing-matrix-table"] thead th[data-family]').evaluateAll((e) => e.map((x) => x.textContent));
     assert.deepEqual(heads2, ["Claude", "Gemini"], "family labels, columns in the rows' order");
     const rowHeads = await page.locator('[data-testid="usage-routing-matrix-table"] tbody th[scope="row"]').evaluateAll((e) => e.map((x) => x.textContent));
-    assert.deepEqual(rowHeads, ["Claude", "Gemini", "DeepSeek/OpenCode"]);
+    assert.deepEqual(rowHeads, ["Claude", "Gemini", "DeepSeek"]);
     assert.match(await page.locator('[data-testid="usage-routing-matrix-window"]').innerText(), /last 7 days/);
     // matrix
     const self = await page.locator('[data-testid="usage-routing-matrix-table"] td[data-self="true"]').evaluateAll((e) => e.map((x) => `${x.getAttribute("data-writer")}>${x.getAttribute("data-reviewer")}`));

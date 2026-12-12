@@ -3832,6 +3832,13 @@ html, body, #root { overflow-x: hidden; }
 .pin-idea-field label { flex: none; }
 .pin-idea-field input, .pin-idea-field select { min-width: 0; }
 .pin-profile-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+:root .pin-profile-chips button:disabled {
+  filter: grayscale(1);
+  color: var(--muted);
+  border-style: dashed;
+  cursor: not-allowed;
+}
+.pin-profile-chips button:disabled small { font-weight: 600; }
 .idea-box-profile-chip {
   background: var(--panel-alt);
   border: 1px solid var(--line);

@@ -1,3 +1,4 @@
+import { COORDINATOR_PROFILES, coordinatorBody } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -127,10 +128,7 @@ const VERDICT_LINE_NOTE =
   "Final verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`).";
 
 const NOTE_BODIES = {
-  "Lead - Claude": LEAD_NOTE_BODY,
-  "Lead - Gemini": `${LEAD_NOTE_BODY}\nYour planning docs are Gemini-written, so Review with provider=claude reviews them.`,
-  "Brainstorm - Claude": BRAINSTORM_NOTE_BODY,
-  "Brainstorm - Gemini": `${BRAINSTORM_NOTE_BODY}\nBrainstorm on Gemini: the failover when Claude is capped, or picked with provider=antigravity-cli. Judge it like any role: first-try results, then fix-after-merge, then fit; $ only breaks ties.`,
+  ...Object.fromEntries(COORDINATOR_PROFILES.map(p => [p.name, coordinatorBody(p, LEAD_NOTE_BODY, BRAINSTORM_NOTE_BODY)])),
   "Spec - Opus": [
     'Writes specs for new systems and final revisions after review: behavior, invariants, edge cases. Writes draft spec files in its own folder only; the lead files them. Never edits source. Every open design question goes in an "Owner decisions" section with options and a recommendation; never decide one yourself.',
     "Review: Tier A by Review (Gemini); if Gemini is capped, the spec waits, unless opencode is capped too: then the server runs it on Claude (Claude-cross, else a binding self-review). Small first drafts may come from a Planner on Gemini instead; Review with provider=claude reviews those.",
@@ -210,62 +208,7 @@ export function buildDefaultPackNotesMap() {
 const DEFAULT_NOTES_MAP = buildDefaultPackNotesMap();
 
 export const DEFAULT_PACK_PROFILES = [
-  {
-    id: "agent_profile_mut29zs5_43hj7ob2leq",
-    name: "Lead - Claude",
-    role: "lead",
-    icon: "brain",
-    color: "orange",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Lead - Claude"],
-  },
-  {
-    id: "agent_profile_mvvfgdj7_7n0kl0cefr6",
-    name: "Lead - Gemini",
-    role: "lead",
-    icon: "brain",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: {
-      approvalPolicy: "skip",
-      shareMcp: "on",
-    },
-    notes: DEFAULT_NOTES_MAP["Lead - Gemini"],
-  },
-  {
-    id: "agent_profile_mvtxojgu_d9xphn5qczt",
-    name: "Brainstorm - Claude",
-    role: "brainstorm",
-    icon: "flask",
-    color: "orange",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Brainstorm - Claude"],
-  },
-  {
-    id: "agent_profile_mvvfejr0_bsr00nolmzo",
-    name: "Brainstorm - Gemini",
-    role: "brainstorm",
-    icon: "flask",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: {
-      approvalPolicy: "skip",
-      shareMcp: "on",
-    },
-    notes: DEFAULT_NOTES_MAP["Brainstorm - Gemini"],
-  },
+  ...COORDINATOR_PROFILES.map(p => ({ ...p, notes: DEFAULT_NOTES_MAP[p.name] })),
   {
     id: "agent_profile_mvudgq9z_vbjndxtxxfg",
     name: "Spec - Opus",
