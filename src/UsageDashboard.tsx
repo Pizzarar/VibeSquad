@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, providerSpendText, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, providerWhyText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, limitIsStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -186,6 +186,7 @@ function ProviderDetail({ onKeyDown, r, now, profiles, roleProvider7d, allIds, o
                 {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-cost={b.costUsd} />)}
               </span>
             )}
+            {spark && <span className="usage-prov-spark-cap small muted" data-testid="usage-provider-spark-caption">{spark.caption}</span>}
           </dd>
           <dt>$ / unit</dt><dd>{r.costPerUnit === null ? "—" : usdText(r.costPerUnit)}</dd>
           <dt>First-try pass</dt><dd>{pctText(r.firstTryPassRate)}</dd>
@@ -497,7 +498,14 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
     }
     try { navigateUsageTab(url, sameTab); } catch { /* no history */ } // same-tab swap/close replaces; only a tab change pushes
     if (id && !sameTab) requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector<HTMLElement>("#usage-provider-detail h3")?.focus()));
+    // usa-84 n1: closing returns focus to what opened it (the table row's name button, else the strip row)
+    if (!id && provId) {
+      const q = (id0: string) => { const e = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id0) : id0.replace(/["\\]/g, ""); return document.querySelector<HTMLElement>(`[data-testid="usage-provider-row"][data-provider="${e}"] .usage-prov-pick`) ?? document.querySelector<HTMLElement>(`[data-testid="usage-provider-strip-row"][data-provider="${e}"]`); };
+      requestAnimationFrame(() => requestAnimationFrame(() => q(provId)?.focus()));
+    }
   };
+  const [foLogAll, setFoLogAll] = useState(false);
+  const [mxAll, setMxAll] = useState(false);
   const tabsRef = useRef<HTMLDivElement>(null);
   // usa-82 r2: the sticky bar means "scroll, then switch tab" is the normal path; a new tab must open at its top, right under the stuck bar.
   const shownTab = useRef(tab);
@@ -544,7 +552,9 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   }
   const stale = (data.squad ?? null) !== activeSquad; // scope switch in flight: keep the old numbers visible but dimmed
   const flagged = data.loops?.flagged ?? [];
-  const storms = (data.spawnStorms ?? []).filter((s) => s.kind !== "fan-out");
+  const stormAll = (data.spawnStorms ?? []).filter((s) => s.kind !== "fan-out");
+  const stormView = stormsRecent(stormAll, now);
+  const storms = stormView.sorted;
   const fanOut = data.spawnFanOut ?? [];
   const leadLongRows = leadLongTurnRows(data.leadLongTurns, activeSquad);
   const laneRoleTile = laneRoleRows(data.leadLongTurns, activeSquad);
@@ -578,8 +588,8 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               <button type="button" className="usage-prov-row" data-testid="usage-provider-strip-row" data-provider={r.id} data-status={r.status} onClick={() => pickProvider(r.id, "providers")} title={r.statusDetail || undefined}>
                 <span className="usage-prov-name">{r.label || providerLabel(r.id)}</span>
                 <span className={`usage-prov-status is-${r.status.replace(" ", "-")}`} data-testid="usage-provider-status">{r.status}</span>
-                <span className="usage-prov-limit" data-testid="usage-provider-limit">{providerLimitText(r)}</span>
-                {r.status !== "ok" && r.statusDetail && <span className="usage-prov-why small muted" data-testid="usage-provider-why">{r.statusDetail}</span>}
+                <span className="usage-prov-limit" data-testid="usage-provider-limit">{providerLimitText(r, now)}</span>
+                {providerWhyText(r) && <span className="usage-prov-why small muted" data-testid="usage-provider-why">{providerWhyText(r)}</span>}
                 <span className="usage-prov-spend" data-testid="usage-provider-spend" title="Spend today">{providerSpendText(r.spendTodayUsd)} today</span>
               </button>
             </li>
@@ -605,8 +615,8 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
-                    <td><span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>{r.status !== "ok" && r.statusDetail && <div className="usage-prov-why small muted">{r.statusDetail}</div>}</td>
-                    <td>{providerLimitText(r)}</td>
+                    <td><span className={`usage-prov-status is-${r.status.replace(" ", "-")}`}>{r.status}</span>{providerWhyText(r) && <div className="usage-prov-why small muted">{providerWhyText(r)}</div>}</td>
+                    <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>
                     <td className="num usage-prov-opt">{r.agents.live}</td>
                     <td className="num">{providerSpendText(r.spendTodayUsd)}</td>
                     <td className="num usage-prov-opt">{providerSpendText(r.spend7dUsd)}</td>
@@ -620,6 +630,108 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         )}
       </section>
       {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
+    </>
+  );
+  const routing = data.routing;
+  const grid = roleProviderGrid(routing?.roleProvider7d);
+  const foLog = failoverLogRows(routing?.failovers, foLogAll);
+  const foTotal = routing?.failovers?.length ?? 0;
+  const has7d = !!routing?.reviewMatrix7d;
+  const mx7d = has7d && !mxAll; // 7d by default (matches the grid); older servers only send the range matrix
+  const matrix = reviewMatrixModel(mx7d ? routing?.reviewMatrix7d : routing?.reviewMatrix);
+  const mxWindow = mx7d ? "last 7 days" : has7d ? "all time" : "selected range";
+  const provName = (id: string) => providerLabel(id, data.providers);
+  const secRouting = (
+    <>
+      <section className="usage-panel usage-routing-sec" data-testid="usage-routing-grid" aria-labelledby="usage-routing-grid-h">
+        <div className="usage-panel-head" id="usage-routing-grid-h">Role × provider · last 7 days</div>
+        {!grid ? (
+          <div className="usage-empty muted small" data-testid="usage-routing-grid-empty">{routing?.roleProvider7d ? "No agent runs started in the last 7 days, so no role has been given to any provider yet." : "This server did not send routing data (older runtime). Restart VibeSquad to get the role × provider grid."}</div>
+        ) : (
+          <div className="usage-table-wrap usage-routing-wrap">
+            <table className="usage-table usage-routing-table" data-testid="usage-routing-grid-table">
+              <caption className="usage-sr">Runs per role and provider in the last 7 days; each cell also shows cost and turns</caption>
+              <thead><tr><th scope="col" className="usage-routing-corner">Role</th>{grid.providers.map((p) => <th scope="col" className="num" key={p} data-provider={p}>{provName(p)}</th>)}<th scope="col" className="num">All</th></tr></thead>
+              <tbody>
+                {grid.rows.map((row) => (
+                  <tr key={row.role} data-testid="usage-routing-grid-row" data-role={row.role}>
+                    <th scope="row">{row.role}</th>
+                    {grid.providers.map((p) => {
+                      const c = row.cells[p];
+                      return c ? (
+                        <td className="num usage-routing-cell" key={p} data-provider={p} data-runs={c.runs} title={`${provName(p)} · ${row.role}: ${c.runs} runs · ${gridCellDetail(c)}`}>
+                          <b>{c.runs}</b><span className="usage-routing-sub small muted">{gridCellDetail(c)}</span>
+                        </td>
+                      ) : <td className="num usage-routing-cell is-none" key={p} data-provider={p} aria-label="no runs"><span className="muted">–</span></td>;
+                    })}
+                    <td className="num"><b>{row.total}</b></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      <section className="usage-panel usage-routing-sec" data-testid="usage-routing-failovers" aria-labelledby="usage-routing-fo-h">
+        <div className="usage-panel-head" id="usage-routing-fo-h">Failover &amp; cap log{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals)}</span>}</div>
+        {foTotal > 0 && routing?.failoverTotals && routing.failoverTotals.byMove.length > 0 && <div className="small muted usage-fo-summary" data-testid="usage-routing-failover-summary">{failoverSummaryText(routing.failoverTotals, provName)}</div>}
+        {foTotal === 0 ? (
+          <div className="usage-empty muted small" data-testid="usage-routing-failovers-empty">{routing?.failovers ? "No failovers or cap fallbacks recorded in the last 7 days. Every spawn got its first-choice provider." : "This server did not send a failover log (older runtime). Restart VibeSquad to see it."}</div>
+        ) : (
+          <>
+            <ol className="usage-fo-list" data-testid="usage-routing-failover-list">
+              {foLog.rows.map((f, i) => {
+                const t = Date.parse(f.at);
+                return (
+                  <li key={`${f.agentId ?? ""}|${f.at}|${i}`} className="usage-fo-row" data-testid="usage-routing-failover-row" data-why={f.why}>
+                    <time className="usage-fo-time small muted" dateTime={f.at} title={Number.isFinite(t) ? etDateTime(t) : undefined}>{Number.isFinite(t) ? relTime(t, now) : f.at}</time>
+                    <span className="usage-fo-role">{f.role}{f.lane ? <span className="muted small"> @{f.lane}</span> : null}</span>
+                    <span className="usage-fo-move">{failoverMoveText(f, provName)}</span>
+                    <span className={`usage-fo-why is-${f.why}`}>{FAILOVER_WHY_LABEL[f.why] ?? f.why}</span>
+                  </li>
+                );
+              })}
+            </ol>
+            {(foLog.hidden > 0 || foLogAll) && foTotal > 20 && (
+              <button type="button" className="usage-routing-more" data-testid="usage-routing-failover-more" aria-expanded={foLogAll} onClick={() => setFoLogAll((v) => !v)}>
+                {foLogAll ? "Show newest 20 only" : `Show ${foLog.hidden} older`}
+              </button>
+            )}
+          </>
+        )}
+      </section>
+      <section className="usage-panel usage-routing-sec" data-testid="usage-routing-matrix" aria-labelledby="usage-routing-mx-h">
+        <div className="usage-panel-head" id="usage-routing-mx-h">Writer family × reviewer family<span className="small muted" data-testid="usage-routing-matrix-window"> · {mxWindow}</span>{matrix && <span className="small muted"> · {matrix.total} reviewed unit{matrix.total === 1 ? "" : "s"}{matrix.selfPct !== null ? ` · ${pctText(matrix.selfPct)} self-review` : ""}</span>}</div>
+        {has7d && (
+          <button type="button" className="usage-routing-more" data-testid="usage-routing-matrix-window-toggle" aria-pressed={mxAll} onClick={() => setMxAll((v) => !v)}>{mxAll ? "Show last 7 days" : "Show all time"}</button>
+        )}
+        {!matrix ? (
+          <div className="usage-empty muted small" data-testid="usage-routing-matrix-empty">{routing?.reviewMatrix ? `No reviewed merged units in the ${mxWindow}, so there is no writer / reviewer pairing to show yet.` : "This server did not send the review matrix (older runtime). Restart VibeSquad to see it."}</div>
+        ) : (
+          <div className="usage-table-wrap usage-routing-wrap">
+            <table className="usage-table usage-routing-table" data-testid="usage-routing-matrix-table">
+              <caption className="usage-sr">Merged units by the family that wrote them (rows) and the family that reviewed them (columns). Cells where both are the same family are self-review.</caption>
+              <thead><tr><th scope="col">Written by ↓ / reviewed by →</th>{matrix.reviewers.map((r) => <th scope="col" className="num" key={r} data-family={r}>{familyLabel(r, data.providers)}</th>)}</tr></thead>
+              <tbody>
+                {matrix.writers.map((w) => (
+                  <tr key={w} data-writer={w}>
+                    <th scope="row" title={w === "unknown" ? "Merged before the implementer provider was recorded" : undefined}>{familyLabel(w, data.providers)}</th>
+                    {matrix.reviewers.map((r) => {
+                      const n = matrix.cell(w, r);
+                      const self = w === r && n > 0;
+                      return (
+                        <td key={r} className={`num usage-matrix-cell${self ? " is-self" : n === 0 ? " is-none" : ""}`} data-writer={w} data-reviewer={r} data-self={self ? "true" : undefined} data-n={n}>
+                          {n === 0 ? <span className="muted">–</span> : <b>{n}</b>}{self && <span className="usage-matrix-self small"> self-review</span>}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </>
   );
   const secAutonomy = (
@@ -842,15 +954,17 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
         {data.spawnStorms && (
           <div className="usage-storms" data-testid="usage-storms">
             <div className="usage-sub">
-              Spawn storms {storms.length > 0 && <span className="usage-flag usage-flag-storm">{storms.length}</span>}
+              Spawn storms {stormView.recent > 0 && <span className="usage-flag usage-flag-storm" data-testid="usage-storms-badge">{stormView.recent}</span>}{stormView.recent > 0 && <span className="small muted"> in 7d</span>}{stormView.older > 0 && stormView.recent > 0 && <span className="small muted"> · {stormView.older} older</span>}
               {fanOut.length > 0 && <span className="small muted"> · {fanOut.length} fan-out</span>}
             </div>
             {storms.length === 0 ? (
-              <div className="small muted">none (&lt;3 failed spawns or zero-turn exits per window)</div>
+              <div className="small muted" data-testid="usage-storms-none">none (&lt;3 failed spawns or zero-turn exits per window)</div>
+            ) : stormView.recent === 0 ? (
+              <div className="small muted" data-testid="usage-storms-none">none in 7d ({stormView.older} older, last {etDateTime(Date.parse(storms[0].lastAt)).slice(0, 10)})</div>
             ) : (
               storms.slice(0, 5).map((s, i) => (
                 <div className="usage-loop small" key={`${s.lane}|${s.role}|${i}`} title={`${s.firstAt} → ${s.lastAt}`}>
-                  <span className="usage-flag usage-flag-storm">storm</span> {stormText(s)}
+                  <span className="usage-flag usage-flag-storm">storm</span> {stormText(s)} <span className="muted" data-testid="usage-storm-when">· {Number.isFinite(Date.parse(s.lastAt)) ? `${etDateTime(Date.parse(s.lastAt)).slice(0, 10)} (${relTime(Date.parse(s.lastAt), now)})` : s.lastAt}</span>
                 </div>
               ))
             )}
@@ -1262,7 +1376,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           </>
         )}
         {tab === "providers" && secProviders}
-        {tab === "routing" && (<>{secReady}{secLoops}</>)}
+        {tab === "routing" && (<>{secRouting}{secLoops}{secReady}</>)}
         {tab === "quality" && (<>{secQuality}{secPlans}{secPlanRows}</>)}
         {tab === "cost" && (<>{secEfficiency}{secWorkflows}{secProfiles}{secRoles}</>)}
         {tab === "lanes" && (<>{secLanes}{secLaneRole}{secAutonomy}</>)}

@@ -5285,31 +5285,31 @@
    "spendByDay": [
     {
      "day": "2026-12-06",
-     "costUsd": 0.5
+     "costUsd": 2.86
     },
     {
      "day": "2026-12-07",
-     "costUsd": 1.0
+     "costUsd": 5.71
     },
     {
      "day": "2026-12-08",
-     "costUsd": 1.5
+     "costUsd": 8.57
     },
     {
      "day": "2026-12-09",
-     "costUsd": 2.0
+     "costUsd": 11.43
     },
     {
      "day": "2026-12-10",
-     "costUsd": 2.5
+     "costUsd": 14.29
     },
     {
      "day": "2026-12-11",
-     "costUsd": 3.0
+     "costUsd": 17.14
     },
     {
      "day": "2026-12-12",
-     "costUsd": 3.5
+     "costUsd": 20.0
     }
    ]
   },
@@ -5379,31 +5379,31 @@
    "spendByDay": [
     {
      "day": "2026-12-06",
-     "costUsd": 0.5
+     "costUsd": 0.32
     },
     {
      "day": "2026-12-07",
-     "costUsd": 1.0
+     "costUsd": 0.64
     },
     {
      "day": "2026-12-08",
-     "costUsd": 1.5
+     "costUsd": 0.96
     },
     {
      "day": "2026-12-09",
-     "costUsd": 2.0
+     "costUsd": 1.29
     },
     {
      "day": "2026-12-10",
-     "costUsd": 2.5
+     "costUsd": 1.61
     },
     {
      "day": "2026-12-11",
-     "costUsd": 3.0
+     "costUsd": 1.93
     },
     {
      "day": "2026-12-12",
-     "costUsd": 3.5
+     "costUsd": 2.25
     }
    ]
   },
@@ -5459,19 +5459,19 @@
     },
     {
      "day": "2026-12-09",
-     "costUsd": 0
+     "costUsd": 0.5
     },
     {
      "day": "2026-12-10",
-     "costUsd": 0
+     "costUsd": 1.0
     },
     {
      "day": "2026-12-11",
-     "costUsd": 0
+     "costUsd": 1.6
     },
     {
      "day": "2026-12-12",
-     "costUsd": 0
+     "costUsd": 0.9
     }
    ]
   },
@@ -5655,31 +5655,31 @@
    "spendByDay": [
     {
      "day": "2026-12-06",
-     "costUsd": 0
+     "costUsd": 0.04
     },
     {
      "day": "2026-12-07",
-     "costUsd": 0
+     "costUsd": 0.07
     },
     {
      "day": "2026-12-08",
-     "costUsd": 0
+     "costUsd": 0.11
     },
     {
      "day": "2026-12-09",
-     "costUsd": 0
+     "costUsd": 0.14
     },
     {
      "day": "2026-12-10",
-     "costUsd": 0
+     "costUsd": 0.18
     },
     {
      "day": "2026-12-11",
-     "costUsd": 0
+     "costUsd": 0.21
     },
     {
      "day": "2026-12-12",
-     "costUsd": 0
+     "costUsd": 0.25
     }
    ]
   }
@@ -5706,7 +5706,319 @@
     "runs": 20,
     "costUsd": 1,
     "turns": 5
+   },
+   {
+    "role": "review",
+    "provider": "claude",
+    "runs": 6,
+    "costUsd": 2.5,
+    "turns": 18
+   },
+   {
+    "role": "review",
+    "provider": "antigravity-cli",
+    "runs": 11,
+    "costUsd": 1.2,
+    "turns": 30
+   },
+   {
+    "role": "implement",
+    "provider": "qwen-local",
+    "runs": 2,
+    "costUsd": 0,
+    "turns": 1
+   },
+   {
+    "role": "lead",
+    "provider": "claude",
+    "runs": 3,
+    "costUsd": 4.75,
+    "turns": 40
    }
-  ]
+  ],
+  "failovers": [
+   {
+    "at": "2026-11-25T21:00:00Z",
+    "agentId": "rn-fixture00",
+    "lane": "bug",
+    "role": "implement",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T20:23:00Z",
+    "agentId": "rn-fixture01",
+    "lane": "usage",
+    "role": "review",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T19:46:00Z",
+    "agentId": "rn-fixture02",
+    "lane": "mod",
+    "role": "implement",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T19:09:00Z",
+    "agentId": "rn-fixture03",
+    "lane": "bug",
+    "role": "review",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T18:32:00Z",
+    "agentId": "rn-fixture04",
+    "lane": "usage",
+    "role": "implement",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T17:55:00Z",
+    "agentId": "rn-fixture05",
+    "lane": "mod",
+    "role": "review",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T17:18:00Z",
+    "agentId": "rn-fixture06",
+    "lane": "bug",
+    "role": "implement",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T16:41:00Z",
+    "agentId": "rn-fixture07",
+    "lane": "usage",
+    "role": "review",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T16:04:00Z",
+    "agentId": "rn-fixture08",
+    "lane": "mod",
+    "role": "implement",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T15:27:00Z",
+    "agentId": "rn-fixture09",
+    "lane": "bug",
+    "role": "review",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T14:50:00Z",
+    "agentId": "rn-fixture10",
+    "lane": "usage",
+    "role": "implement",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T14:13:00Z",
+    "agentId": "rn-fixture11",
+    "lane": "mod",
+    "role": "review",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T13:36:00Z",
+    "agentId": "rn-fixture12",
+    "lane": "bug",
+    "role": "implement",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T12:59:00Z",
+    "agentId": "rn-fixture13",
+    "lane": "usage",
+    "role": "review",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T12:22:00Z",
+    "agentId": "rn-fixture14",
+    "lane": "mod",
+    "role": "implement",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T11:45:00Z",
+    "agentId": "rn-fixture15",
+    "lane": "bug",
+    "role": "review",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T11:08:00Z",
+    "agentId": "rn-fixture16",
+    "lane": "usage",
+    "role": "implement",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T10:31:00Z",
+    "agentId": "rn-fixture17",
+    "lane": "mod",
+    "role": "review",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T09:54:00Z",
+    "agentId": "rn-fixture18",
+    "lane": "bug",
+    "role": "implement",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T09:17:00Z",
+    "agentId": "rn-fixture19",
+    "lane": "usage",
+    "role": "review",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T08:40:00Z",
+    "agentId": "rn-fixture20",
+    "lane": "mod",
+    "role": "implement",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T08:03:00Z",
+    "agentId": "rn-fixture21",
+    "lane": "bug",
+    "role": "review",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T07:26:00Z",
+    "agentId": "rn-fixture22",
+    "lane": "usage",
+    "role": "implement",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T06:49:00Z",
+    "agentId": "rn-fixture23",
+    "lane": "mod",
+    "role": "review",
+    "why": "all-capped",
+    "from": "claude",
+    "to": "claude",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T06:12:00Z",
+    "agentId": "rn-fixture24",
+    "lane": "bug",
+    "role": "implement",
+    "why": "failover",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   },
+   {
+    "at": "2026-11-25T05:35:00Z",
+    "agentId": "rn-fixture25",
+    "lane": "usage",
+    "role": "review",
+    "why": "soft",
+    "from": "claude",
+    "to": "antigravity-cli",
+    "tier": null
+   }
+  ],
+  "failoverTotals": {
+   "total7d": 140,
+   "byWhy": { "failover": 120, "soft": 12, "all-capped": 8 },
+   "byMove": [
+    { "from": "claude", "to": "antigravity-cli", "why": "failover", "n": 120 },
+    { "from": "claude", "to": "antigravity-cli", "why": "soft", "n": 12 },
+    { "from": "claude", "to": "claude", "why": "all-capped", "n": 8 }
+   ]
+  },
+  "reviewMatrix7d": { "claude": { "gemini": 5, "claude": 1 }, "gemini": { "claude": 2 }, "dsp": { "gemini": 1 } },
+  "reviewMatrix": {
+   "claude": {
+    "gemini": 12,
+    "claude": 3
+   },
+   "gemini": {
+    "claude": 4
+   },
+   "qwen-local": {
+    "claude": 1
+   }
+  }
  }
 }
