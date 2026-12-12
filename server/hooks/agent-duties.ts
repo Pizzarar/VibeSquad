@@ -5804,6 +5804,7 @@ ${detail}` : text, refs: [d.setId] };
     let driftBootDone = false;
     async function driftTick(): Promise<void> {
       if (!driftCfg || driftRunning) return;
+      if (!driftCfg.probe && process.env.NODE_TEST_CONTEXT) return; // test duties never shell out to the real CLIs
       const boot = !driftBootDone;
       if (boot && Date.now() - driftStartedAt < (driftCfg.bootDelayMs ?? 60_000)) return;
       driftBootDone = true;

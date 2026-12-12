@@ -74,3 +74,116 @@ test("watch rows: never gone; on a live list they are new-on-sub; validator rule
   assert.match(validateModelRegistry({ rows: [{ ...w, source: "" }] }).join(), /source note missing/);
   assert.match(validateModelRegistry({ rows: [{ ...w, bestRoles: [{ role: "*", stakes: "top", thinking: null }] }] }).join(), /watch row has a ladder slot/);
 });
+
+// ---- review-Opus rn-09992b55df52 fixes ----
+import { driftDue, liveLists, opencodeList, DRIFT_MAX_NEW_PER_RUN, readDriftState } from "../server/model-drift.mjs";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
+
+// real `agy models` output (12-12, agy 1.5.29): thinking-suffixed ids only
+const AGY_REAL = `gemini-4-neon-high gemini-4-neon-xhigh gemini-4-neon-medium gemini-4-neon-low gemini-4-carbon-medium gemini-4-carbon-high gemini-4-carbon-low
+gemini-4-hydrogen-high gemini-4-hydrogen-xhigh gemini-4-hydrogen-medium gemini-4-hydrogen-low gemini-pro-orchestrator-neon gemini-pro-orchestrator gemini-pro-orchestrator-argon
+claude-opus-5-5-low claude-opus-5-5-medium claude-opus-5-5-high claude-sonnet-5-5-low claude-sonnet-5-5-medium claude-sonnet-5-5-high`.split(/\s+/);
+const agyRow = (o) => row({ provider: "antigravity-cli", pool: "antigravity-cli", family: "gemini", ...o });
+const agyRows = [agyRow({ id: "gemini-4-neon" }), agyRow({ id: "gemini-4-carbon" }), agyRow({ id: "gemini-4-neon-low" }), agyRow({ id: "claude-opus-5-5-high" }), agyRow({ id: "claude-sonnet-5-5-medium" })];
+const agyLists = (ids = AGY_REAL, loaded = true) => ({ "antigravity-cli": { loaded, ids } });
+
+test("agy suffixed list: base rows are present, variants of known models are not new, unknown ones collapse to their base", () => {
+  const ch = diffRegistry({ rows: agyRows, lists: agyLists(), now: NOW });
+  assert.deepEqual(ch.filter((c) => c.kind === "gone"), []);
+  assert.deepEqual(ch.map((c) => `${c.kind}:${c.id}`).sort(), ["new:gemini-4-hydrogen", "new:gemini-pro-orchestrator", "new:gemini-pro-orchestrator-argon", "new:gemini-pro-orchestrator-neon"]);
+  // a base row really missing is still gone
+  const gone = diffRegistry({ rows: agyRows, lists: agyLists(AGY_REAL.filter((x) => !x.startsWith("gemini-4-carbon"))), now: NOW });
+  assert.deepEqual(gone.filter((c) => c.kind === "gone").map((c) => c.id), ["gemini-4-carbon"]);
+});
+
+test("run: agy fixture marks no active row off and raises ONE digest for its new ids", async () => {
+  const file = tmp();
+  const { logged } = await run(agyRows, agyLists(), file);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0].text, /4 models with no registry row/);
+  assert.equal(isDriftOff("gemini-4-neon", { file }), false);
+  assert.equal(isDriftOff("gemini-4-carbon", { file }), false);
+});
+
+test("a failed probe of one provider does not re-arm that provider's sent items (3 runs)", async () => {
+  const file = tmp();
+  const ids = Array.from({ length: 12 }, (_, i) => `a/n${i}`);
+  const both = (agyOk) => ({ opencode: { loaded: true, ids: ["a/x"] }, "antigravity-cli": { loaded: agyOk, ids: agyOk ? AGY_REAL.concat(ids.map((x) => x.replace("a/", "gemini-z-"))) : [] } });
+  const rows = [row({ id: "a/x" }), ...agyRows];
+  const r1 = await run(rows, both(true), file);
+  const sent1 = r1.r.raised.length;
+  assert.ok(sent1 >= 1);
+  const r2 = await run(rows, both(false), file); // agy failed
+  assert.equal(r2.logged.length, 0);
+  const r3 = await run(rows, both(true), file);
+  assert.ok(r3.logged.every((e) => !/gemini-4-hydrogen/.test(e.text)), "already-sent ids are not re-sent");
+  const remaining = 12 + 4 - DRIFT_MAX_NEW_PER_RUN; // run1 sent the first 8 ids, run3 may only send the rest
+  assert.ok(r3.logged.length <= 1 && (r3.logged[0]?.text.match(/gemini-z/g) ?? []).length <= remaining);
+});
+
+test("new ids collapse into one needs-you per provider; the 8-id ceiling holds across runs", async () => {
+  const file = tmp();
+  const ids = Array.from({ length: 20 }, (_, i) => `go/m${i}`);
+  const a = await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file);
+  assert.equal(a.logged.length, 1);
+  assert.ok((a.logged[0].text.match(/\bm\d+/g) ?? []).length <= DRIFT_MAX_NEW_PER_RUN);
+  assert.ok(a.logged[0].text.length <= 240);
+  const b = await run([row({ id: "a/x" })], lists(["a/x", ...ids]), file);
+  assert.equal(b.logged.length, 1);
+  assert.ok(!a.logged[0].text.includes(b.logged[0].text.match(/\bm\d+/)[0]), "second run lists different ids");
+});
+
+test("a cached list (codex cache file) raises new but never gone", async () => {
+  const rows = [row({ provider: "codex", id: "gpt-x", pool: "codex" })];
+  const file = tmp();
+  const a = await run(rows, { codex: { loaded: true, cached: true, ids: ["gpt-y"] } }, file);
+  assert.deepEqual(a.r.changes.map((c) => c.kind), ["new"]);
+  assert.equal(isDriftOff("gpt-x", { file }), false);
+});
+
+test("a failed probe does not advance lastRunAt (retry in hours, not a week); a good run does", async () => {
+  const file = tmp();
+  await run([row({ id: "a/x" })], lists([], false), file, { now: NOW });
+  assert.equal(readDriftState(file).lastRunAt, 0);
+  assert.equal(driftDue({ now: NOW + 3600_000, file }), false, "not before the retry gap");
+  assert.equal(driftDue({ now: NOW + 4 * 3600_000, file }), true);
+  await run([row({ id: "a/x" })], lists(["a/x"]), file, { now: NOW });
+  assert.equal(readDriftState(file).lastRunAt, NOW);
+  assert.equal(driftDue({ now: NOW + 3600_000, file }), false);
+});
+
+test("retiring without replacedBy: plain alt", () => {
+  const n = needsYouFor({ kind: "retiring", id: "a/x", provider: "opencode", days: 3, row: row({ retireDate: "2026-12-15" }) });
+  assert.deepEqual(n.alt, ["mark off now; no replacement row yet"]);
+});
+
+test("opencodeList parses `opencode models`; a failing CLI is not loaded", async () => {
+  const ok = await opencodeList({ execImpl: (f, a, o, cb) => cb(null, "deepseek/deepseek-flash\nopencode-go/glm-5\n") });
+  assert.deepEqual(ok, { loaded: true, ids: ["deepseek/deepseek-flash", "opencode-go/glm-5"] });
+  assert.equal((await opencodeList({ execImpl: (f, a, o, cb) => cb(new Error("x"), "") })).loaded, false);
+  const l = await liveLists({ probeModelLists: async () => ({}), codexListedModels: () => ({ source: "fallback", models: [] }), opencodeModels: async () => ok });
+  assert.equal(l.opencode.loaded, true);
+  assert.equal(l.codex.loaded, false);
+});
+
+test("duty hook: boot tick runs the injected probe once, logs needs-you to the team log; no real probe without one", async () => {
+  const dir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "drifthook-"));
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = dir;
+  let probes = 0;
+  const server = { before: () => () => {}, on: () => () => {} };
+  const mk = (modelDrift) => createPlugin({ startWatcher: true, watchIntervalMs: 20, setLabels: async () => {}, archiveAgent: async () => {}, modelDrift })(server);
+  try {
+    const none = mk({ file: path.join(dir, "none.json"), bootDelayMs: 0 }); // no probe: NODE_TEST_CONTEXT guard keeps the real CLIs unspawned
+    const stop = mk({ file: path.join(dir, "d.json"), bootDelayMs: 0, team: "vibesquad", probe: async () => { probes++; return { opencode: { loaded: true, ids: ["zzz/never-heard"] } }; } });
+    await new Promise((r) => setTimeout(r, 400));
+    stop(); none();
+    assert.equal(probes, 1);
+    assert.equal(fs.existsSync(path.join(dir, "none.json")), false);
+    const st = JSON.parse(fs.readFileSync(path.join(dir, "d.json"), "utf8"));
+    assert.ok(Object.keys(st.raised).some((k) => k.startsWith("zzz/never-heard|new")));
+  } finally {
+    prevHome === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prevHome);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
