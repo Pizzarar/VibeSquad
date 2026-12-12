@@ -25,6 +25,8 @@ test("usa-87: ETA-to-cap before the reset is near cap even at 66% used; an ETA a
   const late = row("d", { limits: [lim("d", "weekly", 66, { etaToCap: iso(NOW + 9 * 3600_000) })] });
   assert.equal(boxStatus(early, NOW), "near cap");
   assert.equal(boxStatus(late, NOW), "ok");
+  assert.match(providerBoxes([early], NOW)[0].bars[0].etaText, /^hits cap ~/);
+  assert.equal(providerBoxes([late], NOW)[0].bars[0].etaText, "");
 });
 
 test("usa-87: status order is capped > near cap > stale > ok, then off / not installed last", () => {

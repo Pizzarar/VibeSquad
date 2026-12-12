@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, etaText, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -167,12 +167,13 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
             <ul className="usage-prov-limits">
               {limits.map((l) => {
                 const reset = l.resetsAt ? Date.parse(l.resetsAt) : null;
+                const eta = capEtaBeforeReset(l);
                 const pool = l.pool || l.provider.includes("/");
                 return (
                   <li key={`${l.provider}|${l.window}`} data-pool={pool ? "true" : undefined}>
                     <b>{WINDOW_LABEL[l.window] ?? l.window}</b>{pool && <span className="small muted"> · pool {l.pool ?? l.provider.split("/").slice(1).join("/")} (own plan pool, does not cap {r.label})</span>}
                     {" "}{100 - Math.round(Math.min(100, l.usedPct))}% left
-                    <span className="small muted"> · {reset ? `resets ${relTime(reset, now)}` : "reset unknown"}{l.burnPctPerHour ? ` · burn ${l.burnPctPerHour}%/h` : ""}{l.etaToCap ? ` · cap ${relTime(Date.parse(l.etaToCap), now)}` : ""}{l.checkedAt && boxLimitStale(l, now) ? ` · ${limitSampledText(l.checkedAt, now)}` : ""}</span>
+                    <span className="small muted"> · {reset ? `resets ${relTime(reset, now)}` : "reset unknown"}{l.burnPctPerHour ? ` · burn ${l.burnPctPerHour}%/h` : ""}{eta !== null ? ` · cap ${relTime(eta, now)}` : ""}{l.checkedAt && boxLimitStale(l, now) ? ` · ${limitSampledText(l.checkedAt, now)}` : ""}</span>
                   </li>
                 );
               })}
@@ -203,9 +204,9 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
 const creditText = (bar: BoxBar): string => (bar.capped ? `${bar.leftText} · ${bar.resetText}` : bar.leftText);
 const subCapText = (s: BoxSub): string => `${s.label} · capped: ${s.capReason}`;
 
-/** usa-90: "balance -$0.06" and "alerts paused" never break mid-phrase (nowrap spans; the text stays plain for readers and tests). */
+/** Keep reset times and credit notices intact when the reading wraps. */
 function NoBreak({ text }: { text: string }) {
-  return <>{text.split(/(balance \S+|alerts paused)/).map((p, i) => (i % 2 ? <span key={i} style={{ whiteSpace: "nowrap" }}>{p}</span> : p))}</>;
+  return <>{text.split(/(resets (?:in )?\d+[mhd](?: \d+m)?(?: ago)?|(?:balance \S+|capped) · alerts paused)/).map((p, i) => (i % 2 ? <span key={i} style={{ whiteSpace: "nowrap" }}>{p}</span> : p))}</>;
 }
 
 function SpendSparkline({ spark, testId }: { spark: NonNullable<ReturnType<typeof spendSparkline>>; testId: string }) {
@@ -221,6 +222,7 @@ function BoxBarRow({ bar, account }: { bar: BoxBar; account?: string }) {
   const win = bar.kind === "cap" ? "Limit" : WINDOW_LABEL[bar.window] ?? bar.window;
   const meter = overviewMeter(bar);
   const credit = bar.kind === "credit";
+  const drainReading = bar.kind === "limit" && meter?.mode === "drain";
   const value = credit ? bar.leftText : meter?.text ?? bar.leftText;
   const resetText = credit && !bar.capped
     ? (bar.creditReference ? `alert at ${bar.creditReference}` : "")
@@ -234,16 +236,19 @@ function BoxBarRow({ bar, account }: { bar: BoxBar; account?: string }) {
         </div>
       )}
       <div className="usage-pbar-reading">
-        <span className="usage-pbar-value" data-testid="usage-pbar-value">{value}</span>
-        {(resetText || bar.stale) && (
-          <span className={`usage-pbar-reset small${bar.kind === "cap" ? " usage-pbox-sub-cap" : ""}`} title={bar.resetTitle} data-testid={bar.kind === "cap" ? "usage-pbox-sub-cap" : undefined}>
-            {meter?.mode === "drain" && " · "}
-            <NoBreak text={resetText} />
-            {bar.stale && (resetText ? " · stale" : "stale")}
-          </span>
-        )}
+        <div className={drainReading ? "usage-pbar-drain-reading" : undefined}>
+          <span className="usage-pbar-value" data-testid="usage-pbar-value">{value}</span>
+          {bar.kind !== "cap" && (resetText || bar.stale) && (
+            <span className="usage-pbar-reset small" title={bar.resetTitle}>
+              {drainReading && <span aria-hidden="true"> · </span>}
+              <NoBreak text={resetText} />
+              {bar.stale && <span className="usage-pbar-stale">{resetText && " "}stale</span>}
+            </span>
+          )}
+        </div>
         {bar.etaText && <div className="usage-pbar-eta small">{bar.etaText}</div>}
       </div>
+      {bar.kind === "cap" && <div className="usage-pbar-cap-reason usage-pbox-sub-cap small" data-testid="usage-pbox-sub-cap">{resetText}</div>}
     </li>
   );
 }

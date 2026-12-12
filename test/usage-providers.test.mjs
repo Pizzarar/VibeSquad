@@ -414,7 +414,8 @@ test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), 
     assert.equal(await meter.getAttribute("aria-valuenow"), "0");
     assert.equal(await meter.getAttribute("aria-valuetext"), "capped");
     assert.equal(await cap.locator(".usage-pbar").getAttribute("data-tone"), "red");
-    assert.match(await cap.locator(".usage-pbar-reading").innerText(), /capped · plan cap/);
+    assert.equal(await cap.getByTestId("usage-pbar-value").innerText(), "capped");
+    assert.equal(await cap.getByTestId("usage-pbox-sub-cap").innerText(), "plan cap");
     await page.locator('[data-testid="usage-tab-providers"]').click();
     const row = await page.locator('[data-testid="usage-provider-row"][data-provider="opencode"]').innerText();
     assert.match(row, /DeepSeek credit exhausted/);
@@ -480,10 +481,17 @@ test("usa-88 e2e: a light-theme amber / red bar fill is a flat colour at least 3
 test("usa-92 e2e: providers occupy full-width rows, with aligned desktop columns and stacked phone content", async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const phone of [false, true]) {
-    const { context, page, errs } = await newPage({ phone, mutate: allProviders87 });
+    const { context, page, errs } = await newPage({ phone, mutate: opencode88 });
     try {
       if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" }); else await openDesktopUsage(page);
       await page.waitForSelector('[data-testid="usage-provider-box"]');
+      if (!phone) {
+        const section = page.getByTestId("usage-limits");
+        const ends = await section.locator(".usage-pbar .usage-bar").evaluateAll((bars) =>
+          bars.map((bar) => bar.getBoundingClientRect().right));
+        assert.ok(ends.length > 5, "own windows and sub-accounts have tracks");
+        assert.ok(Math.max(...ends) - Math.min(...ends) <= 1, 'track right edges at 1920×1080: ' + ends.join(", "));
+      }
       const rows = await page.locator('[data-testid="usage-provider-box"]').evaluateAll((boxes) => boxes.map((box) => {
         const rect = box.getBoundingClientRect();
         const children = [".usage-pbox-identity", ".usage-pbox-body", ".usage-pbox-spend"].map((sel) => box.querySelector(sel).getBoundingClientRect().toJSON());
@@ -537,7 +545,7 @@ test("usa-92 e2e: phone provider bars and sub-accounts come before spend", async
   } finally { await context.close(); }
 });
 
-test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels keep their gap to the bar, Boring/Fun x light/dark x 1080/390", async (t) => {
+test("usa-89 f1 e2e: the sub-account rule, label spacing and toned value contrast hold, Boring/Fun x light/dark x 1080/390", async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const vibe of ["boring", "fun"]) for (const scheme of ["dark", "light"]) for (const phone of [false, true]) {
     const { context, page, errs } = await newPage({ phone, scheme, mutate: allProviders87 });
@@ -563,10 +571,18 @@ test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels ke
           }
           out.push({ id: box.dataset.provider, rule: ratio(rule, bg), gaps, subLum: lum(getComputedStyle(sub.querySelector(".usage-pbar-win")).color), subContrast: Math.min(...[...sub.querySelectorAll(".usage-pbar-win, .usage-pbox-sub-name")].map((e) => ratio(getComputedStyle(e).color, bg))), hasOwnBars: !!box.querySelector(":scope > .usage-pbox-body > .usage-pbars > .usage-pbar"), ownLum: ownWin ? lum(getComputedStyle(ownWin).color) : null });
         }
-        return out;
+        const toned = [...document.querySelectorAll('.usage-pbar:is([data-tone="red"], [data-tone="amber"]):not([data-stale]) .usage-pbar-value')].map((value) => ({
+          tone: value.closest(".usage-pbar").dataset.tone,
+          contrast: ratio(getComputedStyle(value).color, getComputedStyle(value.closest(".usage-pbox")).backgroundColor),
+        }));
+        return { subs: out, toned };
       });
-      assert.ok(r.length > 0, `${name}: a sub-account block exists`);
-      for (const x of r) {
+      assert.deepEqual([...new Set(r.toned.map(({ tone }) => tone))].sort(), ["amber", "red"], name);
+      for (const { tone, contrast } of r.toned) {
+        assert.ok(contrast >= 4.5, name + " " + tone + " value contrast " + contrast.toFixed(2));
+      }
+      assert.ok(r.subs.length > 0, `${name}: a sub-account block exists`);
+      for (const x of r.subs) {
         t.diagnostic(`${name} ${x.id}: sub text ${x.subContrast.toFixed(2)}:1`);
         assert.ok(x.subContrast >= 4.5, `${name} ${x.id}: sub-account text contrast ${x.subContrast.toFixed(2)}`);
         assert.ok(x.rule >= 3, `${name} ${x.id}: rule contrast ${x.rule.toFixed(2)}`);
@@ -588,7 +604,7 @@ test("usa-92 shots: provider rows at 1920x1080 and 390px (USA92_SHOTS=<existing 
       allProviders87(data);
       const [fiveHour, , poolFiveHour] = data.providers.find((p) => p.id === "antigravity-cli").limits;
       poolFiveHour.usedPct = 100;
-      fiveHour.etaToCap = new Date(NOW87() + 60 * 60_000).toISOString();
+      fiveHour.etaToCap = new Date(NOW87() + 4 * 3600_000).toISOString();
       data.providers.find((p) => p.id === "opencode").subCaps = [
         { id: "qwen", sub: "qwen", reason: "plan cap" },
         { id: "opencode-llama", sub: "llama", reason: "daily request cap reached" },

@@ -244,8 +244,16 @@ function dayTime(ms: number): string {
   return `${DAYS[d.getDay()]} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+export function capEtaBeforeReset(l: Pick<ProviderLimit, "etaToCap" | "resetsAt">): number | null {
+  const eta = Date.parse(l.etaToCap ?? "");
+  const reset = Date.parse(l.resetsAt ?? "");
+  return Number.isFinite(eta) && (!Number.isFinite(reset) || eta < reset) ? eta : null;
+}
+
 export function etaText(l: LimitRow): string {
-  if (l.etaToCap) return `hits cap ~${dayTime(Date.parse(l.etaToCap))}`;
+  const eta = capEtaBeforeReset(l);
+  if (eta !== null) return "hits cap ~" + dayTime(eta);
+  if (l.etaToCap) return "";
   return l.burnPctPerHour > 0 ? "won't cap before reset" : "idle · no burn";
 }
 
@@ -1437,15 +1445,14 @@ export function boxLimitStale(l: Pick<ProviderLimit, "window" | "checkedAt" | "r
 function limitBar(l: ProviderLimit, now: number): BoxBar {
   const used = Math.max(0, Math.min(100, l.usedPct));
   const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
-  const eta = l.etaToCap ? Date.parse(l.etaToCap) : NaN;
-  const hits = Number.isFinite(eta) && (!Number.isFinite(reset) || eta < reset);
+  const eta = capEtaBeforeReset(l);
   return {
     key: `${l.provider}|${l.window}`, window: l.window, kind: "limit",
     leftPct: 100 - used, leftText: `${100 - Math.round(used)}% left`,
     resetText: Number.isFinite(reset) ? `resets ${relTime(reset, now).replace(/h 0m(?= |$)/, "h")}` : "reset unknown",
     resetTitle: Number.isFinite(reset) ? etDateTime(reset) || undefined : undefined,
     stale: boxLimitStale(l, now), capped: used >= 100,
-    etaText: hits ? `hits cap ~${capDay.format(eta)}` : "",
+    etaText: eta !== null ? `hits cap ~${capDay.format(eta)}` : "",
   };
 }
 /** Credit bar: balance vs the low-credit threshold, full at or above it. A balance has no reset; the text says when it was read. */
