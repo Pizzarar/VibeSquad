@@ -361,8 +361,20 @@ function extractKeyFromJsonValue(raw) {
  *  3. opencode legacy JSON auth/config files (auth.json / opencode.json)
  * Under a test runner, never reads the developer's real home (isForbiddenRealUserHome).
  */
-export async function findDeepSeekApiKey({ env = process.env, realHome = os.homedir(), sqliteImport } = {}) {
-  const fromEnv = typeof env?.DEEPSEEK_API_KEY === 'string' ? env.DEEPSEEK_API_KEY.trim() : '';
+export function findDeepSeekApiKey(opts = {}) {
+  return findOpencodeCredential('deepseek', { envVar: 'DEEPSEEK_API_KEY', ...opts });
+}
+
+/** usa-93: the stored OpenCode Go auth (`opencode auth` integration `opencode-go`), same lookup order as findDeepSeekApiKey. */
+export function findOpencodeGoAuth(opts = {}) {
+  return findOpencodeCredential('opencode-go', { envVar: 'OPENCODE_GO_API_KEY', ...opts });
+}
+
+/** A key opencode already stores for `integration` (env var first, then opencode.db, then legacy auth.json / opencode.json). */
+export async function findOpencodeCredential(integration, { envVar, env = process.env, realHome = os.homedir(), sqliteImport } = {}) {
+  const id = String(integration ?? '').trim().toLowerCase();
+  if (!id) return null;
+  const fromEnv = envVar && typeof env?.[envVar] === 'string' ? env[envVar].trim() : '';
   if (fromEnv) return fromEnv;
   if (!realHome || isForbiddenRealUserHome(realHome)) return null;
 
@@ -382,8 +394,8 @@ export async function findDeepSeekApiKey({ env = process.env, realHome = os.home
       if (!DatabaseSync) continue;
       db = new DatabaseSync(dbPath, { readOnly: true });
       const row = db
-        .prepare("SELECT value FROM credential WHERE lower(integration_id) = 'deepseek' AND (active = 1 OR active IS NULL) ORDER BY active DESC, time_updated DESC LIMIT 1")
-        .get();
+        .prepare("SELECT value FROM credential WHERE lower(integration_id) = ? AND (active = 1 OR active IS NULL) ORDER BY active DESC, time_updated DESC LIMIT 1")
+        .get(id);
       const key = extractKeyFromJsonValue(row?.value);
       if (key) return key;
     } catch {
@@ -405,7 +417,7 @@ export async function findDeepSeekApiKey({ env = process.env, realHome = os.home
       if (!existsSync(p)) continue;
       try {
         const doc = JSON.parse(readFileSync(p, 'utf8'));
-        const ds = doc?.deepseek ?? doc?.provider?.deepseek?.options ?? doc?.providers?.deepseek;
+        const ds = doc?.[id] ?? doc?.provider?.[id]?.options ?? doc?.providers?.[id];
         if (typeof ds === 'string' && ds.trim()) return ds.trim();
         if (ds && typeof ds === 'object') {
           const k = ds.key ?? ds.apiKey ?? ds.api_key ?? ds.token;
