@@ -11,6 +11,9 @@ import {
   USAGE_PROVIDER_PARAM, resolveUsageProvider, usageProviderUrl,
 } from "../src/usageHelpers.ts";
 
+import { inspectFirstRunStatus } from "../server/first-run.mjs";
+import { coordinatorProviders } from "../server/coordinator-profiles.mjs";
+
 const BASE = JSON.parse(readFileSync(new URL("./fixtures/usage-providers.json", import.meta.url), "utf8"));
 const SHOTS = process.env.USA83_SHOTS || "";
 
@@ -118,6 +121,55 @@ async function newPage({ phone = false, mutate, scheme = "dark" } = {}) {
   page.on("pageerror", (e) => errs.push(String(e)));
   return { context, page, errs };
 }
+test("U5 e2e: Codex setup and registry provider choices", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage();
+  const providers = [
+    ...coordinatorProviders(),
+    { id: "watch-provider", label: "Watch provider", status: "watch" },
+    { id: "off-provider", label: "Off provider", status: "off" },
+    { id: "disabled-provider", label: "Disabled provider", status: "active", disabled: true },
+  ];
+  await context.addInitScript(() => {
+    localStorage.setItem("vs.vibeMigratedNormal", "1");
+    localStorage.setItem("vs.sidebarSignalsOpen", "1");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun" }));
+  });
+  await page.route("**/__vibesquad/log**", (route) => route.fulfill({ json: [] }));
+  await page.route("**/__vibesquad/profiles", (route) => route.fulfill({ json: { providers } }));
+  const setup = await inspectFirstRunStatus({
+    env: { PATH: "/agent-bin" }, platform: "linux", augmentPath: async () => [],
+    exists: (file) => file === "/agent-bin/codex", probeVersions: false,
+  });
+  await page.route("**/__vibesquad/first-run/status", (route) => route.fulfill({ json: setup }));
+  await page.route("**/__vibesquad/roles", (route) => route.fulfill({ json: {
+    roles: { implement: { name: "Implement", prompt: "", tier: "mid", providers: ["claude"], modes: {} } },
+  } }));
+  try {
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    page.setDefaultTimeout(5000);
+    assert.match(await page.getByTestId("provider-signal-codex").innerText(), /Codex/);
+    assert.match(await page.getByTestId("provider-signal-opencode").innerText(), /OpenCode trial/);
+    assert.match(await page.getByTestId("checklist-row-codex").innerText(), /Installed/);
+    await page.getByTestId("first-run-continue-btn").click();
+    await page.getByTestId("sidebar-settings-btn").click();
+    await page.getByTestId("settings-nav-profiles").click();
+    assert.match(await page.getByTestId("role-add-provider-codex").innerText(), /Codex/);
+    assert.match(await page.getByTestId("role-add-provider-opencode").innerText(), /OpenCode trial/);
+    for (const id of ["watch-provider", "off-provider", "disabled-provider"]) {
+      assert.equal(await page.getByTestId(`provider-signal-${id}`).count(), 0);
+      assert.equal(await page.getByTestId(`role-add-provider-${id}`).count(), 0);
+    }
+    await page.getByTestId("role-add-provider-codex").click();
+    assert.match(await page.getByTestId("role-mode-row-codex").innerText(), /Codex/);
+  } catch (error) {
+    const state = await page.evaluate(() => ({ vibe: document.documentElement.dataset.vibe, text: document.body.innerText.slice(0, 1800) }));
+    throw new Error(`${error.message} ${JSON.stringify({ state, errs })}`, { cause: error });
+  } finally {
+    await context.close();
+  }
+});
+
 async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.waitForSelector(".boring-sidebar", { timeout: 20000 });

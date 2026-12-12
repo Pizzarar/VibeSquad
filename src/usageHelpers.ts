@@ -1,5 +1,9 @@
 // Pure helpers for UsageDashboard (.ts so node tests can import them).
 
+// @ts-expect-error The shared JS module has no declarations.
+import { lineageOfModel, poolOfKey, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { priceFor } from "../runner/adapters/pricing.mjs";
 import { registryLabel } from "../server/coordinator-profiles.mjs";
 import type { InboxCard } from "./types";
 import { etDateTime } from "./etTime.ts";
@@ -26,15 +30,40 @@ export type LimitRow = {
   poolAgents?: { count: number; agentIds: string[]; text: string };
 };
 
-/** Usage can supply custom labels. The shared plan has its own billing description. */
-export const providerLabel = (p: string, providers?: ProviderRow[] | null): string =>
-  providers?.find(r => r.id === p)?.label ||
-  (p === "antigravity-cli/claude-gpt" ? "Gemini plan · 3rd-party models (Claude/GPT)" : registryLabel(p)) || p;
+const routePool = (key: string) => ROUTE_POOLS[poolOfKey(key)];
+const isPoolLimit = (l: { provider: string; pool?: string }) => Boolean(l.pool || routePool(l.provider)) || l.provider.includes("/");
 
-/** Hover text for a limit card's name; only the Antigravity 3rd-party pool needs one. */
+function sharedPoolFamilies(key: string): string {
+  return key.split("/").at(-1)!.split("-").map((name) => registryLabel(lineageOfModel(name), true) ?? name).join("/");
+}
+
+function poolLabel(key: string): string | undefined {
+  const pool = routePool(key);
+  if (!pool) return undefined;
+  if (pool.direct) return `3rd-party pool (${sharedPoolFamilies(pool.keys[0])})`;
+  return registryLabel(key) ?? registryLabel(pool.runner);
+}
+
+/** Usage can supply custom labels. */
+export const providerLabel = (p: string, providers?: ProviderRow[] | null): string => {
+  const pool = routePool(p);
+  const label = pool?.direct ? `${registryLabel(PROVIDERS[pool.runner].family, true)} plan · 3rd-party models (${sharedPoolFamilies(pool.keys[0])})` : poolLabel(p);
+  return providers?.find(r => r.id === p)?.label || label || registryLabel(p) || p;
+};
+
+function poolTitle(key: string): string | undefined {
+  const pool = routePool(key);
+  if (!pool) return undefined;
+  const runner = registryLabel(pool.runner);
+  return pool.direct
+    ? `${runner}'s built-in 3rd-party model pool (${sharedPoolFamilies(pool.keys[0])}), separate from the Anthropic ${registryLabel(pool.direct)} subscription.`
+    : `${poolLabel(key)} has its own quota on ${runner}.`;
+}
+
 export function limitTooltip(l: Pick<LimitRow, "provider" | "poolAgents">): string | undefined {
-  if (l.provider !== "antigravity-cli/claude-gpt") return undefined;
-  return `Google Antigravity's built-in 3rd-party model pool (Claude/GPT through your Gemini plan), separate from the Anthropic Claude subscription. Used here by: ${l.poolAgents?.text ?? "0 VibeSquad agents (used outside VibeSquad)"}.`;
+  const title = poolTitle(l.provider);
+  if (!title || !routePool(l.provider)?.direct) return title;
+  return `${title} Used here by: ${l.poolAgents?.text ?? "0 VibeSquad agents (used outside VibeSquad)"}.`;
 }
 export type Stats = { turns: number; costUsd: number; inputTokens: number; outputTokens: number; avgTokensPerTurn: number };
 export type LaneRow = Stats & {
@@ -841,9 +870,18 @@ export function speedupText(n: number | null | undefined): string {
 }
 
 export const LOW_COST_COVERAGE = 0.8;
-/** True when under 80% of a workflow's units have a known (non-zero) cost, i.e. non-Claude cost may be missing. */
+/** True when under 80% of a workflow's units have a known (non-zero) cost. */
 export function lowCostCoverage(coverage: number | null | undefined): boolean {
   return typeof coverage === "number" && Number.isFinite(coverage) && coverage < LOW_COST_COVERAGE;
+}
+
+/** Registry providers with selectable models lacking a usable price reference. */
+export function providersWithPricingGaps(): string[] {
+  return Object.entries<{ models: { status: string; priceRef: string | null }[] }>(PROVIDERS).flatMap(([id, provider]) =>
+    provider.models.some((model) =>
+      (model.status === "active" || model.status === "trial") &&
+      model.priceRef !== "plan" && (!model.priceRef || !priceFor(model.priceRef)))
+      ? [registryLabel(id) ?? id] : []);
 }
 
 /** Workflow rows sorted by units desc then mode; tolerates a missing array. */
@@ -1336,12 +1374,12 @@ export function nextUsageTab(cur: UsageTab, key: string): UsageTab | null {
 // usa-83: provider overview. Rows, labels and limit order come from getUsage().providers[]; nothing here names a provider.
 /** Nearest-to-cap first (highest usedPct); pool rows (a model pool inside another provider's plan, id "a/b") after the provider's own. */
 export function sortProviderLimits<T extends { provider: string; window: string; usedPct: number; pool?: string }>(limits: readonly T[]): T[] {
-  const pool = (l: T) => (l.pool || l.provider.includes("/") ? 1 : 0);
+  const pool = (l: T) => Number(isPoolLimit(l));
   return [...limits].sort((a, b) => pool(a) - pool(b) || b.usedPct - a.usedPct || a.provider.localeCompare(b.provider) || a.window.localeCompare(b.window));
 }
 /** The provider's own limit closest to its cap (pool rows never count), or null when it has none. */
 export function nearestLimit(r: Pick<ProviderRow, "limits">): ProviderLimit | null {
-  const own = r.limits.filter((l) => !l.pool && !l.provider.includes("/"));
+  const own = r.limits.filter((l) => !isPoolLimit(l));
   return own.length ? sortProviderLimits(own)[0] : null;
 }
 /** "38% left · 5h", or "no limit data yet" (never 0%) when the provider reports no limit rows. */
@@ -1436,8 +1474,6 @@ export type ProviderBox = {
 };
 /** Sub-account display names, keyed by pool / credit provider id. Unknown ids fall back to their own id. Billing sub-accounts (usa-93) bring their own label. */
 const SUB_LABEL: Record<string, string> = {
-  "claude-gpt": "3rd-party pool (Claude/GPT)",
-  "opencode-go": "OpenCode Go",
   deepseek: "DeepSeek credit",
   qwen: "Qwen",
   llama: "Llama",
@@ -1446,8 +1482,7 @@ const WINDOW_ORDER: Record<string, number> = { "5h": 0, weekly: 1 };
 const NEAR_CAP_PCT = 90;
 const capDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" });
 const windowRank = (w: string) => WINDOW_ORDER[w] ?? 2;
-const isPoolLimit = (l: Pick<ProviderLimit, "provider" | "pool">) => Boolean(l.pool) || l.provider.includes("/");
-const poolName = (l: Pick<ProviderLimit, "provider" | "pool">) => l.pool ?? l.provider.split("/").slice(1).join("/");
+const poolName = (l: Pick<ProviderLimit, "provider" | "pool">) => l.pool ?? (l.provider.includes("/") ? l.provider.split("/").slice(1).join("/") : l.provider);
 
 /** Same rule as the server (providers-catalog buildProviderOverview): a reading is stale after 5h, except a long window with its reset still ahead, which stays valid for its own length. */
 const BOX_STALE_MS = 5 * 3600_000;
@@ -1535,7 +1570,7 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
   const why = sa.status === "capped" ? (sa.statusDetail || "capped") : "";
   const [noLimitShort, noLimitWhy] = limits.length ? ["", ""] : GO_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
   return {
-    key: `account|${sa.id}`, label: sa.label || SUB_LABEL[sa.id] || sa.id,
+    key: `account|${sa.id}`, label: sa.label || poolLabel(sa.id) || SUB_LABEL[sa.id] || sa.id,
     title: `Runs whose model id starts with ${sa.prefix} are billed here (the route prefix decides, not the model name).`,
     bars,
     account: {
@@ -1576,7 +1611,10 @@ export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, n
     for (const a of accounts) subs.push(accountSub(a, now, thresholdUsd));
     const pools = new Map<string, ProviderLimit[]>();
     for (const l of r.limits.filter(isPoolLimit)) { const k = poolName(l); if (claimedPools.has(k)) continue; pools.set(k, [...(pools.get(k) ?? []), l]); }
-    for (const [k, ls] of pools) subs.push({ key: `pool|${k}`, label: SUB_LABEL[k] ?? k, title: k === "claude-gpt" ? "Google Antigravity's built-in 3rd-party model pool (Claude/GPT through your Gemini plan). Its own pool: it never caps the Gemini windows above." : undefined, bars: ls.sort((a, b) => windowRank(a.window) - windowRank(b.window)).map((l) => limitBar(l, now)) });
+    for (const [k, ls] of pools) {
+      const key = ls.find((l) => routePool(l.provider))?.provider ?? k;
+      subs.push({ key: `pool|${k}`, label: poolLabel(key) ?? k, title: poolTitle(key), bars: ls.sort((a, b) => windowRank(a.window) - windowRank(b.window)).map((l) => limitBar(l, now)) });
+    }
     for (const c of (r.credits ?? []).filter((x) => x.status !== "no-key" && !claimedCredits.has(String(x.provider).toLowerCase()))) {
       const key = String(c.provider).toLowerCase();
       subs.push({ key: `credit|${c.provider}`, label: SUB_LABEL[key] ?? `${c.provider} credit`, bars: [creditBar(c, thresholdUsd, now)] });
@@ -1586,7 +1624,7 @@ export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, n
       if (claimedPools.has(sc.id)) continue; // usa-93: a billing sub-account's own cap is its chip, not an extra line
       const have = subs.find((x) => x.key === `pool|${sc.sub}` || x.key === `credit|${sc.sub}`);
       if (have) have.capReason = sc.reason;
-      else subs.push({ key: `cap|${sc.id}`, label: SUB_LABEL[sc.sub] ?? sc.sub, bars: [], capReason: sc.reason });
+      else subs.push({ key: `cap|${sc.id}`, label: poolLabel(sc.id) ?? SUB_LABEL[sc.sub] ?? sc.sub, bars: [], capReason: sc.reason });
     }
     const status = boxStatus(r, now);
     const capCredit = (r.credits ?? []).find((c) => c.capped && typeof c.balance === "number" && Number.isFinite(c.balance));

@@ -1,23 +1,30 @@
 // Project context + @folder: pure logic shared by ProjectPanel, Composer and AgentDrawer.
 // Node-importable (no React, no daemon), tested in test/ade-project-context.test.mjs.
 
-export type ProviderFamily = "claude" | "gemini" | "codex" | "opencode" | "other";
+// @ts-expect-error The shared JS module has no declarations.
+import { lineageOfModel, PROVIDERS, poolOfKey, providerOfRouteName, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { registryLabel } from "../server/coordinator-profiles.mjs";
 
-/** Map a Paseo provider id (claude, antigravity-cli, gemini, codex, ...) to the family whose CLI reads context files. */
+export type ProviderFamily = string;
+
+/** Resolve the CLI that loads project files, including provider aliases and route pools. */
 export function providerFamily(provider: string | null | undefined): ProviderFamily {
-  const p = String(provider ?? "").toLowerCase();
-  if (p.startsWith("claude")) return "claude";
-  if (p.includes("gemini") || p.startsWith("antigravity")) return "gemini";
-  if (p.startsWith("codex")) return "codex";
-  if (p.startsWith("opencode")) return "opencode";
-  return "other";
+  const id = String(provider ?? "").trim().toLowerCase();
+  const pool = ROUTE_POOLS[poolOfKey(id)];
+  const source = id.split("/")[0];
+  const lineage = lineageOfModel(id);
+  const route = pool?.runner || providerOfRouteName(source)
+    || Object.keys(PROVIDERS).find((key) => PROVIDERS[key].cli === source)
+    || Object.keys(PROVIDERS).find((key) => PROVIDERS[key].family === lineage);
+  // Context loading is a CLI property, so OpenCode keeps its identity across all model families it serves.
+  return route === "antigravity-cli" ? PROVIDERS[route].family : route || "other";
 }
 
 export const FAMILY_LABEL: Record<ProviderFamily, string> = {
-  claude: "Claude",
-  gemini: "Gemini",
-  codex: "Codex",
-  opencode: "OpenCode",
+  ...Object.fromEntries(Object.keys(PROVIDERS).map((id) => {
+    const family = providerFamily(id);
+    return [family, registryLabel(family) ?? family];
+  })),
   other: "Other",
 };
 
