@@ -228,12 +228,14 @@ test("idea-1059: per-worktree step budget: a slow merged check is cut off and ke
     commitFile(ok, "b.txt", "b\n");
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'unit-b-ok'", "unit-b-ok"], repo);
     const seen = [];
+    // Fake clock (no real waiting, no race against real git spawn time under load): it only moves when the "hung" call runs.
+    let fake = 1_000_000;
     const slowGit = (args, cwd, opts) => {
-      if (args[0] === "merge-base" && args.includes(slowHead)) sleepSync(400); // a hung call that eats the budget
-      return defaultGit(args, cwd, opts);
+      if (args[0] === "merge-base" && args.includes(slowHead)) fake += 400; // a hung call that eats the budget
+      return defaultGit(args, cwd, { ...opts, timeoutMs: undefined }); // the budget is the fake clock's; real git is never cut off by wall time here
     };
     const t0 = Date.now();
-    const res = sweepMergedWorktrees(repo, { git: slowGit, sanctuaryRoot: sanct, freshGraceMs: 0, stepTimeoutMs: 250, onProgress: (ev) => seen.push(ev) });
+    const res = sweepMergedWorktrees(repo, { git: slowGit, clock: () => fake, sanctuaryRoot: sanct, freshGraceMs: 0, stepTimeoutMs: 250, onProgress: (ev) => seen.push(ev) });
     const r = byBranch(res);
     assert.equal(r["unit-a-slow"].action, "kept");
     assert.equal(r["unit-a-slow"].reason, "step-timeout");
