@@ -861,6 +861,7 @@ html[data-vibe="boring"] .usage-pbox,
 html[data-vibe="boring"] .usage-collapse,
 html[data-vibe="boring"] .usage-cohort-tile,
 html[data-vibe="boring"] .usage-saving-card { background: var(--surface-1); border-radius: 8px; }
+html[data-vibe="boring"] .usage-pbox { --usage-box-bg: var(--surface-1); }
 html[data-vibe="boring"] .usage-inbox-row { background: var(--surface-2); }
 html[data-vibe="boring"] .usage-inbox-btn,
 html[data-vibe="boring"] .usage-inbox-tab,

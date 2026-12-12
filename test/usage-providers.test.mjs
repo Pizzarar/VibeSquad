@@ -319,18 +319,18 @@ test("usa-87 e2e: Overview is one box per provider, worst first, nested sub-acco
     assert.deepEqual(await boxOrder87(page), ["opencode:capped", "antigravity-cli:near cap", "claude:near cap", "qwen-local:ok", "codex:no data", "old-cli:off"]);
     assert.equal(await page.locator('[data-testid="usage-limit-card"], [data-testid="usage-credit-card"], [data-testid="usage-provider-strip-row"]').count(), 0, "the old cards and strip are gone");
     const agy = page.locator('[data-testid="usage-provider-box"][data-provider="antigravity-cli"]');
-    assert.equal(await agy.locator("> ul .usage-pbar-left").allInnerTexts().then((x) => x.join("|")), "100% left|1% left");
+    assert.equal(await agy.locator(".usage-pbox-body > ul .usage-pbar-left").allInnerTexts().then((x) => x.join("|")), "100% left|1% left");
     assert.match(await agy.locator('[data-testid="usage-pbox-sub"]').innerText(), /3rd-party pool \(Claude\/GPT\)[\s\S]*13% left/);
     const oc = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"] [data-testid="usage-pbox-sub"]');
     assert.match(await oc.innerText(), /DeepSeek credit[\s\S]*exhausted/);
     assert.equal((await page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]').innerText()).match(/\$0\.06/g)?.length, 1, "the DeepSeek amount is stated once");
     // bar fill carries the status: pink capped / amber near cap, via the meter sprites (not the global teal one)
     const fill = (sel) => page.locator(sel).evaluate((e) => getComputedStyle(e.querySelector(".usage-bar-fill")).backgroundImage);
-    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] > ul > [data-testid="usage-pbar"][data-window="weekly"]'), /meter-amber/);
-    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] > ul > [data-testid="usage-pbar"][data-window="5h"]'), /meter-teal/);
+    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] .usage-pbox-body > ul > [data-testid="usage-pbar"][data-window="weekly"]'), /meter-amber/);
+    assert.match(await fill('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] .usage-pbox-body > ul > [data-testid="usage-pbar"][data-window="5h"]'), /meter-teal/);
     assert.match(await fill('[data-testid="usage-provider-box"][data-provider="opencode"] [data-testid="usage-pbar"]'), /meter-pink/);
     // bars within one box share one length
-    const w = await page.locator('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] > ul .usage-bar').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().width)));
+    const w = await page.locator('[data-testid="usage-provider-box"][data-provider="antigravity-cli"] .usage-bar').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().width)));
     assert.equal(new Set(w).size, 1, `bars in a box share one length: ${w}`);
     // the Providers tab says the same thing the box says (status chip + "% left", never "% used")
     const boxes = await boxOrder87(page);
@@ -434,12 +434,87 @@ test("usa-88 e2e: a light-theme amber / pink bar fill is a flat colour at least 
     const r = await page.evaluate(() => {
       const lum = (c) => { const [R, G, B] = c.match(/[\d.]+/g).slice(0, 3).map(Number).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * R + 0.7152 * G + 0.0722 * B; };
       const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
-      const mk = (cls) => { const li = document.createElement("li"); li.className = `usage-pbar ${cls}`; li.innerHTML = '<div class="usage-bar usage-bar-thin"><div class="usage-bar-fill" style="width:1%;min-width:2px"></div></div>'; document.querySelector(".usage-pbars").appendChild(li); const f = li.querySelector(".usage-bar-fill"), tr = li.querySelector(".usage-bar"); const cs = getComputedStyle(f); const out = { img: cs.backgroundImage, ratio: ratio(cs.backgroundColor, getComputedStyle(tr).backgroundColor), w: f.getBoundingClientRect().width }; li.remove(); return out; };
-      return { warn: mk("usage-warn"), hot: mk("usage-hot") };
+      const out = {};
+      for (const [k, cls] of [["warn", "usage-warn"], ["hot", "usage-hot"]]) {
+        // a real component bar (not a hand-built one): borrow any rendered bar with fill > 0 and give it the warn / hot class
+        const li = [...document.querySelectorAll('[data-testid="usage-pbar"]')].find((x) => Number(x.querySelector("[role=progressbar]")?.getAttribute("aria-valuenow")) > 0);
+        if (!li) { out[k] = null; continue; }
+        li.classList.remove("usage-ok", "usage-warn", "usage-hot"); li.classList.add(cls);
+        const f = li.querySelector(".usage-bar-fill"), tr = li.querySelector(".usage-bar"); const cs = getComputedStyle(f);
+        const prev = f.style.width; f.style.width = "0.3%"; // far below 2px: only the component's own minWidth can hold it open
+        out[k] = { img: cs.backgroundImage, ratio: ratio(cs.backgroundColor, getComputedStyle(tr).backgroundColor), w: f.getBoundingClientRect().width, inlineMin: f.style.minWidth };
+        f.style.width = prev;
+      }
+      return out;
     });
-    for (const k of ["warn", "hot"]) { assert.equal(r[k].img, "none", `${k}: no sprite in light`); assert.ok(r[k].ratio >= 3, `${k} contrast ${r[k].ratio}`); assert.ok(r[k].w >= 2, `${k} width ${r[k].w}`); }
+    for (const k of ["warn", "hot"]) { assert.ok(r[k], `${k}: a real ${k} bar exists in the fixture`); assert.equal(r[k].inlineMin, "2px", `${k}: component sets minWidth`); assert.equal(r[k].img, "none", `${k}: no sprite in light`); assert.ok(r[k].ratio >= 3, `${k} contrast ${r[k].ratio}`); assert.ok(r[k].w >= 2, `${k} width ${r[k].w}`); }
     assert.deepEqual(errs, []);
   } finally { await context.close(); }
+});
+
+test("usa-89 e2e: spend footers in one row of boxes sit at the same offset from the box bottom, and bars in a box share one length", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: allProviders87 });
+  try {
+    await openDesktopUsage(page);
+    await page.waitForSelector('[data-testid="usage-provider-box"]');
+    const rows = await page.evaluate(() => {
+      const by = new Map();
+      for (const box of document.querySelectorAll('[data-testid="usage-provider-box"]')) {
+        const r = box.getBoundingClientRect(); const f = box.querySelector(".usage-pbox-foot").getBoundingClientRect();
+        const k = Math.round(r.top); if (!by.has(k)) by.set(k, []);
+        by.get(k).push({ off: Math.round(r.bottom - f.bottom), h: Math.round(r.height), widths: new Set([...box.querySelectorAll(".usage-bar")].map((b) => Math.round(b.getBoundingClientRect().width))).size });
+      }
+      return [...by.values()];
+    });
+    assert.ok(rows.some((r) => r.length > 1), "at least one row has several boxes");
+    for (const row of rows) {
+      const offs = row.map((x) => x.off);
+      assert.ok(Math.max(...offs) - Math.min(...offs) <= 2, `footers share a bottom offset in a row: ${offs}`);
+      for (const x of row) assert.ok(x.widths <= 1, "bars in one box share one length");
+    }
+    assert.ok(rows.some((r) => new Set(r.map((x) => x.h)).size === 1 && r.length > 1), "boxes in a row are equal height");
+    assert.deepEqual(errs, []);
+  } finally { await context.close(); }
+});
+
+test("usa-89 f1 e2e: the sub-account rule is >= 3:1 on the box and sub labels keep their gap to the bar, Boring/Fun x light/dark x 1080/390", async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const vibe of ["boring", "fun"]) for (const scheme of ["dark", "light"]) for (const phone of [false, true]) {
+    const { context, page, errs } = await newPage({ phone, scheme, mutate: allProviders87 });
+    const name = `${vibe}-${scheme}-${phone ? "390" : "1080"}`;
+    try {
+      if (phone) await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" }); else await openDesktopUsage(page);
+      await page.waitForSelector('[data-testid="usage-pbox-sub"]', { timeout: 15000 });
+      await page.evaluate((v) => { if (v === "boring") document.documentElement.setAttribute("data-vibe", "boring"); else document.documentElement.removeAttribute("data-vibe"); }, vibe);
+      await page.waitForTimeout(300);
+      const r = await page.evaluate(() => {
+        const cx = document.createElement("canvas").getContext("2d", { willReadFrequently: true }); // normalises color(srgb ...) / color-mix results to 8-bit rgb
+        const rgb = (c) => { cx.clearRect(0, 0, 1, 1); cx.fillStyle = "#000"; cx.fillStyle = c; cx.fillRect(0, 0, 1, 1); return [...cx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+        const lum = (c) => { const [R, G, B] = rgb(c).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * R + 0.7152 * G + 0.0722 * B; };
+        const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+        const out = [];
+        for (const sub of document.querySelectorAll('[data-testid="usage-pbox-sub"]')) {
+          const box = sub.closest('[data-testid="usage-provider-box"]'); const bg = getComputedStyle(box).backgroundColor;
+          const shadow = getComputedStyle(sub).boxShadow; const rule = shadow.replace(/\s+(-?[\d.]+px\s*){2,4}(inset)?\s*$/, "").replace(/^inset\s+/, "").replace(/\s+(-?[\d.]+px\s*){2,4}$/, "");
+          const ownWin = box.querySelector('.usage-pbar > .usage-pbar-win'); const gaps = [];
+          for (const li of sub.querySelectorAll(".usage-pbar")) {
+            const w = li.querySelector(".usage-pbar-win"); const rng = document.createRange(); rng.selectNodeContents(w);
+            const text = rng.getBoundingClientRect(); const bar = li.querySelector(".usage-bar").getBoundingClientRect(); gaps.push(+(bar.left - text.right).toFixed(1));
+          }
+          out.push({ id: box.dataset.provider, rule: ratio(rule, bg), gaps, subLum: lum(getComputedStyle(sub.querySelector(".usage-pbar-win")).color), ownLum: ownWin ? lum(getComputedStyle(ownWin).color) : null });
+        }
+        return out;
+      });
+      assert.ok(r.length > 0, `${name}: a sub-account block exists`);
+      for (const x of r) {
+        assert.ok(x.rule >= 3, `${name} ${x.id}: rule contrast ${x.rule.toFixed(2)}`);
+        for (const g of x.gaps) assert.ok(g >= 7.5, `${name} ${x.id}: label-to-bar gap ${g}px (design gap 8px)`);
+        if (scheme === "dark" && x.ownLum != null) assert.ok(x.subLum <= x.ownLum + 0.001, `${name} ${x.id}: sub label ${x.subLum.toFixed(3)} brighter than own ${x.ownLum.toFixed(3)}`);
+      }
+      assert.deepEqual(errs, []);
+    } finally { await context.close(); }
+  }
 });
 
 test("usa-87 shots: Overview, Boring/Fun x light/dark, 1080p + 390px, every registry provider (USA87_SHOTS=<existing dir>)", async (t) => {
