@@ -1505,7 +1505,8 @@ function creditBar(c: CreditRow, thresholdUsd: number, now: number): BoxBar {
 export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pick<ProviderRow, "credits" | "subCaps">>, now: number): BoxStatus {
   if (r.status === "off" || r.status === "not installed") return r.status;
   const own = r.limits.filter((l) => !isPoolLimit(l));
-  if (r.status === "capped" || own.some((l) => l.usedPct >= 100)) return "capped";
+  // usa-95 r1: a stale 100% window may have reset long ago; only a fresh reading (or the server) caps the box
+  if (r.status === "capped" || own.some((l) => !boxLimitStale(l, now) && l.usedPct >= 100)) return "capped";
   // usa-95: a stale window says nothing about now (it may have reset long ago), so it never promotes to near cap
   if (own.some((l) => !boxLimitStale(l, now) && (l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== ""))) return "near cap";
   if (r.status === "stale") return "stale";
@@ -1530,7 +1531,7 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
     ...limits.map((l) => limitBar(l, now)),
     ...(sa.credits ?? []).filter((c) => c.status !== "no-key").map((c) => creditBar(c, thresholdUsd, now)),
   ];
-  const near = limits.some((l) => l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== "");
+  const near = limits.some((l) => !boxLimitStale(l, now) && (l.usedPct >= NEAR_CAP_PCT || limitBar(l, now).etaText !== ""));
   // r1 m1: every reading old -> "stale", like a provider row (same order as boxStatus: capped > near cap > stale > ok)
   const stale = bars.length > 0 && bars.every((b) => b.stale);
   const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : stale ? "stale" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";

@@ -66,3 +66,29 @@ test("usa-95 #7: a stale window never promotes to near cap; server stale + its w
   // a fresh 92% window still reads near cap
   assert.equal(boxStatus(row("g", { limits: [{ provider: "g", window: "5h", usedPct: 92, resetsAt: iso(NOW + 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 60_000) }] }), NOW), "near cap");
 });
+
+test("usa-95 r1: a stale 100% row alone stays 'stale' with its why-line (never promoted to capped)", () => {
+  const r = row("g", { status: "stale", statusDetail: "no limit reading in the last 5h", limits: [{ provider: "g", window: "5h", usedPct: 100, resetsAt: iso(NOW - 7 * 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 12 * 3600_000) }] });
+  assert.equal(boxStatus(r, NOW), "stale");
+  const [b] = providerBoxes([r], NOW);
+  assert.equal(b.status, "stale");
+  assert.equal(b.why, "no limit reading in the last 5h");
+});
+
+test("usa-95 r1: a stale 100% 5h row next to a fresh 40% weekly row (server ok) is not capped", () => {
+  const r = row("g", { status: "ok", limits: [
+    { provider: "g", window: "5h", usedPct: 100, resetsAt: iso(NOW - 7 * 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 12 * 3600_000) },
+    { provider: "g", window: "weekly", usedPct: 40, resetsAt: iso(NOW + 3 * 86400_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 60_000) },
+  ] });
+  assert.notEqual(boxStatus(r, NOW), "capped");
+  assert.equal(boxStatus(r, NOW), "ok");
+  // a fresh 100% row still caps
+  assert.equal(boxStatus(row("g", { limits: [{ provider: "g", window: "5h", usedPct: 100, resetsAt: iso(NOW + 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 60_000) }] }), NOW), "capped");
+});
+
+test("usa-95 r1: a billing sub-account's stale 95% window reads stale, not near cap", () => {
+  const sa = goSa({ limits: [{ provider: "opencode-go", window: "5h", usedPct: 95, resetsAt: iso(NOW - 7 * 3600_000), burnPctPerHour: 0, etaToCap: null, checkedAt: iso(NOW - 12 * 3600_000) }] });
+  const [b] = providerBoxes([ocRow([sa])], NOW);
+  const sub = b.subs.find((s) => s.key === "account|opencode-go");
+  assert.equal(sub.account.status, "stale");
+});
