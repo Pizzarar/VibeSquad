@@ -97,7 +97,7 @@ async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) 
 // Section testids per tab (plan docs/PLAN_USAGE_TABS_AND_PROVIDERS.md). A tab must render all of its ids and none of the others'.
 const MAP = {
   overview: ["usage-review", "usage-limits"],
-  providers: ["usage-providers-placeholder"],
+  providers: ["usage-providers-table-wrap"],
   routing: ["usage-ready-time", "usage-loops-collapse"],
   quality: ["usage-quality-panel", "usage-plans", "usage-plan-rows-panel"],
   cost: ["usage-efficiency-collapse", "usage-workflows-collapse", "usage-profile-collapse", "usage-roles-collapse"],

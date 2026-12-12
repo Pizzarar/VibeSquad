@@ -176,3 +176,21 @@ test('not installed, $/unit, first-try, reviews given/received', () => {
   assert.equal(hrow(rows, 'claude').reviews.received, 1);
   assert.equal(hrow(rows, 'antigravity-cli').reviews.given, 1);
 });
+
+test('usa-83 r1: spendByDay is the last 7 days oldest first, zero days kept, split per provider, squad filter respected', () => {
+  clearUsageCache();
+  const home = makeHome();
+  try {
+    seed(home); // claude $2 on 12-12 (alpha), antigravity-cli $3 on 12-10 (beta)
+    const u = usage(home);
+    const c = row(u, 'claude').spendByDay;
+    assert.equal(c.length, 7);
+    assert.deepEqual(c.map((d) => d.day), ['2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12']);
+    assert.deepEqual(c.map((d) => d.costUsd), [0, 0, 0, 0, 0, 0, 2]);
+    assert.deepEqual(row(u, 'antigravity-cli').spendByDay.map((d) => d.costUsd), [0, 0, 0, 0, 3, 0, 0]);
+    assert.equal(row(u, 'codex').spendByDay.reduce((a, d) => a + d.costUsd, 0), 0);
+    const alpha = usage(home, { squad: 'alpha' });
+    assert.equal(row(alpha, 'antigravity-cli').spendByDay.reduce((a, d) => a + d.costUsd, 0), 0, 'beta spend filtered out');
+    assert.equal(row(alpha, 'claude').spendByDay.at(-1).costUsd, 2);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
