@@ -10,7 +10,7 @@
 // the sanctuary sweep lock (shared with `vs worktree sweep --apply`). In the server the synchronous git work (discovery and
 // the sweep itself) runs in a worker thread, so the event loop is never blocked.
 // idea-2040 (PLAN_INBOX_1211A A): the same tick sweeps managed scratch (server/managed-scratch.mjs) of the units the moved
-// merges name, inside the same lock and after their worktrees: forge dirs in the heavy step, remote (mediapp) dirs afterwards
+// merges name, inside the same lock and after their worktrees: forge dirs in the heavy step, remote-host dirs afterwards
 // through sweepRemoteScratchPhase (re-takes the lock, re-judges on forge in the worker, then the host checks and removes).
 // idea-518: a quiet tick spawns no git at all. Each repo's default-branch tips are read from .git with async fs (git-refs-fs.mjs),
 // yielding to the event loop between repos; `git for-each-ref` is only the fallback when .git cannot be parsed. On Windows every

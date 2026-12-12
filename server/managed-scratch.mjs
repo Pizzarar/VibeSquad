@@ -1,6 +1,6 @@
 // idea-2040 block A (docs/PLAN_INBOX_1211A.md): managed scratch keyed by unit, swept after the unit's branch merges.
 // Layout: `<scratch root>/<project>/<unit>` on forge (resolveManagedScratchRoot: a sibling of the worktree sanctuary) and
-// `%USERPROFILE%\vs-scratch\<project>\<unit>` on a remote host (mediapp, through `vs remote`). Every unit dir has a record
+// `%USERPROFILE%\vs-scratch\<project>\<unit>` on a remote host (a configured `vs remote` host, see cli/remote.mjs loadHostMap). Every unit dir has a record
 // on forge, `<root>/.registry/<host>/<project>/<unit>.json` { host, project, unit, branch, repoRoot, path, createdAt }, so the
 // sweep can tell whether its branch merged. A project dir carries SCRATCH_MANAGED_MARKER (list only shows marked projects;
 // the remote weekly prune skips them).

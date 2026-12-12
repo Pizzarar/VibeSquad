@@ -22,6 +22,7 @@ import {
   hasStartMarker,
   isRetryableSshConnectError,
   isScratchPruneDue,
+  DEFAULT_HOSTS,
   loadHostMap,
   makeStartMarker,
   maskOutputSecrets,
@@ -37,6 +38,9 @@ import {
 } from "../cli/remote.mjs";
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "vs-remote-test-"));
+// 0.4.1-beta.1 H1: no built-in host any more; these tests configure their host explicitly.
+const HOSTS_CFG = path.join(tmpRoot, "hosts-fixture.json");
+writeFileSync(HOSTS_CFG, JSON.stringify({ winbox: { sshHost: "winbox-ssh", max: 1 } }));
 const defaultLockDir = path.join(tmpRoot, "locks");
 after(() => rmSync(tmpRoot, { recursive: true, force: true }));
 
@@ -76,8 +80,8 @@ function makeFakeChild({ stdout = "", stderr = "", code = 0, delayMs = 5, hang =
 
 describe("parseRemoteArgs", () => {
   test("parses basic host and command after --", () => {
-    const o = parseRemoteArgs(["mediapp", "--", "exit 7"]);
-    assert.equal(o.host, "mediapp");
+    const o = parseRemoteArgs(["winbox", "--", "exit 7"]);
+    assert.equal(o.host, "winbox");
     assert.equal(o.mode, "ps");
     assert.equal(o.cmd, "exit 7");
     assert.equal(o.timeoutSec, 600);
@@ -87,7 +91,7 @@ describe("parseRemoteArgs", () => {
   });
 
   test("preserves flags inside command after --", () => {
-    const o = parseRemoteArgs(["mediapp", "--sh", "--timeout", "30", "--wait=15", "--scratch", "--", "echo", "--unknown-flag", "hi"]);
+    const o = parseRemoteArgs(["winbox", "--sh", "--timeout", "30", "--wait=15", "--scratch", "--", "echo", "--unknown-flag", "hi"]);
     assert.equal(o.mode, "sh");
     assert.equal(o.timeoutSec, 30);
     assert.equal(o.waitSec, 15);
@@ -96,51 +100,65 @@ describe("parseRemoteArgs", () => {
   });
 
   test("supports --status without a command", () => {
-    const o = parseRemoteArgs(["mediapp", "--status", "--json"]);
-    assert.equal(o.host, "mediapp");
+    const o = parseRemoteArgs(["winbox", "--status", "--json"]);
+    assert.equal(o.host, "winbox");
     assert.equal(o.status, true);
     assert.equal(o.json, true);
     assert.equal(o.cmd, "");
   });
 
   test("supports --gui flag", () => {
-    const o = parseRemoteArgs(["mediapp", "--gui", "--", "notepad.exe"]);
+    const o = parseRemoteArgs(["winbox", "--gui", "--", "notepad.exe"]);
     assert.equal(o.gui, true);
-    assert.equal(o.host, "mediapp");
+    assert.equal(o.host, "winbox");
   });
 
   test("supports --help / -h / empty", () => {
     assert.equal(parseRemoteArgs([]).help, true);
     assert.equal(parseRemoteArgs(["--help"]).help, true);
     assert.equal(parseRemoteArgs(["-h"]).help, true);
-    assert.equal(parseRemoteArgs(["mediapp", "--help"]).help, true);
+    assert.equal(parseRemoteArgs(["winbox", "--help"]).help, true);
   });
 
   test("rejects --ps + --sh, missing host, missing cmd, bad numbers, unknown flags", () => {
-    assert.throws(() => parseRemoteArgs(["mediapp", "--ps", "--sh", "--", "echo 1"]), /cannot combine --ps and --sh/);
+    assert.throws(() => parseRemoteArgs(["winbox", "--ps", "--sh", "--", "echo 1"]), /cannot combine --ps and --sh/);
     assert.throws(() => parseRemoteArgs(["--sh", "--", "echo 1"]), /missing <host>/);
-    assert.throws(() => parseRemoteArgs(["mediapp"]), /missing <cmd>/);
-    assert.throws(() => parseRemoteArgs(["mediapp", "--timeout", "0", "--", "echo 1"]), /--timeout/);
-    assert.throws(() => parseRemoteArgs(["mediapp", "--wait", "-1", "--", "echo 1"]), /--wait/);
-    assert.throws(() => parseRemoteArgs(["mediapp", "--bogus", "--", "echo 1"]), /unknown option/);
-    assert.throws(() => parseRemoteArgs(["mediapp", "--status", "--", "echo 1"]), /--status does not take a command/);
+    assert.throws(() => parseRemoteArgs(["winbox"]), /missing <cmd>/);
+    assert.throws(() => parseRemoteArgs(["winbox", "--timeout", "0", "--", "echo 1"]), /--timeout/);
+    assert.throws(() => parseRemoteArgs(["winbox", "--wait", "-1", "--", "echo 1"]), /--wait/);
+    assert.throws(() => parseRemoteArgs(["winbox", "--bogus", "--", "echo 1"]), /unknown option/);
+    assert.throws(() => parseRemoteArgs(["winbox", "--status", "--", "echo 1"]), /--status does not take a command/);
   });
 });
 
 describe("host map", () => {
-  test("defaults mediapp -> devpc with max 1", () => {
-    const h = resolveHost("mediapp", { env: {}, configPath: path.join(tmpRoot, "missing.json") });
-    assert.equal(h.name, "mediapp");
-    assert.equal(h.sshHost, "devpc");
+  test("H1: no built-in hosts; no config and no VS_REMOTE_HOSTS = empty map, every host is unknown", () => {
+    assert.deepEqual(DEFAULT_HOSTS, {});
+    const none = path.join(tmpRoot, "missing.json");
+    assert.deepEqual(loadHostMap({ env: {}, configPath: none }), {});
+    assert.deepEqual(loadHostMap({ env: { VIBESQUAD_HOME: path.join(tmpRoot, "empty-home") } }), {});
+    assert.throws(() => resolveHost("winbox", { env: {}, configPath: none }), /unknown remote host "winbox" \(configured: \(none\)\)/);
+  });
+
+  test("a configured host resolves (file), and diskAlarm: true is carried only when set", () => {
+    const h = resolveHost("winbox", { env: {}, configPath: HOSTS_CFG });
+    assert.equal(h.name, "winbox");
+    assert.equal(h.sshHost, "winbox-ssh");
     assert.equal(h.max, 1);
+    assert.equal(h.diskAlarm, undefined);
+    const cfg = path.join(tmpRoot, "disk-hosts.json");
+    writeFileSync(cfg, JSON.stringify({ winbox: { sshHost: "winbox-ssh", diskAlarm: true }, b: { sshHost: "b", diskAlarm: "yes" } }));
+    const m = loadHostMap({ env: {}, configPath: cfg });
+    assert.equal(m.winbox.diskAlarm, true);
+    assert.equal(m.b.diskAlarm, undefined);
   });
 
   test("supports JSON config file and VS_REMOTE_HOSTS overrides", () => {
     const cfg = path.join(tmpRoot, "remote-hosts.json");
-    writeFileSync(cfg, JSON.stringify({ mediapp: { sshHost: "devpc-lan", max: 2 }, box2: "winbox2" }));
+    writeFileSync(cfg, JSON.stringify({ winbox: { sshHost: "winbox-ssh-lan", max: 2 }, box2: "winbox2" }));
     const m = loadHostMap({ env: { VS_REMOTE_HOSTS: "box3=win3:3" }, configPath: cfg });
-    assert.equal(m.mediapp.sshHost, "devpc-lan");
-    assert.equal(m.mediapp.max, 2);
+    assert.equal(m.winbox.sshHost, "winbox-ssh-lan");
+    assert.equal(m.winbox.max, 2);
     assert.equal(m.box2.sshHost, "winbox2");
     assert.equal(m.box3.sshHost, "win3");
     assert.equal(m.box3.max, 3);
@@ -148,16 +166,16 @@ describe("host map", () => {
 
   test("unknown host error does not leak ssh aliases", () => {
     assert.throws(
-      () => resolveHost("nope", { env: {}, configPath: path.join(tmpRoot, "missing.json") }),
-      (err) => err.message.includes("unknown remote host") && err.message.includes("mediapp") && !err.message.includes("devpc"),
+      () => resolveHost("nope", { env: {}, configPath: HOSTS_CFG }),
+      (err) => err.message.includes("unknown remote host") && err.message.includes("winbox") && !err.message.includes("winbox-ssh"),
     );
   });
 
   test("rejects sshHost values starting with dash or containing whitespace", () => {
     const badCfg = path.join(tmpRoot, "bad-hosts.json");
-    writeFileSync(badCfg, JSON.stringify({ mediapp: "-oProxyCommand=evil" }));
+    writeFileSync(badCfg, JSON.stringify({ winbox: "-oProxyCommand=evil" }));
     assert.throws(() => loadHostMap({ env: {}, configPath: badCfg }), /invalid sshHost/);
-    assert.throws(() => loadHostMap({ env: { VS_REMOTE_HOSTS: "mediapp=-oBad=1" }, configPath: path.join(tmpRoot, "missing.json") }), /invalid sshHost/);
+    assert.throws(() => loadHostMap({ env: { VS_REMOTE_HOSTS: "winbox=-oBad=1" }, configPath: HOSTS_CFG }), /invalid sshHost/);
   });
 });
 
@@ -255,14 +273,14 @@ describe("output cap and secret masking", () => {
 
   test("formatMetricLine includes host, agent, mode, exit, secs, masked cmd", () => {
     const line = formatMetricLine({
-      host: "mediapp",
+      host: "winbox",
       agentId: "rn-1234",
       mode: "ps",
       exitCode: 7,
       secs: 1.234,
       cmd: "exit 7 --token=supersecret",
     });
-    assert.equal(line, 'remote: host=mediapp agent=rn-1234 mode=ps exit=7 secs=1.23 cmd="exit 7 --token=[REDACTED]"');
+    assert.equal(line, 'remote: host=winbox agent=rn-1234 mode=ps exit=7 secs=1.23 cmd="exit 7 --token=[REDACTED]"');
   });
 
   test("cleanSshEnv strips secrets and agent tokens", () => {
@@ -282,12 +300,40 @@ describe("output cap and secret masking", () => {
 });
 
 describe("runRemote (Block 1)", () => {
+  test("H1: with no host config, vs remote refuses every host before any ssh spawn", async () => {
+    const emptyHome = mkdtempSync(path.join(tmpdir(), "vs-remote-h1-"));
+    try {
+      for (const argv of [["winbox", "--ps", "--", "echo 1"], ["winbox", "--sh", "--", "true"], ["winbox", "--status"]]) {
+        const stderr = makeWriter();
+        let spawned = 0;
+        let code;
+        try {
+          code = await runRemote(parseRemoteArgs(argv), {
+            stdout: makeWriter(),
+            stderr,
+            env: { PATH: process.env.PATH, VIBESQUAD_HOME: emptyHome },
+            lockDir: path.join(emptyHome, "locks"),
+            spawnFn: () => { spawned++; return makeFakeChild(); },
+          });
+        } catch (e) {
+          stderr.write(String(e?.message ?? e));
+        }
+        assert.notEqual(code, 0, argv.join(" "));
+        assert.equal(spawned, 0, argv.join(" "));
+        assert.match(stderr.text, /unknown remote host "winbox"/);
+      }
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true });
+    }
+  });
+
   test("--gui without an agent identity refuses before any ssh or card (B4; full flow in test/remote-gui.test.mjs)", async () => {
     const stderr = makeWriter();
     let spawned = 0;
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--gui", "--", "notepad.exe"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--gui", "--", "notepad.exe"]), {
       stderr,
       env: { PATH: process.env.PATH },
+      configPath: HOSTS_CFG,
       spawnFn: () => { spawned++; return makeFakeChild(); },
       guiDeps: { guiApi: { post: async () => { throw new Error("must not post"); } } },
     });
@@ -311,12 +357,12 @@ describe("runRemote (Block 1)", () => {
         code: 7,
       });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--", 'Write-Output "a b\\"c"; exit 7']), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--", 'Write-Output "a b\\"c"; exit 7']), {
       spawnFn,
       env: { VS_AGENT_ID: "rn-test1", PATH: "/usr/bin", VS_AGENT_TOKEN: "never-pass" },
       stdout,
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: defaultLockDir,
       logMetric: (t) => metrics.push(t),
     });
@@ -325,11 +371,11 @@ describe("runRemote (Block 1)", () => {
     assert.equal(stderr.text, "");
     assert.equal(calls.length, 1);
     assert.equal(calls[0].bin, "ssh");
-    assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "devpc"]);
+    assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "winbox-ssh"]);
     assert.match(calls[0].args[6], /^powershell -NoProfile -NonInteractive -EncodedCommand /);
     assert.equal(calls[0].opts.env.VS_AGENT_TOKEN, undefined);
     assert.equal(metrics.length, 1);
-    assert.match(metrics[0], /^remote: host=mediapp agent=rn-test1 mode=ps exit=7 secs=/);
+    assert.match(metrics[0], /^remote: host=winbox agent=rn-test1 mode=ps exit=7 secs=/);
   });
 
   test("--sh mode wraps command with start marker and passes it to ssh after --", async () => {
@@ -341,32 +387,32 @@ describe("runRemote (Block 1)", () => {
       const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & (.+)$/.exec(args[6]);
       return makeFakeChild({ stdout: "hi\r\n", stderr: m ? `${m[1]}\r\n` : "", code: 0 });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo hi"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--sh", "--", "echo hi"]), {
       spawnFn,
       env: {},
       stdout,
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: defaultLockDir,
     });
     assert.equal(code, 0);
     assert.equal(stdout.text, "hi\r\n");
     assert.equal(stderr.text, "");
-    assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "devpc"]);
+    assert.deepEqual(calls[0].args.slice(0, 6), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", "winbox-ssh"]);
     assert.match(calls[0].args[6], /^\(echo __VS_REMOTE_START_[0-9a-f]+__\)>&2 & echo hi$/);
   });
 
   test("rejects oversized PowerShell EncodedCommand (>MAX_WIN_CMD_LEN) with clear error before spawning ssh", async () => {
     const stderr = makeWriter();
     const hugeCmd = "Write-Output '" + "a".repeat(3500) + "'";
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--", hugeCmd]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--", hugeCmd]), {
       spawnFn: () => {
         throw new Error("ssh should not be spawned when command exceeds Windows length limit");
       },
       env: {},
       stdout: makeWriter(),
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: defaultLockDir,
     });
     assert.equal(code, 1);
@@ -380,14 +426,14 @@ describe("runRemote (Block 1)", () => {
     const rawSh = "echo " + "x".repeat(MAX_WIN_CMD_LEN - 10);
     assert.ok(rawSh.length <= MAX_WIN_CMD_LEN);
     const shErr = makeWriter();
-    const shCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", rawSh]), {
+    const shCode = await runRemote(parseRemoteArgs(["winbox", "--sh", "--", rawSh]), {
       spawnFn: () => {
         throw new Error("ssh should not be spawned when wrapped --sh command exceeds cap");
       },
       env: {},
       stdout: makeWriter(),
       stderr: shErr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: defaultLockDir,
     });
     assert.equal(shCode, 1);
@@ -400,14 +446,14 @@ describe("runRemote (Block 1)", () => {
     const encodedLen = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildPsWrapper(borderlinePs, { pidFileName: "vs-remote-0123456789abcdef.pid", startMarker: "__VS_REMOTE_START_0123456789abcdef__" }))}`.length;
     assert.ok(encodedLen > MAX_WIN_CMD_LEN && encodedLen <= 8191, `expected borderline len in (${MAX_WIN_CMD_LEN}, 8191], got ${encodedLen}`);
     const psErr = makeWriter();
-    const psCode = await runRemote(parseRemoteArgs(["mediapp", "--", borderlinePs]), {
+    const psCode = await runRemote(parseRemoteArgs(["winbox", "--", borderlinePs]), {
       spawnFn: () => {
         throw new Error("ssh should not be spawned for borderline 8101..8191 PS command");
       },
       env: {},
       stdout: makeWriter(),
       stderr: psErr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: defaultLockDir,
     });
     assert.equal(psCode, 1);
@@ -425,12 +471,12 @@ describe("runRemote (Block 1)", () => {
       // Second call is the taskkill helper
       return makeFakeChild({ code: 0, delayMs: 5 });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--timeout", "0.05", "--", "Start-Sleep 60"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--timeout", "0.05", "--", "Start-Sleep 60"]), {
       spawnFn,
       env: {},
       stdout: makeWriter(),
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: defaultLockDir,
     });
     assert.equal(code, EXIT_TIMEOUT);
@@ -446,10 +492,10 @@ describe("runRemote (Block 1)", () => {
 describe("runRemote per-host lock (Block 2)", () => {
   test("--status prints idle when free, and holder info while busy", async () => {
     const lockDir = path.join(tmpRoot, "locks-status");
-    const cfg = path.join(tmpRoot, "missing.json");
+    const cfg = HOSTS_CFG;
 
     const idleOut = makeWriter();
-    const idleCode = await runRemote(parseRemoteArgs(["mediapp", "--status"]), {
+    const idleCode = await runRemote(parseRemoteArgs(["winbox", "--status"]), {
       env: {},
       stdout: idleOut,
       stderr: makeWriter(),
@@ -457,10 +503,10 @@ describe("runRemote per-host lock (Block 2)", () => {
       lockDir,
     });
     assert.equal(idleCode, 0);
-    assert.match(idleOut.text, /mediapp: idle/);
+    assert.match(idleOut.text, /winbox: idle/);
 
     let releaseFirst;
-    const firstDone = runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output slow"]), {
+    const firstDone = runRemote(parseRemoteArgs(["winbox", "--", "Write-Output slow"]), {
       spawnFn: () => {
         const c = makeFakeChild({ hang: true });
         releaseFirst = () => c.emit("close", 0, null);
@@ -477,7 +523,7 @@ describe("runRemote per-host lock (Block 2)", () => {
     await new Promise((r) => setTimeout(r, 20));
 
     const busyOut = makeWriter();
-    const busyCode = await runRemote(parseRemoteArgs(["mediapp", "--status"]), {
+    const busyCode = await runRemote(parseRemoteArgs(["winbox", "--status"]), {
       env: {},
       stdout: busyOut,
       stderr: makeWriter(),
@@ -485,13 +531,13 @@ describe("runRemote per-host lock (Block 2)", () => {
       lockDir,
     });
     assert.equal(busyCode, 0);
-    assert.match(busyOut.text, /mediapp: busy \(1\/1\)/);
+    assert.match(busyOut.text, /winbox: busy \(1\/1\)/);
     assert.match(busyOut.text, /rn-holder1/);
     assert.match(busyOut.text, /Write-Output slow/);
 
     // Second caller without --wait fails fast with exit 75
     const fastErr = makeWriter();
-    const fastCode = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output fast"]), {
+    const fastCode = await runRemote(parseRemoteArgs(["winbox", "--", "Write-Output fast"]), {
       spawnFn: () => {
         throw new Error("ssh should not be spawned when busy");
       },
@@ -508,7 +554,7 @@ describe("runRemote per-host lock (Block 2)", () => {
     // Third caller with --wait queues until first releases
     const waitOut = makeWriter();
     const waitErr = makeWriter();
-    const waitPromise = runRemote(parseRemoteArgs(["mediapp", "--wait", "5", "--", "Write-Output queued"]), {
+    const waitPromise = runRemote(parseRemoteArgs(["winbox", "--wait", "5", "--", "Write-Output queued"]), {
       spawnFn: () => makeFakeChild({ stdout: "queued-ok\n", code: 0, delayMs: 5 }),
       env: { VS_AGENT_ID: "rn-waiter" },
       stdout: waitOut,
@@ -524,25 +570,25 @@ describe("runRemote per-host lock (Block 2)", () => {
     assert.equal(await firstDone, 0);
     assert.equal(await waitPromise, 0);
     assert.equal(waitOut.text, "queued-ok\n");
-    assert.match(waitErr.text, /waiting for mediapp/);
+    assert.match(waitErr.text, /waiting for winbox/);
 
     // After both finish, status is idle again
     const afterOut = makeWriter();
-    await runRemote(parseRemoteArgs(["mediapp", "--status"]), {
+    await runRemote(parseRemoteArgs(["winbox", "--status"]), {
       env: {},
       stdout: afterOut,
       stderr: makeWriter(),
       configPath: cfg,
       lockDir,
     });
-    assert.match(afterOut.text, /mediapp: idle/);
+    assert.match(afterOut.text, /winbox: idle/);
   });
 
   test("--wait exits 75 when slot does not free in time", async () => {
     const lockDir = path.join(tmpRoot, "locks-wait-timeout");
-    const cfg = path.join(tmpRoot, "missing.json");
+    const cfg = HOSTS_CFG;
     let releaseFirst;
-    const first = runRemote(parseRemoteArgs(["mediapp", "--", "Start-Sleep 10"]), {
+    const first = runRemote(parseRemoteArgs(["winbox", "--", "Start-Sleep 10"]), {
       spawnFn: () => {
         const c = makeFakeChild({ hang: true });
         releaseFirst = () => c.emit("close", 0, null);
@@ -557,7 +603,7 @@ describe("runRemote per-host lock (Block 2)", () => {
     await new Promise((r) => setTimeout(r, 20));
 
     const err = makeWriter();
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--wait", "0.06", "--", "echo hi"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--wait", "0.06", "--", "echo hi"]), {
       spawnFn: () => {
         throw new Error("should not spawn");
       },
@@ -578,11 +624,11 @@ describe("runRemote per-host lock (Block 2)", () => {
   test("respects per-host max in config", async () => {
     const lockDir = path.join(tmpRoot, "locks-max2");
     const cfg = path.join(tmpRoot, "hosts-max2.json");
-    writeFileSync(cfg, JSON.stringify({ mediapp: { sshHost: "devpc", max: 2 } }));
+    writeFileSync(cfg, JSON.stringify({ winbox: { sshHost: "winbox-ssh", max: 2 } }));
 
     let rel1;
     let rel2;
-    const p1 = runRemote(parseRemoteArgs(["mediapp", "--", "one"]), {
+    const p1 = runRemote(parseRemoteArgs(["winbox", "--", "one"]), {
       spawnFn: () => {
         const c = makeFakeChild({ hang: true });
         rel1 = () => c.emit("close", 0, null);
@@ -595,7 +641,7 @@ describe("runRemote per-host lock (Block 2)", () => {
       lockDir,
     });
     await new Promise((r) => setTimeout(r, 15));
-    const p2 = runRemote(parseRemoteArgs(["mediapp", "--", "two"]), {
+    const p2 = runRemote(parseRemoteArgs(["winbox", "--", "two"]), {
       spawnFn: () => {
         const c = makeFakeChild({ hang: true });
         rel2 = () => c.emit("close", 0, null);
@@ -610,7 +656,7 @@ describe("runRemote per-host lock (Block 2)", () => {
     await new Promise((r) => setTimeout(r, 15));
 
     // Third fails fast
-    const c3 = await runRemote(parseRemoteArgs(["mediapp", "--", "three"]), {
+    const c3 = await runRemote(parseRemoteArgs(["winbox", "--", "three"]), {
       spawnFn: () => {
         throw new Error("should not spawn 3rd");
       },
@@ -643,7 +689,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       isRetryableSshConnectError({
         exitCode: 255,
         stdout: "",
-        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
       }),
       true,
     );
@@ -653,7 +699,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
         stdout: "",
         stderr:
           "** WARNING: connection is not using a post-quantum key exchange algorithm.\r\n" +
-          "ssh: connect to host devpc port 22: Connection timed out\r\n",
+          "ssh: connect to host winbox-ssh port 22: Connection timed out\r\n",
       }),
       true,
     );
@@ -706,7 +752,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       isRetryableSshConnectError({
         exitCode: 1,
         stdout: "",
-        stderr: "ssh: connect to host devpc port 22: Connection refused\n",
+        stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\n",
       }),
       false,
     );
@@ -747,12 +793,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       }
       return makeFakeChild({ code: 0, stdout: "recovered\r\n", delayMs: 2 });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output recovered"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--", "Write-Output recovered"]), {
       spawnFn,
       env: {},
       stdout,
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       retryDelaysMs: [5, 5],
     });
@@ -770,16 +816,16 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       attempts++;
       return makeFakeChild({
         code: 255,
-        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
         delayMs: 2,
       });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output hi"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--", "Write-Output hi"]), {
       spawnFn,
       env: {},
       stdout: makeWriter(),
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       retryDelaysMs: [5, 5],
     });
@@ -800,12 +846,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
         delayMs: 2,
       });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo Connection refused 1>&2 & exit /b 255"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--sh", "--", "echo Connection refused 1>&2 & exit /b 255"]), {
       spawnFn,
       env: {},
       stdout: makeWriter(),
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       retryDelaysMs: [5, 5],
     });
@@ -818,7 +864,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.match(marker, /^__VS_REMOTE_START_[0-9a-f]{16}__$/);
     const nestedErr = `${marker}\r\nssh: connect to host other port 22: Connection refused\r\n`;
     assert.equal(hasStartMarker(nestedErr, marker), true);
-    assert.equal(hasStartMarker("ssh: connect to host devpc port 22: Connection refused\r\n", marker), false);
+    assert.equal(hasStartMarker("ssh: connect to host winbox-ssh port 22: Connection refused\r\n", marker), false);
     assert.equal(stripStartMarker(nestedErr, marker), "ssh: connect to host other port 22: Connection refused\r\n");
 
     // Direct classifier: marker absent -> retryable; marker present -> NOT retryable
@@ -826,7 +872,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       isRetryableSshConnectError({
         exitCode: 255,
         stdout: "",
-        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
         startMarker: marker,
       }),
       true,
@@ -845,7 +891,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     const lockDirSh = path.join(tmpRoot, "locks-nested-sh-255");
     let shAttempts = 0;
     const shStderr = makeWriter();
-    const shCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "ssh -o BatchMode=yes 127.0.0.2 echo x"]), {
+    const shCode = await runRemote(parseRemoteArgs(["winbox", "--sh", "--", "ssh -o BatchMode=yes 127.0.0.2 echo x"]), {
       spawnFn: (_bin, args) => {
         shAttempts++;
         const m = /^\(echo (__VS_REMOTE_START_[0-9a-f]+__)\)>&2 & /.exec(args[6]);
@@ -860,7 +906,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       env: {},
       stdout: makeWriter(),
       stderr: shStderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: lockDirSh,
       retryDelaysMs: [5, 5],
     });
@@ -873,14 +919,14 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     let shRetryAttempts = 0;
     const shRetryOut = makeWriter();
     const shRetryErr = makeWriter();
-    const shRetryCode = await runRemote(parseRemoteArgs(["mediapp", "--sh", "--", "echo ok"]), {
+    const shRetryCode = await runRemote(parseRemoteArgs(["winbox", "--sh", "--", "echo ok"]), {
       spawnFn: (_bin, args) => {
         shRetryAttempts++;
         if (shRetryAttempts === 1) {
           return makeFakeChild({
             code: 255,
             stdout: "",
-            stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+            stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
             delayMs: 2,
           });
         }
@@ -890,7 +936,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       env: {},
       stdout: shRetryOut,
       stderr: shRetryErr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: lockDirShRetry,
       retryDelaysMs: [5, 5],
     });
@@ -903,7 +949,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     const lockDirPs = path.join(tmpRoot, "locks-nested-ps-255");
     let psAttempts = 0;
     const psStderr = makeWriter();
-    const psCode = await runRemote(parseRemoteArgs(["mediapp", "--", "ssh 127.0.0.2 echo x"]), {
+    const psCode = await runRemote(parseRemoteArgs(["winbox", "--", "ssh 127.0.0.2 echo x"]), {
       spawnFn: (_bin, args) => {
         psAttempts++;
         const b64 = args[6].split(" ").pop();
@@ -920,7 +966,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       env: {},
       stdout: makeWriter(),
       stderr: psStderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: lockDirPs,
       retryDelaysMs: [5, 5],
     });
@@ -941,12 +987,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
         delayMs: 2,
       });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--", "Write-Output partial"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--", "Write-Output partial"]), {
       spawnFn,
       env: {},
       stdout: makeWriter(),
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       retryDelaysMs: [5, 5],
     });
@@ -961,16 +1007,16 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       attempts++;
       return makeFakeChild({
         code: 255,
-        stderr: "ssh: connect to host devpc port 22: Connection refused\r\n",
+        stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
         delayMs: 35,
       });
     };
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--timeout", "0.05", "--", "Write-Output hi"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--timeout", "0.05", "--", "Write-Output hi"]), {
       spawnFn,
       env: {},
       stdout: makeWriter(),
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       retryDelaysMs: [30, 30],
     });
@@ -1056,7 +1102,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.ok(cmd300.length >= 300);
     const stdout = makeWriter();
     const stderr = makeWriter();
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", cmd300]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--scratch", "--", cmd300]), {
       spawnFn: (_bin, args) => {
         const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
         const m = /\[Console\]::Error\.WriteLine\('(__VS_REMOTE_START_[0-9a-f]+__)'\)/.exec(decoded);
@@ -1065,7 +1111,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       env: { VS_AGENT_ID: "rn-headroom" },
       stdout,
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       pruneStateDir,
     });
@@ -1087,16 +1133,16 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       return makeFakeChild({ stdout: isPrune ? "" : "ok\r\n", stderr: m ? `${m[1]}\r\n` : "", code: 0, delayMs: 2 });
     };
 
-    const stamp = scratchPruneStampPath("mediapp", { pruneStateDir });
+    const stamp = scratchPruneStampPath("winbox", { pruneStateDir });
     assert.equal(isScratchPruneDue(stamp, fakeNow), true);
 
     // 1st call: prune is due -> prune runs first, then user command
-    const c1 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+    const c1 = await runRemote(parseRemoteArgs(["winbox", "--scratch", "--", "Write-Output ok"]), {
       spawnFn,
       env: { VS_AGENT_ID: "rn-prune1" },
       stdout: makeWriter(),
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       pruneStateDir,
       now: () => fakeNow,
@@ -1107,12 +1153,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
 
     // 2nd call within the week (1 day later): prune is NOT due -> only user command runs
     fakeNow += 24 * 60 * 60 * 1000;
-    const c2 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+    const c2 = await runRemote(parseRemoteArgs(["winbox", "--scratch", "--", "Write-Output ok"]), {
       spawnFn,
       env: { VS_AGENT_ID: "rn-prune1" },
       stdout: makeWriter(),
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       pruneStateDir,
       now: () => fakeNow,
@@ -1122,12 +1168,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
 
     // 3rd call after 7 days: prune is due again
     fakeNow += SCRATCH_PRUNE_INTERVAL_MS;
-    const c3 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "Write-Output ok"]), {
+    const c3 = await runRemote(parseRemoteArgs(["winbox", "--scratch", "--", "Write-Output ok"]), {
       spawnFn,
       env: { VS_AGENT_ID: "rn-prune1" },
       stdout: makeWriter(),
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       pruneStateDir,
       now: () => fakeNow,
@@ -1153,12 +1199,12 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       return makeFakeChild({ code: 7, stdout: "user-out\r\n", stderr: `${m[1]}\r\n`, delayMs: 2 });
     };
 
-    const code = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--", "exit 7"]), {
+    const code = await runRemote(parseRemoteArgs(["winbox", "--scratch", "--", "exit 7"]), {
       spawnFn,
       env: {},
       stdout,
       stderr,
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir,
       pruneStateDir,
     });
@@ -1171,7 +1217,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     const lockDir2 = path.join(tmpRoot, "locks-prune-timeout");
     const pruneStateDir2 = path.join(tmpRoot, "prune-state-timeout");
     const stdout2 = makeWriter();
-    const code2 = await runRemote(parseRemoteArgs(["mediapp", "--scratch", "--timeout", "0.08", "--", "Write-Output survived"]), {
+    const code2 = await runRemote(parseRemoteArgs(["winbox", "--scratch", "--timeout", "0.08", "--", "Write-Output survived"]), {
       spawnFn: (_bin, args) => {
         const decoded = Buffer.from(args[6].split(" ").pop(), "base64").toString("utf16le");
         if (decoded.includes(".last-prune")) return makeFakeChild({ hang: true });
@@ -1182,7 +1228,7 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
       env: {},
       stdout: stdout2,
       stderr: makeWriter(),
-      configPath: path.join(tmpRoot, "missing.json"),
+      configPath: HOSTS_CFG,
       lockDir: lockDir2,
       pruneStateDir: pruneStateDir2,
       pruneTimeoutMs: 30,
