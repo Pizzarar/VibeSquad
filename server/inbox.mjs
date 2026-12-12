@@ -807,6 +807,8 @@ function triageInboxCardsWith(update, body, rootDir) {
       // default "parked": stamp parkedAt so the idle nudger skips it. Re-triaging away from parked clears it.
       if (patch.status === "parked") card.parkedAt = now;
       else if (patch.status !== undefined && patch.status !== null) delete card.parkedAt;
+      // Like parkedAt: the 14-day usage-review block counts from the hand-off, not from older delivery stamps.
+      if (patch.status === "handed-off" && !patch.handedOffAt) card.handedOffAt = now;
       if (card.status === "archived") removeInboxMedia(cardId, baseHome);
 
       result = { action: "update", card };

@@ -3775,7 +3775,14 @@ const isSameFinding = ({ shared, jaccard }) => shared >= 7 && jaccard >= 0.27;
 const REVIEW_RESEEN_LINE_RE = /^(?:- )?\+ re-seen by usage review \d{4}-\d\d-\d\d \([^)]*\): /;
 /** A handed-off card stops blocking a refile after this long: the bug has come back. */
 const REVIEW_HANDED_OFF_BLOCK_MS = 14 * 24 * 60 * 60 * 1000;
-const handedOffSince = (c) => c.handedOffAt || c.deliveredAt || c.updatedAt;
+/** Max `+ re-seen` lines kept on one card; past it only the summaryNote count moves. */
+const REVIEW_RESEEN_MAX_LINES = 5;
+const handedOffSince = (c) => c.handedOffAt || c.updatedAt || c.deliveredAt;
+/** A missing/invalid hand-off timestamp counts as expired, so it never blocks a refile forever. */
+const handedOffExpired = (c, nowMs) => {
+  const ts = Date.parse(handedOffSince(c));
+  return !Number.isFinite(ts) || nowMs - ts >= REVIEW_HANDED_OFF_BLOCK_MS;
+};
 /**
  * A card's whole text plus each of its lines, so a merged multi-bullet card does not dilute the overlap. Appended
  * re-seen lines are left out, so a card never drifts toward the findings folded into it.
@@ -3793,7 +3800,7 @@ const matchesAny = (bullet, texts, rule) => texts.some((t) => rule(significantTo
  */
 function findReviewMatch(bullet, targetLane, cards, nowMs) {
   const live = cards.filter((c) => c && c.status !== "archived" && c.status !== "rejected" && !c.testerDeviceId
-    && !(c.status === "handed-off" && nowMs - Date.parse(handedOffSince(c)) >= REVIEW_HANDED_OFF_BLOCK_MS)
+    && !(c.status === "handed-off" && handedOffExpired(c, nowMs))
     && String(c.teamId || "vibesquad").toLowerCase() === "vibesquad");
   const inTarget = (c) => {
     const lane = String(c.laneId || "").toLowerCase();
@@ -3808,7 +3815,7 @@ const REVIEW_RESEEN_RE = /\n?re-seen by usage review x(\d+), last [^\n]*/;
 
 /**
  * Keep the repeated bullet's wording on the matched card (text, so the owning lane sees it), count the sighting and
- * emit the `usage-review-dedupe` metric (best-effort). A sighting is one review date + source: a same-day rerun adds
+ * emit the `usage-review-dedupe` metric (best-effort). A sighting is one per card per UTC day, whatever the source: a same-day rerun adds
  * nothing. `sameRun` = this run already filed or counted the card, so only a differently worded bullet is appended.
  */
 async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun }) {
@@ -3817,22 +3824,30 @@ async function recordReviewRepeat(card, { bullet, source, dir, nowMs, sameRun })
     if (!current) return;
     const date = new Date(nowMs).toISOString().slice(0, 10);
     const text = String(current.text || "");
+    const note = String(current.summaryNote || "");
     const clipped = clip(bullet);
-    const known = text.split("\n").map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
-    const sighted = !sameRun && (text.includes(`re-seen by usage review ${date} (${source}): `)
-      || (current.source === source && String(current.createdAt).slice(0, 10) === date));
-    if (!sighted && !(sameRun && matchesAny(clipped, known, isNearDuplicate))) {
-      const patch = { text: `${text}\n+ re-seen by usage review ${date} (${source}): ${clipped}` };
+    const lines = text.split("\n");
+    const known = lines.map((l) => l.replace(REVIEW_RESEEN_LINE_RE, ""));
+    // One sighting per card per UTC day, whatever the source: the day lives in summaryNote, not in a text line.
+    const sighted = !sameRun && (note.includes(`last ${date} (`) || text.includes(`re-seen by usage review ${date} (`)
+      || (String(current.source || "").startsWith("usage-review:") && String(current.createdAt).slice(0, 10) === date));
+    if (!sighted) {
+      const patch = {};
+      const novel = !matchesAny(bullet, known, isNearDuplicate);
+      if (novel && lines.filter((l) => REVIEW_RESEEN_LINE_RE.test(l)).length < REVIEW_RESEEN_MAX_LINES) {
+        patch.text = `${text}\n+ re-seen by usage review ${date} (${source}): ${clipped}`;
+      }
       if (!sameRun) {
-        const note = String(current.summaryNote || "");
         const count = Number(note.match(REVIEW_RESEEN_RE)?.[1] ?? 0) + 1;
         const line = `re-seen by usage review x${count}, last ${date} (${source})`;
         const kept = note.replace(REVIEW_RESEEN_RE, "").trim();
         patch.summaryNote = kept ? `${kept}\n${line}` : line;
       }
-      // This write bumps updatedAt: pin the hand-off time first so the 14-day window does not restart.
-      if (current.status === "handed-off") patch.handedOffAt = handedOffSince(current);
-      await triageInboxCardsAsync({ action: "update", cardId: card.id, patch, baseHome: dir });
+      if (Object.keys(patch).length) {
+        // This write bumps updatedAt: pin the hand-off time first so the 14-day window does not restart.
+        if (current.status === "handed-off") patch.handedOffAt = handedOffSince(current);
+        await triageInboxCardsAsync({ action: "update", cardId: card.id, patch, baseHome: dir });
+      }
     }
     const metric = `usage-review-dedupe: matched=${card.id} lane=${card.laneId}`;
     console.log(metric);
