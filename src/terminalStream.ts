@@ -139,6 +139,14 @@ export function resumableTerminalStream(baseUrl: string, h: TerminalStreamHandle
 export const logStreamRetryNote = (status: number | null) =>
   status == null ? "Log stream dropped. Reconnecting…" : `Log stream refused (HTTP ${status}). Retrying…`;
 
+/** The log pane note once a log stream gives up (idea-2460): 404 = never ran, null = repeated drops / empty opens, else refusals. */
+export const logStreamStoppedNote = (why: "gone" | "refused", status: number | null) =>
+  why === "gone"
+    ? "No logs: this script hasn't run since the server started."
+    : status == null
+      ? "Log stream stopped after repeated drops. Close and reopen Logs to try again."
+      : `Log stream stopped after repeated refusals (HTTP ${status}). Close and reopen Logs to try again.`;
+
 /**
  * Subscribes in a row that may fail before a log stream gives up: ~1.5 min with RESUME_BACKOFF_MS (0.5+1+2+4+8×7 s), long
  * enough for another pane to free a relay stream slot, short enough that a permanent refusal does not poll forever.

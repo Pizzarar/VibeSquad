@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { mock } from "node:test";
-import { LOG_STREAM_MAX_FAILURES, logStreamRetryNote, RESUME_BACKOFF_MS, resumableLogStream, resumableTerminalStream } from "../src/terminalStream.ts";
+import { LOG_STREAM_MAX_FAILURES, logStreamRetryNote, logStreamStoppedNote, RESUME_BACKOFF_MS, resumableLogStream, resumableTerminalStream } from "../src/terminalStream.ts";
 import { LOST_NOTICE, RESUME_GAP_NOTICE } from "../src/terminalIo.ts";
 
 const BASE = "/__vibesquad/terminals/tm-0123456789ab/stream";
@@ -190,4 +190,7 @@ test("2406: an empty 2xx (no body) retries as a drop, and the log note never rea
   assert.doesNotMatch(logStreamRetryNote(null), /HTTP 200|refused/);
   const panel = readFileSync(new URL("../src/ScriptsPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /note: logStreamRetryNote\(status\)/, "ScriptsPanel uses the shared note");
+  assert.equal(logStreamStoppedNote("refused", null), "Log stream stopped after repeated drops. Close and reopen Logs to try again.");
+  assert.equal(logStreamStoppedNote("refused", 403), "Log stream stopped after repeated refusals (HTTP 403). Close and reopen Logs to try again.");
+  assert.match(panel, /note: logStreamStoppedNote\(why, status\)/, "ScriptsPanel passes the stop status (idea-2460)");
 });
