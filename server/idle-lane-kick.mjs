@@ -152,8 +152,9 @@ export async function planIsComplete({ teamId, laneId, brief, root, baseHome, lo
  * Each source is read in its own try so one failing source never drops the other; unreadable = not capped (fail open to the old behaviour).
  * Sources are injectable so tests never touch the real ~/.vibesquad. */
 export function readCapFamilies({
-  readCaps = () => Object.keys(readCappedProviders({ useDiskCaps: true })),
-  readQuota = () => quotaWindowCaps(liveQuotaUsage()).map((c) => c.family),
+  baseHome,
+  readCaps = () => Object.keys(readCappedProviders({ useDiskCaps: true, ...(baseHome ? { cappedProvidersPath: join(homeOf(baseHome), "capped-providers.json") } : {}) })),
+  readQuota = () => quotaWindowCaps(liveQuotaUsage(baseHome ? { home: homeOf(baseHome) } : {})).map((c) => c.family),
 } = {}) {
   const out = new Set();
   for (const read of [readCaps, readQuota]) {
@@ -178,7 +179,7 @@ function parkedByTriage(c) {
  * Inbox cards are triage items, not lane work, EXCEPT a plain new card (status "parked", no parkedAt marker)
  * and an "accepted" card (Review L1: accepted is actionable), which still count. An explicitly parked card
  * (triage --park stamps parkedAt) and archived/handed-off/rejected cards are skipped (idea-481). */
-export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = () => readCapFamilies() }) {
+export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = () => readCapFamilies({ baseHome }) }) {
   const root = briefRootFor(teamId, laneId, rootDir);
   const items = await openTaskUnits(join(root, "docs", "lanes", laneId, "TASKS.json"));
   const inbox = await readJsonAsync(getInboxPath(baseHome), []);
