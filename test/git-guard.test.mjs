@@ -355,7 +355,8 @@ test('win32: an MSYS cwd (/c/..., /cygdrive/c/...) resolves like its C:\\ form (
       const v = findViolation('git reset --hard', { cwd: c, env });
       assert.ok(v, `expected refusal for cwd ${c}`);
       assert.equal(v.root.toLowerCase(), MAIN.toLowerCase());
-      assert.ok(gitArgvViolation(['reset', '--hard'], { cwd: c, env }), `argv cwd ${c}`);
+      // scratchRoots: [] so MAIN (a mkdtemp under os.tmpdir()) is not exempted by the default tmpdir scratch root (runner/git-guard.mjs:810)
+      assert.ok(gitArgvViolation(['reset', '--hard'], { cwd: c, env, scratchRoots: [] }), `argv cwd ${c}`);
     }
   }
 });
