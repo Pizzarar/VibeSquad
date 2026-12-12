@@ -30,7 +30,7 @@ export const DEFAULT_STALL_MIN = 15;
 /** idea-160: minutes between an idle-no-report stall ping and the owner re-ping, and again to the Overlord (set.escalateMin overrides). */
 export const DEFAULT_ESCALATE_MIN = 25;
 /** idea-160: the one auto-nudge a worker gets at the first escalation. */
-export const IDLE_NUDGE_TEXT = "You went idle without a report. Commit + push your branch, run your tests in the FOREGROUND, then report.";
+export const IDLE_NUDGE_TEXT = "You went idle without a report. WIP-commit your work on your task branch (never push: leads push), run your tests in the FOREGROUND, then report.";
 export const SUITE_RESULT_FILE = "vibesquad-npm-test-last.json";
 export const SUITE_LOCK_FILE = "vibesquad-npm-test.lock";
 /**
