@@ -57,6 +57,24 @@
       "light": "/ui/busts/worker-light.png",
       "source": "art/cast/hypno/mechanical-bust.aseprite",
       "note": "S2 mechanical bust, fx layer hidden"
+    },
+    {
+      "id": "guest-claude",
+      "label": "Claude guest",
+      "src": "/ui/busts/guest-claude.png",
+      "light": "/ui/busts/guest-claude-light.png",
+      "source": "art/ui/busts/guest-claude.aseprite",
+      "guest": true,
+      "family": "claude"
+    },
+    {
+      "id": "guest-other",
+      "label": "Other guest",
+      "src": "/ui/busts/guest-other.png",
+      "light": "/ui/busts/guest-other-light.png",
+      "source": "art/ui/busts/guest-other.aseprite",
+      "guest": true,
+      "family": "other"
     }
   ],
   "aliases": {
