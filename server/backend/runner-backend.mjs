@@ -616,7 +616,7 @@ export function reduceTurn(t, e) {
   if (e.type === "exit") {
     t.status = "closed";
     t.awaiting = false;
-    if (inTurn && (e.error || (e.code ?? 0) !== 0)) t.errored = true; // died mid-turn
+    if (inTurn && (e.error || e.signal || (e.code ?? 0) !== 0)) t.errored = true; // died mid-turn
     return inTurn ? { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error: { message: String(e.error ?? `agent exited (code ${e.code ?? "?"})`) } } } : null;
   }
   return null;
@@ -2049,7 +2049,7 @@ export class RunnerBackend {
       if (!emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
       } else if (!emittedUpstream && !lifecycle) {
-        this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || (e.code ?? 0) !== 0) });
+        this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);
