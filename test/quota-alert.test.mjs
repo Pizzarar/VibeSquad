@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkQuotaAlerts, activeQuotaAlerts, readQuotaState } from "../server/quota-alert.mjs";
+import { AGY_CLAUDE_FAMILY, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { checkQuotaAlerts, activeQuotaAlerts, readQuotaState, windowWatched } from "../server/quota-alert.mjs";
 
 const T = Date.parse("2026-11-24T00:00:00Z");
 const R1 = "2026-11-26T07:00:00.000Z", R2 = "2026-12-03T07:00:00.000Z";
@@ -19,6 +20,14 @@ function rig({ pushEnabled = true } = {}) {
   });
   return r;
 }
+
+test("quota windows default to the registry's direct provider and allow other configured sources", () => {
+  const { direct, runner } = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
+  assert.equal(windowWatched(direct, "weekly"), true);
+  assert.equal(windowWatched(runner, "weekly"), false);
+  assert.equal(windowWatched("acme", "weekly", { acme: ["weekly"] }), true);
+  assert.equal(windowWatched("acme", "daily", { acme: ["weekly"] }), false);
+});
 
 test("97 -> 98 -> 99 -> 98.5 same resetsAt fires exactly once", async () => {
   const r = rig();

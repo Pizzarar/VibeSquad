@@ -404,6 +404,24 @@ test("L2: a fallback lead / Buddy outside the item's Squad is refused", () => {
   assert.equal(dec.resolveAnswerTarget(item, AGENTS, TEAMS, (_a, { role }) => (role === "lead" ? AGENTS[0] : null)).via, "lead");
 });
 
+test("assistant uses the registry cheap model and observes provider disable for new calls", async () => {
+  const { AGY_CLAUDE_FAMILY, DEFAULT_TIER_LADDER, ROUTE_POOLS } = await import("../server/provider-registry.mjs");
+  const provider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
+  assert.equal(asst.ASSIST_MODEL, DEFAULT_TIER_LADDER[provider].cheap.model);
+  const disabledProviders = [provider];
+  const assistant = asst.createDecisionAssistant({
+    providerOptions: { disabledProviders },
+    hasKey: () => true,
+    runModel: stubModel().run,
+  });
+  const items = [{ id: "ny-acme", squad: "alpha", lane: "ui", rawText: "ask", ask: "ask", structured: false, alts: [] }];
+  await assistant.enrich(items);
+  assert.equal(assistant.calls(), 0);
+  disabledProviders.pop();
+  await assistant.enrich(items);
+  assert.equal(assistant.calls(), 1);
+});
+
 test("cache is bounded (LRU) and items beyond one call wait for the next GET", async () => {
   const a = asst.createDecisionAssistant({ runModel: stubModel().run, hasKey: () => true, maxCache: 2, waitMs: 1000 });
   const mk = (n) => ({ id: `ny-${n}`, squad: "alpha", lane: "ui", rawText: `ask ${n}`, ask: `ask ${n}`, structured: false, alts: [] });

@@ -10,6 +10,8 @@ import { findAuditLane, isTeamAsleep, readTeamsConfig } from "./identity.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL } from "./role-route.mjs";
 import crypto from "node:crypto";
+import { AGY_CLAUDE_FAMILY, DEFAULT_TIER_LADDER, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { isProfileDisabled } from "./provider-failover.mjs";
 
 export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
 
@@ -145,10 +147,18 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
 /** Sonnet medium: the audit makes judgment calls (checklist 1-3) but only reports, so Opus is overkill and Flash too thin. Same config as the "Implement - Sonnet" profile. */
-export const AUDIT_PROFILE = { name: "Implement - Sonnet", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" };
+const auditProvider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
+const auditRung = DEFAULT_TIER_LADDER[auditProvider].mid;
+export const AUDIT_PROFILE = {
+  name: "Implement - Sonnet",
+  provider: auditProvider,
+  model: auditRung.model,
+  modeId: PROVIDERS[auditProvider].roleMode,
+  thinkingOptionId: auditRung.effort,
+};
 export const AUDIT_CADENCE = { type: "cron", expression: "17 4 * * *" };
 
-export function createSchedulesStore({ home = vsHome(), backend = null, now = () => Date.now(), tickMs = 15_000, resolveIdentity = null, pruneEveryMs = 60_000, teamsConfig = () => readTeamsConfig() } = {}) {
+export function createSchedulesStore({ home = vsHome(), backend = null, now = () => Date.now(), tickMs = 15_000, resolveIdentity = null, pruneEveryMs = 60_000, teamsConfig = () => readTeamsConfig(), providerOptions = {} } = {}) {
   const file = path.join(home, "schedules.json");
   const logDir = path.join(home, "schedule-logs");
   let timer = null;
@@ -213,6 +223,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       let where = null;
       try { where = (await resolveIdentity?.(tg.config.cwd)) ?? null; } catch {}
       const isSeededAudit = String(s.seed ?? "").startsWith("audit:");
+      if (isSeededAudit && isProfileDisabled(tg.config, providerOptions)) throw new Error("Audit provider is disabled");
       const agent = await backend.createAgent({
         config: { ...tg.config },
         initialPrompt: s.prompt,
@@ -353,6 +364,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     /** Idempotent: one daily new-agent entry (created paused) per Squad's audit lane, keyed by `seed`. Squads without an audit lane or an existing repo folder are skipped; user-deleted seeds stay deleted. Returns the created ids. */
     seedAuditSchedules(teams = [], rootDir = process.cwd()) {
       const created = [];
+      if (isProfileDisabled(AUDIT_PROFILE, providerOptions)) return created;
       for (const team of Array.isArray(teams) ? teams : []) {
         const lane = findAuditLane(team);
         if (!lane) continue;

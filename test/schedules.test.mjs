@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AGY_CLAUDE_FAMILY, DEFAULT_TIER_LADDER, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { createSchedulesStore, nextCronRun, handleSchedulesApi } from "../server/schedules.mjs";
 
 const tmpDirs = [];
@@ -364,10 +365,27 @@ test("seedAuditSchedules: one daily new-agent entry in the audit lane, resolved 
   assert.equal(s.prompt, "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.");
   assert.equal(s.target.type, "new-agent");
   assert.equal(path.resolve(s.target.config.cwd), path.resolve(repoDir));
-  assert.equal(s.target.config.provider, "claude");
+  const provider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
+  assert.equal(s.target.config.provider, provider);
+  assert.equal(s.target.config.model, DEFAULT_TIER_LADDER[provider].mid.model);
   assert.equal(s.cadence.type, "cron");
   assert.equal(s.lane, "perfection");
   assert.equal(s.team, "vs");
+});
+
+test("disabled registry provider prevents audit seeds and blocks previously seeded runs", async () => {
+  const { home, backend } = mk();
+  const provider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
+  const disabledProviders = [provider];
+  const store = createSchedulesStore({ home, backend, providerOptions: { disabledProviders } });
+  assert.deepEqual(store.seedAuditSchedules(auditTeams, rootDir), []);
+  disabledProviders.pop();
+  const [id] = store.seedAuditSchedules(auditTeams, rootDir);
+  assert.ok(id);
+  disabledProviders.push(provider);
+  const run = await store.runOnce(id);
+  assert.equal(run.result.error, "Audit provider is disabled");
+  assert.deepEqual(backend.calls, []);
 });
 
 test("seedAuditSchedules is idempotent across calls and store restarts", async () => {

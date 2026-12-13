@@ -36,6 +36,7 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
+import { AGY_CLAUDE_FAMILY, ROUTE_POOLS } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
@@ -246,7 +247,7 @@ export function leadUsedTokens(lead, overrideTokens) {
  * antigravity-cli (agy): 35,339 at call 1 of Art33, 35,089 for Art32 (g2-bloat-1121). A lead cannot shed it, so the handoff ladder
  * counts WORKING tokens (meter minus this). Providers not listed (claude, ...) are 0: their meter already behaves.
  */
-export const PROVIDER_PREAMBLE_TOKENS = Object.freeze({ "antigravity-cli": 35_000 });
+export const PROVIDER_PREAMBLE_TOKENS = Object.freeze({ [ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner]: 35_000 });
 export function providerPreambleTokens(agent) {
   return PROVIDER_PREAMBLE_TOKENS[String(agent?.provider ?? "").toLowerCase()] ?? 0;
 }
@@ -473,7 +474,7 @@ export const NON_CLAUDE_LEAD_CAP_RULES =
   "Context budget (your provider cannot cap tool output): read files with ranges (offset/limit), never whole large files; no image reads unless the task is visual QA; cap shell output (`| head -50`); wait on workers with one `vs watch add <ids...>` and end your turn, not repeated status/list polls (status returns a compact last message; pass full:true only when you need it).";
 export const isNonClaudeProvider = (provider) => {
   const p = String(provider ?? "").trim().toLowerCase();
-  return p !== "" && p !== "claude";
+  return p !== "" && p !== ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
 };
 
 export function buildSuccessorPrompt({

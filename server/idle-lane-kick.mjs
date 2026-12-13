@@ -11,6 +11,7 @@ import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
+import { modelRowByKey } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { getInboxPath } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
@@ -200,7 +201,7 @@ export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = 
     // idea-2236: an auto-filed Gemini spot-check (source claude-cross) is not work while the gemini family is capped
     if (c.source === "claude-cross") {
       caps ??= cappedFamilies();
-      if (caps.includes(normalizeProviderFamily("gemini"))) continue;
+      if (caps.includes(modelRowByKey("GEMINI_TOP_MODEL").pool)) continue;
     }
     // held: an unanswered needs-you in the lane log names this card, unless the card was accepted or updated after it
     held ??= await needsYouCardIds({ nowMs, text: await logText() });

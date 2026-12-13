@@ -2,6 +2,8 @@
 // MCP servers (Godot, Playwright, paseo) and skills stay on for everyone: no --strict-mcp-config, no
 // --disable-slash-commands, and Skill is never denied. Buddies (role=brainstorm) keep AskUserQuestion.
 // Do not use `--tools`: it makes the paseo MCP schemas load eagerly.
+import { AGY_CLAUDE_FAMILY, ROUTE_POOLS } from "./provider-registry.mjs";
+
 export const LEAN_DENY = [
   "Workflow",
   "PowerShell",
@@ -34,7 +36,7 @@ export const LEAN_ARGS = {};
 
 /** True unless the spawn opts out (env VS_LEAN=off) or is not a Claude spawn. */
 export function leanApplies(provider, env) {
-  if (String(provider || "").split("/")[0].trim().toLowerCase() !== "claude") return false;
+  if (String(provider || "").split("/")[0].trim().toLowerCase() !== ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct) return false;
   return String(env?.VS_LEAN || "").trim().toLowerCase() !== "off";
 }
 

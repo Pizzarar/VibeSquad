@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { oneShotReviewRun } from "./providers-catalog.mjs";
-import { PROVIDERS, PROVIDER_IDS, familyLabel } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, PROVIDERS, PROVIDER_IDS, ROUTE_POOLS, familyLabel } from "./provider-registry.mjs";
 import { isProfileDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
@@ -32,7 +32,7 @@ export const COUNCIL_ASKS_KEEP = 200;
 export const GUEST_PREAMBLE = "You are a guest reviewer. Answer the question. No actions.";
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
 /** Providers whose B0 probe proved a tools-off run. Everything else is refused (Gemini/Codex/OpenCode failed B0, 12-13). */
-export const B0_PASSED_PROVIDERS = Object.freeze(["claude"]);
+export const B0_PASSED_PROVIDERS = Object.freeze([ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct]);
 /** Fixed argv of a guest run (the model is appended from the registry row, never from the request). */
 export const guestArgs = (model) => ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"];
 
@@ -192,7 +192,7 @@ export function createCouncilAsk(opts = {}) {
       const started = now();
       let res;
       try {
-        const run = opts.runGuest ?? oneShotReviewRun("claude", guestArgs(seat.model));
+        const run = opts.runGuest ?? oneShotReviewRun(PROVIDERS[seat.provider].cli, guestArgs(seat.model));
         res = await run({ prompt: buildGuestPrompt(packet, question), spawnImpl: opts.spawnImpl, timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS });
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };

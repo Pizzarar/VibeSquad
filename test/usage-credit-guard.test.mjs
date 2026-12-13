@@ -14,6 +14,7 @@ import {
   findDeepSeekApiKey,
   parseDeepSeekBalance,
 } from "../runner/limits.mjs";
+import { registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
 import { redactSecrets } from "../runner/log.mjs";
 import { readCredits } from "../server/limits-read.mjs";
 import {
@@ -339,6 +340,15 @@ test("usa-69: CreditCard helpers format negative balances, non-USD thresholds, a
   assert.equal(formatCreditThreshold(10, "CNY"), "CNY 10");
   assert.equal(formatCreditThreshold(12.5, "EUR"), "EUR 12.50");
   assert.equal(formatCreditThreshold(10, null), "$10");
+});
+
+test("credit alerts use the registered provider label", (t) => {
+  registerCustomProvider({ id: "acme", label: "ACME Cloud" });
+  t.after(clearCustomProviders);
+  assert.equal(
+    formatCreditAlertMessage({ provider: "acme", balance: 5, thresholdUsd: 10 }),
+    "ACME Cloud credit $5.00 < $10 threshold: top up",
+  );
 });
 
 test("credit-guard: threshold crossing fires once, dedupes across restart, re-arms above threshold, and respects settings threshold", async () => {

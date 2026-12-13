@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
-import { handoffLogText, isStalePredecessor } from "../server/lead-handoff.mjs";
+import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
+import { handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
 import {
@@ -23,6 +24,16 @@ import {
   seedDefaultPack,
   writeBrainstormSummary,
 } from "../server/vibesquad-api.mjs";
+
+test("lead handoff applies the preamble allowance to the registered runner and guidance to custom providers", (t) => {
+  registerCustomProvider({ id: "acme" });
+  t.after(clearCustomProviders);
+  const { runner, direct } = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
+  assert.equal(providerPreambleTokens({ provider: runner }), 35_000);
+  assert.equal(providerPreambleTokens({ provider: "acme" }), 0);
+  assert.equal(isNonClaudeProvider(direct), false);
+  assert.equal(isNonClaudeProvider("acme"), true);
+});
 
 // Mock-daemon tests: the runner has a single owner and is never lazily started, so pin every lane to Paseo.
 process.env.VS_DEFAULT_BACKEND = "paseo";

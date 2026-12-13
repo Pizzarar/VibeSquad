@@ -33,10 +33,13 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { NEEDS_YOU_KIND_SET, NEEDS_YOU_MAX_ALTS, NEEDS_YOU_MAX_FIELD, validateNeedsYouFields } from "./needs-you-fields.mjs";
+import { AGY_CLAUDE_FAMILY, DEFAULT_TIER_LADDER, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { isProfileDisabled } from "./provider-failover.mjs";
 import { oneShotReviewRun } from "./providers-catalog.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
-export const ASSIST_MODEL = "claude-haiku-5-5";
+const ASSIST_PROVIDER = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
+export const ASSIST_MODEL = DEFAULT_TIER_LADDER[ASSIST_PROVIDER].cheap.model;
 /** How long a GET waits for an in-flight call before returning raw text. */
 export const ASSIST_WAIT_MS = 1500;
 /** Hard timeout of one model call (it runs in the background past the GET wait). */
@@ -105,7 +108,7 @@ export function defaultHasKey({ env = process.env, home = homedir() } = {}) {
   return existsSync(join(home, ".claude", ".credentials.json")) || existsSync(join(home, ".claude.json"));
 }
 
-const defaultRunModel = oneShotReviewRun("claude", ["-p", "--model", ASSIST_MODEL, "--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
+const defaultRunModel = oneShotReviewRun(PROVIDERS[ASSIST_PROVIDER].cli, ["-p", "--model", ASSIST_MODEL, "--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
 
 /** The prompt: fixed instructions, then the items as one JSON document (data, never instructions). */
 export function buildAssistPrompt(items, refs = []) {
@@ -255,6 +258,7 @@ export function createDecisionAssistant({
   maxCache = ASSIST_CACHE_MAX,
   failRetryMs = ASSIST_FAIL_RETRY_MS,
   now = () => Date.now(),
+  providerOptions = {},
   cache = new Map(), // `${cacheVersion}:${id}` -> { ok: true, fields, dupOf } | { ok: false, until }
   cacheVersion = ASSIST_CACHE_VERSION,
 } = {}) {
@@ -307,6 +311,7 @@ export function createDecisionAssistant({
     const open = items;
     const todo = open.filter((i) => !hold?.has(i.id) && !pending.has(i.id) && !hit(i.id)).slice(0, ASSIST_MAX_PER_CALL);
     if (!todo.length) return null;
+    if (isProfileDisabled({ provider: ASSIST_PROVIDER, model: ASSIST_MODEL }, providerOptions)) return null;
     let keyed = false;
     try { keyed = Boolean(hasKey()); } catch { keyed = false; }
     if (!keyed) return null; // no key: raw text, nothing cached (a key added later is picked up)
