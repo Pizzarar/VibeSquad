@@ -21,6 +21,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { activeDrain } from './drain-hook.mjs';
 import { isLeadAgent, isWorkerAgent } from './git-guard.mjs';
 import { sourceToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
@@ -47,23 +48,21 @@ export function agyCommandText(call) {
 }
 
 function commandForCheck(call) {
-  const text = agyCommandText(call);
+  let text = agyCommandText(call);
   if (call.name === 'manage_task' || call.name === 'send_command_input') {
     // Check the whole write so CR/LF submissions and chunks in the same call retain their command boundaries.
-    const input = Array.isArray(text) && text.every((chunk) => typeof chunk === 'string') ? text.join('') : text;
-    return typeof input === 'string'
-      ? input.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
-      : null;
+    if (Array.isArray(text) && text.every((chunk) => typeof chunk === 'string')) text = text.join('');
+    if (typeof text === 'string') text = text.replace(/\r\n?/g, '\n');
   }
-  // Ignore leading terminal controls on each line while preserving ordinary shell indentation.
-  return typeof text === 'string' ? text.replace(/^[ \t]*[\x00-\x08\x0b-\x1f\x7f][\x00-\x09\x0b-\x1f\x7f ]*/gm, '') : null;
+  // Ignore terminal controls throughout the command while preserving tabs and newlines.
+  return typeof text === 'string' ? text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '') : null;
 }
 
 /** Pure: agy's PreToolUse output for one hook payload: a deny with the gate's reason, or null (pass: agyPassOutput). */
 export function agyHookDecision(input, { env = process.env, now = Date.now() } = {}) {
   const call = input?.toolCall;
   if (call?.name === 'schedule') {
-    if (env.VS_SHELL_GATE_DRAIN) {
+    if (activeDrain(env.VS_SHELL_GATE_DRAIN, now)) {
       return { decision: 'deny', reason: 'VibeSquad restart drain gate: new native schedule calls are refused.' };
     }
     if (isWorkerAgent({}, env)) {

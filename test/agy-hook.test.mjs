@@ -107,25 +107,32 @@ test("agy hook contract canary: shipped matchers, exact deny and pass output, an
   // Task tools: a refused send_input is a deny; a passing one prints NOTHING (agy fails open = no hook; `ask` would add a
   // permission request the baseline never sends: live probes S1/S2/S4).
   const cases = [
-    [task("send_input", "sleep 45\n"), task("send_input", "echo ok\n"), "worker"],
-    [payload(null, "send_command_input", { Input: "sleep 45\n" }), payload(null, "send_command_input", { Input: "echo ok\n" }), "worker"],
-    [payload(null, "shell_exec", { Command: "sleep 45" }), payload(null, "shell_exec", { Command: "echo ok" }), "worker"],
+    [task("send_input", "sleep 45\n"), task("send_input", "echo ok\n")],
+    [payload(null, "send_command_input", { Input: "sleep 45\n" }), payload(null, "send_command_input", { Input: "echo ok\n" })],
+    [payload(null, "shell_exec", { Command: "sleep 45" }), payload(null, "shell_exec", { Command: "echo ok" })],
   ];
-  for (const args of [{ DurationSeconds: 45 }, { CronExpression: "*/5 * * * *" }]) {
-    const schedule = payload(null, "schedule", { ...args, Prompt: "summarize the run" });
-    cases.push([schedule, schedule, "lead"]);
-    // A configured drain path blocks native scheduling even if its signal file is currently absent.
-    const draining = exec(schedule, "lead");
-    assert.equal(draining.status, 0, draining.stderr);
-    assertDeny(JSON.parse(draining.stdout), /restart drain.*schedule/);
-  }
-  for (const [blocked, ok, role] of cases) {
-    const fed = exec(blocked, "worker", { withDrain: false });
+  for (const [blocked, ok] of cases) {
+    const fed = exec(blocked, "worker");
     assert.equal(fed.status, 0, fed.stderr);
     assertDeny(JSON.parse(fed.stdout), /R6/);
-    const r = exec(ok, role, { withDrain: false });
+    const r = exec(ok, "worker");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, "", JSON.stringify(ok.toolCall.args));
+  }
+  for (const args of [{ DurationSeconds: 45 }, { CronExpression: "*/5 * * * *" }]) {
+    const schedule = payload(null, "schedule", { ...args, Prompt: "summarize the run" });
+    const worker = exec(schedule, "worker", { withDrain: true });
+    assert.equal(worker.status, 0, worker.stderr);
+    assertDeny(JSON.parse(worker.stdout), /R6/);
+    const lead = exec(schedule, "lead", { withDrain: true });
+    assert.equal(lead.status, 0, lead.stderr);
+    assert.equal(lead.stdout, "");
+    openDrain();
+    try {
+      const draining = exec(schedule, "lead", { withDrain: true });
+      assert.equal(draining.status, 0, draining.stderr);
+      assertDeny(JSON.parse(draining.stdout), /restart drain.*schedule/);
+    } finally { closeDrain(); }
   }
   // A payload the hook cannot parse fails open with a warning and no output (agy: no decision printed = fail open, live S3).
   for (const [input, role] of [["not json", "worker"], [payload("cd .", "run_command", { CommandLine: "cd .", Cwd: {} }), "lead"]]) {
@@ -197,10 +204,18 @@ test("task-input tools: manage_task send_input / send_command_input / shell_exec
   for (const n of ["manage_task", "send_command_input", "shell_exec", undefined]) assert.equal(agyPassOutput({ toolCall: { name: n } }), null);
 });
 
-test("agy checks control-prefixed commands and multi-line task input under R6", () => {
+test("agy checks controls throughout commands and multi-line task input under R6", () => {
   const env = envFor("worker", { withDrain: false });
-  for (const command of ["\x00\x1fsleep 45", " \x7fwhile true; do sleep 5; done"]) {
-    assert.match(agyHookDecision(payload(command), { env })?.reason ?? "", /R6/);
+  for (const command of [
+    "\x00\x1fsleep 45",
+    " \x7fwhile true; do sleep 5; done",
+    "echo ok; \x00sleep 45",
+    "while true; do \x1fsleep 5; done",
+    "true; \x7fwhile true; do sleep 5; done",
+  ]) {
+    for (const call of [payload(command), payload(null, "shell_exec", { Command: command })]) {
+      assert.match(agyHookDecision(call, { env })?.reason ?? "", /R6/, JSON.stringify(call.toolCall.args));
+    }
   }
   for (const input of [
     "echo ok\r\x00sleep 45\r\n",
