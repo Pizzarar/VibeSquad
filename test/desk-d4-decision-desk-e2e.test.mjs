@@ -7,9 +7,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir } from "../scripts/ui-overlap/env.mjs";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
 
 let pw, exe, server, baseUrl, browser, unavailable;
+let tornDown = false;
 const SHOTS_DIR = shotsDir("desk-d4");
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 
@@ -71,7 +72,7 @@ before(async () => {
   exe = findBrowser();
   const why = browserSkipReason({ pw, exe });
   if (why) { unavailable = why; return; }
-  await ensureDist();
+  await withStepTimeout("ensureDist", () => ensureDist(), 330_000);
   mkdirSync(SHOTS_DIR, { recursive: true });
   resetBackend();
   const dist = path.join(REPO_ROOT, "dist");
@@ -123,23 +124,43 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+  const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 });
+  launching.then((b) => { browser ??= b; if (tornDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", () => launching, 47_000);
 });
 
 after(async () => {
+  tornDown = true;
   cleanupShotsDir(SHOTS_DIR);
-  await browser?.close();
-  await new Promise((r) => (server ? server.close(r) : r()));
+  // Bounded teardown: a pending Playwright await must never keep Chromium/server (and the suite slot) alive.
+  await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]);
 });
 
-async function openDesk({ theme, width, height, dpr = 1 }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
-  await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-  const page = await context.newPage();
+const STEP_MS = 30_000;
+// Bounded browser steps: abort-aware (t.signal) so a hung Playwright await never outlives its test.
+const bstep = (label, work, t, ms = STEP_MS) => withStepTimeout(label, work, ms, { signal: t?.signal });
+const closeContext = (context) => withStepTimeout("context.close", () => context.close(), 5000).catch(() => {});
+async function newDeskContext(t, opts) {
+  const context = await bstep("openDesk: browser.newContext", () => browser.newContext(opts), t);
+  context.setDefaultTimeout?.(STEP_MS);
+  context.setDefaultNavigationTimeout?.(STEP_MS);
+  return context;
+}
+async function newDeskPage(t, context) {
+  const page = await bstep("openDesk: context.newPage", () => context.newPage(), t);
+  page.setDefaultTimeout?.(STEP_MS);
+  page.setDefaultNavigationTimeout?.(STEP_MS);
+  return page;
+}
+
+async function openDesk({ theme, width, height, dpr = 1 }, t) {
+  const context = await newDeskContext(t, { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
+  const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
-  await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }), t);
   await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
   await page.waitForTimeout(600);
   return { context, page, errs };
@@ -151,10 +172,10 @@ for (const cfg of [
   { name: "dark-3200", theme: "dark", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
   { name: "light-3200", theme: "light", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
 ]) {
-  test(`D4 Done-check 5 (${cfg.name}): Decision Desk renders cleanly and passes drive`, async (t) => {
+  test(`D4 Done-check 5 (${cfg.name}): Decision Desk renders cleanly and passes drive`, { timeout: 240_000 }, async (t) => {
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
-    const { context, page, errs } = await openDesk(cfg);
+    const { context, page, errs } = await openDesk(cfg, t);
     try {
       // 1. Default landing + sidebar badge + URL agreement
       assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "default landing sets ?view=decisions");
@@ -259,21 +280,21 @@ for (const cfg of [
 
       assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   });
 }
 
-test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision card stays above the fold at 1920x1080", async (t) => {
+test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision card stays above the fold at 1920x1080", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`);
-  const page = await context.newPage();
+  const context = await newDeskContext(t, { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"dark"})); }catch{}`), t);
+  const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   try {
-    await page.goto(`${baseUrl}/?demo=&lanes=24`, { waitUntil: "domcontentloaded" });
+    await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24`, { waitUntil: "domcontentloaded" }), t);
     await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
     await page.waitForTimeout(800);
     const quietBtn = page.locator('[data-testid^="boring-decision-strip-quiet-"]').first();
@@ -296,14 +317,14 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
     assert.equal(await quietBtn.getAttribute("aria-expanded"), "true");
     assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
 
-test("D4 UX R37 M2: at 3200 wide the strip sits in a right rail beside the feed", async (t) => {
+test("D4 UX R37 M2: at 3200 wide the strip sits in a right rail beside the feed", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
-  const { context, page } = await openDesk({ theme: "dark", width: 3200, height: 1800, dpr: 1 });
+  const { context, page } = await openDesk({ theme: "dark", width: 3200, height: 1800, dpr: 1 }, t);
   try {
     const g = await page.evaluate(() => {
       const strip = document.querySelector('[data-testid="boring-decision-strip"]').getBoundingClientRect();
@@ -314,21 +335,21 @@ test("D4 UX R37 M2: at 3200 wide the strip sits in a right rail beside the feed"
     assert.ok(g.stripLeft >= g.feedRight, `strip is right of the feed ${JSON.stringify(g)}`);
     assert.ok(Math.abs(g.stripTop - g.feedTop) < 40, "strip and feed start at the same height");
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
 
-test("D4 r3 (R38 m1): a fresh ?view=decisions load never writes ?team= (no flash) and replaces, never pushes", async (t) => {
+test("D4 r3 (R38 m1): a fresh ?view=decisions load never writes ?team= (no flash) and replaces, never pushes", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
-  await context.addInitScript(HISTORY_WRAP);
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const context = await newDeskContext(t, { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1, colorScheme: "dark" });
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`), t);
+  const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   try {
-    await page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" });
+    await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" }), t);
     await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
     await page.waitForTimeout(600);
     const s = await page.evaluate(() => ({ url: location.search, urls: window.__urls, h: window.__h }));
@@ -337,14 +358,14 @@ test("D4 r3 (R38 m1): a fresh ?view=decisions load never writes ?team= (no flash
     assert.equal(s.h.filter((k) => k === "pushState").length, 0, "load pushed nothing");
     assert.deepEqual(errs, []);
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
 
-test("D4 r3 (Review-Gemini MEDIUM): bare load, then Back to a non-canonical ?team= entry before any input is still canonicalized (replace)", async (t) => {
+test("D4 r3 (Review-Gemini MEDIUM): bare load, then Back to a non-canonical ?team= entry before any input is still canonicalized (replace)", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
-  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080 });
+  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080 }, t);
   try {
     assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "bare load landed on the Desk");
     // No pointerdown/keydown anywhere: the load's landing (popActive) is still on. Build [?team=…&tab=bogus, ?view=decisions] and Back.
@@ -367,16 +388,16 @@ test("D4 r3 (Review-Gemini MEDIUM): bare load, then Back to a non-canonical ?tea
     assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
     assert.deepEqual(errs, []);
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
 
-test("D4 r3 (R38 m3): the status strip lists Squads in the same order as the feed", async (t) => {
+test("D4 r3 (R38 m3): the status strip lists Squads in the same order as the feed", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   // Make Site's ask the oldest so the feed order differs from the views order.
   state.items = state.items.map((i) => (i.squad === "site" ? { ...i, ts: i.ts - 3 * 3600_000 } : i));
-  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080 });
+  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080 }, t);
   try {
     const o = await page.evaluate(() => ({
       strip: [...document.querySelectorAll('[data-testid^="boring-decision-strip-squad-"]')].map((e) => e.getAttribute("data-testid").replace("boring-decision-strip-squad-", "").toLowerCase()),
@@ -387,7 +408,7 @@ test("D4 r3 (R38 m3): the status strip lists Squads in the same order as the fee
     assert.deepEqual(o.strip.slice(0, o.feed.length), o.feed, "feed Squads come first in the strip");
     assert.deepEqual(errs, []);
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
 
@@ -399,16 +420,16 @@ for (const cfg of [
   { name: "p2-dark-3200-lanes24", theme: "dark", width: 3200, height: 1800, dpr: 1.2, wide: true, checkWideRail: true },
   { name: "p2-light-3200-lanes24", theme: "light", width: 3200, height: 1800, dpr: 1.2, wide: true, checkWideRail: true },
 ]) {
-  test(`D4 P2 (${cfg.name}): rail grows at 3200@1.2 and stacked <1900 puts feed above scroll-capped strip (?lanes=24)`, async (t) => {
+  test(`D4 P2 (${cfg.name}): rail grows at 3200@1.2 and stacked <1900 puts feed above scroll-capped strip (?lanes=24)`, { timeout: 240_000 }, async (t) => {
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
-    const context = await browser.newContext({ viewport: { width: cfg.width, height: cfg.height }, deviceScaleFactor: cfg.dpr, colorScheme: cfg.theme });
-    await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${cfg.theme}"})); }catch{}`);
-    const page = await context.newPage();
+    const context = await newDeskContext(t, { viewport: { width: cfg.width, height: cfg.height }, deviceScaleFactor: cfg.dpr, colorScheme: cfg.theme });
+    await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${cfg.theme}"})); }catch{}`), t);
+    const page = await newDeskPage(t, context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     try {
-      await page.goto(`${baseUrl}/?demo=&lanes=24`, { waitUntil: "domcontentloaded" });
+      await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24`, { waitUntil: "domcontentloaded" }), t);
       await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
       await page.waitForTimeout(700);
 
@@ -613,7 +634,7 @@ for (const cfg of [
       await page.screenshot({ path: path.join(SHOTS_DIR, `${cfg.name}.png`), fullPage: false });
       assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   });
 }
