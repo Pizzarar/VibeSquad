@@ -7,8 +7,8 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
-import { AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { PACK_FALLBACK_PROFILES, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
+import { PACK_FALLBACK_PROFILES, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -152,17 +152,7 @@ export function registerDefaultFailoverProfiles(profiles) {
   }
 }
 
-export function normalizeProviderFamily(providerId) {
-  let raw = String(providerId ?? "")
-    .trim()
-    .toLowerCase();
-  // R10: the agy Claude/GPT pool row and suffixed agy Claude ids are agy-claude, never claude or antigravity-cli.
-  if (poolOfKey(raw) === AGY_CLAUDE_FAMILY || AGY_CLAUDE_SUFFIXED_RE.test(raw)) return AGY_CLAUDE_FAMILY;
-  raw = raw.split("/")[0].trim();
-  if (!raw) return "";
-  // B1: other spellings of a provider (anthropic, sonnet, claude-*, gemini, gemini-*, antigravity) come from the registry.
-  return providerOfRouteName(raw) || raw;
-}
+export { normalizeProviderFamily };
 
 /**
  * R10: the quota/cap family a spawn draws on, from its runner provider AND model. antigravity-cli running a Claude id

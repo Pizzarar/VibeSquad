@@ -14,7 +14,7 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { capKin, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
@@ -2829,24 +2829,6 @@ const OPUS_BLENDED_IN_FALLBACK_PER_MT = 0.85; // ~90% cache-read blend, used whe
 const OPUS_MODEL_RE = /^claude-(?:opus|fable)/i;
 const BRIEF_TOKENS = 5000; // isolated workers each carry a <5k brief (spec)
 
-const usageWorkflowFamilies = Object.entries(MODEL_FAMILIES).filter(([, family]) => family.workflow?.usageProviderAlias);
-const usageWorkflowProviders = new Map(PROVIDER_IDS.flatMap(id => {
-  const provider = REGISTRY_PROVIDERS[id];
-  return provider.usageWorkflow ? [id, ...provider.usageWorkflow.aliases].map(alias => [alias, provider]) : [];
-}));
-
-/** Workflow family for historical usage records, including their legacy aliases and bucket names. */
-function providerFamily(provider, model) {
-  const id = String(provider ?? "").toLowerCase();
-  const configured = usageWorkflowProviders.get(id);
-  const override = configured?.usageWorkflow.modelFamily;
-  if (override?.[1].test(String(model ?? "").trim())) return override[0];
-  const family = (configured ?? REGISTRY_PROVIDERS[id])?.family;
-  if (family) return MODEL_FAMILIES[family]?.workflow?.usageFamily ?? family;
-  const alias = usageWorkflowFamilies.find(([, row]) => row.workflow.usageProviderAlias.test(id));
-  return (alias?.[1].workflow.usageFamily ?? alias?.[0] ?? id) || null;
-}
-
 /** The reviewer run attributed to a merged unit (idea-300): the reviewer run(s) in the unit's worktree (else the lane's
  * cwd-less reviewer runs created between the implementer and the merge), most recent first. Returns the agent, or null
  * when no reviewer run can be attributed. */
@@ -2867,12 +2849,12 @@ const legacyReviewerFamily = legacyReviewerId ? `${legacyReviewerId}-review` : "
 /** usa-86: the one reviewer-less shim: an "unknown-review" unit keeps the legacy "gemini-review" name in workflow modes and byWorkflow groups. */
 function wfReviewerFamily(reviewerFamily) { return reviewerFamily === "unknown-review" ? legacyReviewerFamily : reviewerFamily; }
 
-/** Reviewer family for a merged unit: the attributed reviewer run's provider -> `${providerFamily}-review`. No reviewer run found:
+/** Reviewer family for a merged unit: the attributed reviewer run's provider -> `${usageWorkflowFamily}-review`. No reviewer run found:
  * "unknown-review" when the unit was reviewed (reviewRounds > 0) or the implementer is known (usa-86: no longer assumed Gemini, so a
  * Gemini-written unit is not counted as Gemini x Gemini self-review), else "no-review". */
 function attributeReviewerFamily(unit, implementer, reviewer) {
   if (reviewer) {
-    const fam = providerFamily(reviewer.provider, reviewer.model);
+    const fam = usageWorkflowFamily(reviewer.provider, reviewer.model);
     if (fam) return `${fam}-review`;
   }
   return (unit.reviewRounds ?? 0) > 0 || implementer ? "unknown-review" : "no-review";
@@ -2888,7 +2870,7 @@ function classifyWorkflow(unit, implementer, reviewerFamily = legacyReviewerFami
   if (!implementer) return { mode: "unattributed", source: "derived" };
   const wf = normalizeWfLabel(implementer.wfLabel);
   if (wf && wf !== "unknown") return { mode: wf, source: "label" };
-  return { mode: `${implementer.model ? baseModel(implementer.model) : (providerFamily(implementer.provider, implementer.model) || "unknown")} · ${implementer.stakes ?? "normal"} -> ${reviewerFamily}`, source: "derived" };
+  return { mode: `${implementer.model ? baseModel(implementer.model) : (usageWorkflowFamily(implementer.provider, implementer.model) || "unknown")} · ${implementer.stakes ?? "normal"} -> ${reviewerFamily}`, source: "derived" };
 }
 
 /** String form for the per-unit ledger field; `classifyWorkflow` is the single source of the precedence logic. */
@@ -4279,8 +4261,7 @@ function subAccountOfLimit(raw) {
 function reviewerFamilyProvider(reviewerFamily, ids) {
   const fam = String(reviewerFamily ?? "").replace(/-review$/, "");
   if (!fam || fam === "no") return null;
-  const match = usageWorkflowFamilies.find(([id, row]) => (row.workflow.usageFamily ?? id) === fam);
-  const direct = match?.[1].workflow.usageDirectProvider;
+  const direct = usageWorkflowDirectProvider(fam);
   if (direct && ids.has(direct)) return direct;
   return providerRowId(fam, ids);
 }
@@ -4357,7 +4338,7 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
       const key = u.sha ?? `${u.repo ?? ""}|${u.unit ?? ""}|${u.mergedAt ?? ""}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const writer = providerFamily(u.implementerProvider, u.implementerModel) ?? "unknown";
+      const writer = usageWorkflowFamily(u.implementerProvider, u.implementerModel) ?? "unknown";
       const reviewer = String(u.reviewerFamily).replace(/-review$/, "");
       const row = (mx[writer] ??= {});
       row[reviewer] = (row[reviewer] ?? 0) + 1;

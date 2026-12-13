@@ -7,7 +7,7 @@
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
 import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { modelRows, automaticRung, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { modelRows, automaticRung, HOSTED_POOLS, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -83,8 +83,6 @@ export const PROVIDER_NAME: Record<string, string> = PROVIDER_DISPLAY_NAME;
 export const providerName = (id: string) => PROVIDER_NAME[id] ?? registryLabel(id) ?? id;
 
 const isCoordinatorRole = (role: string): role is "lead" | "brainstorm" => role === "lead" || role === "brainstorm";
-const indirectRoutes = Object.entries<{ direct?: string }>(ROUTE_POOLS)
-  .flatMap(([pool, { direct }]) => direct ? [{ pool, direct }] : []);
 
 /** C fu1 L1: the server's own isInterruptibleWork (server/interruptible-work.mjs, pure), no longer a hand copy: one
  *  definition, so legacy names (Check - Haiku, Scout - Flash, Audit - DSF) count the same on the badge and the route. */
@@ -124,7 +122,7 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
   const order = walkOrder(role, stakes).filter(pool => !ladder || automaticRung(pool, tier, key, ladder[pool]?.[tier]?.model));
   if (isCoordinatorRole(key)) return order;
-  for (const { pool, direct } of indirectRoutes) {
+  for (const [pool, { direct }] of HOSTED_POOLS) {
     const index = order.indexOf(direct);
     if (index >= 0 && !order.includes(pool) && automaticRung(pool, tier, key, ladder?.[pool]?.[tier]?.model)) {
       order.splice(index, 0, pool);

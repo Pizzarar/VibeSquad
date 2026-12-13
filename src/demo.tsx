@@ -73,25 +73,25 @@ const CAST: Spec[] = [
   { id: "demo-bs-vs", who: "opus", title: "Brainstorm · neon-noir cast", labels: vs({ role: "brainstorm" }), used: (typeof location === "undefined" ? 0 : Number(new URLSearchParams(location.search).get("bsUsed"))) || 62_000, ago: 12 },
   { id: "demo-old-1", who: "opus", title: "(old) ★ LEAD · VIBESQUAD v0", status: "closed", labels: vs({ role: "old-lead" }), used: 128_000, ago: 300 },
   { id: "demo-old-2", who: "neon", title: "(old) ★ LEAD · VIBESQUAD art round A", status: "closed", labels: vs({ role: "old-lead" }), used: 131_000, ago: 140 },
-  { id: "demo-art-o", who: "opus", title: "Art Painter - Opus · neon-noir", status: "running", labels: vs({ role: "worker", task: "art", job: "neon-noir", profile: "opus", "vs.parent": DEMO_LEAD_ID }), used: 88_000, cwd: WT + "vibesquad-neon-opus", ago: 0 },
-  { id: "demo-art-g", who: "neon", title: "Art Director - Gemini · neon-noir", status: "running", labels: vs({ role: "worker", job: "art", "vs.parent": DEMO_LEAD_ID }), used: 41_000, cwd: WT + "vibesquad-neon-gemini", ago: 12, extra: { openToolSince: Date.now() - 7 * 60_000, openToolName: "run_command", openToolTimeoutMs: null } }, // R4-1: quiet 12m but the server reports a tool in flight (under the 60m ceiling): not stalled, before or after its timeline loads
+  { id: "demo-art-o", who: "opus", title: "Art Painter · neon-noir", status: "running", labels: vs({ role: "worker", task: "art", job: "neon-noir", profile: "opus", "vs.parent": DEMO_LEAD_ID }), used: 88_000, cwd: WT + "vibesquad-neon-opus", ago: 0 },
+  { id: "demo-art-g", who: "neon", title: "Art Director · neon-noir", status: "running", labels: vs({ role: "worker", job: "art", "vs.parent": DEMO_LEAD_ID }), used: 41_000, cwd: WT + "vibesquad-neon-gemini", ago: 12, extra: { openToolSince: Date.now() - 7 * 60_000, openToolName: "run_command", openToolTimeoutMs: null } }, // R4-1: quiet 12m but the server reports a tool in flight (under the 60m ceiling): not stalled, before or after its timeline loads
   { id: "demo-impl-1", who: "dsf", title: "Implement - drawer crash", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 245_000, ago: 2 },
   { id: "demo-impl-2", who: "neon", title: "Implement - team actions", status: "running", labels: vs({ role: "worker", profile: "implement", "vs.route": "route:implement mid why=failover", "vs.parent": "demo-art-o" }), used: 37_000, ago: 4 },
   { id: "demo-mech", who: "gpt", title: "Mechanical - rename sweep", status: "running", labels: vs({ role: "worker", "vs.parent": "demo-impl-2" }), used: 21_000, ago: 14, extra: { openToolSince: null, openToolName: null, openToolTimeoutMs: null } }, // R4-1: quiet 14m, server says no tool: stalled in Needs you
-  { id: "demo-rev", who: "sonnet", title: "Review - Sonnet · drawer", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B", "vs.parent": DEMO_LEAD_ID }), used: 74_000, ago: 9 },
+  { id: "demo-rev", who: "sonnet", title: "Review · drawer", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B", "vs.parent": DEMO_LEAD_ID }), used: 74_000, ago: 9 },
   {
     id: "demo-aud", who: "neon", title: "Audit - token scout", status: "running", labels: vs({ role: "worker" }), used: 186_000, ago: 5,
     extra: { openToolName: "Bash", pendingPermissions: [{ id: "p1", name: "Bash", title: "Bash: rg --stats", description: "Count tokens per handoff" }] },
   },
   { id: "demo-attached", who: "opus", title: "Implement - legacy hook", status: "running", labels: vs({ role: "worker", "vs.parent": "demo-old-2" }), used: 28_000, ago: 3 },
   { id: DEMO_AGY_IDLE, who: "neon", title: "Mechanical - doc sweep (Gemini)", labels: vs({ role: "worker" }), used: 58_000, ago: 3 },
-  { id: DEMO_AGY_ERR, who: "neon", title: "Review - Gemini · retry", status: "error", labels: vs({ role: "worker" }), used: 66_000, ago: 2, extra: { lastError: 'Post "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": EOF' } },
+  { id: DEMO_AGY_ERR, who: "neon", title: "Review · retry", status: "error", labels: vs({ role: "worker" }), used: 66_000, ago: 2, extra: { lastError: 'Post "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": EOF' } },
   { id: "demo-spec", who: "opus", title: "Spec - step 6 server plugin", labels: vs({ role: "worker" }), used: 55_000, ago: 25 },
   { id: "demo-unk", who: "dsf", title: "helper", labels: vs(), used: 9_000, ago: 40 },
-  { id: "demo-rev-2", who: "neon", title: "Review - Gemini · art", status: "closed", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 92_000, ago: 200 },
+  { id: "demo-rev-2", who: "neon", title: "Review · art", status: "closed", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 92_000, ago: 200 },
   // One worker per provider row so ?demo=1 shows all 8 dedicated icons plus the generic fallback.
-  { id: "demo-prov-cursor", who: "cursor", title: "Implement - Cursor · settings", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 30_000, ago: 3 },
-  { id: "demo-prov-copilot", who: "copilot", title: "Review - Copilot · diff", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 26_000, ago: 5 },
+  { id: "demo-prov-cursor", who: "cursor", title: "Implement - settings", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 30_000, ago: 3 },
+  { id: "demo-prov-copilot", who: "copilot", title: "Review · diff", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 26_000, ago: 5 },
   { id: "demo-prov-codewhale", who: "codewhale", title: "Audit - CodeWhale · logs", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 44_000, ago: 4 },
   { id: "demo-prov-pi", who: "pi", title: "Mechanical - Pi · rename", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 12_000, ago: 6 },
   { id: "demo-prov-opencode", who: "dsp", title: "Implement - OpenCode · hooks", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 52_000, ago: 2 },
@@ -157,7 +157,7 @@ if (typeof location !== "undefined" && new URLSearchParams(location.search).has(
 
 const ARCHIVED: Spec[] = [
   { id: "demo-arc-1", who: "opus", title: "Implement - step 1 scaffold", status: "closed", labels: vs({ role: "worker" }), used: 90_000, ago: 3000, extra: { archivedAt: new Date(Date.now() - 2 * 86_400_000).toISOString() } },
-  { id: "demo-arc-2", who: "neon", title: "Audit - DSF", status: "closed", labels: vs({ role: "worker" }), used: 120_000, ago: 4000, extra: { archivedAt: new Date(Date.now() - 5 * 3_600_000).toISOString() } },
+  { id: "demo-arc-2", who: "neon", title: "Audit - token usage", status: "closed", labels: vs({ role: "worker" }), used: 120_000, ago: 4000, extra: { archivedAt: new Date(Date.now() - 5 * 3_600_000).toISOString() } },
   { id: "demo-arc-3", who: "gpt", title: "Mechanical - lint sweep", status: "closed", labels: { team: "efi", role: "worker" }, used: 15_000, ago: 5000, extra: { archivedAt: new Date(Date.now() - 9 * 86_400_000).toISOString() } },
 ];
 
@@ -225,12 +225,12 @@ export function demoTimeline(agentId: string): { item: unknown; seqStart: number
   if (agy.length) return agy.map((e, i) => ({ ...e, seqStart: i }));
   const items = [
     { type: "user_message", text: "Run the neon-noir Painter + Director loop. Painter renders a 4x gallery PNG; Director critiques against the brief." },
-    { type: "assistant_message", text: "Dispatching Art Painter - Opus and Art Director - Gemini. Painter draws and renders the gallery; Director judges the PNG and returns numbered fixes." },
+    { type: "assistant_message", text: "Dispatching Art Painter and Art Director. Painter draws and renders the gallery; Director judges the PNG and returns numbered fixes." },
     { type: "tool_call", name: "Grep", status: "completed", detail: { query: "palette" } },
     { type: "tool_call", name: "PowerShell", status: "completed", detail: { type: "shell", command: "node scripts/check-cast.mjs" } },
     { type: "tool_call", name: "Edit", status: "completed", durationMs: 420, detail: { filePath: "src/pixel.tsx", unifiedDiff: ["@@ -10,3 +10,5 @@", "-const a = 1;", "+const a = 2;", "+const b = 3;", " ctx"].join("\n") } },
-    { type: "tool_call", name: "create_agent", status: "completed", detail: { type: "plain", label: "Art Painter - Opus · neon-noir" } },
-    { type: "tool_call", name: "create_agent", status: "completed", detail: { type: "plain", label: "Art Director - Gemini · neon-noir" } },
+    { type: "tool_call", name: "create_agent", status: "completed", detail: { type: "plain", label: "Art Painter · neon-noir" } },
+    { type: "tool_call", name: "create_agent", status: "completed", detail: { type: "plain", label: "Art Director · neon-noir" } },
     { type: "tool_call", name: "PowerShell", status: "failed", durationMs: 3100, detail: { type: "shell", command: "npx tsc --noEmit", exitCode: 2, output: Array.from({ length: 20 }, (_, i) => "src/pixel.tsx(" + (i + 1) + ",1): error TS2304: Cannot find name x" + i).join("\n") } },
     { type: "tool_call", name: "Agent", status: "running", detail: { type: "sub_agent", subAgentType: "Explore", description: "check handoff budget numbers" } },
     { type: "todo", items: [{ text: "Duet builds", status: "in_progress" }, { text: "Cross-critique", status: "pending" }, { text: "Show user 2 options", status: "pending" }] },
@@ -259,9 +259,9 @@ export function demoLog(): FeedEntry[] {
   return [
     e(3, "you", "", "you", "Ship step 5B + 6U3 together, then pause for my review before any upstream filing."),
     e(6, "★ LEAD · VIBESQUAD ord1", "vibesquad", "metric", "first-dispatch context: 71k tokens (baseline 80k)"),
-    e(14, "Pre-check - Flash", "vibesquad", "done", "PASS step4 team actions: build green, 3 files touched", ["docs/reports/step4.md"]),
+    e(14, "Pre-check", "vibesquad", "done", "PASS step4 team actions: build green, 3 files touched", ["docs/reports/step4.md"]),
     e(22, "★ LEAD · VIBESQUAD ord1", "vibesquad", "decision", "Successor spawns use the packet path, not a pasted summary.", ["docs/PLAN_STEP6_7_EFFICIENCY.md"]),
-    e(41, "Implement - Sonnet", "vibesquad", "blocker", "Atlassian MCP needs auth; skipping Jira links."),
+    e(41, "Implement", "vibesquad", "blocker", "Atlassian MCP needs auth; skipping Jira links."),
     e(55, "★ LEAD · VIBESQUAD ord1", "vibesquad", "needs-you", "Pick option A or B for the lead portrait pass."),
     e(90, "(old) VIBESQUAD ord0", "vibesquad", "handoff", "packet-vibesquad.md written; 3 workers still attached.", ["packet-vibesquad.md"]),
   ];

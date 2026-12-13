@@ -285,9 +285,20 @@ test("registry line policy governs review stakes even for prefixed ids", async (
 // Audit production ids only. The fixture family "forge" also names an unrelated git workflow.
 const production = await import("../server/provider-registry.mjs?production");
 const names = ["agy", "antigravity", ...production.PROVIDER_IDS, ...production.REVIEW_FAMILY_IDS];
+const exactProviderIds = new Set([
+  ...names,
+  ...Object.entries(production.ROUTE_POOLS).flatMap(([id, pool]) => [id, ...pool.keys]),
+  "agy-gpt", // Historical spelling for the shared AGY pool.
+  ...Object.entries(production.MODEL_FAMILIES).flatMap(([id, family]) =>
+    [id, family.workflow?.usageFamily ?? id].map(name => `${name}-review`)),
+]);
+const legacyProfileRoles = "Lead|Brainstorm|Implement|Review|Pre-check|Check|Mechanical|Plan|Art Director|Art Painter"
+  + "|Spec|Planner|Senior Reasoning|Work Order|Audit|Scout|UX Reviewer";
+const legacyProfileSuffixes = "Claude|Gemini|Sonnet|Opus|Haiku|Flash|DSP|DSF|Codex|GPT|Qwen|Llama|Cursor|Copilot";
+const legacyProfileLabel = new RegExp(`\\b(?:${legacyProfileRoles}) - (?:${legacyProfileSuffixes})\\b`, "gi");
 const providerName = new RegExp("\\b(?:" + names.join("|") + ")\\b", "i");
 
-function providerLiterals(code, file = "router.mjs") {
+function stringLiterals(code, file) {
   const { program, errors } = parseSync(file, code);
   assert.deepEqual(errors, [], file);
   const hits = [];
@@ -296,11 +307,15 @@ function providerLiterals(code, file = "router.mjs") {
     const value = node.type === "Literal" ? node.value
       : node.type === "TemplateElement" ? node.value.cooked
       : node.type === "Property" && !node.computed ? node.key.name : null;
-    if (typeof value === "string" && providerName.test(value)) hits.push(value);
+    if (typeof value === "string") hits.push(value);
     for (const child of Object.values(node)) visit(child);
   }
   visit(program);
   return hits;
+}
+
+function providerLiterals(code, file = "router.mjs") {
+  return stringLiterals(code, file).filter(value => providerName.test(value));
 }
 
 test("provider gate catches arguments, cases, keys, comparisons and default strings", () => {
@@ -325,30 +340,71 @@ test("P2 routing code uses registry provider names", () => {
   }
 });
 
-// P3 removes the existing uses. Count each id separately so a new provider
-// literal cannot hide behind a different provider's allowance in the same file.
-function quotedProviderCounts() {
-  const counts = {};
+test("P3 recognizes pool keys, review buckets and legacy profile labels", () => {
+  const ids = [
+    "agy-claude", "agy-gpt", "antigravity-cli/claude-gpt", "opencode-go", "opencode-qwen", "opencode-llama",
+    "gemini-review", "claude-review", "dsp-review", "codex-review",
+  ];
+  const labels = [
+    "Spec - Opus", "Planner - Sonnet", "Senior Reasoning - DSP", "Work Order - DSP",
+    "Audit - DSF", "Scout - Flash", "UX Reviewer - Opus",
+    "Lead - Codex", "Brainstorm - GPT", "Implement - Qwen", "Review - Llama", "Plan - Cursor", "Check - Copilot",
+  ];
+  const code = `const labels = ${JSON.stringify(labels)}; const pools = { ${ids.map(id => `"${id}": true`).join(", ")} }; const profile = \`Implement - Gemini (trial)\`;`;
+  const strings = stringLiterals(code, "router.mjs");
+  assert.deepEqual(strings.filter(value => exactProviderIds.has(value)), ids);
+  assert.deepEqual(strings.flatMap(value => [...value.matchAll(legacyProfileLabel)].map(([label]) => label)), [...labels, "Implement - Gemini"]);
+});
+
+test("workflow and spawn consumers use the shared registry lookups", async () => {
+  const failover = await import("../server/provider-failover.mjs");
+  const registry = await import("../server/provider-registry.mjs");
+  assert.equal(failover.normalizeProviderFamily, registry.normalizeProviderFamily);
+  const consumers = [
+    ["server/wf-label.mjs", /\bnormalizeProviderFamily\(key\)/, /\b(?:familyOf|providerOfRouteName|poolOfKey)\b/],
+    ["server/providers-catalog.mjs", /\busageWorkflowFamily\(reviewer.provider, reviewer.model\)/, /\bfunction providerFamily\b|\busageProviderAlias\b/],
+    ["src/roleSpawn.ts", /\bof HOSTED_POOLS\b/, /\bAGY_CLAUDE_(?:FAMILY|EXCLUDED_ROLES)\b|\bObject.entries[^\n]*\(ROUTE_POOLS\)/],
+  ];
+  for (const [file, sharedLookup, duplicate] of consumers) {
+    const code = readFileSync(new URL("../" + file, import.meta.url), "utf8");
+    assert.match(code, sharedLookup, file);
+    assert.doesNotMatch(code, duplicate, file);
+  }
+});
+
+// Keep separate counts for each spelling so another literal cannot use an unrelated allowance.
+function routingLiteralCounts() {
+  const providerIds = {};
+  const profileLabels = {};
   const root = new URL("../", import.meta.url);
-  const ids = new Set(names);
   for (const dir of ["cli", "runner", "scripts", "server", "src"]) {
     for (const entry of readdirSync(new URL(dir, root), { recursive: true })) {
       const file = dir + "/" + entry.replaceAll("\\", "/");
       if (!/\.[cm]?[jt]sx?$/.test(file) || file.includes("/node_modules/") || file.includes(".test.")) continue;
       if (file === "server/provider-registry.mjs" || file.startsWith("runner/adapters/")) continue;
       const code = readFileSync(new URL(file, root), "utf8");
-      if (!providerName.test(code)) continue;
-      for (const value of providerLiterals(code, file)) {
-        if (!ids.has(value)) continue;
-        const row = counts[file] ??= {};
-        row[value] = (row[value] ?? 0) + 1;
+      for (const value of stringLiterals(code, file)) {
+        const id = value.trim().toLowerCase();
+        if (exactProviderIds.has(id)) {
+          const row = providerIds[file] ??= {};
+          row[id] = (row[id] ?? 0) + 1;
+        }
+        for (const [label] of value.matchAll(legacyProfileLabel)) {
+          const row = profileLabels[file] ??= {};
+          row[label] = (row[label] ?? 0) + 1;
+        }
       }
     }
   }
-  return counts;
+  return { providerIds, profileLabels };
 }
 
-test("quoted provider ids outside the registry and adapters stay within the P3 allowlist", () => {
+test("routing literals outside the registry and adapters stay within the P3 allowlists", () => {
   const allowed = JSON.parse(readFileSync(new URL("./fixtures/provider-literals.json", import.meta.url), "utf8"));
-  assert.deepEqual(quotedProviderCounts(), allowed);
+  const { providerIds, profileLabels } = routingLiteralCounts();
+  const allowedProfiles = JSON.parse(readFileSync(new URL("./fixtures/legacy-profile-labels.json", import.meta.url), "utf8"));
+  assert.deepEqual(providerIds, allowed);
+  assert.deepEqual(profileLabels, Object.fromEntries(
+    Object.entries(allowedProfiles).map(([file, { counts }]) => [file, counts]),
+  ));
 });

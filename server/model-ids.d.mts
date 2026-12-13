@@ -6,7 +6,7 @@ export declare const GEMINI_CHEAP_MODEL: "gemini-4-neon-low";
 export declare const RETIRED_FLASH_MODEL_IDS: readonly string[];
 export declare const RETIRED_MODEL_IDS: Readonly<Record<string, string>>;
 export declare function migrateModelId<T>(model: T): T;
-export declare const AGY_CLAUDE_FAMILY: "agy-claude";
+export declare const AGY_CLAUDE_FAMILY: string;
 export declare const AGY_CLAUDE_TOP_MODEL: "claude-opus-5-5-high";
 export declare const AGY_CLAUDE_MID_MODEL: "claude-sonnet-5-5-medium";
 export declare const AGY_CLAUDE_SUFFIXED_RE: RegExp;
