@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { PROVIDERS, customProviders, registerCustomProvider, clearCustomProviders } from '../server/provider-registry.mjs';
 import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
+import { gitArgvViolation } from '../runner/git-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { agyHookDecision } from '../runner/agy-hook.mjs';
 import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
@@ -25,7 +26,10 @@ for (const dir of [main, linked]) {
 mkdirSync(join(main, '.git'));
 writeFileSync(join(linked, '.git'), 'gitdir: ../main repo/.git/worktrees/unit\n');
 if (posix) symlinkSync(join(main, 'src'), join(main, 'docs', 'alias'));
-const base = { ...process.env, SHELL: '/bin/bash' };
+// Model a shared checkout outside the child shim's test temp roots.
+const temp = join(root, 'tmp');
+mkdirSync(temp);
+const base = { ...process.env, HOME: root, TMPDIR: temp, TMP: temp, TEMP: temp, SHELL: '/bin/bash' };
 delete base.CODEX_CONFIG;
 
 // Capture the actual adapter launch, then run its installed hook without a provider login.
@@ -101,6 +105,33 @@ test('B1 PATH handles expanded argv, fails closed and drops the shim across role
   assert.equal(touch(join(linked, 'src/new')).status, 0);
   assert.equal(touch('docs/no', { ...env, VS_SOURCE_NODE: join(root, 'missing') }).status, 77);
   assert.equal(touch('server/new', agentEnv('next', { role: 'worker' }, env)).status, 0);
+});
+
+test('Git PATH gates exempt only physical test repos, including both cache roots', { skip: !posix }, () => {
+  const custom = join(root, 'custom');
+  const env = { ...base, VS_TEST_TMPDIR: custom };
+  const check = (cwd, allowed, overrides = {}) => {
+    const opts = { cwd: root, env: { ...env, ...overrides } };
+    const args = ['-C', cwd, 'reset', '--hard'];
+    assert.equal(sourceArgvRefusal('git', args, opts) === null, allowed, cwd);
+    assert.equal(gitArgvViolation(args, opts) === null, allowed, cwd);
+  };
+  for (const dir of [temp, custom, join(root, '.cache/vs-test-tmp'), join(root, '.cache/vibesquad-tmp')]) {
+    const repo = join(dir, 'throwaway');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    check(repo, true);
+    assert.match(sourceCommandRefusal('git reset --hard', { cwd: repo, env }), /R17/);
+    const link = join(repo, 'outside');
+    symlinkSync(join(main, 'src'), link);
+    check(link, false);
+    check(link + '/..', false);
+    for (const file of [link + '/new', link + '/../src/new']) {
+      assert.match(sourceArgvRefusal('touch', [file], { cwd: root, env }), /R17/);
+    }
+  }
+  check(main, false, { TMPDIR: '/', VS_TEST_TMPDIR: main });
+  check(main, false, { VS_TEST_TMPDIR: custom + '/..' });
+  check(custom + '/../main repo', false);
 });
 
 test('B1 file-backed git apply preserves docs-only changes and checks both sides of a rename', () => {

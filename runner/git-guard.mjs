@@ -371,7 +371,16 @@ export function parseGitArgv(argv, cwd, { workTree: envWorkTree = null, gitDir: 
   let dir = cwd;
   let workTree = envWorkTree; // GIT_WORK_TREE / GIT_DIR from the command's env; --work-tree / --git-dir override them
   let gitDir = envGitDir;
-  const resolveFrom = (base, p) => (base === UNKNOWN || p === UNKNOWN ? (path.isAbsolute(String(p)) ? resolveHost(p) : UNKNOWN) : resolveHost(base, p));
+  const resolveFrom = (base, p) => {
+    if (base === UNKNOWN || p === UNKNOWN) return path.isAbsolute(String(p)) ? resolveHost(p) : UNKNOWN;
+    // git -C follows directory links before processing "..". Resolving
+    // lexically first could turn a real checkout into a scratch path.
+    const dir = msysToWin(p);
+    if (dir && process.platform !== 'win32') {
+      try { return realpathSync.native(path.isAbsolute(dir) ? dir : base + '/' + dir); } catch { /* unresolved */ }
+    }
+    return resolveHost(base, p);
+  };
   let k = 0;
   for (; k < argv.length; k++) {
     const w = argv[k];
@@ -793,6 +802,10 @@ export function isGitShimDir(dir) {
   } catch { return false; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ } }
 }
 
+export function isSourceShimDir(dir) {
+  return path.basename(dir) === 'source-shim' && exists(path.join(dir, 'source-write'));
+}
+
 /**
  * Install the worker git shim or the lead/Buddy source shim first on PATH, in place on `env` (runner.mjs agentEnv's copy). Every role first loses EVERY
  * inherited git-shim entry, whichever copy it is (isGitShimDir; idea-1167): a runner or a test suite started from a worker's
@@ -802,7 +815,7 @@ export function isGitShimDir(dir) {
  */
 export function applyGitShim(env, { worker = false, platform = process.platform, execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
   if (platform === 'win32' || !env) return env;
-  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d) && !(path.basename(d) === 'source-shim' && exists(path.join(d, 'source-write'))));
+  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d) && !isSourceShimDir(d));
   delete env[GIT_SHIM_NODE_ENV];
   delete env.VS_SOURCE_NODE;
   if (worker) {
@@ -831,17 +844,43 @@ export function scratchRootsOf(env = process.env) {
   return [...roots].filter((r) => path.dirname(r) !== r); // never `/`: TMPDIR=/ must not exempt every repo
 }
 
+// Only the Git PATH gates see test subprocesses. Keep the hook and R19 mkdir
+// rules independent. Compare physical checkout roots, never a link into main.
+export function isScratchRepo(root, env = process.env, scratchRoots) {
+  let repo;
+  try { repo = realpathSync(root); } catch { return false; }
+  if (scratchRoots) return scratchRoots.some(r => within(repo, r));
+
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const candidates = new Set([env.TMPDIR, env.TMP, env.TEMP,
+    env.VS_TEST_TMPDIR, path.join(home, '.cache', 'vs-test-tmp'), path.join(home, '.cache', 'vibesquad-tmp')]);
+  if (!env.TMPDIR && !env.TMP && !env.TEMP) candidates.add(os.tmpdir());
+  if (within(repo, path.join(home, 'projects'))) return false;
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const dir = msysToWin(raw);
+    if (!path.isAbsolute(dir) || dir.split(path.sep).includes('..')) continue;
+    const base = path.resolve(dir);
+    if (path.dirname(base) === base || repo === base || !within(repo, base)) continue;
+    // A cache root redirected into a checkout must not bless its destination.
+    try {
+      if (realpathSync(base) === base && !within(home, base)) return true;
+    } catch { /* no verified temp root */ }
+  }
+  return false;
+}
+
 /**
  * The PATH gate's decision for one real git invocation: `argv` without the leading `git`, run in `cwd` with `env`
  * (GIT_DIR / GIT_WORK_TREE read from it). Same classifier and main-checkout test as the hook. `git`: the real git for
  * alias lookups (the shim passes its own pick, VS_GIT_REAL). Returns null (allow) or the violation for gitGuardRefusalText.
  */
-export function gitArgvViolation(argv, { cwd = process.cwd(), env = process.env, scratchRoots = scratchRootsOf(env), git = 'git' } = {}) {
+export function gitArgvViolation(argv, { cwd = process.cwd(), env = process.env, scratchRoots, git = 'git' } = {}) {
   const words = (argv ?? []).map((text) => ({ text: String(text), dynamic: false, quoted: true }));
   const at = resolveHost(cwd);
   const lookup = (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
   const { label, g } = classifyGit(words, at, { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null }, { lookup });
   const v = label ? judgeGit(label, g) : null;
-  if (v?.root && scratchRoots.some((r) => within(v.root, r))) return null;
+  if (v?.root && isScratchRepo(v.root, env, scratchRoots)) return null;
   return v;
 }

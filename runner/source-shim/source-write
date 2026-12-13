@@ -6,7 +6,12 @@ real=
 IFS=:
 set -f
 for d in $PATH; do
-  case "$d" in ''|*/source-shim|*/source-shim/) continue ;; esac
+  # A worker simulating a lead can inherit both shims. The worker shim
+  # would find us again when looking for the real git or mkdir.
+  case "$d" in
+    ''|*/source-shim|*/source-shim/) continue ;;
+    */git-shim|*/git-shim/) if [ -f "$d/../git-guard-check.mjs" ]; then continue; fi ;;
+  esac
   if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ]; then real=$d/$cmd; break; fi
 done
 if [ -z "$real" ]; then echo "vs source-guard: missing $cmd on PATH" >&2; exit 127; fi

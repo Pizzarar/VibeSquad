@@ -10,7 +10,7 @@ import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync,
 import os from 'node:os';
 import path from 'node:path';
 import { agentEnv } from '../runner/runner.mjs';
-import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
+import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, isSourceShimDir, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
 
 const posix = process.platform !== 'win32';
 const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'vs-git-shim-')));
@@ -34,8 +34,10 @@ git(MAIN, 'branch', 'side');
 git(MAIN, 'worktree', 'add', '-q', '-b', 'unit-x', WT);
 const WT_GITDIR = path.join(MAIN, '.git', 'worktrees', 'unit-x');
 
-const base = { ...process.env, HOME: root, TMPDIR: altTmp, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
+const base = { ...process.env, HOME: root, TMPDIR: altTmp, TMP: altTmp, TEMP: altTmp, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
 for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CEILING_DIRECTORIES']) delete base[k];
+// The suite can inherit either role's shim, including a foreign runtime copy.
+const baseNoShim = base.PATH.split(':').filter(d => d && !isGitShimDir(d) && !isSourceShimDir(d)).join(':');
 const workerEnv = agentEnv('rn-shim-test', { team: 'sq', lane: 'bug', role: 'worker' }, base);
 const leadEnv = agentEnv('rn-shim-lead', { team: 'sq', lane: 'bug', role: 'lead' }, base);
 /** `git <args>` resolved through env.PATH, as a worker's shell would (spawn looks the command up on options.env.PATH). */
@@ -50,8 +52,6 @@ const passed = (r) => assert.equal(r.status, 0, `expected pass, got ${r.status}:
 
 test('agentEnv: workers get the git shim first on PATH (any provider); leads, Buddies and role-less agents do not', { skip: !posix }, () => {
   assert.equal(workerEnv.PATH.split(':')[0], GIT_SHIM_DIR);
-  // The suite may run inside a worker, whose PATH already holds the runtime shim copy: that one is dropped (idea-1167).
-  const baseNoShim = base.PATH.split(':').filter((d) => d && !isGitShimDir(d)).join(':'); // production's rule (applyGitShim)
   assert.equal(workerEnv.PATH.split(':').slice(1).join(':'), baseNoShim, 'the rest of PATH is unchanged, minus inherited shims');
   assert.equal(workerEnv[GIT_SHIM_NODE_ENV], process.execPath, 'the check runs with the runner\'s own node');
   for (const meta of [{ role: 'lead' }, { role: 'brainstorm' }, {}, { labels: { role: 'lead' } }]) {
@@ -155,9 +155,16 @@ test('fail closed: a broken check refuses writes (even in a worktree); reads nev
   passed(run(MAIN, ['status'], workerEnv, { PATH: `${GIT_SHIM_DIR}:${workerEnv.PATH}` }));
 });
 
+test('a lead PATH inherited over a worker shim reaches real git without looping', { skip: !posix }, () => {
+  const PATH = [leadEnv.PATH.split(':')[0], GIT_SHIM_DIR, baseNoShim].join(':');
+  const result = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: MAIN, env: { ...leadEnv, PATH }, encoding: 'utf8', timeout: 5000 });
+  passed(result);
+  assert.equal(result.stdout.trim(), head(MAIN));
+});
+
 test('scratch repos under the temp dir (tests, scripts) are not gated', { skip: !posix }, () => {
   const before = head(MAIN);
-  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'scratch'], workerEnv, { TMPDIR: root }));
+  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'scratch'], workerEnv, { HOME: altTmp, TMPDIR: root }));
   assert.notEqual(head(MAIN), before);
   git(MAIN, 'reset', '-q', '--soft', before);
   assert.deepEqual(scratchRootsOf({ TMPDIR: '/' }), [], 'TMPDIR=/ never exempts every repo');
@@ -220,7 +227,7 @@ const foreignShim = (() => {
   return d;
 })();
 const realGitDir = posix ? path.dirname(execFileSync('sh', ['-c', 'command -v git'], {
-  encoding: 'utf8', env: { ...base, PATH: base.PATH.split(':').filter((d) => !isGitShimDir(d)).join(':') } }).trim()) : null;
+  encoding: 'utf8', env: { ...base, PATH: baseNoShim } }).trim()) : null;
 
 test('1167: the shim file carries the marker; isGitShimDir needs both the git-shim basename and the marker', { skip: !posix }, () => {
   assert.ok(readFileSync(path.join(GIT_SHIM_DIR, 'git'), 'utf8').slice(0, 512).includes(GIT_SHIM_MARKER));

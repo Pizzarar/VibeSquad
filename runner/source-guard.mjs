@@ -3,7 +3,7 @@
 // Hook entry points fail open on a broken checker. The PATH shim fails closed.
 import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { classifyGit, gitAliasLookup, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { classifyGit, gitAliasLookup, isScratchRepo, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -11,7 +11,7 @@ export function physical(file) {
   const seen = new Set();
   const tail = [];
   for (;;) {
-    try { return path.join(realpathSync(file), ...tail.reverse()); } catch (error) {
+    try { return path.join(realpathSync.native(file), ...tail.reverse()); } catch (error) {
       // realpath cannot follow a link whose destination has yet to be created.
       if (error.code === 'ENOENT' && !seen.has(file) && seen.size < 40) {
         try {
@@ -34,7 +34,9 @@ function check(cwd, targets) {
   for (const target of targets) {
     if (typeof target !== 'string' || !target) continue;
     const file = path.resolve(msysToWin(cwd), msysToWin(target));
-    for (const dest of new Set([file, physical(file)])) {
+    // Preserve symlink/.. until the OS has resolved the existing parent.
+    const raw = process.platform === 'win32' ? file : path.isAbsolute(target) ? target : cwd + '/' + target;
+    for (const dest of new Set([file, physical(raw)])) {
       const { kind, root } = repoKind(dest);
       if (kind !== 'main') continue;
       const top = path.relative(root, dest).split(path.sep)[0];
@@ -99,7 +101,7 @@ function applyRefusal(root, dir, args, files) {
   return null;
 }
 
-function gitRefusal(args, cwd, env) {
+function gitRefusal(args, cwd, env, fromPath = false) {
   const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
     { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
     { lookup: (globals, sub) => gitAliasLookup(globals, sub, { cwd, env }) });
@@ -108,7 +110,7 @@ function gitRefusal(args, cwd, env) {
   if (typeof g.dir !== 'string' || g.sub === 'merge') return null;
   const dir = physical(g.dir);
   const { root, kind } = repoKind(dir);
-  if (kind !== 'main') return null;
+  if (kind !== 'main' || (fromPath && isScratchRepo(root, env))) return null;
   const rewrite = 'vs source-guard R17: use a linked worktree for operations that rewrite the main checkout.';
   if (unsafeAlias || ['cherry-pick', 'revert', 'rebase', 'am'].includes(g.sub) ||
       (g.sub === 'stash' && label) || (g.sub === 'switch' && label) ||
@@ -141,7 +143,7 @@ function gitRefusal(args, cwd, env) {
 export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env } = {}) {
   const operands = args.filter(a => !a.startsWith('-'));
   switch (cmd) {
-    case 'git': return gitRefusal(args, msysToWin(cwd), env);
+    case 'git': return gitRefusal(args, msysToWin(cwd), env, true);
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
       let target;
       let directories = false;
