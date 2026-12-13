@@ -7,6 +7,9 @@ import { isRunnerId, logHooksUnavailable } from "./runner-backend.mjs";
 
 const HOOK_FOR = {
   created: "agent.created",
+  archived: "agent.archived",
+  closed: "agent.closed",
+  abandoned: "agent.abandoned",
   turn_started: "agent.turn_started",
   turn_ended: "agent.turn_ended",
   upstream_exit: "agent.upstream_exit", // idea-504: one-time respawn of a worker that died on an upstream model-API failure
@@ -37,7 +40,8 @@ export async function startRunnerLifecycle({ runner = sharedRunnerBackend(), sta
   const off = runner.subscribeEvents((ev) => {
     const hook = HOOK_FOR[ev.kind];
     if (!hook || !isRunnerId(ev.agentId)) return;
-    const payload = { agent: ev.agent };
+    const payload = { agent: ev.agent, agentId: ev.agentId };
+    if (ev.kind === "closed") payload.failed = ev.failed;
     if (ev.kind === "turn_ended") Object.assign(payload, { turnId: ev.turnId, outcome: ev.outcome });
     if (ev.kind === "upstream_exit") Object.assign(payload, { error: ev.error, ts: ev.ts });
     if (ev.kind === "upstream_exit" && ev.quota === true) payload.quota = true; // idea-1077: the turn ended on agy's quota notice

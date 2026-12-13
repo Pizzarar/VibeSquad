@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { poolIds } from "../server/headroom-spill.mjs";
 import { budget } from "./helpers/load-budget.mjs";
 
 const tmpDirs = [];
@@ -32,8 +34,14 @@ const { Runner } = await import('../runner/runner.mjs');
 const { createServer, writeDiscovery } = await import('../runner/server.mjs');
 const { RunnerClient } = await import('../server/backend/runner-client.mjs');
 const { RunnerBackend } = await import('../server/backend/runner-backend.mjs');
-const { startRunnerLifecycle, stopRunnerLifecycle } = await import('../server/backend/runner-lifecycle.mjs');
+const { startRunnerLifecycle: startLifecycle, stopRunnerLifecycle } = await import('../server/backend/runner-lifecycle.mjs');
 const { createPlugin } = await import('../server/hooks/agent-duties.ts');
+
+// These fake adapters have headroom unless a test explicitly exercises unread quota.
+const startRunnerLifecycle = ({ deps, ...opts }) => startLifecycle({
+  ...opts,
+  deps: { usageProviders: poolIds().map(id => ({ id, usedPct: 0 })), ...deps },
+});
 
 const until = async (fn, ms = 6000, what = 'condition') => {
   const end = Date.now() + budget(ms);
@@ -69,7 +77,7 @@ function fakeAdapter(starts) {
   };
 }
 
-async function boot({ agy = false } = {}) {
+async function boot({ agy = false, deps } = {}) {
   const starts = [];
   const adapters = { claude: fakeAdapter(starts) };
   if (agy) adapters['antigravity-cli'] = fakeAdapter(starts);
@@ -79,7 +87,7 @@ async function boot({ agy = false } = {}) {
   const home = tmp();
   writeDiscovery(home, { port: server.address().port, token: 't' });
   const backend = new RunnerBackend({ client: new RunnerClient({ home }), rootDir: ROOT, lanes: () => new Set(['bug-chaser']) });
-  const lifecycle = await startRunnerLifecycle({ runner: backend, startWatcher: false });
+  const lifecycle = await startRunnerLifecycle({ runner: backend, startWatcher: false, deps });
   return {
     runner, backend, starts, lifecycle,
     async close() {
@@ -427,7 +435,8 @@ function teamLogAll() {
 async function bootCtl({ delayStream = 0 } = {}) {
   const ctl = { held: null, runner: null };
   const adapter = {
-    start({ emit, id }) {
+    start({ emit, id, onExit }) {
+      ctl.exit = onExit;
       return {
         send(text) {
           if (text.startsWith('ERR:')) { emit('error', { message: 'init failed' }); return; } // fails before any "running"
@@ -879,4 +888,117 @@ test('plugin-log-leak: the hook host routes plugin logs to stderr via a module s
     await host?.dispose?.();
     await b.close();
   }
+});
+
+test("an idle runner archive releases the dispatch lease without a turn ending", async () => {
+  const file = path.join(tmp(), "dispatch-slots.json");
+  const b = await boot({ deps: { dispatchSlots: createDispatchSlots({ file }) } });
+  try {
+    const slots = createDispatchSlots({ file });
+    const pool = req().config.provider;
+    const id = b.runner.create({ provider: pool, cwd: CWD, meta: { title: "Idle agent" } });
+    await until(async () => (await b.backend.fetchAgent(id)).agent.status === "idle");
+    await slots.reserve(pool, "worker", { usedPct: 10, hard: 95 }, id);
+    b.runner.archive(id);
+    await until(() => {
+      slots.refresh();
+      return slots.state(pool, "worker", true).count === 0;
+    }, 6000, "dispatch lease release on idle archive");
+  } finally { await b.close(); }
+});
+
+test("a clean promptless exit releases the dispatch lease without ending a turn", async () => {
+  const b = await bootCtl();
+  const slots = createDispatchSlots();
+  try {
+    const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots, usageProviders: [] } });
+    b.tap(lc);
+    const { provider, model } = req().config;
+    const id = b.runner.create({ provider, model, cwd: b.home });
+    await until(async () => b.count("agent.created", id) === 1 && (await b.backend.getAgent(id)).status === "idle");
+    await slots.reserve(provider, "worker", {}, id);
+    assert.equal(slots.state(provider, "worker", false).blocked, "canary-in-flight");
+
+    b.ctl.exit({ code: 0 });
+    await until(() => slots.state(provider, "worker", true).count === 0, 6000, "dispatch lease release on clean exit");
+    assert.equal(slots.state(provider, "worker", false).blocked, undefined);
+    assert.equal(b.count("agent.closed", id), 1);
+    assert.equal(b.count("agent.turn_ended", id), 0);
+    assert.equal(b.count("agent.archived", id), 0);
+    assert.equal(b.count("agent.upstream_exit", id), 0);
+  } finally { await b.close(); }
+});
+
+for (const { status, exit } of [
+  { status: "initializing", exit: { code: 1 } },
+  { status: "idle", exit: { code: null, error: "killed" } },
+]) {
+  test(`a failed promptless exit from ${status} releases the lease and records canary failure`, async () => {
+    const b = await bootCtl();
+    const slots = createDispatchSlots();
+    try {
+      const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots, usageProviders: [] } });
+      b.tap(lc);
+      const { provider, model } = req().config;
+      const id = b.runner.create({ provider, model, cwd: b.home });
+      b.runner.store.append(id, "status", { status: status === "initializing" ? "starting" : "idle" });
+      await until(async () => b.count("agent.created", id) === 1 && (await b.backend.getAgent(id)).status === status);
+      await slots.reserve(provider, "worker", {}, id);
+      assert.equal(slots.state(provider, "worker", false).blocked, "canary-in-flight");
+
+      b.ctl.exit(exit);
+      await until(() => slots.state(provider, "worker", false).blocked === "canary-failed", 6000, "canary failure on promptless exit");
+      assert.equal(slots.state(provider, "worker", true).count, 0);
+      assert.equal(b.count("agent.closed", id), 1);
+      assert.equal(b.count("agent.turn_ended", id), 0);
+      assert.equal(b.count("agent.upstream_exit", id), 0);
+    } finally { await b.close(); }
+  });
+}
+
+test("an attached spawn hook error refuses creation while a bare backend can create", async () => {
+  const b = await bootCtl();
+  try {
+    const error = new Error("spawn admission unavailable");
+    let released = false;
+    const opts = { client: b.backend.rc, rootDir: ROOT };
+    const attached = new RunnerBackend({
+      ...opts,
+      hooks: {
+        async before(name, { onDispatch }) {
+          assert.equal(name, "agent.create");
+          onDispatch(async id => { assert.equal(id, undefined); released = true; }, "test-lease");
+          throw error;
+        },
+      },
+    });
+    const request = req({}, { initialPrompt: undefined });
+    await assert.rejects(attached.createAgent(request), err => err === error);
+    assert.equal(released, true);
+    assert.deepEqual(await b.backend.listAgents(), []);
+
+    const bare = new RunnerBackend({ ...opts, hooks: false });
+    const agent = await bare.createAgent(request);
+    assert.ok(agent.id);
+    assert.equal((await bare.listAgents()).length, 1);
+  } finally { await b.close(); }
+});
+
+test('a failed unwedge releases the dispatch lease and records the canary failure', async () => {
+  const b = await bootCtl();
+  const slots = createDispatchSlots();
+  try {
+    const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots, usageProviders: [] } });
+    b.tap(lc);
+    const { provider, model } = req().config;
+    const id = b.runner.create({ provider, model, cwd: b.home });
+    await until(() => b.count('agent.created', id) === 1);
+    await slots.reserve(provider, 'worker', {}, id);
+    assert.equal(slots.state(provider, 'worker', false).blocked, 'canary-in-flight');
+
+    assert.deepEqual(b.runner.unwedge(id), { action: 'failed', status: 'lost' });
+    await until(() => slots.state(provider, 'worker', false).blocked === 'canary-failed');
+    assert.equal(slots.state(provider, 'worker', true).count, 0);
+    assert.equal(b.count('agent.turn_ended', id), 0);
+  } finally { await b.close(); }
 });

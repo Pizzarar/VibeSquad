@@ -574,7 +574,7 @@ export function markQuotaTurn(t, msg) {
  * session-new errors in that window while its log status is still unknown), and an error/exit there is a failed turn.
  */
 export function reduceTurn(t, e) {
-  const inTurn = t.status === "running" || t.status === "initializing" || !!t.awaiting;
+  const inTurn = t.status === "running" || !!t.awaiting;
   // A fresh prompt opens a new awaited turn. `errored` stays (the shown status keeps "error" until that turn runs); only
   // `errSinceInput` (idea-868: did THIS prompt's wait see an error) starts over.
   if (e.type === "input") { if (!inTurn) t.errSinceInput = false; t.awaiting = true; return null; }
@@ -586,7 +586,7 @@ export function reduceTurn(t, e) {
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
     if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.quotaFault = undefined; }
-    return null;
+    return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
     // idea-868: the runner parked an idle process whose next prompt still waits in its family queue (to free a live slot).
@@ -1112,6 +1112,8 @@ export class RunnerBackend {
       timing.parts[name] = now - timing.last;
       timing.last = now;
     };
+    let settleDispatch;
+    let dispatchToken;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
       // before("agent.create"): the plugin's prompt layering + spawn guard, in-process so every spawn path (UI, MCP, vs CLI) gets it.
@@ -1133,23 +1135,18 @@ export class RunnerBackend {
           prompt: initialPrompt || prompt || undefined,
           ...(Object.keys(labels).length ? { labels: { ...labels } } : {}),
         };
-        let hookFailed = false;
         let out;
         try {
-          out = await host.before("agent.create", { request }).catch((err) => {
-            if (err?.spawnRefused) throw err;
-            hookFailed = true;
-            console.warn(`[vibesquad] runner spawn hook failed: ${err}`);
-            return undefined;
-          });
+          out = await host.before("agent.create", { request, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } });
         } finally { mark("hk"); }
         const next = out ?? request;
         config = next.config ?? config;
         env = next.env ?? env;
         labels = next.labels ?? labels;
         // Tell agent.created (another process: the VS server) that this spawn already had its profile enforced here.
-        if (!hookFailed) labels = { ...labels, "vs.spawn-configured": "1" };
+        labels = { ...labels, "vs.spawn-configured": "1" };
       }
+      if (dispatchToken) labels = { ...labels, "vs.dispatch-lease": dispatchToken };
       const meta = { title: config.title, labels: {} };
       if (config.thinkingOptionId) meta.thinkingOptionId = String(config.thinkingOptionId);
       if (config.featureValues && typeof config.featureValues === "object") meta.featureValues = config.featureValues;
@@ -1189,12 +1186,18 @@ export class RunnerBackend {
           meta,
         }, as)).id;
       } finally { mark("post"); }
+      if (settleDispatch) {
+        const settle = settleDispatch;
+        settleDispatch = undefined;
+        await settle(id).catch(err => console.warn(`dispatch bind: ${err}`));
+      }
       let agent;
       try { agent = (await this.fetchAgent(id)).agent; } finally { mark("get"); }
       try { await this.refreshLaneWhosHere(agent.labels?.lane); } finally { mark("whos"); }
       Object.defineProperty(agent, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
       return agent;
     } catch (err) {
+      if (settleDispatch) await settleDispatch().catch(e => console.warn(`dispatch release: ${e}`));
       try {
         if (err && (typeof err === "object" || typeof err === "function")) {
           Object.defineProperty(err, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
@@ -1581,6 +1584,8 @@ export class RunnerBackend {
    *   { kind: 'timeline', agentId, seq, type }        a timeline entry was appended
    *   { kind: 'created' | 'turn_started', agentId, agent }
    *   { kind: 'turn_ended', agentId, agent, turnId, outcome }   outcome: { kind: 'completed' | 'cancelled' } | { kind: 'failed', error: { message } }
+   *   { kind: 'abandoned', agentId, agent }   an unwedge closed a stuck resume
+   *   { kind: 'closed', agentId, agent }   the agent exited cleanly outside a turn
    *   { kind: 'upstream_exit', agentId, agent, error, ts }   the agent exited on an upstream model-API failure (idea-442/504)
    *     (+ quota: true: its turn ended on agy's quota notice instead, the agent is parked, not exited; idea-1077)
    * Returns the unsubscribe.
@@ -1963,6 +1968,7 @@ export class RunnerBackend {
     if (e.type === "archive") {
       this.live.archived.add(id);
       if (t0 && !(t0.status === "running" || t0.status === "initializing" || t0.awaiting)) this.live.turn.delete(id); // an open turn is kept until its exit closes it
+      this.emitEvent({ kind: "archived", agentId: id });
       this.emitEvent({ kind: "remove", agentId: id });
       return;
     }
@@ -2042,6 +2048,8 @@ export class RunnerBackend {
       if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
       if (!emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
+      } else if (!emittedUpstream && !lifecycle) {
+        this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || (e.code ?? 0) !== 0) });
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);

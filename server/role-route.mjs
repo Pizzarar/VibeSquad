@@ -1,3 +1,4 @@
+import { rankSpill } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
 // one ladder: role default tier x stakes -> tier -> provider rung (server/stakes-ladder.mjs DEFAULT_TIER_LADDER).
 // Pure: no file reads, no globals written. The caller passes the ladders (loadTierLadder()/loadStakesLadder() for the
@@ -9,7 +10,7 @@ import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinator
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, poolOfRun, automaticRung, registryRow } from "./provider-registry.mjs";
+import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, poolOfRun, automaticRung, registryRow, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -233,7 +234,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**
  * @param {object}  input
@@ -258,7 +259,7 @@ const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legac
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, ladder, stakesLadder, directClaude = false, skipHostedPool } = {}, opts = {}) {
+export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, ladder, stakesLadder, directClaude = false, skipHostedPool } = {}, opts = {}) {
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
   const exModel = nonEmpty(ex.model);
@@ -287,14 +288,19 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
       : name,
   ) ?? [];
   const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name }).filter((h) => h?.provider);
+  const exclusions = {};
   const order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
-    if (!p || disabled.has(p) || order.includes(p)) continue;
+    if (!p || order.includes(p)) continue;
+    if (disabled.has(p)) { exclusions[p] = "disabled"; continue; }
     if (legacy) {
       // The requested legacy profile is a pin. Only its fallback hops are automatic.
       const row = registryRow(hops.find(h => routeProviderFamily(h.provider) === p)?.model);
       if (p !== routeProviderFamily(hops[0]?.provider) && row && row.status !== "active") continue;
-    } else if (!automaticRung(p, tier, found?.key, rungs[p]?.[tier]?.model)) continue;
+    } else if (!automaticRung(p, tier, found?.key, rungs[p]?.[tier]?.model)) {
+      exclusions[p] = "inactive-or-role-tier";
+      continue;
+    }
     order.push(p);
   }
   // A2 (idea-986): stakes that force a tier with its own walk order (mechanical -> cheap)
@@ -304,16 +310,17 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     const rank = (p) => (tierChain.includes(p) ? tierChain.indexOf(p) : tierChain.length);
     order.sort((a, b) => rank(a) - rank(b));
   }
-  // R10 (@per): worker roles try Claude on agy (its own pool) just before direct claude, on the tiers it has a rung for
-  // (top/mid; no Haiku on agy, so cheap stays direct). Leads and Buddies stay direct claude. Role names only: legacy
-  // names replay today's routing. The pool (>= AGY_CLAUDE_FAILOVER_THRESHOLD) or `vs cap add agy-claude` caps it.
-  const ci = order.indexOf(AGY_POOL.direct);
-  if (!legacy && !disabled.has(AGY_CLAUDE_FAMILY) && !directClaude && skipHostedPool !== AGY_CLAUDE_FAMILY && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && automaticRung(AGY_CLAUDE_FAMILY, tier, found?.key, rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model)) {
-    order.splice(ci, 0, AGY_CLAUDE_FAMILY);
+  // Hosted pools with an eligible rung precede their direct route.
+  if (!legacy && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key)) {
+    for (const [id, pool] of HOSTED_POOLS) {
+      const index = order.indexOf(pool.direct);
+      if (index < 0 || order.includes(id) || id === skipHostedPool) continue;
+      if (disabled.has(id)) { exclusions[id] = "disabled"; continue; }
+      if (automaticRung(id, tier, found?.key, rungs[id]?.[tier]?.model)) order.splice(index, 0, id);
+    }
   }
 
-  // Provider: explicit > (model's own family, when only a model is given) > walk skipping hard+soft capped
-  // (soft line only applies to non-interruptible work; if every family is past soft, fall back to first under hard).
+  // Pins are resolved separately so the caller can enforce review pin policy.
   const capped = cappedSet(caps);
   const interruptible = isInterruptibleWork({ stakes: s, kind, role: found?.key ?? role });
   const softMap = interruptible ? new Map() : softCapMap(softCaps);
@@ -336,22 +343,29 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
       if (!order.length) reasons.push("provider-disabled");
     } else if (capped.has(provider)) reasons.push("explicit-capped");
   }
+  const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
+    && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
+  let spill;
   if (!provider || disabledOverride) {
-    // C fu1 L4: while the soft line is in play (a family on the walk is past soft, under hard), a family with a known
-    // reading under soft ranks before one with no fresh quota row (`unknown`: limits-read drops stale rows). No family
-    // past soft = walk order, exactly as before C.
-    const free = order.filter((p) => !capped.has(p) && !softMap.has(p));
-    const softInPlay = order.some((p) => !capped.has(p) && softMap.has(p));
-    const underSoft = softInPlay ? (free.find((p) => !unknownSet.has(p)) ?? free[0]) : free[0];
-    if (underSoft) {
-      provider = underSoft;
+    const candidates = order.map(pool => ({
+      pool,
+      model: legacy ? hops.find(h => routeProviderFamily(h.provider) === pool)?.model : rungs[pool]?.[tierForPool(pool)]?.model,
+      quota: { ...quota?.[pool], softOverQuota: softMap.has(pool) },
+      exclude: capped.has(pool) && (quota?.[pool]?.reason || "hard-capped"),
+    }));
+    // The flags-only API has no numeric margins. Preserve its known/unknown
+    // partition and chain ties without assigning a synthetic usage percentage.
+    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, slots, modality, exclusions, unknownSet });
+    spill = decision;
+    if (pick) {
+      provider = pick.pool;
       walked = true;
       if (provider !== order[0]) {
         reasons.push("failover");
         const head = order.slice(0, order.indexOf(provider));
-        const softHit = head.find((p) => !capped.has(p) && softMap.has(p));
-        const unknownHit = head.filter((p) => !capped.has(p) && !softMap.has(p) && unknownSet.has(p));
-        if (softHit || (softInPlay && unknownHit.length)) {
+        const softHit = head.find(p => !capped.has(p) && softMap.has(p));
+        const unknownHit = head.filter(p => !capped.has(p) && unknownSet.has(p));
+        if (softHit || (softMap.size && unknownHit.length)) {
           softFailover = true;
           const rawMsg = softHit ? softMap.get(softHit) : "";
           const baseMsg = softHit
@@ -361,26 +375,16 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
         }
       }
     } else {
-      // Every family is past soft (or hard): keep today's behavior — use the first one under the hard line.
-      provider = order.find((p) => !capped.has(p));
-      if (!provider) {
-        // R10 fu2: agy-claude trips at 85% (and is first in the walk), so when every family is capped it is the likeliest to be
-        // dead; direct claude (95% / its own cap) is the likelier survivor, so keep that instead of agy-claude.
-        provider = order[0] === AGY_CLAUDE_FAMILY && order.includes(AGY_POOL.direct) ? AGY_POOL.direct : order[0];
-        if (order.length) reasons.push("all-capped");
-      } else {
-        walked = true;
-        if (provider !== order[0]) reasons.push("failover");
-      }
+      // The pure resolver retains a diagnostic route. Dispatchers refuse it.
+      const direct = ROUTE_POOLS[order[0]]?.direct;
+      provider = direct && order.includes(direct) ? direct : order[0];
+      if (order.length) reasons.push("all-capped");
     }
   }
   if (legacy) reasons.push("legacy-name");
   if (!disabledOverride && (exProvider || exModel || exEffort || exMode)) reasons.push("explicit");
 
-  if (!legacy && !forced && provider === AGY_POOL.direct && tier === "top"
-      && coordinator && !isOpusCoordinatorLane(lane)) {
-    tier = "mid";
-  }
+  tier = tierForPool(provider);
 
   let model;
   let effort;
@@ -411,6 +415,11 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     modeId = exMode ?? modeId ?? undefined;
   }
 
+  if (!disabledOverride && (exProvider || exModel) && modality
+    && !supportsRequestModality(resolveRegisteredModel(provider, model, effort).row, modality)) {
+    reasons.push("modality");
+  }
+
   const listed = REASON_ORDER.filter((r) => reasons.includes(r));
   return {
     provider,
@@ -421,7 +430,8 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     ...(disabledOverride ? { disabledOverride } : {}),
     reason: listed[0] ?? "default",
     reasons: listed.length ? listed : ["default"],
-    capped: Boolean(provider) && capped.has(provider),
+    ...(spill ? { spill } : {}),
+    capped: Boolean(provider) && (capped.has(provider) || reasons.includes("all-capped")),
     softFailover,
     softReason,
     interruptible,

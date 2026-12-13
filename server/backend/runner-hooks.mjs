@@ -1,3 +1,6 @@
+import { createDispatchSlots } from "../dispatch-slots.mjs";
+import { join } from "node:path";
+import { homedir } from "node:os";
 // Hosts the Paseo plugin's hook closure (server/hooks/agent-duties.ts) for runner agents (docs/lanes/runner-pilot/B11-hook-inventory.md).
 // The plugin is written against a tiny duck-typed server (`before` / `on`) and a `paseo` facade; this module provides both,
 // backed by a RunnerBackend, so prompt layering, labelling, digests, wakeups and lead handoff run the SAME code for rn-* agents.
@@ -140,6 +143,7 @@ export async function createRunnerHookHost(backend, { startWatcher = false, deps
     // Watch sets (server/watch-sets.mjs) run only in the watcher host (one per machine) and read the runner's lifecycle stream.
     ...(startWatcher ? { subscribeRunnerEvents: (fn) => backend.subscribeEvents(fn) } : {}),
     startWatcher,
+    dispatchSlots: createDispatchSlots({ file: join(process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), "dispatch-slots.json") }),
     ...deps,
   })(server);
   dispose.setPaseo(paseo);

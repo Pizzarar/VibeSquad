@@ -439,3 +439,24 @@ test("r3: a { roles, ladder } PUT with a bad ladder is a 400 and writes neither 
     t.done();
   }
 });
+
+
+test("saving the filtered role editor preserves disabled providers and their modes", () => {
+  const t = setup();
+  try {
+    const original = loadRoles(t.profiles).roles.implement;
+    const disabled = original.providers[0];
+    const storedMode = { modeId: "saved-mode", effort: "high" };
+    saveRoles({ implement: { ...original, modes: { ...original.modes, [disabled]: storedMode } } }, t.profiles);
+    const file = JSON.parse(readFileSync(t.profiles, "utf8"));
+    writeFileSync(t.profiles, JSON.stringify({ ...file, providers: { disabled: [disabled] } }));
+    const filtered = getRolesState({ profilesPath: t.profiles, ladderPath: t.ladder, usage: [] }).roles.implement;
+    assert.ok(!filtered.providers.includes(disabled));
+    const edited = { ...filtered, prompt: "Updated prompt", modes: Object.fromEntries(filtered.providers.map(p => [p, { modeId: "auto" }])) };
+    saveRoles({ implement: edited }, t.profiles);
+    const saved = loadRoles(t.profiles).roles.implement;
+    assert.deepEqual(saved.providers, original.providers);
+    assert.deepEqual(saved.modes[disabled], storedMode);
+    assert.equal(saved.prompt, edited.prompt);
+  } finally { t.done(); }
+});

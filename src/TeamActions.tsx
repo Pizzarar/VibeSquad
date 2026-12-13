@@ -109,7 +109,7 @@ function roleBadges(roleKey: string, roleDef: { name: string; tier: string; prov
   // C fu1 L2: soft-capped + no-row families from the same roles GET as `capped`, so the badge matches the server route.
   const l = roleLandingPick(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane);
   if (l.refused && !l.provider) return { badges: [["via", l.via], ["stakes", stakes]], note: "No enabled provider is available for this role." };
-  return { badges: [["provider/model", `${providerName(l.provider)}/${l.model}`], ["via", l.via], ["stakes", stakes]], note: l.allCapped ? allCappedNote(l.provider) : "", viaTitle: l.detail };
+  return { badges: [["provider/model", `${providerName(l.provider)}/${l.model}`], ["via", l.via], ["stakes", stakes]], note: l.allCapped ? allCappedNote() : "", viaTitle: l.detail };
 }
 
 /** Optional model override, grouped by the role's providers: "From ladder (stakes)" | "<provider> · ladder model" | "<provider> · <model>". */
@@ -135,9 +135,9 @@ function ModelOverrideSelect({ role, ladder, value, onChange }: { role: { name: 
 
 export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; onClose: () => void; onCreated: (id: string) => void }) {
   const { agents, workspaces } = usePaseo();
-  const { profiles, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown } = useProfiles();
+  const { profiles, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown, margins } = useProfiles();
   const capped = cappedState ?? [];
-  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown };
+  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins };
   useEffect(() => void fetchRoles(), []); // R2: fresh caps each time the modal opens
   const roles = rolesState ?? DEMO_ROLES;
   const ladder = ladderState ?? DEMO_LADDER;
@@ -698,9 +698,9 @@ export function AddBuddyModal({
   onOpenExisting?: (id: string) => void;
 }) {
   const { agents, workspaces } = usePaseo();
-  const { profiles, providers, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown } = useProfiles();
+  const { profiles, providers, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown, margins } = useProfiles();
   const capped = cappedState ?? [];
-  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown };
+  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins };
   useEffect(() => void fetchRoles(), []);
   const roles = rolesState ?? DEMO_ROLES;
   const ladder = ladderState ?? DEMO_LADDER;

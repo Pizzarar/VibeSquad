@@ -157,7 +157,7 @@ export const PROTECTED_META_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pro
 // skips its model/mode backstop). Its only writers are the spawn hook path (createAgent) and admin label writes (no caller).
 // idea-1798: vs.claude-cross (review-writer.mjs CLAUDE_CROSS_LABEL) likewise: the hook's record that a Claude reviewer was
 // allowed on Claude-written work; agent.created queues the Gemini spot-check from it.
-export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross'];
+export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -166,7 +166,7 @@ export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pr
  * idea-1214: vs.spawn-configured ("before() already enforced the profile") is the same kind: a forged one would make
  * enforceProfileAfterSpawn (server/hooks/agent-duties.ts) skip its role re-route and model/mode backstop.
  */
-export const HOOK_ONLY_SPAWN_LABELS = ['vs.route', 'vs.spawn-configured', 'vs.claude-cross'];
+export const HOOK_ONLY_SPAWN_LABELS = ['vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 const isHandoffKey = (k) => k.startsWith('vs.handoff') || k.startsWith('handoff-');
 const isProtectedLabel = (k) => PROTECTED_LABEL_KEYS.includes(k) || isHandoffKey(k);
 // Labels an agent spawn may never pass: ownership, ordinal, digest and handoff markers are stamped by the runner / the VS server.
@@ -1976,7 +1976,7 @@ export class Runner {
     if (retry && this.resume(id)) { this._pump(); return { action: 'retried' }; }
     const message = `resume did not finish starting${reason ? `: ${reason}` : ''}`;
     this.store.append(id, 'error', { message });
-    this.store.append(id, 'status', { status: 'lost', resume: true, reason: message });
+    this.store.append(id, 'status', { status: 'lost', resume: true, abandoned: true, reason: message });
     this._pump();
     return { action: 'failed', status: this.status(id)?.status ?? null };
   }

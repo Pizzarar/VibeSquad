@@ -57,7 +57,7 @@ function harness(overrides = {}) {
     before: (name, fn) => (before.set(name, fn), () => before.delete(name)),
     on: (name, fn) => (on.set(name, fn), () => on.delete(name)),
   };
-  const stop = createPlugin({ startWatcher: false, setLabels: async () => {}, archiveAgent: async () => {}, ...overrides })(server);
+  const stop = createPlugin({ startWatcher: false, usageProviders: [{ id: "claude", usedPct: 10 }], setLabels: async () => {}, archiveAgent: async () => {}, ...overrides })(server);
   const spawn = async (config = {}, extra = {}) => {
     const req = { config: { cwd: CWD, ...config }, ...extra };
     return (await before.get("agent.create")({ request: req })) ?? req;

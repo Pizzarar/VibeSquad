@@ -52,6 +52,10 @@ function deepFreeze(o) {
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
  *   training, zdr  optional booleans from the provider catalog when published. Training or non-ZDR rows must be off.
+ *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
+ *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
+ *   spillLast  use this model only after other qualified models when spilling.
+ *   modalities  allowed input types when the model has a restricted route.
  *   source     one-line evidence / origin note.
  * Optional: preferredFor (roles or tiers where this wildcard fit takes precedence over other generalists),
  * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (the replacement row id or key),
@@ -63,6 +67,9 @@ export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool
 export const MODEL_STATUSES = Object.freeze(["active", "trial", "off", "watch"]);
 
 const watchRows = (src, ...groups) => groups.flatMap(([family, ...ids]) => ids.map((id) => ({ id, family, status: "watch", pool: null, priceRef: null, retireDate: null, bestRoles: [], listed: true, source: src }))); // listed: already on the live list when seeded, so never a new-on-sub card
+// MODEL_RESEARCH_1213B §2, standard plan USD. UTC day 0 is Sunday.
+const weekdayPeak = [[1, 4], [6, 10]].map(([startUtcHour, endUtcHour]) =>
+  ({ days: [1, 2, 3, 4, 5], startUtcHour, endUtcHour, multiplier: 2 }));
 const GO_RESEARCH = "MODEL_RESEARCH_1213B: Go v1/models";
 const goRow = (model, family, status, details) => ({
   id: OPENCODE_GO_PREFIX + model, family, status, pool: OPENCODE_GO_POOL, priceRef: "plan",
@@ -285,7 +292,7 @@ const providerEntries = {
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
     routePrefixes: ["claude-"],
     models: [
-      { id: "claude-opus-5-5", key: "CLAUDE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
+      { id: "claude-opus-5-5", spillLast: true, key: "CLAUDE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
       { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, storedReplacement: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
@@ -418,7 +425,7 @@ const providerEntries = {
       { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", preferredFor: ["lead", "brainstorm", "review", "art-director"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null, bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
       { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap", "pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
-      { id: "claude-opus-5-5-high", key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
+      { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
       { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
       { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", storedReplacement: "GEMINI_TOP_MODEL", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
       { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
@@ -473,42 +480,43 @@ const providerEntries = {
       { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: [], source: "R7 2026-11-25 cheap rung; direct API off (owner)" },
       { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
       // OpenCode Go subscription (opencode-go pool, live `opencode models | grep opencode-go/` 12-12): Flash for cheap text, Pro by pin only.
-      { id: "opencode-go/deepseek-v4-pro", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
-      { id: "opencode-go/deepseek-v4.1-flash", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
+      { id: "opencode-go/deepseek-v4-pro", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
+      { id: "opencode-go/deepseek-v4.1-flash", goMonthlyCap: 100, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
       // B6: hosted (mid) Qwen and Llama, unverified live, no spend until the plan's Open item is answered: off. Local Ollama: Qwen trial, Llama off.
       { id: "qwen/qwen3-coder-plus", key: "QWEN_MID_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "qwen3-coder-plus", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-qwen pool; no live spend yet" },
       { id: "ollama/qwen3-coder:30b", key: "QWEN_LOCAL_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "ollama/qwen3-coder:30b", status: "trial", retireDate: null, bestRoles: [], source: "local Ollama, 30 tok/s all-GPU (rn-f48c3f78d47e); trial per plan" },
       { id: "meta-llama/llama-4-maverick", key: "LLAMA_MID_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "llama-4-maverick", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-llama pool; no live spend yet" },
       { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: [], source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off" },
-      { id: "opencode-go/gemini-4-argon", family: "gemini", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", listed: true, bestRoles: [], source: "MODEL_RESEARCH_1213: upstream Gemini API routes Argon to Carbon from 2026-12-15" },
-      goRow("kimi-k3.1-pro", "kimi", "trial", GO_PRIVATE),
-      goRow("glm-5.3", "glm", "trial", GO_PRIVATE),
-      goRow("glm-5.3-flash", "glm", "trial", GO_PRIVATE),
-      goRow("minimax-m3", "minimax", "trial", GO_PRIVATE),
-      goRow("kimi-k3", "kimi", "off", { replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
-      goRow("qwen3.8-max", "qwen", "off"),
-      goRow("grok-4.7", "grok", "off", { zdr: false }),
+      { id: "opencode-go/gemini-4-argon", goMonthlyCap: 15, family: "gemini", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", listed: true, bestRoles: [], source: "MODEL_RESEARCH_1213: upstream Gemini API routes Argon to Carbon from 2026-12-15" },
+      goRow("kimi-k3.1-pro", "kimi", "trial", { goMonthlyCap: 60, ...GO_PRIVATE }),
+      goRow("glm-5.3", "glm", "trial", { goMonthlyCap: 200, ...GO_PRIVATE }),
+      goRow("glm-5.3-flash", "glm", "trial", { goMonthlyCap: 60, ...GO_PRIVATE }),
+      goRow("minimax-m3", "minimax", "trial", { goMonthlyCap: 60, ...GO_PRIVATE }),
+      goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
+      goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
+      goRow("grok-4.7", "grok", "off", { goMonthlyCap: 15, zdr: false }),
       goRow("muse-spark-1.2-contributor", "muse", "off", GO_CONTRIBUTOR),
       goRow("muse-spark-1.3-contributor", "muse", "off", GO_CONTRIBUTOR),
       goRow("beam-contributor", "unknown", "off", GO_CONTRIBUTOR),
       goRow("iceman-contributor-free", "unknown", "off", GO_CONTRIBUTOR),
-      goRow("qwen4-max", "qwen", "watch", { zdr: true }),
-      goRow("qwen3.8-flash", "qwen", "watch", { zdr: true }),
-      goRow("minimax-m4", "minimax", "watch", { zdr: true }),
-      goRow("minimax-m3.1-flash", "minimax", "watch", { zdr: true }),
-      goRow("step-5", "stepfun", "watch", GO_PRIVATE),
-      goRow("hy4", "hunyuan", "watch", { zdr: true }),
-      goRow("hy4-flash", "hunyuan", "watch", { zdr: true }),
-      goRow("longcat-2.5", "longcat", "watch", { zdr: true }),
-      goRow("mimo-v2.6-flash", "mimo", "watch", { zdr: true }),
-      goRow("mimo-v2.6-pro", "mimo", "watch", { zdr: true }),
+      goRow("qwen4-max", "qwen", "watch", { goMonthlyCap: 15, zdr: true }),
+      goRow("qwen3.8-flash", "qwen", "watch", { goMonthlyCap: 30, zdr: true }),
+      goRow("minimax-m4", "minimax", "watch", { goMonthlyCap: 15, zdr: true }),
+      goRow("minimax-m3.1-flash", "minimax", "watch", { goMonthlyCap: 20, zdr: true }),
+      goRow("step-5", "stepfun", "watch", { goMonthlyCap: 60, ...GO_PRIVATE }),
+      goRow("hy4", "hunyuan", "watch", { goMonthlyCap: 60, zdr: true }),
+      goRow("hy4-flash", "hunyuan", "watch", { goMonthlyCap: 100, zdr: true }),
+      goRow("longcat-2.5", "longcat", "watch", { goMonthlyCap: 60, zdr: true }),
+      goRow("mimo-v2.6-flash", "mimo", "watch", { goMonthlyCap: 60, zdr: true }),
+      goRow("mimo-v2.6-pro", "mimo", "watch", { goMonthlyCap: 15, zdr: true }),
       ...watchRows(DRIFT_SEED,
         ["claude", "opencode-go/claude-haiku-5-5"],
         ["codex", "opencode-go/gpt-5.6-luna", "opencode-go/gpt-6-luna"],
-        ["glm", "opencode-go/glm-5.4"],
+        ["glm", "opencode-go/glm-5.4"]).map(row => ({ ...row, goMonthlyCap: 15 })),
+      ...watchRows(DRIFT_SEED, ["qwen", "opencode-go/qwen3.7-plus"]).map(row => ({ ...row, goMonthlyCap: 60 })),
+      ...watchRows(DRIFT_SEED,
         ["hunyuan", "opencode/hy4-flash-free"],
         ["mimo", "opencode/mimo-v2.6-flash-free"],
-        ["qwen", "opencode-go/qwen3.7-plus"],
         ["deepseek", "opencode/deepseek-v4.1-flash-free"],
         ["muse", "opencode-go/muse-ember-1.1-free", "opencode/muse-ember-1.1-free"],
         ["nemotron", "opencode/nemotron-3.5-lightning-free", "opencode/nemotron-3.5-super-vl-free"],
@@ -631,6 +639,35 @@ const rowsById = new Map(registry.flatMap(row => [row.id, routeId(row)].map(id =
 export function registryRow(model) {
   const id = String(model ?? "").trim().toLowerCase();
   return rowsById.get(id) ?? rowsById.get(id.replace(/\[[a-z]+\]$/, "")) ?? rowsById.get(id.replace(/-(?:low|medium|high|xhigh)$/, ""));
+}
+
+// Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
+// ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
+// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
+// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
+// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
+export function resolveModelRequest(want, available = [], effort = '') {
+  const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
+  if (ids.includes(want)) return want;
+  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+  return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
+}
+
+/** Resolve before launch using the runner's registered catalog and keep the selected row with the id. */
+export function resolveRegisteredModel(provider, model, effort) {
+  const request = String(model ?? "").trim();
+  const route = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[route]?.runner ?? route;
+  const catalog = registry.filter(row => row.provider === runner);
+  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
+  const resolved = id || request;
+  const row = registryRow(resolved);
+  return { model: resolved, row: row?.provider === runner ? row : undefined };
+}
+
+export function supportsRequestModality(row, modality) {
+  return !modality || (row ? (!row.modalities || row.modalities.includes(modality)) : modality === "text");
 }
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
@@ -928,8 +965,12 @@ export function crossLineProviderOf(family) {
  */
 export function poolOfRun(provider, model) {
   const runner = String(provider ?? "").trim().toLowerCase();
-  // opencode-go: the model prefix decides, before lineage (a Go-served Qwen id is still the Go pool, not opencode-qwen).
-  if (runner) for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.modelPrefix && pool.runner === runner && String(model ?? "").trim().toLowerCase().startsWith(pool.modelPrefix)) return id;
+  // A bare pool prefix can expand to a model on that pool in the ACP catalog.
+  const id = String(model ?? "").trim().toLowerCase();
+  for (const [poolId, pool] of Object.entries(ROUTE_POOLS)) {
+    const prefix = pool.modelPrefix;
+    if (prefix && pool.runner === runner && (id === prefix.replace(/\/$/, "") || id.startsWith(prefix))) return poolId;
+  }
   const lin = runner ? lineageOfModel(model) : "";
   if (!lin) return "";
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.lineageStrict && pool.runner === runner && pool.family === lin) return id;
@@ -1362,7 +1403,13 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
       seen.add(key);
     }
     if (!MODEL_STATUSES.includes(r.status)) bad.push(`${at}: status ${JSON.stringify(r.status)} not one of ${MODEL_STATUSES.join("|")}`);
-    for (const field of ["training", "zdr"]) {
+    if (Object.hasOwn(r, "goMonthlyCap") && !(Number.isFinite(r.goMonthlyCap) && r.goMonthlyCap > 0)) bad.push(at + ": invalid goMonthlyCap");
+    if (Object.hasOwn(r, "peakBands") && (!Array.isArray(r.peakBands) || !r.peakBands.length || r.peakBands.some(b =>
+      !Array.isArray(b?.days) || !b.days.length || b.days.some(d => !Number.isInteger(d) || d < 0 || d > 6)
+      || !Number.isInteger(b.startUtcHour) || !Number.isInteger(b.endUtcHour)
+      || b.startUtcHour < 0 || b.endUtcHour > 24 || b.startUtcHour >= b.endUtcHour
+      || !Number.isFinite(b.multiplier) || b.multiplier <= 0))) bad.push(at + ": invalid peakBands");
+    for (const field of ["training", "zdr", "spillLast"]) {
       if (Object.hasOwn(r, field) && typeof r[field] !== "boolean") bad.push(`${at}: ${field} must be boolean`);
     }
     if ((r.training === true || r.zdr === false) && r.status !== "off") {

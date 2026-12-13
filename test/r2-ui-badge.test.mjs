@@ -51,7 +51,7 @@ test("landingPick: all capped stays on the first provider (or the override's) an
   assert.match(l.via, /^all capped \(Claude capped, Gemini capped\)$/);
   const o = landingPick(role, ladder, "normal", { capped: ["claude", "antigravity-cli"], override: { provider: "antigravity-cli", model: "g-top" } });
   assert.deepEqual([o.provider, o.model, o.allCapped], ["antigravity-cli", "g-top", true]);
-  assert.match(allCappedNote(l.provider), /^All providers capped: will start on Claude and wait or fail over\.$/);
+  assert.equal(allCappedNote(), "All eligible providers are capped. Try again when quota is available.");
 });
 
 test("every SPAWN_REASONS member has a plain-words gloss, and `rung` reads as ladder (never rung in the UI)", () => {
@@ -117,6 +117,11 @@ test("seam: landingPick lands on the same provider (and model) as the hook's rol
           if (!srv) continue;
           const ui = landingPick(roleRow, DEFAULT_TIER_LADDER, stakes, { capped, override, roleKey: key });
           const at = `${roleRow.name} ${stakes} caps=[${capped}] ov=${override?.provider ?? "-"}`;
+          if (!srv.profile) {
+            assert.ok(srv.refusal || srv.override?.refused || srv.reviewWaits, at);
+            assert.ok(ui.allCapped || ui.refused, at);
+            continue;
+          }
           assert.equal(ui.provider, srv.route.provider, `${at}: provider`);
           assert.equal(ui.model, String(srv.profile.model ?? ""), `${at}: model`);
           assert.equal(Boolean(ui.refused), Boolean(srv.override?.refused), `${at}: refused`);
@@ -173,7 +178,7 @@ test("L1 phone (UX m4b): the reason sits in its own non-shrinking span; provider
 
 test("L1 all-capped (UX m3): New Agent / Add Buddy show the warning note and a warn badge only when every provider is capped", () => {
   const ta = srcText("TeamActions.tsx");
-  assert.match(ta, /note: l\.allCapped \? allCappedNote\(l\.provider\) : ""/, "roleBadges carries the note only when all capped");
+  assert.match(ta, /note: l\.allCapped \? allCappedNote\(\) : ""/, "roleBadges carries the note only when all capped");
   // Both dialogs: New Agent (`landing`) and Add Buddy (`buddyLanding`).
   for (const v of ["landing", "buddyLanding"]) {
     assert.match(ta, new RegExp(`\\{${v}\\?\\.note && \\(\\s*<div className="stat-alert small" data-testid="all-capped-note">\\s*\\{${v}\\.note\\}`), `${v}: note`);
@@ -184,7 +189,7 @@ test("L1 all-capped (UX m3): New Agent / Add Buddy show the warning note and a w
   // The note text itself (what roleBadges shows) is the plain-words all-capped line.
   const l = landingPick(role, ladder, "normal", { capped: ["claude", "antigravity-cli"] });
   assert.equal(l.allCapped, true);
-  assert.equal(allCappedNote(l.provider), "All providers capped: will start on Claude and wait or fail over.");
+  assert.equal(allCappedNote(), "All eligible providers are capped. Try again when quota is available.");
   assert.equal(landingPick(role, ladder, "normal", { capped: ["claude"] }).allCapped, false, "one capped = failover, no warning");
 });
 

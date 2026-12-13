@@ -164,7 +164,8 @@ test("disabling each runner excludes it and its hosted pools even from all-cappe
         for (const caps of [[], pools]) {
           const hit = roleSpawnProfile(role, { profilesPath: path, ladder, prefer: id, stakes, caps });
           if (!hit?.route) continue;
-          assert.notEqual(hit.profile.provider, id);
+          if (hit.refusal) assert.equal(hit.profile, null);
+          else assert.notEqual(hit.profile.provider, id);
           assert.ok(hit.route.walk.every(p => runnerProviderOf(p) !== id), JSON.stringify(hit.route));
           if (id === "claude") assert.ok(!hit.route.walk.includes("agy-claude"));
         }
@@ -221,7 +222,8 @@ for (const provider of ["codex", "acme"]) {
     assert.equal(hit.route.capped, true);
     const walk = roleSpawnProfile("implement", { profilesPath: opts.profilesPath, caps: pools });
     assert.equal(hit.route.provider, walk.route.provider);
-    assert.notEqual(hit.profile.provider, provider);
+    assert.equal(hit.profile, null);
+    assert.equal(hit.refusal.code, "NO_ELIGIBLE_POOL");
   });
 
   test(`disabled ${provider} refuses when all runners are disabled`, () => {
@@ -261,7 +263,8 @@ test("runner disables also exclude explicit hosted pools and model-only pins", (
   for (const override of [{ provider: "agy-claude" }, { model: "gpt-6.2-sol" }]) {
     const hit = roleSpawnProfile("implement", { ...opts, override, caps: pools });
     assert.equal(hit.override.hopped, true);
-    assert.ok(!["antigravity-cli", "codex"].includes(hit.profile.provider));
+    assert.ok(!["antigravity-cli", "codex"].includes(runnerProviderOf(hit.route.provider)));
+    assert.equal(hit.profile, null);
   }
 });
 
@@ -271,7 +274,8 @@ test("disabling just a hosted pool drops the matching runner and model pin", () 
   const hit = roleSpawnProfile("implement", { ...opts, override, caps: pools });
   assert.equal(hit.override.hopped, true);
   assert.notEqual(hit.route.provider, "agy-claude");
-  assert.notEqual(hit.profile.model, override.model);
+  assert.equal(hit.profile, null);
+  assert.equal(hit.refusal.code, "NO_ELIGIBLE_POOL");
 });
 
 test("registry line policy governs review stakes even for prefixed ids", async () => {

@@ -1,3 +1,4 @@
+import { poolIds, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
 //
@@ -13,9 +14,9 @@
 //   read-only and the server refuses legacy writes that would change a role (roles-api.mjs legacyProfilesConflict).
 import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
-import { disabledFamilies, QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
+import { disabledFamilies, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, PROVIDER_IDS, DEFAULT_TIER_LADDER, registryRow, automaticRung, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
+import { ROUTE_POOLS, registryRow, automaticRung, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -53,7 +54,7 @@ export {
 export const ROUTE_STAMP_LABELS = Object.freeze(["provider", "model", "tier", "stakes"]);
 
 const LEGACY_CROSS_FAMILY = ROUTE_POOLS[AGY_CLAUDE_FAMILY].family;
-const ROUTE_FAMILIES = Object.keys(DEFAULT_TIER_LADDER);
+
 
 /**
  * R10: the runner provider for a routing family. agy-claude is a quota family, not a runner: it runs on antigravity-cli
@@ -105,64 +106,28 @@ export function lifecycleRoleOf(key) {
   return key === "lead" ? "lead" : key === "brainstorm" ? "brainstorm" : "worker";
 }
 
-/**
- * Families over quota or capped, judged exactly like today's failover (isProviderOverQuota on the hook's usage list,
- * which already carries capped-providers.json as `exhausted` entries). `extra` adds families to check.
- * @param {any[]} usageList
- * @param {string[]} [extra]
- * @param {{threshold?: number, ignoreDiskCaps?: boolean}} [opts]
- * @returns {string[]}
- */
-export function cappedFamilies(usageList, extra = [], opts = {}) {
-  // qwen-llama-pool-caps: every route pool's own cap too (opencode-qwen / opencode-llama), so a pin or cross-line route
-  // onto a capped pool sees it. Soft / unknown lists only need automatic pools.
-  const fams = new Set([...PROVIDER_IDS, ...Object.keys(ROUTE_POOLS)]);
-  for (const e of extra) {
-    const f = routeProviderFamily(e);
-    if (f) fams.add(f);
+// One snapshot feeds the hook, handoffs and the Roles API. Manual pools
+// participate in hard caps even when they have no automatic rung.
+export function quotaSnapshot(usageList, extra = [], opts = {}) {
+  const automatic = new Set(poolIds(extra, "automatic"));
+  const caps = [], unknown = [], softCaps = {}, quota = {};
+  const options = { ...opts, disabledProviders: [] };
+  const disabled = disabledRoutes(opts.profilesPath);
+  for (const pool of poolIds(extra)) {
+    const q = poolQuota(pool, usageList, options);
+    quota[pool] = q;
+    if (q.overQuota) caps.push(pool);
+    else if (!disabled.has(pool) && automatic.has(pool) && !isInterruptibleWork(opts)) {
+      if (q.softOverQuota) softCaps[pool] = q.softReason;
+      if (!Number.isFinite(q.usedPct)) unknown.push(pool);
+    }
   }
-  const list = Array.isArray(usageList) ? usageList : [];
-  // The router reads configuration disables separately, even if a disabled pool also has a real quota cap.
-  const quotaOnly = { ...opts, disabledProviders: [] };
-  return [...fams].filter((f) => isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, quotaOnly).overQuota);
+  return { caps, softCaps, unknown, quota };
 }
 
-/**
- * Families past their soft quota line (under hard) for non-interruptible work (@per PLAN_PER_QUOTA_FIT_1126 C).
- * Returns { [family]: softReason } so resolveRoute can name the soft line in its route reason/label.
- * Empty object when the spawn is interruptible (mechanical, docs, audit, spike, Pre-check).
- */
-export function softCappedFamilies(usageList, extra = [], opts = {}) {
-  if (isInterruptibleWork(opts)) return {};
-  const fams = new Set(ROUTE_FAMILIES);
-  for (const e of extra) {
-    const f = routeProviderFamily(e);
-    if (f) fams.add(f);
-  }
-  const list = Array.isArray(usageList) ? usageList : [];
-  const out = {};
-  for (const f of fams) {
-    const q = isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, opts);
-    if (!q.overQuota && q.softOverQuota && q.softReason) out[f] = q.softReason;
-  }
-  return out;
-}
-
-/**
- * Families with no fresh quota row (and no cap) in usageList (@per PLAN_PER_QUOTA_FIT_1126 C fu1 L4). Stale readings are
- * already gone from the live list (limits-read.mjs usageFromLimits, QUOTA_READING_MAX_AGE_MS), so they count here too.
- * resolveRoute ranks these after the known-under-soft families while the soft line is in play. [] for interruptible work.
- */
-export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
-  if (isInterruptibleWork(opts)) return [];
-  const fams = new Set(ROUTE_FAMILIES);
-  for (const e of extra) {
-    const f = routeProviderFamily(e);
-    if (f) fams.add(f);
-  }
-  const list = Array.isArray(usageList) ? usageList : [];
-  return [...fams].filter((f) => !isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, opts).hasRow);
-}
+export const cappedFamilies = (...args) => quotaSnapshot(...args).caps;
+export const softCappedFamilies = (...args) => quotaSnapshot(...args).softCaps;
+export const unknownQuotaFamilies = (...args) => quotaSnapshot(...args).unknown;
 
 export function reviewTierARefusal(name, model) {
   return Object.assign(
@@ -207,9 +172,9 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
+export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -265,7 +230,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   }
   const found = roleNameHit(hint, table);
   const rungs = ladder ?? loadTierLadder();
-  const base = { role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
+  const base = { role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
   const ovModelRaw = String(override?.model ?? "").trim();
   const tierAPin = isReviewRole(found.key) && [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes));
   const tierAWait = (model) => ({
@@ -285,6 +250,9 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && ovModelFam && rungs[ovModelFam]) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
+  if (route?.reason === "modality") {
+    return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, { [route.provider]: "modality" }) };
+  }
   if (route?.reason === "provider-disabled") {
     return {
       profile: null, route, reason: route.reason, explicitCapped: false,
@@ -295,7 +263,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   // cross-line verdict. Never return a disabled route as the all-capped pick.
   if (!route?.provider && !(writers.length && order.some(p => disabled.has(routeProviderFamily(p))))) {
     if (writers.length && !explicit) return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "capped", writer: writers, pinned: "", waitingOn: [] } };
-    return null;
+    return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
   }
   let explicitCapped = false;
   let applied = null;
@@ -317,6 +285,8 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
           route = ovModel && ovModelFam === walk.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
           applied.hopped = true;
           explicitCapped = true;
+        } else if (walk?.spill) {
+          route.spill = walk.spill;
         }
       }
     }
@@ -364,10 +334,16 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
       // crossFamily (B3): whose lines the reason names (formatReviewWaits family); claude keeps the idea-2217 shape.
       if (reviewWaits && refused) reviewWaits = { ...reviewWaits, crossReason: refused, ...(refusedFamily !== LEGACY_CROSS_FAMILY ? { crossFamily: refusedFamily } : {}) };
     }
+    if (route.spill) {
+      for (const pool of order0) if (writerRoute.has(routeProviderFamily(pool))) route.spill.exclusions[pool] = "writer-family";
+    }
     const skipped = order0.some((p) => writerRoute.has(routeProviderFamily(p)));
     route = { ...route, writerFamilies: [...writers], ...(skipped ? { writerSkip: label } : {}) };
   }
   if (!route.provider) return { profile: null, route: null, explicitCapped, override: applied, reviewWaits };
+  if (route.capped && !reviewWaits && !applied?.refused) {
+    return { profile: null, route, explicitCapped, override: applied, refusal: spillRefusal(found.key, route.spill?.exclusions ?? {}) };
+  }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
   if (armModelId && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
@@ -484,11 +460,11 @@ export function roleMcpExtras(name, profiles, provider, profilesPath) {
  * @param {string} name
  * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], explicitModel?: string, stakesLadder?: Record<string, any>}} [opts]
  */
-export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], explicitModel, stakesLadder, profilesPath } = {}) {
+export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, explicitModel, stakesLadder, profilesPath } = {}) {
   if (!legacyProfileRole(name)) return null;
   // The hook applies the user's stakes-ladder.json override on top of the landed profile: the replay must too.
   const sl = stakesLadder ?? loadStakesLadder();
-  const base = { role: name, lane, stakes, kind, caps, softCaps, unknown, stakesLadder: sl, disabled: disabledRoutes(profilesPath) };
+  const base = { role: name, lane, stakes, kind, caps, softCaps, unknown, quota, stakesLadder: sl, disabled: disabledRoutes(profilesPath) };
   const route = resolveRoute(base);
   if (!route) return null;
   const exModel = String(explicitModel ?? "").trim();
@@ -593,14 +569,13 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { profiles, profilesPath, lane, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
+export function roleSpawnConfig(name, { profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   if (!roleNameHit(name, roles)) return null;
   const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
-  const caps = cappedFamilies(usageList, [], quotaOpts);
-  const softCaps = softCappedFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
-  const unknown = unknownQuotaFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name });
-  const hit = roleSpawnProfile(name, { lane, stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
+  const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
+  const hit = roleSpawnProfile(name, { lane, stakes, kind, ...snapshot, slots, modality, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
+  if (hit?.refusal) throw hit.refusal;
   if (hit?.reviewWaits?.kind === "tierA-only") throw reviewTierARefusal(name, hit.reviewWaits.pinned);
   if (!hit?.profile) return null;
   const p = hit.profile;

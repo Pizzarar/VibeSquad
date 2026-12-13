@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { poolIds, rankSpill, spillCost } from "../server/headroom-spill.mjs";
+import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { usageFromLimits, QUOTA_READING_MAX_AGE_MS } from "../server/limits-read.mjs";
+import { clearCustomProviders, DEFAULT_TIER_LADDER, LOCAL_MODEL_ROUTES, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
+import { poolQuota, resolveProfileWithFailover } from "../server/provider-failover.mjs";
+import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
+import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { priceFor } from "../runner/adapters/pricing.mjs";
+
+const dir = mkdtempSync(join(tmpdir(), "headroom-"));
+const vsHome = join(dir, "vs-home");
+const previousHome = process.env.VIBESQUAD_HOME;
+process.env.VIBESQUAD_HOME = vsHome;
+after(() => {
+  if (previousHome === undefined) delete process.env.VIBESQUAD_HOME;
+  else process.env.VIBESQUAD_HOME = previousHome;
+  rmSync(dir, { recursive: true, force: true });
+});
+const profilesPath = join(dir, "profiles.json");
+const now = Date.parse("2026-12-14T03:00:00Z");
+const sample = (id, usedPct) => ({ id, usedPct });
+const failure = pool => ({ pool, quota: { overQuota: true, reason: "failed" } });
+const role = "implement";
+const route = resolveRoute({ role });
+const primary = route.provider;
+const alternate = route.walk.at(-1);
+const candidate = (pool, usedPct, hard = 95, model = pool) =>
+  ({ pool, model, quota: { hard, usedPct, softThreshold: 70 } });
+const choose = (rows, opts) => rankSpill([failure("source"), ...rows], opts).chosen;
+
+test("healthy route matrix keeps each role's complete chain, first model, effort and tier", () => {
+  const live = poolIds().map((id, index) => sample(id, 50 - index));
+  for (const key of Object.keys(ROLE_TABLE)) {
+    for (const stakes of ["mechanical", "normal", "tierA-security", "tierA-invariant"]) {
+      const baseline = resolveRoute({ role: key, stakes });
+      const hit = resolveRoute({ role: key, stakes, ...quotaSnapshot(live, [], { role: key, stakes }) });
+      assert.deepEqual(hit, baseline, key + "/" + stakes);
+      assert.equal(hit.provider, hit.walk[0]);
+    }
+  }
+});
+
+test("pressure and retry rank by minimum live margin, below soft first, stable price and chain ties", () => {
+  const rows = [
+    { provider: primary, window: "5h", usedPct: 5 },
+    { provider: primary, window: "weekly", usedPct: 72 },
+    { provider: primary, window: "5h", usedPct: 99, resetsAt: new Date(now - 1).toISOString() },
+  ].map(r => ({ ...r, checkedAt: new Date(now).toISOString() }));
+  const q = poolQuota(primary, usageFromLimits(rows, { now }));
+  assert.equal(q.usedPct, 72);
+  const first = { pool: primary, quota: q };
+  assert.equal(rankSpill([first, candidate("less", 68), candidate("more", 42)]).chosen, "more");
+  assert.equal(choose([candidate("narrow", 61, 85), candidate("wide", 62)]), "wide");
+  assert.equal(choose([candidate("past", 71), candidate("below", 69, 85)]), "below");
+  assert.equal(choose([candidate("past", 90), candidate("less", 80)]), "less");
+  const lookup = id => ({ input: id === "costly" ? 2 : 1, output: 1 });
+  assert.equal(choose(["costly", "first", "second"].map(p => candidate(p, 30)), { lookup }), "first");
+  assert.equal(choose([candidate("unread"), candidate("known", 69)]), "known");
+  const text = { ...candidate("text", 5), row: { modalities: ["text"] } };
+  assert.equal(choose([text, candidate("image", 20)], { modality: "image" }), "image");
+});
+
+test("monthly allowance and weekday peak cost change a same-pool model pick using only row data", () => {
+  const peakBands = [{ days: [1], startUtcHour: 1, endUtcHour: 4, multiplier: 2 }];
+  const a = { ...candidate("acme", 40, 95, "a"), row: { id: "a", goMonthlyCap: 100, peakBands } };
+  const b = { ...candidate("acme", 40, 95, "b"), row: { id: "b", goMonthlyCap: 60 } };
+  const lookup = () => ({ input: 1, output: 2 });
+  const pick = time => rankSpill([failure("down"), a, b], { now: time, lookup }).model;
+  assert.equal(spillCost(a.row, now, lookup), 0.0202);
+  assert.equal(pick(now), "b");
+  assert.equal(pick(now + 3600000), "a");
+  assert.equal(pick(now - 86400000), "a");
+  const rows = modelRows();
+  const peak = rows.filter(r => r.peakBands);
+  assert.deepEqual(peak.map(r => r.goMonthlyCap).sort((a, b) => a - b), [15, 100]);
+  assert.equal(validateModelRegistry({ rows, priceFor }).length, 0);
+  for (const bad of [{ goMonthlyCap: 0 }, { goMonthlyCap: Infinity }, ...[
+    { days: [7] }, { days: [] }, { startUtcHour: -1 }, { endUtcHour: 25 }, { endUtcHour: 1 }, { multiplier: 0 },
+  ].map(fields => ({ peakBands: [{ ...peakBands[0], ...fields }] }))]) {
+    const errors = validateModelRegistry({ rows: [{ ...rows[0], ...bad }, ...rows.slice(1)], priceFor });
+    assert.ok(errors.some(e => e.includes(Object.keys(bad)[0])));
+  }
+});
+
+test("two dispatchers share slots, release, TTL, failure stop and fresh reading recovery", async () => {
+  const file = join(dir, "leases.json");
+  let t = now;
+  const ledger = () => createDispatchSlots({ file, ttlMs: 100, clock: () => t });
+  const slots = ledger(), other = ledger();
+  const stale = usageFromLimits([{ provider: "acme", usedPct: 2, window: "5h",
+    at: new Date(t - QUOTA_READING_MAX_AGE_MS - 1).toISOString() }], { now });
+  assert.deepEqual(stale, []);
+  const q = poolQuota("acme", stale);
+  const reserve = (s, key = role) => s.reserve("acme", key, q, key);
+  const results = await Promise.allSettled([reserve(slots), reserve(other)]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(results.find(r => r.status === "rejected").reason.code, "NO_ELIGIBLE_POOL");
+  await reserve(other, "review");
+  await other.reserve("unrelated", role, q, "another-pool");
+  assert.equal(other.state("unrelated", role, false).blocked, "canary-in-flight");
+  await other.finish("another-pool");
+  await other.finish(role);
+  await reserve(slots);
+  t += 101;
+  await reserve(other);
+  await slots.finish(role, true);
+  await assert.rejects(reserve(other), /canary-failed/);
+  await other.reserve("acme", role, { usedPct: 94, hard: 95 }, "fresh");
+  slots.refresh();
+  const picks = [candidate("acme", 94), candidate("backup", 94.5)];
+  assert.equal(choose(picks, { slots, role }), "backup");
+  await slots.finish("fresh");
+  assert.equal(choose(picks, { slots, role }), "acme");
+});
+
+test("wrong-shape dispatch ledgers refuse both ranking and admission", async () => {
+  const file = join(dir, "invalid-leases.json");
+  const slots = createDispatchSlots({ file });
+  const refusal = {
+    spawnRefused: true,
+    code: "NO_ELIGIBLE_POOL",
+    role: "dispatch",
+    message: /Invalid dispatch ledger/,
+  };
+  for (const raw of [
+    "{}", "null", '{"leases":[],"stopped":[],"notices":{}}',
+    '{"leases":[null],"stopped":[],"notices":[]}',
+    '{"leases":[],"stopped":[null],"notices":[]}',
+    '{"leases":[],"stopped":[],"notices":[null]}',
+  ]) {
+    writeFileSync(file, raw);
+    assert.throws(() => slots.refresh(), refusal);
+    await assert.rejects(slots.reserve(primary, role, { usedPct: 0, hard: 95 }), refusal);
+    assert.equal(readFileSync(file, "utf8"), raw);
+  }
+});
+
+test("registered acme spawns, reviews independently, spills, canaries and obeys config disable", async () => {
+  assert.ok(registerCustomProvider({ id: "acme", family: "forge", models: ["forge-one"] }));
+  after(clearCustomProviders);
+  const ladder = { ...DEFAULT_TIER_LADDER, acme: { mid: { model: "forge-one" } } };
+  const roles = Object.fromEntries([role, "review"].map(key => [key, { ...ROLE_TABLE[key], providers: [primary, "acme", alternate] }]));
+  const slots = createDispatchSlots();
+  const hit = (usage, opts = {}, key = role) => roleSpawnProfile(key, {
+    profilesPath, roles, ladder, slots, ...quotaSnapshot(usage, [], { role: key, profilesPath }), ...opts,
+  });
+  const live = [sample(primary, 99), sample("acme", 5), sample(alternate, 40)];
+  assert.equal(hit(live).profile.provider, "acme");
+  assert.equal(hit(live, {}, "review").profile.provider, "acme");
+  assert.notEqual(hit(live, { writerFamilies: ["forge"] }, "review").profile?.provider, "acme");
+  assert.equal(hit([sample("acme", 99)], { prefer: "acme" }).route.provider, primary);
+  assert.equal(hit([], { prefer: "acme" }).route.provider, "acme");
+  await slots.reserve("acme", role, {}, "one");
+  assert.notEqual(hit([], { prefer: "acme" }).route.provider, "acme");
+  await slots.finish("one");
+  const profiles = [{ name: "source", role, provider: primary, model: route.model }, { name: "target", role, provider: "acme", model: "forge-one" }];
+  assert.equal(resolveProfileWithFailover("source", profiles, live).profile.provider, "acme");
+  writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: ["acme"] } }));
+  const disabled = hit(live);
+  assert.ok(!disabled.route.walk.includes("acme"));
+  assert.equal(disabled.route.provider, alternate);
+  assert.equal(disabled.route.spill.exclusions.acme, "disabled");
+});
+
+test("lead handoff uses the shared quota order and refuses an exhausted chain", () => {
+  const old = { labels: { profile: "lead" } };
+  const chain = ROLE_TABLE.lead.providers;
+  const resolve = usageProviders => resolveLeadProfile(old, profilesPath, { usageProviders, cappedProviders: [] });
+  assert.equal(resolve([sample(chain[0], 80), sample(chain[1], 10)]).spawnCfg.provider, chain[1]);
+  assert.throws(() => resolve(chain.map(id => sample(id, 99))), { code: "NO_ELIGIBLE_POOL" });
+});
+
+test("two all-capped creates yield no dispatch and one owner notice", async () => {
+  const team = "spill-tests";
+  let create;
+  const stop = createPlugin({ startWatcher: false, usageProviders: poolIds().map(id => sample(id, 100)) })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  try {
+    const request = { config: { cwd: dir }, labels: { team, lane: team, profile: "Implement", role: "worker" } };
+    for (let i = 0; i < 2; i++) await assert.rejects(create({ request }), { code: "NO_ELIGIBLE_POOL", spawnRefused: true });
+    const lines = readFileSync(join(vsHome, "teams", team, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(lines.filter(l => l.type === "needs-you").length, 1);
+  } finally { stop(); }
+});
+
+test("spawn admission serializes unknown canaries and rolls back a failed runner create", async () => {
+  let create;
+  const stop = createPlugin({ startWatcher: false, usageProviders: [], cappedProviders: {} })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  const dispatch = async () => {
+    let done;
+    const request = { config: { cwd: dir }, labels: { role: "worker", profile: "Implement" } };
+    await create({ request, onDispatch: callback => { done = callback; } });
+    return done;
+  };
+  try {
+    const results = await Promise.allSettled([dispatch(), dispatch()]);
+    assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+    assert.match(results.find(r => r.status === "rejected").reason.message, /canary-in-flight/);
+    await results.find(r => r.status === "fulfilled").value();
+    await (await dispatch())();
+  } finally { stop(); }
+});
+
+test("one reserved point crosses soft, then release restores the healthy first choice", async () => {
+  const slots = createDispatchSlots();
+  const first = candidate("first", 69);
+  const rows = [first, candidate("second", 15)];
+  const pick = () => rankSpill(rows, { slots, role }).chosen;
+  assert.equal(pick(), "first");
+  await slots.reserve(first.pool, role, first.quota, "first-id");
+  assert.equal(pick(), "second");
+  await slots.finish("first-id");
+  assert.equal(pick(), "first");
+  assert.equal(poolQuota(primary, [sample(primary, 5), { id: primary, status: "error" }]).overQuota, true);
+  await assert.rejects(slots.reserve("acme", role, { overQuota: true }), /capped/);
+});
+
+
+test("concurrent identical title and cwd use the lease of the actual create", async () => {
+  let create;
+  const slots = createDispatchSlots();
+  const stop = createPlugin({
+    startWatcher: false, dispatchSlots: slots, cappedProviders: {},
+    usageProviders: poolIds().map(id => sample(id, 10)),
+  })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  const dispatch = async () => {
+    let settle, token;
+    const request = { config: { cwd: dir, title: "Identical worker" }, labels: { role: "worker", profile: "Implement" } };
+    await create({ request, onDispatch: (callback, id) => { settle = callback; token = id; } });
+    return { settle, token };
+  };
+  try {
+    const [a, b] = await Promise.all([dispatch(), dispatch()]);
+    assert.notEqual(a.token, b.token);
+    // The created event can arrive before either POST returns.
+    await slots.bind(b.token, "runner-b");
+    await b.settle("runner-b");
+    await slots.finish("runner-b");
+    await a.settle("runner-a");
+    assert.equal(slots.state(primary, role, true).count, 1);
+    await slots.finish("runner-a");
+    assert.equal(slots.state(primary, role, true).count, 0);
+  } finally { stop(); }
+});
+
+test("legacy automatic fallback excludes a top-only candidate on normal and mechanical work", () => {
+  const opus = modelRows().find(row => row.spillLast);
+  const source = { name: "Source", role, provider: primary, model: route.model };
+  const top = { name: "Top fallback", role, provider: opus.pool, model: opus.id };
+  const usage = [sample(primary, 100), sample(opus.pool, 1)];
+  const normal = resolveProfileWithFailover(source, [source, top], usage, { stakes: "normal" });
+  assert.equal(normal.refusal?.code, "NO_ELIGIBLE_POOL");
+  assert.equal(normal.spill.exclusions[top.name], "inactive-or-role");
+  const mechanical = resolveProfileWithFailover(source, [source, top], usage, { stakes: "mechanical" });
+  assert.equal(mechanical.profile.model, DEFAULT_TIER_LADDER[opus.pool].cheap.model);
+  assert.equal(resolveProfileWithFailover(source, [source, top], usage, { stakes: "tierA-invariant" }).profile.model, top.model);
+});
+
+test("a role pin to an unrestricted active model admits an image request", () => {
+  const row = modelRows().find(row => row.status === "active" && !row.modalities);
+  const override = { provider: row.pool, model: row.id };
+  const hit = roleSpawnProfile(role, { override, modality: "image" });
+  assert.equal(hit.profile?.model, row.id);
+});
+
+test("a local model prefix is pinned to the canonical model reserved for its lineage pool", async () => {
+  const [model, { runner }] = Object.entries(LOCAL_MODEL_ROUTES)[0];
+  const row = modelRows().find(row => row.id.startsWith(`${model}/`));
+  assert.equal(ROUTE_POOLS[row.pool].modelPrefix, undefined);
+  const slots = createDispatchSlots();
+  let create;
+  const stop = createPlugin({
+    startWatcher: false, usageProviders: [sample(row.pool, 10)], dispatchSlots: slots, cappedProviders: {},
+  })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  try {
+    let settle;
+    const request = { config: { cwd: dir, provider: runner, model, title: "Local caller model" }, labels: { role: "worker" } };
+    const output = await create({ request, onDispatch: callback => { settle = callback; } });
+    assert.equal(output?.config.model, row.id);
+    await settle("local-caller");
+    assert.equal(slots.state(row.pool, "worker", true).count, 1);
+    await slots.finish("local-caller");
+  } finally { stop(); }
+});
+
+test("a role pin to a text-only model refuses an image request", () => {
+  const row = modelRows().find(row => row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
+  const override = { provider: row.pool, model: row.id };
+  assert.equal(roleSpawnProfile(role, { override, modality: "text" }).profile.model, row.id);
+  const hit = roleSpawnProfile(role, { override, modality: "image" });
+  assert.equal(hit.profile, null);
+  assert.equal(hit.refusal.code, "NO_ELIGIBLE_POOL");
+  assert.deepEqual(hit.refusal.exclusions, { [row.pool]: "modality" });
+});
+
+test("an unread spill puts spill-last models last and excludes invalid measured margins", () => {
+  const last = { pool: "last", row: { spillLast: true } };
+  assert.equal(choose([last, { pool: "other" }]), "other");
+  for (const [c, opts] of [
+    [{ pool: "invalid", margin: NaN }, {}],
+    [{ ...candidate("invalid", 50), margin: NaN }, {}],
+    [candidate("invalid", 50, NaN), {}],
+    [candidate("invalid", 50), { slots: { state: () => ({ count: NaN }) } }],
+  ]) {
+    const result = rankSpill([c], opts);
+    assert.equal(result.pick, undefined);
+    assert.equal(result.exclusions.invalid, "reserved");
+  }
+});
+
+test("every caller model form uses the canonical model for final admission and modality", async t => {
+  const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([, pool]) => pool.modelPrefix);
+  const rows = modelRows().filter(row => row.pool === pool);
+  const canonical = rows.find(row => row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
+  const bare = modelPrefix.replace(/\/$/, "");
+  const abbreviated = canonical.id.slice(0, canonical.id.lastIndexOf("-"));
+  const forms = [
+    ["pool prefix", bare, rows[0].id],
+    ["abbreviated prefix", abbreviated, canonical.id],
+    ["canonical ID", canonical.id, canonical.id],
+  ];
+
+  for (const profile of ["profileless", "profile-override"]) {
+    const labels = profile === "profileless" ? { role: "worker" }
+      : { role: "worker", profile: "Implement", "profile-override": "1" };
+    for (const [form, model, expectedModel] of forms) {
+      await t.test(`${profile} / ${form}`, async () => {
+        const slots = createDispatchSlots();
+        const usage = sample(pool, 100);
+        let create;
+        const stop = createPlugin({ startWatcher: false, usageProviders: [sample(runner, 10), usage], dispatchSlots: slots, cappedProviders: {} })({
+          before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+          on() { return () => {}; },
+        });
+        const request = (modality, id = model) => ({
+          config: { cwd: dir, provider: runner, model: id, title: "Caller model", modality },
+          labels,
+        });
+        try {
+          await assert.rejects(create({ request: request("text") }), error => {
+            assert.equal(error.code, "NO_ELIGIBLE_POOL");
+            assert.equal(error.spawnRefused, true);
+            assert.deepEqual(Object.keys(error.exclusions), [pool]);
+            return true;
+          });
+
+          usage.usedPct = 10;
+          for (const id of [model, `${modelPrefix}unknown-model`]) {
+            await assert.rejects(create({ request: request("image", id) }), {
+              code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [pool]: "modality" },
+            });
+          }
+
+          let settle;
+          const textRequest = request("text");
+          const output = await create({ request: textRequest, onDispatch: callback => { settle = callback; } });
+          assert.equal((output ?? textRequest).config.model, expectedModel);
+          assert.ok(settle);
+          await settle("caller-model");
+          const key = profile === "profileless" ? "worker" : role;
+          assert.equal(slots.state(pool, key, true).count, 1);
+          await slots.finish("caller-model");
+          assert.equal(slots.state(pool, key, true).count, 0);
+        } finally { stop(); }
+      });
+    }
+  }
+});

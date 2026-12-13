@@ -117,6 +117,7 @@ export type ProfilesState = {
   disabled?: string[];
   /** C fu1 L2: families past their soft quota line (family -> reason) and families with no fresh quota row (same GET). */
   softCapped?: Record<string, string>;
+  margins?: Record<string, number>;
   quotaUnknown?: string[];
   /** "v2" = stored roles, "v1" = built live from the legacy profiles (nothing saved yet), "default" = shipped table. */
   rolesSource?: string;
@@ -679,6 +680,7 @@ function applyRolesBody(body: Record<string, unknown>): void {
     disabled: Array.isArray(body.disabled) ? (body.disabled as string[]) : state.disabled,
     capped: Array.isArray(body.capped) ? (body.capped as string[]) : state.capped,
     softCapped: body.softCapped && typeof body.softCapped === "object" && !Array.isArray(body.softCapped) ? (body.softCapped as Record<string, string>) : state.softCapped,
+    margins: (body.margins as Record<string, number>) ?? {},
     quotaUnknown: Array.isArray(body.quotaUnknown) ? (body.quotaUnknown as string[]) : state.quotaUnknown,
     rolesSource: String(body.source ?? state.rolesSource ?? ""),
   };

@@ -9,7 +9,7 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOf, localRouteOpencodeConfig, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
+import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -116,10 +116,6 @@ export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 // (Paseo drives `codex app-server` natively instead; we stay on ACP until it measurably fails). The @zed-industries/codex-acp
 // package is deprecated (0.16.0 bundles codex 0.137.0, which cannot parse effort 'max'); its successor keeps the `codex-acp` bin.
 export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
-// ChatGPT-plan catalog fallbacks, best first, for a profile model the session does not advertise (gpt-5.5 is rejected 400 there).
-// GPT-6.x ids are the account catalog's (MODEL_CENSUS_1212, `codex debug models`); gpt-5.4 / gpt-5.3-codex stay last for a session
-// that still advertises only codex-acp's bundled gpt-5.x list.
-export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-5.4', 'gpt-5.3-codex'];
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
@@ -172,18 +168,7 @@ export function modelUnavailableMessage(provider, model, ids) {
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
 export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
 
-// Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
-// ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
-// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
-// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
-export function pickModel(want, available = [], effort = '') {
-  const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-  if (ids.includes(want)) return want;
-  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
-  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
-  return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
-}
+export { resolveModelRequest as pickModel };
 
 const effortOption = (options) => options.find((o) => o.id === 'reasoning_effort' || o.category === 'thought_level');
 const optionValues = (option) => (option?.options ?? []).flatMap((o) => o.options ?? [o]).map((o) => o.value);
@@ -372,7 +357,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
-      let modelUnavailable = null; // the session advertised models and the profile's was not among them: the exit is a model-unavailable failure: this one spawn fails over, the provider is not capped
+      let modelUnavailable = null; // model selection failed: fail over this spawn without capping the provider
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
       let compactSeen = false; // the agent's own compaction-completed marker arrived during that prompt (opencode)
@@ -536,7 +521,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const candidates = pinOnResume
             ? advertised.filter((m) => modelFamily(m?.modelId ?? m?.id) === modelFamily(model))
             : advertised;
-          let id = pickModel(model, candidates, meta.thinkingOptionId);
+          let id = resolveModelRequest(model, candidates, meta.thinkingOptionId);
           if (id && meta.thinkingOptionId && !viaConfig && id.startsWith(`${model}[`) && id !== `${model}[${meta.thinkingOptionId}]`) {
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
@@ -548,35 +533,35 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             id = fallbackId;
             emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
           }
-          if (!id && viaConfig) {
-            if (!advertised.length) id = model; // no list to check against: trust the profile
-            // A missing registry rung must fail through model-unavailable, never substitute a trial or higher tier.
-            else if (!pinOnResume && def?.allowsUnlistedModel && !modelRow?.bestRoles.length) {
-              // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
-              // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
-              const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-              const pick = (current && ids.includes(current) ? current : null) ?? CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? ids[0];
-              if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
+          if (!id && !advertised.length) {
+            if (viaConfig || s.models || current === model) id = model;
+            else if (pinOnResume && sessionId === resume && !current) {
+              // A successful restore can omit model metadata. The startup config already pinned the model.
+              current = model;
+              id = model;
             }
           }
-          // Report a missing model after trying catalog fallbacks. The server retries the spawn on another route without capping the provider.
-          if (!id && advertised.length) {
+          if (!id) {
             const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
             modelUnavailable = modelUnavailableMessage(provider, model, ids);
             emit('stderr', { line: modelUnavailable });
             throw new Error(modelUnavailable);
           }
-          if (!id) {
-            if (!pinOnResume) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
-            else if (current && modelFamily(current) !== modelFamily(model)) throw new Error(`resumed with ${current} instead of ${model}`);
-          } else if (id !== current) {
+          if (id !== current) {
             try {
-              if (viaConfig) { const r = await request('session/set_config_option', { sessionId, configId: opt.id, value: id }); if (Array.isArray(r?.configOptions)) configOptions = r.configOptions; }
-              else await request('session/set_model', { sessionId, modelId: id });
+              if (viaConfig) {
+                const r = await request('session/set_config_option', { sessionId, configId: opt.id, value: id });
+                if (Array.isArray(r?.configOptions)) {
+                  configOptions = r.configOptions;
+                  const reported = configOptions.find(o => o.id === opt.id)?.currentValue;
+                  if (reported !== undefined && reported !== id) throw new Error(`agent reported model ${reported}`);
+                }
+              } else await request('session/set_model', { sessionId, modelId: id });
               current = id;
             } catch (e) {
-              if (pinOnResume) throw new Error(`set model ${id} failed: ${e.message}`, { cause: e });
-              emit('stderr', { line: `set model ${id} failed: ${e.message}` });
+              modelUnavailable = `set model ${id} failed: ${e.message}`;
+              emit('stderr', { line: modelUnavailable });
+              throw new Error(modelUnavailable, { cause: e });
             }
           }
         }
@@ -634,7 +619,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // True while a send would join work already under way (a prompt in flight or a real one queued).
       const steerable = () => !failed && !stopped && (promptInFlight || queue.some((q) => !q.steerOnly));
       async function pump() {
-        if (promptInFlight || configuring || stopped) return;
+        if (!sessionReady || promptInFlight || configuring || stopped) return;
         if (effortChanges.length) {
           configuring = true;
           while (effortChanges.length) {
