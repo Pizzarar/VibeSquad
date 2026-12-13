@@ -4,7 +4,7 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { MODEL_FAMILIES, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
+import { MODEL_FAMILIES, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, familyLines, modelRows, routesOfFamily } from "../server/provider-registry.mjs";
 import { familyOfRoute, hasOwnRung, planningDocsReviewText, renderReviewRule, reviewLineFor, reviewRuleFor, reviewerDutyText, runnableReviewLines, selfReviewCapable, unrunnableReviewLines, writerTokensOf } from "../server/review-rule.mjs";
 import { formatReviewWaits, invalidWriterTokens, invalidWriterTokensOf, parseWriterFamilies, reviewFamilyOf } from "../server/review-writer.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -136,9 +136,18 @@ test("rule text is rendered from the registry: no hand-written family names in r
     if (!n) continue;
     assert.ok(!new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&")}\\b`, "i").test(src), `review-rule.mjs code names "${n}" by hand`);
   }
-  // Every review family shows up in the rendered lead rule, and the profile notes carry the rendered text verbatim.
+  // Only families with active models appear in the shared lead rule and reviewer notes.
   const rule = renderReviewRule();
-  for (const f of REVIEW_FAMILY_IDS) assert.ok(rule.includes(MODEL_FAMILIES[f].label), `${f} missing from the lead rule`);
+  const activeFamilies = new Set(modelRows().filter((row) => row.status === "active").map((row) => row.family));
+  for (const f of REVIEW_FAMILY_IDS) {
+    const label = MODEL_FAMILIES[f].label;
+    assert.equal(rule.includes(label), activeFamilies.has(f), `${f} presence in the lead rule`);
+    if (!activeFamilies.has(f)) {
+      for (const reviewer of CHAIN_FAMS) {
+        assert.ok(!reviewerDutyText(reviewer).includes(label), `${f} appears in ${reviewer} reviewer duties`);
+      }
+    }
+  }
   assert.ok(LEAD_NOTE_BODY.includes(rule));
   const notes = (name) => DEFAULT_PACK_PROFILES.find((p) => p.name === name).notes;
   for (const name of ["Spec - Opus", "Implement - Sonnet", "Implement - Opus"]) assert.ok(notes(name).includes(reviewLineFor("claude")), name);

@@ -14,7 +14,7 @@
 //      "", "  " or null is such a token (r2, rn-919b2d98d937 H1), as is an empty piece of a list ("claude+").
 //   4. No writer at all (omitted / undefined or []: nothing recorded, no label) = the whole chain and no self grant
 //      (nobody is "the same family"). Nothing else means "absent".
-import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, registryRow, automaticRung, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, registryRow, automaticRung, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, modelRows, routesOfFamily } from "./provider-registry.mjs";
 
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
@@ -121,6 +121,10 @@ export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, routeOf = (r) => 
 // ------------------------------------------------------------------------------------------------ rendered rule text
 // Every rule text below is derived from reviewRuleFor and the registry; nothing names a family by hand.
 
+// Describe current writer families in the notes. Routing still recognizes families from historical writer records.
+const activeModelFamilies = new Set(modelRows().filter((row) => row.status === "active").map((row) => row.family));
+const ACTIVE_WRITER_FAMILIES = REVIEW_FAMILY_IDS.filter((family) => activeModelFamilies.has(family));
+
 const label = (f) => familyLabel(f);
 const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
 /** "A", "A and B", "A, B and C". */
@@ -133,7 +137,7 @@ const thenList = (fams) => fams.map(label).join(", then ");
 /** Writer families grouped by identical reviewer order, registry order: [{ writers, reviewers }]. */
 export function reviewTable() {
   const groups = [];
-  for (const f of REVIEW_FAMILY_IDS) {
+  for (const f of ACTIVE_WRITER_FAMILIES) {
     const { reviewers } = reviewRuleFor([f]);
     const key = reviewers.join(">");
     const g = groups.find((x) => x.key === key);
@@ -154,14 +158,14 @@ const SELF_TAIL =
 
 /** "Gemini work whose only free review line is Flash; Qwen work whose only free review line is Local" (families with a rung). */
 const strandedText = () =>
-  REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && hasOwnRung(f) && unrunnableReviewLines(f).length)
+  ACTIVE_WRITER_FAMILIES.filter((f) => selfReviewCapable(f) && hasOwnRung(f) && unrunnableReviewLines(f).length)
     .map((f) => `${label(f)} work whose only free review line${unrunnableReviewLines(f).length > 1 ? "s are" : " is"} ${andList(unrunnableReviewLines(f).map(cap))}`)
     .join("; ");
 
 /** The lead pack's Review rule (server/profiles.mjs and src/profiles.ts LEAD_NOTE_BODY). */
 export function renderReviewRule() {
-  const noSelf = REVIEW_FAMILY_IDS.filter((f) => !selfReviewCapable(f));
-  const pinOnly = REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && !hasOwnRung(f));
+  const noSelf = ACTIVE_WRITER_FAMILIES.filter((f) => !selfReviewCapable(f));
+  const pinOnly = ACTIVE_WRITER_FAMILIES.filter((f) => selfReviewCapable(f) && !hasOwnRung(f));
   return (
     `Review: spawn Review by role name; the server routes it to a different model family than the writer, along the Review chain (${thenList(REVIEW_CHAIN.map(familyOfRoute))}) minus every writer family: ${tableText()}. ` +
     `When every family left is capped, it runs on the writer's own family only if one of its model lines is eligible: ${SELF_TAIL}. ` +
@@ -204,7 +208,7 @@ export function reviewerDutyText(family) {
   const L = label(fam);
   const first = [];
   const later = new Map(); // "after X and Y" -> writer families
-  for (const w of REVIEW_FAMILY_IDS) {
+  for (const w of ACTIVE_WRITER_FAMILIES) {
     const { reviewers } = reviewRuleFor([w]);
     const i = reviewers.indexOf(fam);
     if (i < 0) continue;
