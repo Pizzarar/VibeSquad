@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { callTool } from '../server/mcp/tools.mjs';
 import { verifiedIdentity } from './helpers/agent-token.mjs';
 
-const PROFILES = ['Art Painter - Opus', 'Art Director - Gemini', 'Implement - Sonnet'].map((name, i) => ({
+const PROFILES = ['Art Painter - Opus', 'Art Director - Gemini', 'Art Painter', 'Art Director', 'Implement - Sonnet'].map((name, i) => ({
   id: `p${i}`, name, role: 'worker', provider: 'claude', model: 'm', modeId: 'auto', notes: 'n',
 }));
 
@@ -46,8 +46,10 @@ test('Art Director spawn starts the Painter; a live partner for the job is not d
   assert.equal(ctx.calls.find((c) => c[0] === 'create' && c[1] === 'rn-2')[2].labels.profile, 'Art Painter - Opus');
   const live = ctxWith([{ id: 'rn-9', status: 'running', labels: { profile: 'Art Painter - Opus', job: 'neon', lane: 'own' } }]);
   const out2 = await callTool(live, 'spawn_worker', { title: 'neon', profile: 'Art Director - Gemini', prompt: 'judge' });
-  assert.equal(out2.partner, undefined);
+  assert.equal(out2.partner, 'rn-9');
   assert.equal(live.calls.filter((c) => c[0] === 'create').length, 1);
+  assert.ok(live.calls.some((c) => c[0] === 'send' && c[1] === 'rn-1' && /Your Art Painter is agent rn-9/.test(c[2])));
+  assert.ok(!live.calls.some((c) => c[0] === 'send' && c[1] === 'rn-9'));
 });
 
 test('non-art profiles spawn alone', async () => {
@@ -77,4 +79,41 @@ test('Art partner does not inherit the caller provider/model/thinking (M2)', asy
   assert.equal(director.model, 'm');
   assert.equal(director.thinkingOptionId, undefined);
   assert.equal(director.modeId, 'auto');
+});
+
+test('continuation Art Painter (cont. N) reuses an existing live Art Director without spawning a duplicate', async () => {
+  const existingDir = { id: 'rn-dir-7', status: 'idle', labels: { profile: 'Art Director', job: 'raid aim', lane: 'OWN' } };
+  const deadPainter = { id: 'rn-p-1', status: 'closed', labels: { profile: 'Art Painter', job: 'raid aim', lane: 'own' } };
+  const ctx = ctxWith([deadPainter, existingDir]);
+  const out = await callTool(ctx, 'spawn_worker', { title: 'raid aim (cont. 2)', profile: 'Art Painter', prompt: 'continue round 3' });
+  assert.equal(out.id, 'rn-1');
+  assert.equal(out.partner, 'rn-dir-7');
+  const creates = ctx.calls.filter((c) => c[0] === 'create');
+  assert.equal(creates.length, 1, 'no new Art Director spawned');
+  assert.equal(creates[0][2].labels.profile, 'Art Painter');
+  assert.ok(ctx.calls.some((c) => c[0] === 'send' && c[1] === 'rn-1' && c[2] === 'Your Art Director is agent rn-dir-7. Send it each gallery PNG via `send`.'));
+  assert.ok(ctx.calls.some((c) => c[0] === 'send' && c[1] === 'rn-dir-7' && c[2] === 'Your Art Painter continued as agent rn-1; it will send you gallery PNGs.'));
+});
+
+test('explicit partnerId reuses a live Art Director; a closed/archived Director spawns a fresh one', async () => {
+  const liveByExplicit = ctxWith([{ id: 'rn-dir-explicit', status: 'idle', labels: { profile: 'Art Director - Gemini', job: 'older-job', lane: 'own' } }]);
+  const out = await callTool(liveByExplicit, 'spawn_worker', {
+    title: 'renamed continuation',
+    profile: 'Art Painter - Opus',
+    prompt: 'continue',
+    partnerId: 'rn-dir-explicit',
+  });
+  assert.equal(out.partner, 'rn-dir-explicit');
+  assert.equal(liveByExplicit.calls.filter((c) => c[0] === 'create').length, 1);
+  assert.ok(liveByExplicit.calls.some((c) => c[0] === 'send' && c[1] === 'rn-1' && /rn-dir-explicit/.test(c[2])));
+  assert.ok(liveByExplicit.calls.some((c) => c[0] === 'send' && c[1] === 'rn-dir-explicit' && /continued as agent rn-1/.test(c[2])));
+
+  const deadDir = ctxWith([
+    { id: 'rn-dir-closed', status: 'exited', labels: { profile: 'Art Director - Gemini', job: 'raid aim', lane: 'own' } },
+    { id: 'rn-dir-arch', status: 'idle', archivedAt: '2026-12-12T00:00:00Z', labels: { profile: 'Art Director - Gemini', job: 'raid aim', lane: 'own' } },
+  ]);
+  const out2 = await callTool(deadDir, 'spawn_worker', { title: 'raid aim (cont. 2)', profile: 'Art Painter - Opus', prompt: 'continue' });
+  assert.equal(out2.id, 'rn-1');
+  assert.equal(out2.partner, 'rn-2');
+  assert.equal(deadDir.calls.filter((c) => c[0] === 'create').length, 2);
 });

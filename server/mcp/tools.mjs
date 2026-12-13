@@ -25,7 +25,7 @@ import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURC
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
 import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
-import { ART_DUET, ART_PAINTERS } from "../art-duet.mjs";
+import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
@@ -761,22 +761,43 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : prompt,
 
 async function spawnArtPartner(ctx, args, { partnerName, self, selfProfile, job, lane }) {
   const live = await ctx.withBackend({ lane, requireRunner: true }, (b) => (b.fetchAgents ?? b.listAgents).call(b, {})).catch(() => null);
-  const dead = new Set(["closed", "error", "archived"]);
-  const taken = entriesOf(live).map((e) => e?.agent ?? e).some((a) => a && !a.archivedAt && !dead.has(a.status) && a.id !== self.id
-    && clean(a.labels?.profile) === partnerName && clean(a.labels?.job) === job && clean(a.labels?.lane).toLowerCase() === clean(lane).toLowerCase());
-  if (taken) return null;
+  const roster = entriesOf(live).map((e) => e?.agent ?? e).filter((a) => isLiveDuetMember(a) && a.id !== self.id);
+  const laneKey = clean(lane).toLowerCase();
+  const explicitId = clean(args.partnerId ?? args.labels?.partnerId);
+  const normJob = normalizeDuetJob(job);
+  const existing =
+    (explicitId
+      ? roster.find((a) => a.id === explicitId && (!laneKey || !clean(a.labels?.lane) || clean(a.labels?.lane).toLowerCase() === laneKey) && (!clean(a.labels?.profile) || Boolean(ART_DUET[clean(a.labels?.profile)])))
+      : null) ||
+    (normJob
+      ? roster.find((a) => clean(a.labels?.profile) === partnerName && clean(a.labels?.lane).toLowerCase() === laneKey && normalizeDuetJob(a.labels?.job) === normJob)
+      : null);
   const painterId = ART_PAINTERS.has(selfProfile) ? self.id : null;
+  const sendOpts = callerAgentId(ctx) ? { senderId: callerAgentId(ctx) } : undefined;
+  if (existing) {
+    const msg = painterId
+      ? `Your Art Director is agent ${existing.id}. Send it each gallery PNG via \`send\`.`
+      : `Your Art Painter is agent ${existing.id}; it will send you gallery PNGs. Judge them and reply with numbered fixes or PASS.`;
+    await ctx.withBackend({ id: self.id }, (b) => b.sendAgentPrompt(self.id, msg, sendOpts)).catch(() => {});
+    if (painterId) {
+      const contMsg = `Your Art Painter continued as agent ${self.id}; it will send you gallery PNGs.`;
+      await ctx.withBackend({ id: existing.id }, (b) => b.sendAgentPrompt(existing.id, contMsg, sendOpts)).catch(() => {});
+    }
+    return existing.id;
+  }
   const brief = clean(args.prompt ?? args.initialPrompt);
   const prompt = painterId
     ? `You are the Art Director in a Painter + Director duet. Your Painter is agent ${painterId}; it will send you gallery PNG paths via \`send\`. Reply with numbered fixes or PASS (max round 4).\n\nBrief:\n${brief}`
     : `You are the Art Painter in a Painter + Director duet. Your Director is agent ${self.id}; send it each gallery PNG path via \`send\` and fix only its numbered items until PASS or round 4.\n\nBrief:\n${brief}`;
   // The partner is a different profile (often another provider): it never inherits the caller's provider/model/mode/thinking.
-  const { provider: _p, model: _m, modeId: _mi, mode: _mo, thinkingOptionId: _t, thinking: _th, ...partnerArgs } = args;
-  const p = await spawnWorker(ctx, { ...partnerArgs, _duetPartner: true, profile: partnerName, prompt, title: `${partnerName} · ${job}`, labels: { ...(args.labels ?? {}), job } });
+  const { provider: _p, model: _m, modeId: _mi, mode: _mo, thinkingOptionId: _t, thinking: _th, partnerId: _pid, ...partnerArgs } = args;
+  const partnerLabels = { ...(args.labels ?? {}), job };
+  delete partnerLabels.partnerId;
+  const p = await spawnWorker(ctx, { ...partnerArgs, _duetPartner: true, profile: partnerName, prompt, title: `${partnerName} · ${job}`, labels: partnerLabels });
   const msg = painterId
     ? `Your Art Director is agent ${p.id}. Send it each gallery PNG via \`send\`.`
     : `Your Art Painter is agent ${p.id}; it will send you gallery PNGs. Judge them and reply with numbered fixes or PASS.`;
-  await ctx.withBackend({ id: self.id }, (b) => b.sendAgentPrompt(self.id, msg, callerAgentId(ctx) ? { senderId: callerAgentId(ctx) } : undefined)).catch(() => {});
+  await ctx.withBackend({ id: self.id }, (b) => b.sendAgentPrompt(self.id, msg, sendOpts)).catch(() => {});
   return p.id;
 }
 
@@ -1315,7 +1336,7 @@ const STAKES_PARAM = { type: "string", enum: STAKES_VALUES, description: "Routes
 export const VS_TOOLS = {
   spawn_worker: {
     description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both); pass provider/model only to override. Returns {id, title}.",
-    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, labels: { type: "object" }, stakes: STAKES_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
+    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, labels: { type: "object" }, stakes: STAKES_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
   send: { description: "Send a follow-up message to an agent.", inputSchema: obj({ id: S, text: S }, ["id", "text"]), run: sendTool },

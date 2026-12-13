@@ -12,7 +12,7 @@ import { Runner } from '../runner/runner.mjs';
 import { createServer, writeDiscovery } from '../runner/server.mjs';
 import { RunnerClient } from '../server/backend/runner-client.mjs';
 import { RunnerBackend } from '../server/backend/runner-backend.mjs';
-import { ART_DUET, isDuetDirector, isLiveDuetMember, liveDuetPainterOf } from '../server/art-duet.mjs';
+import { ART_DUET, isDuetDirector, isLiveDuetMember, liveDuetPainterOf, normalizeDuetJob } from '../server/art-duet.mjs';
 
 const dirs = [];
 test.after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -41,6 +41,33 @@ test('pair rule: a Director is held only by a live Painter of the same job and l
   assert.equal(isDuetDirector(mk('i', 'Implement - Sonnet').labels), false);
   assert.equal(isLiveDuetMember(null), false);
   assert.equal(ART_DUET['Art Painter - Opus'], 'Art Director - Gemini', 'the spawn tool pairs from the same table');
+});
+
+test('normalizeDuetJob strips trailing continuation suffixes and liveDuetPainterOf holds a Director across (cont. N) respawns', () => {
+  assert.equal(normalizeDuetJob('raid aim (cont. 2)'), 'raid aim');
+  assert.equal(normalizeDuetJob('raid aim (cont 10)'), 'raid aim');
+  assert.equal(normalizeDuetJob('raid aim cont. 3'), 'raid aim');
+  assert.equal(normalizeDuetJob('  raid aim (CONT. 4)  '), 'raid aim');
+  assert.equal(normalizeDuetJob('raid aim (cont. 2) (cont 3)'), 'raid aim');
+  assert.equal(normalizeDuetJob('CB4 · paint'), 'CB4 · paint');
+  assert.equal(normalizeDuetJob('recont 2'), 'recont 2');
+  assert.equal(normalizeDuetJob('(cont. 2)'), '');
+  assert.equal(normalizeDuetJob(''), '');
+
+  const dir = mk('d', 'Art Director - Gemini', {}, { job: 'raid aim' });
+  assert.equal(liveDuetPainterOf(dir, [
+    mk('p1', 'Art Painter - Opus', { status: 'closed' }, { job: 'raid aim' }),
+    mk('p2', 'Art Painter - Opus', { status: 'running' }, { job: 'raid aim (cont. 2)' }),
+  ]), 'p2');
+  assert.equal(liveDuetPainterOf(mk('d2', 'Art Director', {}, { job: 'raid aim' }), [
+    mk('p3', 'Art Painter', { status: 'idle' }, { job: 'raid aim cont 10' }),
+  ]), 'p3');
+  assert.equal(liveDuetPainterOf(dir, [
+    mk('p2', 'Art Painter - Opus', { status: 'exited' }, { job: 'raid aim (cont. 2)' }),
+  ]), null);
+  assert.equal(liveDuetPainterOf(mk('d3', 'Art Director', {}, { job: '(cont. 2)' }), [
+    mk('p4', 'Art Painter', { status: 'running' }, { job: '(cont. 3)' }),
+  ]), null, 'empty normalized job never pairs');
 });
 
 // A parkable fake provider (as in worker-close-cap-ttl.test.mjs): sessions survive a park, a send echoes.
