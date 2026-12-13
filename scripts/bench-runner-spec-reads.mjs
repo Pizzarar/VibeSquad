@@ -20,7 +20,7 @@ const MB = Number(arg("mb", 20));
 const ITERS = Number(arg("iters", 20));
 const root = mkdtempSync(path.join(os.tmpdir(), "vs-spec-bench-"));
 const dir = path.join(root, "agents");
-const adapters = { claude: { canPark: true, lazyResume: true } };
+const adapters = { 'fixture-a': { canPark: true, lazyResume: true } };
 const id = "rn-bench";
 
 function writeLog() {
@@ -29,7 +29,7 @@ function writeLog() {
   const now = Date.now();
   let bytes = 0;
   const push = (type, data) => { const l = JSON.stringify({ seq: seq++, ts: now - 3600_000 + seq, type, ...data }); lines.push(l); bytes += l.length + 1; };
-  push("created", { provider: "claude", model: "m", cwd: "/w", meta: { title: id, labels: { team: "t", lane: "l", role: "lead" } }, systemPrompt: "p".repeat(40_000) });
+  push("created", { provider: "fixture-a", model: "m", cwd: "/w", meta: { title: id, labels: { team: "t", lane: "l", role: "lead" } }, systemPrompt: "p".repeat(40_000) });
   push("session", { sessionId: `s-${id}` });
   while (bytes < MB * 1e6) {
     push("input", { text: "next" });

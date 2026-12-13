@@ -18,7 +18,7 @@ import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
-import { customProviders, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
+import { AGY_CLAUDE_FAMILY, customProviders, PROVIDERS, ROUTE_POOLS, providerOfRouteName } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -312,7 +312,8 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
 }
 
 export function defaultAdapters(opts = {}) {
-  const adapters = { claude: createClaudeAdapter(opts) };
+  const nativeAdapter = createClaudeAdapter(opts);
+  const adapters = { [nativeAdapter.name]: nativeAdapter };
   for (const provider of acpProviderIds()) adapters[provider] = createAcpAdapter({ ...opts, provider });
   for (const [alias, target] of Object.entries(PROVIDER_ALIASES)) adapters[alias] = adapters[target];
   return withCustomAdapters(adapters, opts);
@@ -350,6 +351,9 @@ export function maxLiveFromEnv(env = process.env) {
   const n = Number(env.VS_RUNNER_MAX_LIVE);
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_LIVE;
 }
+
+const agyUsageProvider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner;
+const usesAgyUsage = (provider) => (PROVIDER_ALIASES[provider] ?? provider) === agyUsageProvider;
 
 // Concurrent RUNNING TURNS per provider family. Over the cap a send/create is queued (FIFO), never refused.
 const turnProviders = Object.entries(PROVIDERS);
@@ -1057,7 +1061,7 @@ export class Runner {
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
       else if (type === 'session' && data.sessionId) entry.sessionId = data.sessionId;
       else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
-      else if (type === 'turn_done' && (PROVIDER_ALIASES[provider] ?? provider) === 'antigravity-cli') this._pollAgy?.(id);
+      else if (type === 'turn_done' && usesAgyUsage(provider)) this._pollAgy?.(id);
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
       this.store.append(id, type === 'status' ? 'status' : type, data);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
@@ -1410,7 +1414,7 @@ export class Runner {
   // The caller is not exempt: park() re-polls once a process is gone, so a refused poll is retried, never lost.
   _agyBusy() {
     for (const e of this.live.values()) {
-      if ((PROVIDER_ALIASES[e.provider] ?? e.provider) !== 'antigravity-cli') continue;
+      if (!usesAgyUsage(e.provider)) continue;
       if (e.inflight > 0 || (e.heldSince !== null && e.heldSince !== undefined)) return true;
       if (this._mayHoldWork(e) && e.work?.length !== 0) return true;
     }
@@ -1539,7 +1543,7 @@ export class Runner {
     this.live.delete(id);
     entry.handle.kill();
     this._reapAfterEnd(id, entry, 'park');
-    if ((PROVIDER_ALIASES[entry.provider] ?? entry.provider) === 'antigravity-cli') this._pollAgy?.(id); // idea-349: the retry a busy turn_done poll was refused for
+    if (usesAgyUsage(entry.provider)) this._pollAgy?.(id); // idea-349: the retry a busy turn_done poll was refused for
   }
 
   // Drops a pending archive-stop (flag + kill timer): unarchive, park and exit all end that window.
@@ -2916,6 +2920,8 @@ const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;
 export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS };
 export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, validateEffort) {
   const patch = {};
+  const adapterType = PROVIDERS[provider]?.adapter;
+  const nativeConfig = adapterType && adapterType !== 'acp';
   const bad = (what, v) => new Error(`${provider}: unsupported ${what} "${v}"`);
   if (model !== undefined) {
     if (typeof model !== 'string' || !model.trim() || model.startsWith('-')) throw bad('model', model);
@@ -2923,14 +2929,14 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, 
   }
   if (modeId !== undefined) {
     if (typeof modeId !== 'string' || !modeId || modeId.startsWith('-')) throw bad('mode', modeId);
-    if (provider === 'claude') {
-      if (!CLAUDE_PERMISSION_MODES.includes(modeId)) throw new Error(`claude: unsupported mode "${modeId}" (one of ${CLAUDE_PERMISSION_MODES.join(', ')})`);
+    if (nativeConfig) {
+      if (!CLAUDE_PERMISSION_MODES.includes(modeId)) throw new Error(`${provider}: unsupported mode "${modeId}" (one of ${CLAUDE_PERMISSION_MODES.join(', ')})`);
       patch.permissionMode = modeId;
     } else patch.acpMode = modeId;
   }
   if (thinkingOptionId !== undefined) {
-    if (provider === 'claude') {
-      if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`claude: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
+    if (nativeConfig) {
+      if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`${provider}: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
       patch.thinkingOptionId = thinkingOptionId;
     } else if (thinkingOptionId === null) patch.thinkingOptionId = null;
     else {

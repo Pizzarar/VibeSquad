@@ -224,6 +224,8 @@ test('idea-349: Runner._agyBusy: unknown post-turn work, held work and running t
   r.live.set('a', agy({ heldSince: 5 })); assert.equal(r._agyBusy(), true);
   r.live.set('a', agy({ inflight: 1 })); assert.equal(r._agyBusy(), true);
   r.live.set('a', agy({})); assert.equal(r._agyBusy(), false, 'probed clean');
+  r.live.set('a', agy({ provider: 'antigravity', inflight: 1 }));
+  assert.equal(r._agyBusy(), true, 'legacy adapter alias shares the same usage poll');
 });
 
 test('usa-45: unchanged value between two polls still advances the sidecar checkedAt; jsonl does not grow', async () => {

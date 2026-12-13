@@ -2,7 +2,8 @@
 // Pure breakdown from runner.live + held state (idea-631 _bgHeldNow / heldSince / heldWork) + an on-demand cached process
 // snapshot (no polling loop, never kills anything).
 import { snapshotProcesses, shellCmdTail } from './background.mjs';
-import { PROVIDER_ALIASES } from './adapters/acp.mjs';
+import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS } from '../server/provider-registry.mjs';
+import { CODEX_ACP_PACKAGE, PROVIDER_ALIASES } from './adapters/acp.mjs';
 
 export const HEALTH_SNAPSHOT_TTL_MS = 15_000;
 export const HEALTH_SNAPSHOT_FAIL_TTL_MS = 5_000;
@@ -12,6 +13,11 @@ export const ORPHAN_CMD_MAX = 160;
 
 const BUSY_STATUSES = new Set(['running', 'starting', 'initializing', 'working']);
 const JS_RUNTIMES = new Set(['node', 'bun', 'deno', 'npx']);
+const agyProvider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner;
+const opencodeProvider = ROUTE_POOLS[OPENCODE_GO_POOL].runner;
+const claudeProvider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
+const codexCli = CODEX_ACP_PACKAGE.split('/').at(-1);
+const codexProvider = Object.keys(PROVIDERS).find((id) => PROVIDERS[id].cli === codexCli);
 const LINK_SLACK_MS = 50;
 const MAX_DEPTH = 64;
 
@@ -76,29 +82,24 @@ export function matchProviderProcess(proc) {
   const cmd = String(proc.cmd ?? '');
   const exe = imageOf(firstToken(cmd));
 
-  if (img === 'opencode' || exe === 'opencode') return 'opencode';
+  const hasImage = (...names) => names.includes(img) || names.includes(exe);
+  const isClaudeBatch = /--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) ||
+    /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd);
+
+  if (hasImage(PROVIDERS[opencodeProvider].cli)) return opencodeProvider;
   if (JS_RUNTIMES.has(img) || JS_RUNTIMES.has(exe)) {
-    if (/(?:^|[\s"'\\/])opencode(?:\.(?:m?js|cjs))?["']?\s+(?:acp|serve)\b/i.test(cmd)) return 'opencode';
+    if (/(?:^|[\s"'\\/])opencode(?:\.(?:m?js|cjs))?["']?\s+(?:acp|serve)\b/i.test(cmd)) return opencodeProvider;
     if (/(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i.test(cmd) &&
-        (/--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) || /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd))) {
-      return 'claude';
+        isClaudeBatch) {
+      return claudeProvider;
     }
-    if (/(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i.test(cmd)) return 'antigravity-cli';
-    if (/@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return 'codex';
+    if (/(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i.test(cmd)) return agyProvider;
+    if (/@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return codexProvider ?? null;
   }
 
-  if (img === 'claude' || exe === 'claude') {
-    if (/--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) || /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd)) {
-      return 'claude';
-    }
-    return null;
-  }
-
-  if (img === 'agy' || exe === 'agy' || img === 'antigravity-cli' || exe === 'antigravity-cli') {
-    return /\bacp\b/i.test(cmd) ? 'antigravity-cli' : null;
-  }
-
-  if (img === 'codex-acp' || exe === 'codex-acp') return 'codex';
+  if (hasImage(PROVIDERS[claudeProvider].cli)) return isClaudeBatch ? claudeProvider : null;
+  if (hasImage(PROVIDERS[agyProvider].cli, agyProvider)) return /\bacp\b/i.test(cmd) ? agyProvider : null;
+  if (hasImage(codexCli)) return codexProvider ?? null;
 
   return null;
 }

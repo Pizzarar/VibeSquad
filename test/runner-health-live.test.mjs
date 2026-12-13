@@ -109,6 +109,8 @@ test('matchProviderProcess: matches supported provider launchers and ignores unr
   assert.equal(matchProviderProcess({ name: 'claude', cmd: 'claude' }), null);
   assert.equal(matchProviderProcess({ name: 'agy', cmd: 'agy acp' }), 'antigravity-cli');
   assert.equal(matchProviderProcess({ name: 'agy', cmd: 'agy -p /usage' }), null);
+  assert.equal(matchProviderProcess({ name: 'antigravity-cli.exe', cmd: 'antigravity-cli.exe acp' }), 'antigravity-cli');
+  assert.equal(matchProviderProcess({ name: 'codex-acp.exe', cmd: 'codex-acp.exe' }), 'codex');
   assert.equal(matchProviderProcess({ name: 'npx', cmd: 'npx -y @agentclientprotocol/codex-acp' }), 'codex');
   assert.equal(matchProviderProcess({ name: 'bash', cmd: 'bash -c "rg opencode runner/"' }), null);
   assert.equal(matchProviderProcess({ name: 'node', cmd: 'node test/runner-health-live.test.mjs' }), null);

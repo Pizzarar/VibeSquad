@@ -47,7 +47,7 @@ function generate() {
     const lane = ["bug-chaser", "desk", "usage", "wiki", "ui-bois"][i % 5];
     const role = i % 17 === 0 ? "lead" : i % 11 === 0 ? "brainstorm" : "worker";
     const ev = (type, data) => { const l = JSON.stringify({ seq: seq++, ts: (t += 37), type, ...data }) + "\n"; size += Buffer.byteLength(l); return l; };
-    let chunk = ev("created", { provider: i % 3 ? "claude" : "gemini", model: "m", cwd: path.join(root, "wt", lane), meta: { title: `agent ${i}`, team: "vibesquad", lane, role, labels: { team: "vibesquad", lane, role } }, systemPrompt: "You are an agent. " + pad.repeat(8) });
+    let chunk = ev("created", { provider: i % 3 ? "fixture-a" : "fixture-b", model: "m", cwd: path.join(root, "wt", lane), meta: { title: `agent ${i}`, team: "vibesquad", lane, role, labels: { team: "vibesquad", lane, role } }, systemPrompt: "You are an agent. " + pad.repeat(8) });
     chunk += ev("session", { sessionId: `s-${i}`, modes: ["default"], models: [] });
     let k = 0;
     while (size < bytes) {

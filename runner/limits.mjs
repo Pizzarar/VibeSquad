@@ -11,6 +11,12 @@ import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
 import { redactSecrets } from './log.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
+import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS, modelRowByKey } from '../server/provider-registry.mjs';
+
+const agyPool = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
+const agyCli = PROVIDERS[agyPool.runner].cli;
+const opencodeCli = PROVIDERS[ROUTE_POOLS[OPENCODE_GO_POOL].runner].cli;
+const deepseekProvider = modelRowByKey('DEEPSEEK_TOP_MODEL').family;
 
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
 const CLAUDE_WINDOWS = { five_hour: '5h', seven_day: 'weekly' };
@@ -45,7 +51,7 @@ export function parseClaudeRateLimit(m) {
 
 // `agy -p /usage` table. Remaining% -> usedPct. The Gemini pool is provider "antigravity-cli"; the Claude/GPT pool is a
 // separate quota on the Google plan (not the Anthropic account), recorded under its own provider id.
-const AGY_POOLS = { 'Gemini Models': 'antigravity-cli', 'Claude and GPT models': 'antigravity-cli/claude-gpt' };
+const AGY_POOLS = { 'Gemini Models': agyPool.runner, 'Claude and GPT models': agyPool.keys[0] };
 const AGY_WINDOWS = { 'Five Hour Limit Remaining': '5h', 'Weekly Limit Remaining': 'weekly' };
 export function parseAgyUsage(text) {
   const out = [];
@@ -108,7 +114,7 @@ export function runAgyUsage({ spawnImpl, timeoutMs = 30_000, onChild, env = proc
     if (!spawnImpl && underTestRunner()) return reject(new Error('refusing to spawn the real agy under a test runner'));
     let child;
     try {
-      child = spawnNoShell('agy', ['-p', '/usage'], { env, ...(spawnImpl ? { resolved: { file: 'agy', args: [] } } : {}) }, spawnImpl);
+      child = spawnNoShell(agyCli, ['-p', '/usage'], { env, ...(spawnImpl ? { resolved: { file: agyCli, args: [] } } : {}) }, spawnImpl);
     } catch (e) { return reject(e); }
     onChild?.(child);
     let out = '';
@@ -126,7 +132,7 @@ export function runAgyUsage({ spawnImpl, timeoutMs = 30_000, onChild, env = proc
 // idea-701 spike: `agy -p /usage` under its own HOME/XDG dirs starts its own backend (own ports, own ~/.gemini/antigravity-cli state)
 // and leaves live agy sessions alone (verified: live agy pids, listening ports and state-file hashes unchanged), so it needs no
 // "no agy agent mid-turn" guard. Only the sign-in files are copied in (fresh each poll); the scratch home is removed afterwards.
-const AGY_STATE_REL = path.join('.gemini', 'antigravity-cli');
+const AGY_STATE_REL = path.join('.gemini', agyPool.runner);
 const AGY_AUTH_FILES = ['antigravity-oauth-token', 'settings.json', 'installation_id'];
 // The token is copied byte-for-byte and discarded: safe while Google does not rotate refresh tokens (a rotation would stale the real file).
 //
@@ -363,12 +369,12 @@ function extractKeyFromJsonValue(raw) {
  * Under a test runner, never reads the developer's real home (isForbiddenRealUserHome).
  */
 export function findDeepSeekApiKey(opts = {}) {
-  return findOpencodeCredential('deepseek', { envVar: 'DEEPSEEK_API_KEY', ...opts });
+  return findOpencodeCredential(deepseekProvider, { envVar: 'DEEPSEEK_API_KEY', ...opts });
 }
 
 /** usa-93: the stored OpenCode Go auth (`opencode auth` integration `opencode-go`), same lookup order as findDeepSeekApiKey. */
 export function findOpencodeGoAuth(opts = {}) {
-  return findOpencodeCredential('opencode-go', { envVar: 'OPENCODE_GO_API_KEY', ...opts });
+  return findOpencodeCredential(OPENCODE_GO_POOL, { envVar: 'OPENCODE_GO_API_KEY', ...opts });
 }
 
 /** A key opencode already stores for `integration` (env var first, then opencode.db, then legacy auth.json / opencode.json). */
@@ -380,9 +386,9 @@ export async function findOpencodeCredential(integration, { envVar, env = proces
   if (!realHome || isForbiddenRealUserHome(realHome)) return null;
 
   const dataRoots = [
-    env?.XDG_DATA_HOME ? path.join(env.XDG_DATA_HOME, 'opencode') : null,
-    path.join(realHome, '.local', 'share', 'opencode'),
-    env?.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'opencode') : null,
+    env?.XDG_DATA_HOME ? path.join(env.XDG_DATA_HOME, opencodeCli) : null,
+    path.join(realHome, '.local', 'share', opencodeCli),
+    env?.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, opencodeCli) : null,
   ].filter(Boolean);
 
   for (const root of [...new Set(dataRoots)]) {
@@ -408,8 +414,8 @@ export async function findOpencodeCredential(integration, { envVar, env = proces
 
   const configRoots = [
     ...dataRoots,
-    env?.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, 'opencode') : null,
-    path.join(realHome, '.config', 'opencode'),
+    env?.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, opencodeCli) : null,
+    path.join(realHome, '.config', opencodeCli),
   ].filter(Boolean);
 
   for (const root of [...new Set(configRoots)]) {
@@ -436,10 +442,10 @@ export async function findOpencodeCredential(integration, { envVar, env = proces
  */
 export async function fetchDeepSeekBalance({ key, fetchImpl, timeoutMs = CREDIT_FETCH_TIMEOUT_MS, url = DEEPSEEK_BALANCE_URL } = {}) {
   const apiKey = typeof key === 'string' ? key.trim() : '';
-  if (!apiKey) return { provider: 'deepseek', balance: null, currency: null, status: 'no-key' };
+  if (!apiKey) return { provider: deepseekProvider, balance: null, currency: null, status: 'no-key' };
   if (!fetchImpl && underTestRunner()) throw new Error('refusing to fetch DeepSeek balance under a test runner');
   const doFetch = fetchImpl ?? globalThis.fetch;
-  if (typeof doFetch !== 'function') return { provider: 'deepseek', balance: null, currency: null, status: 'error' };
+  if (typeof doFetch !== 'function') return { provider: deepseekProvider, balance: null, currency: null, status: 'error' };
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   timer.unref?.();
@@ -449,13 +455,13 @@ export async function fetchDeepSeekBalance({ key, fetchImpl, timeoutMs = CREDIT_
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
       signal: ac.signal,
     });
-    if (!res?.ok) return { provider: 'deepseek', balance: null, currency: null, status: 'error' };
+    if (!res?.ok) return { provider: deepseekProvider, balance: null, currency: null, status: 'error' };
     const body = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
     const parsed = parseDeepSeekBalance(body);
-    if (!parsed) return { provider: 'deepseek', balance: null, currency: null, status: 'error' };
-    return { provider: 'deepseek', balance: parsed.balance, currency: parsed.currency, status: 'ok' };
+    if (!parsed) return { provider: deepseekProvider, balance: null, currency: null, status: 'error' };
+    return { provider: deepseekProvider, balance: parsed.balance, currency: parsed.currency, status: 'ok' };
   } catch {
-    return { provider: 'deepseek', balance: null, currency: null, status: 'error' };
+    return { provider: deepseekProvider, balance: null, currency: null, status: 'error' };
   } finally {
     clearTimeout(timer);
   }
@@ -463,7 +469,7 @@ export async function fetchDeepSeekBalance({ key, fetchImpl, timeoutMs = CREDIT_
 
 export const PREPAID_CREDIT_PROVIDERS = Object.freeze([
   Object.freeze({
-    provider: 'deepseek',
+    provider: deepseekProvider,
     resolveKey: findDeepSeekApiKey,
     fetchBalance: fetchDeepSeekBalance,
   }),
@@ -587,7 +593,7 @@ export function createCreditPoller({
 // The token is never logged, returned or written: every error path runs through redactSecrets.
 
 export const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
-export const OPENCODE_GO_PROVIDER = 'opencode-go';
+export const OPENCODE_GO_PROVIDER = OPENCODE_GO_POOL;
 export const GO_USAGE_POLL_INTERVAL_MS = 30 * 60_000;
 export const GO_USAGE_MAX_BACKOFF_MS = 6 * 3600_000;
 export const GO_USAGE_STATE_FILE = 'opencode-go-usage.json';
