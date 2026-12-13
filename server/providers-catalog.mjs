@@ -5309,7 +5309,7 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
     if (sub === "models") return sendJson(res, 200, await getModels(url.searchParams.get("provider") ?? "", opts));
     if (sub === "modes") return sendJson(res, 200, await getModes(url.searchParams.get("provider") ?? "", opts));
     // Light route for the banner poll: limits.jsonl + the alert state only, no usage fold.
-    if (sub === "quota-alerts") { const tripwires = activeTripwireAlerts(home); return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(readLimits(home), home), ...(tripwires.length ? { tripwireAlerts: tripwires } : {}) }); }
+    if (sub === "quota-alerts") { const tripwires = activeTripwireAlerts(home); return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(readLimits(home), home), tripwireAlerts: tripwires }); }
     if (sub === "usage") return sendJson(res, 200, await getUsageAsync({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview }));
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {

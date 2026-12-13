@@ -21,8 +21,10 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts }: { canOpenU
         const res = await fetch(QUOTA_ALERTS_URL);
         if (!res.ok) return;
         const j = await res.json();
-        if (live && Array.isArray(j?.quotaAlerts)) setAlerts(j.quotaAlerts);
-        if (live && Array.isArray(j?.tripwireAlerts)) setTripwires(j.tripwireAlerts); // usa-98 burn / wow lines
+        if (live && Array.isArray(j?.quotaAlerts)) {
+          setAlerts(j.quotaAlerts);
+          setTripwires(Array.isArray(j?.tripwireAlerts) ? j.tripwireAlerts : []); // usa-98 burn / wow lines; absent/empty clears expired ones
+        }
       } catch { /* endpoint slow/down: keep last alerts */ }
     };
     void load();

@@ -73,7 +73,7 @@ test("burn delivery: push (kind usage-alert), Overlord send, one log metric, no 
   await r.burn();
   assert.equal(r.pushes.length, 1);
   assert.equal(r.pushes[0].kind, "usage-alert");
-  assert.deepEqual(r.calls[0], ["who", "lead", "--lane", "vibesquad"]);
+  assert.deepEqual(r.calls[0], ["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"]);
   const send = r.calls.filter((c) => c[0] === "send");
   assert.equal(send.length, 1);
   assert.equal(send[0][1], "rn-aaa111");

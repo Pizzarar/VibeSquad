@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
+import { QUOTA_WINDOW_MS } from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
@@ -62,6 +63,17 @@ export function relTime(resetsAt, now) {
   return `in ${Math.round(mins / 1440)}d`;
 }
 
+/** Drop long-dead dedupe keys. Keys with a parseable resetsAt age out by that; only keys without one fall back to firedAt. */
+export function pruneFired(state, t) {
+  let changed = false;
+  for (const [k, v] of Object.entries(state.fired)) {
+    const reset = Date.parse(k.split("|")[2] ?? "");
+    const dead = Number.isFinite(reset) ? reset < t - STATE_KEEP_MS : (!v?.firedAt || Date.parse(v.firedAt) < t - STATE_KEEP_MS);
+    if (dead) { delete state.fired[k]; changed = true; }
+  }
+  return changed;
+}
+
 /**
  * One check. Deps: readLimits(home), push(payload), runVs(args), now(). Persists the dedupe key BEFORE sending (at most once per crossing).
  * Returns the alerts fired this call.
@@ -75,11 +87,7 @@ export async function checkQuotaAlerts({ home, readLimits, push, pushEnabled = (
   if (!fresh.length) return firedNow;
   const firedAt = new Date(t).toISOString();
   for (const l of fresh) state.fired[alertKey(l)] = { firedAt, usedPct: l.usedPct };
-  for (const [k, v] of Object.entries(state.fired)) { // prune long-dead windows
-    const reset = Date.parse(k.split("|")[2] ?? "");
-    if (Number.isFinite(reset) && reset < t - STATE_KEEP_MS) delete state.fired[k];
-    else if (!v?.firedAt || Date.parse(v.firedAt) < t - STATE_KEEP_MS) delete state.fired[k];
-  }
+  pruneFired(state, t);
   writeQuotaState(home, state);
   for (const l of fresh) {
     const label = `${cap(l.provider)} ${l.window}`;
@@ -126,7 +134,7 @@ export function isoWeek(ms) {
 }
 
 /** Weekly-window rows (every pool) that burn too fast or used too much right after a rollover. */
-export function burnCrossings(limits, { now = Date.now(), perHour = BURN_ALERT_PCT_PER_HOUR, earlyPct = BURN_ALERT_EARLY_PCT, earlyHours = BURN_ALERT_EARLY_HOURS } = {}) {
+export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDOW_MS, perHour = BURN_ALERT_PCT_PER_HOUR, earlyPct = BURN_ALERT_EARLY_PCT, earlyHours = BURN_ALERT_EARLY_HOURS } = {}) {
   const out = [];
   for (const l of limits ?? []) {
     if (!l || !/^weekly/.test(String(l.window ?? ""))) continue;
@@ -134,7 +142,8 @@ export function burnCrossings(limits, { now = Date.now(), perHour = BURN_ALERT_P
     if (!Number.isFinite(reset) || reset <= now) continue;
     const used = Number(l.usedPct);
     if (!Number.isFinite(used)) continue;
-    const sinceRoll = now - (reset - WEEKLY_WINDOW_MS);
+    const winMs = windowMs[String(l.window)] ?? WEEKLY_WINDOW_MS;
+    const sinceRoll = now - (reset - winMs);
     const rate = Number(l.burnPctPerHour) > perHour;
     const early = sinceRoll >= 0 && sinceRoll <= earlyHours * 3600_000 && used > earlyPct;
     if (rate || early) out.push({ ...l, reason: rate ? "rate" : "early", sinceRollHours: Math.round(Math.max(0, sinceRoll) / 360_000) / 10 });
@@ -148,25 +157,28 @@ export function wowWindows(ledger, now = Date.now()) {
   const dayIdx = (s) => { const t = Date.parse(`${String(s).slice(0, 10)}T00:00:00Z`); return Number.isFinite(t) ? Math.floor(t / 86400_000) : null; };
   const mk = () => ({ units: 0, tokens: 0, runs: 0 });
   const cur = mk(), prior = mk();
+  let poolless = false; // a day row in either window without byPool (pre-rollout)
   const bucket = (i) => (i === null ? null : i >= today - 7 && i <= today - 1 ? cur : i >= today - 14 && i <= today - 8 ? prior : null);
   for (const r of ledger ?? []) {
-    if (r?.kind === "unit") { const b = bucket(dayIdx(r.ts)); if (b) b.units += 1; }
+    if (r?.kind === "unit" && !r.excluded) { const b = bucket(dayIdx(r.ts)); if (b) b.units += 1; }
     else if (r?.kind === "day") {
       const b = bucket(dayIdx(r.day));
       if (!b) continue;
       b.tokens += Number(r.totalTokens) || 0;
+      if (!r.byPool) poolless = true;
       for (const p of Object.values(r.byPool ?? {})) b.runs += Number(p?.runs) || 0;
     }
   }
-  return { cur, prior };
+  return { cur, prior, poolless };
 }
 
 /** Metrics whose rolling-7d per-unit value is > increase above the prior 7d; none when either window has < minUnits. */
 export function wowCrossings(ledger, { now = Date.now(), increase = WOW_ALERT_INCREASE, minUnits = WOW_MIN_UNITS } = {}) {
-  const { cur, prior } = wowWindows(ledger, now);
+  const { cur, prior, poolless } = wowWindows(ledger, now);
   if (cur.units < minUnits || prior.units < minUnits) return [];
   const out = [];
   for (const [metric, field] of [["tokensPerUnit", "tokens"], ["runsPerUnit", "runs"]]) {
+    if (field === "runs" && poolless) continue; // pre-byPool day rows carry no run counts: the ratio would be skewed
     const c = cur[field] / cur.units, p = prior[field] / prior.units;
     if (p > 0 && c > p * (1 + increase)) out.push({ metric, current: Math.round(c * 10) / 10, prior: Math.round(p * 10) / 10, pct: Math.round(((c - p) / p) * 100), curUnits: cur.units, priorUnits: prior.units });
   }
@@ -179,7 +191,7 @@ const wowText = (w) => `Week over week: ${w.metric === "tokensPerUnit" ? "tokens
 
 /** Resolve the hub Overlord (`vs who lead --lane vibesquad`) at fire time: first rn-id in the output, or null. */
 export async function resolveOverlord(runVs) {
-  const r = await Promise.resolve(runVs(["who", "lead", "--lane", "vibesquad"])).catch(() => null);
+  const r = await Promise.resolve(runVs(["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"])).catch(() => null);
   return r?.ok ? (/\brn-[0-9a-f]+\b/.exec(r.out ?? "")?.[0] ?? null) : null;
 }
 
@@ -200,8 +212,9 @@ async function deliverTripwire({ text, tag, url, extra, push, pushEnabled, runVs
 export async function checkBurnAlerts({ home, readLimits, push, pushEnabled = () => true, runVs, now = Date.now, log = () => {}, ...opts } = {}) {
   const t = now();
   const state = readQuotaState(home);
+  const pruned = pruneFired(state, t);
   const fresh = burnCrossings(readLimits(home), { now: t, ...opts }).filter((l) => !state.fired[burnKey(l)]);
-  if (!fresh.length) return [];
+  if (!fresh.length) { if (pruned) writeQuotaState(home, state); return []; }
   const firedAt = new Date(t).toISOString();
   for (const l of fresh) state.fired[burnKey(l)] = { firedAt, usedPct: l.usedPct, kind: "burn", text: burnText(l), provider: l.provider, window: l.window, resetsAt: l.resetsAt };
   writeQuotaState(home, state);
@@ -219,8 +232,9 @@ export async function checkWowAlerts({ home, readLedger, push, pushEnabled = () 
   const t = now();
   const week = isoWeek(t);
   const state = readQuotaState(home);
+  const pruned = pruneFired(state, t);
   const fresh = wowCrossings(readLedger(home), { now: t, ...opts }).filter((w) => !state.fired[wowKey(week, w.metric)]);
-  if (!fresh.length) return [];
+  if (!fresh.length) { if (pruned) writeQuotaState(home, state); return []; }
   const firedAt = new Date(t).toISOString();
   for (const w of fresh) state.fired[wowKey(week, w.metric)] = { firedAt, kind: "wow", text: wowText(w), metric: w.metric };
   writeQuotaState(home, state);
