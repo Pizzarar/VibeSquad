@@ -18,7 +18,7 @@ import { USER_PROFILES } from "./helpers/route-golden.mjs";
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
 const ag = (arm, labels = {}) => ({ createdAt: "2026-11-27T00:00:00Z", labels: { lane: "feat", team: "mx", role: "worker", ...(arm ? { "vs.arm": arm } : {}), ...labels } });
-const base = (extra = {}) => ({ team: "mx", profile: "Implement", stakes: "normal", labels: {}, lane: "feat", listAgents: async () => [], capProbe: async () => ({}), ...extra });
+const base = (extra = {}) => ({ arms: IMPLEMENTER_ARMS, team: "mx", profile: "Implement", stakes: "normal", labels: {}, lane: "feat", listAgents: async () => [], capProbe: async () => ({}), ...extra });
 
 function home(caps) {
   const h = mkdtempSync(join(tmpdir(), "x2-carbon-home-"));
@@ -42,6 +42,7 @@ function ctxWith(agents, over = {}) {
   };
   const TEAMS = [{ id: "mx", name: "Matrix", paths: ["matrix"], lanes: [{ id: "feat", name: "Feat" }] }];
   const ctx = createContext({
+    implementerArms: IMPLEMENTER_ARMS,
     env: { VIBESQUAD_HOME: home() },
     ...verifiedIdentity({ agentId: "rn-bud1", team: "mx", lane: "feat", role: "brainstorm" }, { backend, teams: TEAMS }),
     cwd: "/w",

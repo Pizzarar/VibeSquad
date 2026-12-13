@@ -96,7 +96,7 @@ test("B6 family resolution: each row by bare id, opencode/<id>, provider + model
   assert.deepEqual(servedFamilies("opencode").sort(), ["deepseek", "llama", "qwen"]);
 });
 
-test("B6 pools: own routes (never opencode), runner opencode, no role chain walks them, ladder slots mid/cheap", () => {
+test("B6 pools: own routes (never opencode), runner opencode, no role chain walks them, no automatic ladder slots", () => {
   assert.deepEqual(routesOfFamily("qwen"), [OPENCODE_QWEN_POOL]);
   assert.deepEqual(routesOfFamily("llama"), [OPENCODE_LLAMA_POOL]);
   assert.deepEqual(routesOfFamily("deepseek"), ["opencode"], "a Qwen writer never takes DeepSeek off the Review chain");
@@ -110,8 +110,8 @@ test("B6 pools: own routes (never opencode), runner opencode, no role chain walk
   assert.equal(runnerProviderOf("agy-claude"), "antigravity-cli", "agy-claude unchanged");
   assert.equal(reviewFamilyOf("agy-claude", "gemini-4-neon"), "claude", "agy-claude pool is not lineage-strict (pre-B6 answer kept)");
   assert.equal(runnerProviderOf("claude"), "claude");
-  assert.deepEqual(DEFAULT_TIER_LADDER[OPENCODE_QWEN_POOL], { mid: { model: QWEN_MID_MODEL }, cheap: { model: QWEN_LOCAL_MODEL } });
-  assert.deepEqual(DEFAULT_TIER_LADDER[OPENCODE_LLAMA_POOL], { mid: { model: LLAMA_MID_MODEL }, cheap: { model: LLAMA_LOCAL_MODEL } });
+  assert.equal(DEFAULT_TIER_LADDER[OPENCODE_QWEN_POOL], undefined);
+  assert.equal(DEFAULT_TIER_LADDER[OPENCODE_LLAMA_POOL], undefined);
 });
 
 test("B6 lines: tierA refuses the local line (tierA-no-local), allows plus/maverick; normal allows both", () => {
@@ -563,7 +563,7 @@ test("r1 L4: providers.custom is re-stat'ed at most every 2 s; resetDisabledCach
   assert.deepEqual(readCustomProviderList().map((e) => e.id), ["fake-b", "fake-c"]);
 });
 
-test("B6 `vs profiles --roles` lists the Qwen / Llama ladder rows", () => {
+test("B6 `vs profiles --roles` omits the Qwen / Llama ladder rows", () => {
   const dir = tmp("vs-b6-cli-");
   const profilesPath = join(dir, "profiles.json");
   writeFileSync(profilesPath, JSON.stringify({ version: 1, profiles: [] }), "utf8");
@@ -574,6 +574,6 @@ test("B6 `vs profiles --roles` lists the Qwen / Llama ladder rows", () => {
     env: { ...env, VIBESQUAD_HOME: dir, PASEO_HOME: join(dir, "paseo"), VIBESQUAD_PROFILES_PATH: profilesPath, VIBESQUAD_PORT: "1" },
   });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, new RegExp(`^opencode-qwen: - \\| ${QWEN_MID_MODEL} \\| ${QWEN_LOCAL_MODEL.replace(/[.]/g, "\\.")}$`, "m"));
-  assert.match(r.stdout, new RegExp(`^opencode-llama: - \\| ${LLAMA_MID_MODEL.replace(/[.]/g, "\\.")} \\| ${LLAMA_LOCAL_MODEL.replace(/[.]/g, "\\.")}$`, "m"));
+  assert.doesNotMatch(r.stdout, /^opencode-qwen:/m);
+  assert.doesNotMatch(r.stdout, /^opencode-llama:/m);
 });

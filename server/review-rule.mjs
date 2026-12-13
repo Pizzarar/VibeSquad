@@ -14,7 +14,7 @@
 //      "", "  " or null is such a token (r2, rn-919b2d98d937 H1), as is an empty piece of a list ("claude+").
 //   4. No writer at all (omitted / undefined or []: nothing recorded, no label) = the whole chain and no self grant
 //      (nobody is "the same family"). Nothing else means "absent".
-import { PROVIDERS, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, automaticRung, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
 
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
@@ -31,21 +31,9 @@ export function crossCapFamilies(family) {
   return REVIEW_CHAIN.filter((f) => !own.includes(f));
 }
 
-/** Tier-ladder rungs a registry row can hold (stakes-ladder.mjs TIERS; not imported: that module reads files). */
-const RUNG_TIERS = ["top", "mid", "cheap"];
-
-/**
- * Whether `family`'s own route has a ladder rung in the registry (a row of that family on that pool whose bestRoles name a
- * top/mid/cheap rung). spawn-route.mjs crossLineRoute picks the self-review model from the route's rungs, so a family with
- * none (codex: it negotiates its model per login) self-reviews only when the Review spawn pins one of its models; the text
- * says so instead of promising an unpinned self-review.
- */
+/** Only active Review fits count. A provider may have rungs for other roles only. */
 export function hasOwnRung(family) {
-  const route = crossLineProviderOf(family);
-  if (!route) return false;
-  return Object.entries(PROVIDERS).some(([id, p]) =>
-    (p.models ?? []).some((m) => m.family === family && (m.pool ?? id) === route && (m.bestRoles ?? []).some((b) => RUNG_TIERS.includes(b.stakes))),
-  );
+  return runnableReviewLines(family).length > 0;
 }
 
 /**
@@ -59,12 +47,8 @@ export function runnableReviewLines(family) {
   const route = crossLineProviderOf(fam);
   if (!fam || !route) return [];
   const have = new Set();
-  for (const [id, p] of Object.entries(PROVIDERS)) {
-    for (const m of p.models ?? []) {
-      if (m.family !== fam || (m.pool ?? id) !== route || !(m.bestRoles ?? []).some((b) => RUNG_TIERS.includes(b.stakes))) continue;
-      const line = modelLineOf(fam, m.id);
-      if (line) have.add(line);
-    }
+  for (const [tier, rung] of Object.entries(DEFAULT_TIER_LADDER[route] ?? {})) {
+    if (automaticRung(route, tier, "review", rung.model)) have.add(modelLineOf(fam, rung.model));
   }
   return familyLines(fam).reviewLines.filter((l) => have.has(l));
 }

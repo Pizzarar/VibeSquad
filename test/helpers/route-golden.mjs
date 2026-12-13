@@ -19,7 +19,7 @@ export const GOLDEN = [
   ["Work Order - DSP", "worker", O, "deepseek/deepseek-v4-pro", "high", "build"],
   ["Review - Gemini", "worker", A, "gemini-4-neon", "medium", "default"],
   ["Review - Sonnet", "worker", C, "claude-sonnet-5-5", "medium", "auto"],
-  ["Pre-check - Flash", "worker", A, "gemini-4-neon-low", "low", "default"],
+  ["Pre-check - Flash", "worker", A, "gemini-4-hydrogen-low", "low", "default"],
   ["Art Director - Gemini", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
   ["Art Painter - Opus", "worker", C, "claude-opus-5-5", "medium", "auto"],
   ["Implement - Gemini (trial)", "worker", A, "gemini-4-neon", "medium", "accept-edits"],
@@ -42,9 +42,7 @@ for (const f of [C, A, O]) for (const s of [...CAP_SETS]) CAP_SETS.push([...s, f
 export const TODAY_FIXTURE = JSON.parse(readFileSync(new URL("../fixtures/route-golden-today-b634cc9a.json", import.meta.url), "utf8"));
 
 // Deliberate route changes since b634cc9a, applied as explicit literal deltas on top of the pinned rows (the fixture
-// itself stays byte-for-byte): R7 (docs/PLAN_PER_ROLES_LADDER_1125.md, 2026-11-25) mechanical stakes on opencode run
-// DeepSeek Flash instead of keeping the landed profile's v4-pro (32 rows; provider, effort and mode unchanged).
-const R7_OPENCODE_MECHANICAL_MODEL = "deepseek/deepseek-flash";
+// itself stays byte-for-byte). R2 removes direct DeepSeek as a failover destination.
 // A2 (idea-986, PLAN_PER_ROLES_LADDER_1125 Amend 11-25 Per3): the claude mechanical rung is Claude Haiku (was Sonnet/low).
 // Every pinned claude+mechanical row must still read Sonnet/low, so a fixture change cannot hide behind this delta.
 const A2_CLAUDE_MECHANICAL_FROM = "claude-sonnet-5-5";
@@ -58,8 +56,9 @@ export function today(name, caps, stakes) {
   const i = byCaps[capKey]?.[stakes === undefined ? "(none)" : stakes];
   if (i === undefined) throw new Error(`no pinned golden row for ${name} caps=[${caps}] stakes=${stakes}`);
   const [provider, pinnedModel, effort, modeId] = TODAY_FIXTURE.rows[i];
-  let model = pinnedModel;
-  if (stakes === "mechanical" && provider === O) model = R7_OPENCODE_MECHANICAL_MODEL;
+  if (provider === O && TODAY_FIXTURE.rows[byCaps[""].normal][0] !== O) return today(name, [...caps, O], stakes);
+  let model = pinnedModel === "gemini-4-neon-low" ? "gemini-4-hydrogen-low" : pinnedModel;
+  if (provider === O) return row(...TODAY_FIXTURE.rows[byCaps[""].normal]);
   if (stakes === "mechanical" && provider === C) {
     if (pinnedModel !== A2_CLAUDE_MECHANICAL_FROM || effort !== "low") {
       throw new Error(`A2 delta: pinned claude mechanical row for ${name} caps=[${caps}] is ${pinnedModel}/${effort}, not Sonnet/low`);
@@ -82,7 +81,7 @@ const A2_TOP = {
   [C]: row(C, "claude-opus-5-5", "high", "auto"),
   [A]: row(A, "gemini-4-neon", "high", "accept-edits"),
 };
-const A2_CHEAP = { [A]: row(A, "gemini-4-neon-low", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
+const A2_CHEAP = { [A]: row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), [C]: row(C, "claude-haiku-5-5", "low", "auto") };
 
 /** True when the hook reroutes this old name (opencode capped). */
 export const a2Rerouted = (name, caps) => A2_REROUTED_NAMES.includes(name) && caps.includes(O);
@@ -91,6 +90,7 @@ export const a2Rerouted = (name, caps) => A2_REROUTED_NAMES.includes(name) && ca
 export function todayHook(name, caps, stakes) {
   if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
+  if (!tierA && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");
   const [rungs, order] = tierA ? [A2_TOP, [AGY, C, A]] : [A2_CHEAP, [A, C]];
   return { ...rungs[order.find((f) => !caps.includes(f)) ?? order[0]] };
 }

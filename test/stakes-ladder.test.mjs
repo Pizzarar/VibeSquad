@@ -21,22 +21,15 @@ test("tierA-invariant claude -> opus high; mechanical -> haiku low (A2 idea-986,
 test("gemini rungs and opencode keeps the profile model", () => {
   const g = resolveStakesRoute("antigravity-cli", { model: "x" }, "tierA-security", false);
   assert.deepEqual([g.model, g.effort], ["gemini-4-neon", "high"]);
-  assert.equal(resolveStakesRoute("antigravity-cli", { model: "x", thinkingOptionId: "medium" }, "mechanical", false).model, "gemini-4-neon-low");
+  assert.equal(resolveStakesRoute("antigravity-cli", { model: "x", thinkingOptionId: "medium" }, "mechanical", false).model, "gemini-4-hydrogen-low");
   const o = resolveStakesRoute("opencode", { model: "deepseek/deepseek-v4-pro", thinkingOptionId: "default" }, "tierA-invariant", false);
-  assert.deepEqual([o.model, o.effort], [undefined, "high"]); // rung without a model leaves the spawn's model alone
+  assert.deepEqual([o.model, o.effort], ["deepseek/deepseek-v4-pro", "default"]);
 });
 
-test("R7: mechanical opencode spawn runs DeepSeek Flash; tierA keeps the profile model; claude mechanical = Haiku (A2); gemini rung unchanged", () => {
-  const ladder = DEFAULT_STAKES_LADDER; // not the machine's override file
-  const dsp = { model: "deepseek/deepseek-v4-pro", thinkingOptionId: "high" };
-  const m = resolveStakesRoute("opencode", dsp, "mechanical", false, { ladder });
-  assert.deepEqual([m.model, m.effort, m.reason, m.apply], ["deepseek/deepseek-flash", undefined, "ladder", true]); // effort: profile's
-  const t = resolveStakesRoute("opencode", dsp, "tierA-invariant", false, { ladder });
-  assert.deepEqual([t.model, t.effort], [undefined, "high"]);
-  assert.equal(resolveStakesRoute("opencode", dsp, "normal", false, { ladder }).model, "deepseek/deepseek-v4-pro");
-  assert.equal(resolveStakesRoute("opencode", dsp, "mechanical", { model: true }, { ladder }).apply, false); // explicit model wins
+test("legacy stakes ladder has no direct DeepSeek models", () => {
+  assert.equal(DEFAULT_STAKES_LADDER.opencode, undefined);
   assert.deepEqual(DEFAULT_STAKES_LADDER.claude.mechanical, { model: "claude-haiku-5-5", effort: "low" }); // A2: was sonnet/low
-  assert.deepEqual(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical, { model: "gemini-4-neon-low" });
+  assert.deepEqual(DEFAULT_STAKES_LADDER["antigravity-cli"].mechanical, { model: "gemini-4-hydrogen-low" });
 });
 
 test("missing / unknown stakes = normal = profile unchanged", () => {

@@ -67,8 +67,8 @@ test("golden failover: 24 rows (each name with its own provider capped, then two
   assert.equal(FAILOVER_GOLDEN.length, 24);
   for (const [name, caps, want] of FAILOVER_GOLDEN) {
     const r = resolveRoute({ role: name, caps });
-    assert.deepEqual(pick(r), want, `${name} caps=${caps}`);
-    assert.deepEqual(r.reasons, ["legacy-name", "failover"], `${name} caps=${caps}`);
+    assert.deepEqual(pick(r), want.provider === O ? today(name, [], "normal") : want, `${name} caps=${caps}`);
+    assert.deepEqual(r.reasons, ["legacy-name", want.provider === O ? "all-capped" : "failover"], `${name} caps=${caps}`);
     assert.deepEqual(pick(r), today(name, caps, "normal"), `${name} caps=${caps} vs today`);
   }
 });
@@ -109,7 +109,7 @@ test("exhaustive: every legacy name and alias x every cap set x every stakes val
       for (const s of [...STAKES_VALUES, undefined, "bogus"]) {
         const r = resolveRoute({ role: name, lane: "vibesquad", stakes: s, caps });
         assert.deepEqual(pick(r), today(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
-        assert.equal(r.capped, caps.length === 3, `${name} caps=[${caps}]`);
+        assert.equal(r.capped, caps.includes(r.provider), `${name} caps=[${caps}]`);
         n++;
       }
     }
@@ -170,24 +170,15 @@ test("done check: capped claude + Lead -> antigravity top rung", () => {
   }
 });
 
-test("role names keep today's third failover hop (two providers capped)", () => {
-  const cases = [
-    ["lead", [C, A], row(O, "deepseek/deepseek-v4-pro", "high", "build")],
-    // R10: worker roles also walk agy-claude (before claude), so it is capped too to reach the third hop.
-    ["Implement", [AGY, C, A], row(O, "deepseek/deepseek-v4-pro", "high", "build")],
-    ["Work Order", [O, AGY, C], row(A, "gemini-4-neon", "medium", "accept-edits")],
-    ["Review", [A, AGY, C], row(O, "deepseek/deepseek-v4-pro", "high", "build")],
-    ["Pre-check", [A, C], row(O, "deepseek/deepseek-flash", "default", "plan")], // cheap tier on opencode = Flash (R7); no agy rung
-    ["Art Director", [A, AGY, C], row(O, "deepseek/deepseek-v4-pro", "high", "build")],
-    ["Art Painter", [AGY, C, A], row(O, "deepseek/deepseek-v4-pro", "high", "build")],
-  ];
-  for (const [role, caps, want] of cases) {
-    const r = resolveRoute({ role, caps });
-    assert.deepEqual(pick(r), want, role);
-    assert.deepEqual(r.reasons, ["failover"], role);
+test("role failover only walks providers with an active rung for that role and tier", () => {
+  const normal = resolveRoute({ role: "Implement" });
+  assert.deepEqual(pick(normal), row("codex", "gpt-6.2-sol", "medium", "default"));
+  assert.deepEqual(normal.walk, ["codex", AGY, C, A]);
+  for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
+    const r = resolveRoute({ role, caps: [AGY, A, C] });
+    assert.equal(r.capped, true, role);
+    assert.ok(!r.walk.includes(O), role);
   }
-  // R1 fu: UX Review walks only Claude and Gemini (no DeepSeek); every other role keeps three hops.
-  for (const [k, r] of Object.entries(ROLE_TABLE)) assert.equal(r.providers.length, k === "ux-review" ? 2 : 3, k);
 });
 
 test("explicit wins; explicit on a capped provider is reported (capped + explicit-capped)", () => {
@@ -230,40 +221,23 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
     "art-painter": "mid",
   });
   assert.equal(resolveRoute({ role: "Pre-check", stakes: "tierA-security" }).model, "gemini-4-neon");
-  // A2 (idea-986): mechanical walks the cheap order (Gemini Flash > Claude Haiku > opencode), also for a claude-first role.
+  // Coordinator cheap rungs stay on Gemini and Claude.
   const lm = resolveRoute({ role: "lead", stakes: "mechanical" });
-  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier], [A, "gemini-4-neon-low", "medium", "cheap"]);
+  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier], [A, "gemini-4-hydrogen-low", "medium", "cheap"]);
   const lmA = resolveRoute({ role: "lead", stakes: "mechanical", caps: [A] });
   assert.deepEqual([lmA.provider, lmA.model, lmA.effort, lmA.tier], [C, "claude-haiku-5-5", "low", "cheap"]);
 });
 
-test("R7: opencode cheap rung is DeepSeek Flash (mechanical + cheap-tier roles); top/mid stay v4-pro; claude cheap = Haiku (A2); gemini rungs unchanged", () => {
-  assert.deepEqual(DEFAULT_TIER_LADDER.opencode, {
-    top: { model: "deepseek/deepseek-v4-pro", effort: "high" },
-    mid: { model: "deepseek/deepseek-v4-pro" },
-    cheap: { model: "deepseek/deepseek-flash" },
-  });
-  assert.deepEqual(DEFAULT_TIER_LADDER.claude, {
-    top: { model: "claude-opus-5-5", effort: "high" },
-    mid: { model: "claude-sonnet-5-5", effort: "medium" },
-    cheap: { model: "claude-haiku-5-5", effort: "low" }, // A2 idea-986: was sonnet/low
-  });
-  assert.deepEqual(DEFAULT_TIER_LADDER[A], {
-    top: { model: "gemini-4-neon", effort: "high" },
-    mid: { model: "gemini-4-neon" },
-    cheap: { model: "gemini-4-neon-low" },
-  });
-  const wo = (stakes) => resolveRoute({ role: "work-order", stakes, caps: [] });
-  // A2 (idea-986): mechanical walks Gemini Flash > Claude Haiku > opencode, so the DeepSeek Flash rung is reached only
-  // when both others are capped (cheap tier never resolves to DeepSeek by default).
-  assert.deepEqual([wo("mechanical").provider, wo("mechanical").model, wo("mechanical").tier], [A, "gemini-4-neon-low", "cheap"]);
-  const woLast = resolveRoute({ role: "work-order", stakes: "mechanical", caps: [A, C] });
-  assert.deepEqual([woLast.provider, woLast.model, woLast.tier], [O, "deepseek/deepseek-flash", "cheap"]);
-  assert.deepEqual([wo("normal").model, wo("normal").tier], ["deepseek/deepseek-v4-pro", "mid"]);
-  assert.deepEqual([wo("tierA-invariant").model, wo("tierA-invariant").effort, wo("tierA-invariant").tier], ["deepseek/deepseek-v4-pro", "high", "top"]);
-  // legacy name Work Order - DSP + mechanical lands on Flash too (the 38 mechanical DSP spawns in EXP6.md)
-  const legacy = resolveRoute({ role: "Work Order - DSP", stakes: "mechanical", caps: [] });
-  assert.deepEqual([legacy.provider, legacy.model], [O, "deepseek/deepseek-flash"]);
+test("cheap text uses Go independently of direct caps and falls back to Hydrogen then Haiku", () => {
+  const go = "opencode-go";
+  assert.equal(DEFAULT_TIER_LADDER.opencode, undefined);
+  for (const role of ["Implement", "Pre-check", "Work Order"]) {
+    const cheap = caps => resolveRoute({ role, stakes: "mechanical", caps });
+    assert.equal(cheap([O, "deepseek"]).model, "opencode-go/deepseek-v4.1-flash");
+    assert.equal(cheap([go]).model, "gemini-4-hydrogen-low");
+    assert.equal(cheap([go, A]).model, "claude-haiku-5-5");
+    assert.equal(cheap([go, A, C]).capped, true);
+  }
 });
 
 test("role table: 10 roles, every preferred provider has a ladder and a mode; lookup order", () => {
@@ -272,10 +246,10 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
     assert.ok(TIERS.includes(r.tier), k);
     for (const p of r.providers) {
       assert.ok(DEFAULT_TIER_LADDER[p], `${k}/${p} ladder`);
-      assert.ok(r.modes[p]?.modeId, `${k}/${p} mode`);
+      assert.ok(r.modes[p === "opencode-go" ? O : p]?.modeId, `${k}/${p} mode`);
     }
   }
-  assert.deepEqual(ROLE_TABLE.review.providers, [A, C, O]);
+  assert.deepEqual(ROLE_TABLE.review.providers, [A, C]);
   for (const n of ["Work Order", "work-order", "WORK_ORDER", " work order "]) assert.equal(lookupRole(n)?.key, "work-order", n);
   assert.equal(lookupRole("review - gemini")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("Art Painter")?.key, "art-painter");
@@ -291,7 +265,7 @@ test("R1: ROLE_TABLE.providers reads the role-keyed failover chains; old-name ch
     assert.notEqual(r.providers, ROLE_PROVIDER_CHAINS[k], `${k}: a copy, not the shared array`);
     assert.ok(Object.isFrozen(ROLE_PROVIDER_CHAINS[k]), k);
   }
-  assert.deepEqual(ROLE_PROVIDER_CHAINS["work-order"], [O, C, A]);
+  assert.deepEqual(ROLE_PROVIDER_CHAINS["work-order"], ["opencode-go", C, A]);
   // Old names keep their own hop tables (read-only until R5): unchanged by the role table.
   assert.equal(COUNTERPART_PROFILES["Work Order - DSP"], "Implement - Sonnet");
   assert.deepEqual(ROLE_FAILOVER_CHAINS["Implement - Sonnet"], ["Lead - Gemini", "Work Order - DSP"]);
@@ -315,7 +289,7 @@ test("ladder inputs are honoured and the resolver never mutates them", () => {
   const ladder = loadTierLadder(join(tmpdir(), "vs-role-route-missing.json"));
   ladder.claude.mid = { model: "claude-x", effort: "max" };
   const snapshot = JSON.stringify(ladder);
-  const r = resolveRoute({ role: "Implement", ladder, caps: [AGY] });
+  const r = resolveRoute({ role: "Implement", ladder, caps: [AGY, "codex"] });
   assert.deepEqual([r.model, r.effort], ["claude-x", "max"]);
   assert.equal(JSON.stringify(ladder), snapshot);
   // the tier ladder does not touch legacy names; the old stakes ladder does
@@ -346,7 +320,7 @@ test("tier ladder override: old stakes keys migrate onto top/cheap, tier keys wi
     assert.deepEqual(l.claude.mid, DEFAULT_TIER_LADDER.claude.mid);
     assert.deepEqual(l[A].top, { model: "gemini-z", effort: "max" });
     assert.deepEqual(l[A].cheap, DEFAULT_TIER_LADDER[A].cheap); // fable never a rung
-    assert.deepEqual(l.opencode.mid, { model: "deepseek/deepseek-v4-pro", effort: "low" });
+    assert.deepEqual(l.opencode.mid, { effort: "low" });
     // the user's real override shape today (claude tierA-security) lands on top unchanged
     writeFileSync(f, "﻿" + JSON.stringify({ ladder: { claude: { "tierA-security": { model: "claude-opus-5-5", effort: "high" } } } }));
     assert.deepEqual(loadTierLadder(f), DEFAULT_TIER_LADDER);
@@ -367,17 +341,17 @@ test("a deepseek key in the ladder file maps to opencode", () => {
     const f = join(dir, "stakes-ladder.json");
     writeFileSync(f, JSON.stringify({ deepseek: { top: { model: "deepseek/deepseek-v5" }, mechanical: { effort: "low" } } }));
     const l = loadTierLadder(f);
-    assert.deepEqual(l.opencode.top, { model: "deepseek/deepseek-v5", effort: "high" });
-    assert.deepEqual(l.opencode.cheap, { model: "deepseek/deepseek-flash", effort: "low" }); // legacy mechanical key folds onto cheap, model kept
+    assert.deepEqual(l.opencode.top, { model: "deepseek/deepseek-v5" });
+    assert.deepEqual(l.opencode.cheap, { effort: "low" }); // legacy mechanical key folds onto cheap, model kept
     assert.equal(l.deepseek, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("R1: planner role (mid, claude first) and work-order hidden from listings but still routing DSP-first", async () => {
+test("R1: planner role (mid, claude first) and work-order hidden from listings without a direct API hop", async () => {
   const { isHiddenRole, listedRoleKeys } = await import("../server/role-route.mjs");
-  assert.deepEqual([ROLE_TABLE.planner.tier, ROLE_TABLE.planner.providers], ["mid", [C, A, O]]);
+  assert.deepEqual([ROLE_TABLE.planner.tier, ROLE_TABLE.planner.providers], ["mid", [C, A]]);
   for (const n of ["Planner", "planner", " PLANNER "]) assert.equal(lookupRole(n)?.key, "planner", n);
   const r = resolveRoute({ role: "Planner" });
   assert.deepEqual([r.provider, r.model, r.reason], [AGY, "claude-sonnet-5-5-medium", "default"]); // R10
@@ -387,8 +361,8 @@ test("R1: planner role (mid, claude first) and work-order hidden from listings b
   assert.equal(resolveRoute({ role: "Spec - Opus" }).role, "planner");
   assert.equal(resolveRoute({ role: "Spec - Opus" }).model, "claude-opus-5-5");
   assert.equal(resolveRoute({ role: "Planner - Sonnet", caps: [C] }).hop, "Lead - Gemini");
-  // work-order: still resolves opencode-first, but a listing leaves it out
-  assert.equal(resolveRoute({ role: "Work Order" }).provider, O);
+  // work-order: still resolves, but a listing leaves it out
+  assert.equal(resolveRoute({ role: "Work Order" }).provider, AGY);
   assert.equal(isHiddenRole("work-order"), true);
   assert.equal(isHiddenRole("implement"), false);
   assert.deepEqual(listedRoleKeys(), Object.keys(ROLE_TABLE).filter((k) => k !== "work-order"));
@@ -436,4 +410,13 @@ test("UX Reviewer - Opus stays a hidden legacy alias of UX Review (Sonnet at nor
     assert.deepEqual(pick(r), row(C, top ? "claude-opus-5-5" : "claude-sonnet-5-5", top ? "high" : "medium", "auto"));
   }
   assert.equal(lookupRole("ux reviewer - opus")?.key, "ux-review");
+});
+
+test("stored coordinator orders cannot add worker-only or role-ineligible rungs", () => {
+  for (const role of ["lead", "brainstorm"]) {
+    const roles = { [role]: { ...ROLE_TABLE[role], providers: [AGY, "codex", "opencode-go", O, C, A] } };
+    const r = resolveRoute({ role }, { roles });
+    assert.deepEqual(r.walk, [C, A]);
+    assert.equal(r.model, "claude-sonnet-5-5");
+  }
 });

@@ -217,10 +217,12 @@ test("migrated real-pack roles: sources, prompts, tools, and routing identical t
   for (const [key, def] of Object.entries(ROLE_TABLE)) {
     const r = roles[key];
     assert.deepEqual([r.name, r.tier, r.providers], [def.name, def.tier, def.providers], key);
-    for (const p of def.providers) {
+    for (const pool of def.providers) {
+      const p = pool === "opencode-go" ? O : pool;
       assert.equal(r.modes[p].modeId, def.modes[p].modeId, `${key}/${p} modeId`);
       assert.equal(r.modes[p].effort, def.modes[p].effort, `${key}/${p} effort`);
-      assert.notEqual(sources[key][p], "table", `${key}/${p} copied from a profile`);
+      if (p === "codex") assert.equal(sources[key][p], "table");
+      else assert.notEqual(sources[key][p], "table", `${key}/${p} copied from a profile`);
     }
   }
   // prompts come from the role's own profiles in the user file; a differing per-provider prompt is kept
@@ -577,4 +579,15 @@ test("v2 prompt upgrade: text equal to another role's or provider's CURRENT defa
   // its own old default still upgrades (fixture: lead prompt and review's Claude prompt are retired text)
   assert.equal(roles.lead.prompt, packNote("Lead - Claude"));
   assert.equal(roles.review.modes[C].prompt, packNote("Review - Sonnet"));
+});
+
+test("R2 upgrades saved worker defaults without reordering custom provider lists", () => {
+  const { implement, review } = normalizeRoles({
+    implement: { providers: ["claude", "antigravity-cli", "opencode"], prompt: "custom" },
+    review: { providers: ["claude", "antigravity-cli"] },
+  });
+  assert.deepEqual(implement.providers, ROLE_TABLE.implement.providers);
+  assert.equal(implement.prompt, "custom");
+  assert.equal(resolveRoute({ role: "implement", stakes: "mechanical" }, { roles: { implement } }).modeId, "build");
+  assert.deepEqual(review.providers, ["claude", "antigravity-cli"]);
 });

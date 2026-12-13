@@ -15,7 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, crossLineProviderOf } from "./provider-registry.mjs";
+import { ROUTE_POOLS, PROVIDER_IDS, DEFAULT_TIER_LADDER, registryRow, automaticRung, crossLineProviderOf } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -51,7 +51,7 @@ export {
 /** Labels every routed spawn is stamped with (plus `profile` = the role or old profile name, and `wf`). */
 export const ROUTE_STAMP_LABELS = Object.freeze(["provider", "model", "tier", "stakes"]);
 
-const ROUTE_FAMILIES = ["claude", "antigravity-cli", "opencode", AGY_CLAUDE_FAMILY];
+const ROUTE_FAMILIES = Object.keys(DEFAULT_TIER_LADDER);
 
 /**
  * R10: the runner provider for a routing family. agy-claude is a quota family, not a runner: it runs on antigravity-cli
@@ -105,8 +105,8 @@ export function lifecycleRoleOf(key) {
  */
 export function cappedFamilies(usageList, extra = [], opts = {}) {
   // qwen-llama-pool-caps: every route pool's own cap too (opencode-qwen / opencode-llama), so a pin or cross-line route
-  // onto a capped pool sees it. No role chain walks them, so the soft / unknown lists below need not name them.
-  const fams = new Set([...ROUTE_FAMILIES, ...Object.keys(ROUTE_POOLS)]);
+  // onto a capped pool sees it. Soft / unknown lists only need automatic pools.
+  const fams = new Set([...PROVIDER_IDS, ...Object.keys(ROUTE_POOLS)]);
   for (const e of extra) {
     const f = routeProviderFamily(e);
     if (f) fams.add(f);
@@ -315,7 +315,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
       reviewWaits = { kind: waitingOn.length || !disabledOn.length ? "capped" : "disabled", writer: writers, pinned: "", waitingOn, ...(disabledOn.length ? { disabledOn } : {}) };
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
-    // used, when gemini and opencode are both hard-capped (review-writer.mjs claudeCrossVerdict).
+    // used, when the independent review chain is hard-capped (review-writer.mjs claudeCrossVerdict).
     // idea-2217: or, when no line is free of the writers (or the models are unknown), the same line (binding self-review).
     // B3: the same for ANY writer family with line data (`crossLines`): its own model lines, once every other review-chain
     // family is capped (crossLineBlocker). Writer families are tried in their order; the first refusal names the hint.
@@ -343,7 +343,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
-  if (armModelId && !explicit && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
+  if (armModelId && registryRow(armModelId)?.status === "active" && !explicit && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
@@ -402,7 +402,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     for (const t of [first, "top", "mid", "cheap"]) {
       if (family === "claude" && t === "top" && stakesTier(stakes) !== "top") continue;
       const m = rungs?.[provider]?.[t]?.model;
-      if (m && !picks.includes(m)) picks.push(m);
+      if (m && automaticRung(provider, t, found.key, m) && !picks.includes(m)) picks.push(m);
     }
   }
   const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];

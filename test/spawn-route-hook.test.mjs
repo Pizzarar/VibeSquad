@@ -147,13 +147,13 @@ test(
     try {
       // R10: a worker Claude mid/top rung runs on agy-claude first (the antigravity-cli runner, exact suffixed id).
       const impl = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
-      assert.deepEqual(landed(impl), { provider: A, model: "claude-sonnet-5-5-medium", effort: "medium", modeId: "accept-edits" });
+      assert.deepEqual(landed(impl), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
       assert.equal(impl.labels.profile, "Implement");
       assert.deepEqual(
         [impl.labels.provider, impl.labels.model, impl.labels.tier, impl.labels.stakes],
-        [A, "claude-sonnet-5-5-medium", "mid", "normal"],
+        ["codex", "gpt-6.2-sol", "mid", "normal"],
       );
-      assert.match(impl.labels[ROUTE_LABEL], /reason=default tier=mid role=implement family=agy-claude why=ladder$/);
+      assert.match(impl.labels[ROUTE_LABEL], /reason=default tier=mid role=implement why=ladder$/);
       assert.doesNotMatch(impl.labels[ROUTE_LABEL], /legacy-name/);
 
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
@@ -180,17 +180,13 @@ test(
   }),
 );
 
-// A2 (idea-986, PLAN_PER_ROLES_LADDER_1125): mechanical walks Gemini Flash > Claude Haiku > opencode; an old name that
-// pins DeepSeek runs as Implement while opencode is capped (metric keeps legacy-name, tierA stakes kept).
 test(
-  "A2: a mechanical role spawn lands on Gemini Flash; with Gemini capped on Claude Haiku; DeepSeek only when both are capped",
+  "R2: mechanical text routes through Go Flash, Hydrogen Low, then Haiku",
   withEnv(async () => {
     const cases = [
-      [[], row(A, "gemini-4-neon-low", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=ladder"],
-      // The metric names one reason for a role route; stakes (ladder) win over failover, as for tierA + a capped claude.
-      // R2: the shown reason (why=) still says failover when a capped provider was skipped.
-      [[A], row(C, "claude-haiku-5-5", "low", "auto"), "reason=ladder tier=cheap role=implement why=failover"],
-      [[A, C], row(O, "deepseek/deepseek-flash", "high", "build"), "reason=ladder tier=cheap role=implement why=failover"],
+      [[], row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), "reason=ladder tier=cheap role=implement why=ladder"],
+      [["opencode-go"], row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=failover"],
+      [["opencode-go", A], row(C, "claude-haiku-5-5", "low", "auto"), "reason=ladder tier=cheap role=implement why=failover"],
     ];
     for (const [caps, want, metric] of cases) {
       const h = harness({ cappedProviders: capMap(caps) });
@@ -207,17 +203,17 @@ test(
 );
 
 test(
-  "A2: Work Order - DSP / Coder / Mechanical - DSF with opencode capped land on Gemini Flash as Implement, reason=legacy-name; uncapped = today",
+  "A2: Work Order - DSP / Coder / Mechanical - DSF with opencode capped land on Go Flash as Implement, reason=legacy-name; uncapped = today",
   withEnv(async () => {
     const h = harness({ cappedProviders: capMap([O]) });
     try {
       for (const name of ["Work Order - DSP", "Coder", "Mechanical - DSF"]) {
         const out = await h.spawn({ provider: "claude", title: `A2-${name}` }, { labels: LABELS(name) });
-        assert.deepEqual(landed(out), row(A, "gemini-4-neon-low", "medium", "accept-edits"), name);
+        assert.deepEqual(landed(out), row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), name);
         assert.equal(out.labels.profile, "Implement", name);
         // The stakes label keeps the caller's stakes; tier=cheap shows the reroute (lead ruling 11-25).
         assert.deepEqual([out.labels.stakes, out.labels.tier], ["normal", "cheap"], name);
-        assert.match(out.labels[ROUTE_LABEL], /^stakes=normal model=gemini-4-neon-low effort=medium reason=\S*legacy-name tier=cheap role=implement why=legacy-name$/, name);
+        assert.match(out.labels[ROUTE_LABEL], /^stakes=normal model=opencode-go\/deepseek-v4.1-flash effort=low reason=\S*legacy-name tier=cheap role=implement why=legacy-name$/, name);
         // A label that still reads the old name at agent.created is relabelled, not refused.
         const agent = { id: `a2-${name}`, title: `A2-${name}`, cwd: CWD, provider: out.config.provider, model: out.config.model, labels: LABELS(name) };
         const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
@@ -385,7 +381,7 @@ test("r2 isForeignModel checks registry lineage and preserves supported vendor i
     [AGY, "gpt-6.2-sol", true],
     ["opencode", "gemini-4-neon", true],
     ["claude", "claude-sonnet-5-5", false],
-    ["antigravity-cli", "gemini-4-neon-low", false],
+    ["antigravity-cli", "gemini-4-hydrogen-low", false],
     ["agy", "gemini-4-carbon-high", false],
     ["agy", "claude-opus-5-5", false],
     ["agy", "gpt-6.2-sol", true],
@@ -412,7 +408,7 @@ test(
   "r2 override: provider + a foreign-family model drops the model, keeps the provider's rung, logs model-dropped=family",
   withEnv(async () => {
     const h = harness({ cappedProviders: {} });
-    const top = (fam) => DEFAULT_TIER_LADDER[fam].top;
+    const top = (fam) => DEFAULT_TIER_LADDER[fam]?.top ?? { effort: "high" };
     try {
       for (const [prov, model, fam, mode] of [
         ["claude", "gemini-4-neon", C, "auto"],
@@ -484,7 +480,7 @@ test(
       h.stop?.();
     }
     // Every provider capped (R10: agy-claude too, else the hop lands there): the caller's provider is kept, still reason=override.
-    const all = harness({ cappedProviders: capMap([C, A, O, AGY]) });
+    const all = harness({ cappedProviders: capMap([C, A, O, AGY, "codex"]) });
     try {
       const out = await all.spawn({ provider: "claude" }, { labels: LABELS("Implement", OV("claude")) });
       assert.equal(out.config.provider, C);
@@ -648,9 +644,9 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
   assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
-  // A2 (idea-986): mechanical walks the cheap order (Gemini Flash first), also for the DSP-first Work Order role.
+  // A2 (idea-986): mechanical work orders use Go Flash.
   const wo = roleSpawnConfig("Work Order", { profiles: USER_PROFILES, stakes: "mechanical" });
-  assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-4-neon-low"]);
+  assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [O, "opencode-go/deepseek-v4.1-flash"]);
   assert.equal(wo.route.tier, "cheap");
   assert.equal(wo.profile.role, "worker");
 });
@@ -733,7 +729,7 @@ test(
     try {
       // UI spawnEnvFor / MCP create_agent: the profile comes by env only, no labels, no stakes -> routed at normal.
       const out = await h.spawn({ provider: "claude", title: "impl env" }, { env: { VS_PROFILE: "implement" } });
-      assert.deepEqual(landed(out), { provider: A, model: "claude-sonnet-5-5-medium", effort: "medium", modeId: "accept-edits" });
+      assert.deepEqual(landed(out), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
       assert.equal(out.env.VS_PROFILE, "Implement", "env carrier names the role label, as labels do");
 
       // The stakes label lands later (tierA-invariant would be tier=top); the agent really runs the mid rung.
@@ -750,7 +746,7 @@ test(
       const last = stamped.filter((s) => s.id === "impl-env-1").at(-1);
       assert.ok(last, "agent.created stamped labels");
       assert.equal(last.labels.tier, "mid", "tier = the rung before() routed (normal), not top from the stakes label");
-      assert.equal(last.labels.model, "claude-sonnet-5-5-medium");
+      assert.equal(last.labels.model, "gpt-6.2-sol");
     } finally {
       h.stop?.();
     }
@@ -816,7 +812,7 @@ test(
 test(
   "role spawn with every provider capped: route metric says reason=all-capped (Gemini L2)",
   withEnv(async () => {
-    const h = harness({ cappedProviders: capMap([C, A, O, AGY]) });
+    const h = harness({ cappedProviders: capMap([C, A, O, AGY, "codex"]) });
     try {
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
       assert.equal(out.labels.profile, "Implement");
@@ -913,7 +909,7 @@ test(
   "agent.created consumes before()'s title::cwd keys: a second label-only role spawn with the same title::cwd is still enforced (Sonnet r2 L1)",
   withEnv(async () => {
     // R10: agy-claude capped, so Implement's route is direct claude and the settings (model patch) path below applies.
-    const h = harness({ cappedProviders: capMap([AGY]) });
+    const h = harness({ cappedProviders: capMap([AGY, "codex"]) });
     try {
       // Refusal path: before() routed an env-only Review spawn (beforeConfiguredSpawns title::cwd key set).
       const out = await h.spawn({ provider: "claude", title: "dup review" }, { env: { VS_PROFILE: "Review" } });
@@ -973,12 +969,12 @@ test(
     const h = harness({ cappedProviders: {} });
     try {
       const same = await h.spawn(
-        { provider: "claude", title: "same pick", model: "claude-sonnet-5-5", thinkingOptionId: "medium" },
+        { provider: "codex", title: "same pick", model: "gpt-6.2-sol", thinkingOptionId: "medium" },
         { labels: LABELS("Implement") },
       );
       // R10: the caller's pick equals the rung's model (agy suffix aside), so the spawn runs the agy-claude rung's exact id.
-      assert.deepEqual(landed(same), { provider: A, model: "claude-sonnet-5-5-medium", effort: "medium", modeId: "accept-edits" });
-      assert.match(String(same.labels[ROUTE_LABEL]), /reason=default tier=mid role=implement family=agy-claude why=ladder$/);
+      assert.deepEqual(landed(same), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
+      assert.match(String(same.labels[ROUTE_LABEL]), /reason=default tier=mid role=implement why=ladder$/);
       assert.doesNotMatch(String(same.labels[ROUTE_LABEL]), /explicit/);
     } finally {
       h.stop?.();
@@ -992,7 +988,7 @@ test(
     const h = harness({ cappedProviders: {} });
     try {
       const before = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
-      assert.deepEqual(landed(before), { provider: A, model: "claude-sonnet-5-5-medium", effort: "medium", modeId: "accept-edits" });
+      assert.deepEqual(landed(before), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
       // Owner saves Implement as a top-tier role that prefers Gemini first, with a cleared Gemini effort.
       const impl = structuredClone(ROLE_TABLE.implement);
       saveRoles(
@@ -1036,43 +1032,43 @@ test(
 test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's provider first, model from the ladder rung", () => {
   const neon = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "antigravity-cli" });
   assert.deepEqual([neon.profileName, neon.spawnCfg.provider, neon.spawnCfg.model, neon.spawnCfg.modeId, neon.route.reason], ["Implement", A, "gemini-4-neon", "accept-edits", "default"]);
-  // R10: the claude (sonnet) arm and the plain role both run Claude on agy first (agy-claude mid rung).
+  // R10: the Sonnet arm runs on agy. Plain Implement uses Sol.
   const sonnet = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "claude" });
   assert.deepEqual([sonnet.spawnCfg.provider, sonnet.spawnCfg.model], [A, "claude-sonnet-5-5-medium"]);
   for (const prefer of [undefined, "", "codex", "bogus"]) {
     const r = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer });
-    assert.deepEqual([r.spawnCfg.provider, r.spawnCfg.model], [A, "claude-sonnet-5-5-medium"], String(prefer));
+    assert.deepEqual([r.spawnCfg.provider, r.spawnCfg.model], ["codex", "gpt-6.2-sol"], String(prefer));
   }
   // A capped preferred family fails over along the role's own list (agy-claude, then claude), reason says so.
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
-  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], [A, "claude-sonnet-5-5-medium", AGY, "failover"]);
-  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY] });
+  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], ["codex", "gpt-6.2-sol", "codex", "failover"]);
+  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex"] });
   assert.deepEqual([capped2.profile.provider, capped2.route.reason], [C, "failover"]);
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
   assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "high");
-  assert.deepEqual(ROLE_TABLE.implement.providers, [C, A, O]);
+  assert.deepEqual(ROLE_TABLE.implement.providers, ["codex", "opencode-go", C, A]);
   assert.equal(roleSpawnProfile("Implement - Sonnet", { prefer: A }), null, "old names never take a prefer");
 });
 
 test(
-  "R1 hook: a role-name Implement spawn carrying vs.arm=neon runs on Gemini (ladder model), vs.arm=sonnet / none on Claude",
+  "R1 hook: a role-name Implement spawn carrying vs.arm=neon runs on Gemini (ladder model), vs.arm=sonnet on Claude, plain on Sol",
   withEnv(async () => {
     const h = harness({ cappedProviders: {} });
     try {
       const run = (extra) => h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Implement", { stakes: "normal", "vs.profile-derived": "model,thinking", ...extra }) });
       const n = await run({ "vs.arm": "neon", "vs.model": "gemini-4-neon" });
       assert.deepEqual([n.config.provider, n.config.model, n.labels.profile], [A, "gemini-4-neon", "Implement"]);
-      // R10: the sonnet arm (and no arm) runs Claude Sonnet on agy first: the exact suffixed id, the derived bare id dropped.
+      // R10: the Sonnet arm uses the suffixed agy id. Plain Implement uses Sol.
       for (const extra of [{ "vs.arm": "sonnet" }, {}]) {
         const s = await run(extra);
-        assert.deepEqual([s.config.provider, s.config.model, s.labels.profile], [A, "claude-sonnet-5-5-medium", "Implement"], JSON.stringify(extra));
+        assert.deepEqual([s.config.provider, s.config.model, s.labels.profile], extra["vs.arm"] ? [A, "claude-sonnet-5-5-medium", "Implement"] : ["codex", "gpt-6.2-sol", "Implement"], JSON.stringify(extra));
       }
       // tierA stakes on the neon arm: top rung of the preferred family (arms only exist at normal, but the hook is pure routing).
       const t = await run({ "vs.arm": "neon", stakes: "tierA-invariant" });
       assert.equal(t.config.provider, A);
-      // R8: vs.arm=flash routes a role-name Implement spawn onto the antigravity-cli cheap rung (gemini-4-neon-low).
-      const f = await run({ "vs.arm": "flash", "vs.model": "gemini-4-neon-low" });
-      assert.deepEqual([f.config.provider, f.config.model, f.labels.profile], [A, "gemini-4-neon-low", "Implement"]);
+      // R8: vs.arm=flash routes a role-name Implement spawn onto the antigravity-cli cheap rung (gemini-4-hydrogen-low).
+      const f = await run({ "vs.arm": "flash", "vs.model": "gemini-4-hydrogen-low" });
+      assert.deepEqual([f.config.provider, f.config.model, f.labels.profile], [A, "gemini-4-hydrogen-low", "Implement"]);
       // X2: vs.arm=carbon runs gemini-4-carbon on antigravity-cli at normal; tierA keeps the top rung (never Carbon).
       const cb = await run({ "vs.arm": "carbon", "vs.model": "gemini-4-carbon" });
       assert.deepEqual([cb.config.provider, cb.config.model, cb.labels.profile], [A, "gemini-4-carbon", "Implement"]);
@@ -1092,13 +1088,13 @@ test(
     }
     const hc = harness({ cappedProviders: capMap([A]) });
     try {
-      // R10: the role list's next family is agy-claude (Claude Sonnet on the antigravity-cli runner, its own quota).
+      // R10: the next eligible provider is Codex.
       const c = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "neon" }) });
-      assert.deepEqual([c.config.provider, c.config.model], [A, "claude-sonnet-5-5-medium"], "a capped arm provider fails over along the role list");
+      assert.deepEqual([c.config.provider, c.config.model], ["codex", "gpt-6.2-sol"], "a capped arm provider fails over along the role list");
       const cf = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "flash" }) });
-      assert.deepEqual([cf.config.provider, cf.config.model], [A, "claude-sonnet-5-5-medium"], "a capped flash arm fails over to Claude mid rung");
+      assert.deepEqual([cf.config.provider, cf.config.model], ["codex", "gpt-6.2-sol"], "a capped flash arm fails over to Sol");
       const cc = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "carbon" }) });
-      assert.deepEqual([cc.config.provider, cc.config.model], [A, "claude-sonnet-5-5-medium"], "a capped carbon arm fails over like neon");
+      assert.deepEqual([cc.config.provider, cc.config.model], ["codex", "gpt-6.2-sol"], "a capped carbon arm fails over like neon");
     } finally {
       hc.stop?.();
     }

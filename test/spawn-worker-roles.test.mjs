@@ -45,12 +45,11 @@ const spawn = (ctx, args) => callTool(ctx, "spawn_worker", { title: "t", prompt:
 
 test("role names spawn as the role: labels.profile = role, config pre-filled from the role route", async () => {
   const rows = [
-    // R10: Implement's mid rung runs Claude on agy first (antigravity-cli runner, exact suffixed id).
-    ["Implement", "Implement", "antigravity-cli", "claude-sonnet-5-5-medium", "medium"],
-    ["implement", "Implement", "antigravity-cli", "claude-sonnet-5-5-medium", "medium"],
+    ["Implement", "Implement", "codex", "gpt-6.2-sol", "medium"],
+    ["implement", "Implement", "codex", "gpt-6.2-sol", "medium"],
     ["Review", "Review", "antigravity-cli", "gemini-4-neon", undefined],
-    ["Work Order", "Work Order", "opencode", undefined, undefined],
-    ["Pre-check", "Pre-check", "antigravity-cli", "gemini-4-neon-low", undefined],
+    ["Work Order", "Work Order", "antigravity-cli", "claude-sonnet-5-5-medium", "medium"],
+    ["Pre-check", "Pre-check", "opencode", "opencode-go/deepseek-v4.1-flash", "low"],
   ];
   for (const [asked, label, provider, model, effort] of rows) {
     const { ctx, creates } = ctxFor();

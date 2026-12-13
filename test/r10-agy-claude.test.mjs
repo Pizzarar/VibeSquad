@@ -118,7 +118,7 @@ const landed = (out) => ({
 // Case 1: fresh claude-gpt pool row under soft (<70%) -> agy-claude (normal -> sonnet-medium, tierA -> opus-high), vs.route has family=agy-claude.
 // At 84% (<85% hard, >=70% soft), hard overQuota is still false (85% hard line unchanged), while non-interruptible spawns prefer claude under soft.
 test(
-  "R10-1: fresh claude-gpt pool row <70% routes Implement normal to agy-claude sonnet-medium and tierA to opus-high with family=agy-claude; 84% is under hard (85%)",
+  "R10-1: fresh claude-gpt pool row <70% routes the Implement Sonnet arm to agy-claude sonnet-medium and tierA to opus-high with family=agy-claude; 84% is under hard (85%)",
   withEnv(async () => {
     const u84 = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 84)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u84).overQuota, false, "hard line stays at 85%");
@@ -126,7 +126,7 @@ test(
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, false);
     const h = harness({ usageProviders: u });
     try {
-      const normal = await h.spawn({ provider: C }, { labels: LABELS("Implement") });
+      const normal = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
       assert.deepEqual(landed(normal), { provider: A, model: AGY_CLAUDE_MID_MODEL, effort: "medium", modeId: "accept-edits" });
       assert.match(normal.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
 
@@ -149,7 +149,7 @@ test(
       assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, true, `pct=${pct}`);
       const h = harness({ usageProviders: u });
       try {
-        const out = await h.spawn({ provider: C }, { labels: LABELS("Implement") });
+        const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
         assert.equal(out.config.provider, C, `pct=${pct}`);
         assert.equal(out.config.model, "claude-sonnet-5-5", `pct=${pct}`);
         assert.match(out.labels[ROUTE_LABEL], /\bfamily=claude\b/, `pct=${pct}`);
@@ -182,7 +182,7 @@ test(
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, geminiHot).overQuota, false);
     const hGemHot = harness({ usageProviders: geminiHot });
     try {
-      const impl = await hGemHot.spawn({ provider: C }, { labels: LABELS("Implement") });
+      const impl = await hGemHot.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
       assert.equal(impl.config.provider, A);
       assert.equal(impl.config.model, AGY_CLAUDE_MID_MODEL);
       assert.match(impl.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/);
@@ -256,7 +256,7 @@ test(
       assert.doesNotMatch(ov.labels[ROUTE_LABEL], /\bfamily=/);
 
       // Explicit caller config model (pinDirectClaude): not spawn_worker-derived, pins direct claude.
-      const pin = await h.spawn({ provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }, { labels: LABELS("Implement") });
+      const pin = await h.spawn({ provider: C, model: "claude-opus-5-5", thinkingOptionId: "high" }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
       assert.equal(pin.config.provider, C);
       assert.equal(pin.config.model, "claude-opus-5-5");
       assert.equal(pin.config.thinkingOptionId, "high");
@@ -353,7 +353,7 @@ test(
       assert.deepEqual(u, [], label);
       const h = harness({ usageProviders: u });
       try {
-        const out = await h.spawn({ provider: C }, { labels: LABELS("Implement") });
+        const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
         assert.equal(out.config.provider, A, label);
         assert.equal(out.config.model, AGY_CLAUDE_MID_MODEL, label);
         assert.match(out.labels[ROUTE_LABEL], /\bfamily=agy-claude\b/, label);
@@ -458,13 +458,13 @@ test(
     assert.ok(!uncapped.walk.includes(AGY_CLAUDE_FAMILY));
 
     // When Gemini Flash (antigravity-cli) is capped, the cheap tier walks to Claude -> direct Haiku (never agy-claude).
-    const r = resolveRoute({ role: "implement", stakes: "mechanical", caps: [A] });
+    const r = resolveRoute({ role: "implement", stakes: "mechanical", caps: [A, "opencode-go"] });
     assert.equal(r.provider, C);
     assert.equal(r.model, "claude-haiku-5-5");
     assert.ok(!r.walk.includes(AGY_CLAUDE_FAMILY));
 
     const h = harness({
-      cappedProviders: { [A]: { capped: true } },
+      cappedProviders: { [A]: { capped: true }, "opencode-go": { capped: true } },
       usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW }),
     });
     try {
@@ -512,7 +512,7 @@ test(
 // Case 13 (R10 review gap 2): upstream-respawn (agent-duties.ts ~3266) derives fromFam via spawnFamily(provider, model),
 // so a dead agy-claude worker hops off agy-claude onto direct claude instead of respawning back onto agy-claude.
 test(
-  "R10-13: upstream-respawn on an agy-claude worker hops off agy-claude to direct claude",
+  "R10-13: upstream-respawn on an agy-claude worker hops off agy-claude to Sol",
   withEnv(async () => {
     const dead = {
       id: "rn-agy-dead",
@@ -560,8 +560,8 @@ test(
     try {
       await host.emit("agent.upstream_exit", { agent: await backend.getAgent(dead.id), error: "HTTP 503 service unavailable", ts: Date.now() });
       assert.equal(created.length, 1, "one respawn created");
-      assert.equal(created[0].provider, C, "hops off agy-claude onto direct claude, not back onto agy-claude");
-      assert.equal(created[0].model, "claude-sonnet-5-5");
+      assert.equal(created[0].provider, "codex", "hops off agy-claude to the first active provider");
+      assert.equal(created[0].model, "gpt-6.2-sol");
     } finally {
       host.dispose();
     }

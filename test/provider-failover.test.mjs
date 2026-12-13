@@ -139,17 +139,14 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   assert.equal(revRev.failedOver, true);
   assert.equal(revRev.toProfile, "Review - Sonnet");
 
-  // When both claude and gemini are over quota, fails over to DeepSeek (multi-hop)
+  // When both claude and gemini are over quota, no active coordinator remains
   const bothOver = [
     { id: "claude", status: "ok", usedPct: 99 },
     { id: "antigravity-cli", status: "ok", usedPct: 98 },
   ];
   const stuckRes = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, bothOver);
-  assert.equal(stuckRes.failedOver, true);
-  assert.equal(stuckRes.fromProfile, "Lead - Claude");
-  assert.equal(stuckRes.toProfile, "Senior Reasoning - DSP");
-  assert.equal(stuckRes.profile.name, "Senior Reasoning - DSP");
-  assert.equal(stuckRes.profile.provider, "opencode");
+  assert.equal(stuckRes.failedOver, false);
+  assert.equal(stuckRes.profile.name, "Lead - Claude");
 });
 
 test("manual-only coordinators are explicit choices, never a default or failover hop", () => {
@@ -294,25 +291,15 @@ test("7. canonical role/tier names resolve to their primary profiles", () => {
   assert.equal(failoverFromTrimmed.toProfile, "Lead - Gemini");
 });
 
-test("8. multi-hop failover to DeepSeek when both claude and gemini are over quota", () => {
+test("8. no automatic direct DeepSeek hop when both claude and gemini are over quota", () => {
   const bothCapped = [
     { id: "claude", status: "ok", usedPct: 99 },
     { id: "antigravity-cli", status: "ok", usedPct: 98 },
   ];
 
   const imp = resolveProfileWithFailover("Implement - Sonnet", DEFAULT_PACK_PROFILES, bothCapped);
-  assert.equal(imp.failedOver, true);
-  assert.equal(imp.fromProfile, "Implement - Sonnet");
-  assert.equal(imp.toProfile, "Work Order - DSP");
-  assert.equal(imp.profile.name, "Work Order - DSP");
-  assert.equal(imp.profile.provider, "opencode");
-
-  const lead = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, bothCapped);
-  assert.equal(lead.failedOver, true);
-  assert.equal(lead.fromProfile, "Lead - Claude");
-  assert.equal(lead.toProfile, "Senior Reasoning - DSP");
-  assert.equal(lead.profile.name, "Senior Reasoning - DSP");
-  assert.equal(lead.profile.provider, "opencode");
+  assert.equal(imp.failedOver, false);
+  assert.equal(imp.profile.name, "Implement - Sonnet");
 });
 
 test("9. setProviderCapped / readCappedProviders mark claude capped and fail over to Gemini", () => {

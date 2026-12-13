@@ -217,7 +217,7 @@ test("Claude-written + agy capped -> reviewWaits; no claude / agy-claude route",
   assert.ok(hit.reviewWaits, "must wait");
   assert.equal(hit.reviewWaits.kind, "capped");
   assert.deepEqual(hit.reviewWaits.writer, ["claude"]);
-  assert.deepEqual(hit.reviewWaits.waitingOn, ["antigravity-cli", "opencode"]);
+  assert.deepEqual(hit.reviewWaits.waitingOn, ["antigravity-cli"]);
   assert.ok(!CLAUDE_FAMS.has(hit.route.provider), `route ${hit.route.provider}`);
   assert.equal(hit.route.writerSkip, "claude");
   // Same with agy-claude capped too (as at the 85% pool line): still never claude.
@@ -229,10 +229,10 @@ test("Claude-written + agy capped -> reviewWaits; no claude / agy-claude route",
   assert.equal(today.reviewWaits, undefined);
 });
 
-test("Claude-written + agy capped, DeepSeek free -> opencode (another family), no wait", () => {
+test("Claude-written + agy capped, inactive DeepSeek cannot review", () => {
   const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli"] });
-  assert.equal(hit.reviewWaits, undefined);
-  assert.equal(hit.route.provider, "opencode");
+  assert.equal(hit.reviewWaits.kind, "capped");
+  assert.notEqual(hit.route.provider, "opencode");
 });
 
 test("Gemini-written + claude and agy-claude capped -> waits (never Gemini)", () => {
@@ -409,12 +409,12 @@ test(
         assert.equal(out.config.provider, "claude");
         assert.match(String(out.labels[CLAUDE_CROSS_LABEL]), / mode=self /);
       }
-      // Only agy capped (opencode free): the stamp still skips claude and the review goes to opencode, never claude.
+      // Direct DeepSeek availability does not affect review.
       const h3 = harness({ usage: [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "claude", usedPct: 10 }], cappedProviders: { "antigravity-cli": { capped: true } } });
       try {
         const o = await h3.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" }) });
-        assert.equal(reviewFamilyOf(o.config.provider, o.config.model), "deepseek");
-        assert.equal(o.labels[CLAUDE_CROSS_LABEL], undefined);
+        assert.equal(reviewFamilyOf(o.config.provider, o.config.model), "claude");
+        assert.match(o.labels[CLAUDE_CROSS_LABEL], / mode=self /);
       } finally {
         h3.stop?.();
       }
@@ -898,8 +898,8 @@ test("1798 claudeCrossVerdict: Haiku on Sonnet-written ok when both capped; refu
   assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: { "antigravity-cli": true, opencode: true } }).ok, true);
   // Either family uncapped -> refused.
   assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli"] }).reason, "uncapped:opencode");
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, "uncapped:antigravity-cli+opencode");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli"] }).ok, true);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, "uncapped:antigravity-cli");
   // Same model line while another review line is free (idea-2217: the free lines are named).
   assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=haiku");
   assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet free=haiku");
@@ -1126,11 +1126,11 @@ test("2217 roleSpawnProfile: any non-Claude family uncapped -> today's routing (
     assert.equal(r.route.claudeCross, undefined, why);
   }
   const ds = route(["opus", "sonnet", "haiku"], ["antigravity-cli"]);
-  assert.equal(ds.route.provider, "opencode");
-  assert.equal(ds.route.claudeCross, undefined);
+  assert.equal(ds.route.provider, "claude");
+  assert.equal(ds.route.claudeCross.mode, "self");
   // The verdict agrees: uncapped:<family>, never a self grant.
   assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV([], "claude-opus-5-5", { caps: ["antigravity-cli"], known: false }).reason, "uncapped:opencode");
+  assert.equal(crossV([], "claude-sonnet-5-5", { caps: ["antigravity-cli"], known: false }).ok, true);
 });
 
 test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: no self grant, the review waits or goes cross-family", () => {
@@ -1138,7 +1138,7 @@ test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: 
   for (const usage of [[], null, undefined, {}]) assert.deepEqual(cappedFamilies(usage, [], { ignoreDiskCaps: true }), [], String(usage));
   for (const caps of [[], null, undefined, {}, new Set()]) {
     const v = claudeCrossVerdict({ writers: ["claude"], writerModels: ["opus", "sonnet", "haiku"], records: [["opus", "sonnet", "haiku"]], writerModelsKnown: true, caps, reviewerModel: "claude-opus-5-5" });
-    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", "uncapped:antigravity-cli+opencode"], String(caps));
+    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", "uncapped:antigravity-cli"], String(caps));
   }
   const r = roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models: [], modelsKnown: false }, caps: [], stakes: "tierA-security" });
   assert.equal(r.route.claudeCross, undefined);

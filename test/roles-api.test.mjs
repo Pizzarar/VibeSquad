@@ -74,9 +74,10 @@ test("saveLadder writes tier rungs, merges, a blank rung restores the default, f
     let l = saveLadder({ claude: { mid: { model: "claude-sonnet-5-5", effort: "high" } } }, t.ladder);
     assert.equal(l.claude.mid.effort, "high");
     assert.equal(l.claude.top.model, "claude-opus-5-5");
-    l = saveLadder({ opencode: { cheap: { model: "deepseek/deepseek-v4-flash" } } }, t.ladder);
+    assert.throws(() => saveLadder({ opencode: { cheap: { model: "deepseek/deepseek-v4-flash" } } }, t.ladder), /Unknown provider/);
+    l = saveLadder({ "opencode-go": { cheap: { model: "opencode-go/deepseek-v4.1-flash" } } }, t.ladder);
     assert.equal(l.claude.mid.effort, "high", "earlier edit kept");
-    assert.equal(l.opencode.cheap.model, "deepseek/deepseek-v4-flash");
+    assert.equal(l["opencode-go"].cheap.model, "opencode-go/deepseek-v4.1-flash");
     l = saveLadder({ claude: { mid: {} } }, t.ladder);
     assert.equal(l.claude.mid.effort, "medium", "default back");
     assert.throws(() => saveLadder({ claude: { top: { model: "claude-fable-5-2" } } }, t.ladder), /Fable/);
@@ -246,8 +247,8 @@ test("effort: omitted takes the shipped value, cleared (blank/null) stays cleare
     saveRoles({ "work-order": { ...role, modes: { ...role.modes, opencode: { modeId: "build", effort: "" } } } }, t.profiles);
     const cleared = loadRoles(t.profiles).roles["work-order"];
     assert.equal(cleared.modes.opencode.effort, null, "cleared survives the reload");
-    const route = resolveRoute({ role: "work-order", ladder: { opencode: { mid: { model: "deepseek/deepseek-v4-pro" } } } }, { roles: cleared ? loadRoles(t.profiles).roles : undefined });
-    assert.equal(route.provider, "opencode");
+    const route = resolveRoute({ role: "work-order", stakes: "mechanical", ladder: { "opencode-go": { cheap: { model: "opencode-go/deepseek-v4.1-flash" } } } }, { roles: cleared ? loadRoles(t.profiles).roles : undefined });
+    assert.equal(route.provider, "opencode-go");
     assert.equal(route.effort, undefined, "no rung effort + cleared role effort = provider default");
   } finally {
     t.done();
@@ -358,8 +359,8 @@ test("C1: a saved role and ladder change the live spawn config; a v1 home routes
       }
     }
     const before = roleSpawnConfig("implement", { profiles: list, profilesPath: t.profiles });
-    assert.equal(before.spawnCfg.provider, "antigravity-cli");
-    assert.equal(before.route.provider, "agy-claude");
+    assert.equal(before.spawnCfg.provider, "codex");
+    assert.equal(before.route.provider, "codex");
     // Save: implement prefers opencode in plan mode with its own prompt + tools; opencode mid rung -> flash model.
     const role = loadRoles(t.profiles).roles.implement;
     saveRoles(
@@ -368,32 +369,32 @@ test("C1: a saved role and ladder change the live spawn config; a v1 home routes
           ...role,
           prompt: "Saved implement prompt",
           mcpExtras: ["browser"],
-          providers: ["opencode", "claude"],
+          tier: "cheap", providers: ["opencode-go", "claude"],
           modes: { ...role.modes, opencode: { modeId: "plan", effort: "low" } },
         },
       },
       t.profiles,
     );
-    saveLadder({ opencode: { mid: { model: "deepseek/deepseek-v4-flash" } } }, join(t.dir, "stakes-ladder.json"));
+    saveLadder({ "opencode-go": { cheap: { model: "opencode-go/deepseek-v4.1-flash" } } }, join(t.dir, "stakes-ladder.json"));
     const after = roleSpawnConfig("implement", { profiles: list, profilesPath: t.profiles });
     assert.deepEqual(
       [after.spawnCfg.provider, after.spawnCfg.model, after.spawnCfg.modeId, after.spawnCfg.thinkingOptionId, after.spawnCfg.notes],
-      ["opencode", "deepseek/deepseek-v4-flash", "plan", "low", "Saved implement prompt"],
+      ["opencode", "opencode-go/deepseek-v4.1-flash", "plan", "low", "Saved implement prompt"],
     );
     assert.deepEqual(roleMcpExtras("implement", list, "opencode", t.profiles), ["browser"]);
     // The same through resolveRoute with the stored roles + effective ladder.
     const r = resolveRoute({ role: "implement", ladder: loadTierLadder(join(t.dir, "stakes-ladder.json")) }, { roles: loadRoles(t.profiles).roles });
-    assert.deepEqual([r.provider, r.model, r.modeId, r.effort], ["opencode", "deepseek/deepseek-v4-flash", "plan", "low"]);
-    // Capped opencode walks to the next stored provider (agy-claude before direct claude under R10).
-    const capped = roleSpawnConfig("implement", { profiles: list, profilesPath: t.profiles, usageList: [{ id: "opencode", status: "exhausted", usedPct: 100 }] });
-    assert.equal(capped.spawnCfg.provider, "antigravity-cli");
-    assert.equal(capped.route.provider, "agy-claude");
+    assert.deepEqual([r.provider, r.model, r.modeId, r.effort], ["opencode-go", "opencode-go/deepseek-v4.1-flash", "plan", "low"]);
+    // Go caps walk to Haiku. A direct API cap leaves Go free.
+    const capped = roleSpawnConfig("implement", { profiles: list, profilesPath: t.profiles, usageList: [{ id: "opencode-go", status: "exhausted", usedPct: 100 }] });
+    assert.equal(capped.spawnCfg.provider, "claude");
+    assert.equal(capped.route.provider, "claude");
     const cappedBoth = roleSpawnConfig("implement", {
       profiles: list,
       profilesPath: t.profiles,
       usageList: [{ id: "opencode", status: "exhausted", usedPct: 100 }, { id: "agy-claude", status: "exhausted", usedPct: 100 }],
     });
-    assert.equal(cappedBoth.spawnCfg.provider, "claude");
+    assert.equal(cappedBoth.spawnCfg.provider, "opencode");
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;

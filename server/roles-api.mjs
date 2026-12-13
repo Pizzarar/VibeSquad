@@ -21,7 +21,7 @@ import { DEFAULT_TIER_LADDER, TIERS, cleanRung, loadTierLadder, routeProviderFam
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
 /** Provider families the tier ladder editor exposes. */
-export const ROLE_PROVIDERS = Object.freeze(["claude", "antigravity-cli", "opencode"]);
+export const ROLE_PROVIDERS = Object.freeze([...new Set(Object.values(ROLE_TABLE).flatMap(role => role.providers))]);
 /** Thinking / effort values a role mode or ladder rung may carry (blank = none). */
 export const EFFORT_VALUES = Object.freeze(["default", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -51,7 +51,7 @@ function ladderFamily(raw) {
 function isRoleProvider(raw) {
   // Disabled providers stay saveable so a role can retain its configured order when they are re-enabled.
   const family = routeProviderFamily(raw);
-  return COORDINATOR_PROVIDERS.some(({ id, status }) => id === family && (status === "active" || status === "trial"));
+  return ROLE_PROVIDERS.includes(family) || COORDINATOR_PROVIDERS.some(({ id, status }) => id === family && (status === "active" || status === "trial"));
 }
 
 function checkEffort(value, where) {
@@ -203,7 +203,9 @@ export function planLadderPatch(patch) {
       if (isObj(rung) && rung.model !== undefined && typeof rung.model !== "string") throw bad(`Ladder ${prov} ${tier}: model must be text`);
       if (isObj(rung) && /fable/i.test(String(rung.model ?? ""))) throw bad("Fable models are picked per spawn only, not as a ladder rung");
       checkEffort(isObj(rung) ? rung.effort : undefined, `Ladder ${prov} ${tier}`);
-      plan.push([fam, tier, cleanRung(rung)]);
+      const clean = cleanRung(rung);
+      if (rung?.model && !clean) throw bad("Inactive models cannot be used as ladder rungs");
+      plan.push([fam, tier, clean]);
     }
   }
   return plan;

@@ -1,5 +1,5 @@
 // R8 (PLAN_PER_ROLES_LADDER_1125 Amend 11-25): opt-in Gemini Flash tier arm for stakes=normal Implement spawns.
-// Flash never joins IMPLEMENTER_ARMS; it routes to the antigravity-cli cheap ladder rung (gemini-4-neon-low) when opted in,
+// Flash never joins IMPLEMENTER_ARMS; it routes to the antigravity-cli cheap ladder rung (gemini-4-hydrogen-low) when opted in,
 // stamps vs.arm=flash with reason=opt-in, and respects ARM_CAP_FAMILIES (capped antigravity keeps the requested profile).
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,7 +78,7 @@ test("R8 flash arm config: opt-in only, provider antigravity-cli + tier cheap, n
   assert.deepEqual([armTier("neon"), armTier("sonnet"), armTier("")], ["", "", ""]);
   assert.equal(armCapped("flash", { "antigravity-cli": {} }), true);
   assert.equal(armCapped("flash", { gemini: {} }), true);
-  assert.equal(armCapped("flash", { "gemini-4-neon-low": {} }), true);
+  assert.equal(armCapped("flash", { "gemini-4-hydrogen-low": {} }), true);
   assert.equal(armCapped("flash", { claude: {} }), false);
 });
 
@@ -92,7 +92,7 @@ test("R8 decideArm: opt-in flash via labels.ab or labels.wf, capped antigravity 
     );
   }
   // Capped antigravity keeps the requested profile with reason capped:<family>.
-  for (const caps of [{ "antigravity-cli": {} }, { gemini: {} }, { agy: {} }, { "gemini-4-neon-low": {} }]) {
+  for (const caps of [{ "antigravity-cli": {} }, { gemini: {} }, { agy: {} }, { "gemini-4-hydrogen-low": {} }]) {
     const r = await decideArm(base({ labels: { ab: "flash" }, capProbe: async () => caps }));
     assert.deepEqual(
       [r.arm, r.reason, r.swapped, r.profile, r.capped, r.provider, r.tier],
@@ -112,49 +112,39 @@ test("R8 decideArm: opt-in flash via labels.ab or labels.wf, capped antigravity 
   }
 });
 
-test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gemini-4-neon-low) for Implement + flash", () => {
+test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gemini-4-hydrogen-low) for Implement + flash", () => {
   const cfg = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "antigravity-cli", tier: "cheap" });
   assert.deepEqual(
     [cfg.profileName, cfg.spawnCfg.provider, cfg.spawnCfg.model, cfg.spawnCfg.modeId, cfg.route.tier],
-    ["Implement", "antigravity-cli", "gemini-4-neon-low", "accept-edits", "cheap"],
+    ["Implement", "antigravity-cli", "gemini-4-hydrogen-low", "accept-edits", "cheap"],
   );
   // Capped antigravity fails over to Claude at the role's default mid tier (not cheap): R10 agy-claude first (own quota,
   // a Gemini cap never touches it), direct claude once agy-claude is capped too.
   const capped = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli"] });
-  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.tier, capped.route.reason], ["antigravity-cli", "claude-sonnet-5-5-medium", "agy-claude", "mid", "failover"]);
+  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.tier, capped.route.reason], ["codex", "gpt-6.2-sol", "codex", "mid", "failover"]);
   const both = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli", "agy-claude"] });
-  assert.deepEqual([both.profile.provider, both.profile.model, both.route.tier, both.route.reason], ["claude", "claude-sonnet-5-5", "mid", "failover"]);
+  assert.deepEqual([both.profile.provider, both.profile.model, both.route.tier, both.route.reason], ["codex", "gpt-6.2-sol", "mid", "failover"]);
   // tierA stakes still force top tier even if tier=cheap is passed.
   const tierA = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", stakes: "tierA-invariant" });
   assert.deepEqual([tierA.profile.provider, tierA.profile.model, tierA.route.tier], ["antigravity-cli", "gemini-4-neon", "top"]);
 });
 
-test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-4-neon-low; default alternates sonnet|neon|carbon only", async () => {
+test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-4-hydrogen-low; plain Implement follows the registry", async () => {
   const agents = [];
   const logs = [];
   const { ctx, creates } = ctxWith(agents, logs);
 
   // Opt-in flash spawn
   const fl = await go(ctx, { profile: "Implement", stakes: "normal", labels: { ab: "flash" } });
-  assert.deepEqual([creates[0].labels.profile, creates[0].config.provider, creates[0].config.model], ["Implement", "antigravity-cli", "gemini-4-neon-low"]);
-  assert.deepEqual([creates[0].labels["vs.arm"], creates[0].labels["vs.arm-reason"], creates[0].labels["vs.model"]], ["flash", "opt-in", "gemini-4-neon-low"]);
-  assert.deepEqual([fl.ab.arm, fl.ab.reason, fl.ab.model, fl.ab.provider], ["flash", "opt-in", "gemini-4-neon-low", "antigravity-cli"]);
-  assert.equal(fl.route, "arm=flash reason=opt-in model=gemini-4-neon-low (Implement -> antigravity-cli)");
+  assert.deepEqual([creates[0].labels.profile, creates[0].config.provider, creates[0].config.model], ["Implement", "antigravity-cli", "gemini-4-hydrogen-low"]);
+  assert.deepEqual([creates[0].labels["vs.arm"], creates[0].labels["vs.arm-reason"], creates[0].labels["vs.model"]], ["flash", "opt-in", "gemini-4-hydrogen-low"]);
+  assert.deepEqual([fl.ab.arm, fl.ab.reason, fl.ab.model, fl.ab.provider], ["flash", "opt-in", "gemini-4-hydrogen-low", "antigravity-cli"]);
+  assert.equal(fl.route, "arm=flash reason=opt-in model=gemini-4-hydrogen-low (Implement -> antigravity-cli)");
   assert.deepEqual(countArms(agents, { lane: "feat", team: "mx" }), { sonnet: 0, neon: 0, carbon: 0 }, "flash does not skew sonnet/neon/carbon counts");
 
-  // Default normal Implement spawns alternate sonnet, carbon, carbon (E1 1:0:2, Gemini keeps G1's 2 of 3; never neon or flash).
-  const seq = [];
-  for (let i = 0; i < 4; i++) {
-    const r = await go(ctx, { profile: "Implement", stakes: "normal" });
-    seq.push([r.ab.arm, creates[i + 1].config.model]);
-  }
-  // R10: the sonnet arm runs Sonnet on agy (agy-claude has headroom: no pool rows in this temp home).
-  assert.deepEqual(seq, [
-    ["sonnet", "claude-sonnet-5-5-medium"],
-    ["carbon", "gemini-4-carbon"],
-    ["carbon", "gemini-4-carbon"],
-    ["sonnet", "claude-sonnet-5-5-medium"],
-  ]);
+  const plain = await go(ctx, { profile: "Implement", stakes: "normal" });
+  assert.ok(!plain.ab);
+  assert.equal(creates[1].config.model, "gpt-6.2-sol");
 
   // Capped antigravity falls back to Claude Sonnet with reason capped:antigravity-cli (R10: Sonnet on agy, whose
   // agy-claude quota the Gemini cap does not touch).

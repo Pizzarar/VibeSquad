@@ -3,30 +3,13 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { modelLineOf } from "./provider-registry.mjs";
+import { TIERS, modelLineOf, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
-import { AGY_CLAUDE_MID_MODEL, AGY_CLAUDE_TOP_MODEL, DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, LLAMA_LOCAL_MODEL, LLAMA_MID_MODEL, OPENCODE_LLAMA_POOL, OPENCODE_QWEN_POOL, QWEN_LOCAL_MODEL, QWEN_MID_MODEL, migrateModelId } from "./model-ids.mjs";
+import { migrateModelId } from "./model-ids.mjs";
 
 export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
 
-/** A rung with no `model` keeps the profile's model; no `effort` keeps the profile's effort. */
-export const DEFAULT_STAKES_LADDER = {
-  claude: {
-    "tierA-security": { model: "claude-opus-5-5", effort: "high" },
-    "tierA-invariant": { model: "claude-opus-5-5", effort: "high" },
-    mechanical: { model: "claude-haiku-5-5", effort: "low" }, // A2 idea-986: was sonnet/low
-  },
-  "antigravity-cli": {
-    "tierA-security": { model: GEMINI_TOP_MODEL, effort: "high" },
-    "tierA-invariant": { model: GEMINI_TOP_MODEL, effort: "high" },
-    mechanical: { model: GEMINI_CHEAP_MODEL },
-  },
-  opencode: {
-    "tierA-security": { effort: "high" },
-    "tierA-invariant": { effort: "high" },
-    mechanical: { model: DEEPSEEK_CHEAP_MODEL }, // R7: was {} (kept the profile's model, i.e. Work Order - DSP v4-pro)
-  },
-};
+export { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER };
 
 export function stakesLadderPath() {
   const base = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
@@ -64,9 +47,8 @@ export function loadStakesLadder(file = stakesLadderPath()) {
     if (!fam || !rungs || typeof rungs !== "object") continue;
     for (const [stakes, rung] of Object.entries(rungs)) {
       if (!STAKES_VALUES.includes(stakes) || stakes === "normal" || !rung || typeof rung !== "object") continue;
-      const clean = {};
-      if (typeof rung.model === "string" && rung.model.trim()) clean.model = migrateModelId(rung.model.trim());
-      if (typeof rung.effort === "string" && rung.effort.trim()) clean.effort = rung.effort.trim();
+      const clean = cleanRung(rung);
+      if (!clean) continue;
       out[fam] = { ...(out[fam] ?? {}), [stakes]: clean };
     }
   }
@@ -103,42 +85,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
 // loadStakesLadder, resolveStakesRoute) stays as-is for the live spawn hook until P5c switches it to resolveRoute.
 // Fable is explicit-only (never a rung): an override rung naming a fable model is dropped.
 
-export const TIERS = ["top", "mid", "cheap"];
-
-/** A rung with no `effort` falls back to the role's per-provider effort (server/role-route.mjs ROLE_TABLE). */
-export const DEFAULT_TIER_LADDER = deepFreeze({
-  claude: {
-    top: { model: "claude-opus-5-5", effort: "high" },
-    mid: { model: "claude-sonnet-5-5", effort: "medium" },
-    cheap: { model: "claude-haiku-5-5", effort: "low" }, // A2 idea-986: was sonnet/low
-  },
-  "antigravity-cli": {
-    top: { model: GEMINI_TOP_MODEL, effort: "high" },
-    mid: { model: GEMINI_TOP_MODEL },
-    cheap: { model: GEMINI_CHEAP_MODEL },
-  },
-  // R10: Claude on agy (runner provider antigravity-cli). Exact suffixed ids (agy has no bare ids); no cheap rung (agy has
-  // no Haiku), so cheap/mechanical stays direct claude-haiku. role-route only walks this family for worker roles.
-  "agy-claude": {
-    top: { model: AGY_CLAUDE_TOP_MODEL, effort: "high" },
-    mid: { model: AGY_CLAUDE_MID_MODEL, effort: "medium" },
-  },
-  opencode: {
-    top: { model: DEEPSEEK_TOP_MODEL, effort: "high" },
-    mid: { model: DEEPSEEK_TOP_MODEL },
-    cheap: { model: DEEPSEEK_CHEAP_MODEL }, // R7: was v4-pro, so mechanical/cheap never ran Flash
-  },
-  // B6 (PLAN_MODEL_AGNOSTIC_1211): Qwen / Llama on the opencode runner (route pools, runner provider = opencode). mid =
-  // hosted, cheap = local Ollama (no spend); no top rung. No role chain walks these pools: a spawn lands here only by a pin.
-  [OPENCODE_QWEN_POOL]: {
-    mid: { model: QWEN_MID_MODEL },
-    cheap: { model: QWEN_LOCAL_MODEL },
-  },
-  [OPENCODE_LLAMA_POOL]: {
-    mid: { model: LLAMA_MID_MODEL },
-    cheap: { model: LLAMA_LOCAL_MODEL },
-  },
-});
+export { TIERS } from "./provider-registry.mjs";
 
 /** Old per-stakes override keys -> tier, in apply order (later wins): tierA-security beats tierA-invariant on top. */
 const LEGACY_STAKES_TIER_KEYS = [
@@ -147,10 +94,6 @@ const LEGACY_STAKES_TIER_KEYS = [
   ["tierA-security", "top"],
 ];
 
-function deepFreeze(o) {
-  for (const v of Object.values(o)) if (v && typeof v === "object") deepFreeze(v);
-  return Object.freeze(o);
-}
 
 /** Provider family for routing: provider-failover's families plus deepseek ids/keys -> opencode. "" when blank. */
 export function routeProviderFamily(raw) {
@@ -174,6 +117,8 @@ export function cleanRung(rung) {
   const clean = {};
   if (typeof rung.model === "string" && rung.model.trim()) clean.model = migrateModelId(rung.model.trim());
   if (typeof rung.effort === "string" && rung.effort.trim()) clean.effort = rung.effort.trim();
+  const row = registryRow(clean.model);
+  if (row && row.status !== "active") return null;
   if (clean.model && /fable/i.test(clean.model)) return null; // Fable: explicit-only, never a rung
   return clean;
 }

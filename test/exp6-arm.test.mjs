@@ -15,7 +15,7 @@ const SONNET = "Implement - Sonnet";
 const NEON = "Implement - Gemini (trial)";
 const DSP = "Work Order - DSP";
 const ag = (arm, over = {}) => ({ createdAt: "2026-11-25T00:00:00Z", labels: { lane: "feat", team: "mx", role: "worker", ...(arm ? { "vs.arm": arm } : {}), ...over.labels }, ...over.rec });
-const base = (extra = {}) => ({ team: "mx", profile: SONNET, stakes: "", labels: {}, lane: "feat", listAgents: async () => [], capProbe: async () => ({}), ...extra });
+const base = (extra = {}) => ({ arms: IMPLEMENTER_ARMS, team: "mx", profile: SONNET, stakes: "", labels: {}, lane: "feat", listAgents: async () => [], capProbe: async () => ({}), ...extra });
 const pick3 = (r) => [r.arm, r.reason, r.swapped, r.profile];
 
 test("arm table: Sonnet + Neon + Carbon (X2), DSP is never an arm", () => {
@@ -163,6 +163,7 @@ function ctxWith(agents, logs, over = {}) {
   };
   const TEAMS = [{ id: "mx", name: "Matrix", paths: ["matrix"], lanes: [{ id: "feat", name: "Feat" }, { id: "hub", name: "Hub", hub: true }] }];
   const ctx = createContext({
+    implementerArms: IMPLEMENTER_ARMS,
     env: { VIBESQUAD_HOME: home() },
     ...verifiedIdentity({ agentId: "rn-bud1", team: "mx", lane: "feat", role: "brainstorm" }, { backend, teams: TEAMS }),
     cwd: "/w", teams: TEAMS, loadProfiles: async () => PROFILES, exp14: false, ...over, // EXP14 ctx arm has its own tests (exp14-ctx.test.mjs)

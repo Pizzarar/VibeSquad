@@ -16,7 +16,7 @@ import { assertBuddyRestartAllowed } from "../buddy-restart-auth.mjs";
 import { NON_CLAUDE_LEAD_CAP_RULES, isNonClaudeProvider } from "../lead-handoff.mjs";
 import { planPathInText } from "../plan-log.mjs";
 import { STAKES_VALUES } from "../stakes-ladder.mjs";
-import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, decideArm, readArmCaps } from "../exp6-arm.mjs";
+import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, decideArm, readArmCaps } from "../exp6-arm.mjs";
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { quietHoursRefusal } from "../quiet-hours.mjs";
@@ -507,7 +507,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // (exp6-arm.mjs decideArm); DSP is never an arm (explicit request or failover only). A capped arm is never picked
   // (idea-703). ab=pin / wf=<arm> / an explicit provider/model opt out. Every outcome is visible: result.ab carries
   // arm + reason + model and the spawn labels carry vs.arm / vs.arm-reason / vs.model (no silent swap).
-  // ctx.implementerArms overrides the arm set (tests; R3/R8 seam); unset = IMPLEMENTER_ARMS.
+  // ctx.implementerArms overrides the arm set (tests; R3/R8 seam); unset = registry for plain role spawns, IMPLEMENTER_ARMS for legacy names.
   // R1: the role name `Implement` alternates too, but keeps profile=Implement: the arm only sets the provider the role
   // route tries first (ab.provider -> resolveProfile prefer; the hook re-reads it from vs.arm), the ladder names the model.
   let ab = null;
@@ -540,7 +540,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       lane: clean(labels.lane),
       stakes: clean(args.labels?.stakes) || clean(args.stakes),
       ...(kindNow ? { kind: kindNow } : {}),
-      ...(ab?.role && ab.provider ? { prefer: ab.provider } : {}),
+      ...(ab?.role && ab.arm && !["pin", "wf"].includes(ab.reason) ? { prefer: ab.provider || armProvider(ab.arm) } : {}),
       ...(ab?.role && ab.tier ? { tier: ab.tier } : {}),
       ...(ab?.role && ab.armModel ? { armModel: ab.armModel } : {}),
       ...(given.provider || given.model ? { override: { provider: given.provider, model: given.model } } : {}),

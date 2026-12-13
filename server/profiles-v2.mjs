@@ -29,6 +29,7 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
+import { ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
@@ -137,6 +138,7 @@ export function buildRolesFromProfiles(profilesInput) {
     for (const fam of new Set([...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
       const src = pick(ROLE_MODE_SOURCES[key]?.[fam] ?? []);
       const fallback = def.modes[fam] ?? {};
+      if (!src && !fallback.modeId) continue; // route pools inherit the runner mode
       if (!src || routeProviderFamily(src.p.provider) !== fam) {
         modes[fam] = { modeId: fallback.modeId, ...(fallback.effort ? { effort: fallback.effort } : {}) };
         sources[key][fam] = "table";
@@ -207,7 +209,13 @@ export function normalizeRole(raw, fallback = null) {
     modes[fam] = normalizeMode(v, fb.modes?.[fam]);
   }
   for (const fam of providers) {
-    if (!modes[fam]?.modeId) modes[fam] = normalizeMode(modes[fam] ?? {}, fb.modes?.[fam]);
+    const runner = ROUTE_POOLS[fam]?.runner;
+    // Inherit the runner mode at lookup time. A copied pool mode would shadow later runner edits.
+    if (runner && !modes[fam]) {
+      modes[runner] ??= normalizeMode({}, fb.modes?.[runner]);
+      continue;
+    }
+    if (!modes[fam]?.modeId) modes[fam] = normalizeMode(modes[fam] ?? {}, fb.modes?.[fam] ?? modes[runner] ?? fb.modes?.[runner]);
   }
   out.modes = Object.fromEntries(Object.entries(modes).filter(([, m]) => m.modeId));
   return out;
@@ -299,6 +307,12 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
   let built = null;
   for (const [key, def] of Object.entries(ROLE_TABLE)) {
     let fill = byKey[key];
+    // R1 persisted the worker defaults in the same order as the legacy mode sources.
+    // Upgrade only exact copies. A custom order or subset remains authoritative.
+    const prior = Object.keys(ROLE_MODE_SOURCES[key] ?? {});
+    if (Array.isArray(fill?.providers) && prior.length === fill.providers.length && prior.every((p, i) => p === fill.providers[i])) {
+      fill = { ...fill, providers: def.providers };
+    }
     if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
     out[key] = upgradeStaleRolePrompts(key, normalizeRole(fill, def) ?? normalizeRole({}, def));
   }

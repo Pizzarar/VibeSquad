@@ -8,7 +8,7 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOf, localRouteOpencodeConfig } from '../../server/provider-registry.mjs';
+import { localRouteOf, localRouteOpencodeConfig, registryRow } from '../../server/provider-registry.mjs';
 import { isWorkerAgent } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -113,7 +113,7 @@ export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
 // ChatGPT-plan catalog fallbacks, best first, for a profile model the session does not advertise (gpt-5.5 is rejected 400 there).
 // GPT-6.x ids are the account catalog's (MODEL_CENSUS_1212, `codex debug models`); gpt-5.4 / gpt-5.3-codex stay last for a session
 // that still advertises only codex-acp's bundled gpt-5.x list.
-export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.3-astra', 'gpt-5.4', 'gpt-5.3-codex'];
+export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-5.4', 'gpt-5.3-codex'];
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
@@ -396,7 +396,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (!id && viaConfig) {
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile
-            else if (isCodex) {
+            // A missing registry rung must fail through model-unavailable, never substitute a trial or higher tier.
+            else if (isCodex && !registryRow(model)?.bestRoles.length) {
               // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
               // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);

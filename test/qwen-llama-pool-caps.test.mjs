@@ -129,10 +129,14 @@ test("#3 crossLineProviderOf: provider routes unchanged; Qwen / Llama fall back 
   }
 });
 
-test("#3 same-family fallback: Qwen / Llama work reviews on its pool once every Review-chain family is capped (idea-2217 invariants)", () => {
+test("#3 same-family fallback: Qwen / Llama work needs an explicit model once every Review-chain family is capped (idea-2217 invariants)", () => {
   for (const { family, pool, mid, local, midLine } of POOLS) {
     const lines = (models, records) => ({ [family]: { models, records, modelsKnown: true } });
-    const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], ...opts });
+    const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], override: { provider: "opencode", model: mid }, ...opts });
+    for (const stakes of ["normal", "mechanical", "tierA-security"]) {
+      const auto = review({ override: null, stakes, crossLines: lines(["local"], [["local"]]), caps: CHAIN_CAPS });
+      assert.ok(auto.reviewWaits, family);
+    }
 
     // Cross: a local-written scope reviews on the hosted line, on the opencode runner, at normal and tierA.
     for (const stakes of [undefined, "tierA-invariant", "tierA-security"]) {
@@ -143,7 +147,7 @@ test("#3 same-family fallback: Qwen / Llama work reviews on its pool once every 
       assert.deepEqual([r.route.provider, r.route.crossLine.mode, r.route.crossLine.reviewer], [pool, "cross", midLine]);
     }
     // A mid-written scope at normal stakes: the free local line is a cross review.
-    const toLocal = review({ crossLines: lines([midLine], [[midLine]]), caps: CHAIN_CAPS });
+    const toLocal = review({ override: { provider: "opencode", model: local }, crossLines: lines([midLine], [[midLine]]), caps: CHAIN_CAPS });
     assert.deepEqual([toLocal.profile.model, toLocal.route.crossLine.mode], [local, "cross"]);
 
     // No tierA on the weakest line: a scope written on both lines at tierA self-reviews on the hosted line, never local.
@@ -173,7 +177,7 @@ test("#3 same-family fallback: Qwen / Llama work reviews on its pool once every 
       ["gemini uncapped", { caps: ["claude", "agy-claude", "opencode"] }],
       ["unreadable caps = uncapped", { caps: [] }],
     ]) {
-      const r = review({ crossLines: lines(["local"], [["local"]]), ...opts });
+      const r = review({ override: null, crossLines: lines(["local"], [["local"]]), ...opts });
       assert.ok(r.reviewWaits || r.route.provider !== pool, `${family}: ${why} never lands on the pool`);
       assert.equal(r.route?.crossLine, undefined, `${family}: ${why} no cross-line grant`);
     }

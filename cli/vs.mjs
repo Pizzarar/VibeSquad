@@ -62,6 +62,7 @@ import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } 
 import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
+import { registryRow, modelRows, automaticRung } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
@@ -1567,13 +1568,13 @@ function commandProfiles(flags) {
     label: roleProfileLabel(key, roles),
     tier: r.tier,
     providers: [...(r.providers ?? [])],
-    rungs: roleRungs(r),
+    rungs: roleRungs(key, r),
     ...(isHiddenRole(key, roles) ? { hidden: true } : {}),
   }));
   const listedRows = roleRows.filter((r) => !r.hidden);
   if (flags.roles) {
     if (flags.json) {
-      process.stdout.write(JSON.stringify({ roles: roleRows, ladder: loadTierLadder() }, null, 2) + "\n");
+      process.stdout.write(JSON.stringify({ roles: roleRows, ladder: loadTierLadder(), models: modelRows().map(({ id, pool, status }) => ({ id, pool, status })) }, null, 2) + "\n");
       return 0;
     }
     writeRoleRows(listedRows);
@@ -1646,12 +1647,12 @@ function writeProfileRow(p, suffix, includeNotes) {
 }
 
 /** idea-732: a role's model per provider, from the same tier ladder spawn routing reads (role tier -> ladder rung). */
-function roleRungs(r) {
+function roleRungs(key, r) {
   const ladder = loadTierLadder();
   const out = {};
   for (const prov of r.providers ?? []) {
     const x = ladder[prov]?.[r.tier];
-    if (x?.model) out[prov] = `${x.model}${x.effort ? `/${x.effort}` : ""}`;
+    if (x?.model && automaticRung(prov, r.tier, key, x.model)) out[prov] = `${x.model}${x.effort ? `/${x.effort}` : ""}`;
   }
   return out;
 }
@@ -1662,8 +1663,10 @@ function writeRoleRows(roleRows) {
   for (const r of roleRows) {
     process.stdout.write(`${r.name} · label=${r.label} · tier=${r.tier} · ${Object.entries(r.rungs ?? {}).map(([k, v]) => `${k}=${v}`).join(" > ")}\n`);
   }
+  const trials = modelRows().filter(row => row.status === "trial").map(row => row.id);
+  if (trials.length) process.stdout.write("\nTrial (explicit picks only) · " + trials.join(", ") + "\n");
   process.stdout.write("\nTier ladder (provider: top | mid | cheap):\n");
-  const rung = (x) => (x?.model ? `${x.model}${x.effort ? `/${x.effort}` : ""}` : "-");
+  const rung = (x) => (x?.model ? `${x.model}${x.effort ? `/${x.effort}` : ""} [${registryRow(x.model)?.status ?? "custom"}]` : "-");
   for (const [fam, rungs] of Object.entries(loadTierLadder())) {
     process.stdout.write(`${fam}: ${rung(rungs.top)} | ${rung(rungs.mid)} | ${rung(rungs.cheap)}\n`);
   }

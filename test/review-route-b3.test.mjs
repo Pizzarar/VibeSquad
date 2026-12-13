@@ -26,8 +26,7 @@ const STAKES = ["", "mechanical", "tierA-invariant"];
 
 /** A writer record that used the family's first review line only (another line is free at normal stakes). */
 const oneLine = (fam) => {
-  // flash-gone r2: the Gemini cheap tier is Neon-low (a neon-line model), so a Gemini writer that used neon has no free Gemini line to
-  // review it (that review waits; asserted below). The writer here used the retired flash line, leaving neon (the cheap tier) free.
+  // A historical Flash writer leaves Neon free at all stakes.
   const l = fam === "gemini" ? "flash" : familyLines(fam).reviewLines[0];
   return l ? { models: [l], records: [[l]], modelsKnown: true } : null;
 };
@@ -40,8 +39,8 @@ const route = (writer, capped, stakes, data = oneLine(writer), extra = {}) =>
     ...extra,
   });
 
-test("B3 table: CHAIN_FAMS are the three Review-chain families; codex/qwen/llama write but never run a Review", () => {
-  assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "deepseek", "gemini"]);
+test("B3 table: CHAIN_FAMS are the active Review-chain families; codex/qwen/llama write but never run a Review", () => {
+  assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "gemini"]);
   assert.deepEqual(REVIEW_FAMILY_IDS.length, 6);
 });
 
@@ -63,10 +62,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
           continue;
         }
         // (2) every other chain family is capped: only the writer's own family, on its own provider, under the cross-line rule.
-        // qwen-llama-pool-caps: a family off the chain with a lineage-strict pool (qwen, llama) reviews on that pool, whose
-        // own cap key is never in this table's caps; codex (no pool) still waits.
-        const ownRoute = CHAIN_FAMS.includes(writer) ? !capped.includes(writer) : Boolean(ROUTE_POOLS[crossLineProviderOf(writer)]?.lineageStrict);
-        const own = ownRoute && familyLines(writer).reviewLines.length > 0;
+        const own = CHAIN_FAMS.includes(writer) && !capped.includes(writer);
         if (!own) {
           assert.ok(r.reviewWaits, `${why}: expected wait, got ${r.route?.provider}/${r.profile?.model}`);
           assert.equal(r.route?.crossLine, undefined, why);
@@ -91,7 +87,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
       }
     }
   }
-  assert.equal(rows, 6 * 8 * STAKES.length);
+  assert.equal(rows, 6 * 4 * STAKES.length);
 });
 
 test("B3 table: Claude writer under the generic path matches the idea-1798 claudeCross route byte for byte", () => {
@@ -215,15 +211,15 @@ test("B3 formatReviewWaits names the refusing family's lines (Claude text unchan
   assert.match(pinned.reviewWaits.crossReason, /^same-model:neon free=flash/);
 });
 
-test("B3 failover: Review - Gemini with gemini and claude capped still reaches a DeepSeek profile (no dead end, no new hop needed)", () => {
+test("B3 failover: Review - Gemini with gemini and claude capped cannot spill to direct DeepSeek", () => {
   const usage = [
     ...["antigravity-cli", "claude", "agy-claude"].map((id) => ({ id, status: "exhausted", usedPct: 100 })),
     { id: "opencode", status: "ok", usedPct: 5, remainingPct: 95 },
   ];
   for (const name of ["Review - Gemini"]) {
     const r = resolveProfileWithFailover(name, DEFAULT_PACK_PROFILES, usage);
-    assert.equal(r.failedOver, true, name);
-    assert.equal(reviewFamilyOf(r.profile.provider, r.profile.model), "deepseek", `${name} -> ${r.profile.name}`);
+    assert.equal(r.failedOver, false, name);
+    assert.equal(reviewFamilyOf(r.profile.provider, r.profile.model), "gemini", `${name} -> ${r.profile.name}`);
   }
 });
 
@@ -355,7 +351,7 @@ test("B3 hook: Gemini Flash-written + claude & opencode capped -> Gemini neon-li
     const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
     assert.equal(stamp, `reviewer=neon mode=cross model=gemini-4-neon writers=flash scope=branch branch=${UNIT} tip=${tip} family=gemini`);
     const m = metrics();
-    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude,opencode branch=${UNIT} tip=${tip}`), m.join("\n"));
+    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude branch=${UNIT} tip=${tip}`), m.join("\n"));
     const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, title: "Rev", labels: out.labels };
     await created(reviewer);
     await created(reviewer);
@@ -421,11 +417,11 @@ test("B3 hook final check: a pinned reviewer of unresolved family that may be th
   });
 });
 
-test("B3 hook (flash-gone r2): Gemini Neon-written + claude & opencode capped -> review waits (the Neon-low cheap tier is the writer's own line)", async () => {
+test("B3 hook: Gemini Neon writer can use Hydrogen as the other line with Claude capped", async () => {
   await withHook(GEM_NEON, async ({ create }) => {
     const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
-    assert.ok(out.refused, JSON.stringify(out.config ?? out));
-    assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY");
+    assert.equal(out.config.model, "gemini-4-hydrogen-low");
+    assert.match(out.labels[CLAUDE_CROSS_LABEL], /reviewer=flash mode=cross/);
   });
 });
 
