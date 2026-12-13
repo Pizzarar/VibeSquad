@@ -398,7 +398,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           <button className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
           {index?.truncated && <p className="dr-bin-status" role="status">Media index limit reached. Some files are omitted.</p>}
           <div className="dr-assets">
-            {error ? <div className="dr-bin-error">
+            {error ? <div>
               <p className="dr-bin-status" role="alert">{error}</p>
               <button type="button" onClick={() => { setError(""); setLoadAttempt(attempt => attempt + 1); }}>Retry</button>
             </div> : !index ? <p className="dr-bin-status" role="status">Indexing media…</p>
