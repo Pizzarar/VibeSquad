@@ -13,6 +13,11 @@ import { transformSync } from "rolldown/utils";
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = resolve(ROOT_DIR, "src");
 
+// Profile names are registry-derived, not pinned to a model label.
+const profileNameFor = (role, provider) => COORDINATOR_PROFILES.find((p) => p.role === role && p.provider === provider)?.name;
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const chip = (name) => new RegExp(`data-testid="new-squad-profile-${escapeRegex(name)}"`);
+
 let mockRemote = false;
 const spinUpCalls = [];
 const toastCalls = [];
@@ -152,13 +157,13 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       remote: false,
       github: false,
       startBuddy: true,
-      selectedProfile: "Brainstorm - Gemini",
+      selectedProfile: "Brainstorm",
     });
     assert.ok(pin, "expected non-null pin when startBuddy is true");
     assert.equal(pin.squad, newTeam);
     assert.equal(pin.lane.id, newTeam.lanes[0].id);
-    assert.equal(pin.lane.lastProfile, "Brainstorm - Gemini");
-    assert.equal(newTeam.lanes[0].lastProfile, "Brainstorm - Gemini");
+    assert.equal(pin.lane.lastProfile, "Brainstorm");
+    assert.equal(newTeam.lanes[0].lastProfile, "Brainstorm");
     assert.deepEqual(newTeam.paths, ["alpha", "/home/you/projects/alpha"]);
   });
 
@@ -171,7 +176,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       remote: false,
       github: false,
       startBuddy: false,
-      selectedProfile: "Brainstorm - Gemini",
+      selectedProfile: "Brainstorm",
     });
     assert.equal(pin, null);
     assert.equal(newTeam.lanes[0].lastProfile, undefined);
@@ -186,7 +191,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       remote: true,
       github: false,
       startBuddy: true,
-      selectedProfile: "Brainstorm - Gemini",
+      selectedProfile: "Brainstorm",
     });
     // Saved remote payload must NOT re-introduce stripped fields
     assert.equal("paths" in newTeam, false, "saved remote newTeam must omit paths");
@@ -200,7 +205,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
     assert.ok(pin, "expected non-null pin in remote mode when startBuddy is true");
     assert.equal(pin.squad, newTeam);
     assert.equal(pin.lane.id, newTeam.lanes[0].id);
-    assert.equal(pin.lane.lastProfile, "Brainstorm - Gemini");
+    assert.equal(pin.lane.lastProfile, "Brainstorm");
     assert.notEqual(pin.lane, newTeam.lanes[0]);
   });
 
@@ -213,12 +218,12 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       remote: true,
       github: true,
       startBuddy: true,
-      selectedProfile: "Brainstorm - Claude",
+      selectedProfile: "Brainstorm",
     });
     assert.deepEqual(newTeam.paths, ["repo-app", "/home/host/projects/repo-app"]);
     assert.equal("lastProfile" in newTeam.lanes[0], false, "saved remote clone lane must still omit lastProfile");
     assert.ok(pin);
-    assert.equal(pin.lane.lastProfile, "Brainstorm - Claude");
+    assert.equal(pin.lane.lastProfile, "Brainstorm");
   });
 
   test("remote mode with startBuddy=false passes null pin and still omits stripped fields", () => {
@@ -230,7 +235,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       remote: true,
       github: false,
       startBuddy: false,
-      selectedProfile: "Brainstorm - Gemini",
+      selectedProfile: "Brainstorm",
     });
     assert.equal(pin, null);
     assert.equal("paths" in newTeam, false);
@@ -241,15 +246,19 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
 
   test("NewSquadModal renders Start a Buddy checkbox and profile chips in both local and remote modes", () => {
     mockRemote = false;
+    const defaultBuddy = COORDINATOR_PROFILES.find((p) => p.role === "brainstorm").name;
+    const codexBuddy = profileNameFor("brainstorm", "codex");
+    const openCodeBuddy = profileNameFor("brainstorm", "opencode");
+    const claudeBuddy = profileNameFor("brainstorm", "claude");
     const localHtml = renderToStaticMarkup(React.createElement(NewSquadModal, { onClose: () => {}, onCreated: () => {} }));
     assert.match(localHtml, /data-testid="new-squad-start-buddy"/);
     assert.match(localHtml, /data-testid="new-squad-profile-chips"/);
-    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Gemini"[^>]*aria-pressed="true"/);
+    assert.match(localHtml, new RegExp(`${chip(defaultBuddy).source}[^>]*aria-pressed="true"`));
 
-    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Codex"/);
-    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - OpenCode"[^>]*>OpenCode<\/button>/);
-    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Claude"[^>]*title="Claude is turned off\. Turn it back on in Settings\."/);
-    assert.match(localHtml, /data-testid="new-squad-profile-Brainstorm - Claude"[^>]*disabled=""[^>]*aria-pressed="false"[^>]*>Claude<small> off/);
+    assert.match(localHtml, chip(codexBuddy));
+    assert.match(localHtml, new RegExp(`${chip(openCodeBuddy).source}[^>]*>OpenCode<\\/button>`));
+    assert.match(localHtml, new RegExp(`${chip(claudeBuddy).source}[^>]*title="Claude is turned off\\. Turn it back on in Settings\\."`));
+    assert.match(localHtml, new RegExp(`${chip(claudeBuddy).source}[^>]*disabled=""[^>]*aria-pressed="false"[^>]*>Claude<small> off`));
     assert.equal((localHtml.match(/data-testid="new-squad-profile-Brainstorm/g) ?? []).length, COORDINATOR_PROVIDERS.length);
     mockRemote = true;
     try {
@@ -257,7 +266,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       assert.match(remoteHtml, /data-testid="new-squad-remote-note"/);
       assert.match(remoteHtml, /data-testid="new-squad-start-buddy"/);
       assert.match(remoteHtml, /data-testid="new-squad-profile-chips"/);
-      assert.match(remoteHtml, /data-testid="new-squad-profile-Brainstorm - Gemini"/);
+      assert.match(remoteHtml, chip(defaultBuddy));
     } finally {
       mockRemote = false;
     }
@@ -283,7 +292,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
       remote: false,
       github: false,
       startBuddy: true,
-      selectedProfile: "Brainstorm - Gemini",
+      selectedProfile: "Brainstorm",
     });
 
     handleNewSquadCreated("team-spin", pin, {
@@ -293,7 +302,7 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
     assert.deepEqual(events, ["closed", "team:team-spin"]);
     assert.equal(spinUpCalls.length, 1);
     assert.equal(spinUpCalls[0].pin, pin);
-    assert.equal(spinUpCalls[0].profile, "Brainstorm - Gemini");
+    assert.equal(spinUpCalls[0].profile, "Brainstorm");
     assert.equal(toastCalls.length, 0);
 
     // Null pin: does not call spinUpPin
