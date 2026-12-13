@@ -504,6 +504,42 @@ test("merge tick prunes generated renders without a scratch registry and preserv
     for (const [dir, contents] of untouched) assert.deepEqual(snapshot(dir), contents);
   }));
 
+test("generated sweep prunes through a symlinked home ancestor using the recorded branch", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const worktreeRoot = join(tmp, "worktrees");
+    const project = "Team Repo";
+    const unit = "art-unit";
+    const branch = "art-merged";
+    initRepo(repo);
+    unitBranch(repo, worktreeRoot, branch);
+    createLocalScratch({ root, project, unit, branch, repoRoot: repo, now: OLD });
+    const actual = join(tmp, "actual");
+    const linked = join(tmp, "linked");
+    mkdirSync(actual);
+    symlinkSync(actual, linked, "junction");
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = join(linked, "home");
+    try {
+      const dir = generatedUnitDir(project, "art", unit);
+      const round = join(dir, "r1");
+      mkdirSync(round, { recursive: true });
+      writeFileSync(join(round, "draft.png"), "draft");
+
+      const result = sweepScratch({
+        root, worktreeRoot, generatedRepos: [{ project, repoRoot: repo }],
+        liveCwds: [], holdersOf: () => [], apply: true, now: NOW,
+      }).results.find((row) => row.lane === "art");
+      assert.equal(result?.branch, branch);
+      assert.equal(result.action, "pruned");
+      assert.equal(result.files, 1);
+      assert.equal(existsSync(round), false);
+    } finally {
+      process.env.VIBESQUAD_HOME = prevHome;
+    }
+  }));
+
 test("generated sweep keeps a merged unit with an open handle or a linked round", () =>
   withTmp((tmp) => {
     const repo = join(tmp, "handles-repo");

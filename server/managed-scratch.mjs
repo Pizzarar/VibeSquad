@@ -734,29 +734,51 @@ function removeLocalUnit(real, rootR, project, unit) {
   return { action: "removed", reason: null };
 }
 
-// Use only real directories under generated/. In particular a linked lane, unit or round is never walked.
+function realGeneratedDir(dir) {
+  try {
+    const stat = lstatSync(dir);
+    if (stat.isDirectory() && !stat.isSymbolicLink()) return realpathSync.native(dir);
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+  return null;
+}
+
+// Descendants are built from the canonical root. Require the same path after resolving it to reject links in the chain.
 function generatedDir(dir) {
-  const stat = lstatSync(dir, { throwIfNoEntry: false });
-  return stat?.isDirectory() && !stat.isSymbolicLink() && realpathSync.native(dir) === dir;
+  const real = realGeneratedDir(dir);
+  return real !== null && relative(dir, real) === "";
+}
+
+function generatedEntries(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+    return [];
+  }
 }
 
 function* generatedRecords(repos, scratchRecords) {
   const root = generatedRoot();
-  if (isForbiddenRealHome(root) || !generatedDir(root)) return;
+  if (isForbiddenRealHome(root)) return;
+  const rootReal = realGeneratedDir(root);
+  if (!rootReal || isForbiddenRealHome(rootReal)) return;
   for (const { project, repoRoot } of repos) {
-    const projectDir = join(root, scratchNameOf(project, "project"));
+    const proj = scratchNameOf(project, "project");
+    const projectDir = join(rootReal, proj);
     if (!generatedDir(projectDir)) continue;
     const branchesByUnit = new Map();
     for (const rec of scratchRecords) {
-      if (rec.error || rec.project !== project || !rec.repoRoot || keyOf(rec.repoRoot) !== keyOf(repoRoot)) continue;
+      if (rec.error || rec.project !== proj || !rec.repoRoot || keyOf(rec.repoRoot) !== keyOf(repoRoot)) continue;
       if (!branchesByUnit.has(rec.unit)) branchesByUnit.set(rec.unit, new Set());
       branchesByUnit.get(rec.unit).add(rec.branch);
     }
-    for (const lane of readdirSync(projectDir, { withFileTypes: true })) {
+    for (const lane of generatedEntries(projectDir)) {
       if (!lane.isDirectory() || lane.name.startsWith(".")) continue;
       const laneDir = join(projectDir, lane.name);
       if (!generatedDir(laneDir)) continue;
-      for (const unit of readdirSync(laneDir, { withFileTypes: true })) {
+      for (const unit of generatedEntries(laneDir)) {
         if (!unit.isDirectory() || unit.name.startsWith(".")) continue;
         const branches = branchesByUnit.get(unit.name);
         if (branches?.size > 1) continue;
