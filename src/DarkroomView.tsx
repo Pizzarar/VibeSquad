@@ -2,6 +2,10 @@ import { type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useL
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { ProjectTabs } from "./ProjectTabs";
 import { useStorybookPresent } from "./StorybookView";
+import {
+  annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
+  type Annotation, type Bbox,
+} from "./darkroomAnnotate";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import { centerImage, filterMedia, groupMedia, indexMedia, panStage, zoomStage, type MediaAsset, type MediaKind, type Point, type Size, type StageTransform } from "./darkroomLogic";
 import { vsListProjectMedia, vsReadMedia } from "./vsFiles";
@@ -76,10 +80,56 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
 
 export type DarkroomOverlay = (image: Size, transform: StageTransform) => ReactNode;
 
-function ImageStage({ src, overlay }: { src: string; overlay?: DarkroomOverlay }) {
+type StageTool = "Pan" | "Box" | "Pin";
+type AnnotationGeometry = { kind: "box"; bbox: Bbox } | { kind: "pin"; point: Point };
+type StageAnnotations = {
+  annotations: readonly Annotation[];
+  selectedId?: string;
+  onSelect: (id: string) => void;
+  onAdd: (geometry: AnnotationGeometry) => void;
+  onImageLoad: (image: HTMLImageElement) => void;
+};
+type StageGesture = {
+  pointer: number;
+  tool: StageTool;
+  client: Point;
+  start: Point;
+};
+
+function AnnotationOverlay({ image, transform, annotations, selectedId, onSelect, draft }: StageAnnotations & {
+  image: Size; transform: StageTransform; draft?: Bbox;
+}) {
+  return <svg className="dr-annotation-overlay" aria-label="Stage annotations"
+    viewBox={`0 0 ${image.width} ${image.height}`}
+    style={{ left: transform.x, top: transform.y, width: image.width * transform.scale, height: image.height * transform.scale }}>
+    {annotations.map((annotation) => {
+      const { x, y } = annotation.kind === "box" ? annotation.bbox : annotation.point;
+      return <g key={annotation.id} className="dr-marker" role="button" tabIndex={0}
+        aria-label={annotationLabel(annotation)} aria-pressed={annotation.id === selectedId}
+        onClick={() => onSelect(annotation.id)}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          onSelect(annotation.id);
+        }}>
+        {annotation.kind === "box" && <rect className="dr-box" x={x} y={y} width={annotation.bbox.width} height={annotation.bbox.height}
+          vectorEffect="non-scaling-stroke" />}
+        <g className="dr-badge" transform={`translate(${x} ${y}) scale(${1 / transform.scale})`}>
+          <rect x={annotation.kind === "box" ? 0 : -12} y={annotation.kind === "box" ? 0 : -12} width={24} height={24} rx={annotation.kind === "box" ? 4 : 12} />
+          <text x={annotation.kind === "box" ? 12 : 0} y={annotation.kind === "box" ? 12 : 0}>{annotation.number}</text>
+        </g>
+      </g>;
+    })}
+    {draft && <rect className="dr-box dr-box-draft" {...draft} vectorEffect="non-scaling-stroke" />}
+  </svg>;
+}
+
+function ImageStage({ src, overlay, ...annotationState }: StageAnnotations & { src: string; overlay?: DarkroomOverlay }) {
   const stage = useRef<HTMLDivElement>(null);
   const space = useRef(false);
-  const drag = useRef<(Point & { pointer: number }) | null>(null);
+  const drag = useRef<StageGesture | null>(null);
+  const [tool, setTool] = useState<StageTool>("Pan");
+  const [draft, setDraft] = useState<Bbox>();
   const [dragging, setDragging] = useState(false);
   const [viewport, setViewport] = useState<Size>();
   const [image, setImage] = useState<Size>();
@@ -133,24 +183,55 @@ function ImageStage({ src, overlay }: { src: string; overlay?: DarkroomOverlay }
     return () => el.removeEventListener("wheel", wheel);
   }, [image, viewport]);
 
-  const startPan = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!transform || drag.current || (e.button !== 1 && !(e.button === 0 && space.current))) return;
+  const clientPoint = (e: ReactPointerEvent<HTMLDivElement>): Point => ({ x: e.clientX, y: e.clientY });
+  const naturalPoint = (e: ReactPointerEvent<HTMLDivElement>, size: Size, view: StageTransform) =>
+    screenToNatural(clientPoint(e), { stage: e.currentTarget.getBoundingClientRect(), image: size, natural: size, transform: view });
+
+  const startGesture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!transform || !image || drag.current || (e.button !== 0 && e.button !== 1)) return;
+    const override = e.button === 1 || space.current;
+    if (!override && e.target instanceof Element && e.target.closest(".dr-marker")) return;
+    const gestureTool = override ? "Pan" : tool;
+    const start = naturalPoint(e, image, transform);
+    if (gestureTool !== "Pan" && !containsImagePoint(start, image)) return;
     e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { x: e.clientX, y: e.clientY, pointer: e.pointerId };
-    setDragging(true);
+    drag.current = { pointer: e.pointerId, tool: gestureTool, client: clientPoint(e), start };
+    setDragging(gestureTool === "Pan");
   };
-  const movePan = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const previous = drag.current;
-    if (!transform || previous?.pointer !== e.pointerId) return;
-    const delta = { x: e.clientX - previous.x, y: e.clientY - previous.y };
-    drag.current = { x: e.clientX, y: e.clientY, pointer: e.pointerId };
-    setManual((current) => panStage(current ?? transform, delta));
+  const moveGesture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = drag.current;
+    if (!transform || !image || gesture?.pointer !== e.pointerId) return;
+    if (gesture.tool === "Pan") {
+      const client = clientPoint(e);
+      const delta = { x: client.x - gesture.client.x, y: client.y - gesture.client.y };
+      gesture.client = client;
+      setManual((current) => panStage(current ?? transform, delta));
+    } else if (gesture.tool === "Box") {
+      setDraft(normalizeDragBox(gesture.start, naturalPoint(e, image, transform), image));
+    }
   };
-  const endPan = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const cancelGesture = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (drag.current?.pointer !== e.pointerId) return;
     drag.current = null;
     setDragging(false);
+    setDraft(undefined);
+  };
+  const endGesture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = drag.current;
+    if (!transform || !image || gesture?.pointer !== e.pointerId) return;
+    const point = naturalPoint(e, image, transform);
+    if (gesture.tool === "Box") {
+      const bbox = normalizeDragBox(gesture.start, point, image);
+      const distance = Math.hypot(e.clientX - gesture.client.x, e.clientY - gesture.client.y);
+      if (bbox && distance >= 3) annotationState.onAdd({ kind: "box", bbox });
+    } else if (gesture.tool === "Pin" && containsImagePoint(point, image)) {
+      if (Math.hypot(e.clientX - gesture.client.x, e.clientY - gesture.client.y) < 4) {
+        annotationState.onAdd({ kind: "pin", point });
+      }
+    }
+    cancelGesture(e);
   };
   const setZoom = (scale?: number) => {
     if (viewport && image) setManual(scale === undefined ? undefined : centerImage(viewport, image, scale));
@@ -165,24 +246,36 @@ function ImageStage({ src, overlay }: { src: string; overlay?: DarkroomOverlay }
       <button aria-pressed={checker} onClick={() => setChecker(!checker)}>Checkerboard</button>
       <button aria-pressed={pixelated} onClick={() => setPixelated(!pixelated)}>Pixelated</button>
     </div>
+    <div className="dr-toolbar" role="group" aria-label="Stage tools">
+      {(["Pan", "Box", "Pin"] as const).map((item) =>
+        <button key={item} disabled={!transform} aria-pressed={tool === item}
+          onClick={() => { setTool(item); stage.current?.focus(); }}>{item}</button>)}
+    </div>
     <div ref={stage} tabIndex={0} role="region" aria-label="Image stage" data-testid="darkroom-stage"
-      className={`dr-stage ${checker ? "dr-checker" : ""} ${dragging ? "dr-dragging" : ""}`}
-      onPointerDown={startPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
+      className={`dr-stage ${checker ? "dr-checker" : ""} ${dragging ? "dr-dragging" : `dr-tool-${tool.toLowerCase()}`}`}
+      onPointerDown={startGesture} onPointerMove={moveGesture} onPointerUp={endGesture} onPointerCancel={cancelGesture} onLostPointerCapture={cancelGesture}>
       {!failed && <img className="dr-stage-image" src={src} alt="" draggable={false}
         style={transform && image ? {
           width: image.width, height: image.height, transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
           imageRendering: pixelated ? "pixelated" : undefined,
         } : { visibility: "hidden" }}
-        onLoad={({ currentTarget: el }) => setImage({ width: el.naturalWidth, height: el.naturalHeight })}
+        onLoad={({ currentTarget: el }) => {
+          if (!el.naturalWidth || !el.naturalHeight) { setFailed(true); return; }
+          setImage({ width: el.naturalWidth, height: el.naturalHeight });
+          annotationState.onImageLoad(el);
+        }}
         onError={() => setFailed(true)} />}
       {!transform && <p className="dr-stage-message" role="status">{failed ? "Image preview unavailable." : "Loading image…"}</p>}
-      {image && transform && overlay?.(image, transform)}
+      {image && transform && <>
+        <AnnotationOverlay image={image} transform={transform} draft={draft} {...annotationState} />
+        {overlay?.(image, transform)}
+      </>}
     </div>
     <div className="dr-stage-footer">{image && <span>{dimensions(image)}</span>}<span>Wheel to zoom · Space + drag or middle-drag to pan</span></div>
   </>;
 }
 
-function AssetPreview({ cwd, asset, overlay }: { cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay }) {
+function AssetPreview({ cwd, asset, overlay, ...annotationState }: StageAnnotations & { cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay }) {
   const media = useMedia(cwd, asset.path);
   const [failed, setFailed] = useState(false);
   return <>
@@ -192,7 +285,7 @@ function AssetPreview({ cwd, asset, overlay }: { cwd: string; asset: MediaAsset;
     </div>
     {!media ? <div className="dr-stage dr-stage-message" role="status">Loading preview…</div>
       : "error" in media || failed ? <div className="dr-stage dr-stage-message" role="status">{"error" in media ? media.error : "This format could not be played by the browser."}</div>
-      : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} />
+      : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} {...annotationState} />
       : <div className="dr-stage dr-player">
         {asset.kind === "audio" ? <audio src={media.url} controls onError={() => setFailed(true)} />
           : <video src={media.url} controls playsInline onError={() => setFailed(true)} />}
@@ -200,11 +293,31 @@ function AssetPreview({ cwd, asset, overlay }: { cwd: string; asset: MediaAsset;
   </>;
 }
 
+function CropThumbnail({ image, annotation }: { image?: HTMLImageElement; annotation: Annotation }) {
+  const [preview, setPreview] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!image) return;
+    try {
+      setPreview(renderAnnotationThumbnail(image, annotation));
+    } catch {
+      setFailed(true);
+    }
+    // Notes can change on every keystroke. Only the image and geometry affect the crop.
+  }, [image, annotation.kind === "box" ? annotation.bbox : annotation.point]);
+  return preview ? <img className="dr-crop" src={preview} alt={`Crop for ${annotationLabel(annotation)}`} />
+    : failed ? <span role="status">Crop unavailable.</span> : null;
+}
+
+type AssetAnnotations = { annotations: Annotation[]; nextNumber: number; selectedId?: string };
+const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
+type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
+
 export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
   projectId: string;
   name: string;
   stageOverlay?: (asset: MediaAsset, image: Size, transform: StageTransform) => ReactNode;
-  inspector?: (asset: MediaAsset | undefined) => ReactNode;
+  inspector?: (asset: MediaAsset | undefined, buildExport?: BuildExport) => ReactNode;
 }) {
   const storybookPresent = useStorybookPresent(projectId);
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
@@ -213,6 +326,8 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
   const [kind, setKind] = useState<MediaKind | "all">("all");
   const [folders, setFolders] = useState(true);
   const [selected, setSelected] = useState("");
+  const [image, setImage] = useState<HTMLImageElement>();
+  const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
     const abort = new AbortController();
     vsListProjectMedia(projectId, abort.signal).then((result) => {
@@ -233,7 +348,23 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
   const assets = useMemo(() => indexMedia(index?.files ?? []), [index]);
   const groups = useMemo(() => groupMedia(filterMedia(assets, search, kind), folders), [assets, search, kind, folders]);
   const asset = assets.find((item) => item.path === selected);
-  const tray = inspector?.(asset);
+  const { annotations, selectedId } = annotationsByPath.get(selected) ?? emptyAnnotations;
+  const updateAnnotations = (update: (state: AssetAnnotations) => AssetAnnotations) => {
+    setAnnotationsByPath((current) => new Map(current).set(selected, update(current.get(selected) ?? emptyAnnotations)));
+  };
+  const selectAnnotation = (id: string) => updateAnnotations((state) => ({ ...state, selectedId: id }));
+  const addAnnotation = (geometry: AnnotationGeometry) => updateAnnotations((state) => {
+    const id = String(state.nextNumber);
+    return {
+      annotations: [...state.annotations, { ...geometry, id, number: state.nextNumber, note: "" }],
+      selectedId: id,
+      nextNumber: state.nextNumber + 1,
+    };
+  });
+  const buildExport = image && asset?.kind === "image"
+    ? () => buildDarkroomExportPayload(image, asset.path, annotations)
+    : undefined;
+  const footer = inspector?.(asset, buildExport);
 
   return (
     <main className="dr-root">
@@ -257,16 +388,48 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
               : [...groups].map(([folder, entries]) => <section key={folder}>
                 {folders && <h3 title={folder}>{folder || "Project root"}</h3>}
                 {entries.map((item) => <AssetRow key={item.path} asset={item} cwd={index.cwd} selected={item.path === selected}
-                  onSelect={() => setSelected(item.path)} />)}
+                  onSelect={() => {
+                    if (selected === item.path) return;
+                    setImage(undefined);
+                    setSelected(item.path);
+                  }} />)}
               </section>)}
           </div>
         </aside>
         <section className="dr-preview" aria-label="Media preview">
           {asset && index ? <AssetPreview key={asset.path} cwd={index.cwd} asset={asset}
+            annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
             overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
             : <div className="dr-stage dr-stage-message">Select media to preview.</div>}
         </section>
-        {tray != null && <aside className="dr-inspector">{tray}</aside>}
+        {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
+          <h2>Annotations</h2>
+          <div className="dr-annotation-list" key={selected}>
+            {!annotations.length && <p>Use Box or Pin on the image to add an annotation.</p>}
+            {annotations.map((annotation) => {
+              const label = annotationLabel(annotation);
+              return <article className="dr-annotation-card" key={annotation.id} data-selected={annotation.id === selectedId}>
+                <div className="dr-annotation-heading">
+                  <button aria-pressed={annotation.id === selectedId} onClick={() => selectAnnotation(annotation.id)}>{label}</button>
+                  <button aria-label={`Delete ${label}`} onClick={() => updateAnnotations((state) => ({
+                    ...state, annotations: state.annotations.filter(({ id }) => id !== annotation.id),
+                    selectedId: state.selectedId === annotation.id ? undefined : state.selectedId,
+                  }))}>Delete</button>
+                </div>
+                <CropThumbnail image={image} annotation={annotation} />
+                <textarea aria-label={`Fix note for ${label}`} placeholder="Fix note…" value={annotation.note}
+                  onFocus={() => selectAnnotation(annotation.id)}
+                  onChange={(e) => {
+                    const note = e.target.value;
+                    updateAnnotations((state) => ({
+                      ...state, annotations: state.annotations.map((item) => item.id === annotation.id ? { ...item, note } : item),
+                    }));
+                  }} />
+              </article>;
+            })}
+          </div>
+          <footer className="dr-inspector-footer">{footer}</footer>
+        </aside>}
       </div>
     </main>
   );

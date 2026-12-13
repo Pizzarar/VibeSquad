@@ -124,3 +124,51 @@ p.dr-stage-message { position: absolute; inset: 0; margin: 0; }
   .dr-bin { width: auto; flex: 0 1 34%; min-height: 140px; border-right: 0; border-bottom: 1px solid var(--dr-line); }
   .dr-inspector { width: auto; max-height: 24%; border-left: 0; border-top: 1px solid var(--dr-line); }
 }
+
+.dr-stage { touch-action: none; }
+.dr-tool-pan { cursor: grab; }
+.dr-tool-box, .dr-tool-pin { cursor: crosshair; }
+.dr-annotation-overlay { position: absolute; overflow: visible; pointer-events: none; }
+.dr-marker { cursor: pointer; --marker: #4ff4e4; }
+.dr-marker[aria-pressed="true"], .dr-marker:focus-visible { --marker: #ffe27a; }
+.dr-box {
+  fill: transparent;
+  stroke: var(--marker, #ffe27a);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 1px #140c26);
+}
+.dr-marker .dr-box { pointer-events: stroke; }
+.dr-box-draft { stroke-dasharray: 5 3; }
+.dr-badge rect { fill: var(--marker); stroke: #140c26; pointer-events: all; }
+.dr-badge text { fill: #140c26; text-anchor: middle; dominant-baseline: central; font-size: 11px; font-weight: 700; }
+
+.dr-inspector { box-sizing: border-box; padding: 10px; gap: 8px; background: var(--dr-panel); }
+.dr-inspector h2 { margin: 0; font-size: 15px; }
+.dr-annotation-list { overflow: auto; }
+.dr-annotation-list > p { margin: 0; color: var(--dr-muted); }
+.dr-annotation-card {
+  display: grid;
+  gap: 7px;
+  border: 1px solid var(--dr-line);
+  border-radius: 6px;
+  padding: 8px;
+  margin-bottom: 6px;
+  background: var(--dr-bg);
+}
+.dr-annotation-card[data-selected="true"] { border-color: #ffe27a; }
+.dr-annotation-heading { display: flex; justify-content: space-between; gap: 5px; }
+.dr-crop { display: block; width: 100%; height: 80px; object-fit: contain; background: #292332; }
+.dr-annotation-card textarea {
+  min-width: 0;
+  min-height: 3em;
+  resize: vertical;
+  padding: 5px;
+  border: 1px solid var(--dr-line);
+  border-radius: 4px;
+  background: var(--dr-panel);
+  color: var(--dr-ink);
+  font: inherit;
+}
+.dr-annotation-card textarea::placeholder { color: var(--dr-muted); }
+.dr-inspector-footer { margin-top: auto; }
+.dr-inspector-footer:empty { display: none; }
