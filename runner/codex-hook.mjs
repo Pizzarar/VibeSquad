@@ -13,7 +13,7 @@
 // `/<session-flags>/config.toml:pre_tool_use:<group>:0`, hash codexHookHash (codex's own sha256 over the sorted-key JSON of
 // {event_name, hooks:[{async, command, timeout, type}], matcher}, reproduced against 4 hashes codex printed). No bypass_hook_trust:
 // a `.codex/hooks.json` committed in a worktree stays untrusted and skipped. If a codex update changes the hash shape our hook goes
-// untrusted (the gate is off, fail open): test/codex-hook.test.mjs asks the installed codex binary (hooks/list) and fails then.
+// untrusted: the ACP adapter checks the running app-server's hooks/list before opening a session.
 // The owner's ~/.codex/config.toml (where persisted trust lives) is never written.
 // Typed input: codex's write_stdin (text sent to a running exec_command session) fires NO PreToolUse (live 12-12: 2 write_stdin
 // calls, 1 hook run), so `bash` started with a TTY could be fed `sleep 60` past the hook. For workers and lead/Buddy source checks the adapter also
@@ -27,19 +27,22 @@
 // keep the default, fail open like the shell gate: a broken node would otherwise refuse every command. A crash inside this file
 // prints a warning and exits 0 (same result).
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLeadAgent } from './git-guard.mjs';
 import { sourceToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
+import { lineReader } from './adapters/lines.mjs';
+import { killTree } from './spawn.mjs';
 
 export const CODEX_HOOK = fileURLToPath(import.meta.url);
 /** codex's hook tool name for every shell-command tool (exec_command, shell, shell_command): the matcher of our group. */
 export const CODEX_SHELL_TOOL = 'Bash';
 export const CODEX_HOOK_TIMEOUT_S = 10;
 const CONFIG_ENV = 'CODEX_CONFIG';
-/** What codexGateEnv added to CODEX_CONFIG ({stateKey, ttyOff}), so a later call removes exactly that and nothing it did not add. */
+/** Records the scoped trust entry and feature changes for cleanup of an inherited gated env. */
 export const CODEX_GATE_MARK_ENV = 'VS_CODEX_GATE';
 
 /** The command text a payload hands the shell: a string, or an argv array joined with spaces; null when there is none. */
@@ -85,24 +88,95 @@ export function codexHookHash(group) {
 /** codex's key for the session-flag PreToolUse group at `index` (handler 0). */
 export const codexHookKey = (index) => `/<session-flags>/config.toml:pre_tool_use:${index}:0`;
 
-const isOurs = (group, hook) => Array.isArray(group?.hooks) && group.hooks.some((h) => typeof h?.command === 'string' && h.command.includes(path.basename(hook)));
+const isOurs = (group, hook) => (group?.matcher === CODEX_SHELL_TOOL || group?.matcher === '*')
+  && Array.isArray(group.hooks) && group.hooks.length === 1
+  && group.hooks[0]?.type === 'command' && group.hooks[0].command === codexHookCommand(hook);
 function readMark(env) {
   try { const m = JSON.parse(env[CODEX_GATE_MARK_ENV] ?? 'null'); return m && typeof m === 'object' ? m : null; } catch { return null; }
+}
+
+/** An absent or changed hook in a successful listing is a startup failure. */
+export function verifyCodexHookTrust(env, listing) {
+  const key = readMark(env)?.stateKey;
+  if (!Array.isArray(listing?.hooks)) throw new Error('Codex hook trust check returned an invalid hooks listing');
+  const hook = listing.hooks.find((entry) => entry?.key === key && entry.command === codexHookCommand());
+  if (hook?.trustStatus !== 'trusted') {
+    const status = hook?.trustStatus ?? 'missing';
+    throw new Error(`Codex PreToolUse gate unavailable: ${key} is ${status}. Check for hook trust hash or key drift after a Codex update.`);
+  }
+}
+
+function toml(value) {
+  if (Array.isArray(value)) return `[${value.map(toml).join(', ')}]`;
+  if (value && typeof value === 'object') {
+    return `{ ${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)} = ${toml(item)}`).join(', ')} }`;
+  }
+  return JSON.stringify(value);
+}
+
+/** Sessionless listings honor the project's hooks feature. Probe the same binary in isolation when the listing is empty. */
+export async function probeCodexHookTrust(env, spawnCli, signal) {
+  signal.throwIfAborted();
+  const home = mkdtempSync(path.join(tmpdir(), 'vs-codex-hook-'));
+  try {
+    const { hooks } = JSON.parse(env[CONFIG_ENV]);
+    const probeEnv = { ...env, CODEX_HOME: home };
+    delete probeEnv.APP_SERVER_LOGS;
+    const child = spawnCli(['cli', 'app-server', '-c', 'features.hooks=true', '-c', `hooks=${toml(hooks)}`], home, probeEnv);
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    let timer;
+    let abort;
+    try {
+      return await new Promise((resolve, reject) => {
+        const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+        abort = () => reject(signal.reason);
+        timer = setTimeout(() => reject(new Error('isolated hooks/list timed out')), 5000);
+        child.once('close', () => reject(new Error('isolated app-server exited before hooks/list')));
+        child.on('error', reject);
+        child.stdin.on('error', reject);
+        child.stderr.resume();
+        signal.addEventListener('abort', abort, { once: true });
+        lineReader(child.stdout, (line) => {
+          try {
+            const reply = JSON.parse(line);
+            if (reply.error) throw new Error(reply.error.message);
+            if (reply.id === 1) {
+              send({ method: 'initialized' });
+              send({ id: 2, method: 'hooks/list', params: { cwds: [home] } });
+            } else if (reply.id === 2) {
+              resolve({ hooks: reply.result.data.flatMap((entry) => entry.hooks) });
+            }
+          } catch (error) { reject(error); }
+        });
+        send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'vs-hook-canary', version: '1' }, capabilities: { experimentalApi: true } } });
+      });
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      killTree(child);
+      await closed;
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 }
 
 /**
  * Install (gate=true) or remove our hook in env.CODEX_CONFIG in place; returns `env`. Merges into an existing CODEX_CONFIG (other
  * hooks, their trust state, gateway settings stay). Workers, leads and Buddies turn TTY exec sessions off (typed input skips PreToolUse, see the
  * header). Every call first drops exactly what an earlier call added (recorded in VS_CODEX_GATE: an env inherited from a gated codex
- * agent). An unparseable CODEX_CONFIG is left as is (codex-acp fails on it at startup anyway). win32: unchanged (no shell gate there,
- * as for agy).
+ * agent). Gating replaces invalid config with a fresh object. win32: unchanged (no shell gate there, as for agy).
  */
-export function codexGateEnv(env, { gate = false, worker = false, platform = process.platform, hook = CODEX_HOOK } = {}) {
+export function codexGateEnv(env, { gate = false, worker = false, platform = process.platform, hook = CODEX_HOOK, warn = (message) => process.stderr.write(`${message}\n`) } = {}) {
   if (platform === 'win32' || !env) return env;
   let cfg = {};
-  if (env[CONFIG_ENV]) {
-    try { cfg = JSON.parse(env[CONFIG_ENV]); } catch { return env; }
-    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return env;
+  if (env[CONFIG_ENV] !== undefined) {
+    try { cfg = JSON.parse(env[CONFIG_ENV]); } catch { cfg = null; }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      if (!gate) return env;
+      warn('vs codex-hook: CODEX_CONFIG must be a JSON object. Installing the gate with a fresh config.');
+      cfg = {};
+    }
   }
   const mark = readMark(env);
   delete env[CODEX_GATE_MARK_ENV];
@@ -112,6 +186,13 @@ export function codexGateEnv(env, { gate = false, worker = false, platform = pro
   hooks.PreToolUse = (Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : []).filter((g) => !isOurs(g, hook));
   if (mark?.stateKey) delete state[mark.stateKey];
   if (mark?.ttyOff) delete features.unified_exec_tty;
+  if (mark?.hooksPin && features.hooks === true) {
+    if (Object.hasOwn(mark.hooksPin, 'previous')) features.hooks = mark.hooksPin.previous;
+    else delete features.hooks;
+  }
+  if (mark?.hooksPin && Object.hasOwn(mark.hooksPin, 'dotted') && !Object.hasOwn(cfg, 'features.hooks')) {
+    cfg['features.hooks'] = mark.hooksPin.dotted;
+  }
   const added = {};
   if (gate) {
     const group = codexHookGroup(hook);
@@ -119,6 +200,11 @@ export function codexGateEnv(env, { gate = false, worker = false, platform = pro
     added.stateKey = codexHookKey(hooks.PreToolUse.length);
     hooks.PreToolUse.push(group);
     state[added.stateKey] = { trusted_hash: codexHookHash(group) };
+    if (features.hooks !== true || Object.hasOwn(cfg, 'features.hooks')) {
+      added.hooksPin = { previous: features.hooks, dotted: cfg['features.hooks'] };
+      delete cfg['features.hooks'];
+      features.hooks = true;
+    }
     if ((worker || isLeadAgent({}, env)) && features.unified_exec_tty !== false) { features.unified_exec_tty = false; added.ttyOff = true; }
   }
   if (!hooks.PreToolUse.length) delete hooks.PreToolUse;
