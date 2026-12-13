@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { killTree } from "../orphan-guard.mjs";
 
 const require2 = createRequire(import.meta.url);
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -254,7 +255,7 @@ function viteConfigPaths(repoRoot) {
 // ── dist build coordination ──────────────────────────────────────────────────
 const PROCESS_START = Date.now();
 const LOCK_POLL_MS = 250;
-const LOCK_WAIT_MS = 5 * 60 * 1000;   // cap on waiting for a build to finish
+export const LOCK_WAIT_MS = 5 * 60 * 1000;   // cap on waiting for a build to finish
 const LOCK_STALE_MS = 10 * 60 * 1000; // a lock older than this (or a dead holder) is reclaimed
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -345,7 +346,7 @@ export function distNeedsBuild({ repoRoot = REPO_ROOT, override = process.env.UI
   return sourceMtime(repoRoot) > (stamp.srcMtime ?? 0);
 }
 
-const VITE_BUILD_MS = 150 * 1000; // under the click tests' 180s timeout, so the build and its lock die before the test gives up; // a hung build would hold .dist-build.lock and its own caller forever
+export const VITE_BUILD_MS = 150 * 1000; // under the click tests' 180s timeout, so the build and its lock die before the test gives up; // a hung build would hold .dist-build.lock and its own caller forever
 async function runViteBuild(repoRoot) {
   const viteBin = path.join(repoRoot, "node_modules", "vite", "bin", "vite.js");
   await new Promise((res, rej) => {
@@ -401,7 +402,237 @@ export async function serveDist() {
     fs.createReadStream(filePath).on("error", () => { res.statusCode = 404; res.end("Not found"); }).pipe(res);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  return { server, baseUrl: `http://127.0.0.1:${server.address().port}` };
+  return { server, baseUrl: `http://127.0.0.1:${server.address().port}`, close: () => closeServer(server) };
+}
+
+export const DEFAULT_LAUNCH_TIMEOUT_MS = 45_000;
+export const DEFAULT_STEP_TIMEOUT_MS = 30_000;
+export const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
+
+/**
+ * Run `work` (a promise or thunk) under a hard deadline and optional AbortSignal, rejecting with an error
+ * naming `label`. Late rejections after a timeout/abort are swallowed so they never crash the process.
+ */
+export async function withStepTimeout(label, work, timeoutMs = DEFAULT_STEP_TIMEOUT_MS, { signal } = {}) {
+  const reasonOf = (s) => s?.reason?.message ?? s?.reason ?? "aborted";
+  if (signal?.aborted) {
+    if (work && typeof work.catch === "function") work.catch(() => {});
+    throw new Error(`${label} aborted (${reasonOf(signal)})`);
+  }
+  const p = Promise.resolve().then(typeof work === "function" ? work : () => work);
+  let timer = null;
+  let onAbort = null;
+  try {
+    return await Promise.race([
+      p,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => {
+          p.catch(() => {});
+          rej(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (signal) {
+          onAbort = () => {
+            p.catch(() => {});
+            rej(new Error(`${label} aborted (${reasonOf(signal)})`));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** Close an http.Server promptly, destroying idle + active keep-alive connections and unref'ing the handle. */
+export async function closeServer(server, timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS) {
+  if (!server) return;
+  const drop = () => {
+    try { server.closeIdleConnections?.(); } catch {}
+    try { server.closeAllConnections?.(); } catch {}
+    try { server.unref?.(); } catch {}
+  };
+  drop();
+  if (!server.listening) return;
+  await withStepTimeout(
+    "server.close",
+    () => new Promise((r) => {
+      try { server.close(() => r()); } catch { r(); }
+      drop();
+    }),
+    timeoutMs,
+  ).catch(() => {});
+}
+
+function activeChildHandles() {
+  if (typeof process._getActiveHandles !== "function") return new Set();
+  return new Set(process._getActiveHandles().filter((h) => h && Number.isInteger(h.pid) && typeof h.kill === "function"));
+}
+
+function forceKillProc(proc) {
+  if (!proc) return;
+  const pid = proc.pid;
+  if (Number.isInteger(pid) && pid > 0) {
+    if (process.platform !== "win32") {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+    }
+    try { process.kill(pid, "SIGKILL"); } catch {}
+    if (process.platform === "win32" || processAlive(pid)) {
+      killTree(pid);
+    }
+  }
+  for (const s of proc.stdio ?? []) {
+    try { s?.destroy?.(); } catch {}
+  }
+  try { proc.unref?.(); } catch {}
+}
+
+/**
+ * Close a Playwright browser within `timeoutMs`, falling back (or jumping straight when `force` is true)
+ * to killing the underlying Chromium child process group/tree and releasing its stdio handles.
+ * Playwright's client Browser has no `.process()` method, so we also inspect its internal `browserProcess`
+ * and any new ChildProcess handles captured across `chromium.launch`.
+ */
+export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS, force = false, extraProcs = [] } = {}) {
+  if (!browser && !extraProcs.length) return;
+  const bp = browser?._connection?.toImpl?.(browser)?.options?.browserProcess ?? null;
+  const direct = [browser?.process?.(), bp?.process].filter(Boolean);
+  const procs = [...new Set(direct.length ? direct : extraProcs.filter(Boolean))];
+  if ((!force || (!bp && !procs.length)) && browser?.close) {
+    try {
+      await withStepTimeout("browser.close", () => browser.close(), force ? Math.min(timeoutMs, 250) : timeoutMs);
+      for (const p of procs) { try { p.unref?.(); } catch {} }
+      return;
+    } catch {}
+  }
+  if (bp?.kill) {
+    await withStepTimeout("browserProcess.kill", () => bp.kill(), Math.min(timeoutMs, 1000)).catch(() => {});
+  }
+  for (const p of procs) forceKillProc(p);
+}
+
+/**
+ * Run a browser test body with bounded setup/step deadlines and immediate teardown on error, step timeout,
+ * or `signal` abort (e.g. `t.signal` when `node:test` times out while a Playwright await is still pending).
+ */
+export async function withBrowserSession({
+  signal,
+  chromium,
+  exe = findBrowser(),
+  headless = true,
+  args = ["--no-sandbox"],
+  ensure = ensureDist,
+  serve = serveDist,
+  lockWaitMs = LOCK_WAIT_MS,
+  ensureTimeoutMs,
+  launchTimeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
+  stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
+  closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS,
+} = {}, fn) {
+  let server = null;
+  let baseUrl = "";
+  let browser = null;
+  let forceClose = false;
+  let preLaunchKids = null;
+  const spawnedKids = new Set();
+  const captureNewKids = () => {
+    if (!preLaunchKids) return [];
+    for (const h of activeChildHandles()) {
+      if (!preLaunchKids.has(h)) spawnedKids.add(h);
+    }
+    return [...spawnedKids];
+  };
+
+  let gracefulCleanup = null;
+  let forcedCleanup = null;
+  const teardown = (force = false) => {
+    if (force) {
+      forcedCleanup ??= Promise.all([
+        closeServer(server, closeTimeoutMs),
+        closeBrowser(browser, { timeoutMs: closeTimeoutMs, force: true, extraProcs: captureNewKids() }),
+      ]);
+      return forcedCleanup;
+    }
+    gracefulCleanup ??= Promise.all([
+      closeServer(server, closeTimeoutMs),
+      closeBrowser(browser, { timeoutMs: closeTimeoutMs, force: false, extraProcs: captureNewKids() }),
+    ]);
+    return gracefulCleanup;
+  };
+
+  const onAbort = () => {
+    forceClose = true;
+    void teardown(true);
+  };
+  if (signal) {
+    if (signal.aborted) throw new Error(`browser session aborted (${signal.reason?.message ?? signal.reason ?? "aborted"})`);
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  const step = async (label, work, ms = stepTimeoutMs) => {
+    try {
+      return await withStepTimeout(label, work, ms, { signal });
+    } catch (err) {
+      if (/timed out after \d+ms|aborted/.test(String(err?.message ?? ""))) forceClose = true;
+      throw err;
+    }
+  };
+
+  try {
+    if (ensure) {
+      await step("ensureDist", () => ensure({ lockWaitMs }), ensureTimeoutMs ?? lockWaitMs + VITE_BUILD_MS + 5_000);
+    }
+    if (serve) {
+      const served = await step("serveDist", () => serve(), stepTimeoutMs);
+      server = served?.server ?? null;
+      baseUrl = served?.baseUrl ?? "";
+    }
+    preLaunchKids = activeChildHandles();
+    const launchPromise = Promise.resolve().then(() =>
+      chromium.launch({ executablePath: exe, headless, args, timeout: launchTimeoutMs }),
+    );
+    launchPromise.then(
+      (b) => {
+        if (forceClose || signal?.aborted) {
+          void closeBrowser(b, { timeoutMs: closeTimeoutMs, force: true, extraProcs: captureNewKids() });
+        }
+      },
+      () => {},
+    );
+    browser = await step("chromium.launch", () => launchPromise, launchTimeoutMs + 2_000);
+    captureNewKids();
+
+    const openPage = async ({
+      label = "openPage",
+      contextOptions = {},
+      initScript,
+      routes = installRoutes,
+      routeHandlers = [],
+      url = baseUrl ? `${baseUrl}/?demo=1` : null,
+      waitUntil = "domcontentloaded",
+      defaultTimeout = stepTimeoutMs,
+    } = {}) => {
+      const context = await step(`${label}: browser.newContext`, () => browser.newContext(contextOptions));
+      context.setDefaultTimeout?.(defaultTimeout);
+      context.setDefaultNavigationTimeout?.(defaultTimeout);
+      if (initScript) await step(`${label}: context.addInitScript`, () => context.addInitScript(initScript));
+      if (routes) await step(`${label}: installRoutes`, () => routes(context));
+      for (const [pattern, handler] of routeHandlers) {
+        await step(`${label}: context.route(${pattern})`, () => context.route(pattern, handler));
+      }
+      const page = await step(`${label}: context.newPage`, () => context.newPage());
+      page.setDefaultTimeout?.(defaultTimeout);
+      page.setDefaultNavigationTimeout?.(defaultTimeout);
+      if (url) await step(`${label}: page.goto`, () => page.goto(url, { waitUntil, timeout: defaultTimeout }));
+      return { context, page };
+    };
+
+    return await fn({ browser, server, baseUrl, step, openPage });
+  } finally {
+    if (signal) signal.removeEventListener("abort", onAbort);
+    await teardown(forceClose || !!signal?.aborted);
+  }
 }
 
 /** Route mocks: teams registry, /health with exposed LAN IPs (EXPOSED banner), everything else {ok:true}. */
