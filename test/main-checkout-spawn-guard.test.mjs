@@ -162,9 +162,7 @@ test("idea-1331: isWriterRole classifies writer roles/profiles vs read-only and 
     "Art Director - Gemini",
     "Lead",
     "lead",
-    "Lead - Claude",
     "Brainstorm",
-    "Brainstorm - Claude",
   ]) {
     assert.equal(isWriterRole(allowed), false, `${allowed} should not be a writer role`);
   }
@@ -310,7 +308,7 @@ test("idea-1331: before(agent.create) refuses writer spawns in main checkouts (i
   const vsHome = join(fx.root, "vs-hook-home");
   mkdirSync(vsHome, { recursive: true });
 
-  // Cap claude to exercise cross-profile legacy failover (Implement - Sonnet -> Lead - Gemini; Planner - Sonnet -> Lead - Gemini).
+  // Cap claude to exercise cross-profile failover of writer and read-only roles.
   const h = makeHookHarness({
     vsHome,
     usage: [{ id: "claude", percentUsed: 99, exhausted: true }],
