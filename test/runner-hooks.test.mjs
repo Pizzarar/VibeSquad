@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, appendFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { budget } from "./helpers/load-budget.mjs";
 
 const tmpDirs = [];
@@ -879,4 +880,20 @@ test('plugin-log-leak: the hook host routes plugin logs to stderr via a module s
     await host?.dispose?.();
     await b.close();
   }
+});
+
+test("an idle runner archive releases the dispatch lease without a turn ending", async () => {
+  const b = await boot();
+  try {
+    const slots = createDispatchSlots({ file: path.join(VS_HOME, "dispatch-slots.json") });
+    const pool = req().config.provider;
+    const id = b.runner.create({ provider: pool, cwd: CWD, meta: { title: "Idle agent" } });
+    await until(async () => (await b.backend.fetchAgent(id)).agent.status === "idle");
+    await slots.reserve(pool, "worker", { usedPct: 10, hard: 95 }, id);
+    b.runner.archive(id);
+    await until(() => {
+      slots.refresh();
+      return slots.state(pool, "worker", true).count === 0;
+    }, 6000, "dispatch lease release on idle archive");
+  } finally { await b.close(); }
 });

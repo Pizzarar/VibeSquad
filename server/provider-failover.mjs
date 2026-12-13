@@ -10,6 +10,7 @@ import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
 import { PACK_FALLBACK_PROFILES, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -984,21 +985,38 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     }
   }
 
+  const forcedTier = stakesTier(opts.stakes);
+  const roleFit = b => b.role === "*" || b.role === legacyProfileRoleKey;
+  const allowedBelowTop = b => ["normal", "mid", "cheap", "mechanical"].includes(b.stakes);
+  const cheapFit = b => b.stakes === "cheap" || b.stakes === "mechanical";
+  // Coordinator defaults can be top-tier. A legacy worker fallback must honor
+  // the source's cheap-only fit and the mechanical stakes ceiling.
+  const sourceFits = registryRow(profile.model)?.bestRoles.filter(roleFit);
+  const mechanicalLadder = forcedTier === "cheap" ? loadStakesLadder() : null;
+  const cheapOnly = forcedTier === "cheap"
+    || (!forcedTier && !coordinator && sourceFits?.length && sourceFits.every(cheapFit));
   const choices = [{ pool: primary, model: profile.model, quota: check, profile }];
   const exclusions = {};
   for (const cand of candidates) {
     if (!cand.provider || manualOnly.has(cand.name)) continue;
     const row = registryRow(cand.model);
-    const pool = spawnFamily(cand.provider, cand.model);
-    if (row && (row.status !== "active" || !row.bestRoles.some(b => b.role === "*" || b.role === legacyProfileRoleKey))) {
+    const routed = mechanicalLadder && resolveStakesRoute(cand.provider, cand, opts.stakes, false, { ladder: mechanicalLadder });
+    const model = routed?.model ?? cand.model;
+    const modelRow = registryRow(model);
+    const fits = modelRow?.bestRoles.filter(model === cand.model ? roleFit : () => true);
+    const eligible = !modelRow || (modelRow.status === "active" && (cheapOnly ? fits.some(cheapFit)
+      : coordinator || forcedTier === "top" || fits.some(allowedBelowTop)));
+    if (!eligible || (row && (row.status !== "active" || !row.bestRoles.some(roleFit)))) {
       exclusions[cand.name] = "inactive-or-role";
       continue;
     }
-    if (skipCandidate?.(cand) || isProfileDisabled(cand, checkOpts)) {
+    const target = model === cand.model ? cand : { ...cand, model, thinkingOptionId: routed?.effort ?? cand.thinkingOptionId };
+    if (skipCandidate?.(target) || isProfileDisabled(target, checkOpts)) {
       exclusions[cand.name] = "excluded-or-disabled";
       continue;
     }
-    choices.push({ pool, model: cand.model, profile: cand, quota: poolQuota(pool, usageProviders, checkOpts) });
+    const pool = spawnFamily(target.provider, target.model);
+    choices.push({ pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts) });
   }
   const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
   if (!pick) {

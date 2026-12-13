@@ -2557,16 +2557,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 1: before agent.create ---------------------------------------
 
     stops.push(
-      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>) => void }) => {
+      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token: string) => void }) => {
         const t0 = Date.now();
         const st = stepTimer() as StepTimer & { team?: string; lane?: string };
         let lease: any;
         try {
           const out = await beforeAgentCreate(ctx, st, value => { lease = value; });
-          if (lease) ctx.onDispatch?.(id => id ? slots.bind(lease.token, id) : slots.release(lease.token));
+          if (lease) ctx.onDispatch?.(id => id ? slots.bind(lease.token, id) : slots.releasePending(lease.token), lease.token);
           return out;
         } catch (err) {
-          if (lease) await slots.release(lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
+          if (lease) await slots.releasePending(lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
             const labels = ctx.request.labels ?? ctx.request.config?.labels ?? {};
@@ -2677,6 +2677,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
         let legacySpill: any;
+        let legacyFailedOver = false;
         let roleRoute: {
           refusal?: Error;
           profile: any;
@@ -2994,10 +2995,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (fo.refusal && !writerFams.length) throw fo.refusal;
             if (writerFams.length && !fo.failedOver && fo.reason) legacyReviewHardCapped = String(fo.reason);
             if (fo.failedOver && fo.profile) {
-              if (fo.softFailover && fo.reason) softFailoverReason = fo.reason;
+              if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               matchedProfile = fo.profile;
-              // Preserve explicitness: a fuzzy match stays fuzzy so the caller's provider/model
-              // are never clobbered by the explicit-profile override below.
+              legacyFailedOver = true;
               profileMatch = { profile: fo.profile, explicit: wasExplicit };
               // Relabel for the new provider: every carrier of the stale profile name (request labels, config labels, env)
               // must say the profile the agent actually runs, or enforceProfileAfterSpawn / digests match the capped one.
@@ -3102,17 +3102,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const role = explicitRole || matchedProfile?.role || titleRole || "worker";
 
         const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
-        // Claim after the final review decision and before any
-        // checkout or prompt I/O. The outer hook rolls back rejected creates.
-        if (matchedProfile && (wasExplicit || legacySpill)) {
-          const pool = keepCaller && provider ? spawnFamily(provider, config.model) : spawnFamily(matchedProfile.provider, matchedProfile.model);
-          const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
-          const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
-          if (q.overQuota) throw spillRefusal(key, { [pool]: q.reason });
-          const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
-          onReserve(await slots.reserve(pool, key, q, reqAgentId, `${title}::${cwd}`, noticeKey));
-        }
-
         // idea-1331: refuse writer worker spawns whose cwd resolves to a git main checkout (gitDir == commonDir),
         // before the worker spends a full turn only to have runner/git-guard.mjs block its commit.
         const writerTarget = requestedProfileName || (matchedProfile as any)?.roleKey || matchedProfile?.name || "";
@@ -3247,7 +3236,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         st.mark("resolve-identity-labels");
-        if (matchedProfile && profileMatch?.explicit && !keepCaller) {
+        if (matchedProfile && (profileMatch?.explicit || legacyFailedOver) && !keepCaller) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
             if (now - ts >= 30_000) beforeConfiguredSpawns.delete(k);
@@ -3794,6 +3783,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // Reserve against the finalized config, including the stakes model and caller overrides.
+        if (matchedProfile && (wasExplicit || legacySpill)) {
+          const pool = spawnFamily(next.provider ?? provider, next.model);
+          const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
+          const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
+          const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
+          if (pool) onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
+        }
+
         return changed
           ? {
               ...request,
@@ -3804,6 +3802,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           : undefined;
     };
 
+    stops.push(server.on("agent.archived" as any, async ({ agentId }: { agentId: string }) => {
+      await slots.finish(agentId).catch(e => log(`dispatch release failed: ${e}`));
+    }));
+
     // ---- agent.created: auto-label, antigravity everyone-layer, first dispatch
 
     stops.push(
@@ -3813,8 +3815,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let timedTeam = "";
         let timedLane = "";
         try {
-          await slots.bindPending(agent.id, `${agent.title ?? ""}::${agent.cwd ?? ""}`, spawnFamily(agent.provider, agent.model))
-            .catch(e => log(`dispatch bind failed: ${e}`));
+          const token = agent.labels?.["vs.dispatch-lease"];
+          if (token) await slots.bind(token, agent.id).catch(e => log(`dispatch bind failed: ${e}`));
           const { snap: me, labels, fromPayload } = await labelsFor(paseo, agent);
           st.mark("labels-for");
           if (fromPayload && Object.keys(labels).length === 0) {

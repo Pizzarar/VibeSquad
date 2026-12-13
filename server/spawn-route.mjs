@@ -172,7 +172,7 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
 export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
   let table = roles ?? ROLE_TABLE;
@@ -250,6 +250,9 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && ovModelFam && rungs[ovModelFam]) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
+  if (route?.reason === "modality") {
+    return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, { [route.provider]: "modality" }) };
+  }
   if (route?.reason === "provider-disabled") {
     return {
       profile: null, route, reason: route.reason, explicitCapped: false,

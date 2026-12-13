@@ -7,6 +7,17 @@ function validateLedger(doc) {
   if (!Array.isArray(doc?.leases) || !Array.isArray(doc?.stopped) || !Array.isArray(doc?.notices)) {
     throw new Error("Invalid dispatch ledger: expected leases, stopped, and notices arrays");
   }
+  for (const lease of doc.leases) {
+    if (!lease || typeof lease.token !== "string" || !lease.token
+      || typeof lease.pool !== "string" || !lease.pool || typeof lease.role !== "string" || !lease.role
+      || typeof lease.unknown !== "boolean" || !Number.isFinite(lease.until)
+      || (lease.id != null && typeof lease.id !== "string")) {
+      throw new Error("Invalid dispatch ledger: malformed lease");
+    }
+  }
+  if (![...doc.stopped, ...doc.notices].every(value => typeof value === "string" && value)) {
+    throw new Error("Invalid dispatch ledger: malformed stopped pool or notice");
+  }
   return doc;
 }
 
@@ -45,7 +56,7 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
   function state(pool, role, known) {
     prune();
     if (!known && data.stopped.includes(pool)) return { blocked: "canary-failed" };
-    if (!known && data.leases.some(l => l.unknown && l.role === role)) return { blocked: "canary-in-flight" };
+    if (!known && data.leases.some(l => l.unknown && l.role === role && l.pool === pool)) return { blocked: "canary-in-flight" };
     return { count: data.leases.filter(l => l.pool === pool).length };
   }
   return {
@@ -57,12 +68,13 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
         data.notices.push(key);
       });
     },
-    async reserve(pool, role, quota, id, key, noticeKey) {
+    async reserve(pool, role, quota, id, noticeKey) {
       const unknown = !Number.isFinite(quota.usedPct);
-      const lease = { token: randomUUID(), pool, role, unknown, until: clock() + ttlMs, id, key };
+      const lease = { token: randomUUID(), pool, role, unknown, until: clock() + ttlMs, id };
       await change(() => {
         const { count, blocked } = state(pool, role, !unknown);
-        const reason = quota.reason || (quota.overQuota && "capped") || blocked || (!unknown && quota.usedPct + count >= quota.hard && "reserved");
+        const noHeadroom = !unknown && (!Number.isFinite(quota.hard) || quota.usedPct + count >= quota.hard);
+        const reason = quota.reason || (quota.overQuota && "capped") || blocked || (noHeadroom && "reserved");
         if (reason) throw spillRefusal(role, { [pool]: reason });
         if (!unknown) data.stopped = data.stopped.filter(p => p !== pool);
         data.notices = data.notices.filter(k => k !== noticeKey);
@@ -70,22 +82,13 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
       });
       return lease;
     },
-    release(token) {
-      return change(() => { data.leases = data.leases.filter(l => l.token !== token); });
+    releasePending(token) {
+      return change(() => { data.leases = data.leases.filter(l => l.token !== token || l.id); });
     },
     bind(token, id) {
       return change(() => {
         const lease = data.leases.find(l => l.token === token);
-        if (lease) lease.id = id;
-      });
-    },
-    async bindPending(id, key, pool) {
-      refresh();
-      if (!data.leases.some(l => !l.id && l.key === key && l.pool === pool)) return;
-      await change(() => {
-        if (data.leases.some(l => l.id === id)) return;
-        const lease = data.leases.find(l => !l.id && l.key === key && l.pool === pool);
-        if (lease) lease.id = id;
+        if (lease && !lease.id) lease.id = id;
       });
     },
     async finish(id, failed = false) {

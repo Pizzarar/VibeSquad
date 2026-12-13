@@ -10,6 +10,7 @@
 // other fault (fs, lock) = the caller's serverError (500, logged, generic). Writes run under a file lock (handler).
 import { existsSync, readFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { ROUTE_POOLS } from "./provider-registry.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -145,15 +146,42 @@ function validateRole(label, raw, fallback) {
 }
 
 /** Replace the named roles in profiles.json (migrating v1 -> v2 first). Returns the clean roles block. Unlocked: callers lock. */
+function preserveDisabledRoleFields(raw, stored, disabled) {
+  if (!stored || !isObj(raw)) return raw;
+  const saved = { ...raw };
+  if (Array.isArray(raw.providers)) {
+    const providers = [...raw.providers];
+    const present = new Set(providers.map(routeProviderFamily));
+    stored.providers.forEach((provider, index) => {
+      if (disabled.has(provider) && !present.has(provider)) providers.splice(index, 0, provider);
+    });
+    saved.providers = providers;
+  }
+  if (isObj(raw.modes)) {
+    const preserve = new Set(disabled);
+    for (const provider of stored.providers) {
+      const runner = ROUTE_POOLS[provider]?.runner;
+      if (runner && disabled.has(provider)) preserve.add(runner);
+    }
+    saved.modes = {
+      ...Object.fromEntries(Object.entries(stored.modes ?? {}).filter(([p]) => preserve.has(p))),
+      ...raw.modes,
+    };
+  }
+  return saved;
+}
+
 export function saveRoles(patch, profilesPath) {
   if (!isObj(patch) || !Object.keys(patch).length) throw bad("Expected { roles: { <role>: {...} } }");
   const path = getProfilesPath(profilesPath);
   // Validate every role before the migration writes anything (a refused save leaves the file as it was).
   const current = loadRoles(path).roles;
+  const disabled = disabledRoutes(path);
   for (const [rawKey, raw] of Object.entries(patch)) {
     const key = roleKeyOf(rawKey);
     if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key)) throw bad(`Role key "${rawKey}" is not allowed (a-z, 0-9 and -)`);
-    validateRole(rawKey, raw, Object.hasOwn(current, key) ? current[key] : Object.hasOwn(ROLE_TABLE, key) ? ROLE_TABLE[key] : null);
+    const stored = Object.hasOwn(current, key) ? current[key] : null;
+    validateRole(rawKey, preserveDisabledRoleFields(raw, stored, disabled), stored ?? (Object.hasOwn(ROLE_TABLE, key) ? ROLE_TABLE[key] : null));
   }
   if (!existsSync(path)) loadProfiles(path, { autoSeed: true });
   const mig = migrateProfilesFile(path);
@@ -168,10 +196,11 @@ export function saveRoles(patch, profilesPath) {
     if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key)) throw bad(`Role key "${rawKey}" is not allowed (a-z, 0-9 and -)`);
     const stored = Object.hasOwn(next, key) ? next[key] : null;
     const shipped = Object.hasOwn(ROLE_TABLE, key) ? ROLE_TABLE[key] : null;
-    validateRole(rawKey, raw, stored ?? shipped);
+    const patch = preserveDisabledRoleFields(raw, stored, disabled);
+    validateRole(rawKey, patch, stored ?? shipped);
     // A PUT is a merge over the stored role: omitted fields (prompt, mcpExtras, modes...) keep their stored value, so a
     // partial API call never wipes a custom prompt. Send mcpExtras: [] / prompt: "" to clear them.
-    const role = normalizeRole(stored ? { ...stored, ...raw } : raw, shipped ?? stored);
+    const role = normalizeRole(stored ? { ...stored, ...patch } : patch, shipped ?? stored);
     if (!role) throw bad(`Role "${rawKey}" needs a name, a tier and at least one provider`);
     next[key] = role;
   }

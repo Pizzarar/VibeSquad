@@ -103,6 +103,9 @@ test("two dispatchers share slots, release, TTL, failure stop and fresh reading 
   assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
   assert.equal(results.find(r => r.status === "rejected").reason.code, "NO_ELIGIBLE_POOL");
   await reserve(other, "review");
+  await other.reserve("unrelated", role, q, "another-pool");
+  assert.equal(other.state("unrelated", role, false).blocked, "canary-in-flight");
+  await other.finish("another-pool");
   await other.finish(role);
   await reserve(slots);
   t += 101;
@@ -126,7 +129,12 @@ test("wrong-shape dispatch ledgers refuse both ranking and admission", async () 
     role: "dispatch",
     message: /Invalid dispatch ledger/,
   };
-  for (const raw of ["{}", "null", '{"leases":[],"stopped":[],"notices":{}}']) {
+  for (const raw of [
+    "{}", "null", '{"leases":[],"stopped":[],"notices":{}}',
+    '{"leases":[null],"stopped":[],"notices":[]}',
+    '{"leases":[],"stopped":[null],"notices":[]}',
+    '{"leases":[],"stopped":[],"notices":[null]}',
+  ]) {
     writeFileSync(file, raw);
     assert.throws(() => slots.refresh(), refusal);
     await assert.rejects(slots.reserve(primary, role, { usedPct: 0, hard: 95 }), refusal);
@@ -150,7 +158,7 @@ test("registered acme spawns, reviews independently, spills, canaries and obeys 
   assert.equal(hit([sample("acme", 99)], { prefer: "acme" }).route.provider, primary);
   assert.equal(hit([], { prefer: "acme" }).route.provider, "acme");
   await slots.reserve("acme", role, {}, "one");
-  assert.equal(hit([], { prefer: "acme" }).refusal.code, "NO_ELIGIBLE_POOL");
+  assert.notEqual(hit([], { prefer: "acme" }).route.provider, "acme");
   await slots.finish("one");
   const profiles = [{ name: "source", role, provider: primary, model: route.model }, { name: "target", role, provider: "acme", model: "forge-one" }];
   assert.equal(resolveProfileWithFailover("source", profiles, live).profile.provider, "acme");
@@ -217,4 +225,73 @@ test("one reserved point crosses soft, then release restores the healthy first c
   assert.equal(pick(), "first");
   assert.equal(poolQuota(primary, [sample(primary, 5), { id: primary, status: "error" }]).overQuota, true);
   await assert.rejects(slots.reserve("acme", role, { overQuota: true }), /capped/);
+});
+
+
+test("concurrent identical title and cwd use the lease of the actual create", async () => {
+  let create;
+  const slots = createDispatchSlots();
+  const stop = createPlugin({
+    startWatcher: false, dispatchSlots: slots, cappedProviders: {},
+    usageProviders: poolIds().map(id => sample(id, 10)),
+  })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  const dispatch = async () => {
+    let settle, token;
+    const request = { config: { cwd: dir, title: "Identical worker" }, labels: { role: "worker", profile: "Implement" } };
+    await create({ request, onDispatch: (callback, id) => { settle = callback; token = id; } });
+    return { settle, token };
+  };
+  try {
+    const [a, b] = await Promise.all([dispatch(), dispatch()]);
+    assert.notEqual(a.token, b.token);
+    // The created event can arrive before either POST returns.
+    await slots.bind(b.token, "runner-b");
+    await b.settle("runner-b");
+    await slots.finish("runner-b");
+    await a.settle("runner-a");
+    assert.equal(slots.state(primary, role, true).count, 1);
+    await slots.finish("runner-a");
+    assert.equal(slots.state(primary, role, true).count, 0);
+  } finally { stop(); }
+});
+
+test("legacy automatic fallback excludes a top-only candidate on normal and mechanical work", () => {
+  const opus = modelRows().find(row => row.spillLast);
+  const source = { name: "Source", role, provider: primary, model: route.model };
+  const top = { name: "Top fallback", role, provider: opus.pool, model: opus.id };
+  const usage = [sample(primary, 100), sample(opus.pool, 1)];
+  const normal = resolveProfileWithFailover(source, [source, top], usage, { stakes: "normal" });
+  assert.equal(normal.refusal?.code, "NO_ELIGIBLE_POOL");
+  assert.equal(normal.spill.exclusions[top.name], "inactive-or-role");
+  const mechanical = resolveProfileWithFailover(source, [source, top], usage, { stakes: "mechanical" });
+  assert.equal(mechanical.profile.model, DEFAULT_TIER_LADDER[opus.pool].cheap.model);
+  assert.equal(resolveProfileWithFailover(source, [source, top], usage, { stakes: "tierA-invariant" }).profile.model, top.model);
+});
+
+test("a role pin to a text-only model refuses an image request", () => {
+  const row = modelRows().find(row => row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
+  const override = { provider: row.pool, model: row.id };
+  assert.equal(roleSpawnProfile(role, { override, modality: "text" }).profile.model, row.id);
+  const hit = roleSpawnProfile(role, { override, modality: "image" });
+  assert.equal(hit.profile, null);
+  assert.equal(hit.refusal.code, "NO_ELIGIBLE_POOL");
+  assert.deepEqual(hit.refusal.exclusions, { [row.pool]: "modality" });
+});
+
+test("an unread spill puts spill-last models last and excludes invalid measured margins", () => {
+  const last = { pool: "last", row: { spillLast: true } };
+  assert.equal(choose([last, { pool: "other" }]), "other");
+  for (const [c, opts] of [
+    [{ pool: "invalid", margin: NaN }, {}],
+    [{ ...candidate("invalid", 50), margin: NaN }, {}],
+    [candidate("invalid", 50, NaN), {}],
+    [candidate("invalid", 50), { slots: { state: () => ({ count: NaN }) } }],
+  ]) {
+    const result = rankSpill([c], opts);
+    assert.equal(result.pick, undefined);
+    assert.equal(result.exclusions.invalid, "reserved");
+  }
 });

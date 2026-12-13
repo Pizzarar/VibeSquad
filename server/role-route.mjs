@@ -234,7 +234,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**
  * @param {object}  input
@@ -413,6 +413,11 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     model = exModel ?? model ?? undefined;
     effort = exEffort ?? effort ?? undefined;
     modeId = exMode ?? modeId ?? undefined;
+  }
+
+  const modalities = registryRow(model)?.modalities;
+  if (!disabledOverride && (exProvider || exModel) && modality && modalities && !modalities.includes(modality)) {
+    reasons.push("modality");
   }
 
   const listed = REASON_ORDER.filter((r) => reasons.includes(r));

@@ -27,7 +27,7 @@ import {
   roleMcpExtras,
   routeMetricText,
 } from "../server/spawn-route.mjs";
-import { DEFAULT_TIER_LADDER, STAKES_VALUES } from "../server/stakes-ladder.mjs";
+import { DEFAULT_TIER_LADDER, normalizeStakes, STAKES_VALUES } from "../server/stakes-ladder.mjs";
 import { ROUTE_OVERRIDE_ENV, isForeignModel } from "../server/route-override.mjs";
 import { A, AGY, C, CAP_SETS, GOLDEN, O, USER_PROFILES, a2Rerouted, row, today, todayHook } from "./helpers/route-golden.mjs";
 
@@ -122,7 +122,10 @@ test(
             const at = `${name} caps=[${caps}] stakes=${s}`;
             const expected = todayHook(name, caps, s);
             const pending = h.spawn({ provider: C }, { labels: LABELS(name, s ? { stakes: s } : {}) });
-            if (caps.includes(expected.provider) && !a2Rerouted(name, caps)) {
+            // The old Art Director fallback was a top-only model. Its normal route now refuses.
+            const topOnlyFallback = legacyProfileRole(name)?.role === "art-director" && caps.includes(A)
+              && expected.provider === C && normalizeStakes(s) === "normal";
+            if (topOnlyFallback || (caps.includes(expected.provider) && !a2Rerouted(name, caps))) {
               await assert.rejects(pending, { code: "NO_ELIGIBLE_POOL" }, at);
               n++;
               continue;
@@ -1221,3 +1224,27 @@ test("stored legacy UX Review on Antigravity uses the Antigravity Sonnet model b
   modeId: "accept-edits",
   thinkingOptionId: "high",
 }]));
+
+test("fuzzy failover applies the same provider and model that admission reserves", withEnv(async () => {
+  const source = USER_PROFILES.find(p => p.name === "Lead - Gemini");
+  const target = DEFAULT_TIER_LADDER[C].mid;
+  const slots = createDispatchSlots();
+  let create;
+  const stop = createPlugin({
+    startWatcher: false, dispatchSlots: slots, cappedProviders: capMap([A]),
+    usageProviders: [{ id: C, usedPct: 5 }],
+  })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  try {
+    const result = await create({ request: {
+      config: { cwd: CWD, provider: source.provider, model: source.model, title: source.name + " inferred" },
+      labels: { role: "lead" },
+    } });
+    assert.equal(result.config.provider, C);
+    assert.equal(result.config.model, target.model);
+    assert.equal(slots.state(C, "lead", true).count, 1);
+    assert.equal(slots.state(A, "lead", true).count, 0);
+  } finally { stop(); }
+}));

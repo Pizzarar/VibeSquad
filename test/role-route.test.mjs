@@ -133,13 +133,15 @@ test("golden rows and hop pins match the shipped profile definitions", () => {
   for (const g of GOLDEN) assert.deepEqual(LEGACY_HOP_PROFILES[g.name], row(g.provider, g.model, g.effort, g.modeId), g.name);
 });
 
-test("Tier A Implement selects Astra, then Claude on agy, then direct Claude", () => {
+test("Tier A Implement defers spill-last models when quota readings are all unknown", () => {
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
     const r = resolveRoute({ role: "Implement", stakes });
     assert.deepEqual([r.provider, r.model, r.effort, r.modeId, r.tier, r.reason], ["codex", "gpt-6.3-astra", "high", "default", "top", "stakes"]);
-    const agy = resolveRoute({ role: "Implement", stakes, caps: ["codex"] });
+    const spill = resolveRoute({ role: "Implement", stakes, caps: ["codex"] });
+    assert.deepEqual([spill.provider, spill.model], [A, NEON_AE.model]);
+    const agy = resolveRoute({ role: "Implement", stakes, caps: ["codex", A] });
     assert.deepEqual([agy.provider, agy.model, agy.effort, agy.modeId, agy.tier], [AGY, "claude-opus-5-5-high", "high", "accept-edits", "top"]);
-    const d = resolveRoute({ role: "Implement", stakes, caps: ["codex", AGY] });
+    const d = resolveRoute({ role: "Implement", stakes, caps: ["codex", A, AGY] });
     assert.deepEqual([d.provider, d.model, d.effort, d.modeId, d.tier, d.reasons], [C, "claude-opus-5-5", "high", "auto", "top", ["failover", "stakes"]]);
   }
 });
@@ -162,7 +164,9 @@ test("Art Painter uses Sonnet and mid-tier failover at normal stakes, and the to
   assert.deepEqual(pick(gemini), NEON_AE);
   assert.equal(gemini.tier, "mid");
   for (const stakes of ["tierA-security", "tierA-invariant"]) {
-    const top = resolveRoute({ role, stakes, caps: [AGY] });
+    const spill = resolveRoute({ role, stakes, caps: [AGY] });
+    assert.equal(spill.provider, A);
+    const top = resolveRoute({ role, stakes, caps: [AGY, A] });
     assert.deepEqual([top.provider, top.model, top.effort, top.tier], [C, "claude-opus-5-5", "high", "top"]);
   }
 });

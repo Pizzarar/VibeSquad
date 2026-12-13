@@ -1105,6 +1105,7 @@ export class RunnerBackend {
       timing.last = now;
     };
     let settleDispatch;
+    let dispatchToken;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
       // before("agent.create"): the plugin's prompt layering + spawn guard, in-process so every spawn path (UI, MCP, vs CLI) gets it.
@@ -1129,7 +1130,7 @@ export class RunnerBackend {
         let hookFailed = false;
         let out;
         try {
-          out = await host.before("agent.create", { request, onDispatch: settle => { settleDispatch = settle; } }).catch((err) => {
+          out = await host.before("agent.create", { request, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } }).catch((err) => {
             if (err?.spawnRefused) throw err;
             hookFailed = true;
             console.warn(`[vibesquad] runner spawn hook failed: ${err}`);
@@ -1143,6 +1144,7 @@ export class RunnerBackend {
         // Tell agent.created (another process: the VS server) that this spawn already had its profile enforced here.
         if (!hookFailed) labels = { ...labels, "vs.spawn-configured": "1" };
       }
+      if (dispatchToken) labels = { ...labels, "vs.dispatch-lease": dispatchToken };
       const meta = { title: config.title, labels: {} };
       if (config.thinkingOptionId) meta.thinkingOptionId = String(config.thinkingOptionId);
       if (config.featureValues && typeof config.featureValues === "object") meta.featureValues = config.featureValues;
@@ -1959,6 +1961,7 @@ export class RunnerBackend {
     if (e.type === "archive") {
       this.live.archived.add(id);
       if (t0 && !(t0.status === "running" || t0.status === "initializing" || t0.awaiting)) this.live.turn.delete(id); // an open turn is kept until its exit closes it
+      this.emitEvent({ kind: "archived", agentId: id });
       this.emitEvent({ kind: "remove", agentId: id });
       return;
     }

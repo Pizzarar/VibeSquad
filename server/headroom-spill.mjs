@@ -44,9 +44,11 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
     const reserved = slot?.count ?? 0;
     const margin = known ? (c.margin ?? (quota.hard - quota.usedPct)) - reserved : null;
     const soft = quota.softOverQuota || (known && quota.softThreshold != null && quota.usedPct + reserved >= quota.softThreshold);
+    const invalidMargin = c.margin != null && !Number.isFinite(c.margin);
+    const noHeadroom = invalidMargin || (known && (!Number.isFinite(margin) || margin <= 0));
     const reason = c.exclude || quota.reason || (quota.overQuota && "capped")
       || (modality && row?.modalities && !row.modalities.includes(modality) && "modality")
-      || slot?.blocked || (known && margin <= 0 && "reserved");
+      || slot?.blocked || (noHeadroom && "reserved");
     if (reason) {
       exclusions[pool] = reason;
       pressure = true;
@@ -57,7 +59,6 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
-    const measured = eligible.some(e => e.known);
     // Compare prices only within fully priced ties. Otherwise preserve the
     // original chain for that tie (a flat subscription has no list price).
     const unpriced = new Set();
@@ -67,7 +68,7 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
       if (!Number.isFinite(e.cost)) unpriced.add(e.tie);
     }
     eligible.sort((a, b) =>
-      (measured && Number(a.last) - Number(b.last))
+      (Number(a.last) - Number(b.last))
       || Number(a.soft) - Number(b.soft)
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)

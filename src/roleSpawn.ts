@@ -139,12 +139,6 @@ export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stake
   return { provider, model: ladder?.[provider]?.[tierFor(role, stakes)]?.model ?? "" };
 }
 
-/** R2: where a role row will actually land, the way the hook does (server/spawn-route.mjs roleSpawnProfile): an override
- *  provider that is capped hops along the role's walk order (walkOrder, A2) to the first uncapped provider, and so does a
- *  plain ladder pick. Only CAPPED providers are skipped (agent-duties.ts: the hook never skips a not-installed one).
- *  All providers capped = it stays on the override provider (or the first of the walk order, falling back from agy-claude
- *  to direct claude when claude is in the walk, mirroring server/role-route.mjs) and `allCapped` is set: the hook starts
- *  it there and waits/fails over, Spawn is never blocked. `via` is the badge text. */
 function normalizeSoftCapped(softCapped?: readonly string[] | Record<string, string | boolean>): Map<string, string> {
   const out = new Map<string, string>();
   if (!softCapped) return out;
@@ -212,7 +206,7 @@ export function landingPick(
   const softMap = interruptible ? new Map<string, string>() : normalizeSoftCapped(opts.softCapped);
 
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
-  const walk = providers.filter(p => !(ov && p === ov.provider));
+  const walk = providers;
   const pick: string | undefined = rankSpill(walk.map(pool => ({
     pool, model: modelOf(pool), margin: opts.margins?.[pool],
     quota: { softOverQuota: softMap.has(pool) }, exclude: capped.includes(pool) && "capped",
@@ -223,6 +217,7 @@ export function landingPick(
     let soft = false;
     for (const provider of walk) {
       if (provider === pick) break;
+      if (provider === ov?.provider) continue;
       if (capped.includes(provider)) { skipped.push(`${providerName(provider)} capped`); detail.push(`${providerName(provider)} capped`); }
       else if (softMap.has(provider)) {
         soft = true;
@@ -241,11 +236,11 @@ export function landingPick(
     return { provider: pick, model: modelOf(pick), via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
   }
 
-  // When all are capped, an indirect pool yields to its direct route if that route is in the walk.
+  // Keep the diagnostic provider for the all-capped badge. Admission refuses this route.
   const first = providers[0] ?? "";
   const direct = ROUTE_POOLS[first]?.direct;
   const stay = ov?.provider ?? (direct && providers.includes(direct) ? direct : first);
-  const skipped = [...(ov ? [`${providerName(ov.provider)} capped`] : []), ...walk.filter((p) => capped.includes(p)).map((p) => `${providerName(p)} capped`)];
+  const skipped = [...(ov ? [`${providerName(ov.provider)} capped`] : []), ...walk.filter((p) => p !== ov?.provider && capped.includes(p)).map((p) => `${providerName(p)} capped`)];
   return { provider: stay, model: ov?.model ?? modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true };
 }
 
@@ -258,8 +253,8 @@ export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderL
   return landingPick(role, ladder, stakes, { margins: quota.margins, capped: quota.capped ?? [], disabled: quota.disabled, softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
 }
 
-/** What an all-capped landing will do, in plain words (shown under the badges; Spawn stays enabled). */
-export const allCappedNote = (provider: string) => `All providers capped: will start on ${providerName(provider)} and wait or fail over.`;
+/** Admission refuses a spawn while every eligible provider is capped. */
+export const allCappedNote = () => "All eligible providers are capped. Try again when quota is available.";
 
 /** Override choices grouped by provider: the role's provider list, each with its ladder models (top > mid > cheap). */
 export function overrideGroups(role: RoleLike, ladder: LadderLike | undefined): Array<{ provider: string; models: string[] }> {
