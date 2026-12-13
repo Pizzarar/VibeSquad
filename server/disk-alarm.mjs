@@ -28,6 +28,8 @@ export const DISK_LOW_PCT = 20;
 export const DISK_REARM_PCT = 25;
 const GB = 1024 ** 3;
 const SCRATCH_REARM_RATIO = 0.8;
+const SCRATCH_LOG_DELTA_RATIO = 0.05;
+const SCRATCH_LOG_DELTA_BYTES = 100 * 1024 ** 2;
 
 function budgetBytes(value, defaultGiB) {
   const bytes = Number(value) * GB;
@@ -292,8 +294,8 @@ export function createDiskAlarm({
   remoteHosts = () => [], // () => host names to probe (diskAlarmHosts); empty = no remote probe at all
 } = {}) {
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
+  const scratchState = new Map(); // budget key -> { alarmed, loggedAt, loggedBytes }
   let probedAt = -Infinity;
-  let scratchAlarmed = false;
 
   async function judgeScratch(dirs) {
     const projects = new Map();
@@ -305,21 +307,38 @@ export function createDiskAlarm({
       projects.set(dir.project, total);
       if (dir.unit) units.push({ ...dir, name: `unit=${dir.project}/${dir.name}` });
     }
-    for (const [project, total] of projects) {
-      if (!shouldRun()) return;
-      await log("metric", `scratch-size project=${project} bytes=${total.bytes}${total.partial ? " partial=true" : ""}`);
-    }
-    if (!shouldRun()) return;
     const budgets = [...[...projects.values()].map((d) => ({ ...d, budget: projectWarnBytes })),
       ...units.map((d) => ({ ...d, budget: unitWarnBytes }))];
-    const over = budgets.filter((d) => d.bytes > d.budget);
-    if (!scratchAlarmed && over.length) {
+    const t0 = now();
+    const over = [];
+    for (const d of budgets) {
+      const st = scratchState.get(d.name) ?? { alarmed: false, loggedAt: -Infinity, loggedBytes: 0 };
+      scratchState.set(d.name, st);
+      if (!d.unit) {
+        const delta = Math.abs(d.bytes - st.loggedBytes);
+        const moved = delta > st.loggedBytes * SCRATCH_LOG_DELTA_RATIO || delta >= SCRATCH_LOG_DELTA_BYTES;
+        if (t0 - st.loggedAt >= DISK_LOG_EVERY_MS || moved) {
+          await log("metric", `scratch-size ${d.name} bytes=${d.bytes}${d.partial ? " partial=true" : ""}`);
+          if (!shouldRun()) return;
+          st.loggedAt = t0;
+          st.loggedBytes = d.bytes;
+        }
+      }
+      if (!st.alarmed && d.bytes > d.budget) over.push(d);
+      if (!d.partial && d.bytes < d.budget * SCRATCH_REARM_RATIO) st.alarmed = false;
+    }
+    if (!budgets.some((d) => d.partial)) {
+      const present = new Set(budgets.map((d) => d.name));
+      for (const key of scratchState.keys()) {
+        if (!present.has(key)) scratchState.delete(key);
+      }
+    }
+    if (over.length) {
       const hint = ". Review with vs scratch list, clean merged units with vs worktree sweep --apply, or pin with .vs-keep.";
       const head = formatTop("Scratch budget exceeded:", over, NEEDS_YOU_MAX - hint.length);
       await log("needs-you", `${head ?? "Scratch budget exceeded"}${hint}`);
-      scratchAlarmed = true;
-    } else if (scratchAlarmed && budgets.every((d) => !d.partial && d.bytes < d.budget * SCRATCH_REARM_RATIO)) {
-      scratchAlarmed = false;
+      if (!shouldRun()) return;
+      for (const d of over) scratchState.get(d.name).alarmed = true;
     }
   }
 

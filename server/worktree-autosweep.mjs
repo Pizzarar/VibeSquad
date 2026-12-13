@@ -41,6 +41,11 @@ const MAX_MERGES_PER_TICK = 200;
 
 // Retain the newest merge candidates if a lane leaves a large backlog for manual sweep.
 const MAX_PENDING_SCRATCH = 256;
+const RETRYABLE_SCRATCH_REASONS = new Set([
+  "worktree-present", "live-cwd", "fresh", "open-handle",
+  "live-cwd-unknown", "worktrees-unknown", "open-handle-unknown",
+  "sweep-lock-lost", "sweep-busy", "remote-busy", "remote-unreachable", "rejudge-failed",
+]);
 const scratchKey = ({ host, project, unit, branch }) => JSON.stringify([host, project, unit, branch]);
 
 /** Async git: resolves stdout, or null on any failure. */
@@ -331,7 +336,7 @@ export function createWorktreeAutoSweep({
     const next = new Map(judged.map((r) => [scratchKey(r), pendingScratch.get(scratchKey(r))]));
     for (const r of scratch) {
       const key = scratchKey(r);
-      if (r.action === "kept" && r.reason !== "pinned") {
+      if (r.action === "kept" && RETRYABLE_SCRATCH_REASONS.has(r.reason)) {
         next.set(key, r.reason);
         if (pendingScratch.has(key) && pendingScratch.get(key) === r.reason) continue;
       } else {

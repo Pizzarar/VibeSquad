@@ -804,7 +804,8 @@ export function sweepScratch({
       const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
       if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
       const t = createdAtMs(rec);
-      if (!Number.isFinite(t) || now - t < freshGraceMs) return keep("fresh");
+      if (!Number.isFinite(t)) return keep("record-unreadable");
+      if (now - t < freshGraceMs) return keep("fresh");
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
       if (m.merged !== true) return keep(m.reason ?? "unmerged");

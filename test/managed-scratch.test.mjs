@@ -486,6 +486,39 @@ test("auto-sweep retries merged scratch without a ref move and drops removed, go
     assert.equal((await sweep.tick()).scratch, undefined);
   }));
 
+test("auto-sweep leaves dirty merged scratch for manual cleanup without retrying it", () =>
+  withTmp(async (tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    unitBranch(repo, join(sanct, "repo"), "dirty", { merge: false, keepWt: true });
+    const { path } = createLocalScratch({ root, project: "repo", unit: "dirty", branch: "dirty", repoRoot: repo, now: OLD });
+    const clone = join(path, "clone");
+    initRepo(clone);
+    writeFileSync(join(clone, "README.md"), "dirty\n");
+    const badAge = createLocalScratch({ root, project: "repo", unit: "bad-age", branch: "dirty", repoRoot: repo, now: OLD });
+    const recordFile = join(root, ".registry", "local", "repo", "bad-age.json");
+    writeFileSync(recordFile, JSON.stringify({ ...JSON.parse(readFileSync(recordFile, "utf8")), createdAt: "invalid" }));
+
+    let rosterReads = 0;
+    const sweep = createWorktreeAutoSweep({
+      root: sanct, scratchRoot: root, apply: true, log: () => {}, now: () => NOW,
+      listAgents: async () => { rosterReads++; return [{ id: "w", cwd: tmp, status: "idle" }]; },
+    });
+    await sweep.tick();
+    git(["merge", "-q", "--no-ff", "-m", "Merge branch 'dirty'", "dirty"], repo);
+    const merged = await sweep.tick();
+    assert.deepEqual(Object.fromEntries(merged.scratch.map(({ unit, action, reason }) => [unit, [action, reason]])), {
+      dirty: ["kept", "dirty"], "bad-age": ["kept", "record-unreadable"],
+    });
+    assert.ok(existsSync(clone));
+    assert.ok(existsSync(badAge.path));
+    assert.equal((await sweep.tick()).scratch, undefined);
+    assert.equal((await sweep.tick()).scratch, undefined);
+    assert.equal(rosterReads, 1);
+  }));
+
 test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root, and vs worktree sweep reports scratch (dry run)", () =>
   withTmp((tmp) => {
     const vs = resolve(import.meta.dirname, "..", "cli", "vs.mjs");

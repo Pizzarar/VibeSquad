@@ -413,6 +413,70 @@ test("scratch budgets sum all units, warn with ample disk free, and re-arm below
   assert.equal(warnings().length, 2);
 });
 
+test("scratch budget episodes are independent and vanished keys re-arm after a complete scan", async () => {
+  const unit = (project, gib) => ({ project, name: "large", unit: true, bytes: gib * G, partial: false });
+  const logs = [];
+  let dirs = [unit("Alpha", 12)];
+  const alarm = createDiskAlarm({
+    targets: [], scanScratch: async () => dirs, projectWarnBytes: 10 * G, unitWarnBytes: 5 * G,
+    log: (type, text) => { if (type === "needs-you") logs.push(text); },
+  });
+  await alarm.tick();
+  assert.match(logs[0], /project=Alpha .*unit=Alpha\/large/);
+  dirs = [unit("Alpha", 9), unit("Beta", 6)];
+  await alarm.tick();
+  assert.match(logs[1], /unit=Beta\/large/);
+  assert.doesNotMatch(logs[1], /Alpha|project=Beta/);
+  dirs = [unit("Alpha", 9), unit("Beta", 11)];
+  await alarm.tick();
+  assert.match(logs[2], /project=Beta/);
+  assert.doesNotMatch(logs[2], /Alpha|unit=Beta/);
+  dirs = [];
+  await alarm.tick();
+  dirs = [unit("Alpha", 12)];
+  await alarm.tick();
+  assert.equal(logs.length, 4);
+  assert.match(logs[3], /project=Alpha .*unit=Alpha\/large/);
+});
+
+test("scratch size metrics are throttled per project unless size changes significantly", async () => {
+  const MiB = 1024 ** 2;
+  let minutes = 0;
+  let alpha = 1000;
+  let beta = 3000;
+  const logs = [];
+  const alarm = createDiskAlarm({
+    targets: [], now: () => minutes * MIN,
+    scanScratch: async () => [
+      { project: "Alpha", bytes: alpha * MiB },
+      { project: "Beta", bytes: beta * MiB },
+    ],
+    log: (type, text) => { if (type === "metric") logs.push(text); },
+  });
+  const metric = (project, mib) => `scratch-size project=${project} bytes=${mib * MiB}`;
+  await alarm.tick();
+  minutes = 10;
+  alpha = 1050;
+  beta = 3099;
+  await alarm.tick();
+  assert.deepEqual(logs, [metric("Alpha", 1000), metric("Beta", 3000)]);
+  minutes = 20;
+  alpha = 1051;
+  await alarm.tick();
+  minutes = 30;
+  beta = 3100;
+  await alarm.tick();
+  minutes = 79;
+  await alarm.tick();
+  assert.deepEqual(logs.slice(2), [metric("Alpha", 1051), metric("Beta", 3100)]);
+  minutes = 80;
+  await alarm.tick();
+  assert.deepEqual(logs.slice(4), [metric("Alpha", 1051)]);
+  minutes = 90;
+  await alarm.tick();
+  assert.deepEqual(logs.slice(5), [metric("Beta", 3100)]);
+});
+
 test("scratch scan uses the configured root and includes empty units but excludes internal directories", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "vs-diskalarm-"));
   t.after(() => rm(root, { recursive: true, force: true }));
