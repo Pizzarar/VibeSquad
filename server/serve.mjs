@@ -48,7 +48,7 @@ import { startPushWatcher, broadcastWebPush, pushKindEnabled } from "./push.mjs"
 import { startQuotaAlertWatcher } from "./quota-alert.mjs";
 import { startCreditGuardWatcher } from "./credit-guard.mjs";
 import { startOpencodeGoUsageWatcher } from "./go-usage-guard.mjs";
-import { loadRunnerSettings, readLimits } from "./providers-catalog.mjs";
+import { loadRunnerSettings, readLimits, readUsageLedger } from "./providers-catalog.mjs";
 import { runVsAsync } from "./restart-request.mjs";
 import { startTokenWatcher } from "./token-watch.mjs";
 import { startIdleLaneKick } from "./idle-lane-kick.mjs";
@@ -581,7 +581,7 @@ if (isMain) {
     }
     startPushWatcher(rootDir);
     if (process.env.VS_QUOTA_ALERT !== "0" && !underTestRunner()) {
-      try { const qa = startQuotaAlertWatcher({ readLimits, push: broadcastWebPush, pushEnabled: pushKindEnabled, runVs: runVsAsync, log: (m) => console.warn(m) }); server.once("close", () => qa.stop()); } catch (err) { console.warn("quota alert not started:", err?.message ?? err); }
+      try { const qa = startQuotaAlertWatcher({ readLimits, readLedger: readUsageLedger, push: broadcastWebPush, pushEnabled: pushKindEnabled, runVs: runVsAsync, log: (m) => console.warn(m) }); server.once("close", () => qa.stop()); } catch (err) { console.warn("quota alert not started:", err?.message ?? err); }
     }
     if (process.env.VS_CREDIT_GUARD !== "0" && !underTestRunner()) {
       try { const cg = startCreditGuardWatcher({ getThreshold: () => loadRunnerSettings().creditGuard.thresholdUsd }); server.once("close", () => cg.stop()); } catch (err) { console.warn("credit guard not started:", err?.message ?? err); }

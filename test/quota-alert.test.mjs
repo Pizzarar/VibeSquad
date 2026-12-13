@@ -127,5 +127,5 @@ test("quota-alerts route: light payload, no usage fold", async () => {
   let out;
   await handleProvidersApi({ method: "GET", url: "/__vibesquad/providers/quota-alerts" }, {}, { home, sendJson: (_r, code, data) => { out = { code, data }; } });
   assert.equal(out.code, 200);
-  assert.deepEqual(out.data, { quotaAlerts: [] });
+  assert.deepEqual(out.data, { quotaAlerts: [], tripwireAlerts: [] });
 });

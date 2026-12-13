@@ -10,6 +10,7 @@ const readDismissed = (): string[] => {
 /** usa-48: red banner per active quota alert (usage payload `quotaAlerts`). App-level; polls lightly and tolerates failures. */
 export function QuotaAlertBanner({ canOpenUsage = true, testAlerts }: { canOpenUsage?: boolean; testAlerts?: QuotaAlert[] }) {
   const [alerts, setAlerts] = useState<QuotaAlert[]>(testAlerts ?? []);
+  const [tripwires, setTripwires] = useState<{ key: string; kind: string; text: string }[]>([]);
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -20,7 +21,10 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts }: { canOpenU
         const res = await fetch(QUOTA_ALERTS_URL);
         if (!res.ok) return;
         const j = await res.json();
-        if (live && Array.isArray(j?.quotaAlerts)) setAlerts(j.quotaAlerts);
+        if (live && Array.isArray(j?.quotaAlerts)) {
+          setAlerts(j.quotaAlerts);
+          setTripwires(Array.isArray(j?.tripwireAlerts) ? j.tripwireAlerts : []); // usa-98 burn / wow lines; absent/empty clears expired ones
+        }
       } catch { /* endpoint slow/down: keep last alerts */ }
     };
     void load();
@@ -29,7 +33,13 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts }: { canOpenU
   }, [testAlerts]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
   const shown = visibleQuotaAlerts(alerts, dismissed, now);
-  if (!shown.length) return null;
+  const shownTrip = tripwires.filter((w) => typeof w?.key === "string" && typeof w?.text === "string" && !dismissed.includes(w.key));
+  if (!shown.length && !shownTrip.length) return null;
+  const dismissTrip = (key: string) => {
+    const next = [...dismissed, key];
+    setDismissed(next);
+    try { localStorage.setItem(QUOTA_DISMISS_KEY, JSON.stringify(next)); } catch { /* storage unavailable */ }
+  };
   const dismiss = (a: QuotaAlert) => {
     const next = pruneDismissed([...dismissed, quotaAlertKey(a)], now);
     setDismissed(next);
@@ -42,6 +52,13 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts }: { canOpenU
           <span className="quota-alert-text">{quotaAlertText(a, now)}</span>
           {canOpenUsage && <button type="button" className="quota-alert-open" data-testid="quota-alert-open" onClick={requestOpenUsage}>Open Usage</button>}
           <button type="button" className="quota-alert-dismiss" data-testid="quota-alert-dismiss" aria-label={`Dismiss ${a.provider} ${a.window} quota alert`} onClick={() => dismiss(a)}>✕</button>
+        </div>
+      ))}
+      {shownTrip.map((w) => (
+        <div key={w.key} className="quota-alert" role="alert" data-testid="tripwire-alert" data-kind={w.kind}>
+          <span className="quota-alert-text">{w.text}</span>
+          {canOpenUsage && <button type="button" className="quota-alert-open" onClick={requestOpenUsage}>Open Usage</button>}
+          <button type="button" className="quota-alert-dismiss" aria-label={`Dismiss ${w.kind} alert`} onClick={() => dismissTrip(w.key)}>✕</button>
         </div>
       ))}
     </div>
