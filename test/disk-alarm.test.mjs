@@ -380,3 +380,48 @@ test("H1: a host with \"diskAlarm\": true in remote-hosts.json is still probed t
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("scratch budgets sum all units, warn with ample disk free, and re-arm below the hysteresis band", async () => {
+  const logs = [];
+  const unit = (project, name, gib, partial = false) => ({ project, name, unit: true, bytes: gib * G, partial });
+  let dirs = Array.from({ length: 6 }, (_, i) => unit("Alpha", `unit-${i}`, 4));
+  dirs.push(unit("Beta", "large", 6));
+  let scans = 0;
+  const alarm = createDiskAlarm({
+    targets: ["C:\\data"], platform: "win32",
+    stat: async () => ({ total: 100 * G, free: 29 * G }),
+    scanScratch: async () => { scans++; return dirs; },
+    env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "5" },
+    log: (type, text) => logs.push({ type, text }),
+  });
+  const warnings = () => logs.filter((l) => l.type === "needs-you").map((l) => l.text);
+  await alarm.tick();
+  assert.equal(scans, 1);
+  assert.ok(logs.some((l) => l.text === `scratch-size project=Alpha bytes=${24 * G}`));
+  assert.match(warnings()[0], /project=Alpha 24G.*unit=Beta\/large 6\.0G.*vs scratch list.*vs worktree sweep --apply.*\.vs-keep/);
+  dirs = [unit("Beta", "large", 4.5)];
+  await alarm.tick();
+  dirs = [unit("Beta", "large", 1, true)];
+  await alarm.tick();
+  dirs = [unit("Beta", "large", 6)];
+  await alarm.tick();
+  assert.equal(warnings().length, 1);
+  dirs = [unit("Beta", "large", 3)];
+  await alarm.tick();
+  dirs = [unit("Beta", "large", 6)];
+  await alarm.tick();
+  assert.equal(warnings().length, 2);
+});
+
+test("scratch scan uses the configured root and includes empty units but excludes internal directories", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vs-diskalarm-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const path of ["Alpha/empty", ".registry/forge", ".trash/old"]) {
+    await mkdir(join(root, path), { recursive: true });
+  }
+  const [, scratch] = managedRoots({ VIBESQUAD_SCRATCH_DIR: root });
+  assert.equal(scratch, root);
+  assert.deepEqual(await biggestDirs([scratch], { scratch: true, limit: Infinity }), [
+    { name: "empty", bytes: 0, partial: false, project: "Alpha", unit: true },
+  ]);
+});

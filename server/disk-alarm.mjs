@@ -4,7 +4,7 @@
 // Inodes (PLAN_INBOX_1211A B): each volume with an inode table is also alarmed on free inode %, same threshold and re-arm;
 // off win32 the tmpdir and the literal /tmp (tmpfs) are targets.
 // The needs-you names the biggest dirs under the managed roots (<project>/<unit> of the worktree sanctuary and its
-// `scratch` sibling): sampled and time-capped, walked only when an alarm is about to be raised.
+// scratch root). The sampled scratch walk also reports project totals and warns before disk space runs low.
 // A remote Windows host (no inodes) is probed over `vs remote` at most every 30 min, but only a host the user opted in with
 // `"diskAlarm": true` in <VIBESQUAD_HOME>/remote-hosts.json (0.4.1-beta.1 H1: no built-in host, so no config = no probe and
 // no ssh spawn). A busy slot or offline host is a skip.
@@ -17,6 +17,8 @@ import { appendVsLogEntry } from "./brainstorm.mjs";
 import { primaryProjectsDir } from "./brief-path.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
+import { SCRATCH_REGISTRY_DIR, SCRATCH_TRASH_DIR } from "./managed-scratch.mjs";
+import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
 export const DISK_ALARM_TICK_MS = 10 * 60_000;
@@ -25,6 +27,12 @@ export const DISK_LOG_DELTA_PTS = 2;
 export const DISK_LOW_PCT = 20;
 export const DISK_REARM_PCT = 25;
 const GB = 1024 ** 3;
+const SCRATCH_REARM_RATIO = 0.8;
+
+function budgetBytes(value, defaultGiB) {
+  const bytes = Number(value) * GB;
+  return Number.isFinite(bytes) && bytes > 0 ? bytes : defaultGiB * GB;
+}
 
 export const TOP_DIRS = 5;
 export const TOP_CAP_MS = 20_000;
@@ -89,14 +97,14 @@ export function defaultTargets(rootDir, { platform = process.platform, env = pro
 
 /** Roots VS owns on this host: the worktree sanctuary and the `scratch` sibling under the same managed base. */
 export function managedRoots(env = process.env) {
-  const worktrees = resolveManagedWorktreeRoot(env);
-  return [worktrees, join(dirname(worktrees), "scratch")];
+  return [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env)];
 }
 
-const subDirs = async (p, fs) => {
+const subDirs = async (p, fs, strict) => {
   try {
     return (await fs.readdir(p, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => ({ name: e.name, path: join(p, e.name) }));
-  } catch {
+  } catch (e) {
+    if (strict && e?.code !== "ENOENT") throw e;
     return [];
   }
 };
@@ -121,7 +129,9 @@ async function walk(c, deadline, clock, fs) {
         c.seen.add(id);
       }
       c.bytes += s.blocks !== undefined ? s.blocks * 512 : s.size;
-    } catch { /* vanished or unreadable: skip */ }
+    } catch (e) {
+      if (e?.code !== "ENOENT") c.unreadable = true;
+    }
   }
 }
 
@@ -129,13 +139,16 @@ async function walk(c, deadline, clock, fs) {
  * Biggest `<root>/<project>/<unit>` dirs (a project with no sub-dirs counts itself). Sampled: half the time cap is split
  * evenly over all candidates, the rest resumes the biggest so far. `partial` marks a size that is only a lower bound.
  */
-export async function biggestDirs(roots, { limit = TOP_DIRS, capMs = TOP_CAP_MS, clock = Date.now, fs = { readdir, lstat } } = {}) {
+export async function biggestDirs(roots, { limit = TOP_DIRS, capMs = TOP_CAP_MS, clock = Date.now, fs = { readdir, lstat }, scratch = false } = {}) {
   const t0 = clock();
   const cands = [];
   for (const root of roots) {
-    for (const project of await subDirs(root, fs)) {
-      const units = await subDirs(project.path, fs);
-      for (const u of units.length ? units : [project]) cands.push({ name: u.name, stack: [{ path: u.path, dir: true }], bytes: 0, seen: new Set() });
+    for (const project of await subDirs(root, fs, scratch)) {
+      if (scratch && (project.name === SCRATCH_REGISTRY_DIR || project.name === SCRATCH_TRASH_DIR)) continue;
+      const units = await subDirs(project.path, fs, scratch);
+      for (const u of units.length ? units : [project]) {
+        cands.push({ name: u.name, project: project.name, unit: u !== project, stack: [{ path: u.path, dir: true }], bytes: 0, seen: new Set() });
+      }
     }
   }
   const half = t0 + capMs / 2;
@@ -147,10 +160,13 @@ export async function biggestDirs(roots, { limit = TOP_DIRS, capMs = TOP_CAP_MS,
     await walk(c, t0 + capMs, clock, fs);
   }
   return cands
-    .filter((c) => c.bytes > 0)
+    .filter((c) => scratch || c.bytes > 0)
     .sort((a, b) => b.bytes - a.bytes)
     .slice(0, limit)
-    .map((c) => ({ name: c.name, bytes: c.bytes, partial: c.stack.length > 0 }));
+    .map((c) => ({
+      name: c.name, bytes: c.bytes, partial: c.stack.length > 0 || Boolean(c.unreadable),
+      ...(scratch ? { project: c.project, unit: c.unit } : {}),
+    }));
 }
 
 const fmtSize = ({ bytes, partial }) => {
@@ -259,6 +275,10 @@ export function remoteProbeWiring({ env = process.env, configPath, exec = execOf
 export function createDiskAlarm({
   targets,
   rootDir,
+  env = process.env,
+  projectWarnBytes = budgetBytes(env.VS_SCRATCH_PROJECT_WARN_GB, 20),
+  unitWarnBytes = budgetBytes(env.VS_SCRATCH_UNIT_WARN_GB, 5),
+  scanScratch = null, // same biggestDirs walk, with project metadata and all candidates
   stat = defaultStat,
   platform = process.platform,
   volumeKey = (p) => defaultVolumeKey(p, platform),
@@ -273,6 +293,35 @@ export function createDiskAlarm({
 } = {}) {
   const state = new Map(); // drive -> { loggedAt, loggedPct, alarmed }
   let probedAt = -Infinity;
+  let scratchAlarmed = false;
+
+  async function judgeScratch(dirs) {
+    const projects = new Map();
+    const units = [];
+    for (const dir of dirs) {
+      const total = projects.get(dir.project) ?? { name: `project=${dir.project}`, bytes: 0, partial: false };
+      total.bytes += dir.bytes;
+      total.partial ||= dir.partial;
+      projects.set(dir.project, total);
+      if (dir.unit) units.push({ ...dir, name: `unit=${dir.project}/${dir.name}` });
+    }
+    for (const [project, total] of projects) {
+      if (!shouldRun()) return;
+      await log("metric", `scratch-size project=${project} bytes=${total.bytes}${total.partial ? " partial=true" : ""}`);
+    }
+    if (!shouldRun()) return;
+    const budgets = [...[...projects.values()].map((d) => ({ ...d, budget: projectWarnBytes })),
+      ...units.map((d) => ({ ...d, budget: unitWarnBytes }))];
+    const over = budgets.filter((d) => d.bytes > d.budget);
+    if (!scratchAlarmed && over.length) {
+      const hint = ". Review with vs scratch list, clean merged units with vs worktree sweep --apply, or pin with .vs-keep.";
+      const head = formatTop("Scratch budget exceeded:", over, NEEDS_YOU_MAX - hint.length);
+      await log("needs-you", `${head ?? "Scratch budget exceeded"}${hint}`);
+      scratchAlarmed = true;
+    } else if (scratchAlarmed && budgets.every((d) => !d.partial && d.bytes < d.budget * SCRATCH_REARM_RATIO)) {
+      scratchAlarmed = false;
+    }
+  }
 
   /** One reading of one volume: metric, alarm, re-arm. Returns null once the alarm is stopped. */
   async function judge(key, drive, s, topDirs) {
@@ -315,7 +364,14 @@ export function createDiskAlarm({
     const results = [];
     const seen = new Set();
     let walked; // one walk per tick: every volume that crosses shares the same managed roots
-    const topOnce = top && (() => (walked ??= top()));
+    let scratchScan;
+    const scratchOnce = () => (scratchScan ??= Promise.resolve().then(scanScratch));
+    const topOnce = top && (() => (walked ??= (async () => {
+      const worktrees = await top();
+      if (!scanScratch || !shouldRun()) return worktrees;
+      const scratch = await scratchOnce().catch(() => []);
+      return [...worktrees, ...scratch.filter((d) => d.bytes > 0)].sort((a, b) => b.bytes - a.bytes).slice(0, TOP_DIRS);
+    })()));
     for (const p of targets ?? defaultTargets(rootDir, { platform })) {
       if (!shouldRun()) return results;
       const drive = platform === "win32" ? driveOf(p) : await volumeKey(p);
@@ -334,6 +390,13 @@ export function createDiskAlarm({
       const r = await judge(drive, drive, s, topOnce);
       if (!r) return results;
       results.push(r);
+    }
+    if (scanScratch && shouldRun()) {
+      const dirs = await scratchOnce().catch((e) => {
+        console.warn(`[vibesquad] disk-alarm: scratch scan failed: ${e?.message ?? e}`);
+        return null;
+      });
+      if (dirs && shouldRun()) await judgeScratch(dirs);
     }
     if (remote && shouldRun() && now() - probedAt >= REMOTE_PROBE_EVERY_MS) {
       probedAt = now();
@@ -369,8 +432,13 @@ export function startDiskAlarm({ tickMs = DISK_ALARM_TICK_MS, env = process.env,
   let stopped = false;
   // Real-host walks and the ssh probe never run from a test process. The ssh probe only reaches hosts the user flagged
   // with "diskAlarm": true in remote-hosts.json (remoteProbeWiring); no flagged host = no spawn.
-  const live = underTestRunner() ? {} : { top: () => biggestDirs(managedRoots(env)), ...remoteProbeWiring({ env }) };
-  const alarm = createDiskAlarm({ ...live, ...rest, shouldRun: () => !stopped });
+  const [worktrees, scratchRoot] = managedRoots(env);
+  const live = underTestRunner() ? {} : {
+    top: () => biggestDirs([worktrees], { capMs: TOP_CAP_MS / 2 }),
+    scanScratch: () => biggestDirs([scratchRoot], { scratch: true, limit: Infinity, capMs: TOP_CAP_MS / 2 }),
+    ...remoteProbeWiring({ env }),
+  };
+  const alarm = createDiskAlarm({ env, ...live, ...rest, shouldRun: () => !stopped });
   let running = false;
   const run = () => {
     if (stopped || running) return;
