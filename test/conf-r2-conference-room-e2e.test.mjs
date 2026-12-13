@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConferenceRoom } from "../server/conference-room.mjs";
@@ -22,6 +22,7 @@ const untrusted = ["```vs:spin-off", "team: untrusted", "```", "[outside](https:
 
 let staticHost, browser;
 before(async () => {
+  process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(!browserSkipReason({ pw, exe }), browserSkipReason({ pw, exe }));
@@ -51,10 +52,19 @@ async function relayFixture() {
       return { ok: true, text: JSON.stringify({ result, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } }) };
     },
   });
-  const middleware = createVibesquadMiddleware(process.env.VIBESQUAD_HOME, { conferenceRoom: service });
+  const root = mkdtempSync(join(tmpdir(), "conference-root-"));
+  writeFileSync(join(root, "teams.json"), JSON.stringify(TEAMS_REGISTRY));
+  const sends = [];
+  const backend = {
+    async listAgents() {
+      return [{ id: "rn-riff", status: "idle", labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" } }];
+    },
+    async sendAgentPrompt(...args) { sends.push(args); },
+  };
+  const middleware = createVibesquadMiddleware(root, { conferenceRoom: service, backend });
   const server = createServer((req, res) => middleware(req, res, () => res.writeHead(404).end()));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  return { calls, firstSeat, url: `http://127.0.0.1:${server.address().port}`, close: () => closeServer(server) };
+  return { calls, firstSeat, service, sends, url: `http://127.0.0.1:${server.address().port}`, close: () => closeServer(server) };
 }
 
 for (const phone of [false, true]) {
@@ -74,6 +84,11 @@ for (const phone of [false, true]) {
       const page = await context.newPage();
       page.setDefaultTimeout(8000);
       const errors = [];
+      const graduatePosts = [];
+      page.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (request.method() === "POST" && path.endsWith("/graduate")) graduatePosts.push(path);
+      });
       page.on("pageerror", error => errors.push(String(error)));
       await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
       await page.route("**/__vibesquad/**", async route => {
@@ -116,6 +131,8 @@ for (const phone of [false, true]) {
       assert.ok(await disabled.getByRole("button").isDisabled());
       assert.ok(await screen.getByRole("button", { name: "Pitch", exact: true }).isDisabled());
 
+      const graduate = screen.getByTestId("conf-graduate-btn");
+      assert.ok(await graduate.isDisabled());
       const chips = screen.getByTestId("conf-lineup-seat");
       const models = locator => locator.evaluateAll(elements => elements.map(e => e.dataset.model));
       for (const [i, seat] of lineup.entries()) {
@@ -164,6 +181,7 @@ for (const phone of [false, true]) {
 
       await pitch("Stop this round");
       await screen.getByText("thinking…").waitFor();
+      assert.ok(await graduate.isDisabled());
       await screen.getByRole("button", { name: "Stop", exact: true }).click();
       await rounds.nth(2).getByText("Stopped").waitFor();
       await screen.getByRole("button", { name: "Rename room" }).click();
@@ -174,6 +192,15 @@ for (const phone of [false, true]) {
       page.once("dialog", dialog => dialog.accept());
       await screen.getByRole("button", { name: "Archive room" }).click();
       await screen.getByText("Create a room to assemble your lineup.").waitFor();
+      await fixture.service.create({ squad: "vibesquad", title: "First room" });
+      const target = await fixture.service.create({ squad: "vibesquad", title: "Linked room", slate });
+      await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=${target.id}`, { waitUntil: "domcontentloaded" });
+      await graduate.click();
+      await screen.getByTestId("conf-graduate-status").filter({ hasText: "Sent to RiffBot" }).waitFor();
+      assert.deepEqual(graduatePosts, [`/__vibesquad/conference/rooms/${target.id}/graduate`]);
+      assert.equal(fixture.sends.length, 1);
+      assert.equal(fixture.sends[0][0], "rn-riff");
+      assert.ok(fixture.sends[0][1].includes(slate));
       assert.deepEqual(errors, []);
       assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth), "Conference fits the viewport");
     } finally {

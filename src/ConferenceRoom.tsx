@@ -35,7 +35,8 @@ function SquadRooms({ squad }: { squad: string }) {
     const abort = new AbortController();
     conference.list(squad, abort.signal).then(({ rooms }) => {
       setRooms(rooms);
-      setSelected(rooms[0]?.id ?? "");
+      const requested = new URLSearchParams(window.location.search).get("room");
+      setSelected(rooms.find(room => room.id === requested)?.id ?? rooms[0]?.id ?? "");
     }).catch(error => { if (!abort.signal.aborted) setError(errorText(error)); });
     return () => abort.abort();
   }, [squad]);
@@ -96,6 +97,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [seatsError, setSeatsError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [graduated, setGraduated] = useState(false);
   const [pitching, setPitching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [message, setMessage] = useState("");
@@ -142,6 +144,21 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const { lineup, finalizer, finalizerPinned } = room;
   const locked = running || pitching || stopping || busy;
 
+  const canGraduate = !locked && !!room.slate.trim() && (slateDraft === null || slateDraft === room.slate);
+
+  async function graduate() {
+    if (!canGraduate || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    setGraduated(false);
+    try {
+      await conference.graduate(id);
+      setGraduated(true);
+    } catch (error) { setError(errorText(error)); }
+    finally { setBusy(false); lock.current = false; }
+  }
+
   async function edit(patch: RoomEdit) {
     if (locked || lock.current) return;
     lock.current = true;
@@ -152,6 +169,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
       setRoom(room);
       if (patch.title !== undefined || patch.archived) onEdit(room);
       if (patch.slate !== undefined) setSlateDraft(null);
+      if (patch.title !== undefined || patch.slate !== undefined) setGraduated(false);
       if (patch.title !== undefined) setRename(null);
     } catch (error) { setError(errorText(error)); }
     finally { setBusy(false); lock.current = false; }
@@ -160,6 +178,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   async function pitch() {
     if (locked || lock.current || !lineup.length || !message.trim()) return;
     lock.current = true;
+    setGraduated(false);
     setPitching(true);
     setError("");
     try {
@@ -226,6 +245,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
             <button type="button" onClick={() => setRename(null)}>Cancel</button>
           </form>}
         <button disabled={locked} onClick={() => { if (window.confirm(`Archive “${room.title}”?`)) void edit({ archived: true }); }}>Archive room</button>
+        <button type="button" data-testid="conf-graduate-btn" disabled={!canGraduate} onClick={graduate}>Graduate to RiffBot</button>
+        {graduated && canGraduate && <span role="status" data-testid="conf-graduate-status">Sent to RiffBot</span>}
       </div>
       {error && <p className="conf-warning" role="alert">{error}</p>}
       <div className="conf-layout">

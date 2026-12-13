@@ -2863,7 +2863,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         if (!body || typeof body !== "object" || Array.isArray(body)) return null;
         return { ...sanitizeBody(body), title: body.title };
       };
-      return handleConference(req, res, { owner, sendJson, readBody: readRoomBody, service: opts.conferenceRoom, capOpts: opts.councilCapOpts });
+      return handleConference(req, res, { owner, backend: opts.backend ?? sharedRunnerBackend(), rootDir, sendJson, readBody: readRoomBody, service: opts.conferenceRoom, capOpts: opts.councilCapOpts });
     }
     if (path === "/__vibesquad/providers" || path.startsWith("/__vibesquad/providers/")) return handleProvidersApi(req, res, { sendJson: (r, status, data) => sendFor(req, r, status, data, rootDir), readBody: readCleanBody });
     switch (path) {
