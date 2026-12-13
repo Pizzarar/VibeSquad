@@ -10,7 +10,7 @@ import test from "node:test";
 import { capFamilyOf, capProviderOnUpstreamExit } from "../server/backend/runner-backend.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, LLAMA_LOCAL_MODEL, LLAMA_MID_MODEL, QWEN_LOCAL_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
 import { isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
-import { crossLineProviderOf, poolOfRun } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, crossLineProviderOf, poolOfRun } from "../server/provider-registry.mjs";
 import { crossLineVerdict, reviewFamilyOf } from "../server/review-writer.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
 import { cappedFamilies, roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -19,7 +19,7 @@ const POOLS = [
   { family: "qwen", pool: "opencode-qwen", mid: QWEN_MID_MODEL, local: QWEN_LOCAL_MODEL, midLine: "plus" },
   { family: "llama", pool: "opencode-llama", mid: LLAMA_MID_MODEL, local: LLAMA_LOCAL_MODEL, midLine: "maverick" },
 ];
-const CHAIN_CAPS = ["antigravity-cli", "claude", "agy-claude", "opencode", "codex"];
+const CHAIN_CAPS = ["antigravity-cli", "claude", "agy-claude", "opencode", "codex", OPENCODE_GO_POOL];
 const exhausted = (id) => ({ id, status: "exhausted", usedPct: 100 });
 
 test("#1 spawnFamily / capFamilyOf: opencode + a Qwen / Llama id is its pool; DeepSeek, bare and agy-claude unchanged", () => {
