@@ -10,7 +10,7 @@ import { createServer } from "node:http";
 import { copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir } from "../scripts/ui-overlap/env.mjs";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
 
 const tempDirs = [];
 const mkTmp = (prefix) => {
@@ -211,7 +211,7 @@ before(async () => {
   exe = findBrowser();
   const why = browserSkipReason({ pw, exe });
   if (why) { unavailable = why; return; }
-  await ensureDist();
+  await withStepTimeout("ensureDist", () => ensureDist(), 330_000);
   mkdirSync(SHOTS_DIR, { recursive: true });
   resetFixture();
 
@@ -243,14 +243,16 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+  const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 });
+  launching.then((b) => { browser ??= b; }, () => {});
+  browser = await withStepTimeout("chromium.launch", () => launching, 47_000);
 });
 
 after(async () => {
   dec.setDecisionAssistantForTest();
   cleanupShotsDir(SHOTS_DIR);
-  await browser?.close();
-  await new Promise((r) => (server ? server.close(r) : r()));
+  // Bounded teardown: a pending Playwright await must never keep Chromium/server (and the suite slot) alive.
+  await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]);
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
 });
 
