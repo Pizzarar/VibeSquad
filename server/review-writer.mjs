@@ -624,23 +624,58 @@ function win32JudgeOutside(abs, cwd, p) {
  * rn-dd18749cdafb M1: a Git Bash / Cygwin / WSL drive path (/c/x, /cygdrive/c/x, /mnt/c/x, any case or separator) is
  * C:\x to the shell that wrote it, while path.win32.resolve reads it as <cwd drive>:\c\x.
  */
-const WIN32_POSIX_DRIVE_RE = /^[\\/](?:(?:cygdrive|mnt)[\\/])?([A-Za-z])(?:[\\/]|$)/i;
+const WIN32_POSIX_DRIVE_RE = /^\/(?:(cygdrive|mnt)\/)?([A-Za-z])(?:\/|$)/i;
+
+// idea-2455: POSIX normalization can discard a drive component or clamp ".." at root. Only trust the
+// normalized drive if the original walk never backed out of its prefix (/c or /mnt/c, /cygdrive/c).
+function win32ShellDrivePath(target) {
+  const slash = target.replace(/\\/g, "/");
+  if (/^\/\/(?!\/)/.test(slash)) return null; // exactly two leading separators: UNC
+  const normalized = path.posix.normalize(slash); // also collapses three or more leading separators
+  const drive = WIN32_POSIX_DRIVE_RE.exec(normalized);
+  if (!drive) return null;
+  const prefixDepth = drive[1] ? 2 : 1;
+  let depth = 0;
+  for (const part of slash.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (depth <= prefixDepth) return null;
+      depth--;
+    } else {
+      depth++;
+    }
+  }
+  return drive[2].toUpperCase() + ":/" + normalized.slice(drive[0].length);
+}
+
+// Without a cwd drive, a failed shell mapping is ambiguous. Reject climbs and multiple
+// leading separators before resolution can erase them, and check for drives hidden by ".".
+function win32PlainDriveless(value) {
+  if (/^[A-Za-z]:|^[\\/]{2}/.test(value)) return false;
+  const slash = value.replace(/\\/g, "/");
+  if (slash.split("/").includes("..")) return false;
+  return !WIN32_POSIX_DRIVE_RE.test(slash) && !WIN32_POSIX_DRIVE_RE.test(path.posix.normalize(slash));
+}
 
 /**
  * win32 rules. A target rooted without a drive (/x, \x) names a different place per writer (native tool: <cwd drive>:\x,
  * Git Bash: <Git root>\x, WSL: the distro's /x), so it is judged outside only when every reading is: a drive path
  * (/c/..., /cygdrive/c/..., /mnt/c/...) is judged as C:\... and as its native reading; any other rooted form fails closed.
- * When the cwd itself has no drive (rooted on the current drive) both share that root and are judged as-is.
+ * With no drive letter on the cwd, only two plain driveless paths can safely be compared on the current drive.
  */
 function win32PathOutsideCwd(t, c, p) {
+  const driveless = !/^[A-Za-z]:/.test(c);
+  if (driveless && (!win32PlainDriveless(c) || !win32PlainDriveless(t))) return false;
   const cwd = p.resolve(c);
-  if (/^[\\/](?![\\/])/.test(t) && /^[A-Za-z]:/.test(c)) {
-    const m = WIN32_POSIX_DRIVE_RE.exec(t);
-    if (!m) return false;
-    const mapped = `${m[1].toUpperCase()}:\\${t.slice(m[0].length)}`;
-    return win32JudgeOutside(p.resolve(cwd, mapped), cwd, p) && win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+  const abs = p.resolve(cwd, t);
+  if (driveless) {
+    // On Windows resolve may supply the process drive.
+    if (!win32PlainDriveless(win32ScratchForm(abs))) return false;
+  } else if (/^[\\/]/.test(t)) {
+    const mapped = win32ShellDrivePath(t);
+    if (!mapped || !win32JudgeOutside(p.resolve(cwd, mapped), cwd, p)) return false;
   }
-  return win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+  return win32JudgeOutside(abs, cwd, p);
 }
 
 /**

@@ -631,7 +631,7 @@ test("idea-2385: win32 paths are normalized before the scratch check; forms that
   for (const t of ["/c/Windows/x", "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-y/a.ts", "/cygdrive/d/x/a.ts", "/d/x/a.ts"]) {
     assert.equal(outside(t), true, t);
   }
-  // A cwd rooted without a drive shares the target's root: judged as-is (both are on the current drive).
+  // Two plain driveless paths share the current drive.
   assert.equal(outside("/home/u/.gemini/brain/x.gd", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), true);
   assert.equal(outside("/home/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), false);
   // POSIX rules unchanged on a POSIX host.
@@ -640,6 +640,73 @@ test("idea-2385: win32 paths are normalized before the scratch check; forms that
   assert.equal(pathOutsideCwd("/tmp/x/f.js", pc, path.posix), false);
   assert.equal(pathOutsideCwd("/home/u/.gemini/brain/x.gd", pc, path.posix), true);
   assert.equal(pathOutsideCwd("/home/u/.cachex/a", pc, path.posix), true);
+});
+
+for (const [cwd, target] of [
+  ["\\wt\\repo", "C:\\wt\\repo\\a.js"],
+  ["\\wt\\repo", "/c/wt/repo/a.js"],
+  ["\\wt\\repo", "/mnt/c/wt/repo/a.js"],
+  ["\\wt\\repo", "/cygdrive/c/wt/repo/a.js"],
+  ["/wt/repo", "/c/wt/repo/a.js"],
+  ["/wt/repo", "C:\\wt\\repo\\a.js"],
+  ["/c/wt/repo", "C:\\wt\\repo\\a.js"],
+  ["/c/wt/repo", "/mnt/c/wt/repo/a.js"],
+  ["/c/wt/repo", "/wt/repo/a.js"], // Only the cwd has a shell drive.
+  ["/./mnt//c/wt/repo", "/other/a.js"],
+  ["/wt/repo", "/./cygdrive//x/other/a.js"],
+  ["/wt/repo", "..\\other\\a.js"],
+  ["/wt/../repo", "/other/a.js"],
+  // H1: a climb can remove a shell drive or expose one after resolution.
+  ["\\wt\\repo", "/c/../c/wt/repo/a.js"],
+  ["/wt/repo", "/x/../c/wt/repo/a.js"],
+  ["/wt/repo", "/mnt/c/../c/wt/repo/a.js"],
+  ["/wt/repo", "/cygdrive/x/../c/wt/repo/a.js"],
+  ["/wt/repo", "/c/a/../../c/wt/repo/a.js"],
+  ["/x/../c/wt/repo", "/wt/repo/a.js"],
+  ["/c/../c/wt/repo", "\\wt\\repo\\a.js"],
+  ["/mnt/x/../c/wt/repo", "/wt/repo/a.js"],
+  ["/wt/repo", "../../c/wt/repo/a.js"],
+  ["/wt/repo", "../../../mnt/c/wt/repo/a.js"],
+  // M1: resolve can collapse incomplete UNC or device roots to one separator.
+  ["\\\\wt", "/other/a.js"],
+  ["//?/", "/other/a.js"],
+  ["/wt/repo", "\\\\other"],
+  ["/wt/repo", "///other/a.js"],
+]) {
+  test("idea-2455: win32 fails closed for driveless cwd " + cwd + " and target " + target, () => {
+    assert.equal(pathOutsideCwd(target, cwd, path.win32), false);
+  });
+}
+
+test("idea-2455: win32 checks normalized shell drives and fails closed on climbs out of a drive", () => {
+  const outside = (target) => pathOutsideCwd(target, "C:\\wt\\repo", path.win32);
+  const ambiguousOrInside = [
+    "/c/../c/wt/repo/a.js",
+    "/x/../c/wt/repo/a.js",
+    "///c/wt/repo/a.js",
+    "\\x\\..\\c\\wt\\repo\\a.js",
+    "\\\\/C\\Wt/rEpO\\a.js",
+    "/cygdrive/c/../c/wt/repo/a.js",
+    "/x/../mnt/c/./wt/repo",
+    "////MnT/C/./wT/REPO/a.js",
+    "/c/one/two/../../../c/wt/repo/a.js",
+    "/c/../../other/a.js", // past the POSIX root
+    "/c/../c/other/a.js", // same normalized drive, but crossed its root
+    "/mnt/c/../d/other/a.js",
+    "/d/./one/../../other/a.js",
+    "///x/../c/other/a.js",
+    "///home/u/a.js", // no shell drive
+  ];
+  assert.deepEqual(ambiguousOrInside.filter(outside), []);
+  for (const target of [
+    "/c/other/a.js",
+    "D:\\x",
+    "/mnt/c/./wt/repo-other",
+    "/c/one/two/../../other/a.js",
+    "///c/other/a.js",
+  ]) {
+    assert.equal(outside(target), true, target);
+  }
 });
 
 test("rn-8226a3cc77fe L1: `>&` is an fd dup only before a plain fd number (`>&1-2` writes a file named 1-2)", () => {
