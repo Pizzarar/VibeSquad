@@ -33,6 +33,7 @@ function deepFreeze(o) {
  * THE MODEL REGISTRY SCHEMA (docs/PLAN_MODEL_REGISTRY_1212.md; Usage (@usa) and the router read it). One row per model id,
  * inside PROVIDERS[provider].models (rows are extended in place, not a second table). Read through modelRows() /
  * modelRowOf(id) / modelRowByKey(key); validateModelRegistry() is the shape check.
+ *   workaround  optional { for: drift id or task, since: ISO timestamp }; expires for alerting after 48 hours.
  *   id         exact model id as spawned ("claude-opus-5-5", "opencode-go/deepseek-v4-pro"). Unique across providers.
  *   provider   (added by modelRows()) the runner provider id that runs it (a PROVIDERS key).
  *   family     review lineage (a MODEL_FAMILIES key): who trained it, not which CLI runs it.
@@ -804,13 +805,34 @@ export function modelRowByKey(key) {
 /** The model id behind a model-ids.mjs constant key. */
 export const modelIdByKey = (key) => routeId(modelRowByKey(key));
 
+const ISO_TIMESTAMP = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+function workaroundStart(marker) {
+  if (!marker || typeof marker !== "object" || Array.isArray(marker) ||
+      typeof marker.for !== "string" || !marker.for.trim() || typeof marker.since !== "string") return NaN;
+  const date = ISO_TIMESTAMP.exec(marker.since)?.[1];
+  if (!date) return NaN;
+  const day = new Date(date);
+  if (!Number.isFinite(+day) || day.toISOString().slice(0, 10) !== date) return NaN;
+  return Date.parse(marker.since);
+}
+
+export function isWorkaroundOverdue(row, now = Date.now()) {
+  return now - workaroundStart(row?.workaround) > 48 * 3600_000;
+}
+
+// The registry is also imported by the browser. Only the Node validator reads the source.
+function readModelIdsSource() {
+  if (typeof process === "undefined") return "";
+  return process.getBuiltinModule?.("node:fs")?.readFileSync(new URL("./model-ids.mjs", import.meta.url), "utf8") ?? "";
+}
+
 /**
  * Shape check of the model registry: [] when sound, else one message per problem. `priceFor` (runner/adapters/pricing.mjs) is
  * passed in (this module is a leaf and cannot import it). Rules: ids unique; status valid; every active/trial row has a pool
  * (a provider id or ROUTE_POOLS id), a family (MODEL_FAMILIES key) and a priceRef that priceFor resolves or "plan"; a trial
  * row has no bestRoles (never a ladder slot). Validate the actual ladder and chains independently. retireDate is YYYY-MM-DD or null; bestRoles entries are { role, stakes, thinking }.
  */
-export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = DEFAULT_TIER_LADDER, chains = ROLE_PROVIDER_CHAINS, tiers = TIER_PROVIDER_CHAINS } = {}) {
+export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = DEFAULT_TIER_LADDER, chains = ROLE_PROVIDER_CHAINS, tiers = TIER_PROVIDER_CHAINS, modelIdsSource = readModelIdsSource() } = {}) {
   const bad = [];
   const seen = new Set();
   for (const r of rows) {
@@ -825,6 +847,9 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
     if (r.retireDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(r.retireDate))) bad.push(`${at}: retireDate must be YYYY-MM-DD or null`);
     if (!Array.isArray(r.bestRoles) || r.bestRoles.some((b) => !b || typeof b.role !== "string" || typeof b.stakes !== "string" || !("thinking" in b))) bad.push(`${at}: bestRoles must be [{role, stakes, thinking}]`);
     if (!String(r.source ?? "").trim()) bad.push(`${at}: source note missing`);
+    if (Object.hasOwn(r, "workaround") && !Number.isFinite(workaroundStart(r.workaround))) {
+      bad.push(`${at}: workaround needs a non-empty for and a valid ISO since timestamp`);
+    }
     if (r.status === "watch") { // owner 12-12 2:48 PM ET: a model we track but don't subscribe to; never spawned, never routed
       if (!r.family) bad.push(`${at}: watch row needs a family`);
       if (r.bestRoles?.length) bad.push(`${at}: watch row has a ladder slot (bestRoles)`);
@@ -835,6 +860,18 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
       if (!r.pool || !(PROVIDERS[r.pool] || ROUTE_POOLS[r.pool])) bad.push(`${at}: pool ${JSON.stringify(r.pool)} is not a provider or route pool`);
       if (!r.family || !MODEL_FAMILIES[r.family]) bad.push(`${at}: family ${JSON.stringify(r.family)} is not a model family`);
       if (r.priceRef !== "plan" && !(typeof priceFor === "function" && priceFor(r.priceRef))) bad.push(`${at}: priceRef ${JSON.stringify(r.priceRef)} neither resolves via priceFor nor is "plan"`);
+    }
+  }
+  const lines = modelIdsSource.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const comment = /^\s*(?:export const \w+ = modelIdByKey\(["'][^"']+["']\);?\s*)?\/\/\s*workaround:\s*(.*)$/i.exec(line);
+    if (!comment) continue;
+    // Either name the key in the comment or place it immediately above the constant it describes.
+    const key = /^([A-Z][A-Z0-9_]*)\b/.exec(comment[1])?.[1]
+      ?? /^\s*export const (\w+) = modelIdByKey\(["']\1["']\)/.exec(line)?.[1]
+      ?? /^\s*export const (\w+) = modelIdByKey\(["']\1["']\)/.exec(lines[index + 1] ?? "")?.[1];
+    if (!key || !rows.some((row) => row.key === key && Number.isFinite(workaroundStart(row.workaround)))) {
+      bad.push(`model-ids.mjs:${index + 1}: workaround comment needs a matching registry marker`);
     }
   }
   const slots = new Map();
