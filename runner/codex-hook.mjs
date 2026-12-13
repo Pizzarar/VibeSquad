@@ -123,7 +123,10 @@ export async function probeCodexHookTrust(env, spawnCli, signal) {
     const probeEnv = { ...env, CODEX_HOME: home };
     delete probeEnv.APP_SERVER_LOGS;
     const child = spawnCli(['cli', 'app-server', '-c', 'features.hooks=true', '-c', `hooks=${toml(hooks)}`], home, probeEnv);
-    const closed = new Promise((resolve) => child.once('close', resolve));
+    const closed = new Promise((resolve) => {
+      child.once('close', resolve);
+      child.once('error', resolve);
+    });
     let timer;
     let abort;
     try {

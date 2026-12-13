@@ -14,7 +14,7 @@ import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, test } from "node:test";
-import { CODEX_GATE_MARK_ENV, CODEX_HOOK, CODEX_SHELL_TOOL, codexCommandText, codexGateEnv, codexHookCommand, codexHookDecision, codexHookGroup, codexHookHash, codexHookKey } from "../runner/codex-hook.mjs";
+import { CODEX_GATE_MARK_ENV, CODEX_HOOK, CODEX_SHELL_TOOL, codexCommandText, codexGateEnv, codexHookCommand, codexHookDecision, codexHookGroup, codexHookHash, codexHookKey, probeCodexHookTrust } from "../runner/codex-hook.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { agentEnv } from "../runner/runner.mjs";
 import { shellCommandRefusal } from "../runner/rule-gates.mjs";
@@ -339,6 +339,21 @@ test("adapter startup canary queries the installed hook and refuses to open a se
   }
 });
 
+test("isolated trust probe rejects and cleans up when spawn emits error without close", { timeout: 2_000 }, async () => {
+  const spawnError = new Error("spawn codex ENOENT");
+  spawnError.code = "ENOENT";
+  const spawnImpl = fakeSpawn();
+  let probeHome;
+  const spawnCli = (args, cwd, env) => {
+    probeHome = cwd;
+    const child = spawnImpl("codex", args, { cwd, env });
+    queueMicrotask(() => child.emit("error", spawnError));
+    return child;
+  };
+  await assert.rejects(probeCodexHookTrust(gatedEnv("worker"), spawnCli, new AbortController().signal), (error) => error === spawnError);
+  assert.equal(existsSync(probeHome), false);
+});
+
 test("live ACP bridge: trust canary passes and thread/start pins hooks in a trusted project with hooks=false", {
   skip: POSIX_ONLY || (!install && "ACP bridge is unavailable"),
   timeout: 15_000,
@@ -352,6 +367,7 @@ test("live ACP bridge: trust canary passes and thread/start pins hooks in a trus
   const a = createAcpAdapter({
     provider: "codex", mcp: false, args: [], resolved: { file: process.execPath, args: [install.bridge] },
   });
+  const { promise: exited, resolve: onExit } = Promise.withResolvers();
   const h = a.start({
     cwd: project, meta: { role: "worker" },
     env: {
@@ -362,7 +378,7 @@ test("live ACP bridge: trust canary passes and thread/start pins hooks in a trus
         model_providers: { offline_test: { name: "Offline test", base_url: "http://127.0.0.1:1", requires_openai_auth: false } },
       }),
     },
-    emit: (kind, event) => events.push([kind, event]), onExit: () => {},
+    emit: (kind, event) => events.push([kind, event]), onExit,
   });
   try {
     await h.ready;
@@ -372,5 +388,6 @@ test("live ACP bridge: trust canary passes and thread/start pins hooks in a trus
     assert.equal(existsSync(join(home, "config.toml")), false);
   } finally {
     h.kill();
+    await exited;
   }
 });
