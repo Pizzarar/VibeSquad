@@ -41,8 +41,10 @@ export function normalizeStakes(raw) {
 /** Opus and Fable may review only at Tier A stakes, regardless of the serving provider. */
 export function reviewModelRequiresTierA(model, stakes) {
   const s = normalizeStakes(stakes);
-  return s !== "tierA-security" && s !== "tierA-invariant"
-    && ["opus", "fable"].includes(modelLineOf("claude", model));
+  if (s === "tierA-security" || s === "tierA-invariant") return false;
+  const raw = String(model ?? "").trim();
+  const bare = raw.slice(raw.lastIndexOf("/") + 1);
+  return [raw, bare].some((id) => ["opus", "fable"].includes(modelLineOf("claude", id)));
 }
 
 /** Defaults with per-provider/per-stakes rungs from ~/.vibesquad/stakes-ladder.json merged on top. Bad file = defaults. */

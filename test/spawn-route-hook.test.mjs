@@ -1179,3 +1179,43 @@ test("legacy UX Opus profile lowers to Sonnet and retains the Tier A Opus route"
     h.stop();
   }
 }));
+
+test("OpenCode vendor-prefixed Opus and Fable review pins require Tier A", withEnv(async () => {
+  const h = harness({ cappedProviders: {} });
+  const refused = { code: "OPUS_REVIEW_TIERA_ONLY" };
+  try {
+    for (const model of ["anthropic/claude-opus-5-5", "claude/claude-opus-5-5", "anthropic/claude-fable-5-2"]) {
+      for (const stakes of ["normal", "mechanical"]) {
+        await assert.rejects(() => h.spawn({ provider: O, model }, { labels: LABELS("Review", { stakes }) }), refused);
+        await assert.rejects(() => h.spawn({ provider: O }, { labels: LABELS("Review", { stakes, ...OV(O, model) }) }), refused);
+      }
+      const out = await h.spawn({ provider: O, model }, {
+        labels: LABELS("Review", { stakes: "tierA-invariant", ...OV(O, model) }),
+      });
+      assert.deepEqual([out.config.provider, out.config.model], [O, model]);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+test("stored legacy UX Review on Antigravity uses the Antigravity Sonnet model below Tier A", withEnv(async () => {
+  const h = harness({ cappedProviders: {} });
+  try {
+    for (const stakes of ["normal", "mechanical"]) {
+      const out = await h.spawn({ provider: A, model: "claude-opus-5-5-high" }, {
+        labels: LABELS("UX Reviewer - Opus", { stakes, "vs.profile-derived": "model" }),
+      });
+      assert.deepEqual([out.config.provider, out.config.model], [A, "claude-sonnet-5-5-medium"]);
+    }
+  } finally {
+    h.stop();
+  }
+}, [...USER_PROFILES, {
+  name: "UX Reviewer - Opus",
+  role: "worker",
+  provider: A,
+  model: "claude-opus-5-5-high",
+  modeId: "accept-edits",
+  thinkingOptionId: "high",
+}]));

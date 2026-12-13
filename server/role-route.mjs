@@ -8,7 +8,7 @@
 import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "./model-ids.mjs";
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork } from "./provider-failover.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { ROUTE_POOLS, poolOfRun } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
@@ -324,7 +324,7 @@ export function isReviewRole(nameOrKey, opts) {
 /** Legacy review profiles keep their provider and mode when an Opus/Fable default is lowered to Sonnet. */
 export function legacyReviewMidRung(provider, model, stakes) {
   if (!reviewModelRequiresTierA(model, stakes)) return null;
-  const agy = provider === AGY_CLAUDE_FAMILY || poolOfRun(provider, model) === AGY_CLAUDE_FAMILY;
+  const agy = spawnFamily(provider, model) === AGY_CLAUDE_FAMILY;
   return DEFAULT_TIER_LADDER[agy ? AGY_CLAUDE_FAMILY : "claude"].mid;
 }
 
