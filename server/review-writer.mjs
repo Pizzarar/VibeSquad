@@ -1,6 +1,6 @@
 // idea-1517 (@per PLAN_PER_REVIEW_FAMILY_1206 V1): Review routing never fails over into the writer's provider family.
 // U4: the rule itself (who reviews whom, for every writer family) is server/review-rule.mjs reviewRuleFor; its rendered text
-// is what leads and workers read (review-rule.mjs renderReviewRule / reviewLineFor). A same-family review is void, so routing
+// is what leads and workers read (review-rule.mjs renderReviewRule). A same-family review is void, so routing
 // one is a wasted run: the Review chain drops the writer's family, and when every other family is capped the spawn refuses
 // with "review waits: <family> capped until <reset>". idea-1798/2217 + B3: any writer family with review lines is the
 // exception once every other review family is capped (cross-line, then a binding self-review; see crossLineVerdict).

@@ -1,6 +1,6 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "./review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewerDutyText } from "./review-rule.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -130,26 +130,26 @@ const CAUSE_GATE_NOTE =
 const VERDICT_LINE_NOTE =
   "Final verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`).";
 
-// Bodies with review routing use the family and provider of the shipped profile.
+// Reviewer bodies use the family and provider of the shipped profile.
 const NOTE_BODIES = {
-  "Spec - Opus": ({ family }) => [
+  "Spec - Opus": [
     'Writes specs for new systems and final revisions after review: behavior, invariants, edge cases. Writes draft spec files in its own folder only; the lead files them. Never edits source. Every open design question goes in an "Owner decisions" section with options and a recommendation; never decide one yourself.',
-    reviewLineFor(family) + " Small first drafts may come from a Planner on another family; Review routes those by their writer the same way.",
+    renderReviewRule() + " Small first drafts may come from a Planner on another family; Review routes those by their writer the same way.",
   ].join("\n"),
   "Planner - Sonnet":
     "Turns one block into a work order that an Implement worker can execute exactly. Read the spec and the code, quote the current line for every step (file:line), list the files exhaustively, and give exact verification commands with expected results. Write only the work-order file at the path the lead gives. Never edit source or decide design: if the order needs a design call, stop and report it. Keep it under ~150 lines. Skip blocks of one file or less (those go straight to Implement at stakes=mechanical). If the repo has a work-order template, use it.",
-  "Implement - Sonnet": ({ family }) => [
+  "Implement - Sonnet": [
     "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.",
-    reviewLineFor(family),
+    renderReviewRule(),
   ].join("\n"),
-  "Implement - Opus": ({ family }) => [
+  "Implement - Opus": [
     "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.",
-    reviewLineFor(family),
+    renderReviewRule(),
   ].join("\n"),
-  "Work Order - DSP": ({ family }) => [
+  "Work Order - DSP": [
     "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.",
     "Report: raw terminal output, `git diff --stat`, test pass/fail counts and commit hashes.",
-    reviewLineFor(family),
+    renderReviewRule(),
   ].join("\n"),
   "Mechanical - DSF": [
     `Low-judgment DeepSeek worker, only when DeepSeek is asked for by name (mechanical work goes to Implement at stakes=mechanical: ${MECHANICAL_MODEL_ORDER}): renames, tests against an existing spec, data or config edits, behavior-neutral refactors, follow-up cleanups, one-file blocks, and scripted measurement runs under a read-only brief. Never touch Tier A areas; stop and report on any design decision.`,

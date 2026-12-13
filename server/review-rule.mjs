@@ -1,7 +1,6 @@
 // U4 (@mod PLAN_AGNOSTIC_FIX_1212): the family-cross review rule, ONE rule for every writer family, read from the registry.
 // Browser-safe (imports provider-registry.mjs only): the review gate (spawn-route.mjs roleSpawnProfile, review-writer.mjs
-// crossLineBlocker) and the injected rule text (server/profiles.mjs, src/profiles.ts, coordinator-profiles.mjs) both read it,
-// so the text a lead is told and the route the server takes cannot drift apart.
+// crossLineBlocker) reads the registry at runtime. Baked profile notes describe the routing rules and point to the live chain.
 //
 // The rule (MODEL_FAMILIES = review families; ROLE_PROVIDER_CHAINS.review = the Review chain, route families in hop order):
 //   1. Reviewers = the Review chain minus every route of every writer family, in chain order (the first uncapped one runs it).
@@ -119,117 +118,38 @@ export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, routeOf = (r) => 
 }
 
 // ------------------------------------------------------------------------------------------------ rendered rule text
-// Every rule text below is derived from reviewRuleFor and the registry; nothing names a family by hand.
+// Baked notes describe the rule without pulling in the current chain, caps or model status.
+const REVIEW_ORDER_TEXT =
+  "Review goes to the first enabled family in the review chain that isn't the writer's lineage (live order: `vs profiles`).";
 
-const label = (f) => familyLabel(f);
-const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
 /** "A", "A and B", "A, B and C". */
 export function andList(items) {
   const a = [...items];
   return a.length <= 1 ? a.join("") : `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}`;
 }
-const thenList = (fams) => fams.map(label).join(", then ");
 
-/** Writer families grouped by identical reviewer order, registry order: [{ writers, reviewers }]. */
-export function reviewTable() {
-  const groups = [];
-  for (const f of REVIEW_FAMILY_IDS) {
-    const { reviewers } = reviewRuleFor([f]);
-    const key = reviewers.join(">");
-    const g = groups.find((x) => x.key === key);
-    if (g) g.writers.push(f);
-    else groups.push({ key, writers: [f], reviewers });
-  }
-  return groups.map(({ writers, reviewers }) => ({ writers, reviewers }));
-}
-
-const tableText = () =>
-  reviewTable()
-    .map(({ writers, reviewers }) => `${andList(writers.map(label))} work → ${reviewers.length ? thenList(reviewers) : "waits (no other family)"}`)
-    .join("; ");
-
-// r2 (rn-919b2d98d937 M1): the same-family fallback is conditional on an eligible line (crossLineVerdict + the route's rungs).
-const SELF_TAIL =
-  "a review line no writer used that has a ladder rung (mode=cross), else, once no review line is free (every one wrote, or the writer lines are unknown), the same line as a binding self-review (logged mode=self, queues a cross-family spot-check after merge; Tier A never lands on the family's weakest line)";
-
-/** "Gemini work whose only free review line is Flash; Qwen work whose only free review line is Local" (families with a rung). */
-const strandedText = () =>
-  REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && hasOwnRung(f) && unrunnableReviewLines(f).length)
-    .map((f) => `${label(f)} work whose only free review line${unrunnableReviewLines(f).length > 1 ? "s are" : " is"} ${andList(unrunnableReviewLines(f).map(cap))}`)
-    .join("; ");
-
-/** The lead pack's Review rule (server/profiles.mjs and src/profiles.ts LEAD_NOTE_BODY). */
+/** The shared review rule for lead and writer profiles. */
 export function renderReviewRule() {
-  const noSelf = REVIEW_FAMILY_IDS.filter((f) => !selfReviewCapable(f));
-  const pinOnly = REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && !hasOwnRung(f));
-  return (
-    `Review: spawn Review by role name; the server routes it to a different model family than the writer, along the Review chain (${thenList(REVIEW_CHAIN.map(familyOfRoute))}) minus every writer family: ${tableText()}. ` +
-    `When every family left is capped, it runs on the writer's own family only if one of its model lines is eligible: ${SELF_TAIL}. ` +
-    `With no eligible line the review waits for a reset${strandedText() ? ` (${strandedText()}: no rung runs it)` : ""}; ` +
-    `${pinOnly.length ? `${andList(pinOnly.map(label))} work (no own ladder rung) runs on its own family only when the Review spawn pins one of its models, else it waits; ` : ""}` +
-    `${noSelf.length ? `${andList(noSelf.map(label))} and ` : ""}a family with no model lines (a custom provider) always waits. ` +
-    "A provider/model pin into the writer's family is refused while another family is up, and a writer the server cannot resolve to a known family never gets a same-family review."
-  );
+  return [
+    "Spawn Review by role name.",
+    REVIEW_ORDER_TEXT,
+    "The server skips capped routes. Once all other families are capped or disabled, review runs on the writer's own family only if one of its model lines is eligible.",
+    "It uses a review line no writer used that has a ladder rung (mode=cross). Once no review line is free (every one wrote, or the writer lines are unknown), the same line may give a binding self-review (logged mode=self, queues a cross-family spot-check after merge). Tier A never lands on the family's weakest line.",
+    "With no eligible line the review waits for a reset. A free review line without a ladder rung requires a model pin. A family with review lines but no own ladder rung can review its own work only through an eligible model pin. A family with no review lines always waits for cross-family capacity.",
+    "A provider/model pin into the writer's family is refused while another eligible family is up, and a writer the server cannot resolve to a known family never gets a same-family review.",
+  ].join(" ");
 }
 
-/** One writer family's Review line (worker profiles of that family: "Implement - Sonnet", "Work Order - DSP", ...). */
-export function reviewLineFor(family) {
-  const fam = canonicalFamily(family);
-  const L = label(fam);
-  const { reviewers } = reviewRuleFor([fam]);
-  const head = `Review: ${L} work → Review on ${reviewers.length ? thenList(reviewers) : "no other family"}.`;
-  if (!selfReviewCapable(fam)) return `${head} If ${reviewers.length > 1 ? "all are" : "it is"} capped, the review waits for a reset.`;
-  const { reviewLines, weakest } = familyLines(fam);
-  const others = reviewers.map(label);
-  const when = others.length === 1 ? `${others[0]} is` : others.length === 2 ? `both are` : "all are";
-  const own = hasOwnRung(fam);
-  // r2 M1: unpinned, only lines with a rung run; a pin may name any review line.
-  const lines = own ? runnableReviewLines(fam) : reviewLines;
-  const stranded = own ? unrunnableReviewLines(fam) : [];
-  const how = own
-    ? `the server runs it on ${L} only if a ${L} line is eligible`
-    : `the review waits for a reset unless the Review spawn pins a ${L} model (provider=${crossLineProviderOf(fam)}); then it runs on that line if it is eligible`;
-  const tierA = lines.includes(weakest) ? `; Tier A never lands on ${cap(weakest)}` : "";
-  return (
-    `${head} When ${when} capped, ${how}: a ${L} line no writer used (${lines.map(cap).join(", ")}${tierA}), ` +
-    "else, once no review line is free (every one wrote, or the writer lines are unknown), the same line as a binding self-review " +
-    "(logged mode=self, queues a cross-family spot-check after merge). " +
-    `No eligible line = the review waits for a reset${stranded.length ? ` (also when the only free line is ${andList(stranded.map(cap))}: no rung runs it)` : ""}.`
-  );
-}
-
-/** What a reviewer of `family` reviews (the "Review - <model>" worker briefs). */
+/** What a reviewer of this family reviews. */
 export function reviewerDutyText(family) {
-  const fam = canonicalFamily(family);
-  const L = label(fam);
-  const first = [];
-  const later = new Map(); // "after X and Y" -> writer families
-  for (const w of REVIEW_FAMILY_IDS) {
-    const { reviewers } = reviewRuleFor([w]);
-    const i = reviewers.indexOf(fam);
-    if (i < 0) continue;
-    if (i === 0) first.push(w);
-    else {
-      const key = andList(reviewers.slice(0, i).map(label));
-      later.set(key, [...(later.get(key) ?? []), w]);
-    }
-  }
-  const out = [];
-  if (first.length) out.push(`First pick for ${andList(first.map(label))} work.`);
-  const after = [...later].map(([who, ws]) => `${andList(ws.map(label))} work when ${who} ${who.includes(" and ") ? "are" : "is"} capped`);
-  if (after.length) out.push(`Reviews ${after.join("; ")}.`);
-  if (!out.length) out.push("Not on the Review chain: reviews no other family's work.");
-  const capped = crossCapFamilies(fam).map(familyOfRoute).filter(Boolean).map(label);
-  const all = capped.length === 1 ? "capped" : capped.length === 2 ? "both capped" : "all capped";
-  out.push(`Never reviews ${L}-written work unless the server ran this Review as a ${L} cross-line or self-review (${andList(capped)} ${all}).`);
-  return out.join(" ");
+  const name = familyLabel(canonicalFamily(family));
+  return `${REVIEW_ORDER_TEXT} Review ${name}-written work only when the server assigns a same-family cross-line or self-review after all other eligible routes are capped or disabled.`;
 }
 
-/** The coordinator note's planning-docs reviewer ("Your planning docs are Gemini-written, so Review with provider=claude ..."). */
+/** How review of a coordinator's planning docs identifies the writer. */
 export function planningDocsReviewText(family) {
   const fam = canonicalFamily(family);
-  const route = reviewRuleFor([fam]).order[0];
-  return route ? `Your planning docs are ${label(fam)}-written, so Review with provider=${route} reviews them.` : "";
+  return fam ? `Your planning docs are ${familyLabel(fam)}-written. Spawn Review by role name for those docs.` : "";
 }
 
 function cheapModelOrder(role, chain) {

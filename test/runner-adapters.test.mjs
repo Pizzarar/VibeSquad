@@ -456,6 +456,30 @@ test('opencode: PromptResponse.usage -> usage + cumulative turn_done.costUsd (pr
   assert.equal(done[0].costEstimated, true);
 });
 
+test('Go reference prices are available for comparison and omitted from estimated turn cost', async () => {
+  const references = [
+    ['deepseek-v4.1-flash', 0.15, 0.60, 0.003],
+    ['kimi-k3.1-pro', 2, 10, 0.20],
+    ['glm-5.3', 1.40, 4.40, 0.26],
+    ['glm-5.3-flash', 0.15, 0.50, 0.03],
+    ['minimax-m3', 0.30, 1.20, 0.06],
+  ];
+  for (const [id, input, output, cachedRead] of references) {
+    assert.deepEqual(priceFor(`opencode-go/${id}`), { input, output, cachedRead });
+  }
+
+  const { runner, id } = usageHarness('opencode', 'opencode-go/deepseek-v4.1-flash', [
+    (child, message) => child.push({
+      jsonrpc: '2.0', id: message.id,
+      result: { stopReason: 'end_turn', usage: { inputTokens: 1000000, outputTokens: 100000 } },
+    }),
+  ]);
+  await tick(); await tick(); await tick();
+  const timeline = runner.timeline(id);
+  assert.ok(timeline.some((event) => event.type === 'usage' && event.inputTokens === 1000000));
+  assert.equal('costUsd' in timeline.find((event) => event.type === 'turn_done'), false);
+});
+
 test('antigravity-cli: no usage in response -> estimate from context deltas, marked estimated; reported cost wins', async () => {
   const { runner, id } = usageHarness('antigravity-cli', 'gemini-4-argon-medium', [
     (c, m) => { upd(c, { sessionUpdate: 'usage_update', used: 5000, size: 1000000 }); c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); },

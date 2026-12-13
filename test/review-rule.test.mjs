@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { MODEL_FAMILIES, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
-import { familyOfRoute, hasOwnRung, planningDocsReviewText, renderReviewRule, reviewLineFor, reviewRuleFor, reviewerDutyText, runnableReviewLines, selfReviewCapable, unrunnableReviewLines, writerTokensOf } from "../server/review-rule.mjs";
+import { familyOfRoute, hasOwnRung, planningDocsReviewText, renderReviewRule, reviewRuleFor, reviewerDutyText, runnableReviewLines, selfReviewCapable, unrunnableReviewLines, writerTokensOf } from "../server/review-rule.mjs";
 import { formatReviewWaits, invalidWriterTokens, invalidWriterTokensOf, parseWriterFamilies, reviewFamilyOf } from "../server/review-writer.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES, LEAD_NOTE_BODY } from "../server/profiles.mjs";
@@ -126,7 +126,7 @@ test('"antigravity-cli" (and other route/provider spellings) count as their fami
   assert.equal(landedFamily(c), "gemini");
 });
 
-test("rule text is rendered from the registry: no hand-written family names in review-rule.mjs, profiles use the renderers", () => {
+test("baked notes describe the review rule and point to the live order", () => {
   // Strip comments; no family id/label or provider id may appear in the module's code.
   const src = readFileSync(new URL("../server/review-rule.mjs", import.meta.url), "utf8")
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -136,21 +136,28 @@ test("rule text is rendered from the registry: no hand-written family names in r
     if (!n) continue;
     assert.ok(!new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&")}\\b`, "i").test(src), `review-rule.mjs code names "${n}" by hand`);
   }
-  // Every review family shows up in the rendered lead rule, and the profile notes carry the rendered text verbatim.
+  const order = "Review goes to the first enabled family in the review chain that isn't the writer's lineage (live order: `vs profiles`).";
   const rule = renderReviewRule();
-  for (const f of REVIEW_FAMILY_IDS) assert.ok(rule.includes(MODEL_FAMILIES[f].label), `${f} missing from the lead rule`);
+  assert.ok(rule.includes(order));
+  for (const f of REVIEW_FAMILY_IDS) assert.ok(!rule.includes(MODEL_FAMILIES[f].label), f);
   assert.ok(LEAD_NOTE_BODY.includes(rule));
   const notes = (name) => DEFAULT_PACK_PROFILES.find((p) => p.name === name).notes;
-  for (const name of ["Spec - Opus", "Implement - Sonnet", "Implement - Opus"]) assert.ok(notes(name).includes(reviewLineFor("claude")), name);
-  assert.ok(notes("Work Order - DSP").includes(reviewLineFor("deepseek")));
+  for (const name of ["Spec - Opus", "Implement - Sonnet", "Implement - Opus", "Work Order - DSP"]) {
+    assert.ok(notes(name).includes(rule), name);
+  }
+  for (const f of CHAIN_FAMS) {
+    const duty = reviewerDutyText(f);
+    assert.ok(duty.startsWith(order), f);
+    assert.ok(duty.includes("after all other eligible routes are capped or disabled"), f);
+    for (const other of REVIEW_FAMILY_IDS.filter((family) => family !== f)) {
+      assert.ok(!duty.includes(MODEL_FAMILIES[other].label), f + " names " + other);
+    }
+  }
   assert.ok(notes("Review - Sonnet").includes(reviewerDutyText("claude")));
   assert.ok(notes("Review - Gemini").includes(reviewerDutyText("gemini")));
   assert.ok(notes("Lead - Gemini").includes(planningDocsReviewText("gemini")));
-  // The old hand-written provider-name rule is gone from the shipped notes.
-  for (const p of DEFAULT_PACK_PROFILES) assert.ok(!/unless opencode is capped too|while Gemini and opencode are both capped/.test(p.notes), p.name);
-  // Text agrees with the route: a family without an own rung is told it waits unless pinned.
-  assert.match(reviewLineFor("deepseek"), /waits for a reset unless the Review spawn pins/);
-  assert.doesNotMatch(reviewLineFor("claude"), /unless the Review spawn pins/);
+  assert.match(rule, /no own ladder rung can review its own work only through an eligible model pin/);
+  assert.match(rule, /pin into the writer's family is refused while another eligible family is up/);
 });
 
 // r2 (rn-919b2d98d937 H1): a scalar "", whitespace or null writer used to read as "no writer", so a pinned Gemini review of a
@@ -206,19 +213,12 @@ test("Hydrogen restores a separate cheap Gemini line for a Neon writer", () => {
   const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", "codex"]) });
   assert.equal(r.profile.model, "gemini-4-hydrogen-low");
   assert.equal(r.route.crossLine.mode, "cross");
-  // Every family's worker line and the lead rule: conditional on an eligible line, and the wait is described.
-  for (const f of REVIEW_FAMILY_IDS.filter(selfReviewCapable)) {
-    const line = reviewLineFor(f);
-    assert.doesNotMatch(line, /instead of waiting/, f);
-    assert.match(line, /only if a .* line is eligible|unless the Review spawn pins/, f);
-    assert.match(line, /No eligible line = the review waits for a reset/, f);
-    for (const l of unrunnableReviewLines(f)) if (hasOwnRung(f)) assert.match(line, new RegExp(`only free line is .*${l}`, "i"), `${f} ${l}`);
-  }
-  assert.match(reviewLineFor("gemini"), /a Gemini line no writer used \(Neon, Flash;/);
   const rule = renderReviewRule();
-  assert.doesNotMatch(rule, /instead of waiting/);
   assert.match(rule, /only if one of its model lines is eligible/);
   assert.match(rule, /With no eligible line the review waits for a reset/);
+  assert.match(rule, /A free review line without a ladder rung requires a model pin/);
+  assert.match(rule, /logged mode=self, queues a cross-family spot-check after merge/);
+  assert.match(rule, /Tier A never lands on the family's weakest line/);
   // A Flash-written scope (neon free, has a rung) does run on Gemini: the text's cross case.
   const flash = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: oneLine("gemini") }, caps: capsOf(["claude", "codex"]) });
   assert.equal(flash.reviewWaits, undefined);

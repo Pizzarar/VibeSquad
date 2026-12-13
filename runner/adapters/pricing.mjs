@@ -6,6 +6,12 @@
 import { localRouteOf } from '../../server/provider-registry.mjs';
 
 export const MODEL_PRICES = {
+  // MODEL_RESEARCH_1213B §4: list price equivalents for Go, whose registry rows use the flat plan.
+  'deepseek-v4.1-flash': { input: 0.15, output: 0.60, cachedRead: 0.003 },
+  'kimi-k3.1-pro': { input: 2, output: 10, cachedRead: 0.20 },
+  'glm-5.3': { input: 1.40, output: 4.40, cachedRead: 0.26 },
+  'glm-5.3-flash': { input: 0.15, output: 0.50, cachedRead: 0.03 },
+  'minimax-m3': { input: 0.30, output: 1.20, cachedRead: 0.06 },
   'deepseek-v4-pro': { input: 0.55, output: 2.2, cachedRead: 0.055 },
   'deepseek-v4-flash': { input: 0.14, output: 0.28, cachedRead: 0.014 },
   'deepseek-flash': { input: 0.14, output: 0.28, cachedRead: 0.014 },

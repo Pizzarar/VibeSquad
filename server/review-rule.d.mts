@@ -15,9 +15,7 @@ export type ReviewRule = {
 export function writerTokensOf(writers: unknown): unknown[];
 export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; routeOf?: (route: string) => string }): ReviewRule;
 export function andList(items: readonly string[]): string;
-export function reviewTable(): { writers: string[]; reviewers: string[] }[];
 export function renderReviewRule(): string;
-export function reviewLineFor(family: string): string;
 export function reviewerDutyText(family: string): string;
 export function planningDocsReviewText(family: string): string;
 export const MECHANICAL_MODEL_ORDER: string;

@@ -36,7 +36,7 @@ const fixture = registerHooks({
     return { ...result, source };
   },
 });
-const { PROVIDER_IDS, DEFAULT_TIER_LADDER } = await import("../server/provider-registry.mjs");
+const { PROVIDER_IDS, DEFAULT_TIER_LADDER, modelRows, validateModelRegistry } = await import("../server/provider-registry.mjs");
 fixture.deregister();
 const { legacyRouteMeta, roleSpawnProfile, roleSpawnConfig, runnerProviderOf } = await import("../server/spawn-route.mjs");
 const { ROLE_TABLE, LEGACY_ROUTES, routeProviderFamily } = await import("../server/role-route.mjs");
@@ -407,4 +407,39 @@ test("routing literals outside the registry and adapters stay within the P3 allo
   assert.deepEqual(profileLabels, Object.fromEntries(
     Object.entries(allowedProfiles).map(([file, { counts }]) => [file, counts]),
   ));
+});
+
+test("replacement targets must exist, be usable, and belong to an enabled provider", () => {
+  const row = modelRows().find(({ id }) => id === "gpt-6-luna");
+  const target = modelRows().find(({ id }) => id === "claude-fable-5-2");
+  const options = { priceFor: () => true, ladder: {}, chains: {}, tiers: {}, modelIdsSource: "" };
+  const validate = (replacedBy, replacement, disabledProviders) => validateModelRegistry({
+    ...options, rows: [{ ...row, replacedBy }, replacement], disabledProviders,
+  });
+  assert.equal(row.status, "off");
+  assert.equal(row.replacedBy, undefined);
+  assert.deepEqual(validate(target.id, target, []), []);
+  assert.deepEqual(validate(target.id, { ...target, status: "active" }, []), []);
+  assert.match(validate("missing", target, []).join(), /target missing does not exist/);
+  for (const status of ["off", "watch"]) {
+    assert.match(validate(target.id, { ...target, status }, []).join(), /must be active or trial/);
+  }
+  assert.match(validate(target.id, target, ["claude"]).join(), /belongs to disabled provider claude/);
+  assert.deepEqual(validateModelRegistry({ priceFor: () => true, disabledProviders: ["claude"] }), []);
+});
+
+test("replacement validation reads the configured disabled providers by default", (t) => {
+  const path = join(dir, "disabled-providers.json");
+  writeFileSync(path, JSON.stringify({ providers: { disabled: ["claude"] } }));
+  const previous = process.env.VIBESQUAD_PROFILES_PATH;
+  process.env.VIBESQUAD_PROFILES_PATH = path;
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
+    else process.env.VIBESQUAD_PROFILES_PATH = previous;
+  });
+  const rows = modelRows().map((row) => row.id === "gpt-6-luna"
+    ? { ...row, replacedBy: "claude-fable-5-2" }
+    : row);
+  assert.match(validateModelRegistry({ priceFor: () => true, rows }).join(), /belongs to disabled provider claude/);
+  assert.deepEqual(validateModelRegistry({ priceFor: () => true, rows, disabledProviders: [] }), []);
 });

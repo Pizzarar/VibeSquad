@@ -10,6 +10,8 @@ import {
   capAliasRoute,
   providerModelRows,
 } from "../server/providers-catalog.mjs";
+import { modelRows, validateModelRegistry } from "../server/provider-registry.mjs";
+import { priceFor } from "../runner/adapters/pricing.mjs";
 import { REVIEW_FAMILIES, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { capKin, normalizeProviderFamily, pickRoleProfile } from "../server/provider-failover.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -69,7 +71,7 @@ test("a GPT-written branch has writer family codex (census 2b)", () => {
 });
 
 test("registry tables feed the catalog, chains and cap kin unchanged", () => {
-  assert.deepEqual(REVIEW_FAMILIES, ["claude", "gemini", "deepseek", "codex", "qwen", "llama"]);
+  assert.deepEqual(REVIEW_FAMILIES, Object.keys(MODEL_FAMILIES));
   assert.deepEqual(PROBE_COMMANDS, { claude: "claude", codex: "codex-acp", "antigravity-cli": "agy", opencode: "opencode" });
   assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", "codex"]);
   assert.deepEqual(capKin("opencode"), ["opencode", "deepseek"]);
@@ -112,4 +114,23 @@ test("Claude coordinator profiles and allowlist are shared across the default pa
       assert.deepEqual([route.provider, route.model, route.tier], [profile.provider, profile.model, opus ? "top" : "mid"]);
     }
   }
+});
+
+test("Go privacy flags force off status regardless of model name", () => {
+  const options = { priceFor, ladder: {}, chains: {}, tiers: {}, modelIdsSource: "" };
+  const row = modelRows().find(({ id }) => id === "opencode-go/glm-5.3");
+  for (const flags of [{ training: true }, { zdr: false }]) {
+    for (const status of ["active", "trial", "watch"]) {
+      assert.match(validateModelRegistry({ ...options, rows: [{ ...row, ...flags, status }] }).join(), /training or non-ZDR rows must be off/);
+    }
+    assert.deepEqual(validateModelRegistry({ ...options, rows: [{ ...row, ...flags, status: "off" }] }), []);
+  }
+  assert.match(validateModelRegistry({ ...options, rows: [{ ...row, zdr: "false" }] }).join(), /zdr must be boolean/);
+
+  const blocked = modelRows().filter(({ id, training, zdr }) => id.startsWith("opencode-go/") && (training === true || zdr === false));
+  assert.deepEqual(blocked.map(({ id }) => id).sort(), [
+    "opencode-go/beam-contributor", "opencode-go/grok-4.7", "opencode-go/iceman-contributor-free",
+    "opencode-go/muse-spark-1.2-contributor", "opencode-go/muse-spark-1.3-contributor",
+  ]);
+  assert.ok(blocked.every(({ status }) => status === "off"));
 });
