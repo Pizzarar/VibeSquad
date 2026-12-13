@@ -1,5 +1,7 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, COORDINATOR_PROVIDERS, type CoordinatorProvider } from "../server/coordinator-profiles.mjs";
-import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_TIER_LADDER, modelIdByKey, PROVIDERS, ROLE_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
@@ -245,13 +247,13 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "fileText",
     color: "indigo",
-    provider: "claude",
-    model: "claude-opus-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_OPUS_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
       'Writes specs for new systems and final revisions after review: behavior, invariants, edge cases. Writes draft spec files in its own folder only; the lead files them. Never edits source. Every open design question goes in an "Owner decisions" section with options and a recommendation; never decide one yourself.\n' +
-        reviewLineFor("claude") +
+        reviewLineFor(PROVIDERS.claude.family) +
         " Small first drafts may come from a Planner on another family; Review routes those by their writer the same way.",
     ),
     brief: defaultBriefFor("Spec - Opus", "worker"),
@@ -262,8 +264,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "compass",
     color: "emerald",
-    provider: "claude",
-    model: "claude-sonnet-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_SONNET_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
@@ -277,12 +279,12 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "terminal",
     color: "orange",
-    provider: "claude",
-    model: "claude-sonnet-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_SONNET_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + reviewLineFor("claude"),
+      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + reviewLineFor(PROVIDERS.claude.family),
     ),
     brief: defaultBriefFor("Implement - Sonnet", "worker"),
   },
@@ -292,12 +294,12 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "terminal",
     color: "orange",
-    provider: "claude",
-    model: "claude-opus-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_OPUS_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + reviewLineFor("claude"),
+      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + reviewLineFor(PROVIDERS.claude.family),
     ),
     brief: defaultBriefFor("Implement - Opus", "worker"),
   },
@@ -307,13 +309,13 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "terminal",
     color: "blue",
-    provider: "opencode",
-    model: "deepseek/deepseek-v4-pro",
+    provider: PROVIDERS.opencode.id,
+    model: DEEPSEEK_TOP_MODEL,
     modeId: "build",
     thinkingOptionId: "high",
     featureValues: { auto_accept: true },
     notes: note(
-      "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.\nReport: raw terminal output, `git diff --stat`, test pass/fail counts and commit hashes.\n" + reviewLineFor("deepseek"),
+      "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.\nReport: raw terminal output, `git diff --stat`, test pass/fail counts and commit hashes.\n" + reviewLineFor(PROVIDERS.opencode.family),
     ),
     brief: defaultBriefFor("Work Order - DSP", "worker"),
   },
@@ -323,8 +325,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "wrench",
     color: "blue",
-    provider: "opencode",
-    model: "deepseek/deepseek-flash",
+    provider: PROVIDERS.opencode.id,
+    model: DEEPSEEK_CHEAP_MODEL,
     modeId: "build",
     thinkingOptionId: "default",
     featureValues: { auto_accept: true },
@@ -339,8 +341,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "fileText",
     color: "blue",
-    provider: "opencode",
-    model: "deepseek/deepseek-flash",
+    provider: PROVIDERS.opencode.id,
+    model: DEEPSEEK_CHEAP_MODEL,
     modeId: "plan",
     thinkingOptionId: "default",
     featureValues: { auto_accept: true },
@@ -355,12 +357,12 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "search",
     color: "orange",
-    provider: "claude",
-    model: "claude-sonnet-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_SONNET_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Claude-family reviewer (Review with provider=claude). " + reviewerDutyText("claude") + "\nRead-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\nFinal verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`).\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
+      `Claude-family reviewer (Review with provider=${PROVIDERS.claude.id}). ` + reviewerDutyText(PROVIDERS.claude.family) + "\nRead-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\nFinal verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`).\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
     ),
     brief: REVIEW_BRIEF,
   },
@@ -370,13 +372,13 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "search",
     color: "emerald",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_TOP_MODEL,
     modeId: "default",
     thinkingOptionId: "medium",
     featureValues: { approvalPolicy: "skip" },
     notes: note(
-      reviewerDutyText("gemini") + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. Context budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn. Final verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`). Cause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
+      reviewerDutyText(PROVIDERS[ANTIGRAVITY_PROVIDER_ID].family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. Context budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn. Final verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`). Cause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
     ),
     brief: REVIEW_BRIEF,
   },
@@ -384,8 +386,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     id: "agent_profile_mvwio5b4_e8sm15468n",
     name: "Check - Haiku",
     role: "worker",
-    provider: "claude",
-    model: "claude-haiku-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_HAIKU_MODEL"),
     modeId: "auto",
     thinkingOptionId: "low",
     notes: note(
@@ -399,7 +401,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "search",
     color: "emerald",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_CHEAP_MODEL,
     modeId: "default",
     thinkingOptionId: "low",
@@ -415,7 +417,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "search",
     color: "emerald",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_CHEAP_MODEL,
     modeId: "plan",
     thinkingOptionId: "low",
@@ -431,7 +433,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "palette",
     color: "emerald",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_TOP_MODEL,
     modeId: "accept-edits",
     thinkingOptionId: "medium",
@@ -443,8 +445,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     id: "agent_profile_mvwjrb2k_enr1rgj8hg5",
     name: "Art Painter - Opus",
     role: "worker",
-    provider: "claude",
-    model: "claude-opus-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_OPUS_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(ART_PAINTER_NOTE_BODY),
@@ -456,8 +458,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "brain",
     color: "sky",
-    provider: "opencode",
-    model: "deepseek/deepseek-v4-pro",
+    provider: PROVIDERS.opencode.id,
+    model: DEEPSEEK_TOP_MODEL,
     modeId: "build",
     thinkingOptionId: "high",
     notes: note(
@@ -471,8 +473,8 @@ export const DEFAULT_PROFILES: Profile[] = [
     role: "worker",
     icon: "search",
     color: "emerald",
-    provider: "claude",
-    model: "claude-opus-5-5",
+    provider: PROVIDERS.claude.id,
+    model: modelIdByKey("CLAUDE_OPUS_MODEL"),
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(UX_REVIEWER_NOTE_BODY),
@@ -526,7 +528,7 @@ function hydrateProfile(raw: Partial<Profile> & { name: string }): Profile {
     role,
     ...(raw.icon ? { icon: raw.icon } : {}),
     ...(raw.color ? { color: raw.color } : {}),
-    provider: raw.provider ?? "claude",
+    provider: raw.provider ?? PROVIDERS.claude.id,
     model: raw.model ?? "",
     ...(raw.modeId ? { modeId: raw.modeId } : {}),
     ...(raw.thinkingOptionId ? { thinkingOptionId: raw.thinkingOptionId } : {}),
@@ -551,38 +553,38 @@ let state: ProfilesState = {
 };
 
 /** Shipped role table (mirror of server/role-route.mjs ROLE_TABLE) for the demo build and an offline Settings screen. */
-const DEMO_MODES = {
-  claude: { modeId: "auto", effort: "medium" },
-  "antigravity-cli": { modeId: "accept-edits", effort: "medium" },
-  opencode: { modeId: "build", effort: "high" },
+type RegistryRoleModes = {
+  id: string;
+  modes: readonly (readonly [string, string, string])[];
+  roleMode?: string;
+  roleModes?: Readonly<Partial<Record<RoleKey, string>>>;
+  roleEffort?: string;
+  cheapEffort?: string;
 };
-const demoRole = (name: string, tier: Tier, providers: string[], prompt: string, mcpExtras?: string[]): RoleDef => ({
+const demoRole = (key: RoleKey, name: string, tier: Tier, prompt: string, mcpExtras?: string[]): RoleDef => ({
   name,
   tier,
-  providers,
+  providers: [...ROLE_PROVIDER_CHAINS[key]],
   prompt,
   ...(mcpExtras ? { mcpExtras } : {}),
-  modes: Object.fromEntries(providers.map((p) => [p, { ...DEMO_MODES[p as keyof typeof DEMO_MODES] }])),
+  modes: Object.fromEntries(Object.values<RegistryRoleModes>(PROVIDERS).map((p) => [p.id, {
+    modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes[0]?.[0] ?? "default",
+    effort: tier === "cheap" ? p.cheapEffort ?? "low" : p.roleEffort ?? "medium",
+  }])),
 });
-const CAO = ["claude", "antigravity-cli", "opencode"];
-const ACO = ["antigravity-cli", "claude", "opencode"];
 export const DEMO_ROLES: RolesMap = {
-  lead: demoRole("Lead", "top", CAO, "You are the lane lead. Plan, delegate, merge. Never implement what a worker can.", ["playwright"]),
-  brainstorm: demoRole("Brainstorm", "top", CAO, "Brainstorm only, no edits. Give a lean, not a survey."),
-  implement: demoRole("Implement", "mid", CAO, "Build the unit on its branch. Run your own tests. Report with evidence.", ["playwright"]),
-  planner: demoRole("Planner", "mid", CAO, "Turn one block into an exact work order: file scopes, quoted lines, done-checks. Never edit source."),
-  "work-order": demoRole("Work Order", "mid", ["opencode", "claude", "antigravity-cli"], "Clean work order in, small diff out."),
-  review: demoRole("Review", "mid", ACO, "Review the diff only; report findings, do not edit."),
-  "ux-review": demoRole("UX Review", "mid", ["claude", "antigravity-cli"], "Judge the whole window after UI merges; write docs/UX_REVIEW_<lane>_R<n>.md only.", ["playwright"]),
-  "pre-check": demoRole("Pre-check", "cheap", ACO, "Cheap mechanical checks before a human looks."),
-  "art-director": demoRole("Art Director", "mid", ACO, "Palette, references, 1440x900 screenshots.", ["playwright"]),
-  "art-painter": demoRole("Art Painter", "mid", CAO, "Paint the approved direction.", ["playwright"]),
+  lead: demoRole("lead", "Lead", "top", "You are the lane lead. Plan, delegate, merge. Never implement what a worker can.", ["playwright"]),
+  brainstorm: demoRole("brainstorm", "Brainstorm", "top", "Brainstorm only, no edits. Give a lean, not a survey."),
+  implement: demoRole("implement", "Implement", "mid", "Build the unit on its branch. Run your own tests. Report with evidence.", ["playwright"]),
+  planner: demoRole("planner", "Planner", "mid", "Turn one block into an exact work order: file scopes, quoted lines, done-checks. Never edit source."),
+  "work-order": demoRole("work-order", "Work Order", "mid", "Clean work order in, small diff out."),
+  review: demoRole("review", "Review", "mid", "Review the diff only; report findings, do not edit."),
+  "ux-review": demoRole("ux-review", "UX Review", "mid", "Judge the whole window after UI merges; write docs/UX_REVIEW_<lane>_R<n>.md only.", ["playwright"]),
+  "pre-check": demoRole("pre-check", "Pre-check", "cheap", "Cheap mechanical checks before a human looks."),
+  "art-director": demoRole("art-director", "Art Director", "mid", "Palette, references, 1440x900 screenshots.", ["playwright"]),
+  "art-painter": demoRole("art-painter", "Art Painter", "mid", "Paint the approved direction.", ["playwright"]),
 };
-export const DEMO_LADDER: Ladder = {
-  claude: { top: { model: "claude-opus-5-5", effort: "high" }, mid: { model: "claude-sonnet-5-5", effort: "medium" }, cheap: { model: "claude-haiku-5-5", effort: "low" } },
-  "antigravity-cli": { top: { model: GEMINI_TOP_MODEL, effort: "high" }, mid: { model: GEMINI_TOP_MODEL }, cheap: { model: GEMINI_CHEAP_MODEL } },
-  opencode: { top: { model: "deepseek/deepseek-v4-pro", effort: "high" }, mid: { model: "deepseek/deepseek-v4-pro" }, cheap: { model: "deepseek/deepseek-flash" } },
-};
+export const DEMO_LADDER: Ladder = DEFAULT_TIER_LADDER;
 
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((l) => l());
@@ -807,7 +809,7 @@ export function rolePickRows(list: Profile[], keep?: string | null, filter?: (p:
     const name = roles?.[key]?.name ?? key;
     const cands = pool.filter((p) => profileRoleName(p.name, roles) === name);
     if (!cands.length) continue;
-    const rank = (p: Profile) => (p.name.split(/\s+-\s+/)[0].trim().toLowerCase() === name.toLowerCase() ? 0 : 2) + (p.provider === "claude" ? 0 : 1);
+    const rank = (p: Profile) => (p.name.split(/\s+-\s+/)[0].trim().toLowerCase() === name.toLowerCase() ? 0 : 2) + (p.provider === PROVIDERS.claude.id ? 0 : 1);
     const main = [...cands].sort((a, b) => rank(a) - rank(b))[0]!;
     rows.push({ value: main.name, label: name, legacy: false, roleKey: key });
     seen.add(main.name);

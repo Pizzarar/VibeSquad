@@ -1,3 +1,5 @@
+export declare const DEEPSEEK_CHEAP_MODEL: string;
+export declare const DEEPSEEK_TOP_MODEL: string;
 export declare const GEMINI_TOP_MODEL: "gemini-4-neon";
 export declare const GEMINI_CARBON_MODEL: "gemini-4-carbon";
 export declare const GEMINI_CHEAP_MODEL: "gemini-4-neon-low";

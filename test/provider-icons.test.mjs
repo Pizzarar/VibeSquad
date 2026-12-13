@@ -9,7 +9,11 @@ import { loadProfiles, saveProfiles } from "../server/vibesquad-api.mjs";
 
 // pixel.tsx is TypeScript + JSX: transpile it once to a temp .mjs and import that.
 const src = readFileSync(resolve(import.meta.dirname, "..", "src", "pixel.tsx"), "utf8");
-const code = transformSync("pixel.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } }).code.replace('"./cast"', '"./cast.mjs"').replace('"./uiScale"', '"./uiScale.mjs"').replace('"./useBotFace"', '"./useBotFace.mjs"');
+const code = transformSync("pixel.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } }).code
+  .replace('"../server/provider-registry.mjs"', JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href))
+  .replace('"./cast"', '"./cast.mjs"')
+  .replace('"./uiScale"', '"./uiScale.mjs"')
+  .replace('"./useBotFace"', '"./useBotFace.mjs"');
 const dir = mkdtempSync(join(tmpdir(), "vs-provider-icons-"));
 const dirs = [dir];
 test.after(() => { for (const d of dirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });

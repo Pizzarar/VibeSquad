@@ -2309,6 +2309,7 @@ test("B13: self-hosted fonts, graphite tokens and the state-reactive living sky"
 
 test("B13c: boringBusts maps agent labels to the six bust roles and urls", async () => {
   const code = transformSync("boringBusts.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "boringBusts.ts"), "utf8"), { lang: "ts" }).code
+    .replace('"../server/provider-registry.mjs"', JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href))
     .replace(/import \{ BUG_LANE_FALLBACK_IDS, isHubLaneId \} from "\.\/teams";/, 'const isHubLaneId = (l) => l === "vibesquad"; const BUG_LANE_FALLBACK_IDS = ["bug-runner", "bug-chaser"];');
   const f = join(dir, "boringBustsReal.mjs");
   writeFileSync(f, code);
@@ -2349,6 +2350,7 @@ test("B13c: Desk is a 3-tile mascot grid and lanes carry mini avatars (source + 
 test("B13d: Working-now focal card: busy = first running agent + activity, idle = greyed card with this agent's state", async () => {
   const rdSrc = (n) => readFileSync(resolve(import.meta.dirname, "..", "src", n), "utf8");
   writeFileSync(join(dir, "b13dBusts.mjs"), transformSync("boringBusts.ts", rdSrc("boringBusts.ts"), { lang: "ts" }).code
+    .replace('"../server/provider-registry.mjs"', JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href))
     .replace(/import \{ BUG_LANE_FALLBACK_IDS, isHubLaneId \} from "\.\/teams";/, 'const isHubLaneId = () => false; const BUG_LANE_FALLBACK_IDS = ["bug-runner", "bug-chaser"];'));
   const code = transformSync("BoringWorkingNow.tsx", rdSrc("BoringWorkingNow.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code
     .replace(/import \{ openAgent \} from "\.\/panes";/, "const openAgent = () => {};")

@@ -1,4 +1,6 @@
 /** Single source for Normal-mode mascot bust art: Art14 canon 64x64 exports (B13e, public/ui/busts/busts.json); light theme uses the -light variants. */
+// @ts-expect-error The shared JS module has no declarations.
+import { MODEL_FAMILIES } from "../server/provider-registry.mjs";
 import { BUG_LANE_FALLBACK_IDS, isHubLaneId } from "./teams";
 
 export type BustRole = "overlord" | "riffbot" | "bugs" | "buddy" | "lead" | "worker";
@@ -35,11 +37,15 @@ export type GuestBustRole = `guest-${string}`;
 export const guestRoleFor = (family: unknown): GuestBustRole => `guest-${norm(family).replace(/[^a-z0-9-]/g, "") || "other"}`;
 
 /** Hue rotation (deg) of the Buddy bust per model family: distinct, stable, and never 0 (0 = the unmodified Buddy). */
-export const GUEST_HUE: Readonly<Record<string, number>> = Object.freeze({ claude: 28, gemini: 205, codex: 125, deepseek: 262, llama: 320, qwen: 70 });
+export const GUEST_HUE: Readonly<Record<string, number>> = Object.freeze(
+  Object.fromEntries(Object.entries<{ guestBustHue?: number }>(MODEL_FAMILIES).flatMap(([id, { guestBustHue }]) =>
+    guestBustHue === undefined ? [] : [[id, guestBustHue]],
+  )),
+);
 /** Stable hue for a family outside the table (so two unknown families still differ from each other). */
 export function guestHue(family: unknown): number {
   const f = norm(family);
-  if (GUEST_HUE[f] !== undefined) return GUEST_HUE[f];
+  if (Object.hasOwn(GUEST_HUE, f)) return GUEST_HUE[f];
   let h = 0;
   for (const ch of f) h = (h * 31 + ch.charCodeAt(0)) % 360;
   return 40 + (h % 280);

@@ -8,7 +8,11 @@ import { transformSync } from "rolldown/utils";
 
 // pixel.tsx is TypeScript + JSX: transpile it once to a temp .mjs and import that.
 const srcDir = resolve(import.meta.dirname, "..", "src");
-const code = transformSync("pixel.tsx", readFileSync(join(srcDir, "pixel.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace('"./cast"', '"./cast.mjs"').replace('"./uiScale"', '"./uiScale.mjs"').replace('"./useBotFace"', '"./useBotFace.mjs"');
+const code = transformSync("pixel.tsx", readFileSync(join(srcDir, "pixel.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code
+  .replace('"../server/provider-registry.mjs"', JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href))
+  .replace('"./cast"', '"./cast.mjs"')
+  .replace('"./uiScale"', '"./uiScale.mjs"')
+  .replace('"./useBotFace"', '"./useBotFace.mjs"');
 const dir = mkdtempSync(join(tmpdir(), "vs-team-emblem-"));
 test.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} });
 writeFileSync(join(dir, "pixel.mjs"), code);

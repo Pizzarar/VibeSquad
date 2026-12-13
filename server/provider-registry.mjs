@@ -9,6 +9,7 @@
 // Pool / family ids and the Go prefix (non-model constants). They live here, not in model-ids.mjs, because model-ids.mjs now
 // READS the model rows below (R1, docs/PLAN_MODEL_REGISTRY_1212.md): this module has no imports, so there is no cycle, and
 // model-ids.mjs re-exports these under the names every caller already uses.
+export const ANTIGRAVITY_PROVIDER_ID = "antigravity-cli";
 /** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
 export const AGY_CLAUDE_FAMILY = "agy-claude";
 const AGY_SHARED_USAGE_KEY = "antigravity-cli/claude-gpt";
@@ -88,6 +89,7 @@ const LOCAL_ROUTE_RE = new RegExp(`^(?:${Object.keys(LOCAL_MODEL_ROUTES).join("|
 export const MODEL_FAMILIES = deepFreeze({
   claude: {
     label: "Claude",
+    guestBustHue: 28,
     workflow: { arms: [["opus", /opus/], ["sonnet", /sonnet/], ["haiku", /haiku/], ["fable", /fable/]] },
     match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/,
     routes: ["claude", AGY_CLAUDE_FAMILY],
@@ -103,6 +105,7 @@ export const MODEL_FAMILIES = deepFreeze({
   },
   gemini: {
     label: "Gemini",
+    guestBustHue: 205,
     workflow: { arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" } },
     match: /^gemini(?:$|-)/,
     routes: ["antigravity-cli"],
@@ -116,6 +119,7 @@ export const MODEL_FAMILIES = deepFreeze({
   // The old review-family string `opencode` (records and writer labels before B1) reads as deepseek.
   deepseek: {
     label: "DeepSeek",
+    guestBustHue: 262,
     workflow: { arms: [["dsf", /flash|\bdsf\b/]], defaultArm: "dsp", providerAlias: /deepseek|^dsp$/ },
     match: /^deepseek/,
     routes: ["opencode"],
@@ -126,6 +130,7 @@ export const MODEL_FAMILIES = deepFreeze({
   },
   codex: {
     label: "GPT",
+    guestBustHue: 125,
     match: /^(?:gpt|codex)(?:$|[-_.\d])/,
     routes: ["codex"],
     aliases: ["openai"],
@@ -143,6 +148,7 @@ export const MODEL_FAMILIES = deepFreeze({
   // writer does not take DeepSeek off the Review chain, and disabling "qwen" does not disable DeepSeek.
   qwen: {
     label: "Qwen",
+    guestBustHue: 70,
     match: /(?:^|\/)qwen/,
     routes: [OPENCODE_QWEN_POOL],
     lines: ["plus", "local"],
@@ -152,6 +158,7 @@ export const MODEL_FAMILIES = deepFreeze({
   },
   llama: {
     label: "Llama",
+    guestBustHue: 320,
     match: /(?:^|\/)(?:meta-)?llama/,
     routes: [OPENCODE_LLAMA_POOL],
     lines: ["maverick", "local"],
@@ -167,6 +174,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * in the catalog's model picker), modes ([id, label, description]), listModels (args of a cheap model-list command),
  * routeNames / routePrefixes (other spellings normalizeProviderFamily reads as this provider), capAliases (cap keys that
  * are the same cap as this provider, idea-705), featureValues (spawn defaults the provider always needs) }.
+ * badge: source matcher and dedicated UI badge artwork. MODEL_FAMILIES.guestBustHue tints the fallback bust art.
  * spawnDefaults: frontend spawn settings that override the provider's shared defaults.
  * contextFiles: project files loaded by the CLI. contextFamily overrides the route for context display and lookup.
  * nativeFolders: the CLI resolves @folder mentions itself.
@@ -185,6 +193,7 @@ export const MODEL_FAMILIES = deepFreeze({
  */
 const providerEntries = {
   claude: {
+    badge: { match: /claude|anthropic/i, spec: { key: "claude", name: "Claude Code", color: "#ff6e59", dim: "#7a2620", symbol: "✶" } },
     turnCap: 12,
     oneShotToolsOff: true,
     oneShotAuth: { envKey: "ANTHROPIC_API_KEY", loginFiles: [".claude/.credentials.json", ".claude.json"] },
@@ -219,9 +228,9 @@ const providerEntries = {
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
     routePrefixes: ["claude-"],
     models: [
-      { id: "claude-opus-5-5", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
-      { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
-      { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
+      { id: "claude-opus-5-5", key: "CLAUDE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
+      { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
+      { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
       { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, replacedBy: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
       { id: "claude-fable-5-2", label: "Fable 5.2", family: "claude", pool: "claude", priceRef: "claude-fable-5-2", status: "trial", retireDate: null, bestRoles: [], source: "astra-a0 12-12: role-fit trial (PLAN_ASTRA_TRIAL_1212 A5); explicit pick only, no ladder slot" },
     ],
@@ -234,6 +243,7 @@ const providerEntries = {
     ],
   },
   codex: {
+    badge: { match: /codex|openai/i, spec: { key: "codex", name: "Codex", color: "#e2e8f0", dim: "#475569", symbol: "●" } },
     commandHook: "config",
     coordinator: { negotiateModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
@@ -269,7 +279,8 @@ const providerEntries = {
     ],
     modes: [["default", "Default", ""]],
   },
-  "antigravity-cli": {
+  [ANTIGRAVITY_PROVIDER_ID]: {
+    badge: { match: /antigravity|gemini|agy/i, spec: { key: "gemini", name: "Gemini", color: "#00f0ff", dim: "#005f73", symbol: "◆" } },
     commandHook: "add-dir",
     // G2 (idea-358): 35,339 tokens on Art33's first call and 35,089 on Art32's.
     preambleTokens: 35_000,
@@ -334,6 +345,7 @@ const providerEntries = {
     ],
   },
   opencode: {
+    badge: { match: /opencode/i, spec: { key: "opencode", name: "OpenCode", color: "#b86bff", dim: "#4c1d95", symbol: "▲" } },
     commandHook: "shell",
     modelDrift: { lines: ["models"] },
     setup: {
