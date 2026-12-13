@@ -38,7 +38,7 @@ test("a failed list raises nothing (unknown, never gone)", async () => {
   assert.equal(t.raised.length, 0);
 });
 
-test("research queues one card per new, new-on-sub or retiring id across repeated ticks", async () => {
+test("research queues one dated card per drift kind and dedupes from persisted state after restart", async () => {
   const rows = [
     row({ id: "a/watched", status: "watch" }),
     row({ id: "a/retiring", retireDate: "2026-12-15" }),
@@ -49,12 +49,22 @@ test("research queues one card per new, new-on-sub or retiring id across repeate
   const cards = [];
   const queueResearch = async (ideas) => { cards.push(...ideas); };
   const first = await run(rows, live, file, { queueResearch });
-  assert.equal(first.logged.length, 4); // the two new ids share a needs-you; gone still raises one
-  const expected = ["new-on-sub: a/watched", "retiring: a/retiring", "new: a/new", "new: a/second-new"];
+  assert.equal(first.logged.length, 4); // the two new ids share a needs-you
+  const expected = [
+    "new-on-sub: a/watched (2026-12-12)",
+    "retiring: a/retiring (2026-12-12)",
+    "gone: a/gone (2026-12-12)",
+    "new: a/new (2026-12-12)",
+    "new: a/second-new (2026-12-12)",
+  ];
   assert.deepEqual(cards, expected);
-  const second = await run(rows, live, file, { queueResearch, now: NOW + 7 * 86400_000 });
-  assert.deepEqual(second.logged, []);
-  assert.deepEqual(cards, expected);
+  const restartedFile = tmp();
+  fs.copyFileSync(file, restartedFile);
+  const restarted = await run(rows, live, restartedFile, {
+    queueResearch: async () => assert.fail("persisted drift keys already queued research"),
+    now: NOW + 7 * 86400_000,
+  });
+  assert.deepEqual(restarted.logged, []);
 });
 
 test("a live id without a row is new (add as trial row)", async () => {
@@ -211,7 +221,11 @@ test("duty hook: boot queues a Usage card, and an inbox failure still leaves a n
   const mk = (modelDrift) => createPlugin({ startWatcher: true, watchIntervalMs: 20, setLabels: async () => {}, archiveAgent: async () => {}, modelDrift })(server);
   try {
     const none = mk({ file: path.join(dir, "none.json"), bootDelayMs: 0 }); // no probe: NODE_TEST_CONTEXT guard keeps the real CLIs unspawned
-    const stop = mk({ file: path.join(dir, "d.json"), bootDelayMs: 0, team: "vibesquad", probe: async () => { probes++; return { opencode: { loaded: true, ids: ["zzz/never-heard"] } }; } });
+    const stop = mk({ file: path.join(dir, "d.json"), bootDelayMs: 0, team: "vibesquad", probe: async () => {
+      probes++;
+      // This fixture lists one new id. A cached list avoids fixture-induced removals.
+      return { opencode: { loaded: true, cached: true, ids: ["zzz/never-heard"] } };
+    } });
     const stopMissing = mk({ file: path.join(dir, "missing.json"), bootDelayMs: 0, team: "no-usage", probe: async () => lists(["zzz/other"]) });
     await new Promise((r) => setTimeout(r, 400));
     stop(); none(); stopMissing();
@@ -221,7 +235,7 @@ test("duty hook: boot queues a Usage card, and an inbox failure still leaves a n
     assert.ok(Object.keys(st.raised).some((k) => k.startsWith("zzz/never-heard|new")));
     const cards = readInboxCards(dir);
     assert.deepEqual(cards.map(({ teamId, laneId, text, source }) => ({ teamId, laneId, text, source })), [
-      { teamId: "vibesquad", laneId: "usage", text: "new: zzz/never-heard", source: "model-drift" },
+      { teamId: "vibesquad", laneId: "usage", text: `new: zzz/never-heard (${st.raised["zzz/never-heard|new"].at.slice(0, 10)})`, source: "model-drift" },
     ]);
     const entries = fs.readFileSync(path.join(dir, "teams", "no-usage", "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.ok(entries.some((entry) => entry.type === "needs-you" && entry.text.includes("zzz/other")));

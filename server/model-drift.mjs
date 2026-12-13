@@ -185,7 +185,7 @@ export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(
   const stamp = new Date(now).toISOString();
   const mark = (c) => {
     const key = `${c.id.toLowerCase()}|${c.kind}`;
-    if (!st.raised[key] && c.kind !== "gone") research.push(`${c.kind}: ${c.id}`);
+    if (!st.raised[key]) research.push(`${c.kind}: ${c.id} (${stamp.slice(0, 10)})`);
     st.raised[key] = { at: stamp, provider: c.provider };
   };
   const newBy = new Map(); // provider -> unraised new changes: ONE needs-you per provider per run
