@@ -49,6 +49,12 @@ test("usa-82: Cost > Roles header names only the split (loops and storms live on
 // ---- real-app e2e ----
 let pw, exe, server, baseUrl, browser, unavailable;
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+let launched, tearingDown = false;
+// Bounded steps (I2b2 r2): every browser-test has a per-test timeout; context/page creation and close are step-bounded, defaults capped.
+const T = { timeout: 120_000 };
+const newCtx = async (opts) => { const c = await withStepTimeout("browser.newContext", () => browser.newContext(opts), 15_000); c.setDefaultTimeout(30_000); c.setDefaultNavigationTimeout(30_000); return c; };
+const newPg = (c) => withStepTimeout("context.newPage", () => c.newPage(), 15_000);
+const closeCtx = (c) => withStepTimeout("context.close", () => c.close(), 5_000).catch(() => {});
 before(async () => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
@@ -66,25 +72,25 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
-  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
-  let abandoned = false;
-  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
-  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
+  // Whenever the launch settles (even after its step timed out or after() ran) the browser is recorded and, once teardown began, force-closed.
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
 });
 after(async () => {
-  await closeBrowser(browser);
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
 });
 
 async function newPage({ phone = false } = {}) {
-  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone });
+  const context = await newCtx({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone });
   await context.route("**/__vibesquad/**", (r) => {
     const u = r.request().url();
     if (u.includes("/providers/usage") && !u.includes("review") && !u.includes("export")) return r.fulfill({ contentType: "application/json", body: FIXTURE });
     return r.fulfill({ contentType: "application/json", body: "{}" });
   });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   return { context, page, errs };
@@ -108,7 +114,7 @@ const MAP = {
   lanes: ["usage-lane-collapse", "usage-lane-role-panel", "usage-autonomy-collapse"],
 };
 
-test("usa-82 e2e: every section renders under exactly one tab, with ARIA tablist semantics and a sticky bar", async (t) => {
+test("usa-82 e2e: every section renders under exactly one tab, with ARIA tablist semantics and a sticky bar", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage();
   try {
@@ -140,10 +146,10 @@ test("usa-82 e2e: every section renders under exactly one tab, with ARIA tablist
     const wrapTop = await page.locator(".boring-dashboard-wrap").evaluate((e) => Math.round(e.getBoundingClientRect().top));
     assert.ok(Math.abs(tabsTop - wrapTop) <= 2, `tab bar pinned at the top of the scroller (tabs ${tabsTop}, scroller ${wrapTop})`);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-82 e2e: arrow keys move + select, Home/End jump, focus follows", async (t) => {
+test("usa-82 e2e: arrow keys move + select, Home/End jump, focus follows", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage();
   try {
@@ -157,10 +163,10 @@ test("usa-82 e2e: arrow keys move + select, Home/End jump, focus follows", async
     assert.deepEqual(await selTab(page), ["lanes"]);
     await page.keyboard.press("Home");
     assert.deepEqual(await selTab(page), ["overview"]);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-82 e2e (desktop): tab clicks never add history entries or dead Back presses; ?usageTab= survives App's URL sync and reload restores the tab", async (t) => {
+test("usa-82 e2e (desktop): tab clicks never add history entries or dead Back presses; ?usageTab= survives App's URL sync and reload restores the tab", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage();
   try {
@@ -190,19 +196,19 @@ test("usa-82 e2e (desktop): tab clicks never add history entries or dead Back pr
     await page.waitForSelector('[data-testid="usage-tabs"]');
     assert.deepEqual(await selTab(page), ["quality"]);
     assert.equal(await usageParam(page), "quality", "restored tab is written into the entry");
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-82 e2e (desktop): a cold link with ?usageTab= opens that tab once Usage is shown", async (t) => {
+test("usa-82 e2e (desktop): a cold link with ?usageTab= opens that tab once Usage is shown", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage();
   try {
     await openDesktopUsage(page, `${baseUrl}/?demo=&team=vibesquad&usageTab=cost`);
     assert.deepEqual(await selTab(page), ["cost"]);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-82 e2e (phone): tabs push entries Back steps through, then out; closing from a deep tab leaves nothing behind", async (t) => {
+test("usa-82 e2e (phone): tabs push entries Back steps through, then out; closing from a deep tab leaves nothing behind", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ phone: true });
   try {
@@ -241,11 +247,11 @@ test("usa-82 e2e (phone): tabs push entries Back steps through, then out; closin
     await page.goBack();
     await page.waitForTimeout(300);
     assert.equal(await page.locator('[data-testid="usage-tabs"]').count(), 0, "Back after closing does not reopen Usage");
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
 for (const phone of [false, true]) {
-  test(`usa-91 e2e (${phone ? "phone" : "desktop"}): Overview DOM order is provider boxes, then the angel bezel, then the usage review`, async (t) => {
+  test(`usa-91 e2e (${phone ? "phone" : "desktop"}): Overview DOM order is provider boxes, then the angel bezel, then the usage review`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page } = await newPage({ phone });
     try {
@@ -261,11 +267,11 @@ for (const phone of [false, true]) {
       assert.ok(r.L && r.R, "limits and review render on Overview");
       assert.ok(r.limitsFirst, "usage-limits precedes the angel bezel and usage-review");
       assert.ok(r.bezelBeforeReview, "angel bezel precedes usage-review");
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   });
 }
 
-test("usa-82 e2e (phone): limit cards come before the Perfection bar; tab bar is sticky and scrolls sideways", async (t) => {
+test("usa-82 e2e (phone): limit cards come before the Perfection bar; tab bar is sticky and scrolls sideways", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ phone: true });
   try {
@@ -282,12 +288,12 @@ test("usa-82 e2e (phone): limit cards come before the Perfection bar; tab bar is
     assert.equal(bar.ox, "auto");
     assert.equal(bar.pos, "sticky");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "page itself never scrolls sideways");
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
 // usa-82 r2 (UX M1): the sticky bar makes "scroll, then switch tab" the normal path; the new tab must open at its top under the bar.
 for (const phone of [false, true]) {
-  test(`usa-82 e2e (${phone ? "phone" : "desktop"}): switching tabs from a scrolled position opens the new tab at its top under the bar`, async (t) => {
+  test(`usa-82 e2e (${phone ? "phone" : "desktop"}): switching tabs from a scrolled position opens the new tab at its top under the bar`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page } = await newPage({ phone });
     try {
@@ -309,6 +315,6 @@ for (const phone of [false, true]) {
       });
       assert.ok(m.panelTop >= m.barBottom - 1, `panel top ${m.panelTop} sits at or below the bar bottom ${m.barBottom}`);
       assert.ok(m.panelTop - m.barBottom < 40, `panel starts right under the bar, not far below (${m.panelTop - m.barBottom})`);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   });
 }
