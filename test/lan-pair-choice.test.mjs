@@ -205,10 +205,11 @@ describe("persistent LAN opt-in & precedence", () => {
       assert.deepEqual(readFileSync(settingsPath), corruptBytes, "Corrupt settings.json must not be silently overwritten on read");
 
       // 5. Verify lead profile notes include the node JSON write rule (never PowerShell Set-Content)
-      const leadClaude = DEFAULT_PROFILES.find((p) => p.name === "Lead - Claude");
-      const leadGemini = DEFAULT_PROFILES.find((p) => p.name === "Lead - Gemini");
-      assert.match(leadClaude.notes, /Write JSON files with node.*never PowerShell Set-Content/);
-      assert.match(leadGemini.notes, /Write JSON files with node.*never PowerShell Set-Content/);
+      const leadProfiles = DEFAULT_PROFILES.filter((p) => p.role === "lead");
+      assert.ok(leadProfiles.length > 0, "expected at least one Lead profile");
+      for (const lead of leadProfiles) {
+        assert.match(lead.notes, /Write JSON files with node.*never PowerShell Set-Content/, `${lead.name} notes`);
+      }
     } finally {
       clearAllConfigWarnings();
       rmSync(tmpHome, { recursive: true, force: true });
