@@ -8,8 +8,8 @@ import { PROVIDERS, poolOfKey, providerOfRouteName, ROUTE_POOLS } from "../serve
 // Shape of a projected timeline entry as the drawer reads it (see AgentDrawer.tsx).
 export type TimelineEntry = { item: any; timestamp?: string; seqStart?: number };
 
-const metadataFor = (provider: string) => {
-  const id = provider.trim().toLowerCase();
+const metadataFor = (provider: string | null | undefined) => {
+  const id = String(provider ?? "").trim().toLowerCase();
   const route = ROUTE_POOLS[poolOfKey(id)]?.runner ?? providerOfRouteName(id);
   return PROVIDERS[route];
 };
@@ -32,15 +32,11 @@ export type SpawnDefaults = {
   shareMcp: boolean;
 };
 
-export function defaultSpawnConfigFor(provider: string): SpawnDefaults {
+export function defaultSpawnConfigFor(provider: string | null | undefined): SpawnDefaults {
   const metadata = metadataFor(provider);
   const modeId = metadata?.roleMode;
   const approvalPolicy = metadata?.featureValues?.approvalPolicy;
-  // ACP runners configured via the session config use the legacy unrestricted spawn settings.
-  if (metadata?.commandHook === "config") {
-    return { approvalPolicy: "never", sandbox: "danger-full-access", shareMcp: true };
-  }
-  return { ...(modeId && { modeId }), ...(approvalPolicy && { approvalPolicy }), shareMcp: true };
+  return { ...(modeId && { modeId }), ...(approvalPolicy && { approvalPolicy }), shareMcp: true, ...metadata?.spawnDefaults };
 }
 
 export const STALLED_PERMISSION_SECONDS = 90;

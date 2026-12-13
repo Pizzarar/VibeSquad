@@ -163,6 +163,9 @@ export const MODEL_FAMILIES = deepFreeze({
  * in the catalog's model picker), modes ([id, label, description]), listModels (args of a cheap model-list command),
  * routeNames / routePrefixes (other spellings normalizeProviderFamily reads as this provider), capAliases (cap keys that
  * are the same cap as this provider, idea-705), featureValues (spawn defaults the provider always needs) }.
+ * spawnDefaults: frontend spawn settings that override the provider's shared defaults.
+ * contextFiles: project files loaded by the CLI. contextFamily overrides the route for context display and lookup.
+ * nativeFolders: the CLI resolves @folder mentions itself.
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
@@ -175,6 +178,8 @@ export const PROVIDERS = deepFreeze({
     cli: "claude",
     adapter: "claude",
     commandHook: "drain",
+    contextFiles: ["CLAUDE.md", ".claude/CLAUDE.md"],
+    nativeFolders: true,
     label: "Claude",
     family: "claude",
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
@@ -196,6 +201,8 @@ export const PROVIDERS = deepFreeze({
   },
   codex: {
     commandHook: "config",
+    spawnDefaults: { approvalPolicy: "never", sandbox: "danger-full-access", shareMcp: true },
+    contextFiles: ["AGENTS.md"],
     turnCap: 4,
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
@@ -220,6 +227,8 @@ export const PROVIDERS = deepFreeze({
   },
   "antigravity-cli": {
     commandHook: "add-dir",
+    contextFamily: "gemini",
+    contextFiles: ["AGENTS.md", "GEMINI.md"],
     turnCap: 3,
     legacyTurnCap: "antigravity",
     routeLabel: "Gemini",
@@ -254,6 +263,7 @@ export const PROVIDERS = deepFreeze({
   },
   opencode: {
     commandHook: "shell",
+    contextFiles: ["AGENTS.md"],
     editPermissionConfig: "OPENCODE_CONFIG_CONTENT",
     turnCap: 4,
     legacyTurnCap: "other",

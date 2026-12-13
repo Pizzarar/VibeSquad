@@ -302,8 +302,9 @@ export function modesFor(agent: { availableModes?: ReadonlyArray<{ id: string }>
 export function thinkingLevelsFor(agent: { provider?: string; thinkingOptions?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean, provider = agent.provider): string[] {
   if (useFallback) {
     const id = normalizeProviderId(provider ?? "");
+    const metadata = PROVIDERS[id];
     // The native runner applies thinking separately. ACP picks effort through its model or session options.
-    if (PROVIDERS[id]?.commandHook !== "drain") return [];
+    if (!metadata || metadata.adapter === "acp") return [];
     const ladder = DEFAULT_TIER_LADDER[id];
     return [...new Set<string>(["cheap", "mid", "top"].flatMap(tier =>
       ladder?.[tier]?.effort ? [ladder[tier].effort] : []))];

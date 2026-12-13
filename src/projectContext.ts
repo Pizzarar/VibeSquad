@@ -18,7 +18,7 @@ export function providerFamily(provider: string | null | undefined): ProviderFam
     || Object.keys(PROVIDERS).find((key) => PROVIDERS[key].family === lineage);
   // Context loading is a CLI property, so OpenCode keeps its identity across all model families it serves.
   const metadata = PROVIDERS[route];
-  return (metadata?.routeLabel ? metadata.family : route) || "other";
+  return (metadata?.contextFamily ?? route) || "other";
 }
 
 export const FAMILY_LABEL: Record<ProviderFamily, string> = {
@@ -32,15 +32,12 @@ export const FAMILY_LABEL: Record<ProviderFamily, string> = {
 export type ContextFile = { path: string; loadedBy: ProviderFamily[]; note?: string };
 
 /** CLI context-file conventions. VS displays these files and leaves loading to the runner. */
-type ContextProvider = { adapter: string; commandHook: string; cli: string; family: string; routeLabel?: string };
-const nativeContext = Object.entries<ContextProvider>(PROVIDERS).map(([id, provider]) => {
-  const family = providerFamily(id);
-  const nativeFile = `${provider.family.toUpperCase()}.md`;
-  const files = provider.adapter === "acp" ? ["AGENTS.md"] : [nativeFile];
-  if (provider.adapter === "acp" && provider.routeLabel) files.push(nativeFile);
-  if (provider.commandHook === "drain") files.push(`.${provider.cli}/${nativeFile}`);
-  return { family, files, nativeFolders: provider.commandHook === "drain" };
-});
+type ContextProvider = { contextFiles?: string[]; nativeFolders?: boolean };
+const nativeContext = Object.entries<ContextProvider>(PROVIDERS).map(([id, provider]) => ({
+  family: providerFamily(id),
+  files: provider.contextFiles ?? [],
+  nativeFolders: provider.nativeFolders ?? false,
+}));
 export const CONTEXT_FILES: ContextFile[] = [...new Set(nativeContext.flatMap(({ files }) => files))]
   .map(path => ({ path, loadedBy: nativeContext.filter(({ files }) => files.includes(path)).map(({ family }) => family) }))
   .sort((a, b) => Number(a.path.includes("/")) - Number(b.path.includes("/")) || a.path.localeCompare(b.path));

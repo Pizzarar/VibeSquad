@@ -20,6 +20,48 @@ const { settingsProviderFor, newWorkerProfileDefaults } = await import(
   `data:text/javascript;charset=utf-8,${encodeURIComponent(settingsModule)}`
 );
 
+const dataModule = (js) => `data:text/javascript;charset=utf-8,${encodeURIComponent(js)}`;
+const registryPath = "../server/provider-registry.mjs";
+const registrySource = readFileSync(new URL(registryPath, import.meta.url), "utf8");
+const drawerSource = readFileSync(new URL("../src/DrawerHeader.tsx", import.meta.url), "utf8");
+
+async function loadCapabilityFixture(metadata) {
+  const acme = {
+    cli: "acme-cli",
+    family: "acme-models",
+    label: "Acme",
+    spawnDefaults: { approvalPolicy: "ask", sandbox: "read-only", shareMcp: false },
+    contextFamily: "acme-projects",
+    contextFiles: ["ACME.md", ".acme/INSTRUCTIONS.md"],
+    nativeFolders: true,
+    models: [{ id: "acme-standard", pool: "acme", status: "active", bestRoles: [{ role: "*", stakes: "mid", thinking: "medium" }] }],
+    ...metadata,
+  };
+  const registry = dataModule(registrySource.replace(
+    "export const PROVIDERS = deepFreeze({",
+    `export const PROVIDERS = deepFreeze({ acme: ${JSON.stringify(acme)},`,
+  ));
+  const loadSource = (path) => {
+    const url = new URL(path, import.meta.url);
+    const js = stripTypeScriptTypes(readFileSync(url, "utf8"));
+    return import(dataModule(js.replace(/from "(\.\.[^"]+)"/g, (_, specifier) =>
+      `from ${JSON.stringify(specifier === registryPath ? registry : new URL(specifier, url).href)}`)));
+  };
+  const drawerFunction = (name, next) => stripTypeScriptTypes(drawerSource.slice(
+    drawerSource.indexOf(`export function ${name}`), drawerSource.indexOf(next),
+  ));
+  return Promise.all([
+    loadSource("../src/antigravity.ts"),
+    loadSource("../src/projectContext.ts"),
+    import(dataModule(`
+import { DEFAULT_TIER_LADDER, PROVIDERS } from ${JSON.stringify(registry)};
+import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
+${drawerFunction("thinkingLevelsFor", "export function nextModeInCycle")}
+${drawerFunction("normalizeProviderId", "export function buildProviderModelOptions")}
+`)),
+  ]);
+}
+
 test("settings previews and new profiles use enabled API providers and the configured ladder", () => {
   const acme = { id: "acme", model: "acme-standard", status: "active", disabled: false };
   const builtin = { id: Object.keys(PROVIDERS)[0], status: "active", disabled: true };
@@ -43,9 +85,34 @@ test("spawn defaults and permission checks follow the runner behind a registry a
   assert.deepEqual(defaultSpawnConfigFor(alias), { modeId: metadata.roleMode, approvalPolicy: "skip", shareMcp: true });
   assert.match(detectStalledAgyPermission(agent, 100_000).message, new RegExp(metadata.label.split(" ")[0]));
   assert.deepEqual(defaultSpawnConfigFor("acme"), { shareMcp: true });
+  assert.deepEqual(defaultSpawnConfigFor(null), { shareMcp: true });
+  assert.deepEqual(defaultSpawnConfigFor(undefined), { shareMcp: true });
+  assert.deepEqual(defaultSpawnConfigFor(" OPENAI "), {
+    approvalPolicy: "never", sandbox: "danger-full-access", shareMcp: true,
+  });
   assert.equal(detectStalledAgyPermission({ ...agent, provider: "acme" }, 100_000), null);
   assert.equal(providerFamily(alias), metadata.family);
   assert.equal(shouldExpandFolders(alias), true);
+});
+
+test("Acme spawn, context and thinking capabilities are independent of its hook and route label", async () => {
+  for (const metadata of [
+    { adapter: "native", commandHook: "drain" },
+    { adapter: "native", commandHook: "config", routeLabel: "Acme Route" },
+    { adapter: "acp", commandHook: "drain", routeLabel: "Acme Route" },
+  ]) {
+    const [spawn, context, drawer] = await loadCapabilityFixture(metadata);
+    assert.deepEqual(spawn.defaultSpawnConfigFor("acme"), {
+      approvalPolicy: "ask", sandbox: "read-only", shareMcp: false,
+    });
+    assert.equal(context.providerFamily("acme"), "acme-projects");
+    assert.deepEqual(context.contextFilesFor().filter(file => context.isLoadedBy(file, "acme")), [
+      { path: "ACME.md", loadedBy: ["acme-projects"] },
+      { path: ".acme/INSTRUCTIONS.md", loadedBy: ["acme-projects"] },
+    ]);
+    assert.equal(context.shouldExpandFolders("acme"), false);
+    assert.deepEqual(drawer.thinkingLevelsFor({ provider: "acme" }, true), metadata.adapter === "acp" ? [] : ["medium"]);
+  }
 });
 
 test("a configured provider can be the sole route and disabling it clears the landing", () => {
