@@ -1,3 +1,4 @@
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 // P5c (docs/PLAN_PROFILES_ROLE_ONLY.md, idea-77): the spawn hook routes role names through resolveRoute and keeps
 // today's walk for old names/aliases (resolveRoute only as a shadow). Golden end-to-end: every old name and alias, under
 // every cap set and every stakes value, routes through the hook exactly as the `today()` oracle does.
@@ -79,7 +80,10 @@ function harness(overrides = {}) {
     before: (name, fn) => (before.set(name, fn), () => before.delete(name)),
     on: (name, fn) => (on.set(name, fn), () => on.delete(name)),
   };
+  // Each golden row represents an independent dispatch, beyond the previous lease.
+  let now = 0;
   const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }),
     startWatcher: false,
     setLabels: async () => {},
     archiveAgent: async () => {},
@@ -88,6 +92,7 @@ function harness(overrides = {}) {
     ...overrides,
   })(server);
   const spawn = async (config = {}, extra = {}) => {
+    now++;
     const req = { config: { cwd: CWD, ...config }, ...extra };
     return (await before.get("agent.create")({ request: req })) ?? req;
   };
@@ -115,8 +120,15 @@ test(
         for (const name of names) {
           for (const s of stakesList) {
             const at = `${name} caps=[${caps}] stakes=${s}`;
-            const out = await h.spawn({ provider: "claude" }, { labels: LABELS(name, s ? { stakes: s } : {}) });
-            assert.deepEqual(landed(out), todayHook(name, caps, s), at);
+            const expected = todayHook(name, caps, s);
+            const pending = h.spawn({ provider: C }, { labels: LABELS(name, s ? { stakes: s } : {}) });
+            if (caps.includes(expected.provider) && !a2Rerouted(name, caps)) {
+              await assert.rejects(pending, { code: "NO_ELIGIBLE_POOL" }, at);
+              n++;
+              continue;
+            }
+            const out = await pending;
+            assert.deepEqual(landed(out), expected, at);
             const metric = String(out.labels?.[ROUTE_LABEL] ?? "");
             assert.match(metric, /reason=\S*legacy-name/, `${at}: ${metric}`);
             assert.doesNotMatch(metric, /shadow=/, `${at}: ${metric}`);
@@ -477,12 +489,10 @@ test(
     } finally {
       h.stop?.();
     }
-    // Every provider capped (R10: agy-claude too, else the hop lands there): the caller's provider is kept, still reason=override.
+    // Every provider capped, including the requested override.
     const all = harness({ cappedProviders: capMap([C, A, O, AGY, "codex"]) });
     try {
-      const out = await all.spawn({ provider: "claude" }, { labels: LABELS("Implement", OV("claude")) });
-      assert.equal(out.config.provider, C);
-      assert.match(out.labels[ROUTE_LABEL], /reason=override tier=mid role=implement why=override$/);
+      await assert.rejects(all.spawn({ provider: C }, { labels: LABELS("Implement", OV(C)) }), { code: "NO_ELIGIBLE_POOL" });
     } finally {
       all.stop?.();
     }
@@ -807,13 +817,12 @@ test(
 );
 
 test(
-  "role spawn with every provider capped: route metric says reason=all-capped (Gemini L2)",
+  "role spawn with every provider capped refuses dispatch",
   withEnv(async () => {
     const h = harness({ cappedProviders: capMap([C, A, O, AGY, "codex"]) });
     try {
-      const out = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
-      assert.equal(out.labels.profile, "Implement");
-      assert.match(String(out.labels[ROUTE_LABEL]), /reason=all-capped tier=\S+ role=implement/);
+      await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement") }),
+        { code: "NO_ELIGIBLE_POOL", reason: "all-capped", spawnRefused: true });
     } finally {
       h.stop?.();
     }

@@ -1,3 +1,4 @@
+import { rankSpill, spillRefusal } from "./headroom-spill.mjs";
 import { automaticCoordinator, COORDINATOR_PROFILES, coordinatorProfileAlias, defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -778,7 +779,10 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   }
 
   const list = extractUsageList(usageProviders);
-  const entry = list.find((item) => matchesProvider(item, targetFamily));
+  // A manual cap or failure always outranks a healthy sample, even when
+  // restart callers append the cap after the live rows.
+  const matching = list.filter(item => matchesProvider(item, targetFamily));
+  const entry = matching.find(item => ["unavailable", "error", "exhausted"].includes(usageEntryStatus(item))) ?? matching[0];
 
   // Persistent disk caps only apply when usage data doesn't already specify the provider,
   // and only when the path env var is set or disk caps are explicitly enabled.
@@ -796,7 +800,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   const limitThreshold = quotaHardLine(targetFamily, threshold);
   const softLimit = resolveSoftQuotaThreshold(targetFamily, opts);
   const status = usageEntryStatus(entry);
-  const windows = usageEntryWindows(entry);
+  const windows = matching.length === 1 ? usageEntryWindows(entry) : matching.flatMap(item => [item, ...usageEntryWindows(item)]);
 
   const topUsed = typeof entry.usedPct === "number" && Number.isFinite(entry.usedPct) ? entry.usedPct : null;
   const topRemaining = typeof entry.remainingPct === "number" && Number.isFinite(entry.remainingPct) ? entry.remainingPct : null;
@@ -814,14 +818,14 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   }
 
   let effectiveUsedPct = topUsed;
-  if (effectiveUsedPct === null && topRemaining !== null) {
-    effectiveUsedPct = Math.max(0, Math.min(100, 100 - topRemaining));
+  if (topRemaining !== null) {
+    effectiveUsedPct = Math.max(effectiveUsedPct ?? 0, Math.min(100, 100 - topRemaining));
   }
   if (maxWinUsed !== null) {
     effectiveUsedPct = effectiveUsedPct === null ? maxWinUsed : Math.max(effectiveUsedPct, maxWinUsed);
   }
-  if (effectiveUsedPct === null && minWinRemaining !== null) {
-    effectiveUsedPct = Math.max(0, Math.min(100, 100 - minWinRemaining));
+  if (minWinRemaining !== null) {
+    effectiveUsedPct = Math.max(effectiveUsedPct ?? 0, Math.min(100, 100 - minWinRemaining));
   }
 
   if (status === "unavailable" || status === "error" || status === "exhausted") {
@@ -884,6 +888,12 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   };
 }
 
+export function poolQuota(pool, usage, opts = {}) {
+  const hard = quotaHardLine(pool, opts.threshold);
+  const q = isProviderOverQuota(pool, usage, hard, opts);
+  return { ...q, hard, softThreshold: isInterruptibleWork(opts) ? null : q.softThreshold };
+}
+
 function lookupProfileInList(nameOrProfile, list, lane) {
   if (!nameOrProfile) return null;
   if (typeof nameOrProfile === "object") return nameOrProfile;
@@ -924,14 +934,15 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     };
   }
 
-  const threshold = opts?.threshold ?? QUOTA_FAILOVER_THRESHOLD;
   const { skipCandidate, ...restOpts } = opts ?? {};
   const checkOpts = { ...restOpts, role: opts?.role ?? profile.name };
-  let check = isProviderOverQuota(spawnFamily(profile.provider, profile.model), usageProviders, threshold, checkOpts);
+  const primary = spawnFamily(profile.provider, profile.model);
+  const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
+  let check = poolQuota(primary, usageProviders, checkOpts);
   if (!check.overQuota && isProfileDisabled(profile, checkOpts)) {
     check = { ...check, overQuota: true, reason: `${profile.name} is disabled (providers.disabled)`, disabled: true };
   }
-  if (!check.overQuota && !check.softOverQuota) {
+  if (!check.overQuota && !check.softOverQuota && !opts.slots && !opts.modality) {
     return {
       profile,
       failedOver: false,
@@ -950,7 +961,6 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     candidates.push(candidate);
   };
 
-  const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const curFamily = normalizeProviderFamily(profile.provider);
   const coordinator = profile.role === "lead" || profile.role === "brainstorm";
   if (coordinator) {
@@ -968,83 +978,39 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     push(lookup(counterpartProfileName(profile.name)));
     for (const name of ROLE_FAILOVER_CHAINS[profile.name] || []) push(lookup(name));
     for (const p of effectiveProfiles) {
-      if (p?.role === profile.role && (normalizeProviderFamily(p.provider) !== curFamily || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
+      if (p?.role === profile.role && (LEGACY_PROFILE_ROLES[p.name] ?? p.role) === legacyProfileRoleKey && (normalizeProviderFamily(p.provider) !== curFamily || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
         push(lookup(p.name));
       }
     }
   }
 
-  // Pass 1: prefer a candidate under both hard and soft lines. C fu1 L4: while the soft line is in play (the primary or a
-  // candidate family is past soft, under hard), a family with a known reading under soft ranks before a family with no
-  // (fresh) row: an unread pool may be the fullest one. Remember the first candidate under the hard line in case every
-  // family is past its soft line.
-  let firstUnderHard = null;
-  let firstKnownUnderSoft = null;
-  let firstUnknownUnderSoft = null;
-  let firstAnyUnderSoft = null;
-  let softInPlay = !check.overQuota && check.softOverQuota;
+  const choices = [{ pool: primary, model: profile.model, quota: check, profile }];
+  const exclusions = {};
   for (const cand of candidates) {
-    if (!cand.provider) continue;
-    if (cand.name === profile.name || manualOnly.has(cand.name)) continue;
+    if (!cand.provider || manualOnly.has(cand.name)) continue;
     const row = registryRow(cand.model);
-    if (row && (row.status !== "active" || !row.bestRoles.some(b => b.role === "*" || b.role === legacyProfileRoleKey))) continue;
-    if (typeof skipCandidate === "function" && skipCandidate(cand)) continue;
-    if (isProfileDisabled(cand, checkOpts)) continue;
-    const candCheck = isProviderOverQuota(spawnFamily(cand.provider, cand.model), usageProviders, threshold, checkOpts);
-    if (candCheck.overQuota) continue;
-    if (!firstUnderHard) firstUnderHard = cand;
-    if (candCheck.softOverQuota) {
-      softInPlay = true;
+    const pool = spawnFamily(cand.provider, cand.model);
+    if (row && (row.status !== "active" || !row.bestRoles.some(b => b.role === "*" || b.role === legacyProfileRoleKey))) {
+      exclusions[cand.name] = "inactive-or-role";
       continue;
     }
-    if (!firstAnyUnderSoft) firstAnyUnderSoft = cand;
-    if (candCheck.hasRow) {
-      if (!firstKnownUnderSoft) firstKnownUnderSoft = cand;
-    } else if (!firstUnknownUnderSoft) {
-      firstUnknownUnderSoft = cand;
+    if (skipCandidate?.(cand) || isProfileDisabled(cand, checkOpts)) {
+      exclusions[cand.name] = "excluded-or-disabled";
+      continue;
     }
+    choices.push({ pool, model: cand.model, profile: cand, quota: poolQuota(pool, usageProviders, checkOpts) });
   }
-  // No family past soft: walk order, as before C. Soft line in play: known under soft, then no-row under soft.
-  const firstUnderSoft = softInPlay ? (firstKnownUnderSoft ?? firstUnknownUnderSoft) : firstAnyUnderSoft;
-  if (firstUnderSoft) {
-    const softOnly = !check.overQuota && check.softOverQuota;
-    const candFam = normalizeProviderFamily(firstUnderSoft.provider);
-    return {
-      profile: firstUnderSoft,
-      failedOver: true,
-      fromProfile: profile.name,
-      toProfile: firstUnderSoft.name,
-      reason: softOnly ? `${check.softReason} -> ${candFam}` : check.reason,
-      ...(softOnly ? { softFailover: true } : {}),
-    };
+  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
+  if (!pick) {
+    // Keep the requested profile for diagnostics and the review wait path.
+    return { profile, failedOver: false, fromProfile: profile.name, toProfile: null, reason: check.reason,
+      refusal: spillRefusal(legacyProfileRoleKey, exclusions), spill };
   }
-
-  // Pass 2: every candidate is past its soft line (or hard). Don't strand the spawn: use the first family under hard.
-  if (!check.overQuota) {
-    // Primary itself is under the hard line -> keep primary.
-    return {
-      profile,
-      failedOver: false,
-      fromProfile: null,
-      toProfile: null,
-      reason: null,
-    };
-  }
-  if (firstUnderHard) {
-    return {
-      profile: firstUnderHard,
-      failedOver: true,
-      fromProfile: profile.name,
-      toProfile: firstUnderHard.name,
-      reason: check.reason,
-    };
-  }
-
+  if (pick.profile === profile) return { profile, failedOver: false, fromProfile: null, toProfile: null, reason: null, spill };
+  const softOnly = !check.overQuota && check.softOverQuota;
   return {
-    profile,
-    failedOver: false,
-    fromProfile: profile.name,
-    toProfile: null,
-    reason: check.reason,
+    profile: pick.profile, failedOver: true, fromProfile: profile.name, toProfile: pick.profile.name, spill,
+    reason: softOnly ? `${check.softReason} -> ${normalizeProviderFamily(pick.profile.provider)}` : check.reason ?? exclusions[primary],
+    ...(softOnly ? { softFailover: true } : {}),
   };
 }

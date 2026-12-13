@@ -926,6 +926,7 @@ export function toPaseoSpawnConfig(profileOrName, overrides = {}, profilesInput)
     const failoverRes = resolveProfileWithFailover(profile, profilesList, overrides.usageProviders, {
       threshold: overrides.quotaThreshold ?? QUOTA_FAILOVER_THRESHOLD,
     });
+    if (failoverRes.refusal) throw failoverRes.refusal;
     if (failoverRes.failedOver && failoverRes.profile) {
       profile = failoverRes.profile;
       failoverMeta = {

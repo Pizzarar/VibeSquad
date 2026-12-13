@@ -12,6 +12,8 @@ export const MODEL_PRICES = {
   'glm-5.3': { input: 1.40, output: 4.40, cachedRead: 0.26 },
   'glm-5.3-flash': { input: 0.15, output: 0.50, cachedRead: 0.03 },
   'minimax-m3': { input: 0.30, output: 1.20, cachedRead: 0.06 },
+  // MODEL_RESEARCH_1213B §2: this plan's rates differ from direct API rates.
+  'opencode-go/deepseek-v4-pro': { input: 0.66, output: 1.98, cachedRead: 0.022 },
   'deepseek-v4-pro': { input: 0.55, output: 2.2, cachedRead: 0.055 },
   'deepseek-v4-flash': { input: 0.14, output: 0.28, cachedRead: 0.014 },
   'deepseek-flash': { input: 0.14, output: 0.28, cachedRead: 0.014 },
@@ -102,6 +104,8 @@ export function pickTier(entry, atMs) {
 export function priceFor(model, atMs = Date.now()) {
   // B6: before the provider prefix is stripped (normalizeModelId), so "ollama/qwen3-coder:30b" is local, not "qwen3-coder".
   if (localRouteOf(model)) return { ...LOCAL_PRICE };
+  const full = String(model ?? "").toLowerCase();
+  if (full.includes("/") && Object.hasOwn(MODEL_PRICES, full)) return pickTier(MODEL_PRICES[full], atMs);
   const id = normalizeModelId(model);
   if (!id) return null;
   const key = Object.keys(MODEL_PRICES).filter((k) => id === k || id.startsWith(`${k}-`) || id.startsWith(`${k}.`)).sort((a, b) => b.length - a.length)[0];

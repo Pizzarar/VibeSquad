@@ -1,0 +1,79 @@
+import { priceFor } from "../runner/adapters/pricing.mjs";
+import { DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, registryRow } from "./provider-registry.mjs";
+
+// All switchable quota pools for hard caps, ladder pools for automatic routing,
+// and only runners for catalog rows. Read custom registrations on each call.
+export function poolIds(extra = [], scope = "all") {
+  const ids = scope === "automatic"
+    ? [...Object.keys(DEFAULT_TIER_LADDER), ...customProviders().keys()]
+    : providerSwitchIds().filter(id => scope !== "runners" || !ROUTE_POOLS[id]);
+  return [...new Set([...ids, ...[...extra].map(normalizeProviderFamily).filter(Boolean)])];
+}
+
+// Compare one million agent tokens using MODEL_RESEARCH_1213B §1's mix.
+// Monthly caps convert list cost to a fraction of the shared meter. Missing
+// list prices never count as free.
+export function spillCost(row, now = Date.now(), lookup = priceFor) {
+  const price = lookup(row?.priceRef && row.priceRef !== "plan" ? row.priceRef : row?.id, now);
+  if (!price) return Infinity;
+  const date = new Date(now);
+  const band = row?.peakBands?.find(b => b.days.includes(date.getUTCDay())
+    && b.startUtcHour <= date.getUTCHours() && date.getUTCHours() < b.endUtcHour);
+  const list = 0.90 * (price.cachedRead ?? price.input) + 0.09 * price.input + 0.01 * price.output;
+  return list / (row?.goMonthlyCap ?? 1) * (band?.multiplier ?? 1);
+}
+
+export function spillRefusal(role, exclusions) {
+  return Object.assign(new Error(`No eligible pool for ${role}: ${JSON.stringify(exclusions)}`),
+    { spawnRefused: true, code: "NO_ELIGIBLE_POOL", reason: "all-capped", role, exclusions });
+}
+
+// Candidates are already scoped to the requested role, tier and independent
+// families. Keep chain order without pressure. On spill, a missing reading
+// gets a bounded probe after measured headroom, never a fictitious margin.
+export function rankSpill(candidates, { role, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
+  const eligible = [];
+  let pressure = force;
+  for (const c of candidates) {
+    const { pool, model, quota = {} } = c;
+    const row = c.row ?? registryRow(model);
+    const known = Number.isFinite(quota.usedPct) || Number.isFinite(c.margin);
+    const slot = slots?.state(pool, role, known && !quota.overQuota);
+    // Reserve one percentage point per concurrent dispatch. A second pick
+    // cannot spend the final point while a reading is catching up.
+    const reserved = slot?.count ?? 0;
+    const margin = known ? (c.margin ?? (quota.hard - quota.usedPct)) - reserved : null;
+    const soft = quota.softOverQuota || (known && quota.softThreshold != null && quota.usedPct + reserved >= quota.softThreshold);
+    const reason = c.exclude || quota.reason || (quota.overQuota && "capped")
+      || (modality && row?.modalities && !row.modalities.includes(modality) && "modality")
+      || slot?.blocked || (known && margin <= 0 && "reserved");
+    if (reason) {
+      exclusions[pool] = reason;
+      pressure = true;
+      continue;
+    }
+    if (soft) pressure = true;
+    eligible.push({ candidate: c, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, row });
+  }
+  // A healthy source stays first even if an unrelated tail pool is capped.
+  if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
+    const measured = eligible.some(e => e.known);
+    // Compare prices only within fully priced ties. Otherwise preserve the
+    // original chain for that tie (a flat subscription has no list price).
+    const unpriced = new Set();
+    for (const e of eligible) {
+      e.cost = spillCost(e.row ?? { id: e.candidate.model }, now, lookup);
+      e.tie = [e.last, !!e.soft, e.margin].join("/");
+      if (!Number.isFinite(e.cost)) unpriced.add(e.tie);
+    }
+    eligible.sort((a, b) =>
+      (measured && Number(a.last) - Number(b.last))
+      || Number(a.soft) - Number(b.soft)
+      || Number(b.known) - Number(a.known)
+      || Number(a.unread) - Number(b.unread)
+      || (b.margin - a.margin)
+      || (a.known && !unpriced.has(a.tie) ? a.cost - b.cost : 0));
+  }
+  const pick = eligible[0]?.candidate;
+  return { pick, source: candidates[0]?.pool, exclusions, chosen: pick?.pool, model: pick?.model };
+}

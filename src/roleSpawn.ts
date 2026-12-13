@@ -8,6 +8,8 @@ import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftRe
 import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { modelRows, automaticRung, HOSTED_POOLS, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { rankSpill } from "../server/headroom-spill.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -170,7 +172,7 @@ export function landingPick(
   role: RoleLike,
   ladder: LadderLike | undefined,
   stakes: string,
-  opts: { capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
+  opts: { margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
 ): { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string } {
   const disabled = new Set(opts.disabled);
   const ov = opts.override && !disabled.has(opts.override.provider) ? opts.override : null;
@@ -209,13 +211,12 @@ export function landingPick(
   const interruptible = isInterruptibleRole({ stakes, kind: opts.kind, role: opts.roleKey ?? role.key ?? role.name });
   const softMap = interruptible ? new Map<string, string>() : normalizeSoftCapped(opts.softCapped);
 
-  // Pass 1: prefer a family under both hard and soft lines (soft line skipped for interruptible work). C fu1 L4, as
-  // server/role-route.mjs resolveRoute: while a family on the walk is past soft, known-under-soft ranks before no-row.
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
-  const walk = providers.filter((p) => !(ov && p === ov.provider));
-  const free = walk.filter((p) => !capped.includes(p) && !softMap.has(p));
-  const softInPlay = walk.some((p) => !capped.includes(p) && softMap.has(p));
-  const pick = softInPlay ? (free.find((p) => !unknownSet.has(p)) ?? free[0]) : free[0];
+  const walk = providers.filter(p => !(ov && p === ov.provider));
+  const pick: string | undefined = rankSpill(walk.map(pool => ({
+    pool, model: modelOf(pool), margin: opts.margins?.[pool],
+    quota: { softOverQuota: softMap.has(pool) }, exclude: capped.includes(pool) && "capped",
+  })), { unknownSet }).pick?.pool;
   if (pick) {
     const skipped = ov ? [`${providerName(ov.provider)} capped`] : [];
     const detail: string[] = ov ? [`${providerName(ov.provider)} capped`] : [];
@@ -240,19 +241,6 @@ export function landingPick(
     return { provider: pick, model: modelOf(pick), via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
   }
 
-  // Pass 2: every family is past soft (or hard). Fall back to the first family under the hard line.
-  if (softMap.size > 0) {
-    const hardSkipped = ov ? [`${providerName(ov.provider)} capped`] : [];
-    for (const provider of providers) {
-      if (ov && provider === ov.provider) continue;
-      if (capped.includes(provider)) {
-        hardSkipped.push(`${providerName(provider)} capped`);
-        continue;
-      }
-      return { provider, model: modelOf(provider), via: hardSkipped.length ? `failover (${hardSkipped.join(", ")} → ${providerName(provider)})` : "ladder", allCapped: false };
-    }
-  }
-
   // When all are capped, an indirect pool yields to its direct route if that route is in the walk.
   const first = providers[0] ?? "";
   const direct = ROUTE_POOLS[first]?.direct;
@@ -262,12 +250,12 @@ export function landingPick(
 }
 
 /** The caps a New Agent / Add Buddy badge walks: GET /__vibesquad/roles `capped`, `disabled`, `softCapped`, `quotaUnknown` (C fu1 L2). */
-export type QuotaCaps = { capped?: readonly string[]; disabled?: readonly string[]; softCapped?: Record<string, string | boolean>; quotaUnknown?: readonly string[] };
+export type QuotaCaps = { margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: Record<string, string | boolean>; quotaUnknown?: readonly string[] };
 
 /** C fu1 L2: where a role row lands, fed from the roles GET's capped + soft-capped + no-row families (server/roles-api.mjs
  *  quotaRouteState, the spawn hook's list), so the badge names the provider the server routes to at the soft line too. */
 export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderLike | undefined, stakes: string, override: Override | null, quota: QuotaCaps = {}, kind?: string, lane?: string) {
-  return landingPick(role, ladder, stakes, { capped: quota.capped ?? [], disabled: quota.disabled, softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
+  return landingPick(role, ladder, stakes, { margins: quota.margins, capped: quota.capped ?? [], disabled: quota.disabled, softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
 }
 
 /** What an all-capped landing will do, in plain words (shown under the badges; Spawn stays enabled). */

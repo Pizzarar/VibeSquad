@@ -1,3 +1,5 @@
+import { createDispatchSlots } from "../dispatch-slots.mjs";
+import { spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -49,7 +51,7 @@ import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
-import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
+import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole } from "../role-route.mjs";
@@ -83,8 +85,7 @@ import {
   routeOverrideLabel,
   routeRoleKeyOf,
   routeTierOf,
-  softCappedFamilies,
-  unknownQuotaFamilies,
+  quotaSnapshot,
 } from "../spawn-route.mjs";
 import { armRouteFor } from "../exp6-arm.mjs";
 import {
@@ -1800,6 +1801,7 @@ export interface Deps {
   /** Delay after agent.created before checking whether an idle 0-token agent needs its initial prompt redelivered. */
   firstPromptRedeliverMs?: number;
   /** Provider usage snapshot (array or () => array) used to fail over capped providers before spawn. */
+  dispatchSlots?: ReturnType<typeof createDispatchSlots>;
   usageProviders?: any[] | (() => any[]);
   /** Capped-provider map/array (tests inject this to avoid touching ~/.vibesquad/capped-providers.json). */
   cappedProviders?: any;
@@ -2051,6 +2053,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       Promise.resolve()
         .then(() => paseo.agents.ref(id).archive())
         .catch(() => deps.archiveAgent(id))
+        .then(() => slots.finish(id))
         .catch(() => {});
 
     /** Open (not archived, not closed) digest agents on the backend, optionally only those for `digestFor`. Throws if the list fails. */
@@ -2335,9 +2338,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             lane: labels.lane || labels.lead,
             stakes: labels.stakes,
             kind: labels.kind,
-            caps: cappedFamilies(usageNow),
-            softCaps: softCappedFamilies(usageNow, [], softOpts),
-            unknown: unknownQuotaFamilies(usageNow, [], softOpts),
+            ...quotaSnapshot(usageNow, [], softOpts),
             roles,
             ...armRouteFor(hint, labels["vs.arm"]),
             override: parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL]), // H1: the caller's provider/model still win here
@@ -2482,6 +2483,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      * The usage list spawn failover judges caps on: deps.usageProviders (quota reports) + every capped family as an
      * `exhausted` entry. Shared by before(agent.create), enforceProfileAfterSpawn and agent.created (P5c).
      */
+    const slots = deps.dispatchSlots ?? createDispatchSlots();
     const currentUsageList = (): any[] => {
       // Capped families FIRST: isProviderOverQuota reads the first entry that matches a family, so a quota report for the
       // same provider (antigravity-cli, codex) must not shadow its cap.
@@ -2509,7 +2511,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Failed, skipped and capped families first: isProviderOverQuota reads the first entry that matches a family.
         const usage: any[] = [...[...failed, ...skipped].map(exhausted), ...capped.map(exhausted), ...quota];
         // C fu1 L5: the respawned task's stakes/kind decide the soft line (kind=docs stays interruptible).
-        const fo = resolveProfileWithFailover(name, stored, usage, { stakes: work.stakes || undefined, kind: work.kind || undefined });
+        const fo = resolveProfileWithFailover(name, stored, usage, { slots, stakes: work.stakes || undefined, kind: work.kind || undefined });
         const alt = fo.failedOver ? (fo.profile as StoredProfile | null) : null;
         const fam = normalizeProviderFamily(alt?.provider);
         if (!alt?.provider || !fam || failed.has(fam) || skipped.has(fam)) return null;
@@ -2538,16 +2540,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const route = roleSpawnProfile(fromProfile, {
           stakes: stakes || undefined,
           kind: kind || undefined,
-          caps: cappedFamilies(usage, failedFam ? [failedFam] : []),
-          softCaps: softCappedFamilies(usage, failedFam ? [failedFam] : [], softOpts),
-          unknown: unknownQuotaFamilies(usage, failedFam ? [failedFam] : [], softOpts),
+          ...quotaSnapshot(usage, failedFam ? [failedFam] : [], softOpts), slots,
           roles,
         });
         const p = (route?.profile ?? null) as StoredProfile | null;
         // R10: spawn family (agy-claude runs on the antigravity-cli runner, a separate quota from Gemini).
         const fam = spawnFamily(p?.provider, p?.model);
-        // idea-1077: every rung capped = resolveRoute keeps a capped first hop (route.capped, "all-capped"). A spawn may wait
-        // there; a respawn would just die again on (or ignore the owner's cap of) that family: no alternate, the lead decides.
+        // An exhausted chain has no alternate for an automatic retry.
         if (route?.route?.capped) return null;
         return p?.provider && fam && fam !== failedFam ? p : null;
       }
@@ -2558,11 +2557,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 1: before agent.create ---------------------------------------
 
     stops.push(
-      server.before("agent.create", async (ctx: { request: any }) => {
+      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>) => void }) => {
         const t0 = Date.now();
         const st = stepTimer() as StepTimer & { team?: string; lane?: string };
+        let lease: any;
         try {
-          return await beforeAgentCreate(ctx, st);
+          const out = await beforeAgentCreate(ctx, st, value => { lease = value; });
+          if (lease) ctx.onDispatch?.(id => id ? slots.bind(lease.token, id) : slots.release(lease.token));
+          return out;
+        } catch (err) {
+          if (lease) await slots.release(lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
+          const failure = err as any;
+          if (failure?.code === "NO_ELIGIBLE_POOL") {
+            const labels = ctx.request.labels ?? ctx.request.config?.labels ?? {};
+            const team = labels.team || ctx.request.env?.VS_TEAM;
+            const lane = labels.lane || ctx.request.env?.VS_LANE;
+            const key = JSON.stringify([team, lane, failure.role]);
+            const temporary = Object.values(failure.exclusions).some(v => v === "canary-in-flight" || v === "reserved");
+            if (team && lane && !temporary) {
+              try {
+                await slots.noticeOnce(key, () => appendLog(team, {
+                  agent: "plugin", lane, type: "needs-you",
+                  text: `No eligible pool for ${failure.role}. Retry after capacity returns. ${JSON.stringify(failure.exclusions)}`,
+                }));
+              } catch (e) { log(`quota notice failed: ${e}`); }
+            }
+          }
+          throw err;
         } finally {
           log(`spawn-timing hook=${Date.now() - t0}ms`);
           const text = `hook-timing hook=before.agent.create ${st.summary()}`;
@@ -2577,7 +2598,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
       }),
     );
-    const beforeAgentCreate = async ({ request }: { request: any }, st: StepTimer & { team?: string; lane?: string }) => {
+    const beforeAgentCreate = async ({ request }: { request: any }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
         const config: any = request.config ?? {};
         const env = (request as any).env as Record<string, string> | undefined;
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
@@ -2634,6 +2655,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let matchedProfile = profileMatch?.profile ?? null;
 
         st.mark("match-profile");
+        slots.refresh();
         const usageList = currentUsageList();
         const stakesRaw = reqLabels.stakes || env?.VS_STAKES;
         const kindRaw = reqLabels.kind || env?.VS_KIND;
@@ -2654,7 +2676,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        let legacySpill: any;
         let roleRoute: {
+          refusal?: Error;
           profile: any;
           route: any;
           explicitCapped: boolean;
@@ -2811,9 +2835,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               writersUnresolved: reviewWriter?.unresolved === true,
               stakes: stakesRaw,
               kind: kindRaw,
-              caps: cappedFamilies(usageList, [provider]),
-              softCaps: softCappedFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
-              unknown: unknownQuotaFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
+              ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
+              slots, modality: config.modality ?? reqLabels.modality,
               roles,
               explicitModel: rawCallerModel,
               override: routeOverride,
@@ -2870,13 +2893,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const args = {
               stakes: reroute.stakes,
               kind: kindRaw,
-              caps: cappedFamilies(usageList, [provider]),
-              softCaps: softCappedFamilies(usageList, [provider], { stakes: reroute.stakes, kind: kindRaw, role: reroute.role }),
-              unknown: unknownQuotaFamilies(usageList, [provider], { stakes: reroute.stakes, kind: kindRaw, role: reroute.role }),
+              ...quotaSnapshot(usageList, [provider], { stakes: reroute.stakes, kind: kindRaw, role: reroute.role }),
+              slots, modality: config.modality ?? reqLabels.modality,
               roles: liveRoles(loadStoredProfiles()),
               explicitModel: rawCallerModel,
             };
             roleRoute = pinDirectRoute(roleSpawnProfile(reroute.role, args), reroute.role, args);
+            if (roleRoute?.refusal) throw roleRoute.refusal;
             if (roleRoute) {
               legacyRerouted = true;
               // As a failover relabel: a label-less spawn still carries the old name at agent.created, so
@@ -2902,6 +2925,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // Every carrier says the role, also when the role came by config.profile / env VS_PROFILE only (as failover relabels).
           reqLabels.profile = roleName;
         };
+        if (roleRoute?.refusal) throw roleRoute.refusal;
         if (roleRoute) applyRoleRoute(roleRoute);
 
         /** idea-1517 M3: an old review name whose own (non-writer) family is hard-capped with no non-writer family left. */
@@ -2913,10 +2937,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const wasExplicit = Boolean(profileMatch?.explicit);
 
         // Auto-failover: when the matched profile's provider is over quota or capped, switch
-        // to its healthy counterpart before the session is created. Only when usage/capped
-        // data is actually present (tests or on-disk), so normal spawns are unaffected.
+        // to its healthy counterpart before the session is created. No data still
+        // requires admission against the shared unknown-quota canary.
         // Role routes already walked their provider list in resolveRoute.
-        if (!roleRoute && usageList.length > 0 && matchedProfile) {
+        if (!roleRoute && matchedProfile) {
           // Only fail over a fuzzy match when the caller is actually on the matched profile's
           // provider (or left the provider blank). A role/title/cwd inference that picked a
           // default profile must never drag the caller onto another provider, e.g. a fuzzy
@@ -2955,7 +2979,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               lane: routeLane,
               stakes: stakesRaw,
               kind: kindRaw,
-              role: matchedProfile.name,
+              role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
               ...(writerFams.length
                 ? {
                     // rn-db2035b45de2 L5: never a writer-family candidate. A Claude-written scope with gemini + opencode
@@ -2966,6 +2990,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   }
                 : {}),
             });
+            legacySpill = fo.spill;
+            if (fo.refusal && !writerFams.length) throw fo.refusal;
             if (writerFams.length && !fo.failedOver && fo.reason) legacyReviewHardCapped = String(fo.reason);
             if (fo.failedOver && fo.profile) {
               if (fo.softFailover && fo.reason) softFailoverReason = fo.reason;
@@ -3020,9 +3046,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               writersUnresolved: reviewWriter.unresolved === true,
               stakes: stakesRaw,
               kind: kindRaw,
-              caps: cappedFamilies(usageList, [provider]),
-              softCaps: softCappedFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
-              unknown: unknownQuotaFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
+              ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: "Review" }),
+              slots, modality: config.modality ?? reqLabels.modality,
               roles: liveRoles(loadStoredProfiles()),
             });
             const lineFam = String(hit?.route?.crossLine?.family ?? "");
@@ -3075,6 +3100,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         const role = explicitRole || matchedProfile?.role || titleRole || "worker";
+
+        const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
+        // Claim after the final review decision and before any
+        // checkout or prompt I/O. The outer hook rolls back rejected creates.
+        if (matchedProfile && (wasExplicit || legacySpill)) {
+          const pool = keepCaller && provider ? spawnFamily(provider, config.model) : spawnFamily(matchedProfile.provider, matchedProfile.model);
+          const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
+          const q = poolQuota(pool, usageList);
+          if (q.overQuota) throw spillRefusal(key, { [pool]: q.reason });
+          const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
+          onReserve(await slots.reserve(pool, key, q, reqAgentId, `${title}::${cwd}`, noticeKey));
+        }
 
         // idea-1331: refuse writer worker spawns whose cwd resolves to a git main checkout (gitDir == commonDir),
         // before the worker spends a full turn only to have runner/git-guard.mjs block its commit.
@@ -3210,7 +3247,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
 
         st.mark("resolve-identity-labels");
-        const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
         if (matchedProfile && profileMatch?.explicit && !keepCaller) {
           const now = Date.now();
           for (const [k, ts] of beforeConfiguredSpawns) {
@@ -3381,9 +3417,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               lane: routeLane,
               stakes: stakesRaw,
               kind: kindRaw,
-              caps: cappedFamilies(usageList, [provider]),
-              softCaps: softCappedFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
-              unknown: unknownQuotaFamilies(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
+              ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
               explicitModel: rawModel,
             });
             if (meta) {
@@ -3435,6 +3469,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 : "unknown"
               : "",
           });
+          const spill = roleRoute?.route?.spill ?? legacySpill;
+          if (spill) {
+            const requestedTier = routeTierOf(requestedProfileName, stakesRaw) || routeTier;
+            logProfileMetric(reqLabels, cwd, `spill: source=${spill.source || landedRoute} exclusions=${JSON.stringify(spill.exclusions)} chosen=${landedRoute} tier=${requestedTier} model=${next.model}`, reqAgentId ? [reqAgentId] : []);
+          }
           logProfileMetric(reqLabels, cwd, `route: ${routeText}`, reqAgentId ? [reqAgentId] : []);
           // R2 (PLAN_PER_ROLES_LADDER_1125): the reason the spawn SHOWS (`Role · model · reason`: drawer header, spawn_worker
           // result) rides the label as ` why=<reason>` (server/spawn-reason.mjs); the `route:` metric above keeps its fields.
@@ -3774,6 +3813,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let timedTeam = "";
         let timedLane = "";
         try {
+          await slots.bindPending(agent.id, `${agent.title ?? ""}::${agent.cwd ?? ""}`, spawnFamily(agent.provider, agent.model))
+            .catch(e => log(`dispatch bind failed: ${e}`));
           const { snap: me, labels, fromPayload } = await labelsFor(paseo, agent);
           st.mark("labels-for");
           if (fromPayload && Object.keys(labels).length === 0) {
@@ -4088,6 +4129,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           { paseo }: { paseo: any },
         ) => {
           paseoApi = paseo;
+          await slots.finish(agent?.id, outcome.kind === "failed").catch(e => log(`dispatch release failed: ${e}`));
           markTurnSeen(agent?.id);
           try {
             if (outcome.kind === "failed") {
@@ -4301,6 +4343,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         server.on("agent.upstream_exit" as any, async (payload: { agent: any; error?: string; ts?: number; quota?: boolean }, { paseo }: { paseo: any }) => {
           paseoApi = paseo;
           try {
+            await slots.finish(payload?.agent?.id, true).catch(e => log(`dispatch release failed: ${e}`));
             await respawnAfterUpstreamExit(paseo, payload?.agent, payload ?? {});
           } catch (err) {
             log(`upstream respawn failed for ${payload?.agent?.id}: ${err}`);

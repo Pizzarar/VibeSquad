@@ -1104,6 +1104,7 @@ export class RunnerBackend {
       timing.parts[name] = now - timing.last;
       timing.last = now;
     };
+    let settleDispatch;
     try {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
       // before("agent.create"): the plugin's prompt layering + spawn guard, in-process so every spawn path (UI, MCP, vs CLI) gets it.
@@ -1128,7 +1129,7 @@ export class RunnerBackend {
         let hookFailed = false;
         let out;
         try {
-          out = await host.before("agent.create", { request }).catch((err) => {
+          out = await host.before("agent.create", { request, onDispatch: settle => { settleDispatch = settle; } }).catch((err) => {
             if (err?.spawnRefused) throw err;
             hookFailed = true;
             console.warn(`[vibesquad] runner spawn hook failed: ${err}`);
@@ -1181,12 +1182,18 @@ export class RunnerBackend {
           meta,
         }, as)).id;
       } finally { mark("post"); }
+      if (settleDispatch) {
+        const settle = settleDispatch;
+        settleDispatch = undefined;
+        await settle(id).catch(err => console.warn(`dispatch bind: ${err}`));
+      }
       let agent;
       try { agent = (await this.fetchAgent(id)).agent; } finally { mark("get"); }
       try { await this.refreshLaneWhosHere(agent.labels?.lane); } finally { mark("whos"); }
       Object.defineProperty(agent, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });
       return agent;
     } catch (err) {
+      if (settleDispatch) await settleDispatch().catch(e => console.warn(`dispatch release: ${e}`));
       try {
         if (err && (typeof err === "object" || typeof err === "function")) {
           Object.defineProperty(err, SPAWN_TIMING, { value: timing.parts, enumerable: false, configurable: true });

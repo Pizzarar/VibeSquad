@@ -483,7 +483,7 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     // The dialog feeds the badge from that same GET (useProfiles), not the bare capped list.
     const tsx = readFileSync(new URL("../src/TeamActions.tsx", import.meta.url), "utf8");
     assert.match(tsx, /roleLandingPick\(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane\)/);
-    assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, disabled: disabledRoutes, softCapped, quotaUnknown \};/g) ?? []).length, 2, "New Agent + Add Buddy");
+    assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins \};/g) ?? []).length, 2, "New Agent + Add Buddy");
   } finally {
     if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
     else process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = prev;
@@ -672,7 +672,7 @@ test("fu1 L5: a kind=docs worker respawned after a quota death stays interruptib
   try {
     const docs = await respawn("rn-fu1-docs", { kind: "docs" });
     assert.equal(docs.length, 1);
-    assert.equal(spawnFamily(docs[0].provider, docs[0].model), "claude", "kind=docs is interruptible: its soft Claude pool still takes it");
+    assert.equal(spawnFamily(docs[0].provider, docs[0].model), "antigravity-cli", "failed source triggers ranking by remaining margin even for docs");
     const normal = await respawn("rn-fu1-normal", {});
     assert.equal(normal.length, 1);
     assert.equal(spawnFamily(normal[0].provider, normal[0].model), "antigravity-cli", "normal work skips the soft Claude pool");
@@ -725,7 +725,7 @@ test("C fu2 m1/m3/L1: shared soft formatter, short soft gloss, arm soft-skip lab
   // Gemini-first role (Review) soft hop to Claude names Gemini.
   const reviewSoft = roleSpawnConfig("Review", { stakes: "normal", usageList: [row("antigravity-cli", 82), row(AGY_CLAUDE_FAMILY, 20), row("claude", 20)] });
   assert.equal(reviewSoft.route.softFailover, true);
-  assert.equal(reviewSoft.route.softReason, "antigravity-cli pool 82% >= soft 70: interruptible only -> agy-claude");
+  assert.equal(reviewSoft.route.softReason, "antigravity-cli pool 82% >= soft 70: interruptible only -> claude");
   assert.equal(formatSoftReason(reviewSoft.route.softReason), "Gemini pool at 82%, soft line 70%");
 
   // agy-claude -> Gemini soft hop names Claude (AGY).

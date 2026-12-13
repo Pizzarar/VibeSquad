@@ -13,7 +13,7 @@ import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { cappedFamilies as quotaCappedFamilies, disabledRoutes, softCappedFamilies, unknownQuotaFamilies } from "./spawn-route.mjs";
+import { quotaSnapshot, disabledRoutes } from "./spawn-route.mjs";
 import { getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
 import { buildRolesFromProfiles, loadRoles, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
 import { ROLE_TABLE, isHiddenRole } from "./role-route.mjs";
@@ -83,11 +83,10 @@ function quotaRouteState(usage, profilesPath) {
     const live = Array.isArray(usage) ? usage : liveQuotaUsage();
     const list = [...disk.map((id) => ({ id, status: "exhausted", usedPct: 100 })), ...live];
     const opts = { ignoreDiskCaps: true, profilesPath };
-    return {
-      capped: [...new Set([...disk, ...quotaCappedFamilies(list, [], opts)])],
-      softCapped: softCappedFamilies(list, [], opts),
-      quotaUnknown: unknownQuotaFamilies(list, [], opts),
-    };
+    const { caps, softCaps, unknown, quota } = quotaSnapshot(list, [], opts);
+    return { capped: [...new Set([...disk, ...caps])], softCapped: softCaps, quotaUnknown: unknown,
+      margins: Object.fromEntries(Object.entries(quota).filter(([, q]) => !q.overQuota && Number.isFinite(q.usedPct))
+        .map(([pool, q]) => [pool, q.hard - q.usedPct])) };
   } catch {
     return { capped: disk, softCapped: {}, quotaUnknown: [] };
   }
@@ -96,21 +95,25 @@ function quotaRouteState(usage, profilesPath) {
 export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
   const loaded = loadRoles(profilesPath);
   const quota = quotaRouteState(usage, profilesPath);
+  const disabled = disabledRoutes(profilesPath);
+  const roles = Object.fromEntries(Object.entries(loaded.roles).map(([key, role]) =>
+    [key, { ...role, providers: role.providers.filter(p => !disabled.has(p)) }]));
   return {
     ok: true,
     source: loaded.source,
     schemaVersion: loaded.schemaVersion,
-    roles: loaded.roles,
+    roles,
     hiddenRoles: Object.keys(loaded.roles).filter((k) => isHiddenRole(k, loaded.roles)),
     ladder: loadTierLadder(ladderPath),
     ladderDefaults: JSON.parse(JSON.stringify(DEFAULT_TIER_LADDER)),
     tiers: [...TIERS],
     efforts: [...EFFORT_VALUES],
-    providers: [...ROLE_PROVIDERS],
-    disabled: [...disabledRoutes(profilesPath)],
+    providers: ROLE_PROVIDERS.filter(p => !disabled.has(p)),
+    disabled: [...disabled],
     capped: quota.capped,
     softCapped: quota.softCapped,
     quotaUnknown: quota.quotaUnknown,
+    margins: quota.margins ?? {},
     path: getProfilesPath(profilesPath),
   };
 }

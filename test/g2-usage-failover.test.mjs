@@ -54,9 +54,9 @@ test("G2: claude under soft (69%) does not fail over; 94% is under hard (95%) an
   assert.equal(fo94.failedOver, true);
   assert.equal(fo94.profile.name, "Lead - Gemini");
   assert.match(fo94.reason, /pool 94% >= soft 70: interruptible only -> antigravity-cli/);
-  // When every family is past soft, 94% (under hard) stays on Lead - Claude.
+  // When every family is past soft, the larger remaining margin wins.
   const allSoft = usage([row("claude", 94), row("antigravity-cli", 80), row("opencode", 80)]);
-  assert.equal(leadFo(allSoft).failedOver, false);
+  assert.equal(leadFo(allSoft).failedOver, true);
 });
 
 test("G2: a stale reading (last check older than the 5h bound) never triggers a switch", () => {
@@ -192,7 +192,7 @@ test(
 test(
   "G2 hook: a spawn that already failed over upstream (`vs.failover` label or VS_FAILOVER env) shows why=failover",
   withHome(async () => {
-    const h = harness({ cappedProviders: {}, usageProviders: [] });
+    const h = harness({ cappedProviders: {}, usageProviders: usage([row("antigravity-cli", 10)]) });
     try {
       const gem = { provider: "antigravity-cli", model: "gemini-4-neon" };
       const plain = await h.spawn(gem, { profile: "Lead - Gemini" });
@@ -251,12 +251,10 @@ test(
     assert.match(softOver.failover?.reason ?? "", /pool 94% >= soft 70: interruptible only -> antigravity-cli/);
 
     // Gemini capped (`vs cap`) while Claude is >=95%: never hop onto the capped counterpart (the walk goes on, as the hook's).
-    const gemCapped = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders: freshClaude(99) });
-    assert.notEqual(gemCapped.spawnCfg.provider, "antigravity-cli");
-    // Every alternative capped: the requested Claude lead runs (no failover to report).
-    const allCapped = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli", "opencode", "codex"], usageProviders: freshClaude(99) });
-    assert.equal(allCapped.spawnCfg.provider, "claude");
-    assert.equal(allCapped.failover, null);
+    for (const cappedProviders of [["antigravity-cli"], ["antigravity-cli", "opencode", "codex"]]) {
+      assert.throws(() => resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders, usageProviders: freshClaude(99) }),
+        { code: "NO_ELIGIBLE_POOL" });
+    }
 
     // Role-name lead: a `vs cap` on Gemini wins over a fresh Gemini quota row that says 10% (caps are read first).
     const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders: [{ id: "antigravity-cli", usedPct: 10 }] });
@@ -347,7 +345,7 @@ test(
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
     assert.equal(res.failover?.to, "Lead - Gemini");
     // An explicit (empty) usageProviders still overrides the live default.
-    const explicit = await runHandoff(env, { usageProviders: [] });
+    const explicit = await runHandoff(env, { usageProviders: usage([row("antigravity-cli", 10)]) });
     assert.equal(explicit.payload.config.provider, "claude");
     assert.equal(explicit.res.failover, undefined);
   }),

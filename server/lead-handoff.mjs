@@ -626,6 +626,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
   if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || isProfileDisabled(profile, profileOpts))) {
     const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane });
+    if (fo.refusal) throw fo.refusal;
     if (fo.failedOver && fo.profile) {
       failover = { from: profile.name, to: fo.profile.name, reason: fo.reason };
       profile = fo.profile;

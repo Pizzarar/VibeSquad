@@ -1,3 +1,4 @@
+import { poolIds } from "./headroom-spill.mjs";
 // Provider/model/mode catalog + runner usage rollups + runner settings for the UI (runner pilot B9).
 // /__vibesquad/providers[/models|/modes|/usage|/settings]. Shapes match what src/paseoProviders.ts got from the
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
@@ -16,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
 import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
-import { capKin, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
+import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
 import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
@@ -319,15 +320,17 @@ function profileList(home) {
 export function buildCatalog({ probes, home, codexCachePath } = {}) {
   const settings = loadRunnerSettings(home);
   const profiles = profileList(home);
+  const disabledPools = disabledFamilies({ profilesPath: getProfilesPath(home ? join(home, "profiles.json") : undefined) });
   const probeBy = new Map((probes ?? []).map((p) => [p.provider, p]));
   const customRunnable = [...customProviders().values()].filter((c) => c.launch);
   const ids = [...new Set([...Object.keys(PROBE_COMMANDS), ...Object.keys(ACP_PROVIDERS), ...customRunnable.map((c) => c.id), ...Object.keys(settings.providers)])];
   const out = {};
   for (const id of ids) {
+    if (disabledPools.has(id)) continue;
     const cfg = settings.providers[id] ?? {};
     const models = new Map();
     const add = (mid, label, source, description = "") => {
-      if (mid && !models.has(mid)) models.set(mid, { id: mid, label: label || mid, description: description || `from ${source}`, source });
+      if (mid && !models.has(mid) && !disabledPools.has(spawnFamily(id, mid))) models.set(mid, { id: mid, label: label || mid, description: description || `from ${source}`, source });
     };
     for (const [mid, label] of BASE_MODELS[id] ?? []) add(mid, label, "built-in");
     for (const m of cachedModelLists()[id]?.models ?? []) add(m.id, m.label, "cli probe");
@@ -3610,6 +3613,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     for (const e of recentErrors) out.push(`- ${e.profile || e.role} (${e.agentId}): ${clip(e.message)}`);
   }
   const profiles = profileList(home);
+  const disabledPools = disabledFamilies({ profilesPath: getProfilesPath(home ? join(home, "profiles.json") : undefined) });
   out.push(`Active profiles: ${profiles.map((p) => `${p.name} (${p.role}/${p.provider}/${p.model})`).join("; ")}.`);
   const caps = turnCapsFromEnv();
   out.push(`Runner turn caps: ${Object.entries(caps).map(([k, v]) => `${k}=${v}`).join(" ")}.`);
@@ -4290,7 +4294,7 @@ const ROUTING_ALLCAPPED_LIMIT = 500; // every all-capped row in 7d is kept (rare
  *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
  */
 function buildRoutingHealth({ agents, merged, now, since, until }) {
-  const ids = new Set([...PROVIDER_IDS, ...customProviders().keys()]);
+  const ids = new Set(poolIds([], "runners"));
   const idOf = (raw) => providerRowId(raw, ids) ?? (String(raw ?? "").trim().toLowerCase().split("/")[0] || "unknown");
   const weekAgo = now - PROVIDER_ROW_WINDOW_DAYS * 86400_000;
   const rp = new Map();
@@ -4417,10 +4421,10 @@ function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage,
  */
 function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until, goUsage = null, codexPlanType = null }) {
   const customs = customProviders();
-  const defs = [
-    ...PROVIDER_IDS.map((id) => ({ id, label: REGISTRY_PROVIDERS[id].label || id, family: REGISTRY_PROVIDERS[id].family ?? id, custom: false })),
-    ...[...customs.values()].map((c) => ({ id: c.id, label: c.label || c.id, family: c.family ?? c.id, custom: true })),
-  ];
+  const defs = poolIds([], "runners").map(id => {
+    const row = REGISTRY_PROVIDERS[id] ?? customs.get(id);
+    return { id, label: row.label || id, family: row.family ?? id, custom: customs.has(id) };
+  });
   const ids = new Set(defs.map((d) => d.id));
   const today = dayOf(now);
   const weekAgo = dayOf(now - (PROVIDER_ROW_WINDOW_DAYS - 1) * 86400_000);

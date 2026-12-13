@@ -947,6 +947,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
           lane: laneId,
           ...(body.cappedProviders !== undefined ? { cappedProviders: body.cappedProviders } : {}),
         });
+        if (fo.refusal) throw fo.refusal;
         if (fo.failedOver && fo.profile) {
           failoverFrom = fo.fromProfile;
           profile = fo.profile;
