@@ -573,7 +573,7 @@ export const DEMO_ROLES: RolesMap = {
   "ux-review": demoRole("UX Review", "mid", ["claude", "antigravity-cli"], "Judge the whole window after UI merges; write docs/UX_REVIEW_<lane>_R<n>.md only.", ["playwright"]),
   "pre-check": demoRole("Pre-check", "cheap", ACO, "Cheap mechanical checks before a human looks."),
   "art-director": demoRole("Art Director", "mid", ACO, "Palette, references, 1440x900 screenshots.", ["playwright"]),
-  "art-painter": demoRole("Art Painter", "top", CAO, "Paint the approved direction.", ["playwright"]),
+  "art-painter": demoRole("Art Painter", "mid", CAO, "Paint the approved direction.", ["playwright"]),
 };
 export const DEMO_LADDER: Ladder = {
   claude: { top: { model: "claude-opus-5-5", effort: "high" }, mid: { model: "claude-sonnet-5-5", effort: "medium" }, cheap: { model: "claude-haiku-5-5", effort: "low" } },

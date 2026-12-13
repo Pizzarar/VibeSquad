@@ -146,6 +146,22 @@ test("done check: Review + normal -> gemini-4-neon (antigravity first)", () => {
   assert.equal(resolveRoute({ role: "review" }).provider, A); // missing stakes = normal
 });
 
+test("Art Painter uses Sonnet and mid-tier failover at normal stakes, and the top rung at Tier A", () => {
+  const role = "Art Painter";
+  const normal = resolveRoute({ role, stakes: "normal" });
+  assert.deepEqual([normal.provider, normal.model, normal.effort, normal.tier], [AGY, "claude-sonnet-5-5-medium", "medium", "mid"]);
+  const direct = resolveRoute({ role, caps: [AGY] });
+  assert.deepEqual(pick(direct), SONNET_MED);
+  assert.equal(direct.tier, "mid");
+  const gemini = resolveRoute({ role, caps: [AGY, C] });
+  assert.deepEqual(pick(gemini), NEON_AE);
+  assert.equal(gemini.tier, "mid");
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const top = resolveRoute({ role, stakes, caps: [AGY] });
+    assert.deepEqual([top.provider, top.model, top.effort, top.tier], [C, "claude-opus-5-5", "high", "top"]);
+  }
+});
+
 test("done check: capped claude + Lead -> antigravity top rung", () => {
   for (const caps of [[C], new Set(["anthropic"]), { claude: true, opencode: false }]) {
     const r = resolveRoute({ role: "lead", stakes: "normal", caps });
@@ -211,7 +227,7 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
     "ux-review": "mid",
     "pre-check": "cheap",
     "art-director": "mid",
-    "art-painter": "top",
+    "art-painter": "mid",
   });
   assert.equal(resolveRoute({ role: "Pre-check", stakes: "tierA-security" }).model, "gemini-4-neon");
   // A2 (idea-986): mechanical walks the cheap order (Gemini Flash > Claude Haiku > opencode), also for a claude-first role.
