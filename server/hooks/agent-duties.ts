@@ -52,7 +52,7 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
-import { legacyReviewMidRung } from "../role-route.mjs";
+import { legacyReviewMidRung, lookupRole } from "../role-route.mjs";
 import { normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
@@ -959,6 +959,11 @@ export function sameLaneRole(
 export function isDigestNoise(labels: Labels, title?: string | null): boolean {
   const job = String(labels.job ?? "").trim();
   return !job || /\bprobe/i.test(job) || /\bprobe/i.test(String(title ?? ""));
+}
+
+function isArtDirectorRun(agent?: Pick<AgentSnap, "profile" | "role"> & { labels?: Labels } | null): boolean {
+  return [agent?.profile, agent?.role, agent?.labels?.profile, agent?.labels?.role]
+    .some((name) => lookupRole(name)?.key === "art-director");
 }
 
 /** idea-352: cap on a worker's final message forwarded inside the lead's [done] wake. */
@@ -4352,11 +4357,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     /**
-     * SPAWN_LEAKS_1213 #5: inline/deterministic worker turn digest (zero digest agent boots).
-     * Skips digest agents, noise/probe workers, and Art Director duet turns (the Painter carries the final).
+     * SPAWN_LEAKS_1213 #5: summarize worker turns inline regardless of provider availability.
+     * Skip digest agents, noise/probe workers, and Art Directors.
      */
     async function spawnDigest(paseo: Paseo, worker: any, turnId: string | null, labels: Labels, snapWorker?: AgentSnap | null) {
-      if (isDigestAgent(labels, worker.title) || isDigestNoise(labels, worker.title) || isDuetDirector(labels)) return;
+      if (isDigestAgent(labels, worker.title) || isDigestNoise(labels, worker.title)
+        || isArtDirectorRun(worker) || isArtDirectorRun(snapWorker)) return;
       const workerId = String(worker.id ?? "").trim();
       if (!workerId) return;
       // An archived worker never gets a new digest.
@@ -4392,7 +4398,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       try {
         if ((turnEpoch.get(workerId) ?? 0) !== epoch) return;
         const fresh = await snap(paseo, workerId);
-        if (fresh?.archivedAt) return;
+        if (fresh?.archivedAt || isArtDirectorRun(fresh)) return;
         if (isWorkerBusy(fresh)) {
           digested.delete(workerId);
           persistDigestedTurn(workerId, null);
