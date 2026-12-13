@@ -526,6 +526,14 @@ test("vs restart: --timeout must be a positive integer; unsafe launch args rejec
   await assert.rejects(assertRestartCaller(as("lead", "bug-chaser"), teams, agentEnv), /only the owner or the Overlord/, "a non-hub lead");
   await assert.rejects(assertRestartCaller(as("brainstorm", "vibesquad"), teams, agentEnv), /only the owner/);
   await assert.doesNotReject(assertRestartCaller(as("lead", "vibesquad"), teams, agentEnv), "hub lead = Overlord");
+  const multiple = [
+    { id: "vibesquad", lanes: [{ id: "current", hub: true }, { id: "retired", hub: true, state: "removed" }] },
+    { id: "other", lanes: [{ id: "foreign", hub: true, aliases: ["elsewhere"], code: "oth" }] },
+  ];
+  await assert.doesNotReject(assertRestartCaller(as("lead", "current"), multiple, agentEnv));
+  for (const lane of ["retired", "foreign", "elsewhere", "@oth"]) {
+    await assert.rejects(assertRestartCaller(as("lead", lane), multiple, agentEnv), /only the owner or the Overlord/, lane);
+  }
   // X1d guard: an rn- id without a token is a 403 before the runner is asked, even if VS_ROLE/VS_LANE/VS_TEAM claim to be
   // the Overlord; the disk record is never consulted (the X1a-X1b rollout fallback and its flag are gone).
   const spoof = { VS_AGENT_ID: "rn-deadbeef0000", VS_ROLE: "lead", VS_LANE: "vibesquad", VS_TEAM: "vibesquad" };

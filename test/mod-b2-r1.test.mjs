@@ -114,6 +114,16 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   ]);
 });
 
+test("provider patches trim and lowercase IDs for both actions", async () => {
+  const id = "  ClAuDe  ";
+  const disabled = await as("hub", "POST", { action: "disable", id });
+  assert.equal(disabled.status, 200, disabled.text);
+  assert.deepEqual(disabled.json.disabled, ["claude"]);
+  const enabled = await as("hub", "PUT", { action: "enable", id });
+  assert.equal(enabled.status, 200, enabled.text);
+  assert.deepEqual(enabled.json.disabled, []);
+});
+
 test("vs provider validates registry IDs and applies only the requested switch as the verified caller", async () => {
   const { commandProvider } = await import("../cli/vs.mjs");
   const { PROVIDER_IDS, AGY_CLAUDE_FAMILY } = await import("../server/provider-registry.mjs");

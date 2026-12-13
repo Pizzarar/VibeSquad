@@ -22,6 +22,7 @@ const sha256Hex = (v) => createHash("sha256").update(v).digest("hex");
 const HOME = tmp("vs-gate-home-");
 const ROOT = tmp("vs-gate-root-");
 process.env.VIBESQUAD_HOME = HOME;
+process.env.VIBESQUAD_PROFILES_PATH = path.join(HOME, "profiles.json");
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 delete process.env.VS_AGENT_ID;
 delete process.env.PASEO_AGENT_ID;
@@ -38,7 +39,7 @@ const { authorizeBuddyRestartRequest } = await import("../server/brainstorm.mjs"
 const { createVibesquadMiddleware, AGENT_WRITE_ALLOWLIST } = await import("../server/vibesquad-api.mjs");
 
 const TEAMS = [
-  { id: "sq", name: "Squad", paths: [], lanes: [{ id: "sq", name: "Hub", hub: true }, { id: "art", name: "Art" }, { id: "fresh", name: "Fresh" }, { id: "ui", name: "UI" }] },
+  { id: "sq", name: "Squad", paths: [], lanes: [{ id: "sq", name: "Hub", hub: true }, { id: "art", name: "Art" }, { id: "fresh", name: "Fresh" }, { id: "ui", name: "UI" }, { id: "retired", hub: true, state: "removed" }] },
   { id: "oth", name: "Other", paths: [], lanes: [{ id: "oth", name: "Oth Hub", hub: true }, { id: "oth-main", name: "Oth Main" }] },
 ];
 writeFileSync(path.join(ROOT, "teams.json"), JSON.stringify({ teams: TEAMS }), "utf8");
@@ -116,6 +117,22 @@ const seedCards = () => writeInboxCards([
   { id: "idea-9", text: "oth card", teamId: "oth", laneId: "oth-main", status: "parked", createdAt: "2026-11-11T00:00:00.000Z" },
 ]);
 const logBody = (over = {}) => ({ team: "sq", lane: "art", type: "metric", text: "t", ...over });
+
+test("global provider writes require the owner or the owner's live hub lead", async () => {
+  const route = "/__vibesquad/providers/disabled";
+  const otherHub = mk({ team: "oth", lane: "oth", role: "lead", labels: {} });
+  const foreignLane = mk({ team: "sq", lane: "oth", role: "lead", labels: {} });
+  const retired = mk({ team: "sq", lane: "retired", role: "lead", labels: {} });
+  for (const method of ["POST", "PUT"]) {
+    for (const who of [otherHub, foreignLane, retired]) {
+      assert.equal((await call(who, method, route, { disabled: [] })).status, 403, method + " " + who);
+    }
+    for (const who of [ids.overlord, "header"]) {
+      const result = await call(who, method, route, { disabled: [] });
+      assert.equal(result.status, 200, result.text);
+    }
+  }
+});
 
 test("X1c: callerFromRequest: owner header / cookie → owner; nothing → unknown (an empty id is never the owner); agent headers win over owner proof; bad agent headers → denied 403", async () => {
   const req = (headers) => ({ headers: { host: "127.0.0.1", ...headers }, socket: { localAddress: "127.0.0.1", remoteAddress: "127.0.0.1" }, method: "POST" });

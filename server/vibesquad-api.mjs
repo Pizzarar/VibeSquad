@@ -1422,9 +1422,9 @@ export function resolveRestartTip({ repoRoot = syncRepoRoot(), timeoutMs = 5000 
   });
 }
 /** Where restart-feedback lines for an owner request are logged: the vibesquad Squad's hub lane, else the first hub lane (cli ownerHubLane). */
-function ownerHubLaneOf(rootDir) {
+function ownerHubLaneOf(rootDirOrTeams) {
   let teams = [];
-  try { teams = loadTeamsRegistry(rootDir); } catch { teams = []; }
+  try { teams = loadTeamsRegistry(rootDirOrTeams); } catch { teams = []; }
   const order = [...(Array.isArray(teams) ? teams : [])].sort((a, b) => (a.id === "vibesquad" ? -1 : b.id === "vibesquad" ? 1 : 0));
   for (const t of order) {
     const hub = (t.lanes ?? []).find((l) => isHubLane(t, l));
@@ -1704,19 +1704,27 @@ async function handlePushTest(req, res) {
 async function handleProvidersDisabled(req, res, caller, rootDir) {
   try {
     if (req.method === "GET") return sendFor(req, res, 200, { ok: true, disabled: readDisabledProviders() });
-    const seat = caller.kind === "agent" && hubLeadSeat(caller, loadTeamsRegistry(rootDir));
-    if (caller.kind !== "owner" && !seat) return sendJson(res, 403, { error: "only the owner or Overlord may change disabled providers" });
+    let seat;
+    if (caller.kind !== "owner") {
+      const teams = loadTeamsRegistry(rootDir);
+      seat = caller.kind === "agent" && hubLeadSeat(caller, teams);
+      const hub = ownerHubLaneOf(teams);
+      if (!seat || seat.team.id !== hub.team || seat.lane.id !== hub.lane) {
+        return sendJson(res, 403, { error: "only the owner or Overlord may change disabled providers" });
+      }
+    }
     if (req.method !== "POST" && req.method !== "PUT") return sendJson(res, 405, { error: "method not allowed" });
     const body = await readCleanBody(req);
     const patch = body.disabled === undefined && ["disable", "enable"].includes(body.action);
-    if (patch && !providerSwitchIds().includes(body.id)) return sendJson(res, 400, { error: "unknown provider or route pool" });
+    const patchId = typeof body.id === "string" ? body.id.trim().toLowerCase() : "";
+    if (patch && !providerSwitchIds().includes(patchId)) return sendJson(res, 400, { error: "unknown provider or route pool" });
     if (!patch && !Array.isArray(body.disabled)) return sendJson(res, 400, { error: "disabled must be an array of provider ids" });
     const result = await withFileLock(getProfilesPath(), () => {
       const before = readDisabledProviders();
       const wanted = new Set((patch ? before : body.disabled).map((x) => String(x ?? "").trim().toLowerCase()));
       if (patch) {
-        if (body.action === "disable") wanted.add(body.id);
-        else wanted.delete(body.id);
+        if (body.action === "disable") wanted.add(patchId);
+        else wanted.delete(patchId);
       }
       if (PROVIDER_IDS.length && PROVIDER_IDS.every((id) => wanted.has(id))) return null;
       const after = writeDisabledProviders([...wanted]);
