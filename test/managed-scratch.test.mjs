@@ -17,6 +17,8 @@ import {
   createLocalScratch,
   createRemoteScratch,
   formatScratchList,
+  generatedRoot,
+  generatedUnitDir,
   inferScratchKey,
   listLocalScratch,
   listRemoteScratch,
@@ -427,6 +429,135 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     assert.equal(s["local/u-other"], undefined);
     assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-auto"));
     assert.ok(logs.some((t) => /^scratch-autosweep removed host=mediapp unit=repo\/u-auto branch=u-auto bytes=7$/.test(t)), logs.join("\n"));
+  }));
+
+test("merge tick prunes generated renders without a scratch registry and preserves the manifest", () =>
+  withTmp(async (tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const scratchRoot = join(tmp, "absent-scratch");
+    initRepo(repo);
+    unitBranch(repo, join(sanct, "repo"), "art-close", { merge: false });
+    unitBranch(repo, join(sanct, "repo"), "art-open", { merge: false, keepWt: true });
+    assert.equal(generatedRoot(), join(process.env.VIBESQUAD_HOME, "generated"));
+    const make = (lane, unit) => {
+      const dir = generatedUnitDir("repo", lane, unit);
+      for (const round of ["r1", "r2", "r3"]) mkdirSync(join(dir, round), { recursive: true });
+      for (const file of ["r1/draft.png", "r2/canon.png", "r2/pin.png", "r2/legacy.png", "r2/draft.png", "r3/unlisted.png", "gallery.png"]) {
+        writeFileSync(join(dir, file), file);
+      }
+      const manifest = {
+        unit, lane, kind: "cast", entries: [
+          { file: "r1/draft.png", prompt: "Étude" },
+          { file: "r2/canon.png", promotedTo: "art/canon.png" },
+          { file: "r2/pin.png", pinned: true },
+          { file: "r2/legacy.png", canonPath: "art/legacy.png" },
+          { file: "r2/draft.png", pinned: false },
+        ],
+      };
+      writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest), "utf8");
+      return { dir, manifest };
+    };
+    const closed = make("art", "art-close");
+    const open = make("art", "art-open");
+    const pinned = make("pinned-lane", "art-close");
+    const live = make("live-lane", "art-close");
+    const malformed = make("malformed-lane", "art-close");
+    const missing = make("missing-lane", "art-close");
+    writeFileSync(join(pinned.dir, SCRATCH_KEEP_MARKER), "");
+    writeFileSync(join(malformed.dir, "manifest.json"), "{");
+    rmSync(join(missing.dir, "manifest.json"));
+    const snapshot = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true })
+      .map((ent) => {
+        const file = join(ent.parentPath, ent.name);
+        return [file, ent.isFile() ? readFileSync(file, "utf8") : null];
+      }).sort();
+    const untouched = [open, pinned, live, malformed].map(({ dir }) => [dir, snapshot(dir)]);
+    const before = snapshot(closed.dir);
+    const agents = [{ id: "w", cwd: live.dir, status: "running" }];
+    const opts = { root: sanct, scratchRoot, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => NOW };
+    const dry = createWorktreeAutoSweep(opts);
+    const sweep = createWorktreeAutoSweep({ ...opts, apply: true });
+    await dry.tick();
+    await sweep.tick();
+    git(["merge", "-q", "--no-ff", "-m", "Merge branch 'art-close'", "art-close"], repo);
+    const report = await dry.tick();
+    assert.equal(report.scratch.find((r) => r.lane === "art").action, "would-prune");
+    assert.deepEqual(snapshot(closed.dir), before, "dry run leaves contents intact");
+
+    const result = await sweep.tick();
+    const rows = Object.fromEntries(result.scratch.map((row) => [row.lane, row]));
+    assert.equal(rows.art.action, "pruned");
+    assert.equal(rows.art.files, 4);
+    assert.equal(rows["pinned-lane"].reason, "pinned");
+    assert.equal(rows["live-lane"].reason, "live-cwd");
+    assert.equal(rows["malformed-lane"].reason, "manifest-unreadable");
+    assert.equal(rows["missing-lane"].action, "pruned");
+    assert.equal(existsSync(scratchRoot), false);
+    assert.deepEqual(readdirSync(join(closed.dir, "r2")).sort(), ["canon.png", "legacy.png", "pin.png"]);
+    assert.deepEqual(readdirSync(closed.dir).sort(), ["manifest.json", "r2"]);
+    assert.deepEqual(readdirSync(missing.dir), []);
+    const manifest = JSON.parse(readFileSync(join(closed.dir, "manifest.json"), "utf8"));
+    closed.manifest.entries[0].pruned = true;
+    closed.manifest.entries[4].pruned = true;
+    assert.deepEqual(manifest, closed.manifest);
+    for (const [dir, contents] of untouched) assert.deepEqual(snapshot(dir), contents);
+  }));
+
+test("generated sweep prunes through a symlinked home ancestor using the recorded branch", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const worktreeRoot = join(tmp, "worktrees");
+    const project = "Team Repo";
+    const unit = "art-unit";
+    const branch = "art-merged";
+    initRepo(repo);
+    unitBranch(repo, worktreeRoot, branch);
+    createLocalScratch({ root, project, unit, branch, repoRoot: repo, now: OLD });
+    const actual = join(tmp, "actual");
+    const linked = join(tmp, "linked");
+    mkdirSync(actual);
+    symlinkSync(actual, linked, "junction");
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = join(linked, "home");
+    try {
+      const dir = generatedUnitDir(project, "art", unit);
+      const round = join(dir, "r1");
+      mkdirSync(round, { recursive: true });
+      writeFileSync(join(round, "draft.png"), "draft");
+
+      const result = sweepScratch({
+        root, worktreeRoot, generatedRepos: [{ project, repoRoot: repo }],
+        liveCwds: [], holdersOf: () => [], apply: true, now: NOW,
+      }).results.find((row) => row.lane === "art");
+      assert.equal(result?.branch, branch);
+      assert.equal(result.action, "pruned");
+      assert.equal(result.files, 1);
+      assert.equal(existsSync(round), false);
+    } finally {
+      process.env.VIBESQUAD_HOME = prevHome;
+    }
+  }));
+
+test("generated sweep keeps a merged unit with an open handle or a linked round", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "handles-repo");
+    initRepo(repo);
+    unitBranch(repo, join(tmp, "worktrees"), "art-handle");
+    const project = "handles-repo";
+    const dir = generatedUnitDir(project, "art", "art-handle");
+    const external = join(tmp, "outside");
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(external);
+    writeFileSync(join(external, "draft.png"), "outside");
+    writeFileSync(join(dir, "gallery.png"), "gallery");
+    symlinkSync(external, join(dir, "r1"), "junction");
+    const opts = { root: join(tmp, "scratch"), worktreeRoot: join(tmp, "worktrees"), generatedRepos: [{ project, repoRoot: repo }], liveCwds: [], apply: true };
+    assert.equal(sweepScratch({ ...opts, holdersOf: () => [123] }).results[0].reason, "open-handle");
+    assert.equal(readFileSync(join(dir, "gallery.png"), "utf8"), "gallery");
+    assert.equal(sweepScratch({ ...opts, holdersOf: () => [] }).results[0].action, "pruned");
+    assert.equal(readFileSync(join(external, "draft.png"), "utf8"), "outside");
   }));
 
 test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root, and vs worktree sweep reports scratch (dry run)", () =>
