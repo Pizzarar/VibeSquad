@@ -72,7 +72,7 @@ function world(home, { agents = [OVE, BUG, UI], held = null, fireResult = { ok: 
   w.logs = () => w.calls.filter((c) => c[0] === "log").map((c) => c[2]);
   return w;
 }
-const request = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, ...extra }); // idea-674: the immediate path; queued windows are tested below
+const request = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", now: T0, ...extra });
 
 test("all leads drain -> fires exactly once -> restart-done logged and sent", async () => {
   const home = tmp();
@@ -260,7 +260,7 @@ test("abort: an open request ends, the asked leads are told once; a new request 
   request(home);
   const loop = w.loop();
   await loop.tick();
-  assert.throws(() => request(home), /still draining/);
+  assert.equal(request(home).state, "draining");
   abortRestartRequest(home, { by: "rn-ove", reason: "tip superseded", now: T0 + MIN });
   await loop.tick();
   await loop.tick();
@@ -302,7 +302,7 @@ test("vs restart request/abort: Overlord or owner only; status is read-only for 
     assert.equal(req.requestedBy, "rn-abcdef123456");
     assert.deepEqual([req.team, req.lane, req.deadlineMin, req.needs], ["vibesquad", "vibesquad", 45, "server-restart"]);
     assert.equal(await commandRestartRequest({ _: ["status"] }, { teams: TEAMS, env: { VIBESQUAD_HOME: home, VS_AGENT_ID: "rn-worker000001" }, now: () => T0 }), 0, "a worker may read status");
-    assert.match(out.join(""), /restart request rr-\S+: queued \(tip abc1234def, needs server-restart/);
+    assert.match(out.join(""), /restart request rr-\S+: requested \(tip abc1234def, needs server-restart/);
     await assert.rejects(commandRestartRequest({ _: ["abort"] }, { identity: as("worker", "ui"), teams: TEAMS, env }), /only the owner or the Overlord/);
     assert.equal(await commandRestartRequest({ _: ["abort"] }, { teams: TEAMS, env: { VIBESQUAD_HOME: home }, hasOwnerProof: () => true }), 0, "the owner may abort");
     assert.equal(readRestartRequest(home).state, "aborted");
@@ -624,7 +624,7 @@ import {
 } from "../server/restart-request.mjs";
 
 const W13 = Date.parse("2026-11-19T13:00:00.000Z"); // T0 is 10:00Z: the next default window
-const queue = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", now: T0, ...extra });
+const queue = (home, extra = {}) => request(home, { window: true, ...extra });
 /** world() plus a recording runner drain and an agent-list counter. */
 function windowWorld(home) {
   const w = world(home);
@@ -667,7 +667,7 @@ test("idea-674: windows parse strictly (garbage -> default), VS_RESTART_WINDOWS 
   assert.equal(mergeNeeds("", "build"), "build");
 });
 
-test("idea-674 DC1/DC5: non-urgent -> queued for the next window; before it: no drain hold, no agent list, no ask; abort sends nothing", async () => {
+test("idea-674 DC1/DC5: --window -> queued for the next window; before it: no drain hold, no agent list, no ask; abort sends nothing", async () => {
   const home = tmp();
   const w = windowWorld(home);
   const req = queue(home, { deadlineMin: 20 });
@@ -705,7 +705,7 @@ test("idea-674 DC1/DC5: non-urgent -> queued for the next window; before it: no 
   assert.equal(w.fires, 0);
 });
 
-test("idea-674 DC2: a second non-urgent request coalesces (tip latest, tips[], needs union, scope widens, deadline max)", () => {
+test("idea-674 DC2: a second --window request coalesces (tip latest, tips[], needs union, scope widens, deadline max)", () => {
   const home = tmp();
   const a = queue(home, { scope: "team", deadlineMin: 20 });
   const b = queue(home, { tip: "fff0000aaa", needs: "build, server-restart", now: T0 + MIN, deadlineMin: 10 });
@@ -759,22 +759,21 @@ test("idea-674 DC3: at windowAt the loop steps queued -> requested -> draining i
   assert.equal(w.fires, 1);
 });
 
-test("idea-674 DC4: --urgent drains at once; it promotes an open queued request (tips folded, fresh deadline); reason only with urgent", async () => {
+test("idea-674 DC4: --urgent drains at once; it promotes an open queued request (tips folded, fresh deadline); reason optional", async () => {
   const home = tmp();
-  assert.throws(() => queue(home, { reason: "why" }), /--reason is only for --urgent/);
   assert.equal(readRestartRequest(home), null);
-  const u = queue(home, { urgent: true, reason: "security fix", deadlineMin: 5 });
+  const u = request(home, { urgent: true, reason: "security fix", deadlineMin: 5 });
   assert.equal(u.state, "requested");
   assert.equal(u.urgent, true);
   assert.equal(u.urgentReason, "security fix");
   assert.equal(u.deadline, new Date(T0 + 5 * MIN).toISOString());
   assert.equal(requestHoldsDrain(u, T0), true);
-  assert.match(formatRequestStatus(u, T0), /requested URGENT .*\n {2}urgent: security fix/);
+  assert.match(formatRequestStatus(u, T0), /requested .*\n {2}reason: security fix/);
 
   const h2 = tmp();
   const w = windowWorld(h2);
   const q = queue(h2, { needs: "server-restart" });
-  const p = queue(h2, { tip: "fff0000aaa", needs: "build", urgent: true, reason: "server broken", deadlineMin: 10, now: T0 + 30 * MIN });
+  const p = request(h2, { tip: "fff0000aaa", needs: "build", reason: "server broken", deadlineMin: 10, now: T0 + 30 * MIN });
   assert.equal(p.id, q.id, "promoted, not a second request");
   assert.equal(p.state, "requested");
   assert.deepEqual(p.tips, [TIP, "fff0000aaa"]);
@@ -790,21 +789,90 @@ test("idea-674 DC4: --urgent drains at once; it promotes an open queued request 
   assert.equal(w.drainSets.length, 1);
 });
 
-test("idea-674: while a request is requested/draining/ready/firing both urgent and non-urgent requests are refused as before", async () => {
+test("immediate requests fold while requested and draining; logs for any folded tip count", async () => {
   const home = tmp();
   const w = windowWorld(home);
-  queue(home, { urgent: true });
-  assert.throws(() => queue(home), /still requested/);
-  assert.throws(() => queue(home, { urgent: true, reason: "x" }), /still requested/);
-  await w.loop().tick();
-  assert.throws(() => queue(home), /still draining/, "a non-urgent request during a drain is refused, not queued behind it");
-  assert.throws(() => queue(home, { urgent: true }), /still draining/);
-  for (const state of ["ready", "firing"]) {
-    const doc = JSON.parse(readFileSync(requestPath(home), "utf8"));
-    doc.current.state = state;
-    writeFileSync(requestPath(home), JSON.stringify(doc));
-    assert.throws(() => queue(home), new RegExp(`still ${state}`));
-    assert.throws(() => queue(home, { urgent: true }), new RegExp(`still ${state}`));
+  const loop = w.loop();
+  const first = request(home, { scope: "team" });
+  assert.equal(first.state, "requested");
+  assert.equal(first.deadlineMin, 30);
+  assert.throws(() => queue(home), /cannot schedule --window/);
+  const second = request(home, { tip: "second", needs: "build", reason: "ship it", deadlineMin: 45 });
+  assert.equal(second.id, first.id);
+  assert.equal(second.deadline, first.deadline);
+  assert.equal(second.scope, "all");
+  assert.equal((await loop.tick()).state, "draining");
+  assert.throws(() => queue(home), /cannot schedule --window/);
+  w.now += MIN;
+  logLine(home, "rn-bug", "drained restart second", w.now);
+  logLine(home, "rn-ui", "drained restart unrelated", w.now);
+  const third = request(home, { tip: "third", needs: "runner-restart", deadlineMin: 5, now: w.now });
+  assert.equal(third.state, "draining");
+  assert.equal(third.deadline, new Date(w.now + 5 * MIN).toISOString());
+  assert.equal(third.needs, "server-restart,build,runner-restart");
+  assert.equal(third.tip, "third");
+  assert.deepEqual(request(home, { tip: "third", now: w.now }).tips, [TIP, "second", "third"]);
+  assert.match(formatRequestStatus(third), /ship it/);
+  assert.equal((await loop.tick()).state, "draining");
+  assert.ok(readRestartRequest(home).drained["rn-bug"]);
+  logLine(home, "rn-ui", `drained restart ${TIP}`, w.now);
+  assert.equal((await loop.tick()).state, "firing");
+  assert.equal(w.fires, 1);
+  assert.equal(w.sends().length, 2);
+});
+
+test("ready and firing freeze the parent, chain a single durable successor and start its deadline at completion", async () => {
+  const home = tmp();
+  const w = windowWorld(home);
+  const parent = request(home);
+  writeFileSync(requestPath(home), JSON.stringify({ current: { ...parent, state: "ready" } }));
+  assert.throws(() => queue(home), /cannot schedule --window/);
+  const next = request(home, { tip: "second", deadlineMin: 10 });
+  assert.equal(next.state, "chained");
+  assert.equal(requestHoldsDrain(next), false);
+  assert.equal(next.deadline, undefined);
+  assert.equal(next.afterId, parent.id);
+  assert.match(formatRequestStatus(next), /drains after rr-/);
+  assert.equal((await w.loop().tick()).state, "firing");
+  assert.throws(() => queue(home), /cannot schedule --window/);
+  w.now += MIN;
+  const folded = request(home, { tip: "third", needs: "build", reason: "latest", now: w.now });
+  assert.equal(folded.id, next.id);
+  assert.deepEqual(folded.tips, ["second", "third"]);
+  assert.equal(folded.needs, "server-restart,build");
+  assert.equal(folded.reason, "latest");
+  assert.equal(readRestartRequest(home).tip, TIP);
+  assert.match(formatRequestStatus(readRestartRequest(home)), /next: .*tip third/);
+  w.now += 15 * MIN;
+  writeResult(home, w.now, { ok: true });
+  assert.equal((await w.loop().tick()).state, "requested");
+  const doc = JSON.parse(readFileSync(requestPath(home), "utf8"));
+  assert.deepEqual(doc.history.map((r) => [r.id, r.state, r.next]), [[parent.id, "done", undefined]]);
+  assert.equal(doc.current.id, next.id);
+  assert.equal(doc.current.tip, "third");
+  assert.equal(doc.current.deadline, new Date(w.now + 10 * MIN).toISOString());
+  assert.equal(w.drainSets.at(-1), next.id);
+  w.agents = [OVE];
+  w.now += 1000;
+  assert.equal((await w.loop().tick()).state, "firing");
+  assert.equal((await w.loop().tick()).state, "firing", "old result must not finish the new fire");
+  writeResult(home, w.now, { ok: true });
+  assert.equal((await w.loop().tick()).state, "done");
+  assert.equal(w.fires, 2);
+});
+
+test("abort or failed fire cancels the chain", async () => {
+  for (const manual of [true, false]) {
+    const home = tmp();
+    const w = world(home, { agents: [OVE], fireResult: { ok: false, error: "failed" } });
+    const parent = request(home);
+    writeFileSync(requestPath(home), JSON.stringify({ current: { ...parent, state: "ready" } }));
+    request(home, { tip: "second" });
+    if (manual) abortRestartRequest(home);
+    else await w.loop().tick();
+    assert.equal((await w.loop().tick()).state, "aborted");
+    assert.equal(readRestartRequest(home).next.state, "aborted");
+    assert.equal(w.fires, manual ? 0 : 1);
   }
 });
 
@@ -821,7 +889,7 @@ test("idea-674: a queued request with no valid windowAt aborts on its first step
 
 // ---- idea-674 RW2: the CLI (--urgent / --reason, output, help) -----------------------------------------------------------
 
-test("idea-674 RW2: vs restart request queues by default and prints the window; --urgent drains now; --reason without --urgent errors", async () => {
+test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in either mode", async () => {
   const { parseArgs, commandRestart } = await import("../cli/vs.mjs");
   const f = parseArgs(["restart", "request", TIP, "--urgent", "--reason", "security fix"]);
   assert.equal(f.urgent, true);
@@ -837,14 +905,14 @@ test("idea-674 RW2: vs restart request queues by default and prints the window; 
     try { await fn(); } finally { process.stdout.write = o; process.stderr.write = e; }
     return { out: out.join(""), err: err.join("") };
   };
-  await assert.rejects(commandRestartRequest({ _: ["request", TIP], reason: "why" }, opts()), /--reason is only for --urgent/);
+  assert.equal(parseArgs(["restart", "request", "--window", TIP]).window, true);
   await assert.rejects(commandRestartRequest({ _: ["request", TIP], urgent: true, reason: "  " }, opts()), /--reason needs text/);
   assert.equal(readRestartRequest(home), null, "a refused --reason records nothing");
 
-  let r = await cap(() => commandRestartRequest({ _: ["request", TIP], needs: "server-restart" }, opts()));
+  let r = await cap(() => commandRestartRequest({ _: ["request", TIP], needs: "server-restart", window: true, reason: "later" }, opts()));
   assert.match(r.out, /rr-\S+ queued \(tip abc1234def, needs server-restart\) for the restart window 2026-11-19T13:00:00\.000Z \(in 3h 00m\)\. Nothing happens before then: no lead is asked/);
-  assert.match(r.out, /--urgent --reason "<why>"/);
-  r = await cap(() => commandRestartRequest({ _: ["request", "fff0000aaa"], needs: "build" }, opts()));
+  assert.equal(readRestartRequest(home).reason, "later");
+  r = await cap(() => commandRestartRequest({ _: ["request", "fff0000aaa"], needs: "build", window: true }, opts()));
   assert.match(r.out, /updated: folded into the queued request \(tip fff0000aaa, needs server-restart,build\) .* Batched tips: abc1234def, fff0000aaa\./);
   r = await cap(() => commandRestartRequest({ _: ["status"] }, opts()));
   assert.match(r.out, /: queued \(tip fff0000aaa.*window 2026-11-19T13:00:00\.000Z \(in 3h 00m\)/);
@@ -854,18 +922,30 @@ test("idea-674 RW2: vs restart request queues by default and prints the window; 
   assert.match(r.err, /is queued for the restart window 2026-11-19T13:00:00\.000Z; this manual restart goes ahead now, and the window will still drain/);
 
   r = await cap(() => commandRestartRequest({ _: ["request", "abc9999"], urgent: true, reason: "server broken" }, opts()));
-  assert.match(r.out, /URGENT: promoted the queued request \(window 2026-11-19T13:00:00\.000Z\) to drain NOW \(tip abc9999, needs server-restart,build, deadline 2026-11-19T10:30:00\.000Z, reason: server broken\)/);
+  assert.match(r.out, /promoted the queued request \(window 2026-11-19T13:00:00\.000Z\) to drain NOW \(tip abc9999, needs server-restart,build, deadline 2026-11-19T10:30:00\.000Z, reason: server broken\)/);
   const req = readRestartRequest(home);
   assert.deepEqual([req.state, req.urgent, req.urgentReason], ["requested", true, "server broken"]);
-  await assert.rejects(commandRestartRequest({ _: ["request", TIP] }, opts()), /still requested/, "non-urgent during an open drain: refused as before");
+  r = await cap(() => commandRestartRequest({ _: ["request", TIP], reason: "merged" }, opts()));
+  assert.match(r.out, /folded into active drain .*reason: merged/);
+
+  const doc = JSON.parse(readFileSync(requestPath(home), "utf8"));
+  doc.current.state = "firing";
+  writeFileSync(requestPath(home), JSON.stringify(doc));
+  r = await cap(() => commandRestartRequest({ _: ["request", "next"] }, opts()));
+  assert.match(r.out, /chained .*drains after rr-/);
+  assert.doesNotMatch(r.out, /draining NOW|undefined|NaN/);
+  assert.equal(readRestartRequest(home).next.tip, "next");
 
   const h2 = tmp();
-  r = await cap(() => commandRestartRequest({ _: ["request", TIP], urgent: true }, opts({ env: { VIBESQUAD_HOME: h2, VS_RESTART_WINDOWS: "nope" } })));
-  assert.match(r.out, /URGENT: draining NOW \(tip abc1234def, deadline 2026-11-19T10:30:00\.000Z\)/);
+  r = await cap(() => commandRestartRequest({ _: ["request", TIP] }, opts({ env: { VIBESQUAD_HOME: h2, VS_RESTART_WINDOWS: "nope" } })));
+  assert.match(r.out, /draining NOW \(tip abc1234def, deadline 2026-11-19T10:30:00\.000Z\)/);
+  assert.equal(r.err, "");
+  assert.doesNotMatch(r.out, /queued/);
+  r = await cap(() => commandRestartRequest({ _: ["request", TIP], window: true }, opts({ env: { VIBESQUAD_HOME: tmp(), VS_RESTART_WINDOWS: "nope" } })));
   assert.match(r.err, /VS_RESTART_WINDOWS="nope" is not a comma list of HH:MM UTC times; using the default windows 13:00, 21:00Z/);
 
   const h3 = tmp();
-  await cap(() => commandRestartRequest({ _: ["request", TIP] }, opts({ env: { VIBESQUAD_HOME: h3, VS_RESTART_WINDOWS: "10:30" } })));
+  await cap(() => commandRestartRequest({ _: ["request", TIP], window: true }, opts({ env: { VIBESQUAD_HOME: h3, VS_RESTART_WINDOWS: "10:30" } })));
   assert.equal(readRestartRequest(h3).windowAt, "2026-11-19T10:30:00.000Z", "VS_RESTART_WINDOWS steers the window");
   r = await cap(() => commandRestartRequest({ _: ["abort"] }, opts({ env: { VIBESQUAD_HOME: h3 } })));
   assert.match(r.out, /aborted; no lead had been asked yet, so none is messaged/);
@@ -873,8 +953,8 @@ test("idea-674 RW2: vs restart request queues by default and prints the window; 
 
 test("idea-674 RW2: vs --help documents --urgent/--reason and the windows", () => {
   const src = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
-  assert.match(src, /vs restart request <tip> \[--deadline <min, default 30>\] \[--needs <Live-Needs tokens>\] \[--team-only\] \[--urgent \[--reason "<why>"\]\]/);
-  assert.match(src, /QUEUED for the next fixed UTC window \(13:00Z \/ 21:00Z; VS_RESTART_WINDOWS/);
+  assert.match(src, /vs restart request <tip> \[--deadline <min, default 30>\] \[--needs <Live-Needs tokens>\] \[--team-only\] \[--window\] \[--reason "<why>"\] \[--urgent\]/);
+  assert.match(src, /--window queues for the next fixed UTC window \(13:00Z \/ 21:00Z; VS_RESTART_WINDOWS/);
 });
 
 test("idea-1370 / idea-1406: no-build request with a stale build-stamp auto-adds build and runs sync", async () => {

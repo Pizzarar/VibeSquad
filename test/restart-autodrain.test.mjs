@@ -62,7 +62,7 @@ function world(home, { agents = [OVE, BUG, UI], held = null, heldList = null, li
   w.logs = () => w.calls.filter((c) => c[0] === "log").map((c) => c[2]);
   return w;
 }
-const request = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", urgent: true, now: T0, ...extra }); // idea-674: the immediate path (non-urgent queues for a window)
+const request = (home, extra = {}) => createRestartRequest(home, { tip: TIP, requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "server-restart", now: T0, ...extra });
 
 test("idea-402 / idea-1856: leads whose lanes hold nothing are auto-drained without a prompt, and get no restart-done prompt (log line only)", async () => {
   const home = tmp();
@@ -335,7 +335,7 @@ test("idea-674 x idea-402/604: a queued request gets no auto-drain, no hold-off 
     runVs: async (args) => { w.calls.push(args); return { ok: true }; },
     fire: async () => { w.fires++; return { ok: true }; },
   });
-  const q = request(home, { urgent: false });
+  const q = request(home, { window: true });
   assert.equal(q.state, "queued");
   const win = Date.parse(q.windowAt);
   assert.equal(q.windowAt, "2026-11-19T13:00:00.000Z");

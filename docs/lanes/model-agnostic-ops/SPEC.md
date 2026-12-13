@@ -53,7 +53,7 @@ New in B4: the shared pure checks in `runner/rule-gates.mjs` (called by the hook
 | BUDDY: lead at budget -> `handoff_lead`, never raw archive | **gate** | server refuses a raw archive of a healthy lead (`vs lead handoff` floor, 100k tokens) |
 | BUDDY: only the owner's click completes a Team | **gate** | server accepts completion only from the UI action |
 | HUB: no `docs/PLAN_*.md`, no feature-lane Lead | enforceable | server spawn path could refuse a hub Buddy's `spawn_worker role=lead` for a non-hub lane; `vs spawn` already refuses Buddy/digest spawns by agents (`runner/runner.mjs` DIGEST_SPAWN_LABELS) |
-| HUB LEAD: escalation ladder, restart windows, `--urgent` | **gate (partial)** | `vs restart` is owner/Overlord-only (server); lead-handoff floor 100k (server); restart windows (`vs restart request`) |
+| HUB LEAD escalation ladder and coordinated restarts | **gate (partial)** | Only the owner or Overlord can request a restart. Run `vs restart request <tip> --needs <Live-Needs tokens>` as soon as a merge needs it. The server drains immediately and fires when ready or at the deadline. Use `--window` only if the owner asks. The server enforces the 100k lead-handoff floor. |
 | WORKER: final message is the report, never `vs send` the lead | advice | server forwards the final message; a stray `send` is harmless |
 | WORKER: foreground tests, no `run_in_background`/Monitor | **gate (partial)** | see R6 row |
 
