@@ -1,5 +1,5 @@
 import { priceFor } from "../runner/adapters/pricing.mjs";
-import { DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, registryRow } from "./provider-registry.mjs";
+import { automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, registryRow } from "./provider-registry.mjs";
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -21,6 +21,37 @@ export function spillCost(row, now = Date.now(), lookup = priceFor) {
     && b.startUtcHour <= date.getUTCHours() && date.getUTCHours() < b.endUtcHour);
   const list = 0.90 * (price.cachedRead ?? price.input) + 0.09 * price.input + 0.01 * price.output;
   return list / (row?.goMonthlyCap ?? 1) * (band?.multiplier ?? 1);
+}
+
+// Resolve a pool before ranking quota. The same meter gets one reservation,
+// one margin and one spill position regardless of the number of models.
+export function roleRungs(pool, tier, role, rung, {
+  requestedTier = tier, writers = [], modality, now = Date.now(), lookup,
+} = {}) {
+  const eligible = [];
+  for (const candidate of rungModels(rung)) {
+    const { model } = candidate;
+    const row = routingRow(pool, model) ?? candidate.customRow;
+    if (!automaticRung(pool, tier, role, model, requestedTier, row)) continue;
+    if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
+    const fit = row && rungFit(row, tier, role, requestedTier);
+    eligible.push({
+      model, effort: candidate.effort, row,
+      unsupported: !!(modality && row?.modalities && !row.modalities.includes(modality)),
+      late: !!row?.lateFor?.includes(role),
+      wildcard: fit?.role === "*",
+      preferred: !!(row?.preferredFor?.includes(role) || row?.preferredFor?.includes(tier)),
+    });
+  }
+  if (eligible.length > 1) {
+    for (const c of eligible) c.cost = spillCost(c.row ?? c, now, lookup);
+    eligible.sort((a, b) => Number(a.unsupported) - Number(b.unsupported)
+      || Number(a.late) - Number(b.late)
+      || a.cost - b.cost
+      || Number(a.wildcard) - Number(b.wildcard)
+      || Number(b.preferred) - Number(a.preferred));
+  }
+  return eligible;
 }
 
 export function spillRefusal(role, exclusions) {
@@ -55,7 +86,7 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
       continue;
     }
     if (soft) pressure = true;
-    eligible.push({ candidate: c, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, row });
+    eligible.push({ candidate: c, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, row });
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
@@ -64,11 +95,12 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
     const unpriced = new Set();
     for (const e of eligible) {
       e.cost = spillCost(e.row ?? { id: e.candidate.model }, now, lookup);
-      e.tie = [e.last, !!e.soft, e.margin].join("/");
+      e.tie = [e.late, e.last, !!e.soft, e.margin].join("/");
       if (!Number.isFinite(e.cost)) unpriced.add(e.tie);
     }
     eligible.sort((a, b) =>
-      (Number(a.last) - Number(b.last))
+      Number(a.late) - Number(b.late)
+      || (Number(a.last) - Number(b.last))
       || Number(a.soft) - Number(b.soft)
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)

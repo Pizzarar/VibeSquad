@@ -10,8 +10,8 @@ import { BALANCE_ERROR_RE, capFamilyOf, capProviderOnUpstreamExit, providerFault
 import { isProfileDisabled, isProviderOverQuota, normalizeProviderFamily, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
 import { RETIRED_MODEL_IDS } from "../server/model-ids.mjs";
 import {
-  automaticRung, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, familyOfProviderModel, HOSTED_POOLS, lineageOfModel,
-  modelRowOf, modelRows, OPENCODE_GO_POOL, OPENCODE_GO_PREFIX, poolOfRun, ROLE_PROVIDER_CHAINS, TIERS,
+  automaticRung, rungModels, DEFAULT_TIER_LADDER, familyOfProviderModel, HOSTED_POOLS, lineageOfModel,
+  modelRowOf, OPENCODE_GO_POOL, OPENCODE_GO_PREFIX, poolOfRun, ROLE_PROVIDER_CHAINS, TIERS,
 } from "../server/provider-registry.mjs";
 import { REVIEW_CHAIN, reviewRuleFor } from "../server/review-rule.mjs";
 import { reviewFamilyOf } from "../server/review-writer.mjs";
@@ -26,50 +26,46 @@ const exhausted = (id) => ({ id, status: "exhausted", usedPct: 100 });
 const otherPools = [...new Set([...Object.keys(DEFAULT_TIER_LADDER), ...HOSTED_POOLS.map(([pool]) => pool)])]
   .filter(pool => pool !== GO);
 
-test("the promoted Go replacement owns the shared mid rung and reviews other families", () => {
-  const model = Object.values(RETIRED_MODEL_IDS).find(id => id.startsWith(OPENCODE_GO_PREFIX));
-  const row = modelRowOf(model);
-  assert.equal(row.pool, GO);
-  assert.equal(row.status, "active");
-  assert.equal(DEFAULT_TIER_LADDER[GO].mid.model, model);
-  assert.equal(DEFAULT_TIER_LADDER[GO].cheap.model, FLASH);
-  for (const role of ["implement", "pre-check", "review"]) {
-    const writerFamilies = role === "review" ? [modelRowOf(FLASH).family] : [];
-    assert.ok(ROLE_PROVIDER_CHAINS[role].includes(GO), role);
-    // Pre-check defaults to cheap. Exercise its mid fit through the supported tier option.
-    const tier = role === "pre-check" ? "mid" : undefined;
-    const { profile, route, reviewWaits } = roleSpawnProfile(role, { stakes: "normal", tier, caps: otherPools, writerFamilies });
-    assert.equal(reviewWaits, undefined, role);
-    assert.deepEqual([route.provider, route.tier, profile.model], [GO, "mid", model], role);
+const kimi = RETIRED_MODEL_IDS["opencode-go/kimi-k3"];
+const mini = "opencode-go/minimax-m3";
+const glm = "opencode-go/glm-5.3";
+const glmFlash = "opencode-go/glm-5.3-flash";
+
+test("Go mid uses effective cost for Implement and Pre-check, then independent lineages for Review", () => {
+  const caps = otherPools;
+  assert.deepEqual(rungModels(DEFAULT_TIER_LADDER[GO].mid).map(r => r.model), [kimi, glm, mini]);
+  assert.deepEqual(rungModels(DEFAULT_TIER_LADDER[GO].cheap).map(r => r.model), [FLASH, glmFlash]);
+  for (const [role, expected] of [["implement", mini], ["pre-check", glm], ["review", kimi]]) {
+    assert.ok(ROLE_PROVIDER_CHAINS[role].includes(GO));
+    const hit = roleSpawnProfile(role, { caps, tier: "mid" });
+    assert.deepEqual([hit.route.provider, hit.profile.model, hit.route.spill.model], [GO, expected, expected]);
   }
-  assert.ok(REVIEW_CHAIN.includes(GO));
-  assert.ok(!reviewRuleFor(row.family).order.includes(GO));
-  const sameFamily = roleSpawnProfile("review", {
-    writerFamilies: [model], caps: otherPools,
-  });
-  assert.notEqual(sameFamily.route?.provider, GO);
-  assert.ok(sameFamily.reviewWaits);
+  assert.equal(REVIEW_CHAIN.at(-1), GO);
+  for (const [writer, expected] of [[kimi, mini], [mini, kimi], [glm, kimi], [glmFlash, kimi]]) {
+    const hit = roleSpawnProfile("review", { caps, writerFamilies: [writer] });
+    assert.equal(hit.reviewWaits, undefined);
+    assert.equal(hit.profile.model, expected);
+    assert.ok(!hit.route.spill.exclusions[GO]);
+  }
+  assert.ok(!reviewRuleFor(["kimi", "minimax"]).order.includes(GO));
+  assert.ok(roleSpawnProfile("review", { caps, writerFamilies: [kimi, mini] }).reviewWaits);
 });
 
-test("the three pin-only promotions never enter automatic ladders or Review", () => {
-  const pins = modelRows().filter(row => row.pool === GO && row.source.includes("pin-only stopgap"));
-  assert.equal(pins.length, 3);
-  const automaticModels = [...Object.values(DEFAULT_STAKES_LADDER), ...Object.values(DEFAULT_TIER_LADDER)]
-    .flatMap(pool => Object.values(pool).map(rung => rung.model));
-  for (const row of pins) {
-    assert.equal(row.status, "active", row.id);
-    assert.deepEqual(row.bestRoles, [], row.id);
-    assert.match(row.source, /GO_BAKEOFF_1213/);
-    assert.ok(!automaticModels.includes(row.id), row.id);
-    for (const role of Object.keys(ROLE_TABLE)) {
-      assert.ok(TIERS.every(tier => !automaticRung(GO, tier, role, row.id)), `${row.id}/${role}`);
+test("GLM is never eligible for review, even via pins, all-capped diagnostics or a stored rung", () => {
+  for (const role of ["review", "ux-review"]) for (const model of [glm, glmFlash]) {
+    assert.equal(modelRowOf(model).status, "active");
+    assert.ok(TIERS.every(tier => !automaticRung(GO, tier, role, model)));
+    for (const stakes of ["normal", "mechanical", "tierA-security", "tierA-invariant"]) {
+      for (const caps of [[], otherPools, [...otherPools, GO]]) {
+        const ladder = { ...DEFAULT_TIER_LADDER, [GO]: Object.fromEntries(TIERS.map(t => [t, { model }])) };
+        for (const opts of [{}, { ladder }, { override: { provider: GO, model } }, { explicitModel: model }]) {
+          const hit = roleSpawnProfile(role, { stakes, caps, ...opts });
+          assert.notEqual(hit.profile?.model, model);
+          assert.notEqual(hit.route?.model, model);
+          if (opts.override || opts.explicitModel) assert.ok(hit.refusal);
+        }
+      }
     }
-    assert.ok(!reviewRuleFor([]).reviewers.includes(row.family), row.id);
-    const review = roleSpawnProfile("review", { stakes: "normal", caps: otherPools, writerFamilies: [row.id] });
-    assert.equal(review.reviewWaits, undefined, row.id);
-    assert.equal(review.profile?.model, DEFAULT_TIER_LADDER[GO].mid.model, row.id);
-    const pinned = roleSpawnProfile("implement", { override: { provider: row.provider, model: row.id } });
-    assert.equal(pinned.profile?.model, row.id);
   }
 });
 
@@ -80,6 +76,13 @@ test("automatic Tier A and coordinator routes exclude Go even when competing poo
       ? ["normal", "mechanical", "tierA-security", "tierA-invariant"]
       : ["tierA-security", "tierA-invariant"];
     for (const stakes of stakesList) {
+      for (const model of [kimi, mini, glm, glmFlash, FLASH]) {
+        const explicit = { provider: GO, model };
+        assert.equal(resolveRoute({ role, stakes, explicit }).provider, undefined);
+        const hit = roleSpawnProfile(role, { stakes, override: explicit });
+        assert.equal(hit.profile, null);
+        assert.ok(hit.refusal);
+      }
       for (const limits of [{}, { disabled }, { caps: otherPools }]) {
         const hit = resolveRoute({ role, stakes, ...limits });
         assert.ok(!hit.walk.includes(GO), `${role}/${stakes}`);

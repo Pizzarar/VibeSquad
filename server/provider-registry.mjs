@@ -54,6 +54,7 @@ function deepFreeze(o) {
  *   training, zdr  optional booleans from the provider catalog when published. Training or non-ZDR rows must be off.
  *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
  *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
+ *   lateFor    roles where this model follows other eligible candidates even when cheaper.
  *   spillLast  use this model only after other qualified models when spilling.
  *   modalities  allowed input types when the model has a restricted route.
  *   source     one-line evidence / origin note.
@@ -71,7 +72,6 @@ const watchRows = (src, ...groups) => groups.flatMap(([family, ...ids]) => ids.m
 const weekdayPeak = [[1, 4], [6, 10]].map(([startUtcHour, endUtcHour]) =>
   ({ days: [1, 2, 3, 4, 5], startUtcHour, endUtcHour, multiplier: 2 }));
 const GO_RESEARCH = "MODEL_RESEARCH_1213B: Go v1/models";
-const GO_PIN_ONLY = "GO_BAKEOFF_1213: pin-only stopgap until go-multimodel-rungs";
 const goRow = (model, family, status, details) => ({
   id: OPENCODE_GO_PREFIX + model, family, status, pool: OPENCODE_GO_POOL, priceRef: "plan",
   retireDate: null, bestRoles: [], listed: true, source: GO_RESEARCH, ...details,
@@ -213,10 +213,10 @@ export const MODEL_FAMILIES = deepFreeze({
     reviewLines: ["maverick", "local"],
     weakest: "local",
   },
-  // Kimi owns the Go review slot for now. Other Go lineages remain pin-only.
+  // Shared quota routes can serve several independent Review families.
   kimi: { label: "Kimi", match: /^kimi-/, routes: [OPENCODE_GO_POOL] },
   glm: { label: "GLM", match: /^glm-/, routes: [] },
-  minimax: { label: "MiniMax", match: /^minimax-/, routes: [] },
+  minimax: { label: "MiniMax", match: /^minimax-/, routes: [OPENCODE_GO_POOL] },
 });
 
 /**
@@ -504,9 +504,12 @@ const providerEntries = {
         bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"], ["review", "normal", "medium"]),
         source: "GO_BAKEOFF_1213: shared mid rung for Implement, Pre-check and cross-family Review",
       }),
-      goRow("glm-5.3", "glm", "active", { goMonthlyCap: 200, ...GO_PRIVATE, source: GO_PIN_ONLY }),
-      goRow("glm-5.3-flash", "glm", "active", { goMonthlyCap: 60, ...GO_PRIVATE, source: GO_PIN_ONLY }),
-      goRow("minimax-m3", "minimax", "active", { goMonthlyCap: 60, ...GO_PRIVATE, source: GO_PIN_ONLY }),
+      goRow("glm-5.3", "glm", "active", { goMonthlyCap: 200, ...GO_PRIVATE,
+        bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"]) }),
+      goRow("glm-5.3-flash", "glm", "active", { goMonthlyCap: 60, ...GO_PRIVATE,
+        bestRoles: roles(["implement", "cheap", "low"], ["pre-check", "cheap", "low"]) }),
+      goRow("minimax-m3", "minimax", "active", { goMonthlyCap: 60, ...GO_PRIVATE, lateFor: ["review"],
+        bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]) }),
       goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
       goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
       goRow("grok-4.7", "grok", "off", { goMonthlyCap: 15, zdr: false }),
@@ -603,7 +606,7 @@ const fitsTier = (row, fit, tier, requestedTier = tier) =>
   (fit.stakes === tier && (!topSpecialist(fit) || requestedTier === tier)) ||
   (tier === "mid" && requestedTier === tier && fit.stakes === "normal" && row.bestRoles.some(b => b?.stakes === tier));
 
-function routingTables(rows) {
+function routingTables(rows, custom = false) {
   const ladder = {};
   const stakes = {};
   const slots = [];
@@ -618,8 +621,14 @@ function routingTables(rows) {
       const table = tier ? ladder : stakes;
       const pool = table[row.pool] ??= {};
       const rung = { model: routeId(row), ...(fit.thinking ? { effort: fit.thinking } : {}) };
-      if (pool[fit.stakes] && pool[fit.stakes].model !== rung.model) throw new Error("Conflicting registry rungs for " + row.pool + "/" + fit.stakes);
-      pool[fit.stakes] = rung;
+      // Browser previews have the built-in registry but no custom provider loader.
+      if (custom) rung.customRow = row;
+      // Keep the first model as the scalar compatibility view. A model with
+      // several fits on this tier occupies just one position in registry order.
+      const first = pool[fit.stakes] ??= rung;
+      if (first.model !== rung.model && !first.alternatives?.some(r => r.model === rung.model)) {
+        (first.alternatives ??= []).push(rung);
+      }
       // Worker-only pools are inserted by the walk immediately before their direct provider.
       if (tier && !ROUTE_POOLS[row.pool]?.direct) slots.push({ row, fit });
     }
@@ -627,6 +636,7 @@ function routingTables(rows) {
   function chain(role, tier) {
     const rank = ({ row, fit }) => {
       // The role chain is shared across tiers. A top specialist must not promote its pool's mid fallback.
+      if (row.lateFor?.includes(role)) return 4;
       if (fit.stakes === "normal" || (!tier && topSpecialist(fit))) return 3;
       if (fit.role !== "*") return 0;
       return row.preferredFor?.includes(tier ?? role) ? 1 : 2;
@@ -685,12 +695,27 @@ export function supportsRequestModality(row, modality) {
   return !modality || (row ? (!row.modalities || row.modalities.includes(modality)) : modality === "text");
 }
 
+/** Expand the scalar-compatible ladder entry in registry order. */
+export function rungModels(rung) {
+  return rung ? [rung, ...(rung.alternatives ?? [])] : [];
+}
+
+export function routingRow(pool, model) {
+  return registryRow(model) ?? (!PROVIDERS[pool] && !ROUTE_POOLS[pool]
+    ? customProviders().get(pool)?.models.find(m => m.id === model && m.bestRoles)
+    : undefined);
+}
+
+export function rungFit(row, tier, role, requestedTier = tier) {
+  const matches = row.bestRoles.filter(b => fits(b, role) && fitsTier(row, b, tier, requestedTier));
+  return matches.find(b => b.role === role) ?? matches[0];
+}
+
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
-export function automaticRung(pool, tier, role, model, requestedTier = tier) {
+export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
-  const row = registryRow(model);
-  if (row) return row.status === "active" && row.pool === pool && row.bestRoles.some(b => fits(b, role) && fitsTier(row, b, tier, requestedTier));
+  if (row) return row.status === "active" && row.pool === pool && !!rungFit(row, tier, role, requestedTier);
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
 }
 
@@ -775,7 +800,24 @@ export function normalizeCustomEntry(raw) {
     if (!mid) continue;
     const mf = typeof m === "object" && m?.family ? String(m.family).trim().toLowerCase() : "";
     const mc = claimOf(mf) || claim;
-    models.push({ id: mid, family: famOf(mf) || family, ...(mc ? { claim: mc } : {}) });
+    const model = { id: mid, family: famOf(mf) || family, ...(mc ? { claim: mc } : {}) };
+    // Custom catalogs opt into automatic routing explicitly. Never promote a
+    // built-in lineage claim or a string-only catalog entry onto a ladder.
+    if (Array.isArray(m.bestRoles)) {
+      const active = m.status === "active" && !mc && !builtinNameUse(mid) && m.training !== true && m.zdr !== false;
+      Object.assign(model, {
+        pool: id, provider: id, status: active ? "active" : "off",
+        bestRoles: m.bestRoles.filter(b => b && (b.role === "*" || ROLE_KEYS.includes(b.role))
+          && (TIERS.includes(b.stakes) || b.stakes === "normal"))
+          .map(({ role, stakes, thinking }) => ({ role, stakes, thinking: typeof thinking === "string" ? thinking : null })),
+        priceRef: typeof m.priceRef === "string" ? m.priceRef : mid,
+        goMonthlyCap: Number.isFinite(m.goMonthlyCap) && m.goMonthlyCap > 0 ? m.goMonthlyCap : undefined,
+        peakBands: Array.isArray(m.peakBands) ? m.peakBands.filter(b => Array.isArray(b?.days) && Number.isFinite(b.multiplier) && b.multiplier > 0) : [],
+        preferredFor: Array.isArray(m.preferredFor) ? m.preferredFor : [],
+        lateFor: Array.isArray(m.lateFor) ? m.lateFor : [],
+      });
+    }
+    models.push(model);
   }
   const claims = [...new Set([claim, ...models.map((r) => r.claim ?? "")].filter(Boolean))];
   const label = String(raw.label ?? "").trim() || id;
@@ -833,6 +875,13 @@ export function customProviders() {
   customMemo = { key, explicitRev, map, families };
   return map;
 }
+// Only configured role chains opt into these pools. Registration alone
+// never inserts a custom runner into the shipped provider order.
+export function customTierLadder() {
+  const rows = [...customProviders().values()].flatMap(c => c.models.filter(m => m.bestRoles));
+  return rows.length ? routingTables(rows, true).ladder : {};
+}
+
 function customFamilyRow(id) {
   if (!id) return null;
   customProviders();
@@ -1491,7 +1540,7 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
   }
   const slots = new Map();
   for (const [pool, rungs] of Object.entries(ladder)) {
-    for (const [tier, rung] of Object.entries(rungs)) {
+    for (const [tier, head] of Object.entries(rungs)) for (const rung of rungModels(head)) {
       const row = rows.find(r => routeId(r) === rung.model && r.pool === pool);
       const eligible = row?.status === "active" && Array.isArray(row.bestRoles) && row.bestRoles.filter(b => b && fitsTier(row, b, tier));
       if (!eligible?.length) bad.push(pool + "/" + tier + ": no active ladder slot for " + rung.model);

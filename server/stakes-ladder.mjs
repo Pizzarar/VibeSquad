@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { PROVIDERS, TIERS, isTierAOnlyReviewModel, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { customTierLadder, rungModels, PROVIDERS, TIERS, isTierAOnlyReviewModel, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
@@ -135,7 +135,7 @@ export function cleanRung(rung) {
  */
 export function loadTierLadder(file = stakesLadderPath()) {
   const out = {};
-  for (const [fam, rungs] of Object.entries(DEFAULT_TIER_LADDER)) {
+  for (const [fam, rungs] of Object.entries({ ...DEFAULT_TIER_LADDER, ...customTierLadder() })) {
     out[fam] = {};
     for (const [tier, rung] of Object.entries(rungs)) out[fam][tier] = { ...rung };
   }
@@ -161,7 +161,21 @@ export function loadTierLadder(file = stakesLadderPath()) {
     }
     if (!Object.keys(merged).length) continue;
     out[fam] = out[fam] ?? {};
-    for (const [tier, rung] of Object.entries(merged)) out[fam][tier] = { ...(out[fam][tier] ?? {}), ...rung };
+    for (const [tier, rung] of Object.entries(merged)) {
+      const head = out[fam][tier];
+      // A stored model pins this rung. Preserve that candidate's own effort
+      // and metadata. Effort-only edits apply to every candidate.
+      if (rung.model) {
+        const selected = rungModels(head).find(r => r.model === rung.model);
+        const slot = { ...(selected ?? (head?.effort ? { effort: head.effort } : {})), ...rung };
+        delete slot.alternatives;
+        out[fam][tier] = slot;
+      } else {
+        const slot = { ...head, ...rung };
+        if (slot.alternatives && rung.effort) slot.alternatives = slot.alternatives.map(r => ({ ...r, effort: rung.effort }));
+        out[fam][tier] = slot;
+      }
+    }
   }
   return out;
 }

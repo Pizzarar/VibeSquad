@@ -44,7 +44,7 @@ import {
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
-import { familyOfRoute } from "../server/review-rule.mjs";
+import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
 const UNIT = "unit-rw-test";
@@ -334,7 +334,7 @@ test("pin to the writer's family -> reviewWaits.kind === 'pinned' (provider, mod
 });
 
 test("every family wrote it -> waits with no family left; non-review roles ignore writerFamilies", () => {
-  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex", familyOfRoute(OPENCODE_GO_POOL)] });
+  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex", ...reviewFamiliesOfRoute(OPENCODE_GO_POOL)] });
   assert.equal(all.profile, null);
   assert.equal(all.reviewWaits.kind, "capped");
   assert.deepEqual(all.reviewWaits.waitingOn, []);

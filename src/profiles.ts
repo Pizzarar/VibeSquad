@@ -123,7 +123,7 @@ export type ProfilesState = {
   rolesSource?: string;
 };
 
-export type LadderRung = { model?: string; effort?: string };
+export type LadderRung = { model?: string; effort?: string; alternatives?: readonly LadderRung[] };
 export type Ladder = Record<string, Partial<Record<Tier, LadderRung>>>;
 export const TIERS: Tier[] = ["top", "mid", "cheap"];
 /** Effort values the roles API accepts (server/roles-api.mjs EFFORT_VALUES). */

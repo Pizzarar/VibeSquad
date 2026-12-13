@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
-import { poolIds, rankSpill, spillCost } from "../server/headroom-spill.mjs";
+import { poolIds, roleRungs, rankSpill, spillCost } from "../server/headroom-spill.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { usageFromLimits, QUOTA_READING_MAX_AGE_MS } from "../server/limits-read.mjs";
 import { clearCustomProviders, DEFAULT_TIER_LADDER, LOCAL_MODEL_ROUTES, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
 import { poolQuota, resolveProfileWithFailover } from "../server/provider-failover.mjs";
+import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
@@ -140,6 +141,42 @@ test("wrong-shape dispatch ledgers refuse both ranking and admission", async () 
     await assert.rejects(slots.reserve(primary, role, { usedPct: 0, hard: 95 }), refusal);
     assert.equal(readFileSync(file, "utf8"), raw);
   }
+});
+
+test("Acme shared meter ranks eligible models by peak-adjusted cost and excludes only the writer lineage", t => {
+  const pool = "acme";
+  const fit = role => ({ role, stakes: "mid", thinking: "medium" });
+  const models = [
+    { id: "general", family: "atlas", status: "active", bestRoles: [fit("*")], goMonthlyCap: 100 },
+    { id: "judge", family: "orbit", status: "active", bestRoles: [fit("review")], goMonthlyCap: 200,
+      peakBands: [{ days: [1], startUtcHour: 8, endUtcHour: 12, multiplier: 3 }] },
+    { id: "builder", family: "forge", status: "active", bestRoles: [fit("implement")], goMonthlyCap: 300 },
+  ];
+  assert.ok(registerCustomProvider({ id: pool, family: "atlas", models }));
+  t.after(clearCustomProviders);
+  const file = join(dir, "acme-ladder.json");
+  const ladder = loadTierLadder(file);
+  const roles = Object.fromEntries(["review", "implement"].map(name => [name, { ...ROLE_TABLE[name], providers: [pool] }]));
+  const lookup = () => ({ input: 1, output: 1 });
+  const now = Date.parse("2026-12-14T08:00:00Z");
+  const hit = (role, opts = {}) => roleSpawnProfile(role, { roles, ladder, now, lookup, ...opts });
+  assert.equal(hit("implement").profile.model, "builder");
+  assert.equal(hit("review", { now: now - 1 }).profile.model, "judge");
+  assert.equal(hit("review").profile.model, "general");
+  assert.equal(hit("review", { writerFamilies: ["atlas"] }).profile.model, "judge");
+  const pinned = hit("review", { writerFamilies: ["atlas"], override: { provider: pool } });
+  assert.equal(pinned.reviewWaits, undefined);
+  assert.equal(pinned.profile.model, "judge");
+  assert.equal(hit("review", { now: now - 1, writerFamilies: ["orbit"] }).profile.model, "general");
+  assert.ok(hit("review", { writerFamilies: ["atlas", "orbit"] }).reviewWaits);
+  assert.equal(hit("review", { caps: [pool] }).profile, null);
+  const tied = () => ({ input: 0, output: 0 });
+  assert.deepEqual(roleRungs(pool, "mid", "implement", ladder.acme.mid, { lookup: tied })
+    .map(c => c.model), ["builder", "general"]);
+  writeFileSync(file, JSON.stringify({ acme: { mid: { effort: "high" } } }));
+  assert.equal(hit("implement", { ladder: loadTierLadder(file) }).profile.thinkingOptionId, "high");
+  writeFileSync(file, JSON.stringify({ acme: { mid: { model: "general" } } }));
+  assert.equal(hit("implement", { ladder: loadTierLadder(file) }).profile.model, "general");
 });
 
 test("registered acme spawns, reviews independently, spills, canaries and obeys config disable", async () => {
@@ -323,6 +360,27 @@ test("an unread spill puts spill-last models last and excludes invalid measured 
     const result = rankSpill([c], opts);
     assert.equal(result.pick, undefined);
     assert.equal(result.exclusions.invalid, "reserved");
+  }
+});
+
+test("final admission rechecks shared-pool role fit after expanding a caller's abbreviated model", async t => {
+  const row = modelRows().find(r => r.status === "active" && r.goMonthlyCap &&
+    r.bestRoles.some(b => b.stakes === "mid") && !r.bestRoles.some(b => b.role === "review"));
+  const model = row.id.slice(0, row.id.lastIndexOf("-"));
+  let create;
+  const stop = createPlugin({ startWatcher: false, usageProviders: [sample(row.pool, 10)], cappedProviders: {} })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  t.after(stop);
+  for (const profile of ["Review", "UX Review", "Implement"]) {
+    const request = {
+      config: { cwd: dir, provider: row.provider, model, title: "Caller model" },
+      labels: { role: "worker", profile, "profile-override": "1", stakes: profile === "Implement" ? "tierA-invariant" : "normal" },
+    };
+    await assert.rejects(create({ request }), {
+      code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [row.pool]: "inactive-or-role-tier" },
+    });
   }
 });
 

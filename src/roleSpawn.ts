@@ -7,9 +7,9 @@
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
 import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { modelRows, automaticRung, HOSTED_POOLS, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { modelRows, HOSTED_POOLS, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { rankSpill } from "../server/headroom-spill.mjs";
+import { rankSpill, roleRungs } from "../server/headroom-spill.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -122,11 +122,11 @@ export function walkOrder(role: RoleLike, stakes: string): string[] {
 export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): string[] {
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-  const order = walkOrder(role, stakes).filter(pool => !ladder || automaticRung(pool, tier, key, ladder[pool]?.[tier]?.model));
+  const order = walkOrder(role, stakes).filter(pool => !ladder || roleRungs(pool, tier, key, ladder[pool]?.[tier]).length);
   if (isCoordinatorRole(key)) return order;
   for (const [pool, { direct }] of HOSTED_POOLS) {
     const index = order.indexOf(direct);
-    if (index >= 0 && !order.includes(pool) && automaticRung(pool, tier, key, ladder?.[pool]?.[tier]?.model)) {
+    if (index >= 0 && !order.includes(pool) && roleRungs(pool, tier, key, ladder?.[pool]?.[tier]).length) {
       order.splice(index, 0, pool);
     }
   }
@@ -136,7 +136,9 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
 /** The provider + model the ladder would pick (the first provider of the stakes' walk order x tier for these stakes). */
 export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): { provider: string; model: string } {
   const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "";
-  return { provider, model: ladder?.[provider]?.[tierFor(role, stakes)]?.model ?? "" };
+  const tier = tierFor(role, stakes);
+  const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  return { provider, model: roleRungs(provider, tier, key, ladder?.[provider]?.[tier])[0]?.model ?? "" };
 }
 
 function normalizeSoftCapped(softCapped?: readonly string[] | Record<string, string | boolean>): Map<string, string> {
@@ -172,7 +174,7 @@ export function landingPick(
   const ov = opts.override && !disabled.has(opts.override.provider) ? opts.override : null;
   const capped = opts.capped ?? [];
   const tier = tierFor(role, stakes);
-  const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase();
+  const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
   const coordinatorProfiles = stakes !== "tierA-security" && stakes !== "tierA-invariant"
     && tier === "top" && isCoordinatorRole(roleKey)
     ? COORDINATOR_PROFILES.filter(profile => profile.role === roleKey
@@ -180,7 +182,7 @@ export function landingPick(
     : [];
   const modelOf = (provider: string) => {
     const modelTier = coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
-    return ladder?.[provider]?.[modelTier]?.model ?? "";
+    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier])[0]?.model ?? "";
   };
   if (ov && !capped.includes(ov.provider)) {
     return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
@@ -261,8 +263,10 @@ export function overrideGroups(role: RoleLike, ladder: LadderLike | undefined): 
   return role.providers.map((provider) => {
     const models: string[] = [];
     for (const t of ["top", "mid", "cheap"]) {
-      const m = ladder?.[provider]?.[t]?.model;
-      if (m && !models.includes(m)) models.push(m);
+      const key = (role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+      for (const { model } of roleRungs(provider, t, key, ladder?.[provider]?.[t])) {
+        if (model && !models.includes(model)) models.push(model);
+      }
     }
     return { provider, models };
   });

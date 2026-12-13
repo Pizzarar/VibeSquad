@@ -54,7 +54,7 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
-import { legacyReviewMidRung, lookupRole } from "../role-route.mjs";
+import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
 import { normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
@@ -3812,6 +3812,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const pool = spawnFamily(final.provider, resolved.model);
         const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
         const modality = config.modality ?? reqLabels.modality;
+        // Profile overrides and abbreviated caller IDs are only authoritative here.
+        const finalRole = reviewSpawn && !isReviewRole(key) ? "review" : key;
+        if (!sharedPoolAllows(pool, stampTier, finalRole, resolved.model)) {
+          throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
+        }
         if (!supportsRequestModality(resolved.row, modality)) {
           throw spillRefusal(key, { [pool]: "modality" });
         }

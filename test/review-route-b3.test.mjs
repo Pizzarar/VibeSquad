@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CLAUDE_CROSS_LABEL, crossLineBlocker, crossLineVerdict, familyReviewLines, formatReviewWaits, parseClaudeCrossLabel, claudeCrossLabelText, reviewFamilyOf, writerFamiliesOfRun } from "../server/review-writer.mjs";
-import { OPENCODE_GO_POOL, automaticRung, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, automaticRung, rungModels, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
 import { roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_TIER_LADDER, stakesTier } from "../server/stakes-ladder.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
@@ -40,12 +40,10 @@ const route = (writer, capped, stakes, data = oneLine(writer), extra = {}) =>
     ...extra,
   });
 
-test("B3 table: CHAIN_FAMS are the active Review-chain families; pin-only Go families have no Review-chain route", () => {
-  assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "codex", "gemini", goFamily].sort());
-  for (const family of ["glm", "minimax"]) {
-    assert.ok(REVIEW_FAMILY_IDS.includes(family));
-    assert.deepEqual(routesOfFamily(family), []);
-  }
+test("B3 table: CHAIN_FAMS are the active Review-chain families; GLM has no Review-chain route", () => {
+  assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "codex", "gemini", goFamily, "minimax"].sort());
+  assert.ok(REVIEW_FAMILY_IDS.includes("glm"));
+  assert.deepEqual(routesOfFamily("glm"), []);
 });
 
 test("B3 table: writer family x capped set x stakes -> another family when one is up, else own-family cross-line, else wait", () => {
@@ -58,8 +56,10 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
         const r = route(writer, capped, stakes);
         const tier = stakesTier(stakes) ?? "mid";
         const eligible = CHAIN_FAMS.filter(f => routesOfFamily(f).some(pool =>
-          automaticRung(pool, tier, "review", DEFAULT_TIER_LADDER[pool]?.[tier]?.model)));
-        const up = eligible.filter((f) => f !== writer && !capped.includes(f));
+          rungModels(DEFAULT_TIER_LADDER[pool]?.[tier]).some(({ model }) =>
+            reviewFamilyOf(pool, model) === f && automaticRung(pool, tier, "review", model))));
+        // One cap stops every lineage on that meter.
+        const up = eligible.filter(f => f !== writer && routesOfFamily(f).some(p => !capsOf(capped).includes(p)));
         if (up.length) {
           // (1) a reviewer is found whenever >= 1 other family is up, and it is one of the up families (never the writer's).
           assert.equal(r.reviewWaits, undefined, why);

@@ -65,7 +65,8 @@ import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } 
 import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, readDisabledProviders } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
-import { registryRow, modelRows, automaticRung, providerSwitchIds } from "../server/provider-registry.mjs";
+import { roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
+import { registryRow, modelRows, rungModels, providerSwitchIds } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { activeCoordinatorProviderIds, capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
@@ -1666,8 +1667,8 @@ function roleRungs(key, r) {
   const ladder = loadTierLadder();
   const out = {};
   for (const prov of r.providers ?? []) {
-    const x = ladder[prov]?.[r.tier];
-    if (x?.model && automaticRung(prov, r.tier, key, x.model)) out[prov] = `${x.model}${x.effort ? `/${x.effort}` : ""}`;
+    const [x] = rankedRungs(prov, r.tier, key, ladder[prov]?.[r.tier]);
+    if (x?.model) out[prov] = `${x.model}${x.effort ? `/${x.effort}` : ""}`;
   }
   return out;
 }
@@ -1681,7 +1682,8 @@ function writeRoleRows(roleRows) {
   const trials = modelRows().filter(row => row.status === "trial").map(row => row.id);
   if (trials.length) process.stdout.write("\nTrial (explicit picks only) · " + trials.join(", ") + "\n");
   process.stdout.write("\nTier ladder (provider: top | mid | cheap):\n");
-  const rung = (x) => (x?.model ? `${x.model}${x.effort ? `/${x.effort}` : ""} [${registryRow(x.model)?.status ?? "custom"}]` : "-");
+  const formatModel = (x) => (x?.model ? `${x.model}${x.effort ? `/${x.effort}` : ""} [${registryRow(x.model)?.status ?? "custom"}]` : "-");
+  const rung = x => rungModels(x).map(formatModel).join(", ") || "-";
   for (const [fam, rungs] of Object.entries(loadTierLadder())) {
     process.stdout.write(`${fam}: ${rung(rungs.top)} | ${rung(rungs.mid)} | ${rung(rungs.cheap)}\n`);
   }
