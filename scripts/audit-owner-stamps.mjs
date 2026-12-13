@@ -312,17 +312,20 @@ export function normalizeAsk(text) {
   let best = null;
   for (const p of OFFER_PATTERNS) { const m = close.match(p); if (m) { best = m; break; } }
   // Stock closers ("Send it?", "ok with that?", "if you want, I can") say nothing about WHAT is asked, so a short match
-  // is keyed together with the ~150 chars before it; two different plans both ending "Send it?" stay separate.
-  const raw = !best ? t.slice(-150) : best[0].length >= 60 ? best[0] : close.slice(Math.max(0, best.index - 150), best.index + best[0].length);
+  // is keyed together with ~150 chars before it (suffix closers) and ~150 after it (prefix lead-ins like "if you want, I can"),
+  // so two different plans both ending "Send it?", or two different offers after "if you want, I can", stay separate.
+  const raw = !best ? t.slice(-150) : best[0].length >= 60 ? best[0] : close.slice(Math.max(0, best.index - 150), best.index + best[0].length + 150);
   return raw.toLowerCase().replace(/\b[0-9a-f]{8,}\b/g, '~').replace(/\d+/g, '#').replace(/[^a-z#~]+/g, ' ').trim();
 }
 const utcDay = (ts) => { try { return new Date(ts).toISOString().slice(0, 10); } catch { return 'unknown'; } };
 // Days whose agent-output count is under 25% of the median: idle (caps, no merges) or a logging gap. The first and last
 // UTC day of the window are usually partial, so they stay out of the median and are never flagged (needs 3+ full days).
-export const partialEdgeDays = (perDay) => { const d = Object.keys(perDay).sort(); return d.length > 1 ? [d[0], d[d.length - 1]] : []; };
+// Only real day keys count: outputs with a missing/invalid ts land under 'unknown' and must not act as the last day.
+const isDayKey = (k) => /^(\d{4}-)?\d{2}-\d{2}$/.test(k);
+export const partialEdgeDays = (perDay) => { const d = Object.keys(perDay).filter(isDayKey).sort(); return d.length > 1 ? [d[0], d[d.length - 1]] : []; };
 export function lowDays(perDay) {
   const edges = new Set(partialEdgeDays(perDay));
-  const days = Object.keys(perDay).sort().filter((d) => !edges.has(d));
+  const days = Object.keys(perDay).filter(isDayKey).sort().filter((d) => !edges.has(d));
   if (days.length < 3) return [];
   const v = days.map((d) => perDay[d]).sort((a, b) => a - b);
   const med = v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
@@ -597,7 +600,7 @@ function printWaste({ buckets, ownerInputs, stampsByLane, waste: { relay, handof
   console.log(`(5) fix offered as a question (incl. ${fixOffers.leanAsks} lean-asks): ${fixOffers.total} of ${fixOffers.outputs} agent outputs`);
   console.log(`    raw ${fixOffers.raw}, ${fixOffers.collapsed} repeats collapsed (same lane+agent+question+UTC day)${fixOffers.topRepeater ? `; top repeater ${fixOffers.topRepeater.agent} x${fixOffers.topRepeater.repeats} repeats (raw ${fixOffers.topRepeater.raw})` : ''}`);
   const pd = fixOffers.perDay, low = new Set(lowDays(pd)), part = new Set(partialEdgeDays(pd));
-  console.log(`    agent outputs per UTC day: ${Object.keys(pd).sort().map((d) => `${d.slice(5)}=${pd[d]}${part.has(d) ? ' (partial)' : ''}${low.has(d) ? ' LOW (idle or logging gap)' : ''}`).join(' ')}`);
+  console.log(`    agent outputs per UTC day: ${Object.keys(pd).filter(isDayKey).sort().map((d) => `${d.slice(5)}=${pd[d]}${part.has(d) ? ' (partial)' : ''}${low.has(d) ? ' LOW (idle or logging gap)' : ''}`).join(' ')}${pd.unknown ? ` undated ${pd.unknown}` : ''}`);
   console.log('    by lane:', JSON.stringify(fixOffers.byLane));
   console.log('    by role:', JSON.stringify(fixOffers.byRole));
   for (const x of fixOffers.examples.slice(0, 3)) console.log(`    e.g. ${x.run} ${x.lane}/${x.role}: ...${x.tail.slice(-120).replace(/\n/g, ' ')}`);
