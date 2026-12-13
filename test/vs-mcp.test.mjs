@@ -268,8 +268,8 @@ test('spawn_worker: a Buddy starts the lane lead when none is live (lead labels 
 
 test('spawn_worker: cross-lane Lead alias uses the canonical target lane', async () => {
   for (const [callerLane, target, targetLane, profile, modelFamily] of [
-    ['vibesquad', 'feature', 'feature', 'Lead - Sonnet', /^claude-sonnet-/],
-    ['feature', 'bugs', 'bug-chaser', 'Lead - Claude', /^claude-opus-/],
+    ['vibesquad', 'feature', 'feature', 'Lead - Gemini', /^gemini-/],
+    ['feature', 'bugs', 'bug-chaser', 'Lead - Gemini', /^gemini-/],
   ]) {
     // Only a hub lead can spawn cross-lane, so make the feature lane the hub in the second Squad fixture.
     const { ctx, runnerBackend } = leadCtx({ role: 'lead', lane: callerLane });

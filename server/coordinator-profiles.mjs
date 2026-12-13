@@ -14,8 +14,11 @@ export function defaultClaudeCoordinatorProfile(role, lane) {
 }
 
 export function coordinatorProfileAlias(name, lane) {
-  if (name === "Lead") return defaultClaudeCoordinatorProfile("lead", lane);
-  if (name === "Brainstorm" || name === "Buddy") return defaultClaudeCoordinatorProfile("brainstorm", lane);
+  const role = name === "Lead" ? "lead" : name === "Brainstorm" || name === "Buddy" ? "brainstorm" : null;
+  if (role) {
+    const profile = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === ROLE_PROVIDER_CHAINS[role][0]);
+    return profile && inheritedCoordinatorProfile(role, lane, profile.name);
+  }
   if (name === "RiffBot") return defaultClaudeCoordinatorProfile("brainstorm", "vibesquad");
 }
 

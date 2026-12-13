@@ -234,6 +234,7 @@ test('newModelFindings skips cross-provider models and orchestrator wrappers whi
       models: [
         { id: 'gemini-4-neon-high', source: 'cli probe' },
         { id: 'gemini-4-carbon-medium', source: 'cli probe' },
+        // The retired Flash rung migrates to Hydrogen, so it is already on the ladder.
         { id: 'gemini-4-hydrogen-high', source: 'cli probe' },
         { id: 'gemini-pro-orchestrator', source: 'cli probe' },
         { id: 'gemini-pro-orchestrator-neon', source: 'cli probe' },
@@ -251,7 +252,6 @@ test('newModelFindings skips cross-provider models and orchestrator wrappers whi
       'new-model:claude/claude-haiku-5-5',
       'new-model:claude/claude-fable-5-1',
       'new-model:antigravity-cli/gemini-4-carbon',
-      'new-model:antigravity-cli/gemini-4-hydrogen',
     ],
   );
 });

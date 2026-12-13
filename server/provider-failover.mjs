@@ -4,10 +4,11 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
+import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { registryRow, lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -257,7 +258,10 @@ export function pickRoleProfile(profiles, role, provider = "", opts = {}) {
     if (own) return own;
   }
   const rank = (p) => (chain.includes(famOf(p)) ? chain.indexOf(famOf(p)) : chain.length);
-  const automatic = preferred.filter(p => !manualOnly.has(p.name));
+  const automatic = preferred.filter(p => {
+    const row = registryRow(p.model);
+    return !manualOnly.has(p.name) && (!row || row.status === "active" && row.bestRoles.some(b => b.role === "*" || b.role === role));
+  });
   return automatic.length ? automatic.reduce((best, p) => (rank(p) < rank(best) ? p : best)) : null;
 }
 
@@ -924,7 +928,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const threshold = opts?.threshold ?? QUOTA_FAILOVER_THRESHOLD;
   const { skipCandidate, ...restOpts } = opts ?? {};
   const checkOpts = { ...restOpts, role: opts?.role ?? profile.name };
-  let check = isProviderOverQuota(profile.provider, usageProviders, threshold, checkOpts);
+  let check = isProviderOverQuota(spawnFamily(profile.provider, profile.model), usageProviders, threshold, checkOpts);
   if (!check.overQuota && isProfileDisabled(profile, checkOpts)) {
     check = { ...check, overQuota: true, reason: `${profile.name} is disabled (providers.disabled)`, disabled: true };
   }
@@ -958,6 +962,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const chain = ROLE_FAILOVER_CHAINS[profile.name] || [];
   for (const name of chain) push(name);
 
+  const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const curFamily = normalizeProviderFamily(profile.provider);
   for (const p of effectiveProfiles) {
     if (!p || !p.name) continue;
@@ -982,9 +987,11 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       lookupProfileInList(name, defaultPool);
     if (!cand || !cand.provider) continue;
     if (cand.name === profile.name || manualOnly.has(cand.name)) continue;
+    const row = registryRow(cand.model);
+    if (row && (row.status !== "active" || !row.bestRoles.some(b => b.role === "*" || b.role === legacyProfileRoleKey))) continue;
     if (typeof skipCandidate === "function" && skipCandidate(cand)) continue;
     if (isProfileDisabled(cand, checkOpts)) continue;
-    const candCheck = isProviderOverQuota(cand.provider, usageProviders, threshold, checkOpts);
+    const candCheck = isProviderOverQuota(spawnFamily(cand.provider, cand.model), usageProviders, threshold, checkOpts);
     if (candCheck.overQuota) continue;
     if (!firstUnderHard) firstUnderHard = cand;
     if (candCheck.softOverQuota) {

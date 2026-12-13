@@ -2662,13 +2662,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // direct claude: the route is then exactly the pre-R10 one, so "explicit beats the ladder" is unchanged.
         const callerEffortRaw = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
         const pinDirectClaude = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
-          if (!hit || hit.override || hit.route?.provider !== AGY_CLAUDE_FAMILY) return hit;
+          if (!hit || hit.override || !hit.profile || (hit.route?.provider !== AGY_CLAUDE_FAMILY && hit.route?.role !== "implement")) return hit;
           if (spawnFamily(provider, rawCallerModel) !== "claude") return hit;
           const rungBase = String(hit.profile?.model ?? "").replace(/-(?:low|medium|high)$/i, "");
           const exModel = Boolean(rawCallerModel) && normalizeProviderFamily(rawCallerModel) === "claude" && rawCallerModel !== rungBase;
           const exEffort = Boolean(callerEffortRaw) && callerEffortRaw !== String(hit.profile?.thinkingOptionId ?? "");
           if (!exModel && !exEffort) return hit;
-          return ((roleSpawnProfile(name, { ...args, directClaude: true }) as T) ?? hit);
+          return ((roleSpawnProfile(name, { ...args, prefer: "claude", directClaude: true }) as T) ?? hit);
         };
         // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
         // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
@@ -3275,6 +3275,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // R10: families are spawn families (provider + model): antigravity-cli running a Claude id is agy-claude, its own
           // quota/cap. So a caller's claude-sonnet-5-5-medium on antigravity-cli is kept only when the spawn lands on
           // agy-claude, never past an agy-claude cap onto Gemini or direct claude.
+          if (roleRoute?.override?.modelDropped && !roleRoute.profile.model) {
+            // A provider-only override may have no rung for this tier.
+            delete next.model;
+            changed = true;
+          }
           const rawModel = rawCallerModel;
           const modelFamily = normalizeProviderFamily(rawModel);
           const finalFamily = spawnFamily(String(next.provider ?? provider), next.model ?? rawModel);

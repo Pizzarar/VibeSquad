@@ -18,7 +18,7 @@ import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, PROVIDERS, REVIEW_FAM
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
-import { normalizeStakes, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
+import { normalizeStakes, stakesTier, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
 export const WRITER_FAMILY_LABEL = "vs.writer-family";
@@ -943,14 +943,14 @@ function capRouteFamilies(caps) {
  * B3: the preconditions of a `family` cross-line review that do not depend on the reviewer: "" when met, else why not
  * (writer-not-<family> | writer-family-unknown | uncapped:<route families>). `writersUnresolved` = some writer run's
  * family is unknown (it may be any family, any line): never a grant.
- * @param {{family?: string, writers?: string[], writersUnresolved?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
-export function crossLineBlocker({ family = "", writers = [], writersUnresolved = false, caps = [] } = {}) {
+export function crossLineBlocker({ family = "", writers = [], writersUnresolved = false, caps = [], stakes = "" } = {}) {
   const fam = canonicalFamily(family);
   if (!fam || !Array.isArray(writers) || !writers.includes(fam)) return `writer-not-${fam || "?"}`;
   if (writersUnresolved) return "writer-family-unknown";
   const capped = capRouteFamilies(caps);
-  const open = crossCapFamilies(fam).filter((f) => !capped.has(f));
+  const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid").filter((f) => !capped.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
   return "";
 }
@@ -983,7 +983,7 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
  */
 export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", ...pre } = {}) {
   const fam = canonicalFamily(family);
-  const blocker = crossLineBlocker({ ...pre, family: fam });
+  const blocker = crossLineBlocker({ ...pre, family: fam, stakes });
   const reviewer = fam ? familyModelKeyOf(fam, reviewerModel) : "";
   const no = (reason) => ({ ok: false, reason, reviewer, mode: /** @type {""} */ (""), family: fam });
   const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });

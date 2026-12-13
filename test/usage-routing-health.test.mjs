@@ -39,7 +39,7 @@ test('failover spawn lands in failovers[] with from->to', () => {
     const f = usage(home).routing.failovers;
     assert.equal(f.length, 1);
     assert.equal(f[0].why, 'failover');
-    assert.equal(f[0].from, 'claude');
+    assert.equal(f[0].from, 'codex');
     assert.equal(f[0].to, 'antigravity-cli');
     assert.equal(f[0].role, 'implement');
     assert.equal(f[0].agentId, 'a-gem');
@@ -131,14 +131,14 @@ test('240 newer soft rows do not push out older all-capped rows', () => {
   assert.deepEqual(r.failoverTotals.byWhy, { failover: 0, soft: 240, 'all-capped': 18 });
 });
 
-test('usa-95 #5: a failover that lands on the chain head itself has from=null (no claude -> claude self-hop)', () => {
+test('usa-95 #5: a failover that lands on the chain head itself has from=null (no codex -> codex self-hop)', () => {
   clearUsageCache();
   const home = makeHome();
   try {
-    run('a-self', home, { provider: 'claude', team: 'alpha', route: 'stakes=normal role=implement why=failover' });
+    run('a-self', home, { provider: 'codex', team: 'alpha', route: 'stakes=normal role=implement why=failover' });
     const f = usage(home).routing.failovers;
     assert.equal(f.length, 1);
-    assert.equal(f[0].to, 'claude');
+    assert.equal(f[0].to, 'codex');
     assert.equal(f[0].from, null);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

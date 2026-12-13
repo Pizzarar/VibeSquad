@@ -21,12 +21,12 @@ const oneLine = (fam) => {
 const landedFamily = (r) => reviewFamilyOf(r.route.provider, r.profile.model);
 
 test("reviewer order per writer family = the Review chain minus the writer's family, no per-family case", () => {
-  assert.deepEqual(CHAIN_FAMS, ["gemini", "claude", "deepseek"]);
+  assert.deepEqual(CHAIN_FAMS, ["gemini", "claude", "codex"]);
   const want = {
-    claude: ["gemini", "deepseek"],
-    gemini: ["claude", "deepseek"],
-    deepseek: ["gemini", "claude"],
-    codex: ["gemini", "claude", "deepseek"],
+    claude: ["gemini", "codex"],
+    gemini: ["claude", "codex"],
+    deepseek: ["gemini", "claude", "codex"],
+    codex: ["gemini", "claude"],
   };
   for (const [writer, reviewers] of Object.entries(want)) {
     const rule = reviewRuleFor([writer]);
@@ -37,15 +37,16 @@ test("reviewer order per writer family = the Review chain minus the writer's fam
     assert.equal(r0.reviewWaits, undefined, writer);
     assert.equal(landedFamily(r0), reviewers[0], writer);
     const r1 = roleSpawnProfile("Review", { writerFamilies: [writer], caps: capsOf([reviewers[0]]) });
-    assert.equal(landedFamily(r1), reviewers[1], `${writer} with ${reviewers[0]} capped`);
+    if (!reviewers[1]) assert.equal(r1.reviewWaits?.kind, "capped");
+    else assert.equal(landedFamily(r1), reviewers[1], `${writer} with ${reviewers[0]} capped`);
   }
   // Several writer families: every one is excluded.
-  assert.deepEqual(reviewRuleFor(["claude", "gemini"]).reviewers, ["deepseek"]);
-  assert.deepEqual(reviewRuleFor("claude+deepseek").reviewers, ["gemini"]);
+  assert.deepEqual(reviewRuleFor(["claude", "gemini"]).reviewers, ["codex"]);
+  assert.deepEqual(reviewRuleFor("claude+deepseek").reviewers, ["gemini", "codex"]);
 });
 
 test("each family self-reviews only once every other chain family is capped (roleSpawnProfile + crossLines)", () => {
-  for (const fam of ["claude", "gemini", "deepseek"]) {
+  for (const fam of CHAIN_FAMS) {
     const others = CHAIN_FAMS.filter((f) => f !== fam);
     // One other family up: it reviews, never the writer's own family.
     const up = roleSpawnProfile("Review", { writerFamilies: [fam], crossLines: { [fam]: oneLine(fam) }, caps: capsOf(others.slice(1)) });
@@ -60,14 +61,14 @@ test("each family self-reviews only once every other chain family is capped (rol
     assert.notEqual(r.route.crossLine.reviewer, oneLine(fam).models[0], fam);
     assert.equal(selfReviewCapable(fam) && hasOwnRung(fam), true, fam);
   }
-  // codex: on no chain and with no own ladder rung, so an unpinned review waits; pinning a GPT model reaches its own provider.
+  // codex: Sol is on the chain, so exhausting its quota also blocks unpinned review; pinning a GPT model reaches its own provider.
   const caps = capsOf(CHAIN_FAMS);
   const data = { codex: { models: ["pro"], records: [["pro"]], modelsKnown: true } };
-  assert.equal(hasOwnRung("codex"), false);
+  assert.equal(hasOwnRung("codex"), true);
   assert.equal(selfReviewCapable("codex"), true);
   const waits = roleSpawnProfile("Review", { writerFamilies: ["codex"], crossLines: data, caps });
   assert.equal(waits.reviewWaits?.kind, "capped");
-  const pinned = roleSpawnProfile("Review", { writerFamilies: ["codex"], crossLines: data, caps, override: { provider: "codex", model: "gpt-5.4-mini" } });
+  const pinned = roleSpawnProfile("Review", { writerFamilies: ["codex"], crossLines: data, caps: capsOf(CHAIN_FAMS.filter(f => f !== "codex")), override: { provider: "codex", model: "gpt-5.4-mini" } });
   assert.equal(pinned.reviewWaits, undefined);
   assert.equal(pinned.route.provider, "codex");
   assert.equal(pinned.route.crossLine?.family, "codex");
@@ -148,7 +149,7 @@ test("rule text is rendered from the registry: no hand-written family names in r
   // The old hand-written provider-name rule is gone from the shipped notes.
   for (const p of DEFAULT_PACK_PROFILES) assert.ok(!/unless opencode is capped too|while Gemini and opencode are both capped/.test(p.notes), p.name);
   // Text agrees with the route: a family without an own rung is told it waits unless pinned.
-  assert.match(reviewLineFor("codex"), /waits for a reset unless the Review spawn pins/);
+  assert.match(reviewLineFor("deepseek"), /waits for a reset unless the Review spawn pins/);
   assert.doesNotMatch(reviewLineFor("claude"), /unless the Review spawn pins/);
 });
 
@@ -198,13 +199,13 @@ test("invalidWriterTokens keeps unknown and empty label tokens; legacy writer sp
 });
 
 // r2 (rn-919b2d98d937 M1): the same-family fallback is conditional on an eligible line, and the text says so.
-test("a Neon-written Gemini review with Claude and DeepSeek capped waits (Flash has no rung), and the text describes that wait", () => {
-  assert.deepEqual(runnableReviewLines("gemini"), ["neon"]);
-  assert.deepEqual(unrunnableReviewLines("gemini"), ["flash"]);
+test("Hydrogen restores a separate cheap Gemini line for a Neon writer", () => {
+  assert.deepEqual(runnableReviewLines("gemini"), ["neon", "flash"]);
+  assert.deepEqual(unrunnableReviewLines("gemini"), []);
   const neon = { models: ["neon"], records: [["neon"]], modelsKnown: true };
-  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", "deepseek"]) });
-  assert.ok(r.reviewWaits, "Neon-written Gemini scope must wait");
-  assert.equal(r.route?.crossLine, undefined);
+  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", "codex"]) });
+  assert.equal(r.profile.model, "gemini-4-hydrogen-low");
+  assert.equal(r.route.crossLine.mode, "cross");
   // Every family's worker line and the lead rule: conditional on an eligible line, and the wait is described.
   for (const f of REVIEW_FAMILY_IDS.filter(selfReviewCapable)) {
     const line = reviewLineFor(f);
@@ -213,13 +214,13 @@ test("a Neon-written Gemini review with Claude and DeepSeek capped waits (Flash 
     assert.match(line, /No eligible line = the review waits for a reset/, f);
     for (const l of unrunnableReviewLines(f)) if (hasOwnRung(f)) assert.match(line, new RegExp(`only free line is .*${l}`, "i"), `${f} ${l}`);
   }
-  assert.match(reviewLineFor("gemini"), /a Gemini line no writer used \(Neon\)/);
+  assert.match(reviewLineFor("gemini"), /a Gemini line no writer used \(Neon, Flash;/);
   const rule = renderReviewRule();
   assert.doesNotMatch(rule, /instead of waiting/);
   assert.match(rule, /only if one of its model lines is eligible/);
-  assert.match(rule, /With no eligible line the review waits for a reset \(Gemini work whose only free review line is Flash/);
+  assert.match(rule, /With no eligible line the review waits for a reset/);
   // A Flash-written scope (neon free, has a rung) does run on Gemini: the text's cross case.
-  const flash = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: oneLine("gemini") }, caps: capsOf(["claude", "deepseek"]) });
+  const flash = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: oneLine("gemini") }, caps: capsOf(["claude", "codex"]) });
   assert.equal(flash.reviewWaits, undefined);
   assert.equal(flash.route.crossLine.mode, "cross");
 });

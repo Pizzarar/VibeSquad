@@ -63,7 +63,7 @@ function fakeRunner({ id = "rn-dead", labels = LABELS, timeline, status = "close
     },
     async createAgent({ config, prompt, labels: l, env }) {
       const nid = `rn-new-${created.length + 1}`;
-      const a = { id: nid, title: config.title, cwd: config.cwd, provider: config.provider, modeId: config.modeId, status: "running", labels: { ...l }, archivedAt: null };
+      const a = { id: nid, title: config.title, cwd: config.cwd, provider: config.provider, model: config.model, modeId: config.modeId, status: "running", labels: { ...l }, archivedAt: null };
       agents.set(nid, a);
       timelines.set(nid, rows([{ type: "user_message", text: prompt }]));
       created.push({ ...a, prompt, env });
@@ -290,7 +290,9 @@ test("R2 M2: a P5c role-name worker (profile=Implement) is respawned off the fai
   await withHost(f, (host) => emitExit(host, f, "rn-m2"));
   assert.equal(f.created.length, 1, metrics("rn-m2").at(-1)?.text);
   const n = f.created[0];
-  assert.notEqual(n.provider.split("/")[0], "opencode");
+  // Go shares the runner with direct DeepSeek, but has a separate quota pool.
+  assert.equal(n.provider, "opencode");
+  assert.equal(n.model, "opencode-go/deepseek-v4.1-flash");
   assert.equal(n.labels.profile, "Implement", "still the role name: the spawn hook routes it");
   assert.equal(n.labels[RESPAWN_OF_LABEL], "rn-m2");
 });

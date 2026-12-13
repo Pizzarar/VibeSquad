@@ -289,7 +289,7 @@ function softReasonForArm(wf, caps, { role = false } = {}) {
  * "capped:<family>" (a capped arm was skipped; both capped -> requested kept), "fail-open" (agent list or cap probe threw:
  * requested kept). `capProbe` -> capped map/array (readArmCaps). Never throws.
  */
-export async function decideArm({ profile, stakes, asLead, labels = {}, lane, team, listAgents, capProbe, arms = IMPLEMENTER_ARMS, weights = ARM_WEIGHTS }) {
+export async function decideArm({ profile, stakes, asLead, labels = {}, lane, team, listAgents, capProbe, arms, weights = ARM_WEIGHTS }) {
   if (asLead || !norm(lane)) return null;
   if ((norm(stakes) || "normal") !== "normal") return null;
   const requested = armOfProfile(profile);
@@ -299,6 +299,9 @@ export async function decideArm({ profile, stakes, asLead, labels = {}, lane, te
   const keep = (reason, extra = {}) => ({ mode: "arm", arm: requested.wf, requestedArm: requested.wf, swapped: false, reason, counts: null, profile: String(profile), ...(roleSpawn ? { role: true } : {}), ...extra });
   const abVal = norm(labels.ab);
   const wfVal = norm(labels.wf);
+  // R2: a plain Implement spawn follows the registry. Keep explicit experiments and legacy aliases.
+  if (roleSpawn && !abVal && !wfVal && arms === undefined) return null;
+  arms ??= IMPLEMENTER_ARMS;
   // R8: opt-in arms (e.g. flash) never join IMPLEMENTER_ARMS; requested via labels.ab or labels.wf, still cap-checked.
   const optInKey = abVal === "pin" ? "" : (ARMS[abVal]?.optIn ? abVal : (ARMS[wfVal]?.optIn ? wfVal : ""));
   if (optInKey) {

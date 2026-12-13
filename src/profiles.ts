@@ -1,4 +1,4 @@
-import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, defaultClaudeCoordinatorProfile, COORDINATOR_PROVIDERS, type CoordinatorProvider } from "../server/coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, COORDINATOR_PROVIDERS, type CoordinatorProvider } from "../server/coordinator-profiles.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
 import { useSyncExternalStore } from "react";
@@ -615,9 +615,9 @@ export function findProfile(nameOrRole?: string | null, list: Profile[] = state.
   if (COORDINATOR_PROFILES.some(p => p.name.toLowerCase() === lower)) {
     return DEFAULT_PROFILES.find(p => p.name.toLowerCase() === lower);
   }
-  if (lower === "lead") return list.find((p) => p.name === defaultClaudeCoordinatorProfile("lead", lane)) ?? list.find((p) => p.role === "lead");
+  if (lower === "lead") return list.find((p) => p.name === coordinatorProfileAlias("Lead", lane)) ?? list.find((p) => p.role === "lead");
   if (lower === "brainstorm")
-    return list.find((p) => p.name === defaultClaudeCoordinatorProfile("brainstorm", lane)) ?? list.find((p) => p.role === "brainstorm");
+    return list.find((p) => p.name === coordinatorProfileAlias("Brainstorm", lane)) ?? list.find((p) => p.role === "brainstorm");
   if (lower === "worker")
     return list.find((p) => p.name === "Implement - Sonnet") ?? list.find((p) => p.role === "worker");
   return undefined;

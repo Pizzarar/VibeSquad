@@ -14,8 +14,8 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, customProviders, poolOfRun } from "./provider-registry.mjs";
-import { OPENCODE_GO_POOL, OPENCODE_GO_PREFIX } from "./model-ids.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, customProviders, poolOfRun } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, OPENCODE_GO_PREFIX } from "./model-ids.mjs";
 import { capKin, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -4277,7 +4277,11 @@ const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
 
 /** The provider a failover/soft spawn skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner);
  * a tier-forced run follows that tier's chain; else the role's default chain head. */
-const failoverFromProvider = (a) => (a.family === "claude" ? "antigravity-cli" : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole)));
+const failoverFromProvider = (a) => {
+  const head = a.family === "claude" ? AGY_CLAUDE_FAMILY : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole));
+  // Usage rows and self-hop checks use runner ids, even when the chain starts on a quota pool.
+  return ROUTE_POOLS[head]?.runner ?? head;
+};
 
 const ROUTING_FAILOVER_LIMIT = 200;
 const ROUTING_ALLCAPPED_LIMIT = 500; // every all-capped row in 7d is kept (rare, matters most); this is only a sanity bound

@@ -17,10 +17,8 @@ export const GEMINI_TOP_MODEL = modelIdByKey("GEMINI_TOP_MODEL");
 export const GEMINI_CARBON_MODEL = modelIdByKey("GEMINI_CARBON_MODEL");
 /**
  * Cheap-tier Gemini (scouts, pre-check, mechanical, digest). agy stopped listing gemini-3.8-flash (MODEL_CENSUS_1212).
- * Workaround pick (Buddy lean): gemini-4-neon-low, an exact id agy lists (the bare family would map to -medium); per token Neon
- * ($3/$15) is under Carbon ($4/$20), pricing.mjs. Final call in cheap-tier-final-pick with S3 data (routing study S4/S5).
+ * Use the exact Hydrogen low variant so agy does not negotiate medium.
  */
-// workaround: final cheap-tier pick lands in routing study S4/S5 (task cheap-tier-final-pick)
 export const GEMINI_CHEAP_MODEL = modelIdByKey("GEMINI_CHEAP_MODEL");
 /** Top/mid-tier DeepSeek on opencode (Work Order - DSP, Senior Reasoning - DSP). */
 export const DEEPSEEK_TOP_MODEL = modelIdByKey("DEEPSEEK_TOP_MODEL");

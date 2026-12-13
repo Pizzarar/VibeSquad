@@ -7,7 +7,7 @@
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
 import { isOpusCoordinatorLane, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { modelRows } from "../server/provider-registry.mjs";
+import { modelRows, automaticRung, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -105,10 +105,8 @@ export function tierFor(role: RoleLike, stakes: string): string {
   return role.tier === "top" && isReviewRoleKey(role) ? "mid" : role.tier;
 }
 
-/** Mirror of server/provider-failover.mjs TIER_PROVIDER_CHAINS (A2 idea-986; test/r1-fix-ui-r2-spawn.test.mjs pins parity):
- *  stakes that force a tier with its own walk order re-order the role's providers (mechanical -> cheap: Gemini Flash,
- *  Claude Haiku, opencode last). Families the chain does not name keep their place after it. */
-export const TIER_PROVIDER_ORDER: Readonly<Record<string, readonly string[]>> = { cheap: ["antigravity-cli", "claude", "opencode"] };
+/** Share the registry's tier ordering with the server. */
+export const TIER_PROVIDER_ORDER: Readonly<Record<string, readonly string[]>> = TIER_PROVIDER_CHAINS;
 
 /** The role's providers in the order the hook walks them for these stakes (server/role-route.mjs resolveRoute). */
 export function walkOrder(role: RoleLike, stakes: string): string[] {
@@ -121,15 +119,15 @@ export function walkOrder(role: RoleLike, stakes: string): string[] {
 
 /** Effective walk order (R10): worker roles try agy-claude just before direct claude when the ladder has a rung for this tier. */
 export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): string[] {
-  const order = walkOrder(role, stakes);
   const tier = tierFor(role, stakes);
+  const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  const order = walkOrder(role, stakes).filter(pool => !ladder || automaticRung(pool, tier, key, ladder[pool]?.[tier]?.model));
   const ci = order.indexOf("claude");
-  const key = (roleKey ?? role.key ?? "").trim().toLowerCase();
   if (
     !AGY_CLAUDE_EXCLUDED_ROLES.has(key) &&
     ci >= 0 &&
     !order.includes(AGY_CLAUDE_FAMILY) &&
-    ladder?.[AGY_CLAUDE_FAMILY]?.[tier]?.model
+    automaticRung(AGY_CLAUDE_FAMILY, tier, key, ladder?.[AGY_CLAUDE_FAMILY]?.[tier]?.model)
   ) {
     order.splice(ci, 0, AGY_CLAUDE_FAMILY);
   }
@@ -298,6 +296,6 @@ export function buildRoleSpawn(opts: { roleKey: string; role: RoleLike; ladder?:
     if (v) labels["vs.route-override"] = v;
   }
   const picked = ladderPick(opts.role, opts.ladder, stakes, opts.roleKey);
-  const runnerProvider = picked.provider === AGY_CLAUDE_FAMILY ? "antigravity-cli" : picked.provider;
-  return { provider: ov?.provider || runnerProvider, ...(ov?.model ? { model: ov.model } : {}), profile: opts.roleKey, labels };
+  const pool = ov?.provider || picked.provider;
+  return { provider: ROUTE_POOLS[pool]?.runner ?? pool, ...(ov?.model ? { model: ov.model } : {}), profile: opts.roleKey, labels };
 }

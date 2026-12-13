@@ -9,7 +9,7 @@ import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinator
 import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
-import { ROUTE_POOLS, poolOfRun } from "./provider-registry.mjs";
+import { ROUTE_POOLS, poolOfRun, automaticRung, registryRow } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -72,6 +72,7 @@ export const ROLE_TABLE = deepFreeze({
     tier: "mid",
     providers: roleChain("implement"),
     modes: {
+      codex: { modeId: "default", effort: "medium" },
       claude: { modeId: "auto", effort: "medium" }, // Implement - Sonnet
       "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Lead - Gemini / Implement - Gemini (trial)
       opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
@@ -95,6 +96,7 @@ export const ROLE_TABLE = deepFreeze({
     providers: roleChain("review"),
     modes: {
       "antigravity-cli": { modeId: "default", effort: "medium" }, // Review - Gemini
+      codex: { modeId: "default", effort: "medium" },
       claude: { modeId: "auto", effort: "medium" }, // Review - Sonnet
       opencode: { modeId: "build", effort: "high" }, // Work Order - DSP / Senior Reasoning - DSP
     },
@@ -415,9 +417,15 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
   const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name }).filter((h) => h?.provider);
   const order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
-    if (p && !order.includes(p)) order.push(p);
+    if (!p || order.includes(p)) continue;
+    if (legacy) {
+      // The requested legacy profile is a pin. Only its fallback hops are automatic.
+      const row = registryRow(hops.find(h => routeProviderFamily(h.provider) === p)?.model);
+      if (p !== routeProviderFamily(hops[0]?.provider) && row && row.status !== "active") continue;
+    } else if (!automaticRung(p, tier, found?.key, rungs[p]?.[tier]?.model)) continue;
+    order.push(p);
   }
-  // A2 (idea-986): stakes that force a tier with its own walk order (mechanical -> cheap: Flash, Haiku, DeepSeek last)
+  // A2 (idea-986): stakes that force a tier with its own walk order (mechanical -> cheap)
   // re-order the role's families; families the tier chain does not name keep their place after it. Role names only.
   const tierChain = !legacy && forced ? TIER_PROVIDER_CHAINS[forced] : null;
   if (tierChain) {
@@ -428,7 +436,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
   // (top/mid; no Haiku on agy, so cheap stays direct). Leads and Buddies stay direct claude. Role names only: legacy
   // names replay today's routing. The pool (>= AGY_CLAUDE_FAILOVER_THRESHOLD) or `vs cap add agy-claude` caps it.
   const ci = order.indexOf(AGY_POOL.direct);
-  if (!legacy && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model) {
+  if (!legacy && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && automaticRung(AGY_CLAUDE_FAMILY, tier, found?.key, rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model)) {
     order.splice(ci, 0, AGY_CLAUDE_FAMILY);
   }
 
@@ -511,7 +519,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
     if (reviewMid) tier = "mid";
     modeId = hop.modeId;
   } else {
-    const rung = rungs[provider]?.[tier] ?? {};
+    const rung = roleDef ? rungs[provider]?.[tier] ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
     const roleMode = roleDef?.modes?.[provider] ?? (ROUTE_POOLS[provider] ? roleDef?.modes?.[ROUTE_POOLS[provider].runner] : undefined) ?? {};

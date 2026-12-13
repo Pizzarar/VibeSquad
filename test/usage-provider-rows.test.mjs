@@ -49,9 +49,9 @@ test('every registry provider gets a row; codex with no limit rows has limits []
     assert.equal(row(u, 'antigravity-cli').spendTodayUsd, 0);
     assert.equal(row(u, 'antigravity-cli').spend7dUsd, 3);
     assert.equal(row(u, 'claude').label, 'Claude');
-    // failover: landed on agy, the implement chain's first provider (claude) was skipped
+    // failover: landed on agy, the implement chain's first provider (codex) was skipped
     assert.equal(row(u, 'antigravity-cli').failovers.in, 1);
-    assert.equal(row(u, 'claude').failovers.out, 1);
+    assert.equal(row(u, 'codex').failovers.out, 1);
     assert.match(usageToMarkdown(u), /## Providers[\s\S]*Claude \(claude\)/);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -130,15 +130,16 @@ test('deepseek credits join the opencode row', () => {
 test('failover out: family=claude blames agy, tier=cheap blames the tier chain head, role default otherwise', () => {
   const mk = (id, provider, extra) => ({ agentId: id, provider, role: 'worker', ended: true, lastTs: NOW, createdAt: NOW - 3600_000, routeWhy: 'failover', routeRole: 'implement', ...extra });
   const rows = hookRows({ agents: [
-    mk('a1', 'claude', { family: 'claude' }), // agy-claude skipped (role default is claude, would have been dropped)
-    mk('a2', 'opencode', { routeTier: 'cheap' }), // cheap tier head is antigravity-cli
-    mk('a3', 'antigravity-cli', {}), // role default claude skipped
+    mk('a1', 'claude', { family: 'claude' }), // agy-claude skipped
+    mk('a2', 'opencode', { routeTier: 'cheap' }), // same runner as the Go head, no outgoing self-hop
+    mk('a3', 'antigravity-cli', {}), // role default codex skipped
   ] });
   assert.equal(hrow(rows, 'claude').failovers.in, 1);
   assert.equal(hrow(rows, 'opencode').failovers.in, 1);
   assert.equal(hrow(rows, 'antigravity-cli').failovers.in, 1);
-  assert.equal(hrow(rows, 'antigravity-cli').failovers.out, 2);
-  assert.equal(hrow(rows, 'claude').failovers.out, 1);
+  assert.equal(hrow(rows, 'antigravity-cli').failovers.out, 1);
+  assert.equal(hrow(rows, 'codex').failovers.out, 1);
+  assert.equal(hrow(rows, 'opencode').failovers.out, 0);
 });
 
 test('route tier= is parsed into the agent row', () => {
@@ -150,7 +151,8 @@ test('route tier= is parsed into the agent row', () => {
       { type: 'turn_done', ts: '2026-12-12T10:05:00Z', costUsd: 1 },
     ]);
     const u = usage(home);
-    assert.equal(row(u, 'antigravity-cli').failovers.out, 1);
+    assert.equal(u.routing.failovers[0].from, 'opencode');
+    assert.equal(row(u, 'opencode').failovers.out, 1);
     assert.equal(row(u, 'claude').failovers.in, 1);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

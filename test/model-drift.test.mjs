@@ -99,7 +99,7 @@ test("watch rows: never gone; on a live list they are new-on-sub; validator rule
   assert.equal(b.logged.length, 1);
   assert.match(b.logged[0].text, /watch row/);
   assert.equal(b.logged[0].do, "add as trial row");
-  assert.deepEqual(validateModelRegistry({ rows: [w] }), []);
+  assert.deepEqual(validateModelRegistry({ rows: [w], ladder: {}, chains: {}, tiers: {} }), []);
   assert.match(validateModelRegistry({ rows: [{ ...w, family: "" }] }).join(), /watch row needs a family/);
   assert.match(validateModelRegistry({ rows: [{ ...w, source: "" }] }).join(), /source note missing/);
   assert.match(validateModelRegistry({ rows: [{ ...w, bestRoles: [{ role: "*", stakes: "top", thinking: null }] }] }).join(), /watch row has a ladder slot/);

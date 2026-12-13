@@ -36,13 +36,13 @@ test("roleSpawnProfile reads providers.disabled from the passed profilesPath, no
   const base = process.env.VS_TEST_TMPDIR || process.env.TMPDIR || (await import("node:os")).tmpdir();
   const dir = mkdtempSync(join(base, "dwr-"));
   const pp = join(dir, "profiles.json");
-  writeFileSync(pp, JSON.stringify({ providers: { disabled: ["opencode"] } }));
-  const caps = ["gemini", "opencode", "antigravity-cli", "codex", "qwen", "llama", "agy-claude", "opencode-qwen", "opencode-llama", "agy"];
+  writeFileSync(pp, JSON.stringify({ providers: { disabled: ["codex"] } }));
+  const caps = ["antigravity-cli", "codex"];
   const args = { stakes: "normal", writerFamilies: ["claude"], caps };
   const withPath = roleSpawnProfile("Review", { ...args, profilesPath: pp });
   const without = roleSpawnProfile("Review", args);
   const flat = (r) => [...(r?.reviewWaits?.waitingOn ?? []), ...(r?.reviewWaits?.disabledOn ?? [])];
-  assert.ok(flat(withPath).includes("opencode"), JSON.stringify(withPath));
-  assert.ok(withPath.reviewWaits.disabledOn?.includes("opencode"), JSON.stringify(withPath.reviewWaits));
-  assert.ok(!without?.reviewWaits?.disabledOn?.includes("opencode"));
+  assert.ok(flat(withPath).includes("codex"), JSON.stringify(withPath));
+  assert.ok(withPath.reviewWaits.disabledOn?.includes("codex"), JSON.stringify(withPath.reviewWaits));
+  assert.ok(!without?.reviewWaits?.disabledOn?.includes("codex"));
 });

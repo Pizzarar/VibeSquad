@@ -1,5 +1,5 @@
-// idea-1707: engine callers spawn by ROLE, not by legacy profile name. (1) the converted role spawn resolves to exactly the
-// route the old name resolves to; (2) a ratchet: legacy names do not appear in engine source outside the allow-list.
+// idea-1707: engine callers spawn by ROLE, not by legacy profile name. (1) the converted role spawn prefers Go Flash and preserves
+// the old fallback routes; (2) a ratchet: legacy names do not appear in engine source outside the allow-list.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -13,24 +13,35 @@ const pick = (r) => ({ provider: r.provider, model: r.model, effort: r.effort, m
 
 const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "claude"]];
 
-// Digests spawn at normal stakes only. At tierA with Gemini capped the role walk lands on agy-claude where the old name lands on
-// direct claude (R10), so the conversion is limited to normal/mechanical (no digest spawn carries tierA).
-test("Pre-check - Flash == pre-check at normal + mechanical stakes, under every cap set", () => {
-  for (const stakes of ["normal", "mechanical"])
-    for (const caps of CAP_SETS)
-      assert.deepEqual(pick(resolveRoute({ role: "pre-check", stakes, caps })), pick(resolveRoute({ role: "Pre-check - Flash", stakes, caps })), `${stakes} ${caps}`);
-});
-
-test("Check - Haiku == pre-check + provider/model override (normal + mechanical stakes, under every cap set)", () => {
+// Go leads the role walk. Stored names keep their original provider preference.
+test("pre-check prefers Go Flash, then follows Pre-check - Flash when Go is capped", () => {
   for (const stakes of ["normal", "mechanical"]) {
     for (const caps of CAP_SETS) {
-      const old = resolveRoute({ role: "Check - Haiku", stakes, caps });
-      const hit = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
-      assert.deepEqual(
-        { provider: hit.profile.provider, model: hit.profile.model, effort: hit.profile.thinkingOptionId, modeId: hit.profile.modeId },
-        { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId },
-        `${stakes} ${caps}`,
-      );
+      const route = (extra) => resolveRoute({ role: "pre-check", stakes, caps: [...caps, ...extra] });
+      assert.deepEqual(pick(route([])), {
+        provider: "opencode-go", model: "opencode-go/deepseek-v4.1-flash", modeId: "plan", effort: "low", role: "pre-check",
+      });
+      const old = resolveRoute({ role: "Pre-check - Flash", stakes, caps });
+      if (!old.capped) assert.deepEqual(pick(route(["opencode-go"])), pick(old), `${stakes} ${caps}`);
+      else assert.equal(route(["opencode-go"]).capped, true);
+    }
+  }
+});
+
+test("pre-check Haiku override keeps the legacy route unless Claude is capped and Go is available", () => {
+  for (const stakes of ["normal", "mechanical"]) {
+    for (const base of CAP_SETS) {
+      for (const caps of [base, [...base, "opencode-go"]]) {
+        const old = resolveRoute({ role: "Check - Haiku", stakes, caps });
+        const { profile } = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
+        const expected = caps.includes("claude") && !caps.includes("opencode-go")
+          ? { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low", modeId: "plan" }
+          : { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId };
+        assert.deepEqual(
+          { provider: profile.provider, model: profile.model, effort: profile.thinkingOptionId, modeId: profile.modeId },
+          expected, `${stakes} ${caps}`,
+        );
+      }
     }
   }
 });

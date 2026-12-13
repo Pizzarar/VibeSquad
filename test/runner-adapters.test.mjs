@@ -941,14 +941,20 @@ test('codex fallback: no catalog id advertised -> the session current model (whe
   assert.ok(r2.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using zeta-1/.test(e.line)));
 });
 test('codex fallback: the advertised current model wins; else GPT-6.x census ids (CODEX_FALLBACK_MODELS order); else advertised[0]', async () => {
-  assert.deepEqual(CODEX_FALLBACK_MODELS.slice(0, 3), ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.3-astra']);
+  assert.deepEqual(CODEX_FALLBACK_MODELS.slice(0, 3), ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-sol']);
   // r2: current model first when advertised (the new package's list is the account's real catalog), even over a catalog id
   const cur = await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.1-sol', 'gpt-6.3-astra']);
   assert.equal(cur.set, undefined);
   assert.equal(cur.tl.find((e) => e.type === 'session').model, 'cur');
   // current not advertised -> catalog order
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.1-sol', 'gpt-6.3-astra'])).set, 'gpt-6.1-sol');
+  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.1-sol', 'gpt-6.3-astra'])).set, 'gpt-6.3-astra');
   assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.2-sol[medium]'])).set, 'gpt-6.2-sol[medium]');
+});
+test('codex cannot substitute a trial for an unavailable automatic Sol rung', async () => {
+  const r = await cfgModelRun('codex', 'gpt-6.2-sol', ['gpt-6.3-astra'], 'gpt-6.3-astra');
+  assert.equal(r.set, undefined);
+  assert.ok(r.tl.some(e => e.type === 'stderr' && e.line.includes('gpt-6.2-sol')));
+  assert.ok(!r.tl.some(e => e.type === 'session'));
 });
 test('codex fallback: bracketed catalog ids match (gpt-5.4[medium]); gpt-5.3-codex is second choice', async () => {
   assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.4[low]', 'gpt-5.4[medium]'])).set, 'gpt-5.4[medium]');

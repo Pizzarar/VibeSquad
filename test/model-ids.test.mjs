@@ -11,9 +11,9 @@ import { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, loadStakesLadder, loadTierL
 
 const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.url);
 
-test("constants: Neon is the top Gemini, cheap is Carbon-low (flash gone from agy), Argon is retired to Neon", () => {
+test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from agy), Argon is retired to Neon", () => {
   assert.equal(GEMINI_TOP_MODEL, "gemini-4-neon");
-  assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-neon-low");
+  assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-hydrogen-low");
   assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].top.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].mid.model, "gemini-4-neon");

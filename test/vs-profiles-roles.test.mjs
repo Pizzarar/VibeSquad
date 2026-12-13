@@ -34,10 +34,13 @@ test("vs profiles (no flags): roles + ladder, custom profiles, old names hidden 
   const r = run([]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^Roles \(spawn with profile=<label>; stakes picks the model/m);
-  assert.match(r.stdout, /^Planner · label=Planner · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon > opencode=\S+$/m);
+  assert.match(r.stdout, /^Planner · label=Planner · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon$/m);
+  assert.match(r.stdout, /gpt-6\.2-sol\/medium \[active\]/);
+  assert.match(r.stdout, /opencode-go\/deepseek-v4\.1-flash\/low \[active\]/);
   assert.match(r.stdout, /^Implement · label=Implement · tier=mid/m);
   assert.doesNotMatch(r.stdout, /Work Order/, "hidden role is not listed");
   assert.match(r.stdout, /^Tier ladder/m);
+  assert.match(r.stdout, /^Trial .*gpt-6\.3-astra.*opencode-go\/deepseek-v4-pro.*qwen3-coder:30b/m);
   assert.match(r.stdout, /^Other profiles \(spawn by exact name;.*\):\n(?:.*\[built-in\]\n)*My Custom · c1 · claude\/claude-sonnet-5-5 · mode=auto\n/m);
   assert.match(r.stdout, /^\d+ legacy aliases hidden \(--aliases\)$/m);
   for (const n of ["Lead - Claude", "Implement - Sonnet", "Planner - Sonnet"]) assert.equal(r.stdout.includes(n), false, n);
@@ -67,7 +70,7 @@ test("vs profiles --role / --name / --json keep today's profile rows (lead hando
   assert.equal(lead.status, 0);
   assert.deepEqual(
     lead.stdout.trim().split("\n").map((l) => l.split(" · ")[0]),
-    DEFAULT_PACK_PROFILES.filter(p => p.role === "lead").map(p => p.name),
+    ["Lead - Claude", "Lead - Gemini", "Lead - Codex", "Lead - OpenCode", "Lead - Sonnet"],
   );
   const named = run(["--name", "planner"]);
   assert.match(named.stdout, /^Planner - Sonnet · /m);

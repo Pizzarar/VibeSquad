@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { modelRows } from "./provider-registry.mjs";
 
 /** Listed ids of the 2026-12-12 account catalog, census order. NOT a default: the codex default is the session's current model (acp.mjs order). */
-export const CODEX_LISTED_FALLBACK = Object.freeze(modelRows().filter((r) => r.provider === "codex" && r.status === "trial").map((r) => r.id)); // R1: the trial rows of the model registry, census order
+export const CODEX_LISTED_FALLBACK = Object.freeze(modelRows().filter((r) => r.provider === "codex" && ["active", "trial"].includes(r.status) && r.listed !== false).map((r) => r.id)); // The listed rows of the model registry, census order
 
 export const codexModelsCachePath = (env = process.env) => join(env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
 

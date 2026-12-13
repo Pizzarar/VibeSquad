@@ -365,7 +365,7 @@ test("Audit §3B & §3C & §3D: inspectGitSpawnState injected at agent.create, v
     assert.equal(profLead.status, 0);
     const lines = profLead.stdout.trim().split(/\r?\n/);
     assert.equal(lines.length, DEFAULT_PROFILES.filter(p => p.role === "lead").length);
-    assert.match(lines[0], /^Lead - Claude · \S+ · claude\/claude-opus-5-5 · mode=auto$/);
+    assert.match(lines[0], /^Lead - Gemini · \S+ · antigravity-cli\/gemini-4-neon · mode=accept-edits$/);
     assert.equal(profLead.stdout.includes("Root coordinator"), false, "Compact mode must omit notes");
 
     const profWithNotes = env.runVs(["profiles", "--name", "Lead - Claude", "--notes"]);

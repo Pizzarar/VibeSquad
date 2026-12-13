@@ -7,6 +7,8 @@ import { Field } from "./TeamActions";
 import { EFFORTS, TIERS, fetchRoles, isHiddenRoleKey, visibleRoleKeys, saveLadderRungs, saveRole, useProfiles } from "./profiles";
 import type { Ladder, LadderRung, RoleDef, RoleMode, Tier } from "./profiles";
 
+// @ts-expect-error The shared JS registry has no declarations.
+import { ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { registryLabel } from "../server/coordinator-profiles.mjs";
 
 const provLabel = (p: string) => registryLabel(p, true) ?? p;
@@ -145,8 +147,9 @@ export function RoleEditorSection() {
     setStatus(null);
   };
   const upd = (patch: Partial<RoleDef>) => put({ ...cur, role: { ...draft, ...patch } });
+  const modeFor = (pool: string) => draft.modes[pool] ?? draft.modes[ROUTE_POOLS[pool]?.runner];
   const updMode = (fam: string, patch: Partial<RoleMode>) => {
-    const prev = draft.modes[fam] ?? { modeId: "" };
+    const prev = modeFor(fam) ?? { modeId: "" };
     upd({ modes: { ...draft.modes, [fam]: { ...prev, ...patch } } });
   };
   const moveProvider = (i: number, d: -1 | 1) => {
@@ -195,7 +198,7 @@ export function RoleEditorSection() {
   const onSave = async () => {
     setBusy(true);
     try {
-      const out: RoleDef = { ...draft, modes: Object.fromEntries(draft.providers.map((p) => [p, draft.modes[p] ?? { modeId: "auto" }])) };
+      const out: RoleDef = { ...draft, modes: Object.fromEntries(draft.providers.map((p) => [p, modeFor(p) ?? { modeId: "auto" }])) };
       // Always sent ([] clears): the server merges a PUT over the stored role, so an omitted field would keep old tools.
       out.mcpExtras = tools;
       await saveRole(key, out);
@@ -288,7 +291,7 @@ export function RoleEditorSection() {
           </thead>
           <tbody>
             {draft.providers.map((fam, i) => {
-              const effort = draft.modes[fam]?.effort ?? "";
+              const effort = modeFor(fam)?.effort ?? "";
               const provider = providerById.get(fam);
               const disabledHint = provider?.disabled
                 ? `${provider.label} is disabled in Settings → Runner & Providers and skipped on spawn.`
@@ -303,7 +306,7 @@ export function RoleEditorSection() {
                   </td>
                   <td>
                     <input
-                      value={draft.modes[fam]?.modeId ?? ""}
+                      value={modeFor(fam)?.modeId ?? ""}
                       aria-label={`${roleProviderLabel(fam)} mode ID`}
                       placeholder="auto / accept-edits / build"
                       data-testid={`role-mode-id-${fam}`}
@@ -351,7 +354,7 @@ export function RoleEditorSection() {
                 data-testid={`role-add-provider-${id}`}
                 data-add-provider={id}
                 onClick={() => {
-                  upd({ providers: [...draft.providers, id], modes: { ...draft.modes, [id]: draft.modes[id] ?? { modeId: "auto" } } });
+                  upd({ providers: [...draft.providers, id], modes: { ...draft.modes, [id]: modeFor(id) ?? { modeId: "auto" } } });
                   focusAfter(`[data-remove="${id}"]`);
                 }}
               >

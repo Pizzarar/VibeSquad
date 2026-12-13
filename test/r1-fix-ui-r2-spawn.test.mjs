@@ -1,3 +1,4 @@
+import { runnerProviderOf } from "../server/spawn-route.mjs";
 // R1 fix UI r2: the request a New Agent / Add Buddy role row sends (src/roleSpawn.ts) resolves through the spawn hook
 // (in-process, like spawn-route-hook.test.mjs) to the expected provider/model, with no legacy-name route.
 import assert from "node:assert/strict";
@@ -74,7 +75,7 @@ async function assertModelOverride(spawn, key, provider, model) {
   }
   const stakes = reviewOpus ? "tierA-invariant" : "normal";
   const out = await spawn(send(key, { stakes, override }), SEAT(key));
-  assert.deepEqual([out.config.provider, out.config.model], [provider, model], `${key} ${provider}|${model} at ${stakes}`);
+  assert.deepEqual([out.config.provider, out.config.model], [runnerProviderOf(provider), model], `${key} ${provider}|${model} at ${stakes}`);
 }
 
 test("role rows send the role key, no model, stakes label; no override label", () => {
@@ -97,7 +98,7 @@ test("role: every role row routes by ladder through the hook (no legacy-name, pr
         assert.equal(out.labels.profile, key === "lead" || key === "brainstorm" ? key : ROLES[key].name, at); // server labels lead/brainstorm lowercase
         // the model the badge predicts (first provider x tier for stakes) is the model that lands
         const want = ladderPick(ROLES[key], DEFAULT_TIER_LADDER, stakes, key);
-        assert.equal(out.config.provider, want.provider === "agy-claude" ? "antigravity-cli" : want.provider, at);
+        assert.equal(out.config.provider, runnerProviderOf(want.provider), at);
         assert.equal(out.config.model, want.model, at);
       }
     }
@@ -112,11 +113,11 @@ test("role+stakes: Implement tierA-invariant lands on Opus, mechanical on the ch
     const top = await h.spawn(send("implement", { stakes: "tierA-invariant" }));
     assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "claude-opus-5-5-high"]);
     assert.match(metric(top), /reason=ladder tier=top role=implement/);
-    // A2 (idea-986): mechanical walks Gemini Flash > Claude Haiku > opencode; the row sends (and the badge shows) Gemini.
+    // A2 (idea-986): Go Flash runs on the OpenCode runner.
     const cheapReq = send("implement", { stakes: "mechanical" });
-    assert.equal(cheapReq.provider, "antigravity-cli");
+    assert.equal(cheapReq.provider, "opencode");
     const cheap = await h.spawn(cheapReq);
-    assert.deepEqual([cheap.config.provider, cheap.config.model], ["antigravity-cli", DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model]);
+    assert.deepEqual([cheap.config.provider, cheap.config.model], ["opencode", DEFAULT_TIER_LADDER["opencode-go"].cheap.model]);
   } finally {
     h.stop?.();
   }
@@ -125,7 +126,7 @@ test("role+stakes: Implement tierA-invariant lands on Opus, mechanical on the ch
 test("A2 parity: src/roleSpawn.ts TIER_PROVIDER_ORDER mirrors server TIER_PROVIDER_CHAINS; walkOrder only re-orders forced tiers", () => {
   assert.deepEqual(TIER_PROVIDER_ORDER, Object.fromEntries(Object.entries(TIER_PROVIDER_CHAINS).map(([k, v]) => [k, [...v]])));
   const impl = ROLES.implement;
-  assert.deepEqual(walkOrder(impl, "mechanical"), ["antigravity-cli", "claude", "opencode"]);
+  assert.deepEqual(walkOrder(impl, "mechanical"), ["opencode-go", "antigravity-cli", "claude", "codex"]);
   for (const s of ["normal", "tierA-invariant", "tierA-security"]) assert.deepEqual(walkOrder(impl, s), [...impl.providers], s);
   // pre-check runs cheap by default, but only forced stakes re-order (as resolveRoute does).
   assert.deepEqual(walkOrder(ROLES["pre-check"], "normal"), [...ROLES["pre-check"].providers]);
@@ -147,6 +148,7 @@ test("role+override: model and provider overrides land as picked (not reverted),
         for (const m of g.models) {
           await assertModelOverride(h.spawn, key, g.provider, m);
         }
+        if (!DEFAULT_TIER_LADDER[g.provider].top) continue;
         const rung = await h.spawn(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }));
         assert.equal(rung.config.provider, g.provider, `${key} ${g.provider} rung`);
         assert.equal(rung.config.model, DEFAULT_TIER_LADDER[g.provider].top.model, `${key} ${g.provider} rung model`);
@@ -201,12 +203,12 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
   const h = harness();
   try {
     const role = await h.spawnEnvOnly(send("implement"));
-    assert.deepEqual([role.config.provider, role.config.model], ["antigravity-cli", "claude-sonnet-5-5-medium"]);
+    assert.deepEqual([role.config.provider, role.config.model], ["codex", "gpt-6.2-sol"]);
 
     const top = await h.spawnEnvOnly(send("implement", { stakes: "tierA-invariant" }));
     assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "claude-opus-5-5-high"]);
     const cheap = await h.spawnEnvOnly(send("implement", { stakes: "mechanical" }));
-    assert.deepEqual([cheap.config.provider, cheap.config.model], ["antigravity-cli", DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model]); // A2
+    assert.deepEqual([cheap.config.provider, cheap.config.model], ["opencode", DEFAULT_TIER_LADDER["opencode-go"].cheap.model]); // A2
 
     // Override survives (model, then provider ladder model under stakes, then non-Claude providers).
     const opus = await h.spawnEnvOnly(send("implement", { override: { provider: "claude", model: "claude-opus-5-5" } }));
@@ -214,6 +216,7 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
     for (const [key, role2] of Object.entries(ROLES)) {
       for (const g of overrideGroups(role2, DEFAULT_TIER_LADDER)) {
         await assertModelOverride(h.spawnEnvOnly, key, g.provider, g.models[0]);
+        if (!DEFAULT_TIER_LADDER[g.provider].top) continue;
         const rung = await h.spawnEnvOnly(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }), SEAT(key));
         assert.deepEqual([rung.config.provider, rung.config.model], [g.provider, DEFAULT_TIER_LADDER[g.provider].top.model], `${key} ${g.provider} rung`);
       }

@@ -126,7 +126,7 @@ test("B2: providers.disabled reads through profiles.json; claude disables the wh
 
 test("B2: pickRoleProfile skips a disabled provider", env(async (e) => {
   const profiles = JSON.parse(readFileSync(e.profilesPath, "utf8")).profiles;
-  assert.equal(pickRoleProfile(profiles, "lead")?.provider, "claude");
+  assert.equal(pickRoleProfile(profiles, "lead")?.provider, "antigravity-cli");
   e.setDisabled(["claude"]);
   assert.notEqual(pickRoleProfile(profiles, "lead")?.provider, "claude");
   assert.notEqual(pickRoleProfile(profiles, "lead", "claude/opus")?.provider, "claude", "even the caller's own provider");
@@ -173,8 +173,8 @@ test("B2: role=implement and pre-check spawns walk past disabled claude; cleared
   const profiles = JSON.parse(readFileSync(e.profilesPath, "utf8")).profiles;
   const pick = (role) => roleSpawnConfig(role, { profiles, profilesPath: e.profilesPath, usageList: [] })?.spawnCfg.provider;
   const before = { implement: pick("implement"), preCheck: pick("pre-check"), lead: pick("lead") };
-  assert.equal(before.lead, "claude", "lead chain starts at claude");
-  assert.equal(before.preCheck, "antigravity-cli", "pre-check chain starts at gemini; claude is its second hop");
+  assert.equal(before.lead, "antigravity-cli", "lead chain starts at Gemini");
+  assert.equal(before.preCheck, "opencode", "pre-check starts on Go Flash");
   e.setDisabled(["claude"]);
   assert.notEqual(pick("implement"), "claude");
   assert.notEqual(pick("pre-check"), "claude");

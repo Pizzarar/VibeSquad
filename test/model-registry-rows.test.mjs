@@ -14,7 +14,7 @@ test("the shipped registry passes the validator (pool, family, priceRef or plan,
 
 test("validator catches each rule", () => {
   const good = modelRows().find((r) => r.id === "claude-opus-5-5");
-  const run = (patch, extra = []) => validateModelRegistry({ priceFor, rows: [{ ...good, ...patch }, ...extra] });
+  const run = (patch, extra = []) => validateModelRegistry({ priceFor, ladder: {}, chains: {}, tiers: {}, rows: [{ ...good, ...patch }, ...extra] });
   assert.match(run({ pool: "" }).join("\n"), /pool/);
   assert.match(run({ pool: "nowhere" }).join("\n"), /pool/);
   assert.match(run({ family: "" }).join("\n"), /family/);
@@ -24,22 +24,22 @@ test("validator catches each rule", () => {
   assert.match(run({ status: "maybe" }).join("\n"), /status/);
   assert.match(run({ retireDate: "12/23" }).join("\n"), /retireDate/);
   assert.match(run({ status: "trial" }).join("\n"), /ladder slot/); // opus carries bestRoles
-  assert.deepEqual(run({ status: "off", pool: "", family: "", priceRef: "" }), []); // off rows are not held to pool/family/price
+  assert.deepEqual(run({ status: "off", bestRoles: [], pool: "", family: "", priceRef: "" }), []); // off rows are not held to pool/family/price
 });
 
 test("trial rows: Go DeepSeek, Codex GPT-6, local Qwen; off rows: local Llama, direct DeepSeek API", () => {
   const by = (s) => modelRows().filter((r) => r.status === s).map((r) => r.id);
   const trial = by("trial");
-  for (const id of CODEX_LISTED_FALLBACK) assert.ok(trial.includes(id), id);
+  for (const id of CODEX_LISTED_FALLBACK) assert.ok(id === "gpt-6.2-sol" || trial.includes(id), id);
   assert.ok(trial.includes("ollama/qwen3-coder:30b") && trial.includes("opencode-go/deepseek-v4-pro"));
   assert.ok(trial.filter((i) => i.startsWith("opencode-go/")).every((i) => /^opencode-go\/deepseek-/.test(i)));
   assert.ok(trial.every((id) => modelRowOf(id).bestRoles.length === 0), "trial rows never sit on the ladder");
   for (const id of ["ollama/llama3.3:70b", "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash", "deepseek/deepseek-v4-flash"]) assert.ok(by("off").includes(id), id);
-  assert.ok(modelRows().filter((r) => r.pool === "opencode-go").every((r) => r.status === "trial" && r.priceRef === "plan" && ROUTE_POOLS["opencode-go"]));
+  assert.ok(modelRows().filter((r) => r.pool === "opencode-go").every((r) => r.priceRef === "plan" && ROUTE_POOLS["opencode-go"]));
   assert.equal(modelRowOf("gpt-5.6-luna").retireDate, "2026-12-23");
 });
 
-test("model-ids.mjs constants read the registry with unchanged values (R1 changes no routing)", () => {
+test("model-ids.mjs constants read the registry with promoted values", () => {
   assert.deepEqual(
     {
       GEMINI_TOP_MODEL: ids.GEMINI_TOP_MODEL, GEMINI_CARBON_MODEL: ids.GEMINI_CARBON_MODEL, GEMINI_CHEAP_MODEL: ids.GEMINI_CHEAP_MODEL,
@@ -48,7 +48,7 @@ test("model-ids.mjs constants read the registry with unchanged values (R1 change
       QWEN_MID_MODEL: ids.QWEN_MID_MODEL, QWEN_LOCAL_MODEL: ids.QWEN_LOCAL_MODEL, LLAMA_MID_MODEL: ids.LLAMA_MID_MODEL, LLAMA_LOCAL_MODEL: ids.LLAMA_LOCAL_MODEL,
     },
     {
-      GEMINI_TOP_MODEL: "gemini-4-neon", GEMINI_CARBON_MODEL: "gemini-4-carbon", GEMINI_CHEAP_MODEL: "gemini-4-neon-low",
+      GEMINI_TOP_MODEL: "gemini-4-neon", GEMINI_CARBON_MODEL: "gemini-4-carbon", GEMINI_CHEAP_MODEL: "gemini-4-hydrogen-low",
       DEEPSEEK_TOP_MODEL: "deepseek/deepseek-v4-pro", DEEPSEEK_CHEAP_MODEL: "deepseek/deepseek-flash",
       AGY_CLAUDE_TOP_MODEL: "claude-opus-5-5-high", AGY_CLAUDE_MID_MODEL: "claude-sonnet-5-5-medium",
       QWEN_MID_MODEL: "qwen/qwen3-coder-plus", QWEN_LOCAL_MODEL: "ollama/qwen3-coder:30b", LLAMA_MID_MODEL: "meta-llama/llama-4-maverick", LLAMA_LOCAL_MODEL: "ollama/llama3.3:70b",
@@ -66,4 +66,23 @@ test("watch rows never widen what a provider serves (B3 fail-closed family stays
   assert.ok(!servedFamilies("opencode").includes("claude"));
   assert.equal(modelRowOf("opencode-go/gpt-5.6-luna"), null);
   assert.ok(modelRows().some((r) => r.id === "opencode-go/gpt-5.6-luna" && r.status === "watch"), "the watch row stays in modelRows()");
+});
+
+test("real automatic tables are checked independently of bestRoles on inactive rows", async () => {
+  const { DEFAULT_TIER_LADDER } = await import("../server/stakes-ladder.mjs");
+  const { ROLE_PROVIDER_CHAINS } = await import("../server/provider-failover.mjs");
+  const { roleSpawnProfile } = await import("../server/spawn-route.mjs");
+  for (const row of modelRows().filter(r => r.status !== "active")) {
+    const pool = row.pool ?? row.provider;
+    const ladder = { ...DEFAULT_TIER_LADDER, [pool]: { ...DEFAULT_TIER_LADDER[pool], cheap: { model: row.id } } };
+    const chains = { ...ROLE_PROVIDER_CHAINS, review: [...ROLE_PROVIDER_CHAINS.review, pool] };
+    assert.ok(validateModelRegistry({ priceFor, ladder, chains }).some(m => m.includes("no active ladder slot")), row.id);
+    assert.notEqual(roleSpawnProfile("Pre-check", { ladder }).profile.model, row.id);
+  }
+  assert.match(validateModelRegistry({ priceFor, chains: { lead: ["codex"] } }).join(), /no active role slot/);
+  for (const id of ["ollama/qwen3-coder:30b", "gpt-6.3-astra", "opencode-go/deepseek-v4-pro"]) {
+    const { provider, pool } = modelRowOf(id);
+    const r = roleSpawnProfile("Implement", { kind: "spike", override: { provider, model: id } });
+    assert.deepEqual([r.route.provider, r.profile.provider, r.profile.model], [pool, provider, id]);
+  }
 });
