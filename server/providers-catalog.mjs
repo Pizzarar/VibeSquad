@@ -3613,7 +3613,6 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     for (const e of recentErrors) out.push(`- ${e.profile || e.role} (${e.agentId}): ${clip(e.message)}`);
   }
   const profiles = profileList(home);
-  const disabledPools = disabledFamilies({ profilesPath: getProfilesPath(home ? join(home, "profiles.json") : undefined) });
   out.push(`Active profiles: ${profiles.map((p) => `${p.name} (${p.role}/${p.provider}/${p.model})`).join("; ")}.`);
   const caps = turnCapsFromEnv();
   out.push(`Runner turn caps: ${Object.entries(caps).map(([k, v]) => `${k}=${v}`).join(" ")}.`);

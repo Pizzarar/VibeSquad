@@ -3107,7 +3107,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (matchedProfile && (wasExplicit || legacySpill)) {
           const pool = keepCaller && provider ? spawnFamily(provider, config.model) : spawnFamily(matchedProfile.provider, matchedProfile.model);
           const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
-          const q = poolQuota(pool, usageList);
+          const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
           if (q.overQuota) throw spillRefusal(key, { [pool]: q.reason });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           onReserve(await slots.reserve(pool, key, q, reqAgentId, `${title}::${cwd}`, noticeKey));

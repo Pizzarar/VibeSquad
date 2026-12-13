@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -15,6 +15,14 @@ import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "headroom-"));
+const vsHome = join(dir, "vs-home");
+const previousHome = process.env.VIBESQUAD_HOME;
+process.env.VIBESQUAD_HOME = vsHome;
+after(() => {
+  if (previousHome === undefined) delete process.env.VIBESQUAD_HOME;
+  else process.env.VIBESQUAD_HOME = previousHome;
+  rmSync(dir, { recursive: true, force: true });
+});
 const profilesPath = join(dir, "profiles.json");
 const now = Date.parse("2026-12-14T03:00:00Z");
 const sample = (id, usedPct) => ({ id, usedPct });
@@ -109,6 +117,23 @@ test("two dispatchers share slots, release, TTL, failure stop and fresh reading 
   assert.equal(choose(picks, { slots, role }), "acme");
 });
 
+test("wrong-shape dispatch ledgers refuse both ranking and admission", async () => {
+  const file = join(dir, "invalid-leases.json");
+  const slots = createDispatchSlots({ file });
+  const refusal = {
+    spawnRefused: true,
+    code: "NO_ELIGIBLE_POOL",
+    role: "dispatch",
+    message: /Invalid dispatch ledger/,
+  };
+  for (const raw of ["{}", "null", '{"leases":[],"stopped":[],"notices":{}}']) {
+    writeFileSync(file, raw);
+    assert.throws(() => slots.refresh(), refusal);
+    await assert.rejects(slots.reserve(primary, role, { usedPct: 0, hard: 95 }), refusal);
+    assert.equal(readFileSync(file, "utf8"), raw);
+  }
+});
+
 test("registered acme spawns, reviews independently, spills, canaries and obeys config disable", async () => {
   assert.ok(registerCustomProvider({ id: "acme", family: "forge", models: ["forge-one"] }));
   after(clearCustomProviders);
@@ -154,7 +179,7 @@ test("two all-capped creates yield no dispatch and one owner notice", async () =
   try {
     const request = { config: { cwd: dir }, labels: { team, lane: team, profile: "Implement", role: "worker" } };
     for (let i = 0; i < 2; i++) await assert.rejects(create({ request }), { code: "NO_ELIGIBLE_POOL", spawnRefused: true });
-    const lines = readFileSync(join(process.env.VIBESQUAD_HOME, "teams", team, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    const lines = readFileSync(join(vsHome, "teams", team, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
     assert.equal(lines.filter(l => l.type === "needs-you").length, 1);
   } finally { stop(); }
 });

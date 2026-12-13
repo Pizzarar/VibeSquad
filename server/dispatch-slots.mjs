@@ -3,6 +3,13 @@ import { readFileSync } from "node:fs";
 import { updateJsonFile } from "./file-lock.mjs";
 import { spillRefusal } from "./headroom-spill.mjs";
 
+function validateLedger(doc) {
+  if (!Array.isArray(doc?.leases) || !Array.isArray(doc?.stopped) || !Array.isArray(doc?.notices)) {
+    throw new Error("Invalid dispatch ledger: expected leases, stopped, and notices arrays");
+  }
+  return doc;
+}
+
 // Runner creation can be in a CLI process and completion in the server. Read
 // once for ranking and recheck under the shared file lock at admission.
 export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.now } = {}) {
@@ -14,7 +21,7 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
   }
   function refresh() {
     if (file) {
-      try { data = JSON.parse(readFileSync(file, "utf8")); }
+      try { data = validateLedger(JSON.parse(readFileSync(file, "utf8"))); }
       catch (err) {
         if (err.code !== "ENOENT") throw spillRefusal("dispatch", { ledger: err.message });
         data = empty();
@@ -24,7 +31,7 @@ export function createDispatchSlots({ file, ttlMs = 30 * 60_000, clock = Date.no
   }
   async function change(fn) {
     function mutate(doc) {
-      data = doc;
+      data = validateLedger(doc);
       prune();
       fn();
     }
