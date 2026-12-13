@@ -145,6 +145,10 @@ function TriageCrt({ now, review, running, status, error, onInterval, onRun }: T
   );
 }
 
+function ProviderPlanChip({ planType }: { planType?: string }) {
+  return planType ? <span className="usage-prov-status muted" data-testid="usage-provider-plan" title="Subscription plan">{planType}</span> : null;
+}
+
 function ProviderDetail({ onKeyDown, r, status, statusScope, why, subs, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; status: string; statusScope?: string; why: string; subs: BoxSub[]; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
   const models = providerModels(profiles, r, allIds);
   const spend = spendSparkline(r.spendByDay);
@@ -157,6 +161,7 @@ function ProviderDetail({ onKeyDown, r, status, statusScope, why, subs, now, pro
     <section className="usage-prov-detail" id="usage-provider-detail" data-testid="usage-provider-detail" data-provider={r.id} aria-label={`${r.label} detail`} onKeyDown={onKeyDown}>
       <div className="usage-prov-detail-head">
         <h3 tabIndex={-1}>{r.label || providerLabel(r.id)}</h3>
+        <ProviderPlanChip planType={r.planType} />
         <span className={`usage-prov-status is-${status.replace(" ", "-")}`}>{statusScope ? `${statusScope} ${status}` : status}</span>
         {why && <span className="small muted" data-testid="usage-provider-why">{why}</span>}
         <button type="button" className="usage-prov-close" onClick={onClose} aria-label="Close provider detail">Close</button>
@@ -211,7 +216,7 @@ function SpendSparkline({ spark, testId }: { spark: NonNullable<ReturnType<typeo
   const today = new Date().toISOString().slice(0, 10);
   return (
     <span className="usage-prov-spark" data-testid={testId} role="img" aria-label={spark.label} title={spark.label}>
-      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-today={b.day === today || undefined} data-cost={b.costUsd} />)}
+      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-today={b.day === today || undefined} data-cost={b.costUsd} data-tokens={b.tokens} />)}
     </span>
   );
 }
@@ -286,6 +291,7 @@ function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void
         <div className="usage-pbox-head">
           <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={why || `Open ${b.label} detail`}>{b.label}</button>
           {b.custom && <span className="small muted">custom</span>}
+          <ProviderPlanChip planType={b.row.planType} />
           <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.statusScope ? `${b.statusScope} ${b.status}` : b.status}</span>
           {b.subNote && <span className={`small ${b.subNote.status === "capped" ? "usage-prov-subcap" : "usage-pbar-eta"}`} data-testid="usage-provider-subnote" data-status={b.subNote.status} title={b.subNote.title}>{b.subNote.text}</span>}
         </div>
@@ -658,6 +664,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                     <td className="usage-prov-name-cell">
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
+                      <ProviderPlanChip planType={r.planType} />
                     </td>
                     <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.statusScope ? `${b.statusScope} ${b.status}` : b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}{boxSubCapLines(b.subs).map((c) => <div key={c.key} className="usage-prov-why usage-prov-subcap small" data-testid="usage-provider-row-subcap">{c.text}</div>)}{boxPlanStatusLines(b.subs).map((line) => <div key={line.key} className="small" data-testid="usage-provider-row-plan-status">{line.text}</div>)}</td>
                     <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>

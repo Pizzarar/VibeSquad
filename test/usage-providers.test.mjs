@@ -929,13 +929,13 @@ test("zero-spend tokens and an independent Go status are visible in Usage", T, a
   try {
     await openDesktopUsage(page);
     const codex = page.locator('[data-testid="usage-provider-box"][data-provider="codex"]');
-    assert.match(await codex.getByTestId("usage-provider-spend").innerText(), /\$0 · 22\.5M tokens/);
+    assert.match(await codex.getByTestId("usage-provider-spend").innerText(), /\$0 · 22\.5M tok/);
     assert.doesNotMatch(await codex.innerText(), /no spend in 7d/);
     const oc = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
     assert.equal(await oc.getByTestId("usage-provider-status").innerText(), "DeepSeek API capped");
     const go = oc.locator('[data-sub="account|opencode-go"]');
     assert.equal(await go.getByTestId("usage-pbox-sub-status").innerText(), "ok");
-    assert.match(await go.getByTestId("usage-pbox-sub-spend").innerText(), /\$0 · 31\.5k tokens/);
+    assert.match(await go.getByTestId("usage-pbox-sub-spend").innerText(), /\$0 · 31\.5k tok/);
     await oc.getByTestId("usage-provider-open").click();
     const row = page.locator('[data-testid="usage-provider-row"][data-provider="opencode"]');
     assert.equal(await row.getByTestId("usage-provider-row-plan-status").innerText(), "OpenCode Go · ok");
@@ -967,5 +967,118 @@ test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA9
       await row.screenshot({ path: path.join(dir, name), animations: "disabled" });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} no sideways scroll`);
     } finally { await closeCtx(context); }
+  }
+});
+
+test("usa-103 r1 e2e: an unpriced Codex row charts seven token days at 1080px", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: (data) => {
+    const codex = data.providers.find((row) => row.id === "codex");
+    Object.assign(codex, { spendTodayUsd: 0, spend7dUsd: 0, tokensToday: 2_450_000, tokens7d: 22_460_000 });
+    codex.spendByDay = Array.from({ length: 7 }, (_, i) => ({
+      day: `2026-12-${i + 7}`, costUsd: 0, tokens: i === 5 ? 20_010_000 : i === 6 ? 2_450_000 : 0,
+    }));
+    codex.limits = [{ provider: "codex", window: "weekly", usedPct: 28 }];
+  } });
+  try {
+    await page.setViewportSize({ width: 1080, height: 900 });
+    await openDesktopUsage(page);
+    const row = page.locator('[data-testid="usage-provider-box"][data-provider="codex"]');
+    await row.waitFor();
+    const layout = await row.evaluate((el) => {
+      const [identity, bars, spend] = [".usage-pbox-identity", ".usage-pbox-body", ".usage-pbox-spend"]
+        .map((selector) => el.querySelector(selector).getBoundingClientRect());
+      return { width: el.clientWidth, aligned: identity.right <= bars.left && bars.right <= spend.left };
+    });
+    assert.ok(layout.aligned, `three columns at 1080px, row width ${layout.width}px`);
+    assert.equal(await row.getByTestId("usage-overview-spark").locator("[data-day]").count(), 7);
+    assert.match(await row.locator(".usage-pbox-spend").innerText(), /peak 20\.0M tok \(12-12\)/);
+    await row.getByTestId("usage-provider-open").click();
+    assert.match(await page.getByTestId("usage-provider-spark-caption").innerText(), /total 22\.5M tok · peak/);
+    assert.deepEqual(errs, []);
+  } finally { await closeCtx(context); }
+});
+
+test("usa-103 r1 shots: priced Codex with Claude and Gemini at 1080 and 390", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const dir = process.env.USA103_SHOTS;
+  if (!dir) return t.skip("set USA103_SHOTS to an existing directory to write screenshots");
+  for (const [vibe, scheme] of [["boring", "dark"], ["fun", "light"]]) {
+    for (const phone of [false, true]) {
+      const { context, page, errs } = await newPage({ phone, scheme, mutate: (data) => {
+        allProviders87(data);
+        const [claude, codex, gemini] = data.providers;
+        gemini.label = "Gemini";
+        gemini.limits = [lim87(gemini.id, "5h", 92)];
+        Object.assign(codex, {
+          planType: "prolite", spendTodayUsd: 3.25, spend7dUsd: 3.25,
+          tokensToday: 2_450_000, tokens7d: 22_460_000,
+          limits: [
+            lim87("codex", "weekly", 28, { resetsAt: new Date(NOW87() + 5 * 86400_000).toISOString() }),
+            lim87("codex", "5h", 75, { checkedAt: new Date(NOW87() - 6 * 3600_000).toISOString(), resetsAt: null }),
+          ],
+          spendByDay: codex.spendByDay.map(({ day }, i) => ({
+            day, costUsd: i === 6 ? 3.25 : 0, tokens: i === 5 ? 20_010_000 : i === 6 ? 2_450_000 : 0,
+          })),
+        });
+        data.providers = [claude, gemini, codex];
+      } });
+      try {
+        await context.addInitScript(({ vibe, scheme }) => {
+          localStorage.setItem("vs.vibeMigratedNormal", "1");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": vibe, "app.theme": scheme }));
+        }, { vibe, scheme });
+        if (phone) {
+          await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+        } else {
+          await page.setViewportSize({ width: 1080, height: 900 });
+          if (vibe === "boring") await openDesktopUsage(page);
+          else {
+            await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+            await page.locator("nav, header").getByText("Squads", { exact: true }).first().click();
+          }
+        }
+        const section = page.getByTestId("usage-limits");
+        const row = section.locator('[data-provider="codex"]');
+        await row.waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        assert.equal(await row.getByTestId("usage-provider-spend").innerText(), "today $3.25 · 2.5M tok");
+        assert.match(await row.locator(".usage-pbox-spend").innerText(), /7d \$3\.25 · 22\.5M tok[\s\S]*peak \$3\.25/);
+        assert.equal(await row.getByTestId("usage-overview-spark").locator("[data-day]").count(), 7);
+        const name = `${vibe}-${scheme}-codex-${phone ? 390 : 1080}.png`;
+        const shot = { path: path.join(dir, name), animations: "disabled" };
+        const target = phone ? row : section;
+        await target.evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+        if (!phone) {
+          const rows = await section.getByTestId("usage-provider-box").evaluateAll((boxes) => boxes.map((box) => {
+            const [identity, bars, spend] = [".usage-pbox-identity", ".usage-pbox-body", ".usage-pbox-spend"]
+              .map((selector) => box.querySelector(selector).getBoundingClientRect());
+            const totalsFit = [...box.querySelectorAll(".usage-pbox-spend-totals > span")].every((total) => {
+              const text = total.getBoundingClientRect();
+              return text.left >= spend.left && text.right <= spend.right;
+            });
+            return { id: box.dataset.provider, x: [identity.left, bars.left, spend.left],
+              aligned: identity.right <= bars.left && bars.right <= spend.left, totalsFit };
+          }));
+          assert.deepEqual(rows.map((r) => r.id).sort(), ["antigravity-cli", "claude", "codex"]);
+          assert.equal(rows.at(-1).id, "codex");
+          for (const r of rows) {
+            assert.ok(r.aligned, `${r.id} uses three columns in ${name}`);
+            assert.deepEqual(r.x, rows[0].x);
+            assert.ok(r.totalsFit, `${r.id} totals fit the spend column in ${name}`);
+          }
+        }
+        const bounds = await target.boundingBox();
+        const { width, height } = page.viewportSize();
+        assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= height, `${name}: rows at ${bounds.y}..${bounds.y + bounds.height} fit within ${height}`);
+        if (!phone && vibe === "boring") await page.screenshot(shot);
+        else {
+          const y = Math.floor(bounds.y);
+          await page.screenshot({ ...shot, clip: { x: 0, y, width, height: Math.ceil(bounds.y + bounds.height) - y } });
+        }
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+        assert.deepEqual(errs, []);
+      } finally { await closeCtx(context); }
+    }
   }
 });

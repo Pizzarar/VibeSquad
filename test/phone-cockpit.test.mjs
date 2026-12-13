@@ -376,10 +376,10 @@ test("usa-57: drawer button, banner route and ≤600px CSS", () => {
   for (const cls of [".phone-usage-view", ".phone-usage-bar", ".phone-usage-back", ".phone-usage-title", ".phone-usage-body", ".phone-usage-btn"]) assert.ok(css.includes(cls), cls);
   assert.match(css, /\.phone-usage-view \{[^}]*max-width: 100vw/);
   assert.match(css, /\.phone-usage-body \{[^}]*min-width: 0[^}]*overflow-x: hidden/);
-  // The viewport-bounded overlay fits within the provider container's 760px stacking breakpoint.
+  // The viewport-bounded overlay fits within the provider container's 640px stacking breakpoint.
   assert.match(css, /^\.usage-limits \{[^}]*grid-template-columns: minmax\(0, 1fr\)/m);
   assert.match(css, /^\.usage-limits \{[^}]*container-type: inline-size/m);
-  assert.match(css, /@container \(max-width: 760px\) \{\s*\.usage-pbox \{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
+  assert.match(css, /@container \(max-width: 640px\) \{\s*\.usage-pbox \{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
   assert.match(css, /\.phone-usage-body \.usage-table-wrap[^}]*overflow-x: auto/);
 });
 
