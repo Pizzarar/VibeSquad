@@ -642,6 +642,37 @@ test("idea-2385: win32 paths are normalized before the scratch check; forms that
   assert.equal(pathOutsideCwd("/home/u/.cachex/a", pc, path.posix), true);
 });
 
+test("idea-2455: win32 checks normalized shell drives and fails closed on climbs out of a drive", () => {
+  const outside = (target) => pathOutsideCwd(target, "C:\\wt\\repo", path.win32);
+  const ambiguousOrInside = [
+    "/c/../c/wt/repo/a.js",
+    "/x/../c/wt/repo/a.js",
+    "///c/wt/repo/a.js",
+    "\\x\\..\\c\\wt\\repo\\a.js",
+    "\\\\/C\\Wt/rEpO\\a.js",
+    "/cygdrive/c/../c/wt/repo/a.js",
+    "/x/../mnt/c/./wt/repo",
+    "////MnT/C/./wT/REPO/a.js",
+    "/c/one/two/../../../c/wt/repo/a.js",
+    "/c/../../other/a.js", // past the POSIX root
+    "/c/../c/other/a.js", // same normalized drive, but crossed its root
+    "/mnt/c/../d/other/a.js",
+    "/d/./one/../../other/a.js",
+    "///x/../c/other/a.js",
+    "///home/u/a.js", // no shell drive
+  ];
+  assert.deepEqual(ambiguousOrInside.filter(outside), []);
+  for (const target of [
+    "/c/other/a.js",
+    "D:\\x",
+    "/mnt/c/./wt/repo-other",
+    "/c/one/two/../../other/a.js",
+    "///c/other/a.js",
+  ]) {
+    assert.equal(outside(target), true, target);
+  }
+});
+
 test("rn-8226a3cc77fe L1: `>&` is an fd dup only before a plain fd number (`>&1-2` writes a file named 1-2)", () => {
   for (const cmd of ["echo dash_evil >&1-2", "echo x >&1x", "echo x >&-1", "echo x >&12-3", "echo x 2>&1-a"]) {
     assert.equal(shellMayWrite(cmd), true, cmd);
