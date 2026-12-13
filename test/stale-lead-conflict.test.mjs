@@ -438,7 +438,7 @@ test("lead-handoff spawnSuccessor and confirmTakeover sweep any earlier stale/lo
           title: "★ Usa5",
           status: "idle",
           cwd: dir,
-          labels: { team: "vibesquad", lane: "usage", role: "lead", ord: "5", profile: "Lead - Claude" },
+          labels: { team: "vibesquad", lane: "usage", role: "lead", ord: "5", profile: "Lead" },
         },
       ],
     ]);
@@ -727,7 +727,7 @@ test("R2 [M2]: retireStaleLeads and sweepEarlierLaneLeads scope by teamId (share
     const agents = new Map([
       // vibesquad/bug-chaser: ord 1 stale, ord 4 oldLead, ord 5 equal-ord contender to successor, plus a lead carrying vs.handoff-from
       ["rn-vs-old1", { id: "rn-vs-old1", title: "★ Bug1", status: "idle", cwd: dir, labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "1" } }],
-      ["rn-vs-lead4", { id: "rn-vs-lead4", title: "★ Bug4", status: "idle", cwd: dir, labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "4", profile: "Lead - Claude" } }],
+      ["rn-vs-lead4", { id: "rn-vs-lead4", title: "★ Bug4", status: "idle", cwd: dir, labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "4", profile: "Lead" } }],
       ["rn-vs-tie5", { id: "rn-vs-tie5", title: "★ Bug5", status: "idle", createdAt: "2026-11-11T00:00:00.000Z", cwd: dir, labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "5" } }],
       ["rn-vs-pending", { id: "rn-vs-pending", title: "★ Bug3", status: "idle", cwd: dir, labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "3", "vs.handoff-from": "rn-vs-tie5" } }],
       // other-squad/bug-chaser (shares lane id & code @bug): must NEVER be touched by vibesquad sweep or retire
