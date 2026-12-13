@@ -10,7 +10,7 @@ import {
   capAliasRoute,
   providerModelRows,
 } from "../server/providers-catalog.mjs";
-import { modelRows, validateModelRegistry } from "../server/provider-registry.mjs";
+import { modelRows, validateModelRegistry, providerOfAlias } from "../server/provider-registry.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { REVIEW_FAMILIES, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { capKin, normalizeProviderFamily, pickRoleProfile } from "../server/provider-failover.mjs";
@@ -46,6 +46,45 @@ test("review family = model lineage, not the CLI (Decided)", () => {
   assert.equal(reviewFamilyOf("", "qwen/qwen3-coder"), "qwen");
   assert.equal(reviewFamilyOf("", "llama-4-scout"), "llama");
   assert.equal(reviewFamilyOf("nonsense-provider"), "");
+});
+
+test("idea-2471: a provider alias prefix is stripped before the model's family is derived (agy/gpt is codex, never the CLI's default)", () => {
+  // providerOfAlias: exact registered spellings only (a provider id, a routeName, a custom id); a routePrefix or a
+  // model id before a "/" is not a provider head.
+  assert.equal(providerOfAlias("antigravity-cli"), "antigravity-cli");
+  assert.equal(providerOfAlias("antigravity"), "antigravity-cli");
+  assert.equal(providerOfAlias("agy"), "antigravity-cli");
+  assert.equal(providerOfAlias("gemini-4-neon"), "", "a model id is not a provider head (routePrefixes never match)");
+  assert.equal(providerOfAlias("claude-opus-5-5"), "", "a routePrefix spelling of models is not a head");
+  assert.equal(providerOfAlias(""), "");
+  assert.equal(providerOfAlias("nonsense"), "");
+  // The one-string "provider/model" form resolves by its model leaf at every registered spelling of the provider.
+  // Before: the alias head was not stripped, so the pair fell to the provider's default family (gemini) and the r4
+  // whole-id guard refused the token -> an agy GPT writer read as unknown.
+  assert.equal(reviewFamilyOf("agy/gpt-6.2-sol"), "codex");
+  assert.equal(reviewFamilyOf("antigravity/gpt-6.2-sol"), "codex");
+  assert.equal(reviewFamilyOf("antigravity-cli/gpt-6.2-sol"), "codex");
+  assert.equal(reviewFamilyOf("agy/gemini-4-neon"), "gemini");
+  assert.equal(reviewFamilyOf("antigravity/gemini-4-neon"), "gemini");
+  assert.equal(reviewFamilyOf("agy/gpt-5.4"), "codex");
+  assert.equal(reviewFamilyOf("agy/gpt-6.2-sol-pro"), "codex");
+  assert.equal(reviewFamilyOf("agy/claude-opus-5-5-high"), "claude", "agy Claude ids keep the agy-claude pool reading");
+  // A bare alias keeps the provider's own family; the two-arg form resolves by the model, as before.
+  assert.equal(reviewFamilyOf("agy"), "gemini");
+  assert.equal(reviewFamilyOf("antigravity"), "gemini");
+  assert.equal(reviewFamilyOf("agy", "gpt-6.2-sol"), "codex");
+  assert.equal(reviewFamilyOf("antigravity", "gpt-6.2-sol"), "codex");
+  // An unknown head still fails closed.
+  assert.equal(reviewFamilyOf("nonsense/gpt-6.2-sol"), "");
+  // Registry-driven, not a list: every provider id and routeName strips, and the one-string form always reads exactly
+  // like the two-arg form of the same provider, whatever the registry adds later.
+  for (const [id, p] of Object.entries(PROVIDERS)) {
+    for (const name of [id, ...(p.routeNames ?? [])]) {
+      assert.equal(providerOfAlias(name), id, name);
+      assert.equal(reviewFamilyOf(`${name}/gpt-6.2-sol`), reviewFamilyOf(id, "gpt-6.2-sol"), `${name}/gpt-6.2-sol`);
+      assert.equal(reviewFamilyOf(`${name}/claude-opus-5-5`), reviewFamilyOf(id, "claude-opus-5-5"), `${name}/claude-opus-5-5`);
+    }
+  }
 });
 
 test("old family string `opencode` is an alias of deepseek wherever records and labels are read", () => {

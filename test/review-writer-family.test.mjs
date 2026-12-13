@@ -40,6 +40,7 @@ import {
   routeFamiliesOf,
   worktreeNameOfCwd,
   writerFamiliesFromAgents,
+  writerFamiliesOfRun,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
@@ -102,6 +103,29 @@ test("reviewFamilyOf maps providers, route families and model ids to review fami
   assert.equal(worktreeNameOfCwd(CWD), UNIT);
   assert.equal(worktreeNameOfCwd("/home/u/projects/VibeSquad"), "", "main checkout has no unit name");
   assert.deepEqual(reviewBranchesOf({ branch: "origin/Other-Unit" }, CWD), ["other-unit", UNIT]);
+});
+
+test("idea-2471: an alias-prefixed writer id (agy/gpt-6.2-sol) names the model's family, never the CLI's default", () => {
+  // Root cause (L2): review-writer's head strip only recognized provider IDS, so "agy/" and "antigravity/" (registry
+  // routeNames, not ids) were left on the id: the pair fell to the provider's default family (gemini) and the r4 guard
+  // refused the token -> a real agy GPT writer read as unknown/invalid. Registry-driven now (providerOfAlias).
+  assert.equal(reviewFamilyOf("agy/gpt-6.2-sol"), "codex");
+  assert.equal(reviewFamilyOf("antigravity/gpt-6.2-sol"), "codex");
+  assert.equal(reviewFamilyOf("antigravity-cli/gpt-6.2-sol"), "codex", "the id spelling keeps working");
+  assert.equal(reviewFamilyOf("agy/gemini-4-neon"), "gemini");
+  assert.equal(reviewFamilyOf("antigravity/gemini-4-neon"), "gemini");
+  // A writer label naming the writer that way is valid and excludes the model's family from the Review chain.
+  assert.deepEqual(readWriterValue("agy/gpt-6.2-sol"), { families: ["codex"], invalid: [] });
+  assert.deepEqual(parseWriterFamilies("agy/gpt-6.2-sol"), ["codex"]);
+  assert.deepEqual(invalidWriterTokens({ writer: "agy/gpt-6.2-sol" }), [], "no longer an invalid token");
+  assert.deepEqual(explicitWriterFamilies({ writerFamily: "agy/gpt-6.2-sol" }), ["codex"]);
+  // The run form (familyOfRun) reads the same provider string.
+  const w = writerFamiliesOfRun({ provider: "agy/gpt-6.2-sol", model: "" });
+  assert.deepEqual(w.families, ["codex"]);
+  assert.equal(w.unresolved, false);
+  // A bare alias still reads as the provider's own family (gemini), and a two-family id still refuses (r4).
+  assert.equal(reviewFamilyOf("agy"), "gemini");
+  assert.equal(reviewFamilyOf("antigravity-cli/claude-gpt"), "");
 });
 
 test("formatReviewWaits: capped text names family + reset + retry hint; pinned text; no-family text", () => {

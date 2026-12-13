@@ -995,6 +995,21 @@ export function providerOfRouteName(raw) {
   return "";
 }
 
+/**
+ * A registered provider id or alias, exact only ("antigravity-cli", "agy", "antigravity"; a custom provider id too) -> the
+ * provider id; "" otherwise. routePrefixes never match here: a prefix like "gemini-" spells models, so a model id before
+ * a "/" ("gemini-4-neon/x") is not a provider head. This is the head of a "provider/model" id — the spelling
+ * normalizeProviderFamily reads as the provider — and review-writer.mjs strips it (idea-2471) before deriving the
+ * model's review family, so "agy/gpt-6.2-sol" resolves by its model, never by the provider's default family.
+ */
+export function providerOfAlias(raw) {
+  const n = String(raw ?? "").trim().toLowerCase();
+  if (!n) return "";
+  if (PROVIDERS[n]) return n;
+  for (const [id, p] of Object.entries(PROVIDERS)) if ((p.routeNames ?? []).includes(n)) return id;
+  return customProviders().has(n) ? n : "";
+}
+
 /** A cap/pool key that names a route pool ("antigravity-cli/claude-gpt", "agy-claude") -> the pool id; "" otherwise. */
 export function poolOfKey(raw) {
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (raw === id || pool.keys.includes(raw)) return id;

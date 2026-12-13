@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
@@ -113,7 +113,11 @@ function reviewFamilyOfRaw(p, m) {
   if (ROUTE_POOLS[route] || PROVIDER_IDS.includes(route) || isKnownProvider(route)) {
     const slash = p.indexOf("/");
     // opencode-go: the pool's model ids carry the pool prefix ("opencode-go/deepseek-v4.1-flash"), so the whole string is the model.
-    const inline = slash > 0 && ROUTE_POOLS[p.slice(0, slash)]?.modelPrefix ? p : slash > 0 && isKnownProvider(p.slice(0, slash)) ? p.slice(slash + 1) : "";
+    // idea-2471: the head is stripped at ANY registered spelling of the provider (id or alias: "antigravity-cli/", "agy/",
+    // "antigravity/") — exactly the head normalizeProviderFamily read as this provider for `route` (providerOfAlias reads
+    // the registry; never a hardcoded provider list), so the model leaf decides the family ("agy/gpt-6.2-sol" is codex,
+    // not the provider's default gemini).
+    const inline = slash > 0 && ROUTE_POOLS[p.slice(0, slash)]?.modelPrefix ? p : slash > 0 && providerOfAlias(p.slice(0, slash)) ? p.slice(slash + 1) : "";
     return familyOfProviderModel(route, m || inline);
   }
   // A family name or alias ("google", "deepseek", "openai"), else a bare model id ("fable", "deepseek/deepseek-v4-pro").
