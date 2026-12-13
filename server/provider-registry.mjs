@@ -166,6 +166,7 @@ export const PROVIDERS = deepFreeze({
   claude: {
     cli: "claude",
     adapter: "claude",
+    commandHook: "drain",
     label: "Claude",
     family: "claude",
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
@@ -186,6 +187,7 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   codex: {
+    commandHook: "config",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
     label: "Codex",
@@ -206,6 +208,7 @@ export const PROVIDERS = deepFreeze({
     modes: [["default", "Default", ""]],
   },
   "antigravity-cli": {
+    commandHook: "add-dir",
     cli: "agy",
     adapter: "acp",
     label: "Antigravity (Gemini)",
@@ -234,6 +237,8 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   opencode: {
+    commandHook: "shell",
+    editPermissionConfig: "OPENCODE_CONFIG_CONTENT",
     cli: "opencode",
     adapter: "acp",
     label: "OpenCode",
@@ -461,7 +466,7 @@ export function normalizeCustomEntry(raw) {
   const claims = [...new Set([claim, ...models.map((r) => r.claim ?? "")].filter(Boolean))];
   const label = String(raw.label ?? "").trim() || id;
   const launch = customLaunchOf(raw);
-  return { id, family, label, models, claim, claims, custom: true, ...(launch ? { launch } : {}) };
+  return { id, family, label, models, claim, claims, custom: true, commandHook: "shell", ...(launch ? { launch } : {}) };
 }
 
 /** Register (or replace) a custom provider entry in this process: { id, family?, label?, models? }. Returns it normalized, or null. */

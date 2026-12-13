@@ -8,6 +8,7 @@ skipped by loosely-following ACP providers (opencode, agy, codex). A rule that m
 
 | Gate point | Reaches | File |
 | --- | --- | --- |
+| R17 lead and Buddy source writes (B1) | Registry-selected hooks, ACP edit permissions and PATH shims | `runner/source-guard.mjs` checks visible destinations in main `src/`, `server/` and `runner/`. agy 1.5.30 print mode confirmed `write_file` and `edit_file` with `Path`. Docs and linked worktrees remain editable. Leads can run `git merge` in a clean main tree they own. Arbitrary programs and generated paths can escape these checks. |
 | Claude PreToolUse hook (workers) | claude only | `runner/drain-hook.mjs --git-guard`, installed by `runner/adapters/claude.mjs` |
 | Worker PATH shim dir | every provider, any shell the agent spawns (not an absolute `/bin/x`, not a rewritten PATH) | `runner/git-shim/{git,mkdir}`, put first on PATH by `applyGitShim` (`runner/git-guard.mjs`) from `runner/runner.mjs agentEnv` |
 | ACP `$SHELL` gate (acp-mid-turn-drain-gate) | ACP agents (opencode, custom; NOT agy or codex, see the next two rows) whose provider runs tool commands as `$SHELL -c <cmd>`; only the agent's own top-level command (`VS_SHELL_GATE=1` passes every descendant through) | `runner/shell-shim/bash` -> `runner/shell-gate-check.mjs` -> `shellCommandRefusal`; set by `applyShellGate` (`runner/shell-gate.mjs`) from `runner/adapters/acp.mjs` start (workers, plus every role when the runner has a drain file). Not on PATH; `agentEnv` strips an inherited one |

@@ -201,9 +201,11 @@ test('hook (findViolation) refuses the R17 shared-branch writes too: one classif
   }
 });
 
-test('leads keep current behavior: no shim, so a write in the main checkout runs', { skip: !posix }, () => {
+test('lead source shim leaves commits and clean git merges available', { skip: !posix }, () => {
   const before = head(MAIN);
   passed(run(MAIN, ['commit', '--allow-empty', '-m', 'lead commit'], leadEnv));
+  passed(run(MAIN, ['merge', '--ff-only', 'HEAD'], leadEnv));
+  assert.equal(run(MAIN, ['restore', '--', 'src/change'], leadEnv).status, 77);
   assert.notEqual(head(MAIN), before);
 });
 
@@ -269,7 +271,7 @@ test('1127T T2: isGitShimDir opens `git` once and checks that fd: dir, symlinks,
   assert.equal(isGitShimDir(unreadable), true, 'the same file once readable');
 });
 
-test('1167: a lead (any non-worker role) whose PATH carries a FOREIGN shim copy gets none, and its main-checkout commit runs', { skip: !posix }, () => {
+test('1167: a lead (any non-worker role) whose PATH carries a FOREIGN shim copy loses the worker shim and its main-checkout commit runs', { skip: !posix }, () => {
   const inherited = { ...base, PATH: [foreignShim, GIT_SHIM_DIR, ...base.PATH.split(':'), foreignShim].join(':') };
   for (const meta of [{ role: 'lead' }, { role: 'brainstorm' }, {}, { labels: { role: 'lead' } }]) {
     const e = agentEnv('rn-1167', meta, inherited);
