@@ -4,8 +4,7 @@
 // qwen, llama, the custom family) gets a non-Claude reviewer from another family or a reasoned wait. Fakes only: the echo agent is
 // test/fixtures/fake-echo-acp.mjs (a real child over stdio), no provider is called live. Temp under ~/.cache/vs-test-tmp/mod-b7.
 //
-// mod-pool-caps (merged 20934efe): qwen/llama work falls back to its own pool once every chain family is capped, when the caller
-// passes the writer line info (crossLines, as the hook does). The matrix passes it for qwen/llama; the last test covers tierA and no-line-info.
+// Qwen / Llama have no active automatic review rung. Only an explicit pick can request their pool.
 // Roles are PICKED through roleSpawnConfig/roleSpawnProfile (and Lead/Buddy reach a stubbed createAgent); the echo Implement turn is the only real run.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
@@ -166,7 +165,8 @@ const CAP_SETS = [
   { name: "none", caps: [] },
   { name: "gemini capped", caps: ["antigravity-cli"] },
   { name: "deepseek capped", caps: ["opencode"] },
-  { name: "gemini+deepseek capped", caps: ["antigravity-cli", "opencode"], allDown: true },
+  { name: "gemini+deepseek capped", caps: ["antigravity-cli", "opencode"] },
+  { name: "gemini+codex capped", caps: ["antigravity-cli", "codex"] },
 ];
 
 test("B7 Review routing: every writer family gets a non-Claude reviewer from another family, or a reasoned wait", proofEnv((e) => {
@@ -198,46 +198,38 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
       const rev = r.profile;
       assert.ok(NOT_CLAUDE(rev.provider), `${cell}: reviewer ${rev.provider} is Claude`);
       const revFamily = reviewFamilyOf(rev.provider, rev.model);
-      const poolCell = set.allDown && (family === "qwen" || family === "llama"); // the pool has its own cap key, not the capped opencode route
-      if (!poolCell) assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
-      if (poolCell) {
-        // Pool fallback: own family, other line, on the opencode runner (never Claude, never the local line).
-        assert.equal(revFamily, family, `${cell}: pool review stays in the family`);
-        assert.equal(rev.provider, "opencode", cell);
-        assert.equal(r.route.crossLine?.mode, "cross", cell);
-      } else {
-        assert.notEqual(revFamily, family, `${cell}: reviewer family must differ from the writer`);
-        assert.ok(revFamily, `${cell}: reviewer family resolves`);
-      }
+      assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
+      assert.notEqual(revFamily, family, `${cell}: reviewer family must differ from the writer`);
+      assert.ok(revFamily, `${cell}: reviewer family resolves`);
       matrix.push(`${cell} -> ${rev.provider}/${revFamily}`);
     }
   }
   // Each family that can be reviewed with at least one chain family up is reviewed (no wait) in the "none" column.
   for (const [family] of WRITERS) assert.ok(matrix.find((m) => m.startsWith(`${family} / none -> `) && !m.includes("WAIT")), `${family} / none reviews`);
-  // With the whole chain capped (Claude off too) every family but qwen/llama waits with a reason; qwen/llama review on their pool.
+  // With every active reviewer down even writers with a separate trial/off pool must wait.
   for (const [family] of WRITERS) {
-    const cell = matrix.find((m) => m.startsWith(`${family} / gemini+deepseek capped -> `));
-    if (family === "qwen" || family === "llama") assert.ok(cell && !cell.includes("WAIT"), `${family} reviews on the pool: ${cell}`);
-    else assert.match(cell, /WAIT\(/, cell);
+    const cell = matrix.find((m) => m.startsWith(`${family} / gemini+codex capped -> `));
+    assert.match(cell, /WAIT\(/, cell);
   }
-  // Deepseek work with gemini capped and Claude off is the genuine no-reviewer case: waits on the capped families, not a hang.
-  assert.match(matrix.find((m) => m.startsWith("deepseek / gemini capped")), /WAIT\(.*antigravity-cli/);
+  // Codex can review DeepSeek work when Gemini is capped. Codex writers must wait in that case.
+  assert.match(matrix.find((m) => m.startsWith("deepseek / gemini capped")), /-> codex\/codex/);
+  assert.match(matrix.find((m) => m.startsWith("codex / gemini capped")), /WAIT\(.*antigravity-cli/);
   // Echo work is never reviewed by the echo provider, and echo is no reviewer in any chain.
   assert.equal(matrix.some((m) => m.includes("-> echo-acp")), false);
   if (process.env.B7_PRINT) console.log(matrix.join("\n"));
 }));
 
-// mod-pool-caps (merged 20934efe): once every Review-chain family is capped (Claude off included), qwen/llama work reviews on
-// its own pool (same family, different model line); the local line never reviews at tierA; no line info = still a reasoned wait.
-test("B7 qwen/llama own-family review on the pool when the whole chain is down; tierA never on the local line", proofEnv((e) => {
-  const caps = [...cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }), "antigravity-cli", "opencode"];
+test("B7 Qwen/Llama review requires a pin when the active chain is down, including tierA", proofEnv((e) => {
+  const caps = [...cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }), "antigravity-cli", "codex"];
   for (const [family, , mid] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
     const lines = (models, records) => ({ [family]: { models, records, modelsKnown: true } });
-    const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], caps, ...opts });
+    const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], caps, override: { provider: "opencode", model: mid }, ...opts });
     const midLine = reviewFamilyOf("opencode", mid) === family ? (family === "qwen" ? "plus" : "maverick") : "";
     // Local-written scope: hosted mid line reviews, at normal and tierA, on the opencode runner, never Claude.
     for (const stakes of [undefined, "tierA-invariant"]) {
-      const r = review({ stakes, crossLines: lines(["local"], [["local"]]) });
+      const crossLines = lines(["local"], [["local"]]);
+      assert.ok(review({ stakes, crossLines, override: null }).reviewWaits, family);
+      const r = review({ stakes, crossLines });
       assert.equal(r.reviewWaits, undefined, `${family} ${stakes}`);
       assert.equal(r.profile.provider, "opencode");
       assert.equal(r.profile.model, mid);
@@ -249,7 +241,7 @@ test("B7 qwen/llama own-family review on the pool when the whole chain is down; 
     assert.equal(both.profile.model, mid);
     assert.equal(both.route.crossLine.mode, "self");
     // No line information: a reasoned wait, not a guess.
-    const none = review({});
+    const none = review({ override: null });
     assert.ok(none.reviewWaits && [...none.reviewWaits.waitingOn, ...(none.reviewWaits.disabledOn ?? [])].length > 0, `${family} waits with a reason`);
   }
 }));

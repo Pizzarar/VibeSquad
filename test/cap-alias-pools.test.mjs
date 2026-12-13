@@ -92,15 +92,15 @@ test("DeepSeek / opencode caps stay independent of qwen / llama caps", () => {
   assert.deepEqual(over([]), []);
 });
 
-test("Claude decisions unchanged: qwen / llama caps (either key) never stand in for the opencode cap", () => {
+test("Claude decisions unchanged: qwen / llama caps (either key) never stand in for the Codex review cap", () => {
   const writers = ["claude"];
   for (const extra of [["qwen", "llama"], ["opencode-qwen", "opencode-llama"], ["qwen", "opencode-llama"]]) {
-    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", ...extra] }), "uncapped:opencode", String(extra));
-    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", "opencode", ...extra] }), "");
-    assert.equal(claudeCrossBlocker({ writers, caps: cappedFamilies(["antigravity-cli", ...extra].map(exhausted)) }), "uncapped:opencode");
+    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", ...extra] }), "uncapped:codex", String(extra));
+    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", "codex", ...extra] }), "");
+    assert.equal(claudeCrossBlocker({ writers, caps: cappedFamilies(["antigravity-cli", ...extra].map(exhausted)) }), "uncapped:codex");
   }
   // A Qwen writer's cross-line preconditions read the review chain families only, as before.
-  assert.equal(crossLineBlocker({ family: "qwen", writers: ["qwen"], caps: ["qwen", "antigravity-cli", "claude"] }), "uncapped:opencode");
+  assert.equal(crossLineBlocker({ family: "qwen", writers: ["qwen"], caps: ["qwen", "antigravity-cli", "claude"] }), "uncapped:codex");
 });
 
 test("unreadable or expired caps still read as uncapped for the family and its pool", () => {

@@ -78,7 +78,7 @@ test("fu2-2 (L3): role-spawn sonnet needs BOTH agy-claude and claude capped; leg
   assert.equal(armCapped("neon", { "antigravity-cli": {} }), true, "other arms unchanged");
   // End-to-end decideArm for both paths with only direct claude capped
   const base = { stakes: "normal", lane: "perfection", team: "vibesquad", listAgents: async () => [], capProbe: async () => ({ claude: { reason: "cap" } }) };
-  const rolePick = await decideArm({ ...base, profile: "Implement" });
+  const rolePick = await decideArm({ ...base, profile: "Implement", labels: { ab: "on" } });
   assert.equal(rolePick.arm, "sonnet", "role-spawn Implement still picks sonnet when only direct claude is capped");
   assert.equal(rolePick.reason, "alternation");
   const legacyPick = await decideArm({ ...base, profile: "Implement - Sonnet" });
@@ -87,14 +87,14 @@ test("fu2-2 (L3): role-spawn sonnet needs BOTH agy-claude and claude capped; leg
 });
 
 // 3. All capped: direct claude, not agy-claude.
-test("fu2-3: all families capped falls back to direct claude, not agy-claude", () => {
-  const r = resolveRoute({ role: "Implement", caps: ["antigravity-cli", "claude", AGY_CLAUDE_FAMILY, "opencode", "deepseek"] });
+test("fu2-3: tierA with all families capped falls back to direct claude, not agy-claude", () => {
+  const r = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["antigravity-cli", "claude", AGY_CLAUDE_FAMILY, "opencode", "deepseek"] });
   assert.equal(r.walk[0], AGY_CLAUDE_FAMILY, "agy-claude leads the walk");
   assert.equal(r.provider, "claude");
   assert.ok(r.reasons.includes("all-capped"));
   assert.ok(r.model, "claude rung model");
   // not all capped: unchanged walk
-  assert.equal(resolveRoute({ role: "Implement", caps: [] }).provider, AGY_CLAUDE_FAMILY);
+  assert.equal(resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [] }).provider, AGY_CLAUDE_FAMILY);
 });
 
 // 4. Explicit model on a failover: metric and why agree.
@@ -112,13 +112,14 @@ test("fu2-4: explicit model/effort on a route that walked past capped agy-claude
     usageProviders: usageFromLimits([{ provider: "antigravity-cli/claude-gpt", window: "5h", usedPct: 90, resetsAt: new Date(NOW + 3 * 3600_000).toISOString(), source: "provider", at: new Date(NOW - MIN).toISOString(), checkedAt: new Date(NOW - MIN).toISOString() }], { now: NOW }) })({
     before: (n, f) => (before.set(n, f), () => {}), on: () => () => {} });
   try {
-    const req = { config: { cwd: "/projects/VibeSquad/.worktrees/fu2", provider: "claude", model: "claude-opus-5-5", thinkingOptionId: "high" }, labels: { profile: "Implement", team: "vibesquad", lane: "vibesquad", role: "worker" } };
-    const out = (await before.get("agent.create")({ request: req })) ?? req;
-    const label = out.labels[ROUTE_LABEL];
-    const why = /\bwhy=([a-z-]+)/.exec(label)?.[1];
-    const reason = /\breason=(\S+)/.exec(label)?.[1];
-    assert.equal(why, "failover", label);
-    assert.equal(reason, "explicit+failover", `metric must agree with why: ${label}`);
+    // Planner walks past agy-claude. Implement pins a caller's explicit Claude model directly.
+    for (const [profile, why, reason] of [["Planner", "failover", "explicit+failover"], ["Implement", "override", "explicit"]]) {
+      const req = { config: { cwd: "/projects/VibeSquad/.worktrees/fu2", provider: "claude", model: "claude-opus-5-5", thinkingOptionId: "high" }, labels: { profile, team: "vibesquad", lane: "vibesquad", role: "worker" } };
+      const out = (await before.get("agent.create")({ request: req })) ?? req;
+      const label = out.labels[ROUTE_LABEL];
+      assert.equal(/\bwhy=([a-z-]+)/.exec(label)?.[1], why, label);
+      assert.equal(/\breason=(\S+)/.exec(label)?.[1], reason, label);
+    }
   } finally {
     stop?.();
     for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);

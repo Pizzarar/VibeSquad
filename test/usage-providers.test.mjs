@@ -154,7 +154,7 @@ test("U5 e2e: Codex setup and registry provider choices", async (t) => {
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
     page.setDefaultTimeout(5000);
     assert.match(await page.getByTestId("provider-signal-codex").innerText(), /Codex/);
-    assert.match(await page.getByTestId("provider-signal-opencode").innerText(), /OpenCode trial/);
+    assert.match(await page.getByTestId("provider-signal-opencode").innerText(), /OpenCode\s*$/);
     await t.test("light-mode legend and toggle colors follow provider IDs", async () => {
       assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
       for (const [id, token] of Object.entries({ claude: "--coral-t", codex: "--text", "antigravity-cli": "--cyan-t", opencode: "--violet-t" })) {
@@ -178,7 +178,7 @@ test("U5 e2e: Codex setup and registry provider choices", async (t) => {
     for (const provider of providers.filter((p) => p.status === "active" && !p.disabled)) {
       assert.ok(prompt.includes(provider.label), prompt);
     }
-    assert.doesNotMatch(prompt, /OpenCode/);
+    assert.doesNotMatch(prompt, /Watch provider|Off provider|Disabled provider/);
     const linkColors = await modal.getByRole("link", { name: /Install Codex/ }).evaluate((link) => {
       const actual = getComputedStyle(link).color;
       link.style.color = "var(--accent)";
@@ -199,7 +199,7 @@ test("U5 e2e: Codex setup and registry provider choices", async (t) => {
       assert.equal(await row.evaluate((element) => getComputedStyle(element).filter), "grayscale(1)");
     });
     assert.match(await page.getByTestId("role-add-provider-codex").innerText(), /Codex/);
-    assert.match(await page.getByTestId("role-add-provider-opencode").innerText(), /OpenCode trial/);
+    assert.match(await page.getByTestId("role-add-provider-opencode").innerText(), /OpenCode\s*$/);
     for (const id of ["watch-provider", "off-provider", "disabled-provider"]) {
       assert.equal(await page.getByTestId(`provider-signal-${id}`).count(), 0);
       assert.equal(await page.getByTestId(`role-add-provider-${id}`).count(), 0);

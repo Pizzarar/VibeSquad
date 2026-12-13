@@ -652,7 +652,7 @@ test("idea-359: profile switches the successor's provider/model/mode; default st
 test("idea-359: unknown and non-lead profiles are refused before any spawn; the old lead stays live", async () => {
   const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
   try {
-    await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Lead - Nope" }), /unknown profile "Lead - Nope" \(lead profiles: .*"Lead - Claude".*"Lead - Gemini".*vs profiles --role lead/);
+    await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Lead - Nope" }), /unknown profile "Lead - Nope" \(lead profiles: .*"Lead - Gemini".*"Lead - Claude".*vs profiles --role lead/);
     await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Implement - Sonnet" }), /profile "Implement - Sonnet" has role "worker", not lead/);
     await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Brainstorm - Claude" }), /has role "brainstorm", not lead/);
     await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: 7 }), /profile must be a string/);

@@ -132,14 +132,30 @@ test("spawn-reason helpers: precedence soft > failover > override > all-capped >
 });
 
 test(
-  "arm: role Implement at normal alternates and shows `Implement · <model> · arm`; metric carries refs",
+  "normal Implement follows the Sol ladder without an arm experiment",
   withEnv(async () => {
     const { go, creates, logs, stop } = rig();
     try {
-      const a = await go({ profile: "Implement", stakes: "normal" });
+      const res = await go({ profile: "Implement", stakes: "normal" });
+      assert.equal(res.spawned, "Implement · gpt-6.2-sol · ladder");
+      assertNoLabelDrift(res, last(creates), "normal");
+      assert.equal(res.ab, undefined);
+      assert.equal(logs.length, 0);
+    } finally {
+      stop?.();
+    }
+  }),
+);
+
+test(
+  "arm: opted-in role Implement at normal alternates and shows `Implement · <model> · arm`; metric carries refs",
+  withEnv(async () => {
+    const { go, creates, logs, stop } = rig();
+    try {
+      const a = await go({ profile: "Implement", stakes: "normal", labels: { ab: "on" } });
       assert.equal(a.spawned, "Implement · claude-sonnet-5-5-medium · arm");
       assertNoLabelDrift(a, last(creates), "arm sonnet");
-      const b = await go({ profile: "Implement", stakes: "normal" });
+      const b = await go({ profile: "Implement", stakes: "normal", labels: { ab: "on" } });
       assert.equal(b.spawned, "Implement · gemini-4-carbon · arm"); // E1: neon weight 0
       assertNoLabelDrift(b, last(creates), "arm carbon");
       assert.equal(b.ab.model, "gemini-4-carbon");
@@ -191,20 +207,19 @@ test(
 );
 
 test(
-  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the Claude model that runs, reason failover",
+  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the Sol model that runs, reason failover",
   withEnv(async () => {
     // One Sonnet already in the lane: the alternation picks Carbon (E1; arm caps read {}), the hook then hops off capped Gemini.
     const agents = [{ createdAt: "2026-11-25T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }];
     const { go, creates, stop } = rig({ hookCaps: { "antigravity-cli": { capped: true } }, agents });
     try {
-      const res = await go({ profile: "Implement", stakes: "normal" });
+      const res = await go({ profile: "Implement", stakes: "normal", labels: { ab: "on" } });
       const c = last(creates);
       assert.equal(res.ab.arm, "carbon", "the pick did not know about the cap");
       assert.equal(c.pre.labels["vs.model"], "gemini-4-carbon", "spawn_worker's pre-hook pick");
-      assert.equal(c.out.config.provider, "antigravity-cli");
-      assert.equal(c.out.config.model, "claude-sonnet-5-5-medium");
+      assert.equal(c.out.config.provider, "codex");
+      assert.equal(c.out.config.model, "gpt-6.2-sol");
       assert.equal(res.spawned, `Implement · ${c.out.config.model} · failover`);
-      assert.match(c.out.config.model, /^claude-/);
       assertNoLabelDrift(res, c, "failover");
       assert.equal(res.ab.model, c.out.config.model, "result.ab.model = the actual model");
       assert.match(res.route, new RegExp(`model=${c.out.config.model}`));
@@ -232,8 +247,8 @@ test(
   "idea-962: pin / wf / override opt-outs log an implementer-arm metric with refs; they still carry no vs.arm",
   withEnv(async () => {
     for (const [args, reason, prov, model] of [
-      [{ labels: { ab: "pin" } }, "pin", "antigravity-cli", "claude-sonnet-5-5-medium"],
-      [{ labels: { wf: "sonnet" } }, "wf", "antigravity-cli", "claude-sonnet-5-5-medium"],
+      [{ labels: { ab: "pin" } }, "pin", "codex", "gpt-6.2-sol"],
+      [{ labels: { wf: "sonnet" } }, "wf", "codex", "gpt-6.2-sol"],
       [{ provider: "claude", model: "claude-sonnet-5-5" }, "override", "claude", "claude-sonnet-5-5"],
     ]) {
       const { go, creates, logs, stop } = rig();

@@ -14,8 +14,8 @@ test("deriveWfArm: every default pack profile maps to its arm", () => {
   const want = {
     "Lead - Codex": "codex",
     "Brainstorm - Codex": "codex",
-    "Lead - OpenCode": "dsp",
-    "Brainstorm - OpenCode": "dsp",
+    "Lead - OpenCode": "dsf",
+    "Brainstorm - OpenCode": "dsf",
     "Lead - Claude": "opus",
     "Lead - Sonnet": "sonnet",
     "Lead - Gemini": "gemini",
@@ -58,8 +58,10 @@ test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, fa
   assert.equal(deriveWfArm({ provider: "opencode", model: "deepseek/deepseek-v4-pro" }), "dsp");
   assert.equal(deriveWfArm({ model: "deepseek/deepseek-flash" }), "dsf");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-3.8-flash" }), "flash");
-  // flash-gone: the cheap tier is Carbon-low and stays wf=flash; the Carbon arm (bare / -medium) stays wf=carbon
-  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-low" }), "flash");
+  for (const model of ["gemini-4-hydrogen", "gemini-4-hydrogen-low", "gemini-4-hydrogen-high"]) {
+    assert.equal(deriveWfArm({ provider: "agy", model }), "flash", model);
+  }
+  assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-low" }), "gemini");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-neon-high" }), "gemini");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-carbon-low" }), "carbon");
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-carbon-medium" }), "carbon");

@@ -131,11 +131,11 @@ test("1077-5: a capped agy-claude pool routes a ladder Claude spawn to native cl
   assert.equal(capped.model, "claude-opus-5-5");
   assert.equal(capped.effort, "high");
   assert.ok(capped.reasons.includes("failover"));
-  const mid = resolveRoute({ role: "Implement", caps: [AGY_CLAUDE_FAMILY] });
+  const mid = resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY] });
   assert.equal(mid.provider, "claude");
   assert.equal(mid.model, "claude-sonnet-5-5");
-  // Next uncapped rung of the same chain: agy-claude and claude both out -> agy Gemini.
-  assert.equal(resolveRoute({ role: "Implement", caps: [AGY_CLAUDE_FAMILY, "claude"] }).provider, "antigravity-cli");
+  // Next uncapped rung of the same chain: Codex and both Claude pools out -> agy Gemini.
+  assert.equal(resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY, "claude"] }).provider, "antigravity-cli");
 });
 
 // ---- 4. the turn: failed (not completed), upstream_exit hand-off ----
