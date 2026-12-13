@@ -219,6 +219,31 @@ test("H1b (3): an unbound restart watch never reports an abort with no restart r
   assert.equal(requesterHasRestartWatch(doneReq(), { home }), false);
 });
 
+test("H1c M2: a fired unbound watch that fired after the request fired but before its restart finished did not report it", () => {
+  const home = tmp();
+  writeWatches(home, [restartSet("rn-ove", { firedAt: iso(T0 + 12 * MIN), items: [restartItem({ state: "done", doneAt: iso(T0 + 12 * MIN) })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), false, "fired 12m (a direct restart), the request's record finished 14m");
+  writeWatches(home, [restartSet("rn-ove", { firedAt: iso(T0 + 14 * MIN + 5000), items: [restartItem({ state: "done", doneAt: iso(T0 + 14 * MIN + 5000) })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), true);
+});
+
+test("H1c H1: an aborted request is reported only by an item that can still ping it, or whose frozen ping was the abort", () => {
+  const home = tmp();
+  const failed = doneReq({ state: "aborted", abortReason: "the restart failed: boom", result: { file: "/h/restart-r.json", ok: false, finishedAt: iso(T0 + 14 * MIN) } });
+  const bound = (over) => restartItem({ request: RID, requestAt: iso(T0), ...over });
+  // (b) the watch raced ahead and closed done (restart ok) before the request aborted.
+  writeWatches(home, [restartSet("rn-ove", { firedAt: iso(T0 + 15 * MIN), items: [bound({ state: "done", doneAt: iso(T0 + 15 * MIN) })] })]);
+  assert.equal(requesterHasRestartWatch(failed, { home }), false, "fired set: its ping said done");
+  writeWatches(home, [restartSet("rn-ove", { items: [bound({ state: "done", doneAt: iso(T0 + 15 * MIN) }), { kind: "agent", ref: "rn-x", state: "waiting", since: iso(T0) }] })]);
+  assert.equal(requesterHasRestartWatch(failed, { home }), false, "armed set, item already done: it will say done");
+  // A fired set whose restart item stalled no-result: frozen, it never pings the abort.
+  writeWatches(home, [restartSet("rn-ove", { firedAt: iso(T0 + 15 * MIN), items: [bound({ state: "stalled", reason: "no-result", stallFiredAt: iso(T0 + 5 * MIN) }), { kind: "agent", ref: "rn-x", state: "done", since: iso(T0) }] })]);
+  assert.equal(requesterHasRestartWatch(failed, { home }), false, "fired set, restart item stalled no-result");
+  // Armed, stalled no-result with its stall ping spent: the abort re-pings it (stepSet), so it counts.
+  writeWatches(home, [restartSet("rn-ove", { items: [bound({ state: "stalled", reason: "no-result", stallFiredAt: iso(T0 + 5 * MIN) })] })]);
+  assert.equal(requesterHasRestartWatch(failed, { home }), true);
+});
+
 test("H1b (3) loop: a request that aborts with no restart record still tells a requester whose only watch is an unbound --restart", async () => {
   const home = tmp();
   writeWatches(home, [restartSet("rn-ove", { createdAt: iso(T0 - MIN), items: [restartItem({ since: iso(T0 - MIN) })] })]);
