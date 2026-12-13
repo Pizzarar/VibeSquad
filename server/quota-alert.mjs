@@ -147,7 +147,7 @@ export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDO
     const reset = Date.parse(l.resetsAt ?? "");
     if (!Number.isFinite(reset) || reset <= now) continue;
     const used = Number(l.usedPct);
-    if (!Number.isFinite(used)) continue;
+    if (l.usedPct == null || !Number.isFinite(used)) continue;
     const winMs = windowMs[String(l.window)] ?? WEEKLY_WINDOW_MS;
     const sinceRoll = now - (reset - winMs);
     // Confirmed flat usage suppresses both triggers. Sparse samples fall back to the
