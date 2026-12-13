@@ -980,6 +980,65 @@ test('pricing: gpt-5.x ids price (exact, variant suffix, provider prefix); unkno
   assert.equal(estimateCostUsd('gpt-4o', { inputTokens: 1 }), null);
 });
 
+test('pricing: effort suffixes preserve the base model rate', () => {
+  const tokens = { inputTokens: 1_000_000, outputTokens: 1_000_000 };
+  for (const [base, variants] of [
+    ['gpt-6.2-sol', [
+      'gpt-6.2-sol/medium', 'openai/gpt-6.2-sol/low', 'gpt-6.2-sol[medium]',
+      'openai/gpt-6.2-sol/ultra', 'openai/gpt-6.2-sol/persistent',
+    ]],
+    ['gpt-6.3-astra', [
+      'gpt-6.3-astra/high', 'gpt-6.3-astra/xhigh', 'gpt-6.3-astra/max',
+      'gpt-6.3-astra/ultra', 'gpt-6.3-astra[ultra]',
+      'gpt-6.3-astra/persistent', 'gpt-6.3-astra[persistent]',
+    ]],
+    ['gemini-4-neon', ['gemini-4-neon/medium', 'openrouter/google/gemini-4-neon-thinking', 'gemini-4-neon-high']],
+  ]) {
+    const expected = estimateCostUsd(base, tokens);
+    assert.ok(expected > 0, base);
+    for (const id of variants) assert.equal(estimateCostUsd(id, tokens), expected, id);
+  }
+  assert.equal(estimateCostUsd('openai/unknown-model/medium', tokens), null);
+});
+
+for (const modeAccepted of [true, false]) {
+  test(`Codex ACP prices a negotiated slash variant and reports the mode after ${modeAccepted ? 'successful' : 'failed'} set_mode`, async (t) => {
+    const modelId = 'gpt-6.2-sol/medium';
+    const modelOption = (currentValue) => ({ id: 'model', currentValue, options: [{ value: modelId }, { value: 'gpt-6.3-astra' }] });
+    const spawnImpl = fakeSpawn((m, child) => {
+      const reply = (result) => child.push({ jsonrpc: '2.0', id: m.id, result });
+      if (m.method === 'initialize') reply({ protocolVersion: 1 });
+      if (m.method === 'session/new') reply({
+        sessionId: 'S', configOptions: [modelOption('gpt-6.3-astra')],
+        modes: { currentModeId: 'agent', availableModes: [{ id: 'agent' }, { id: 'agent-full-access' }] },
+      });
+      if (m.method === 'session/set_config_option') reply({ configOptions: [modelOption(m.params.value)] });
+      if (m.method === 'session/set_mode') {
+        if (modeAccepted) reply({});
+        else child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'mode rejected' } });
+      }
+      if (m.method === 'session/prompt') reply({ stopReason: 'end_turn', usage: { inputTokens: 1_000_000, outputTokens: 100_000 } });
+    });
+    const events = new EventEmitter();
+    const sessionEvent = once(events, 'session');
+    const session = fakeAdapter(spawnImpl, 'codex').start({
+      cwd: '.', model: 'gpt-6.2-sol', meta: { acpMode: 'agent-full-access' },
+      emit: (type, data) => events.emit(type === 'error' ? 'adapter_error' : type, data), onExit() {},
+    });
+    t.after(() => session.kill());
+    await session.ready;
+    const [info] = await sessionEvent;
+    assert.equal(info.model, modelId);
+    assert.equal(info.mode, modeAccepted ? 'agent-full-access' : 'agent');
+    assert.deepEqual(spawnImpl.last.written.find((m) => m.method === 'session/set_mode')?.params, { sessionId: 'S', modeId: 'agent-full-access' });
+
+    const turnDone = once(events, 'turn_done');
+    session.send('hi');
+    const [done] = await turnDone;
+    assert.deepEqual(done, { stopReason: 'end_turn', costUsd: 3, costEstimated: true });
+  });
+}
+
 // B5 r1 M1: launcher uses the codex-acp bin when it resolves, else npx -y <pkg>.
 test('codexAcpLaunch: bin on PATH wins, else npx -y package', () => {
   const bin = codexAcpLaunch({ resolveImpl: (c) => { if (c !== 'codex-acp') throw new Error('no'); return { file: '/bin/codex-acp', args: [] }; } });
