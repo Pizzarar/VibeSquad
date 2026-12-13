@@ -1103,7 +1103,7 @@ export class Runner {
     return kept.length ? `[Context: your previous session could not be restored. Recent conversation so far, oldest first:]\n\n${kept.join('\n\n')}\n\n[End of earlier context. Continue from here.]` : '';
   }
 
-  _parkable(e) { return e.status === 'idle' && e.handle && e.sessionId && e.inflight === 0 && this.adapters[e.provider]?.canPark; }
+  _parkable(e) { return e.status === 'idle' && e.handle && e.sessionId && e.inflight === 0 && !e.handle.configPending && this.adapters[e.provider]?.canPark; }
 
   // A turn opened: what the last probe saw (and any hold) no longer applies; the turn's own idle re-checks.
   // heldWork: what the last hold held; cleared here because a turn that ran after the work started (self-woken or prompted)
@@ -2283,25 +2283,37 @@ export class Runner {
     this.store.append(id, 'meta', { patch: pickMeta(patch) });
   }
 
-  // Live model / mode / thinking change. The process is per turn, so this is a meta patch the next process start reads;
-  // a turn that is running keeps the settings it started with. Returns { appliesFrom: 'next-turn', busy }.
-  // Unsupported values for the agent's provider are rejected (never silently ignored).
+  // ACP effort-only changes go directly to the session between prompts. Model, mode and Claude CLI settings
+  // are meta patches read at process start. A running prompt keeps the settings it started with.
   setConfig(id, { model, modeId, thinkingOptionId } = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
     const provider = f.created.provider;
-    const patch = configPatch(PROVIDER_ALIASES[provider] ?? provider, { model, modeId, thinkingOptionId });
+    const e = this.live.get(id);
+    const handle = e?.handle;
+    const patch = configPatch(PROVIDER_ALIASES[provider] ?? provider, { model, modeId, thinkingOptionId },
+      handle?.validateEffort?.bind(handle));
     // An ACP agent that has told us what it offers: anything else is refused here (HTTP 400), not skipped at the next start.
     const offered = f.offered;
     if (offered && patch.acpMode !== undefined && offered.modes.length && !offered.modes.includes(patch.acpMode)) throw new Error(`${provider}: mode "${patch.acpMode}" is not offered (one of ${offered.modes.join(', ')})`);
-    if (offered && patch.model !== undefined && offered.models.length && pickModel(patch.model, offered.models.map((m) => ({ modelId: m }))) === null && (PROVIDER_ALIASES[provider] ?? provider) !== 'codex') throw new Error(`${provider}: model "${patch.model}" is not offered (one of ${offered.models.join(', ')})`);
+    if (offered && patch.model !== undefined && offered.models.length && pickModel(patch.model, offered.models.map((m) => ({ modelId: m }))) === null && !this.adapters[provider]?.allowsUnlistedModel) throw new Error(`${provider}: model "${patch.model}" is not offered (one of ${offered.models.join(', ')})`);
     if (!Object.keys(patch).length) throw new Error('nothing to change');
+    const busy = !!handle && (e.inflight > 0 || e.status === 'running');
+    if (handle?.setEffort && thinkingOptionId != null && Object.keys(patch).length === 1 && !e.configStale) {
+      const revision = e.effortPatchRevision;
+      handle.setEffort(thinkingOptionId).then(() => {
+        if (this.live.get(id) === e && e.effortPatchRevision === revision) this.store.append(id, 'meta', { patch });
+      }).catch((error) => {
+        if (this.live.get(id) === e) this.store.append(id, 'stderr', { line: `set reasoning effort ${thinkingOptionId} failed: ${error.message}` });
+      }).finally(() => {
+        if (this.live.get(id) === e && this._parkable(e)) this._scheduleParkAfterTurn(id, e);
+      });
+      return { appliesFrom: 'next-turn', busy };
+    }
     this.store.append(id, 'meta', { patch });
-    const e = this.live.get(id);
-    let busy = false;
-    if (e?.handle) {
+    if (handle) {
+      if (patch.thinkingOptionId !== undefined) e.effortPatchRevision = (e.effortPatchRevision ?? 0) + 1;
       e.configStale = true;
-      busy = e.inflight > 0 || e.status === 'running';
       if (!busy && this._parkableNow(e)) { this.park(id); this._pump(); } // idle process (park grace window): drop it so the next send resumes with the new args
       else if (!busy && this._parkable(e)) this._scheduleParkAfterTurn(id, e); // may have background work: the held park runs now (configStale: no grace)
     }
@@ -2882,11 +2894,9 @@ function isRetiredLeadMeta(meta) {
 
 const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;
 
-// Validates a live config change against what the provider's CLI can actually take at process start.
-// claude: --model, --permission-mode, --effort. ACP agents (antigravity-cli, opencode, codex): session/set_model and
-// session/set_mode on (re)start; ACP has no thinking/effort knob, so a thinking value is refused.
+// Validate Claude CLI values and defer ACP effort validation to the session's advertised options.
 export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS };
-export function configPatch(provider, { model, modeId, thinkingOptionId } = {}) {
+export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, validateEffort) {
   const patch = {};
   const bad = (what, v) => new Error(`${provider}: unsupported ${what} "${v}"`);
   if (model !== undefined) {
@@ -2905,7 +2915,12 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}) 
       if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`claude: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
       patch.thinkingOptionId = thinkingOptionId;
     } else if (thinkingOptionId === null) patch.thinkingOptionId = null;
-    else throw new Error(`${provider}: thinking level is not supported by this provider`);
+    else {
+      if (!validateEffort) throw new Error(`${provider}: thinking level is not supported without a live session advertising effort`);
+      if (typeof thinkingOptionId !== 'string' || !thinkingOptionId.trim()) throw bad('thinking', thinkingOptionId);
+      validateEffort(thinkingOptionId, patch.model);
+      patch.thinkingOptionId = thinkingOptionId;
+    }
   }
   return patch;
 }

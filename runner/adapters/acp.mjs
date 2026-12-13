@@ -123,7 +123,7 @@ export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-s
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
-  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch, gracefulStdioShutdown: true },
+  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch, gracefulStdioShutdown: true, allowsUnlistedModel: true },
 };
 
 // npx is a .cmd shim that cannot be spawned without a shell; run npm's own npx-cli.js with the current node instead.
@@ -184,6 +184,10 @@ export function pickModel(want, available = [], effort = '') {
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
+
+const effortOption = (options) => options.find((o) => o.id === 'reasoning_effort' || o.category === 'thought_level');
+const optionValues = (option) => (option?.options ?? []).flatMap((o) => o.options ?? [o]).map((o) => o.value);
+const modelFamily = (id) => id?.replace(/\[[^[\]]+\]$/, '');
 
 // A model-API failure relayed by the agent (not our bug, not the task's): worth a short provider cap so failover routes around it.
 // idea-1410 TLS/cert transient tokens (bounded by existing 10m cap + one-time respawn, no retry loop; parity-tested with agent-duties.ts & antigravity.ts):
@@ -279,6 +283,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
   resolved ??= launch ? launch.resolved : def?.resolve?.();
   return {
     name,
+    allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
@@ -319,6 +324,25 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let pendingSystem = systemPrompt || '';
       let replaying = false; // session/load replays the old transcript as session/update; our log already has it
       let activeModel = model;
+      let configOptions = [];
+      let availableModelIds = [];
+      let configuring = false;
+      const effortChanges = [];
+
+      function effortRequest(effort, targetModel = activeModel) {
+        const family = modelFamily(targetModel);
+        const option = effortOption(configOptions);
+        const configLevels = family === modelFamily(activeModel) ? optionValues(option) : [];
+        const variants = family ? availableModelIds.filter((id) => modelFamily(id) === family && id !== family) : [];
+        const modelId = `${family}[${effort}]`;
+        if (configLevels.includes(effort)) {
+          return ['session/set_config_option', { sessionId, configId: option.id, value: effort }];
+        }
+        if (variants.includes(modelId)) return ['session/set_model', { sessionId, modelId }];
+        const levels = [...new Set([...configLevels, ...variants.map((id) => id.slice(family.length + 1, -1))])];
+        if (!levels.length) throw new Error(`${name}: thinking level is not supported by this session`);
+        throw new Error(`${name}: reasoning effort "${effort}" is not offered (one of ${levels.join(', ')})`);
+      }
       let ctxNow = 0; // latest usage_update.used (context size)
       let ctxPrev = resume ? null : 0; // context size at the end of the previous turn; null = unknown (resumed session restored an unseen history)
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
@@ -347,6 +371,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (replaying) return;
           const u = m.params?.update ?? {};
           switch (u.sessionUpdate) {
+            case 'config_option_update':
+              if (Array.isArray(u.configOptions)) configOptions = u.configOptions;
+              break;
             case 'agent_message_chunk': if (u.content?.type === 'text') emit('output', { text: u.content.text }); break;
             case 'agent_thought_chunk': if (u.content?.type === 'text') emit('thought', { text: u.content.text }); break;
             case 'tool_call': {
@@ -395,6 +422,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         lifetime.abort(error);
         for (const p of pending.values()) p.reject(error);
         pending.clear();
+        for (const change of effortChanges.splice(0)) change.reject(error);
       };
       child.on('error', (err) => {
         endRequests(err);
@@ -457,7 +485,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const opt = (s.configOptions ?? []).find((o) => o.id === 'model' || o.category === 'model');
         const viaConfig = !s.models && !!opt;
         let current = s.models?.currentModelId ?? opt?.currentValue;
-        let configOptions = s.configOptions ?? []; // the newest list: a model change re-offers the model's own effort levels
+        configOptions = s.configOptions ?? [];
+        availableModelIds = (s.models?.availableModels ?? []).map((m) => m.modelId ?? m.id).filter(Boolean);
         if (model) {
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
           let id = advertised.length ? pickModel(model, advertised, meta.thinkingOptionId) : null;
@@ -473,10 +502,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
           }
           if (!id && viaConfig) {
-            const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile
             // A missing registry rung must fail through model-unavailable, never substitute a trial or higher tier.
-            else if (isCodex && !modelRow?.bestRoles.length) {
+            else if (def?.allowsUnlistedModel && !modelRow?.bestRoles.length) {
               // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
               // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
@@ -504,14 +532,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // { id: 'reasoning_effort', category: 'thought_level' } whose values are the model's own levels; the spawn's thinkingOptionId is set through it
         // (session/set_config_option), after the model so the list is the chosen model's. A level the model does not offer is named, never silently swapped.
         const effort = meta.thinkingOptionId;
-        if (viaConfig && effort) {
-          const eopt = configOptions.find((o) => o.id === 'reasoning_effort' || o.category === 'thought_level');
-          const levels = (eopt?.options ?? []).map((o) => o.value);
+        const eopt = effortOption(configOptions);
+        if (effort && (viaConfig || eopt) && current === modelFamily(current)) {
+          const levels = optionValues(eopt);
           if (!eopt) emit('stderr', { line: `reasoning effort "${effort}" not settable: ${name} advertises no reasoning_effort option` });
           else if (levels.length && !levels.includes(effort)) emit('stderr', { line: `reasoning effort "${effort}" not offered for ${current ?? 'this model'} (${levels.join(', ')}); using ${eopt.currentValue ?? 'its default'}` });
           else if (effort !== eopt.currentValue) {
-            try { await request('session/set_config_option', { sessionId, configId: eopt.id, value: effort }); }
-            catch (e) { emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` }); }
+            try {
+              const response = await request('session/set_config_option', { sessionId, configId: eopt.id, value: effort });
+              if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
+            } catch (e) { emit('stderr', { line: `set reasoning effort ${effort} failed: ${e.message}` }); }
           }
         }
         // The profile mode is this provider's own ACP mode (meta.acpMode); apply it only if the agent advertises it.
@@ -548,9 +578,30 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // True while a send would join work already under way (a prompt in flight or a real one queued).
       const steerable = () => !failed && !stopped && (promptInFlight || queue.some((q) => !q.steerOnly));
       async function pump() {
-        if (promptInFlight || stopped) return; // a steer queued behind the prompt in flight waits for it to end
+        if (promptInFlight || configuring || stopped) return;
+        if (effortChanges.length) {
+          configuring = true;
+          while (effortChanges.length) {
+            const { effort, resolve, reject } = effortChanges.shift();
+            try {
+              const [method, params] = effortRequest(effort);
+              const response = await request(method, params);
+              if (Array.isArray(response?.configOptions)) configOptions = response.configOptions;
+              if (params.modelId) activeModel = params.modelId;
+              resolve();
+            } catch (error) { reject(error); }
+          }
+          configuring = false;
+          if (stopped) return;
+        }
         dropOrphanSteers();
-        if (!queue.length) return;
+        if (!queue.length) {
+          if (running) {
+            running = false;
+            emit('status', { status: 'idle' });
+          }
+          return;
+        }
         promptInFlight = true;
         cancelling = false;
         const steers = [];
@@ -633,8 +684,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           emit('turn_done', done);
         } catch (e) { compacting = false; if (!cancelling && !stopped) lastError = e.message; emit('error', { message: e.message }); }
         promptInFlight = false;
-        dropOrphanSteers(); // the prompt ended: a steer-only item with no real prompt behind it must not start the next one
-        if (queue.length && !stopped) {
+        if (!stopped) {
           pump();
         } else if (running) {
           running = false;
@@ -645,6 +695,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         pid: child.pid, // the runner probes this tree for background work before an after-turn park
         ready, // the session handshake: a prompt-less resume reads `starting` until it resolves
         steerable,
+        get configPending() { return configuring || effortChanges.length > 0; },
+        validateEffort(effort, targetModel) {
+          if (!sessionReady || stopped || lifetime.signal.aborted) throw new Error(`${name}: no live session ready to change thinking level`);
+          effortRequest(effort, targetModel);
+        },
+        setEffort(effort) {
+          return new Promise((resolve, reject) => {
+            effortChanges.push({ effort, resolve, reject });
+            pump();
+          });
+        },
         // opts.steerOnly (idea-169): joins the running turn or is dropped (returns false now, or a steer_dropped event later);
         // it never starts a session/prompt of its own.
         send(text, { images = [], steerOnly = false, inputSeq } = {}) {
