@@ -16,7 +16,7 @@
   font: 14px/1.4 system-ui, sans-serif;
 }
 
-.dr-root button, .dr-root input {
+.dr-root button, .dr-root input, .dr-root select {
   background: var(--dr-panel);
   color: var(--dr-ink);
   border: 1px solid var(--dr-line);
@@ -170,5 +170,17 @@ p.dr-stage-message { position: absolute; inset: 0; margin: 0; }
   font: inherit;
 }
 .dr-annotation-card textarea::placeholder { color: var(--dr-muted); }
-.dr-inspector-footer { margin-top: auto; }
+.dr-inspector-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  margin-top: auto;
+  border-top: 1px solid var(--dr-line);
+  padding-top: 9px;
+  overflow-wrap: anywhere;
+}
+.dr-inspector-footer span { font-size: 13px; color: var(--dr-muted); }
+.dr-inspector-footer [role="alert"] { color: #ffb6ad; }
+.dr-inspector-footer [role="status"] { color: var(--dr-active); }
+.dr-root .dr-send { background: var(--dr-active); color: var(--dr-bg); font-weight: 600; }
 .dr-inspector-footer:empty { display: none; }

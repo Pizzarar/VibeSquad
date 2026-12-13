@@ -1,0 +1,66 @@
+import { ART_DUET, ART_PAINTERS, isLiveDuetMember } from "../server/art-duet.mjs";
+import type { PaseoAgent } from "./agentTypes";
+import type { buildDarkroomExportPayload } from "./darkroomAnnotate";
+
+type Target = Pick<PaseoAgent, "id" | "labels" | "title" | "archivedAt"> & {
+  status: string;
+  // Prefer the app's resolved Squad (which also handles worktrees and unlabeled agents).
+  teamId?: string;
+};
+
+export function resolveDarkroomTargets(agents: readonly Target[], { projectId, selectedAgentId }: {
+  projectId: string;
+  selectedAgentId?: string | null;
+}) {
+  const painters: Target[] = [];
+  const directors: Target[] = [];
+  const otherAgents: Target[] = [];
+  for (const agent of agents) {
+    const { team, profile, role = "" } = agent.labels;
+    if (!projectId || (agent.teamId ?? team) !== projectId || !isLiveDuetMember(agent)
+      || /^former-/i.test(role.trim()) || /\(old\)/i.test(agent.title ?? "")) continue;
+    const name = profile?.trim() || role.trim().replaceAll("-", " ").replace(/\b\w/g, c => c.toUpperCase());
+    if (ART_PAINTERS.has(name)) painters.push(agent);
+    else if (Object.hasOwn(ART_DUET, name)) directors.push(agent);
+    else otherAgents.push(agent);
+  }
+  const artAgents = [...painters, ...directors];
+  const defaultTarget = artAgents[0] ?? otherAgents.find(a => a.id === selectedAgentId)
+    ?? otherAgents.find(a => a.labels.role === "lead" || a.labels.role === "brainstorm") ?? otherAgents[0];
+  return { defaultTarget, artAgents, otherAgents, hasArtAgent: artAgents.length > 0 };
+}
+
+type ExportPayload = ReturnType<typeof buildDarkroomExportPayload>;
+type Attachment = { data: string; mimeType: string };
+const attachment = ({ data, mimeType }: Attachment) => ({ data, mimeType });
+// Runner input has a 24 MiB JSON body limit (server/vibesquad-api.mjs), no separate count cap.
+const runnerInputBytes = 24 * 1024 * 1024;
+const jsonBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+
+export function assembleDarkroomSendPayload({ markdown, overview, crops }: ExportPayload, {
+  overallNote = "", maxImages = Infinity, maxBytes = runnerInputBytes,
+}: { overallNote?: string; maxImages?: number; maxBytes?: number } = {}) {
+  const notes = [overallNote.trim(), markdown].filter(Boolean).join("\n\n");
+  const images = [attachment(overview)];
+  // Base64 is ASCII and never needs JSON escaping. Count each attachment once, including its comma.
+  const emptyImageBytes = jsonBytes({ data: "", mimeType: overview.mimeType });
+  let bytes = jsonBytes({ text: notes, images: [] }) + emptyImageBytes + overview.data.length;
+  const limit = Math.min(maxBytes, runnerInputBytes);
+  for (const crop of crops) {
+    const extra = 1 + emptyImageBytes + crop.data.length;
+    if (images.length >= maxImages || bytes + extra > limit) break;
+    images.push(attachment(crop));
+    bytes += extra;
+  }
+  // Keep a prefix in annotation order and make room for the omission notice itself.
+  while (images.length && maxImages >= 1) {
+    const omitted = crops.length + 1 - images.length;
+    const notice = omitted
+      ? `\n\nAttachment limit reached. Last ${omitted} ${omitted === 1 ? "crop" : "crops"} omitted. All fix notes are included.`
+      : "";
+    // JSON escapes the line breaks. Only the surrounding string quotes are already counted.
+    if (bytes + jsonBytes(notice) - 2 <= limit) return { text: notes + notice, images };
+    bytes -= 1 + emptyImageBytes + images.pop()!.data.length;
+  }
+  throw new Error("The overview and notes exceed the send limit. Try a smaller image or shorter notes.");
+}

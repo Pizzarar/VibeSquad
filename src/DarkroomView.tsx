@@ -6,6 +6,10 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
+import { assembleDarkroomSendPayload, resolveDarkroomTargets } from "./darkroomDispatch";
+import { DEMO, sendMessage } from "./paseo";
+import type { TeamView } from "./teams";
+import { useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import { centerImage, filterMedia, groupMedia, indexMedia, panStage, zoomStage, type MediaAsset, type MediaKind, type Point, type Size, type StageTransform } from "./darkroomLogic";
 import { vsListProjectMedia, vsReadMedia } from "./vsFiles";
@@ -435,8 +439,70 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
   );
 }
 
-export function DarkroomHost({ projectName }: { projectName: (id: string) => string | undefined }) {
+type Targets = ReturnType<typeof resolveDarkroomTargets>;
+type Agent = Targets["artAgents"][number];
+const targetLabel = ({ title, labels, id }: Agent) => [labels.profile || labels.role, title || id, labels.lane].filter(Boolean).join(" · ");
+
+function DispatchFooter({ targets, buildExport, onJump }: {
+  targets: Targets;
+  buildExport: BuildExport;
+  onJump: (id: string) => void;
+}) {
+  const { artAgents, otherAgents, defaultTarget, hasArtAgent } = targets;
+  const [choice, setChoice] = useState<string>();
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState<{ agent: Agent; omitted: number }>();
+  const [error, setError] = useState("");
+  const target = choice ? [...artAgents, ...otherAgents].find(a => a.id === choice) : defaultTarget;
+  const send = async () => {
+    if (!target || sending || DEMO) return;
+    setChoice(target.id); // Keep retries on this recipient even if the roster changes.
+    setSending(true);
+    setError("");
+    setSent(undefined);
+    try {
+      const payload = buildExport();
+      const { text, images } = assembleDarkroomSendPayload(payload);
+      await sendMessage(target.id, text, images);
+      setSent({ agent: target, omitted: payload.crops.length + 1 - images.length });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+  const options = (agents: Agent[]) => agents.map(a => <option key={a.id} value={a.id}>{targetLabel(a)}</option>);
+  return <>
+    <label htmlFor="dr-recipient">Send annotations to</label>
+    <select id="dr-recipient" value={target?.id ?? ""} disabled={sending || !defaultTarget}
+      onChange={e => { setChoice(e.target.value); setError(""); setSent(undefined); }}>
+      {!target && <option value="" disabled>{defaultTarget ? "Choose another agent" : "No live agents"}</option>}
+      {hasArtAgent && <optgroup label="Art Agents">{options(artAgents)}</optgroup>}
+      {!!otherAgents.length && <optgroup label="Other Squad agents">{options(otherAgents)}</optgroup>}
+    </select>
+    {DEMO ? <span>Sending is unavailable in demo mode.</span>
+      : !defaultTarget ? <span>No live agents in this Squad. Spawn an Art Painter to send annotations.</span>
+      : !hasArtAgent && <span>No Art Agent is live in this Squad. Choose another agent or spawn an Art Painter.</span>}
+    <button className="dr-send" disabled={!target || sending || DEMO} onClick={send}>
+      {sending ? "Sending…" : target && artAgents.includes(target) ? "Send to Art Agent" : "Send to selected agent"}
+    </button>
+    {error && <span role="alert">Send failed. {error}</span>}
+    {sent && <>
+      <span role="status">Sent to {sent.agent.title || sent.agent.id}.{sent.omitted > 0 && ` Omitted ${sent.omitted} ${sent.omitted === 1 ? "crop" : "crops"} to fit the attachment limit.`}</span>
+      <button onClick={() => onJump(sent.agent.id)}>Jump to agent</button>
+    </>}
+  </>;
+}
+
+export function DarkroomHost({ project, onJump }: { project?: TeamView; onJump: (id: string) => void }) {
   const target = useDarkroomTarget();
+  const selectedAgentId = useSelectedId();
   if (!target) return null;
-  return <DarkroomView key={target.projectId} projectId={target.projectId} name={projectName(target.projectId) ?? target.name} />;
+  const targets = resolveDarkroomTargets(
+    project?.members.map(({ agent, team }) => ({ ...agent, teamId: team.id })) ?? [],
+    { projectId: target.projectId, selectedAgentId },
+  );
+  return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
+    inspector={(asset, buildExport) => buildExport &&
+      <DispatchFooter key={asset?.path} targets={targets} buildExport={buildExport} onJump={onJump} />} />;
 }

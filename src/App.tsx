@@ -2110,7 +2110,14 @@ export function App() {
   );
 
   // Storybook (SB5): read-only per-project view, opened from the project ⋯ menu; replaces the cockpit until Back.
-  if (darkroomTarget && deviceRole !== "bug-tester") return (<><DarkroomHost projectName={(id) => views.find((v) => v.team.id === id)?.team.name} />{overlays}</>);
+  if (darkroomTarget && deviceRole !== "bug-tester") {
+    const project = views.find(v => v.team.id === darkroomTarget.projectId);
+    return (<><DarkroomHost project={project} onJump={(id) => {
+      closeDarkroom("replace");
+      if (project && vibe !== "boring") routeNeedsYou(project, id);
+      else onAgent(darkroomTarget.projectId, id);
+    }} />{overlays}</>);
+  }
   if (storybookOpen && deviceRole !== "bug-tester") return (<><StorybookHost needsYou={needsYouTotal(filterAwakeViews(views, getFolders()), nowTickValue())} onNeedsYou={openTopNeedsYou} projectName={(id) => views.find((v) => v.team.id === id)?.team.name} />{overlays}</>);
 
   // E6b: a scoped bug-tester device gets the Alpha Tester Desk on desktop AND phone: no IDE chrome, owner menus or pairing modals.
