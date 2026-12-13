@@ -1,6 +1,8 @@
 // Cast portraits come from the hand-drawn sheet (see cast.ts); this file holds the Avatar,
 // provider badges (original glyphs + neon palette), synthwave team emblems and raw-token meters.
 
+// @ts-expect-error The shared JS module has no declarations.
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import type { CSSProperties } from "react";
 import type { AgentType } from "./teams";
 import { snapDeviceSize, useUiScale } from "./uiScale";
@@ -28,11 +30,10 @@ export type ProviderSpec = {
   symbol: string;
 };
 
-const PROVIDERS: [RegExp, ProviderSpec][] = [
-  [/claude|anthropic/i, { key: "claude", name: "Claude Code", color: "#ff6e59", dim: "#7a2620", symbol: "✶" }],
-  [/codex|openai/i, { key: "codex", name: "Codex", color: "#e2e8f0", dim: "#475569", symbol: "●" }],
-  [/antigravity|gemini|agy/i, { key: "gemini", name: "Gemini", color: "#00f0ff", dim: "#005f73", symbol: "◆" }],
-  [/opencode/i, { key: "opencode", name: "OpenCode", color: "#b86bff", dim: "#4c1d95", symbol: "▲" }],
+const PROVIDER_BADGES: [RegExp, ProviderSpec][] = [
+  ...Object.values<{ badge?: { match: RegExp; spec: ProviderSpec } }>(PROVIDERS).flatMap<[RegExp, ProviderSpec]>(({ badge }) =>
+    badge ? [[badge.match, { ...badge.spec }]] : [],
+  ),
   [/cursor/i, { key: "cursor", name: "Cursor", color: "#39ff88", dim: "#14532d", symbol: "▸" }],
   [/copilot/i, { key: "copilot", name: "Copilot", color: "#ffd166", dim: "#78350f", symbol: "❖" }],
   [/codewhale|deepseek-harness/i, { key: "codewhale", name: "CodeWhale", color: "#38bdf8", dim: "#1e3a8a", symbol: "≈" }],
@@ -40,9 +41,9 @@ const PROVIDERS: [RegExp, ProviderSpec][] = [
 ];
 
 // Providers without a dedicated row get a stable hue from this list (none collide with the rows above).
-export const DEDICATED_PROVIDER_KEYS = PROVIDERS.map(([, s]) => s.key);
+export const DEDICATED_PROVIDER_KEYS = PROVIDER_BADGES.map(([, s]) => s.key);
 export function listDedicatedProviders(): ProviderSpec[] {
-  return PROVIDERS.map(([, s]) => ({ ...s }));
+  return PROVIDER_BADGES.map(([, s]) => ({ ...s }));
 }
 export const GENERIC_HUES = ["#a3e635", "#2dd4bf", "#fb923c", "#e879f9", "#60a5fa", "#f43f5e", "#facc15", "#c084fc"];
 
@@ -62,7 +63,7 @@ export function providerSpec(provider: string, label?: string): ProviderSpec {
   const raw = String(provider ?? "").trim();
   const source = (raw.split("/")[0] || raw).trim();
   const key = source.toLowerCase();
-  let spec = PROVIDERS.find(([re]) => re.test(source))?.[1];
+  let spec = PROVIDER_BADGES.find(([re]) => re.test(source))?.[1];
   if (!spec) {
     const color = GENERIC_HUES[hash(key || "other") % GENERIC_HUES.length];
     const initial = (label?.trim() || source).match(/[A-Za-z0-9]/)?.[0]?.toUpperCase() || "◈";

@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
+import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
@@ -548,9 +549,14 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
   assert.ok(startIdx > 0 && endIdx > startIdx, "Expected DEFAULT_PROFILES block in src/profiles.ts");
   const jsSlice = stripTypeScriptTypes(tsRaw.slice(startIdx, endIdx))
     .replace(/^export\s+/gm, "");
-  // src/profiles.ts imports GEMINI_TOP_MODEL / GEMINI_CHEAP_MODEL from server/model-ids.mjs: pass the same value into the evaluated slice.
-  // U4: it also imports the Review rule renderers from server/review-rule.mjs.
-  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "coordinatorProfileAlias", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", "renderReviewRule", "reviewLineFor", "reviewerDutyText", "CHEAP_REASONING_TEXT", "MECHANICAL_MODEL_ORDER", "PRE_CHECK_ROUTING_TEXT", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, renderReviewRule, reviewLineFor, reviewerDutyText, CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT);
+  const bindings = {
+    COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias,
+    ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
+    DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
+    renderReviewRule, reviewLineFor, reviewerDutyText, CHEAP_REASONING_TEXT,
+    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT,
+  };
+  const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
   assert.equal(evaluated.DEFAULT_PROFILES.length, DEFAULT_PACK_PROFILES.length);
   assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);

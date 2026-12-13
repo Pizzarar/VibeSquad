@@ -1,6 +1,8 @@
 // Fixed cast for ?demo (art review and screenshots without a live daemon) and the
 // ?cast=1 cast sheet. Nothing here talks to Paseo.
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { ANTIGRAVITY_PROVIDER_ID, CODEX_LISTED_FALLBACK, MODEL_FAMILIES, modelIdByKey, PROVIDER_IDS, PROVIDERS } from "../server/provider-registry.mjs";
 import type { PaseoAgent } from "./agentTypes";
 import { AGENT_TYPE_NAME, type AgentType } from "./teams";
 import { Avatar, providerSpec } from "./pixel";
@@ -9,19 +11,19 @@ const VS = "/path/to/vibesquad";
 const WT = "/path/to/.paseo/worktrees/2eokl1my/";
 const EFI = "/path/to/main-project";
 
-const MODELS: Record<string, [string, string]> = {
-  claude: ["claude", "claude-opus-5-5"],
-  sonnet: ["claude", "claude-sonnet-5-5"],
-  gemini: ["antigravity-cli", GEMINI_TOP_MODEL],
-  opencode: ["opencode", "deepseek/deepseek-v4-pro"],
-  deepseek: ["opencode", "deepseek/deepseek-flash"],
-  codex: ["codex", "gpt-codex"],
+const MODELS = {
+  opus: [PROVIDERS.claude.id, modelIdByKey("CLAUDE_OPUS_MODEL")],
+  sonnet: [PROVIDERS.claude.id, modelIdByKey("CLAUDE_SONNET_MODEL")],
+  neon: [ANTIGRAVITY_PROVIDER_ID, GEMINI_TOP_MODEL],
+  dsp: [PROVIDERS.opencode.id, DEEPSEEK_TOP_MODEL],
+  dsf: [PROVIDERS.opencode.id, DEEPSEEK_CHEAP_MODEL],
+  gpt: [PROVIDERS.codex.id, CODEX_LISTED_FALLBACK[0]],
   cursor: ["cursor", "cursor-fast"],
   copilot: ["copilot", "gpt-5"],
   codewhale: ["codewhale", "deepseek-v4"],
   pi: ["pi", "pi-coder"],
   aider: ["aider", "sonnet"],
-};
+} satisfies Record<string, [string, string]>;
 
 type Spec = {
   id: string;
@@ -67,50 +69,50 @@ export const DEMO_AGY_ERR = "demo-agy-err";
 export const DEMO_AGY_HUNG = "demo-art-g";
 
 const CAST: Spec[] = [
-  { id: DEMO_LEAD_ID, who: "gemini", title: "★ VIBESQUAD ord1", status: "running", labels: vs({ role: "lead", "vs.parent": "demo-old-2", "paseo.parent-agent-id": "demo-old-2" }), used: 134_000, ago: 0 },
-  { id: "demo-bs-vs", who: "claude", title: "Brainstorm · neon-noir cast", labels: vs({ role: "brainstorm" }), used: (typeof location === "undefined" ? 0 : Number(new URLSearchParams(location.search).get("bsUsed"))) || 62_000, ago: 12 },
-  { id: "demo-old-1", who: "claude", title: "(old) ★ LEAD · VIBESQUAD v0", status: "closed", labels: vs({ role: "old-lead" }), used: 128_000, ago: 300 },
-  { id: "demo-old-2", who: "gemini", title: "(old) ★ LEAD · VIBESQUAD art round A", status: "closed", labels: vs({ role: "old-lead" }), used: 131_000, ago: 140 },
-  { id: "demo-art-o", who: "claude", title: "Art Painter - Opus · neon-noir", status: "running", labels: vs({ role: "worker", task: "art", job: "neon-noir", profile: "opus", "vs.parent": DEMO_LEAD_ID }), used: 88_000, cwd: WT + "vibesquad-neon-opus", ago: 0 },
-  { id: "demo-art-g", who: "gemini", title: "Art Director - Gemini · neon-noir", status: "running", labels: vs({ role: "worker", job: "art", "vs.parent": DEMO_LEAD_ID }), used: 41_000, cwd: WT + "vibesquad-neon-gemini", ago: 12, extra: { openToolSince: Date.now() - 7 * 60_000, openToolName: "run_command", openToolTimeoutMs: null } }, // R4-1: quiet 12m but the server reports a tool in flight (under the 60m ceiling): not stalled, before or after its timeline loads
-  { id: "demo-impl-1", who: "deepseek", title: "Implement - drawer crash", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 245_000, ago: 2 },
-  { id: "demo-impl-2", who: "gemini", title: "Implement - team actions", status: "running", labels: vs({ role: "worker", profile: "implement", "vs.route": "route:implement mid why=failover", "vs.parent": "demo-art-o" }), used: 37_000, ago: 4 },
-  { id: "demo-mech", who: "codex", title: "Mechanical - rename sweep", status: "running", labels: vs({ role: "worker", "vs.parent": "demo-impl-2" }), used: 21_000, ago: 14, extra: { openToolSince: null, openToolName: null, openToolTimeoutMs: null } }, // R4-1: quiet 14m, server says no tool: stalled in Needs you
+  { id: DEMO_LEAD_ID, who: "neon", title: "★ VIBESQUAD ord1", status: "running", labels: vs({ role: "lead", "vs.parent": "demo-old-2", "paseo.parent-agent-id": "demo-old-2" }), used: 134_000, ago: 0 },
+  { id: "demo-bs-vs", who: "opus", title: "Brainstorm · neon-noir cast", labels: vs({ role: "brainstorm" }), used: (typeof location === "undefined" ? 0 : Number(new URLSearchParams(location.search).get("bsUsed"))) || 62_000, ago: 12 },
+  { id: "demo-old-1", who: "opus", title: "(old) ★ LEAD · VIBESQUAD v0", status: "closed", labels: vs({ role: "old-lead" }), used: 128_000, ago: 300 },
+  { id: "demo-old-2", who: "neon", title: "(old) ★ LEAD · VIBESQUAD art round A", status: "closed", labels: vs({ role: "old-lead" }), used: 131_000, ago: 140 },
+  { id: "demo-art-o", who: "opus", title: "Art Painter - Opus · neon-noir", status: "running", labels: vs({ role: "worker", task: "art", job: "neon-noir", profile: "opus", "vs.parent": DEMO_LEAD_ID }), used: 88_000, cwd: WT + "vibesquad-neon-opus", ago: 0 },
+  { id: "demo-art-g", who: "neon", title: "Art Director - Gemini · neon-noir", status: "running", labels: vs({ role: "worker", job: "art", "vs.parent": DEMO_LEAD_ID }), used: 41_000, cwd: WT + "vibesquad-neon-gemini", ago: 12, extra: { openToolSince: Date.now() - 7 * 60_000, openToolName: "run_command", openToolTimeoutMs: null } }, // R4-1: quiet 12m but the server reports a tool in flight (under the 60m ceiling): not stalled, before or after its timeline loads
+  { id: "demo-impl-1", who: "dsf", title: "Implement - drawer crash", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 245_000, ago: 2 },
+  { id: "demo-impl-2", who: "neon", title: "Implement - team actions", status: "running", labels: vs({ role: "worker", profile: "implement", "vs.route": "route:implement mid why=failover", "vs.parent": "demo-art-o" }), used: 37_000, ago: 4 },
+  { id: "demo-mech", who: "gpt", title: "Mechanical - rename sweep", status: "running", labels: vs({ role: "worker", "vs.parent": "demo-impl-2" }), used: 21_000, ago: 14, extra: { openToolSince: null, openToolName: null, openToolTimeoutMs: null } }, // R4-1: quiet 14m, server says no tool: stalled in Needs you
   { id: "demo-rev", who: "sonnet", title: "Review - Sonnet · drawer", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B", "vs.parent": DEMO_LEAD_ID }), used: 74_000, ago: 9 },
   {
-    id: "demo-aud", who: "gemini", title: "Audit - token scout", status: "running", labels: vs({ role: "worker" }), used: 186_000, ago: 5,
+    id: "demo-aud", who: "neon", title: "Audit - token scout", status: "running", labels: vs({ role: "worker" }), used: 186_000, ago: 5,
     extra: { openToolName: "Bash", pendingPermissions: [{ id: "p1", name: "Bash", title: "Bash: rg --stats", description: "Count tokens per handoff" }] },
   },
-  { id: "demo-attached", who: "claude", title: "Implement - legacy hook", status: "running", labels: vs({ role: "worker", "vs.parent": "demo-old-2" }), used: 28_000, ago: 3 },
-  { id: DEMO_AGY_IDLE, who: "gemini", title: "Mechanical - doc sweep (Gemini)", labels: vs({ role: "worker" }), used: 58_000, ago: 3 },
-  { id: DEMO_AGY_ERR, who: "gemini", title: "Review - Gemini · retry", status: "error", labels: vs({ role: "worker" }), used: 66_000, ago: 2, extra: { lastError: 'Post "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": EOF' } },
-  { id: "demo-spec", who: "claude", title: "Spec - step 6 server plugin", labels: vs({ role: "worker" }), used: 55_000, ago: 25 },
-  { id: "demo-unk", who: "deepseek", title: "helper", labels: vs(), used: 9_000, ago: 40 },
-  { id: "demo-rev-2", who: "gemini", title: "Review - Gemini · art", status: "closed", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 92_000, ago: 200 },
+  { id: "demo-attached", who: "opus", title: "Implement - legacy hook", status: "running", labels: vs({ role: "worker", "vs.parent": "demo-old-2" }), used: 28_000, ago: 3 },
+  { id: DEMO_AGY_IDLE, who: "neon", title: "Mechanical - doc sweep (Gemini)", labels: vs({ role: "worker" }), used: 58_000, ago: 3 },
+  { id: DEMO_AGY_ERR, who: "neon", title: "Review - Gemini · retry", status: "error", labels: vs({ role: "worker" }), used: 66_000, ago: 2, extra: { lastError: 'Post "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": EOF' } },
+  { id: "demo-spec", who: "opus", title: "Spec - step 6 server plugin", labels: vs({ role: "worker" }), used: 55_000, ago: 25 },
+  { id: "demo-unk", who: "dsf", title: "helper", labels: vs(), used: 9_000, ago: 40 },
+  { id: "demo-rev-2", who: "neon", title: "Review - Gemini · art", status: "closed", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 92_000, ago: 200 },
   // One worker per provider row so ?demo=1 shows all 8 dedicated icons plus the generic fallback.
   { id: "demo-prov-cursor", who: "cursor", title: "Implement - Cursor · settings", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 30_000, ago: 3 },
   { id: "demo-prov-copilot", who: "copilot", title: "Review - Copilot · diff", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 26_000, ago: 5 },
   { id: "demo-prov-codewhale", who: "codewhale", title: "Audit - CodeWhale · logs", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 44_000, ago: 4 },
   { id: "demo-prov-pi", who: "pi", title: "Mechanical - Pi · rename", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 12_000, ago: 6 },
-  { id: "demo-prov-opencode", who: "opencode", title: "Implement - OpenCode · hooks", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 52_000, ago: 2 },
+  { id: "demo-prov-opencode", who: "dsp", title: "Implement - OpenCode · hooks", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 52_000, ago: 2 },
   { id: "demo-prov-aider", who: "aider", title: "Implement - Aider · generic", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 18_000, ago: 7 },
   // Other teams, so the sidebar has several bosses.
-  { id: "demo-lead-efi", who: "claude", title: "★ MAIN GAME ord75", status: "running", labels: { team: "efi", lane: "main-game", role: "lead", ord: "75", "needs-you": "merge", "needs-you-reason": "Lead at 100k+ tokens: wrap up and hand off at a good stopping point, then approve the save-format merge" }, used: 97_000, cwd: EFI },
+  { id: "demo-lead-efi", who: "opus", title: "★ MAIN GAME ord75", status: "running", labels: { team: "efi", lane: "main-game", role: "lead", ord: "75", "needs-you": "merge", "needs-you-reason": "Lead at 100k+ tokens: wrap up and hand off at a good stopping point, then approve the save-format merge" }, used: 97_000, cwd: EFI },
   { id: "demo-lead-efi-dup", who: "sonnet", title: "★ MAIN GAME ord74", labels: { team: "efi", lane: "main-game", role: "lead", ord: "74" }, used: 90_000, cwd: EFI, ago: 30 },
-  { id: "demo-bs-efi-1", who: "claude", title: "Brainstorm · Main game · OpenRouter pipeline critique", labels: { team: "efi", lane: "main-game", role: "brainstorm", topic: "OpenRouter pipeline critique" }, cwd: EFI, ago: 20 },
-  { id: "demo-bs-efi-2", who: "gemini", title: "Brainstorm · Main game · site polish", labels: { team: "efi", lane: "main-game", role: "brainstorm", topic: "site polish" }, cwd: EFI, ago: 40 },
-  { id: "demo-lead-ui", who: "deepseek", title: "★ UI LAB ord3", labels: { team: "efi", lane: "ui-lab", role: "lead", ord: "3" }, used: 45_000, cwd: EFI },
-  { id: "demo-lead-pl", who: "codex", title: "★ LEAD · Plugins", labels: { team: "plugins", lead: "plugins", role: "lead" }, used: 30_000, extra: { requiresAttention: true, attentionReason: "finished" }, cwd: "/path/to/paseo-agent-board" },
+  { id: "demo-bs-efi-1", who: "opus", title: "Brainstorm · Main game · OpenRouter pipeline critique", labels: { team: "efi", lane: "main-game", role: "brainstorm", topic: "OpenRouter pipeline critique" }, cwd: EFI, ago: 20 },
+  { id: "demo-bs-efi-2", who: "neon", title: "Brainstorm · Main game · site polish", labels: { team: "efi", lane: "main-game", role: "brainstorm", topic: "site polish" }, cwd: EFI, ago: 40 },
+  { id: "demo-lead-ui", who: "dsf", title: "★ UI LAB ord3", labels: { team: "efi", lane: "ui-lab", role: "lead", ord: "3" }, used: 45_000, cwd: EFI },
+  { id: "demo-lead-pl", who: "gpt", title: "★ LEAD · Plugins", labels: { team: "plugins", lead: "plugins", role: "lead" }, used: 30_000, extra: { requiresAttention: true, attentionReason: "finished" }, cwd: "/path/to/paseo-agent-board" },
   { id: "demo-lead-site", who: "sonnet", title: "★ LEAD · Site polish", labels: { team: "site", lead: "site-polish", role: "lead" }, used: 12_000, cwd: "/path/to/example-site" },
 ];
 
 // More VibeSquad teams (lanes) so the floor pager has 3+ teams: 5 teams at 2 per floor = 3 floors (the last half empty) for the lift < > to page.
 CAST.push(
   { id: "demo-lead-ui-bois", who: "sonnet", title: "★ UI BOIS ord9", labels: vs({ role: "lead", lane: "ui-bois", ord: "9" }), used: 52_000, ago: 2 },
-  { id: "demo-impl-ui-bois", who: "claude", title: "Implement - overlap guard", status: "running", labels: vs({ role: "worker", lane: "ui-bois", "vs.parent": "demo-lead-ui-bois" }), used: 31_000, ago: 3 },
-  { id: "demo-lead-art-dir", who: "gemini", title: "★ ART DIRECTION ord4", labels: vs({ role: "lead", lane: "art-direction", ord: "4" }), used: 70_000, ago: 8 },
-  { id: "demo-lead-runner", who: "codex", title: "★ RUNNER PILOT ord2", labels: vs({ role: "lead", lane: "runner-pilot", ord: "2" }), used: 20_000, ago: 12 },
-  { id: "demo-lead-wiki", who: "claude", title: "★ WIKI ord1", labels: vs({ role: "lead", lane: "wiki", ord: "1" }), used: 15_000, ago: 15 },
+  { id: "demo-impl-ui-bois", who: "opus", title: "Implement - overlap guard", status: "running", labels: vs({ role: "worker", lane: "ui-bois", "vs.parent": "demo-lead-ui-bois" }), used: 31_000, ago: 3 },
+  { id: "demo-lead-art-dir", who: "neon", title: "★ ART DIRECTION ord4", labels: vs({ role: "lead", lane: "art-direction", ord: "4" }), used: 70_000, ago: 8 },
+  { id: "demo-lead-runner", who: "gpt", title: "★ RUNNER PILOT ord2", labels: vs({ role: "lead", lane: "runner-pilot", ord: "2" }), used: 20_000, ago: 12 },
+  { id: "demo-lead-wiki", who: "opus", title: "★ WIKI ord1", labels: vs({ role: "lead", lane: "wiki", ord: "1" }), used: 15_000, ago: 15 },
 );
 
 // ?riff=1: a live RiffBot + Overlord on the VibeSquad hub lane (lane label "riffbot"), so the Sky page can open Riff's chat,
@@ -118,16 +120,16 @@ CAST.push(
 // Off by default: the plain demo's hub is idle ("Spin Up RiffBot").
 if (typeof location !== "undefined" && new URLSearchParams(location.search).has("riff")) {
   CAST.push(
-    { id: "demo-hub-riff", who: "claude", title: "RiffBot · VibeSquad hub", status: "running", labels: vs({ role: "brainstorm", lane: "riffbot" }), used: 40_000, ago: 1 },
-    { id: "demo-hub-overlord", who: "gemini", title: "★ OVERLORD · VibeSquad hub", status: "running", labels: vs({ role: "lead", lane: "riffbot" }), used: 60_000, ago: 1 },
-    { id: "demo-bugs", who: "gemini", title: "Bug Runner · triage", labels: vs({ role: "brainstorm", lane: "bug-chaser", "needs-you": "pick", "needs-you-reason": "Pick the batch to sweep" }), used: 12_000, ago: 2 },
+    { id: "demo-hub-riff", who: "opus", title: "RiffBot · VibeSquad hub", status: "running", labels: vs({ role: "brainstorm", lane: "riffbot" }), used: 40_000, ago: 1 },
+    { id: "demo-hub-overlord", who: "neon", title: "★ OVERLORD · VibeSquad hub", status: "running", labels: vs({ role: "lead", lane: "riffbot" }), used: 60_000, ago: 1 },
+    { id: "demo-bugs", who: "neon", title: "Bug Runner · triage", labels: vs({ role: "brainstorm", lane: "bug-chaser", "needs-you": "pick", "needs-you-reason": "Pick the batch to sweep" }), used: 12_000, ago: 2 },
   );
 }
 
 // ?shortrole=1: one Needs-you row with a short role name ("Overlord" 8 chars, "Lead 37": the sidebar row where a hover menu ellipsized the name), for the ui:overlap sidebar-needs-hover probe. Off by default.
 if (typeof location !== "undefined" && new URLSearchParams(location.search).has("shortrole")) {
-  CAST.push({ id: "demo-short-overlord", who: "gemini", title: "Overlord", status: "running", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B" }), used: 30_000, ago: 3 });
-  CAST.push({ id: "demo-short-lead37", who: "claude", title: "Lead 37", status: "running", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B" }), used: 30_000, ago: 4 }); // 50px of text: 1px short of the 49px it got at 1280 (live scout)
+  CAST.push({ id: "demo-short-overlord", who: "neon", title: "Overlord", status: "running", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B" }), used: 30_000, ago: 3 });
+  CAST.push({ id: "demo-short-lead37", who: "opus", title: "Lead 37", status: "running", labels: vs({ role: "worker", "needs-you": "pick", "needs-you-reason": "pick option A or B" }), used: 30_000, ago: 4 }); // 50px of text: 1px short of the 49px it got at 1280 (live scout)
 }
 
 // ?crowd=1: a populated floor for art review (every desk of the UI Bois team seated + one overflow blip, plus partly filled neighbours),
@@ -138,11 +140,11 @@ export const DEMO_CROWD_LANES: { lane: string; lead: string; workers: number; bu
   { lane: "runner-pilot", lead: "demo-lead-runner", workers: 3 },
   { lane: "wiki", lead: "demo-lead-wiki", workers: 4, buddy: true },
 ];
-const CROWD_KINDS: [Spec["who"], string][] = [["claude", "Implement"], ["gemini", "Review"], ["codex", "Mechanical"], ["sonnet", "Audit"], ["deepseek", "Implement"], ["opencode", "Review"]];
+const CROWD_KINDS: [Spec["who"], string][] = [["opus", "Implement"], ["neon", "Review"], ["gpt", "Mechanical"], ["sonnet", "Audit"], ["dsf", "Implement"], ["dsp", "Review"]];
 export function demoCrowd(): Spec[] {
   const out: Spec[] = [];
   for (const c of DEMO_CROWD_LANES) {
-    if (c.buddy) out.push({ id: `demo-crowd-${c.lane}-bs`, who: "claude", title: `Brainstorm · ${c.lane}`, status: "running", labels: vs({ role: "brainstorm", lane: c.lane }), ago: 2 });
+    if (c.buddy) out.push({ id: `demo-crowd-${c.lane}-bs`, who: "opus", title: `Brainstorm · ${c.lane}`, status: "running", labels: vs({ role: "brainstorm", lane: c.lane }), ago: 2 });
     for (let i = 0; i < c.workers; i++) {
       const [who, kind] = CROWD_KINDS[i % CROWD_KINDS.length];
       const needs: Record<string, string> = i % 5 === 3 ? { "needs-you": "pick", "needs-you-reason": "pick option A or B" } : {};
@@ -154,9 +156,9 @@ export function demoCrowd(): Spec[] {
 if (typeof location !== "undefined" && new URLSearchParams(location.search).has("crowd")) CAST.push(...demoCrowd());
 
 const ARCHIVED: Spec[] = [
-  { id: "demo-arc-1", who: "claude", title: "Implement - step 1 scaffold", status: "closed", labels: vs({ role: "worker" }), used: 90_000, ago: 3000, extra: { archivedAt: new Date(Date.now() - 2 * 86_400_000).toISOString() } },
-  { id: "demo-arc-2", who: "gemini", title: "Audit - DSF", status: "closed", labels: vs({ role: "worker" }), used: 120_000, ago: 4000, extra: { archivedAt: new Date(Date.now() - 5 * 3_600_000).toISOString() } },
-  { id: "demo-arc-3", who: "codex", title: "Mechanical - lint sweep", status: "closed", labels: { team: "efi", role: "worker" }, used: 15_000, ago: 5000, extra: { archivedAt: new Date(Date.now() - 9 * 86_400_000).toISOString() } },
+  { id: "demo-arc-1", who: "opus", title: "Implement - step 1 scaffold", status: "closed", labels: vs({ role: "worker" }), used: 90_000, ago: 3000, extra: { archivedAt: new Date(Date.now() - 2 * 86_400_000).toISOString() } },
+  { id: "demo-arc-2", who: "neon", title: "Audit - DSF", status: "closed", labels: vs({ role: "worker" }), used: 120_000, ago: 4000, extra: { archivedAt: new Date(Date.now() - 5 * 3_600_000).toISOString() } },
+  { id: "demo-arc-3", who: "gpt", title: "Mechanical - lint sweep", status: "closed", labels: { team: "efi", role: "worker" }, used: 15_000, ago: 5000, extra: { archivedAt: new Date(Date.now() - 9 * 86_400_000).toISOString() } },
 ];
 
 export function demoArchived(): Map<string, PaseoAgent> {
@@ -244,9 +246,9 @@ export function demoTimeline(agentId: string): { item: unknown; seqStart: number
 
 export function demoProviderUsage() {
   return [
-    { provider: "claude", account: "you@max", usedPct: 62, resetAt: new Date(Date.now() + 3 * 3_600_000).toISOString() },
-    { provider: "antigravity-cli", account: "ultra", usedPct: 91 },
-    { provider: "codex", account: "plus", usedPct: 28 },
+    { provider: PROVIDERS.claude.id, account: "you@max", usedPct: 62, resetAt: new Date(Date.now() + 3 * 3_600_000).toISOString() },
+    { provider: ANTIGRAVITY_PROVIDER_ID, account: "ultra", usedPct: 91 },
+    { provider: PROVIDERS.codex.id, account: "plus", usedPct: 28 },
   ];
 }
 
@@ -268,7 +270,10 @@ export function demoLog(): FeedEntry[] {
 // ---- cast sheet ---------------------------------------------------------------
 
 const TYPES = Object.keys(AGENT_TYPE_NAME) as AgentType[];
-const SHEET_PROVIDERS = ["claude", "codex", "antigravity-cli", "opencode", "cursor", "copilot", "codewhale", "pi", "aider"];
+const SHEET_PROVIDERS = [
+  ...PROVIDER_IDS,
+  ...[MODELS.cursor, MODELS.copilot, MODELS.codewhale, MODELS.pi, MODELS.aider].map(([provider]) => provider),
+];
 
 export function SpriteSheet() {
   return (
@@ -304,7 +309,7 @@ function Row({ t }: { t: AgentType }) {
       ))}
       <div className="sheet-vars">
         {[1, 2, 3, 4, 5].map((i) => (
-          <Avatar key={i} id={`var-${t}-${i}`} provider="claude" agentType={t} size={56} />
+          <Avatar key={i} id={`var-${t}-${i}`} provider={PROVIDERS.claude.id} agentType={t} size={56} />
         ))}
       </div>
     </>
@@ -314,10 +319,10 @@ function Row({ t }: { t: AgentType }) {
 // ---- ?five-leads=1: the project leads, one per provider at exact sidebar size ------------------------
 
 const FIVE_LEADS: { id: string; provider: string; lane: string }[] = [
-  { id: "demo-lead-efi", provider: "claude", lane: "Claude" },
-  { id: "demo-lead-pl", provider: "codex", lane: "Codex" },
-  { id: DEMO_LEAD_ID, provider: "antigravity-cli", lane: "Gemini" },
-  { id: "demo-lead-ui", provider: "opencode", lane: "OpenCode" },
+  { id: "demo-lead-efi", provider: PROVIDERS.claude.id, lane: MODEL_FAMILIES.claude.label },
+  { id: "demo-lead-pl", provider: PROVIDERS.codex.id, lane: PROVIDERS.codex.label },
+  { id: DEMO_LEAD_ID, provider: ANTIGRAVITY_PROVIDER_ID, lane: MODEL_FAMILIES.gemini.label },
+  { id: "demo-lead-ui", provider: PROVIDERS.opencode.id, lane: PROVIDERS.opencode.label },
   { id: "demo-lead-cursor", provider: "cursor", lane: "Cursor" },
   { id: "demo-lead-copilot", provider: "copilot", lane: "Copilot" },
   { id: "demo-lead-codewhale", provider: "codewhale", lane: "CodeWhale" },
