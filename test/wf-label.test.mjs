@@ -12,40 +12,24 @@ import { deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../server/wf-labe
 // ---- pure derivation --------------------------------------------------------
 
 test("deriveWfArm: every default pack profile maps to its arm", () => {
-  const want = {
-    "Lead - Codex": "codex",
-    "Brainstorm - Codex": "codex",
-    "Lead - OpenCode": "dsf",
-    "Brainstorm - OpenCode": "dsf",
-    "Lead - Claude": "opus",
-    "Lead - Sonnet": "sonnet",
-    "Lead - Gemini": "gemini",
-    "Brainstorm - Claude": "opus",
-    "Brainstorm - Sonnet": "sonnet",
-    "Brainstorm - Gemini": "gemini",
-    "Spec - Opus": "opus",
-    "Planner - Sonnet": "sonnet",
-    "Implement - Sonnet": "sonnet",
-    "Implement - Opus": "opus",
-    "Work Order - DSP": "dsp",
-    "Mechanical - DSF": "dsf",
-    "Audit - DSF": "dsf",
-    "Review - Sonnet": "sonnet",
-    "Review - Gemini": "gemini",
-    "Check - Haiku": "haiku",
-    "Pre-check - Flash": "flash",
-    "Scout - Flash": "flash",
-    "Art Director - Gemini": "gemini",
-    "Art Painter - Opus": "opus",
-    "Senior Reasoning - DSP": "dsp",
-    "UX Reviewer - Opus": "opus",
+  // Expected arms keyed by the profile's model/provider, never by a profile name: a role rename or provider
+  // re-pin does not need a test edit, while a new model still fails here until it gets an arm.
+  const ARM_BY_MODEL = {
+    "claude-opus-5-5": "opus",
+    "claude-sonnet-5-5": "sonnet",
+    "claude-haiku-5-5": "haiku",
+    "gemini-4-neon": "gemini",
+    "gemini-4-hydrogen-low": "flash",
+    "deepseek/deepseek-v4-pro": "dsp",
+    "deepseek/deepseek-flash": "dsf",
+    "opencode-go/deepseek-v4.1-flash": "dsf",
   };
+  const ARM_BY_PROVIDER = { codex: "codex" };
   for (const p of DEFAULT_PACK_PROFILES) {
-    if (!(p.name in want)) continue;
-    assert.equal(deriveWfArm({ provider: p.provider, model: p.model, profile: p }), want[p.name], p.name);
+    const want = p.model ? ARM_BY_MODEL[p.model] : ARM_BY_PROVIDER[p.provider];
+    assert.ok(want, `${p.name}: add ${p.model || p.provider} to the wf-arm map`);
+    assert.equal(deriveWfArm({ provider: p.provider, model: p.model, profile: p }), want, p.name);
   }
-  // Every profile in the pack is covered, so a new one fails here until it gets an arm.
-  assert.deepEqual(DEFAULT_PACK_PROFILES.map((p) => p.name).filter((n) => !(n in want)), []);
 });
 
 test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, failover)", () => {
@@ -111,7 +95,7 @@ test("resolveWfLabel: caller label > VS_WF env > derived; caller values are norm
 
 const PROFILES = [
   { name: "Implement - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Lead - Gemini", role: "worker", provider: "antigravity-cli", model: "gemini-3.8-flash", modeId: "accept-edits", thinkingOptionId: "medium", featureValues: { approvalPolicy: "skip" } },
+  { name: "Lead", role: "worker", provider: "antigravity-cli", model: "gemini-3.8-flash", modeId: "accept-edits", thinkingOptionId: "medium", featureValues: { approvalPolicy: "skip" } },
   { name: "Work Order - DSP", role: "worker", provider: "opencode", model: "deepseek/deepseek-v4-pro", modeId: "build", thinkingOptionId: "medium" },
 ];
 const CWD = "/projects/VibeSquad/.worktrees/wf-test";
@@ -184,7 +168,8 @@ test(
     try {
       const out = await h.spawn({ provider: "claude" }, { labels: LABELS() });
       assert.equal(out.config.provider, "antigravity-cli");
-      assert.equal(out.labels.wf, "flash");
+      // The counterpart route resolves the registry's Gemini coordinator, so its arm follows that model.
+      assert.equal(out.labels.wf, "gemini");
       // R0/R2: vs.model follows the model actually run (re-synced after failover) and is stamped on every routed spawn.
       const armed = await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS({ "vs.arm": "sonnet", "vs.model": "claude-sonnet-5-5" }) });
       assert.equal(armed.labels["vs.model"], armed.config.model);
