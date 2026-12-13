@@ -73,7 +73,15 @@ function proofEnv(fn) {
   };
 }
 
-const NOT_CLAUDE = (p) => p && p !== "claude" && p !== "agy-claude" && !/^claude/.test(p);
+// The runner alone cannot prove Claude is off. Antigravity also serves Claude models.
+function assertNonClaude({ provider, model }, role) {
+  const detail = `${role} -> ${provider}/${model}`;
+  assert.ok(provider && provider !== "agy-claude" && !/^claude/.test(provider), detail);
+  const family = reviewFamilyOf(provider, model);
+  assert.ok(family, detail);
+  assert.notEqual(family, "claude", detail);
+  return family;
+}
 
 test("B7 setup: claude is off, the echo provider is registered", proofEnv((e) => {
   assert.equal(isProviderDisabled("claude"), true);
@@ -108,7 +116,7 @@ test("B7 Lead handoff and Buddy restart follow the role chain, not Claude", proo
   const res = await coordinator.triggerSelfHandoff(oldLead);
   assert.equal(res?.ok, true, JSON.stringify(res));
   const lead = payloads[0];
-  assert.ok(NOT_CLAUDE(lead.config.provider), `lead on ${lead.config.provider}`);
+  assertNonClaude(lead.config, "lead");
   assert.equal(lead.labels.role, "lead");
   assert.ok(lead.initialPrompt.includes("docs/brainstorm/site-polish.md") && lead.initialPrompt.includes("handoff"), "successor packet carries the brief + handoff read");
 
@@ -126,7 +134,7 @@ test("B7 Lead handoff and Buddy restart follow the role chain, not Claude", proo
     e.dir,
   );
   assert.equal(created.length, 1);
-  assert.ok(NOT_CLAUDE(created[0].config.provider), `buddy on ${created[0].config.provider}`);
+  assertNonClaude(created[0].config, "buddy");
   assert.ok(created[0].initialPrompt || created[0].prompt, "buddy packet built");
 }));
 
@@ -134,7 +142,8 @@ test("B7 Implement, Pre-check and Review are picked from the chain without Claud
   const pick = (role, extra = {}) => roleSpawnConfig(role, { profilesPath: e.profilesPath, usageList: [], ...extra })?.spawnCfg;
   for (const role of ["Implement", "Pre-check", "Review"]) {
     const cfg = pick(role);
-    assert.ok(cfg && NOT_CLAUDE(cfg.provider), `${role} -> ${cfg?.provider}`);
+    assert.ok(cfg, role);
+    assertNonClaude(cfg, role);
   }
   // A spawn pinned to the custom provider routes there and runs a real turn over stdio (provider=<id> override path).
   const prof = roleSpawnProfile("Implement", { override: { provider: "echo-acp", model: "echo-1" } });
@@ -196,11 +205,9 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
       }
       assert.ok(r?.profile, `${cell}: neither a reviewer nor a wait (dead end)`);
       const rev = r.profile;
-      assert.ok(NOT_CLAUDE(rev.provider), `${cell}: reviewer ${rev.provider} is Claude`);
-      const revFamily = reviewFamilyOf(rev.provider, rev.model);
+      const revFamily = assertNonClaude(rev, cell);
       assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
       assert.notEqual(revFamily, family, `${cell}: reviewer family must differ from the writer`);
-      assert.ok(revFamily, `${cell}: reviewer family resolves`);
       matrix.push(`${cell} -> ${rev.provider}/${revFamily}`);
     }
   }
