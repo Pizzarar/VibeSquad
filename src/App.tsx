@@ -49,6 +49,7 @@ import { filterAwakeViews } from "./boringFolders";
 import { agentDisplayName } from "./identity";
 import { AgentPanes } from "./AgentPanes";
 import { hubOpenAgent } from "./ctxMenuLogic";
+import { ConferenceRoom } from "./ConferenceRoom";
 import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContextMenu, openOverlay, parseUrlState, serializeUrlState, type DateBucket } from "./CommandPalette";
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
@@ -1700,6 +1701,36 @@ export function App() {
   const activeAgentId = useSyncExternalStore(subscribePanes, () => getPanes().leftActiveId);
   // B1: bump a navigation generation on popstate; BoringAde re-derives its mode + selection from the URL when it changes.
   const [navGen, setNavGen] = useState(0);
+  const [conferenceTarget, setConferenceTarget] = useState(() => {
+    const url = parseUrlState(location.search);
+    return url.view === "conference" ? { squad: url.team } : null;
+  });
+  const openConference = useCallback(() => {
+    if (parseUrlState(location.search).view === "conference") return;
+    if (getStorybookTarget()) closeStorybook("replace");
+    setConferenceTarget({ squad: activeTeamId });
+  }, [activeTeamId]);
+  const selectConferenceSquad = (squad: string) => setConferenceTarget({ squad });
+  // Conference owns its URL while open. Entering from the hub pushes; switching squads replaces.
+  useEffect(() => {
+    if (!conferenceTarget) return;
+    const { squad } = conferenceTarget;
+    const url = parseUrlState(location.search);
+    if (url.view === "conference" && url.team === squad) return;
+    const search = serializeUrlState({ team: squad, agent: null, view: "conference" }, location.search);
+    const next = `${location.pathname}${search}${location.hash}`;
+    if (url.view === "conference") history.replaceState(history.state, "", next);
+    else history.pushState({ conferenceFromHub: true }, "", next);
+  }, [conferenceTarget]);
+  const closeConference = () => {
+    if (history.state?.conferenceFromHub) {
+      history.back();
+      return;
+    }
+    const search = serializeUrlState({ team: conferenceTarget?.squad ?? activeTeamId, agent: null }, location.search);
+    history.replaceState(history.state, "", `${location.pathname}${search}${location.hash}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
   const popGen = useRef(0); // U2: the latest pop, synchronously (navGen is its render-time copy); the URL sync waits for BoringApp to land it
   useEffect(() => {
     if (popActive.current && !popDisarm.current) armPop(); // U2: the load's landing (see popActive), unless input already ended it
@@ -1708,6 +1739,8 @@ export function App() {
       deskLandingPending.current = false; // D4 r3: a pop is a new landing; the load's Desk hold must not swallow its canonicalization
       popGen.current += 1;
       const u = parseUrlState(location.search);
+      setConferenceTarget(u.view === "conference" ? { squad: u.team } : null);
+      if (u.view === "conference") return;
       if (u.team) setTeamId(u.team);
       const act = popAction(location.search);
       if (act === "agent" && u.agent) openAgent(u.agent);
@@ -1916,6 +1949,7 @@ export function App() {
     // navigation. Any real navigation closes Storybook first (sbNav above, or the palette/sidebar handler), so the live target is null here.
     // Esc / Close (history.back()) likewise: until its pop lands the URL is still the Storybook entry (storybookBackInFlight).
     if (getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight()) return;
+    if (parseUrlState(location.search).view === "conference") return;
     // U2 (idea-983): a pop BoringApp has not landed yet. Its render still shows the screen before the pop, so writing now would put that
     // screen's URL into the popped entry; and if a second Back lands before the heal, the heal goes into the wrong entry. Write once it
     // has landed (boringLanded below re-runs this). Two pops before one render coalesce: BoringApp lands the latest URL, then this writes.
@@ -1939,6 +1973,7 @@ export function App() {
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
     if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight()) return;
+    if (parseUrlState(location.search).view === "conference") return;
     const landed = getBoringLandedGen();
     if (landed !== undefined && landed < popGen.current) return;
     const hold2 = deskLandingGate({ pending: deskLandingPending.current, decisionView: boringDecisionView, popActive: popActive.current, boring: true });
@@ -2011,6 +2046,7 @@ export function App() {
   const paletteActions = useMemo(
     () => ({
       newAgent: openNewAgent,
+      conference: openConference,
       settings: (target?: string) => {
         if (target) requestSettingsTarget(target);
         openSettings();
@@ -2018,7 +2054,7 @@ export function App() {
       toggleFocus,
       needsYou: openTopNeedsYou,
     }),
-    [openNewAgent, openSettings],
+    [openNewAgent, openSettings, openConference],
   );
   const onPaletteAgent = useCallback((m: Member) => onAgent(m.team.id, m.agent.id), [onAgent]);
   const paneSuccessor = useCallback((id: string, profileName?: string) => setSuccessor({ id, profileName }), []);
@@ -2050,7 +2086,7 @@ export function App() {
     <AgentPanes
       onSuccessor={paneSuccessor}
       excludeIds={skyOwned}
-      header={pinFocusView && pinFocus ? <PinFocusHeader view={pinFocusView} focus={pinFocus} spinUpError={pinFocus.spinUpError} onStart={onSpinUpPin} onSelectSquad={onTeam} belowBar={drawerOpen ? undefined : <HubBar view={pinFocusView} onOpen={onQuickStart} />} /> : undefined}
+      header={pinFocusView && pinFocus ? <PinFocusHeader view={pinFocusView} focus={pinFocus} spinUpError={pinFocus.spinUpError} onStart={onSpinUpPin} onSelectSquad={onTeam} belowBar={drawerOpen ? undefined : <HubBar view={pinFocusView} onOpen={onQuickStart} onConference={openConference} />} /> : undefined}
     />
   ) : null;
 
@@ -2125,6 +2161,10 @@ export function App() {
     return <TesterCockpit views={sidebarViews} view={view} onSquad={onTeam} runnerConn={runnerConn} />;
   }
 
+  if (conferenceTarget) {
+    return <><ConferenceRoom squad={conferenceTarget.squad ?? activeTeamId} squads={views.map(v => v.team)} onSquad={selectConferenceSquad} onExit={closeConference} />{overlays}</>;
+  }
+
   // E1: on a phone nothing else mounts. No desktop panels, no sidebar, no escape hatch (E3 passes bugSlot, E4b pairSlot).
   if (phoneShell) {
     return (
@@ -2141,6 +2181,7 @@ export function App() {
         onSpinUpOverlord={onSpinUpOverlord}
         overlordBusy={overlordBusy}
         onSettings={openSettings}
+        onConference={openConference}
         bugSlot={view ? <PhoneBugPill view={view} /> : undefined}
         pairSlot={<PhonePairSheet />}
       />
@@ -2281,6 +2322,7 @@ export function App() {
         onNewSquad={openNewSquad}
         onSettings={openSettings}
         onSuccessor={paneSuccessor}
+        onConference={openConference}
         banners={topBanners}
         navGen={navGen}
       >
@@ -2352,7 +2394,7 @@ export function App() {
             squadName={view?.team.name ?? ""}
             onSelectSquad={onTeam}
           />
-          {screen === "teams" && !(pinLayout && pinsHome && squadsHome) && <HubBar view={view} onOpen={onQuickStart} />}
+          {screen === "teams" && !(pinLayout && pinsHome && squadsHome) && <HubBar view={view} onOpen={onQuickStart} onConference={openConference} />}
           {dateGrouped ? (
             <div className="team-body date-group-list" data-testid="roster-date-group-list">
               {dateGrouped.length === 0 && <div className="muted">No agents active {dateGroup === "older" ? "before yesterday" : dateGroup} in any squad.</div>}

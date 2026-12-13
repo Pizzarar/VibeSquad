@@ -441,6 +441,7 @@ type Props = {
   onSuccessor: (agentId: string, profileName?: string) => void;
   /** App's banners, modals and overlays, so they stay mounted in Boring Mode. */
   children?: ReactNode;
+  onConference?: () => void;
   /** Top-level health/update banners, rendered above the topbar. */
   banners?: ReactNode;
   /** App's URL routing generation: bumps on popstate so BoringAde re-derives mode + selection from the URL (B1). */
@@ -448,7 +449,7 @@ type Props = {
 };
 
 
-export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -1316,6 +1317,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
           <span className="boring-decision-nav-label">Decisions</span>
           <span className="boring-decision-nav-count" data-testid="boring-decisions-nav-count">{`· ${decisionCount}`}</span>
         </button>
+        {onConference && <button type="button" className="boring-decision-nav" onClick={onConference}>Conference</button>}
         <BoringInbox views={awakeViews} onOpen={openNeedsYou} now={now} />
         <div className="boring-section-head" data-testid="boring-projects-head">
           <span className="boring-section-label">Projects</span>

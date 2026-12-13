@@ -109,7 +109,15 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
+import {
+  DEFAULT_REVIEW_FAMILY,
+  HOSTED_POOLS,
+  MODEL_FAMILIES as registryModelFamilies,
+  PROVIDERS as registryProviders,
+  ROUTE_POOLS,
+  crossLineProviderOf,
+  poolOfRun,
+} from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -130,6 +138,17 @@ import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
 import { probeModelLists } from "../providers-catalog.mjs";
 import { codexListedModels } from "../codex-models.mjs";
+
+const MODEL_FAMILIES: Readonly<Partial<Record<string, {
+  match: RegExp;
+  legacyCrossReview?: boolean;
+}>>> = registryModelFamilies;
+const PROVIDERS: Readonly<Partial<Record<string, {
+  id: string;
+  featureValues?: Record<string, string>;
+  legacyApprovalPolicies?: readonly string[];
+}>>> = registryProviders;
+
 /** idea-419: stands in for forwarded text when the host-path redactor throws (never forward raw). */
 const REDACTION_WITHHELD = "(message withheld: host-path redaction failed; see the server log; run 'vs log --since-me')";
 
@@ -2790,6 +2809,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!reviewWriter) return null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
           for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
+            if (f === undefined) continue;
             const d = crossData(f);
             out[f] = { models: d.writerModels, records: d.records, modelsKnown: d.writerModelsKnown };
           }
