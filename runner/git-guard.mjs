@@ -23,14 +23,14 @@
 // at once (no node start: git is called constantly); otherwise runner/git-guard-check.mjs judges the real argv + cwd +
 // GIT_DIR/GIT_WORK_TREE with gitArgvViolation (this file: same classifier, same main-checkout test) and the shim execs the
 // real git only on exit 0. Any other outcome (refusal, node missing, a crash) refuses the write: it fails closed.
-// Main checkouts under the OS temp dir are exempt there only: unlike the hook, the PATH gate also sees git run by scripts and
+// Main checkouts under fixed scratch roots are exempt there only: unlike the hook, the PATH gate also sees git run by scripts and
 // test suites (`git init` + commit in a mkdtemp repo), and a shared project checkout never lives in a temp dir.
 // Aliases (round 1 of the Tier A review): the shim's fast path runs only for a subcommand on GIT_SAFE_BUILTINS (git never
 // lets an alias shadow a builtin), so `git -c alias.x=reset x --hard`, --config-env and config-file aliases all reach the
 // check, and classifyGit (hook and shim alike) resolves a non-builtin subcommand with `git <globals> config --get
 // alias.<sub>` and judges the expansion; a `!shell` alias, or one that cannot be resolved, is refused in a main checkout.
-// What the PATH gate does NOT cover (an accident guard, not a sandbox): an absolute git path (/usr/bin/git), a PATH or
-// TMPDIR the agent rewrites, libgit2/JGit tools that never exec git, git writes outside the classifier (apply, rm, mv,
+// What the PATH gate does NOT cover (an accident guard, not a sandbox): an absolute git path (/usr/bin/git), a PATH
+// the agent rewrites, libgit2/JGit tools that never exec git, git writes outside the classifier (apply, rm, mv,
 // update-ref, branch -f, read-tree -u, checkout-index, external git-<x> commands), and win32 (no shim yet: the Claude hook
 // still covers Claude workers there). git's own children (hooks, `pull` -> merge, an external git-<x>) get git's exec-path
 // first on PATH, so they bypass the shim; only the outer command is judged.
@@ -803,7 +803,8 @@ export function isGitShimDir(dir) {
 }
 
 export function isSourceShimDir(dir) {
-  return path.basename(dir) === 'source-shim' && exists(path.join(dir, 'source-write'));
+  if (!dir || path.basename(path.resolve(dir)) !== 'source-shim') return false;
+  return exists(path.join(dir, 'source-write'));
 }
 
 /**
@@ -833,9 +834,13 @@ export function applyGitShim(env, { worker = false, platform = process.platform,
   return env;
 }
 
-const within = (p, root) => { const r = path.relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r)); };
+function within(p, root, { strict = false } = {}) {
+  const r = path.relative(root, p);
+  if (!r) return !strict;
+  return r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r);
+}
 
-/** Temp dirs whose main checkouts are scratch repos (tests, scripts), not a shared checkout: os.tmpdir() for `env`, plus its realpath. */
+/** R19 mkdir policy uses the configured temp directory. Never use this list for Git exemptions. */
 export function scratchRootsOf(env = process.env) {
   const t = env?.TMPDIR || env?.TMP || env?.TEMP || os.tmpdir();
   const resolved = resolveHost(t);
@@ -844,28 +849,44 @@ export function scratchRootsOf(env = process.env) {
   return [...roots].filter((r) => path.dirname(r) !== r); // never `/`: TMPDIR=/ must not exempt every repo
 }
 
-// Only the Git PATH gates see test subprocesses. Keep the hook and R19 mkdir
-// rules independent. Compare physical checkout roots, never a link into main.
-export function isScratchRepo(root, env = process.env, scratchRoots) {
-  let repo;
-  try { repo = realpathSync(root); } catch { return false; }
-  if (scratchRoots) return scratchRoots.some(r => within(repo, r));
+// Both Git PATH gates see test subprocesses. The caller controls HOME and
+// even os.tmpdir(), so only trust the account home and fixed system paths.
+function gitScratchRoots(home) {
+  const roots = [
+    path.join(home, '.cache', 'vs-test-tmp'),
+    path.join(home, '.cache', 'vibesquad-tmp'),
+    path.join(home, '.vibesquad', 'scratch'),
+  ];
+  if (process.platform === 'win32') {
+    // Use the NT SystemRoot link, independent of the caller's SystemRoot variable.
+    roots.push(path.join(home, 'AppData', 'Local', 'Temp'), String.raw`\\?\GLOBALROOT\SystemRoot\Temp`);
+  } else {
+    roots.push('/tmp', '/var/tmp', '/private/tmp', '/var/folders', '/private/var/folders');
+  }
+  return roots;
+}
 
-  const home = env.HOME || env.USERPROFILE || os.homedir();
-  const candidates = new Set([env.TMPDIR, env.TMP, env.TEMP,
-    env.VS_TEST_TMPDIR, path.join(home, '.cache', 'vs-test-tmp'), path.join(home, '.cache', 'vibesquad-tmp')]);
-  if (!env.TMPDIR && !env.TMP && !env.TEMP) candidates.add(os.tmpdir());
-  if (within(repo, path.join(home, 'projects'))) return false;
-  for (const raw of candidates) {
-    if (!raw) continue;
-    const dir = msysToWin(raw);
-    if (!path.isAbsolute(dir) || dir.split(path.sep).includes('..')) continue;
-    const base = path.resolve(dir);
-    if (path.dirname(base) === base || repo === base || !within(repo, base)) continue;
-    // A cache root redirected into a checkout must not bless its destination.
-    try {
-      if (realpathSync(base) === base && !within(home, base)) return true;
-    } catch { /* no verified temp root */ }
+export function isScratchRepo(root, _env, scratchRoots) {
+  let repo, home;
+  try { repo = realpathSync.native(root); } catch { return false; }
+  try { home = os.userInfo().homedir; } catch { home = os.homedir(); }
+  try { home = realpathSync.native(home); } catch { return false; }
+  const projects = path.join(home, 'projects');
+  if (within(repo, projects)) return false;
+  try {
+    if (within(repo, realpathSync.native(projects))) return false;
+  } catch (err) {
+    if (err.code !== 'ENOENT') return false;
+  }
+
+  // Explicit roots are an in-process classifier test fixture only.
+  if (scratchRoots) return scratchRoots.some(r => within(repo, r));
+  for (const candidate of gitScratchRoots(home)) {
+    let base;
+    try { base = realpathSync.native(candidate); } catch { continue; }
+    // A redirected root must never exempt the whole drive or home directory.
+    if (path.dirname(base) === base || within(home, base)) continue;
+    if (within(repo, base, { strict: true })) return true;
   }
   return false;
 }

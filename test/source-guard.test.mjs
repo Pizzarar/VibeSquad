@@ -4,18 +4,19 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { fixtureNode } from './helpers/git-shim-home.mjs';
+import os, { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PROVIDERS, customProviders, registerCustomProvider, clearCustomProviders } from '../server/provider-registry.mjs';
 import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
-import { gitArgvViolation } from '../runner/git-guard.mjs';
+import { gitArgvViolation, isScratchRepo } from '../runner/git-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { agyHookDecision } from '../runner/agy-hook.mjs';
 import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
 
-const root = mkdtempSync(join(tmpdir(), 'vs-source-'));
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'vs-source-')));
 const main = join(root, 'main repo');
 const linked = join(root, 'worktree');
 const posix = process.platform !== 'win32';
@@ -26,7 +27,6 @@ for (const dir of [main, linked]) {
 mkdirSync(join(main, '.git'));
 writeFileSync(join(linked, '.git'), 'gitdir: ../main repo/.git/worktrees/unit\n');
 if (posix) symlinkSync(join(main, 'src'), join(main, 'docs', 'alias'));
-// Model a shared checkout outside the child shim's test temp roots.
 const temp = join(root, 'tmp');
 mkdirSync(temp);
 const base = { ...process.env, HOME: root, TMPDIR: temp, TMP: temp, TEMP: temp, SHELL: '/bin/bash' };
@@ -107,31 +107,54 @@ test('B1 PATH handles expanded argv, fails closed and drops the shim across role
   assert.equal(touch('server/new', agentEnv('next', { role: 'worker' }, env)).status, 0);
 });
 
-test('Git PATH gates exempt only physical test repos, including both cache roots', { skip: !posix }, () => {
-  const custom = join(root, 'custom');
-  const env = { ...base, VS_TEST_TMPDIR: custom };
-  const check = (cwd, allowed, overrides = {}) => {
-    const opts = { cwd: root, env: { ...env, ...overrides } };
+test('B1 and R17 ignore caller-selected home and temp roots', { skip: !posix }, t => {
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  assert.equal(isScratchRepo('/tmp'), false);
+  const fake = join(root, 'fake');
+  const repo = join(fake, '.cache', 'vs-test-tmp', 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  assert.equal(isScratchRepo(repo, { HOME: fake }), false);
+  assert.equal(isScratchRepo(repo, { USERPROFILE: fake }), false);
+  const args = ['reset', '--hard'];
+  for (const parent of [join(root, 'projects'), join(root, 'work')]) {
+    const cwd = join(parent, 'VibeSquad');
+    mkdirSync(join(cwd, '.git'), { recursive: true });
+    for (const extra of [{ HOME: '/tmp/fake', TMPDIR: parent }, { VS_TEST_TMPDIR: parent }, { TMP: parent }, { TEMP: parent }]) {
+      const opts = { cwd, env: { ...base, ...extra } };
+      assert.match(sourceArgvRefusal('git', args, opts), /R17/);
+      assert.equal(gitArgvViolation(args, opts)?.root, cwd);
+    }
+  }
+});
+
+test('Git PATH gates resolve linked cache roots, projects and checkout paths', { skip: !posix }, t => {
+  const home = join(root, 'account');
+  mkdirSync(home);
+  t.mock.method(os, 'userInfo', () => ({ homedir: home }));
+  symlinkSync(temp, join(home, '.cache'));
+  const check = (cwd, allowed) => {
+    const opts = { cwd: root, env: base };
     const args = ['-C', cwd, 'reset', '--hard'];
     assert.equal(sourceArgvRefusal('git', args, opts) === null, allowed, cwd);
     assert.equal(gitArgvViolation(args, opts) === null, allowed, cwd);
   };
-  for (const dir of [temp, custom, join(root, '.cache/vs-test-tmp'), join(root, '.cache/vibesquad-tmp')]) {
+  for (const dir of [join(temp, 'vs-test-tmp'), join(temp, 'vibesquad-tmp'), join(home, '.vibesquad/scratch')]) {
     const repo = join(dir, 'throwaway');
     mkdirSync(join(repo, '.git'), { recursive: true });
+    assert.equal(isScratchRepo(dir), false);
     check(repo, true);
-    assert.match(sourceCommandRefusal('git reset --hard', { cwd: repo, env }), /R17/);
+    assert.match(sourceCommandRefusal('git reset --hard', { cwd: repo, env: base }), /R17/);
     const link = join(repo, 'outside');
     symlinkSync(join(main, 'src'), link);
     check(link, false);
     check(link + '/..', false);
     for (const file of [link + '/new', link + '/../src/new']) {
-      assert.match(sourceArgvRefusal('touch', [file], { cwd: root, env }), /R17/);
+      assert.match(sourceArgvRefusal('touch', [file], { cwd: root, env: base }), /R17/);
     }
   }
-  check(main, false, { TMPDIR: '/', VS_TEST_TMPDIR: main });
-  check(main, false, { VS_TEST_TMPDIR: custom + '/..' });
-  check(custom + '/../main repo', false);
+  symlinkSync(join(temp, 'vs-test-tmp'), join(home, 'projects'));
+  check(join(temp, 'vs-test-tmp', 'throwaway'), false);
+  check(join(home, 'projects', 'throwaway'), false);
 });
 
 test('B1 file-backed git apply preserves docs-only changes and checks both sides of a rename', () => {
@@ -270,6 +293,7 @@ test('H4 Git work tree set by a command wrapper', () => {
 
 test('H4 git shim checks inline aliases', { skip: !posix }, () => {
   const env = agentEnv('fixture', { role: 'lead' }, base);
+  env.VS_SOURCE_NODE = fixtureNode(root);
   const result = spawnSync('git', ['-c', 'alias.w=checkout -f', 'w'], { cwd: main, env, encoding: 'utf8' });
   assert.match(result.stderr, /R17/);
 });

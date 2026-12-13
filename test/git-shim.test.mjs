@@ -3,6 +3,7 @@
 // runner/git-guard-check.mjs (gitArgvViolation, the same classifier as the Claude PreToolUse hook) and execs the real git
 // otherwise. Real temp repos: a main checkout (.git directory) with a linked worktree, driven through the real shim.
 import "./helpers/clean-env.mjs";
+import { fixtureNode } from './helpers/git-shim-home.mjs';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -10,11 +11,11 @@ import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync,
 import os from 'node:os';
 import path from 'node:path';
 import { agentEnv } from '../runner/runner.mjs';
-import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, isSourceShimDir, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
+import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, isSourceShimDir, SOURCE_SHIM_DIR, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
 
 const posix = process.platform !== 'win32';
 const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'vs-git-shim-')));
-// The shim exempts main checkouts under the temp dir (test suites' scratch repos), so the fixture runs with TMPDIR elsewhere.
+const accountNode = posix ? fixtureNode(root) : process.execPath;
 const altTmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'vs-git-shim-tmp-')));
 after(() => { rmSync(root, { recursive: true, force: true }); rmSync(altTmp, { recursive: true, force: true }); });
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -41,7 +42,9 @@ const baseNoShim = base.PATH.split(':').filter(d => d && !isGitShimDir(d) && !is
 const workerEnv = agentEnv('rn-shim-test', { team: 'sq', lane: 'bug', role: 'worker' }, base);
 const leadEnv = agentEnv('rn-shim-lead', { team: 'sq', lane: 'bug', role: 'lead' }, base);
 /** `git <args>` resolved through env.PATH, as a worker's shell would (spawn looks the command up on options.env.PATH). */
-const run = (cwd, args, env = workerEnv, extra = {}) => spawnSync('git', args, { cwd, env: { ...env, ...extra }, encoding: 'utf8' });
+const run = (cwd, args, env = workerEnv, extra = {}) => spawnSync('git', args, { cwd, env: {
+  ...env, [GIT_SHIM_NODE_ENV]: accountNode, VS_SOURCE_NODE: accountNode, ...extra,
+}, encoding: 'utf8' });
 const head = (dir) => git(dir, 'rev-parse', 'HEAD');
 const refused = (r, where = MAIN) => {
   assert.equal(r.status, 128, `expected refusal, got ${r.status}: ${r.stderr}`);
@@ -164,11 +167,31 @@ test('a lead PATH inherited over a worker shim reaches real git without looping'
 
 test('scratch repos under the temp dir (tests, scripts) are not gated', { skip: !posix }, () => {
   const before = head(MAIN);
-  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'scratch'], workerEnv, { HOME: altTmp, TMPDIR: root }));
+  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'scratch'], workerEnv, { [GIT_SHIM_NODE_ENV]: process.execPath, HOME: altTmp, TMPDIR: altTmp }));
   assert.notEqual(head(MAIN), before);
   git(MAIN, 'reset', '-q', '--soft', before);
   assert.deepEqual(scratchRootsOf({ TMPDIR: '/' }), [], 'TMPDIR=/ never exempts every repo');
   assert.ok(scratchRootsOf({ TMPDIR: root }).includes(root));
+});
+
+test('R17 ignores spoofed home and temp variables in the classifier and worker shim', { skip: !posix }, t => {
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  for (const name of ['projects', 'work']) {
+    const parent = path.join(root, name);
+    const cwd = path.join(parent, 'VibeSquad');
+    mkdirSync(path.join(cwd, '.git'), { recursive: true });
+    for (const extra of [{ HOME: '/tmp/fake', TMPDIR: parent }, { VS_TEST_TMPDIR: parent }, { TMP: parent }, { TEMP: parent }]) {
+      const args = ['reset', '--hard'];
+      assert.equal(gitArgvViolation(args, { cwd, env: { ...base, ...extra } })?.root, cwd);
+      refused(run(cwd, args, workerEnv, extra), cwd);
+    }
+  }
+});
+
+test('source shim recognition handles missing and relative entries', () => {
+  assert.equal(isSourceShimDir(undefined), false);
+  assert.equal(isSourceShimDir(''), false);
+  assert.equal(isSourceShimDir(path.relative(process.cwd(), SOURCE_SHIM_DIR) + '/.'), true);
 });
 
 test('gitArgvViolation: the shim decision on argv (no shell parsing), same classifier as the hook', () => {
