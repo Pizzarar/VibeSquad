@@ -55,6 +55,7 @@ const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs"
 const dec = await import("../server/decisions.mjs");
 
 let pw, exe, server, baseUrl, browser, unavailable;
+let tornDown = false;
 const SHOTS_DIR = shotsDir("desk-g3");
 const UX_OUT_DIR = process.env.UX_REVIEW_G3_DIR ? path.resolve(REPO_ROOT, process.env.UX_REVIEW_G3_DIR) : null;
 const MIME = {
@@ -244,11 +245,12 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 });
-  launching.then((b) => { browser ??= b; }, () => {});
+  launching.then((b) => { browser ??= b; if (tornDown) void closeBrowser(b, { force: true }); }, () => {});
   browser = await withStepTimeout("chromium.launch", () => launching, 47_000);
 });
 
 after(async () => {
+  tornDown = true;
   dec.setDecisionAssistantForTest();
   cleanupShotsDir(SHOTS_DIR);
   // Bounded teardown: a pending Playwright await must never keep Chromium/server (and the suite slot) alive.
@@ -256,17 +258,34 @@ after(async () => {
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
 });
 
-async function openDesk({ theme, width, height, dpr = 1 }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
-  await context.addInitScript(`try {
+const STEP_MS = 30_000;
+// Bounded browser steps: abort-aware (t.signal) so a hung Playwright await never outlives its test.
+const bstep = (label, work, t, ms = STEP_MS) => withStepTimeout(label, work, ms, { signal: t?.signal });
+const closeContext = (context) => withStepTimeout("context.close", () => context.close(), 5000).catch(() => {});
+async function newDeskContext(t, opts) {
+  const context = await bstep("openDesk: browser.newContext", () => browser.newContext(opts), t);
+  context.setDefaultTimeout?.(STEP_MS);
+  context.setDefaultNavigationTimeout?.(STEP_MS);
+  return context;
+}
+async function newDeskPage(t, context) {
+  const page = await bstep("openDesk: context.newPage", () => context.newPage(), t);
+  page.setDefaultTimeout?.(STEP_MS);
+  page.setDefaultNavigationTimeout?.(STEP_MS);
+  return page;
+}
+
+async function openDesk({ theme, width, height, dpr = 1 }, t) {
+  const context = await newDeskContext(t, { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try {
     localStorage.setItem("vs.vibePicked", "1");
     const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}");
     localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.theme": "${theme}" }));
-  } catch {}`);
-  const page = await context.newPage();
+  } catch {}`), t);
+  const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
-  await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }), t);
   await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
   await page.waitForSelector(`[data-testid="boring-decision-card-${fixtureIds.capHead}"]`, { timeout: 10000 });
   await page.waitForTimeout(400);
@@ -279,10 +298,10 @@ for (const cfg of [
   { name: "dark-3200", theme: "dark", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
   { name: "light-3200", theme: "light", width: 3200, height: 1800, dpr: 1.2, fullDrive: true },
 ]) {
-  test(`G3 Playwright (${cfg.name}): "asked by 3 lanes" chip, note box, and "Send N answers + note"`, async (t) => {
+  test(`G3 Playwright (${cfg.name}): "asked by 3 lanes" chip, note box, and "Send N answers + note"`, { timeout: 240_000 }, async (t) => {
     if (unavailable) { t.skip(unavailable); return; }
     resetFixture();
-    const { context, page, errs } = await openDesk(cfg);
+    const { context, page, errs } = await openDesk(cfg, t);
     try {
       // 1. "asked by 3 lanes" chip on the cross-lane G1 grouped card, with lane list in title=; absent on 1-lane cards.
       const chip = page.locator(`[data-testid="boring-decision-asked-by-${fixtureIds.capHead}"]`);
@@ -367,16 +386,16 @@ for (const cfg of [
 
       assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   });
 }
 
-test("G3 Playwright: a failed recipient bundle keeps all of its items staged and preserves the note for retry", async (t) => {
+test("G3 Playwright: a failed recipient bundle keeps all of its items staged and preserves the note for retry", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetFixture();
   failRecipients = new Set(["rn-quests-ld"]);
-  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 });
+  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 }, t);
   try {
     await page.locator(`[data-testid="boring-decision-lean-${fixtureIds.q1}"]`).click();
     await page.locator(`[data-testid="boring-decision-lean-${fixtureIds.q2}"]`).click();
@@ -396,6 +415,6 @@ test("G3 Playwright: a failed recipient bundle keeps all of its items staged and
     assert.equal(await sendBtn.textContent(), "Send 2 answers + note");
     assert.deepEqual(errs, []);
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
