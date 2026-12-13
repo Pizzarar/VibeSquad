@@ -1709,8 +1709,8 @@ test(
 );
 
 test(
-  "unit-digest-running: spawnDigest skips a running/queued worker (retries on next idle) and turn_started archives an in-flight digest via fast path",
-  withEnv(async ({ briefRoot }) => {
+  "unit-digest-running: spawnDigest skips a running/queued worker (digests inline on next idle, 0 digest agents) and turn_started fast-paths or aborts an in-flight digest",
+  withEnv(async ({ vsHome, briefRoot }) => {
     const w: any = {
       id: "w-run",
       title: "Bug12 · click audit",
@@ -1721,9 +1721,11 @@ test(
       labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "click audit" },
     };
     const agents = new Map<string, any>([["w-run", w]]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-run", [{ item: { type: "assistant_message", text: "PASS: click audit clean" } }]],
+    ]);
     const createdDigests: any[] = [];
-    const finishResolvers: (() => void)[] = [];
-    const h = harness(agents, { briefRoot });
+    const h = harness(agents, { briefRoot, timelineByAgent });
     let listCalls = 0;
     const origList = (h.paseo.agents as any).list.bind(h.paseo.agents);
     (h.paseo.agents as any).list = async (...args: any[]) => {
@@ -1731,60 +1733,97 @@ test(
       return origList(...args);
     };
     (h.paseo.agents as any).create = async (payload: any) => {
-      const id = `dig-${createdDigests.length + 1}`;
-      const d = { id, ...payload, status: "initializing", queued: { ahead: 1 }, archivedAt: null };
-      createdDigests.push(d);
-      agents.set(id, d);
+      createdDigests.push(payload);
+      throw new Error("spawnDigest must not call paseo.agents.create");
+    };
+    let refetchGate: (() => Promise<void>) | null = null;
+    const origRef = h.paseo.agents.ref.bind(h.paseo.agents);
+    (h.paseo.agents as any).ref = (id: string) => {
+      const r = origRef(id);
+      if (id !== "w-run" || !refetchGate) return r;
+      const gate = refetchGate;
       return {
-        id,
-        agent: d,
-        waitForFinish: () => new Promise<void>((r) => finishResolvers.push(r)),
+        ...r,
+        timeline: {
+          async refetch() {
+            await gate();
+            return r.timeline.refetch();
+          },
+        },
       };
     };
+    const doneTexts = () =>
+      readLogEntries(vsHome)
+        .filter((e) => e.type === "done" && (e.refs ?? []).includes("w-run"))
+        .map((e) => e.text);
     try {
-      // 0. turn_started when no digest is tracked takes the fast path without calling paseo.agents.list
+      // 0. turn_started when no digest is tracked/in-flight takes the fast path without calling paseo.agents.list
       const listBefore = listCalls;
       await h.onTurnStarted(w);
       await wait(20);
-      assert.equal(listCalls, listBefore, "turn_started without a tracked digest does not call paseo.agents.list");
+      assert.equal(listCalls, listBefore, "turn_started without an in-flight digest does not call paseo.agents.list");
 
       // 1. turn_ended while worker is still running -> skipped, digested not marked
       await h.onTurnEnded(w);
-      assert.equal(createdDigests.length, 0, "no digest created while worker is running");
+      assert.equal(createdDigests.length, 0, "zero digest agents created while worker is running");
+      assert.deepEqual(doneTexts(), [], "no inline [done] while worker is running");
 
       // 2. turn_ended while worker is queued/initializing -> skipped
       w.status = "initializing";
       w.queued = { ahead: 2 };
       await h.onTurnEnded(w);
-      assert.equal(createdDigests.length, 0, "no digest created while worker is queued");
+      assert.equal(createdDigests.length, 0, "zero digest agents created while worker is queued");
+      assert.deepEqual(doneTexts(), [], "no inline [done] while worker is queued");
 
-      // 3. worker finishes its turn (status idle) -> digest spawns with same turnId (not blocked by earlier skip)
+      // 3. worker finishes its turn (status idle) -> inline digest logs with same turnId (not blocked by earlier skip)
       delete w.queued;
       w.status = "idle";
       await h.onTurnEnded(w);
-      assert.equal(createdDigests.length, 1, "digest created once worker is idle");
-      assert.ok(
-        String(createdDigests[0].prompt).includes("If the worker is currently running or queued"),
-        "digest prompt instructs to log nothing if worker is running or queued",
-      );
+      assert.equal(createdDigests.length, 0, "zero digest agents created when worker becomes idle");
+      assert.deepEqual(doneTexts(), ["PASS: click audit clean"], "inline [done] logged once worker is idle");
 
-      // 4. (M2) Even in the same epoch after dig-1 finishes, if a busy turn_ended is skipped, the next real idle still digests
-      finishResolvers.shift()?.();
-      await wait(20);
+      // 4. (M2) Even in the same epoch after inline digest finishes, if a busy turn_ended is skipped, the next real idle still digests
+      await wait(10);
       w.status = "running";
       await h.onTurnEnded(w);
-      assert.equal(createdDigests.length, 1, "busy turn_ended skipped");
+      assert.equal(doneTexts().length, 1, "busy turn_ended skipped");
+      timelineByAgent.set("w-run", [{ item: { type: "assistant_message", text: "PASS: second idle pass" } }]);
       w.status = "idle";
       await h.onTurnEnded(w);
-      assert.equal(createdDigests.length, 2, "next real idle after busy guard skip spawns a new digest");
+      assert.equal(createdDigests.length, 0, "zero digest agents created on second idle");
+      assert.deepEqual(
+        doneTexts(),
+        ["PASS: click audit clean", "PASS: second idle pass"],
+        "next real idle after busy guard skip logs a new inline [done]",
+      );
 
-      // 5. worker starts a new turn while dig-2 is still queued/running -> dig-2 is archived directly without listing
-      const listBeforeCancel = listCalls;
+      // 5. worker starts a new turn while an inline digest is mid-flight (and a pre-existing orphaned digest is open) ->
+      //    epoch advances so the mid-flight inline digest writes no stale [done], and cancelStaleDigests archives the open orphan
+      await wait(10);
+      agents.set("dig-legacy", {
+        id: "dig-legacy",
+        status: "queued",
+        queued: { ahead: 1 },
+        archivedAt: null,
+        labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", digestFor: "w-run" },
+      });
+      timelineByAgent.set("w-run", [{ item: { type: "assistant_message", text: "PASS: stale mid-flight turn" } }]);
+      let releaseRefetch!: () => void;
+      refetchGate = () => new Promise<void>((r) => (releaseRefetch = r));
+      const inflight = h.onTurnEnded(w, { kind: "completed" }, "t-mid");
+      await wait(15);
       w.status = "running";
       await h.onTurnStarted(w);
       await wait(20);
-      assert.ok(h.archivedIds.includes("dig-2") || createdDigests[1].archivedAt, "stale in-flight digest archived on worker turn_started");
-      assert.equal(listCalls, listBeforeCancel, "tracked digest archived directly without calling paseo.agents.list");
+      releaseRefetch();
+      await inflight;
+      assert.ok(h.archivedIds.includes("dig-legacy"), "open orphaned digest archived on worker turn_started");
+      assert.deepEqual(
+        doneTexts(),
+        ["PASS: click audit clean", "PASS: second idle pass"],
+        "mid-flight inline digest aborted when turnEpoch advanced on turn_started",
+      );
+      assert.equal(createdDigests.length, 0, "zero digest agents created across entire lifecycle");
     } finally {
       h.stop?.();
     }
@@ -1792,8 +1831,8 @@ test(
 );
 
 test(
-  "idea-150: spawnDigest skips a replayed turn already delivered (survives a restart) but still digests a new turn on the same worker",
-  withEnv(async ({ briefRoot }) => {
+  "idea-150: spawnDigest skips a replayed turn already delivered (survives a restart) but still digests a new turn inline on the same worker",
+  withEnv(async ({ vsHome, briefRoot }) => {
     const mk = () => ({
       id: "w-replay",
       title: "Bug1 · replay",
@@ -1803,47 +1842,42 @@ test(
       model: "gemini-4-neon",
       labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "replay" },
     });
-    const run = async (turnId: string) => {
+    const doneCount = () => readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("w-replay")).length;
+    const run = async (turnId: string, reply = "PASS: ok") => {
+      const before = doneCount();
       const w: any = mk();
       const agents = new Map<string, any>([["w-replay", w]]);
-      const created: any[] = [];
-      const h = harness(agents, { briefRoot });
-      (h.paseo.agents as any).create = async (payload: any) => {
-        const id = `dig-${created.length + 1}`;
-        created.push({ id, ...payload });
-        return {
-          id,
-          agent: { id },
-          waitForFinish: async () => {
-            // the digest agent logs its verdict (done entry referencing the worker) before it finishes
-            const dir = join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad");
-            mkdirSync(dir, { recursive: true });
-            writeFileSync(join(dir, "log.jsonl"), JSON.stringify({ ts: new Date().toISOString(), agent: id, lane: "bug-chaser", type: "done", text: "PASS: ok", refs: ["w-replay"] }) + "\n", { flag: "a" });
-            return { status: "idle" };
-          },
-        };
+      const timelineByAgent = new Map<string, any[]>([["w-replay", [{ item: { type: "assistant_message", text: reply } }]]]);
+      let created = 0;
+      const h = harness(agents, { briefRoot, timelineByAgent });
+      (h.paseo.agents as any).create = async () => {
+        created++;
+        throw new Error("spawnDigest must not spawn a digest agent");
       };
       try {
         await h.onTurnEnded(w, { kind: "completed" }, turnId);
-        await wait(50); // the digest finished: the turn is now recorded as delivered
+        await wait(10);
       } finally {
         h.stop?.();
       }
-      return created.length;
+      assert.equal(created, 0, "zero digest agents created");
+      return doneCount() - before;
     };
-    assert.equal(await run("t-A"), 1, "first delivery digests");
-    assert.equal(await run("t-A"), 0, "replay of the same turn after a restart is skipped");
-    assert.equal(await run("t-B"), 1, "a new turn on the same worker is still delivered");
+    assert.equal(await run("t-A", "PASS: turn A"), 1, "first delivery digests inline");
+    assert.equal(await run("t-A", "PASS: turn A"), 0, "replay of the same turn after a restart is skipped");
+    assert.equal(await run("t-B", "PASS: turn B"), 1, "a new turn on the same worker is still delivered");
   }),
 );
 
-/** idea-218: capping the digest failover providers leaves a failed digest no alternate, so these keep testing the single-digest path. */
-const NO_DIGEST_ALTERNATE = ["claude", "opencode"];
-
 test(
-  "idea-150: a digest that rejects with no verdict logged is not recorded, so a replay after a restart re-digests it",
-  withEnv(async ({ briefRoot }) => {
-    const run = async (turnId: string) => {
+  "idea-150: an inline digest that logs nothing (empty/non-final timeline) is not recorded, so a replay after a restart digests it",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const doneTexts = () =>
+      readLogEntries(vsHome)
+        .filter((e) => e.type === "done" && (e.refs ?? []).includes("w-lost"))
+        .map((e) => e.text);
+    const run = async (turnId: string, entries: any[]) => {
+      const before = doneTexts().length;
       const w: any = {
         id: "w-lost",
         title: "Bug1 · lost",
@@ -1854,28 +1888,45 @@ test(
         labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "lost" },
       };
       const agents = new Map<string, any>([["w-lost", w]]);
+      const timelineByAgent = new Map<string, any[]>([["w-lost", entries]]);
       let created = 0;
-      const h = harness(agents, { briefRoot, cappedProviders: NO_DIGEST_ALTERNATE });
+      const h = harness(agents, { briefRoot, timelineByAgent });
       (h.paseo.agents as any).create = async () => {
-        const id = `dig-${++created}`;
-        return { id, agent: { id }, waitForFinish: async () => Promise.reject(new Error("digest died")) };
+        created++;
+        throw new Error("spawnDigest must not spawn a digest agent");
       };
       try {
         await h.onTurnEnded(w, { kind: "completed" }, turnId);
-        await wait(50);
+        await wait(10);
       } finally {
         h.stop?.();
       }
-      return created;
+      assert.equal(created, 0, "zero digest agents created");
+      return doneTexts().length - before;
     };
-    assert.equal(await run("t-L"), 1, "first delivery spawns a digest that dies without a verdict");
-    assert.equal(await run("t-L"), 1, "the replay after a restart re-digests the lost turn");
+    assert.equal(await run("t-L", []), 0, "empty timeline logs nothing and does not persist turnId");
+    assert.equal(
+      await run("t-L", [{ item: { type: "assistant_message", text: "still running tests..." } }]),
+      0,
+      "mid-turn status line logs nothing and does not persist turnId",
+    );
+    assert.equal(
+      await run("t-L", [{ item: { type: "assistant_message", text: "PASS: recovered reply" } }]),
+      1,
+      "the replay after a restart digests the previously unlogged turn",
+    );
+    assert.equal(
+      await run("t-L", [{ item: { type: "assistant_message", text: "PASS: recovered reply" } }]),
+      0,
+      "subsequent replay after a logged inline digest is skipped",
+    );
+    assert.deepEqual(doneTexts(), ["PASS: recovered reply"]);
   }),
 );
 
 test(
-  "idea-189: a digest still queued past one wait window (waitForFinish timeout) keeps being awaited, not logged UNVERIFIED (digest failed)",
-  withEnv(async ({ briefRoot }) => {
+  "idea-189 (SPAWN_LEAKS #5): inline digest logs [done] deterministically with zero digest spawns and no UNVERIFIED even when all providers are capped",
+  withEnv(async ({ vsHome, briefRoot }) => {
     const w: any = {
       id: "w-queued",
       title: "Bug1 · queued",
@@ -1886,36 +1937,34 @@ test(
       labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "queued" },
     };
     const agents = new Map<string, any>([["w-queued", w]]);
-    const h = harness(agents, { briefRoot });
-    let calls = 0;
-    (h.paseo.agents as any).create = async () => ({
-      id: "dig-q",
-      agent: { id: "dig-q" },
-      waitForFinish: async () => {
-        if (++calls === 1) return { status: "timeout" }; // still queued behind the provider family
-        const dir = join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad");
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, "log.jsonl"), JSON.stringify({ ts: new Date().toISOString(), agent: "dig-q", lane: "bug-chaser", type: "done", text: "PASS: ok", refs: ["w-queued"] }) + "\n", { flag: "a" });
-        return { status: "idle" };
-      },
+    const timelineByAgent = new Map<string, any[]>([["w-queued", [{ item: { type: "assistant_message", text: "PASS: ok" } }]]]);
+    const h = harness(agents, {
+      briefRoot,
+      timelineByAgent,
+      cappedProviders: ["antigravity-cli", "agy-claude", "claude", "opencode"],
     });
+    let creates = 0;
+    (h.paseo.agents as any).create = async () => {
+      creates++;
+      throw new Error("spawnDigest must not spawn a digest agent");
+    };
     try {
       await h.onTurnEnded(w, { kind: "completed" }, "t-Q");
-      await wait(50);
     } finally {
       h.stop?.();
     }
-    assert.equal(calls, 2, "a timeout re-waits instead of failing");
-    const logFile = join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad", "log.jsonl");
-    const lines = readFileSync(logFile, "utf8");
-    assert.ok(!lines.includes("digest failed"), "no UNVERIFIED (digest failed) entry for a merely queued digest");
+    assert.equal(creates, 0, "zero digest agents spawned");
+    const entries = readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("w-queued"));
+    assert.deepEqual(entries.map((e) => e.text), ["PASS: ok"]);
+    assert.ok(!entries.some((e) => e.text.includes("UNVERIFIED") || e.text.includes("digest failed")));
   }),
 );
 
 test(
-  "idea-189 review: the stale sweep skips a digest this process is still awaiting (round 2 of the re-wait); after the final round gives up the digest is archived once",
-  withEnv(async ({ briefRoot }) => {
-    const w: any = {
+  "idea-189 review / idea-62: stale-digest sweep archives pre-existing orphaned digests once, skips fresh ones, and writes no duplicate UNVERIFIED when inline [done] already landed",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const wOrphan: any = {
       id: "w-live",
       title: "Bug1 · live",
       cwd: CWD,
@@ -1924,100 +1973,158 @@ test(
       model: "gemini-4-neon",
       labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "live" },
     };
-    const agents = new Map<string, any>([["w-live", w]]);
-    const timelineByAgent = new Map<string, any[]>([["w-live", [{ item: { type: "assistant_message", text: "PASS: done" } }]]]);
-    const h = harness(agents, { briefRoot, timelineByAgent, cappedProviders: NO_DIGEST_ALTERNATE });
-    let calls = 0;
-    let sweptMidWait: string[] | null = null;
-    (h.paseo.agents as any).create = async (payload: any) => {
-      // an old (>15 min) queued digest, as the runner lists it
-      agents.set("dig-L", { id: "dig-L", ...payload, status: "queued", queued: { ahead: 3 }, archivedAt: null, createdAt: new Date(Date.now() - 20 * 60_000).toISOString() });
-      return {
-        id: "dig-L",
-        agent: { id: "dig-L" },
-        waitForFinish: async () => {
-          if (++calls === 2) sweptMidWait = await h.sweepStaleDigests(Date.now()); // sweep fires during round 2
-          return { status: "timeout" }; // never starts: all 3 rounds time out
-        },
-      };
+    const wDone: any = {
+      id: "w-done-inline",
+      title: "Bug1 · inline done",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "inline" },
     };
-    try {
-      await h.onTurnEnded(w, { kind: "completed" }, "t-L");
-      await wait(100);
-    } finally {
-      h.stop?.();
-    }
-    assert.equal(calls, 3, "three wait rounds");
-    assert.deepEqual(sweptMidWait, [], "the sweep skipped the digest with a live waiter");
-    assert.deepEqual(h.archivedIds, ["dig-L"], "archived once, by the waiter giving up");
-    const logFile = join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad", "log.jsonl");
-    const lines = readFileSync(logFile, "utf8").split(/\r?\n/).filter((l) => l.includes("UNVERIFIED"));
-    assert.equal(lines.length, 1, "one fallback entry, from the waiter, not 'digest orphaned' from the sweep");
-    assert.ok(lines[0].includes("digest"), "fallback entry present");
-    assert.ok(!lines[0].includes("orphaned"));
-  }),
-);
-
-test(
-  "idea-207a: a digest that errors with no retry pending gets exactly one UNVERIFIED fallback and is archived exactly once",
-  withEnv(async ({ briefRoot }) => {
-    const w: any = { id: "w-eof", title: "Bug1 · eof", cwd: CWD, status: "idle", provider: "antigravity-cli", model: "gemini-4-neon", labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "eof" } };
-    const agents = new Map<string, any>([["w-eof", w]]);
-    const timelineByAgent = new Map<string, any[]>([["w-eof", [{ item: { type: "assistant_message", text: "PASS: done" } }]]]);
-    // No idea-218 alternate (every other digest provider capped): the UNVERIFIED path is unchanged.
-    const h = harness(agents, { briefRoot, timelineByAgent, cappedProviders: NO_DIGEST_ALTERNATE });
-    (h.paseo.agents as any).create = async () => ({ id: "dig-eof", agent: { id: "dig-eof" }, waitForFinish: async () => ({ status: "error" }) });
-    try {
-      await h.onTurnEnded(w, { kind: "completed" }, "t-E");
-      await wait(100);
-    } finally {
-      h.stop?.();
-    }
-    assert.deepEqual(h.archivedIds, ["dig-eof"], "archived once, by the waiter after its retry loop (no autoArchive, idea-207 H1)");
-    const lines = readFileSync(join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad", "log.jsonl"), "utf8").split(String.fromCharCode(10)).filter((l) => l.includes("UNVERIFIED"));
-    assert.equal(lines.length, 1);
-  }),
-);
-
-test(
-  "idea-218: a digest whose wait rejects (errored) is respawned once on the failover alternate; its verdict is the one entry, both archived once",
-  withEnv(async ({ briefRoot }) => {
-    const w: any = { id: "w-alt", title: "Bug1 · alt", cwd: CWD, status: "idle", provider: "claude", model: "claude-opus-5-5", labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "alt" } };
-    const agents = new Map<string, any>([["w-alt", w]]);
-    const timelineByAgent = new Map<string, any[]>([["w-alt", [{ item: { type: "assistant_message", text: "PASS: done" } }]]]);
+    const bornIso = new Date(now - 20 * 60_000).toISOString();
+    const freshIso = new Date(now - 2 * 60_000).toISOString();
+    const agents = new Map<string, any>([
+      ["w-live", wOrphan],
+      ["w-done-inline", wDone],
+      ["dig-L", { id: "dig-L", status: "queued", queued: { ahead: 3 }, archivedAt: null, createdAt: bornIso, labels: { digestFor: "w-live" } }],
+      ["dig-D", { id: "dig-D", status: "queued", queued: { ahead: 1 }, archivedAt: null, createdAt: bornIso, labels: { digestFor: "w-done-inline" } }],
+      ["dig-F", { id: "dig-F", status: "queued", queued: { ahead: 1 }, archivedAt: null, createdAt: freshIso, labels: { digestFor: "w-live" } }],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-live", [{ item: { type: "assistant_message", text: "PASS: orphan worker final" } }]],
+      ["w-done-inline", [{ item: { type: "assistant_message", text: "PASS: inline already logged" } }]],
+    ]);
     const h = harness(agents, { briefRoot, timelineByAgent });
-    const payloads: any[] = [];
-    (h.paseo.agents as any).create = async (payload: any) => {
-      payloads.push(payload);
-      const id = `dig-a${payloads.length}`;
-      agents.set(id, { id, ...payload, status: "idle", archivedAt: null });
-      const first = payloads.length === 1;
-      return {
-        id,
-        agent: { id },
-        waitForFinish: async () => {
-          if (first) throw new Error("digest died");
-          appendVerdict(id, "w-alt", "PASS: alternate verdict");
-          return { status: "idle" };
-        },
-      };
-    };
     try {
-      await h.onTurnEnded(w, { kind: "completed" }, "t-A");
-      await wait(300);
+      // w-done-inline completes and logs its deterministic inline [done] before the periodic stale sweep runs
+      await h.onTurnEnded(wDone, { kind: "completed" }, "t-D");
+      const swept = await h.sweepStaleDigests(now);
+      assert.deepEqual(swept.sort(), ["dig-D", "dig-L"], "both >15m orphaned digests swept, fresh <15m digest kept");
+      assert.deepEqual(h.archivedIds.sort(), ["dig-D", "dig-L"], "each stale orphan archived once");
+      // A second sweep sees them archived and does nothing
+      assert.deepEqual(await h.sweepStaleDigests(now), [], "already-archived orphans not re-archived");
     } finally {
       h.stop?.();
     }
-    assert.equal(payloads.length, 2, "respawned exactly once");
-    assert.equal(payloads[0].labels.profile, "pre-check");
-    assert.equal(payloads[1].labels.profile, "pre-check");
-    assert.match(payloads[1].config.provider, /^claude\//);
-    assert.equal(payloads[1].labels.digestFor, "w-alt");
-    assert.equal(payloads[1].labels.digestTurn, "t-A", "the alternate carries the turn label (a restart adopts it, idea-123)");
-    assert.deepEqual(h.archivedIds, ["dig-a1", "dig-a2"], "each archived exactly once");
-    const lines = logLines();
-    assert.equal(lines.filter((l) => l.includes("UNVERIFIED")).length, 0);
-    assert.equal(lines.filter((l) => l.includes("alternate verdict")).length, 1);
+    const entries = readLogEntries(vsHome).filter((e) => e.type === "done");
+    const forOrphan = entries.filter((e) => (e.refs ?? []).includes("w-live"));
+    const forInline = entries.filter((e) => (e.refs ?? []).includes("w-done-inline"));
+    assert.equal(forOrphan.length, 1, "orphaned worker without prior [done] gets one UNVERIFIED (digest orphaned) fallback");
+    assert.match(forOrphan[0].text, /^UNVERIFIED \(digest orphaned\): PASS: orphan worker final$/);
+    assert.deepEqual(
+      forInline.map((e) => e.text),
+      ["PASS: inline already logged"],
+      "worker with inline [done] already logged gets no duplicate UNVERIFIED entry from stale sweep",
+    );
+  }),
+);
+
+test(
+  "idea-207a (SPAWN_LEAKS #5): completed worker turns log deterministic PASS/FAIL inline without spawning or archiving digest agents",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const wPass: any = {
+      id: "w-eof",
+      title: "Bug1 · pass",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "eof" },
+    };
+    const wFail: any = {
+      id: "w-err",
+      title: "Bug1 · fail",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "err" },
+    };
+    const agents = new Map<string, any>([
+      ["w-eof", wPass],
+      ["w-err", wFail],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-eof", [{ item: { type: "assistant_message", text: "PASS: done" } }]],
+      ["w-err", [{ item: { type: "assistant_message", text: "BLOCKED: 2 tests failed in compile" } }]],
+    ]);
+    const h = harness(agents, { briefRoot, timelineByAgent });
+    let creates = 0;
+    (h.paseo.agents as any).create = async () => {
+      creates++;
+      throw new Error("spawnDigest must not spawn a digest agent");
+    };
+    try {
+      await h.onTurnEnded(wPass, { kind: "completed" }, "t-E1");
+      await h.onTurnEnded(wFail, { kind: "completed" }, "t-E2");
+    } finally {
+      h.stop?.();
+    }
+    assert.equal(creates, 0, "zero digest agents spawned");
+    assert.deepEqual(h.archivedIds, [], "no digest agents to archive");
+    const entries = readLogEntries(vsHome).filter((e) => e.type === "done");
+    assert.deepEqual(
+      entries.map((e) => ({ agent: e.agent, text: e.text, refs: e.refs })),
+      [
+        { agent: "w-eof", text: "PASS: done", refs: ["w-eof"] },
+        { agent: "w-err", text: "FAIL: BLOCKED: 2 tests failed in compile", refs: ["w-err"] },
+      ],
+    );
+    assert.ok(!entries.some((e) => e.text.includes("UNVERIFIED")));
+  }),
+);
+
+test(
+  "idea-218 (SPAWN_LEAKS #5): reviewer workers log attested verdicts with R2 reviewer= stamp or NO-VERDICT inline (0 digest spawns, 0 UNVERIFIED)",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const revOk: any = {
+      id: "w-rev-ok",
+      title: "Review",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "review", profile: "Review", "vs.model": "gemini-4-neon" },
+    };
+    const revNoV: any = {
+      id: "w-rev-nov",
+      title: "Review - Gemini",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "review", profile: "Review - Gemini" },
+    };
+    const agents = new Map<string, any>([
+      ["w-rev-ok", revOk],
+      ["w-rev-nov", revNoV],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-rev-ok", [{ item: { type: "assistant_message", text: "PASS 0/0/1 abc1234\nClean diff." } }]],
+      ["w-rev-nov", [{ item: { type: "assistant_message", text: "PASS looks fine overall" } }]],
+    ]);
+    const h = harness(agents, { briefRoot, timelineByAgent });
+    let creates = 0;
+    (h.paseo.agents as any).create = async () => {
+      creates++;
+      throw new Error("spawnDigest must not spawn a digest agent");
+    };
+    try {
+      await h.onTurnEnded(revOk, { kind: "completed" }, "t-R1");
+      await h.onTurnEnded(revNoV, { kind: "completed" }, "t-R2");
+    } finally {
+      h.stop?.();
+    }
+    assert.equal(creates, 0, "zero digest agents spawned");
+    assert.deepEqual(h.archivedIds, []);
+    const entries = readLogEntries(vsHome).filter((e) => e.type === "done");
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].text, "PASS 0/0/1 abc1234 reviewer=Review · gemini-4-neon — Clean diff.");
+    assert.deepEqual(entries[0].verdict, { reviewer: "w-rev-ok", profile: "Review", line: "PASS 0/0/1 abc1234" });
+    assert.equal(entries[1].text, "NO-VERDICT: PASS looks fine overall");
+    assert.equal(entries[1].verdict, undefined);
+    assert.ok(!entries.some((e) => e.text.includes("UNVERIFIED")));
   }),
 );
 
@@ -2056,40 +2163,55 @@ caller text` },
 );
 
 test(
-  "idea-495 (idea-218 L1): a digest that stays queued and times out every round is respawned once on the alternate (the status:timeout path of failedOutcome)",
-  withEnv(async ({ briefRoot }) => {
-    const w: any = { id: "w-alt-to", title: "Bug1 · alt to", cwd: CWD, status: "idle", provider: "claude", model: "claude-opus-5-5", labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "altto" } };
-    const agents = new Map<string, any>([["w-alt-to", w]]);
-    const timelineByAgent = new Map<string, any[]>([["w-alt-to", [{ item: { type: "assistant_message", text: "PASS: done" } }]]]);
+  "idea-495 (SPAWN_LEAKS #5): inline digest skips Art Director duet turns, digest-labelled agents, and auto-archived workers while digesting Art Painter",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const mk = (id: string, title: string, labels: Record<string, string>, extra: Record<string, any> = {}) => ({
+      id,
+      title,
+      cwd: CWD,
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", ...labels },
+      ...extra,
+    });
+    const dir = mk("w-art-dir", "Art Director · icons", { profile: "Art Director", job: "icons" });
+    const painter = mk("w-art-pnt", "Art Painter · icons", { profile: "Art Painter", job: "icons" });
+    const digSelf = mk("w-dig-self", "pre-check digest", { profile: "pre-check", digestFor: "w-art-pnt" });
+    const archived = mk("w-archived", "Bug1 · old", { "vs.auto-archived": "1", job: "old" });
+    const agents = new Map<string, any>([
+      [dir.id, dir],
+      [painter.id, painter],
+      [digSelf.id, digSelf],
+      [archived.id, archived],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      [dir.id, [{ item: { type: "assistant_message", text: "PASS: critique sent to painter" } }]],
+      [painter.id, [{ item: { type: "assistant_message", text: "PASS: icons exported" } }]],
+      [digSelf.id, [{ item: { type: "assistant_message", text: "PASS: merged digest" } }]],
+      [archived.id, [{ item: { type: "assistant_message", text: "PASS: old report" } }]],
+    ]);
     const h = harness(agents, { briefRoot, timelineByAgent });
-    const payloads: any[] = [];
-    (h.paseo.agents as any).create = async (payload: any) => {
-      payloads.push(payload);
-      const id = `dig-t${payloads.length}`;
-      const first = payloads.length === 1;
-      agents.set(id, { id, ...payload, status: first ? "queued" : "idle", ...(first ? { queued: { ahead: 3 } } : {}), archivedAt: null });
-      return {
-        id,
-        agent: { id },
-        waitForFinish: async () => {
-          if (first) return { status: "timeout" }; // never starts
-          appendVerdict(id, "w-alt-to", "PASS: alternate verdict");
-          return { status: "idle" };
-        },
-      };
+    let creates = 0;
+    (h.paseo.agents as any).create = async () => {
+      creates++;
+      throw new Error("spawnDigest must not spawn a digest agent");
     };
     try {
-      await h.onTurnEnded(w, { kind: "completed" }, "t-T");
-      await wait(300);
+      await h.onTurnEnded(dir, { kind: "completed" }, "t-1");
+      await h.onTurnEnded(digSelf, { kind: "completed" }, "t-1");
+      await h.onTurnEnded(archived, { kind: "completed" }, "t-1");
+      await h.onTurnEnded(painter, { kind: "completed" }, "t-1");
     } finally {
       h.stop?.();
     }
-    assert.equal(payloads.length, 2, "respawned exactly once");
-    assert.equal(payloads[1].labels.profile, "pre-check");
-    assert.deepEqual(h.archivedIds, ["dig-t1", "dig-t2"], "each archived exactly once");
-    const lines = logLines();
-    assert.equal(lines.filter((l) => l.includes("UNVERIFIED")).length, 0);
-    assert.equal(lines.filter((l) => l.includes("alternate verdict")).length, 1);
+    assert.equal(creates, 0, "zero digest agents spawned");
+    const entries = readLogEntries(vsHome).filter((e) => e.type === "done");
+    assert.deepEqual(
+      entries.map((e) => ({ agent: e.agent, text: e.text })),
+      [{ agent: "w-art-pnt", text: "PASS: icons exported" }],
+      "only Art Painter logs [done]; Art Director, digest-self, and auto-archived workers are skipped",
+    );
   }),
 );
 
@@ -2116,73 +2238,151 @@ test(
 const NL = String.fromCharCode(10);
 const teamLog = () => join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad", "log.jsonl");
 const logLines = () => (existsSync(teamLog()) ? readFileSync(teamLog(), "utf8").split(NL).filter(Boolean) : []);
-const appendVerdict = (digest: string, worker: string, text: string) => {
+const appendVerdict = (digest: string, worker: string, text: string, ts = new Date().toISOString()) => {
   mkdirSync(join(process.env.VIBESQUAD_HOME!, "teams", "vibesquad"), { recursive: true });
-  writeFileSync(teamLog(), JSON.stringify({ ts: new Date().toISOString(), agent: digest, lane: "bug-chaser", type: "done", text, refs: [worker] }) + NL, { flag: "a" });
+  writeFileSync(teamLog(), JSON.stringify({ ts, agent: digest, lane: "bug-chaser", type: "done", text, refs: [worker] }) + NL, { flag: "a" });
 };
 
 test(
-  "idea-207 M1: a digest EOF with an A4 transient retry pending waits for the retry; the real verdict lands, no UNVERIFIED",
+  "idea-207 M1 (SPAWN_LEAKS #5): a worker transient EOF schedules A4 retry without premature [done]/UNVERIFIED, then logs one inline [done] on completion",
   withEnv(async ({ briefRoot }) => {
-    const w: any = { id: "w-retry", title: "Bug1 · retry", cwd: CWD, status: "idle", provider: "antigravity-cli", model: "gemini-4-neon", labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "retry" } };
+    const w: any = {
+      id: "w-retry",
+      title: "Bug1 · retry",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "retry" },
+    };
     const agents = new Map<string, any>([["w-retry", w]]);
-    const timelineByAgent = new Map<string, any[]>([["w-retry", [{ item: { type: "assistant_message", text: "PASS: done" } }]]]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-retry", [{ item: { type: "error", message: "unexpected EOF" } }]],
+    ]);
     const h = harness(agents, { briefRoot, timelineByAgent });
-    let calls = 0;
-    (h.paseo.agents as any).create = async (payload: any) => {
-      agents.set("dig-r", { id: "dig-r", ...payload, status: "error", archivedAt: null });
-      return {
-        id: "dig-r",
-        agent: { id: "dig-r" },
-        waitForFinish: async () => {
-          if (++calls === 1) {
-            // turn 1 dies on an antigravity EOF; the hook's A4 retry is scheduled by the digest's failed turn_ended
-            await h.onTurnEnded(agents.get("dig-r"), { kind: "failed", error: { message: "unexpected EOF" } }, "dt1");
-            return { status: "error" };
-          }
-          appendVerdict("dig-r", "w-retry", "PASS: real verdict after retry");
-          return { status: "idle" };
-        },
-      };
+    let creates = 0;
+    (h.paseo.agents as any).create = async () => {
+      creates++;
+      throw new Error("spawnDigest must not spawn a digest agent");
     };
     try {
-      await h.onTurnEnded(w, { kind: "completed" }, "t-R");
-      await wait(300);
+      await h.onTurnEnded(w, { kind: "failed", error: { message: "unexpected EOF" } }, "t-R1");
+      await wait(40);
+      assert.ok(
+        h.sent.some((m: any) => m.to === "w-retry" && /transient network error/.test(m.text)),
+        "A4 transient retry sent to the worker",
+      );
+      assert.deepEqual(logLines(), [], "no [done] or UNVERIFIED logged on failed transient turn");
+
+      await h.onTurnStarted(w);
+      timelineByAgent.set("w-retry", [{ item: { type: "assistant_message", text: "PASS: real verdict after retry" } }]);
+      await h.onTurnEnded(w, { kind: "completed" }, "t-R2");
     } finally {
       h.stop?.();
     }
-    assert.equal(calls, 2, "waited again after the retry was sent");
-    assert.ok(h.sent.some((m: any) => m.to === "dig-r" && /transient network error/.test(m.text)), "the A4 retry was delivered to the digest");
+    assert.equal(creates, 0, "zero digest agents spawned");
     const lines = logLines();
     assert.equal(lines.filter((l) => l.includes("UNVERIFIED")).length, 0, "no UNVERIFIED fallback");
-    assert.equal(lines.filter((l) => l.includes("real verdict after retry")).length, 1, "exactly one real verdict");
+    assert.equal(lines.filter((l) => l.includes("PASS: real verdict after retry")).length, 1, "exactly one real inline verdict");
   }),
 );
 
 test(
-  "idea-207 M1: a verdict the digest logged before the fallback runs is never followed by an UNVERIFIED entry (error status)",
-  withEnv(async ({ briefRoot }) => {
-    const w: any = { id: "w-late", title: "Bug1 · late", cwd: CWD, status: "idle", provider: "antigravity-cli", model: "gemini-4-neon", labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "late" } };
-    const agents = new Map<string, any>([["w-late", w]]);
-    const timelineByAgent = new Map<string, any[]>([["w-late", [{ item: { type: "assistant_message", text: "PASS: done" } }]]]);
-    const h = harness(agents, { briefRoot, timelineByAgent });
-    (h.paseo.agents as any).create = async () => ({
-      id: "dig-l2",
-      agent: { id: "dig-l2" },
-      waitForFinish: async () => {
-        appendVerdict("dig-l2", "w-late", "PASS: logged then errored");
-        return { status: "error" };
-      },
-    });
+  "idea-207 M1 / idea-524 (SPAWN_LEAKS #5): verdictLogged and laneLeadHasFinal prevent duplicate inline [done] entries while allowing later new finals",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const wLate: any = {
+      id: "w-late",
+      title: "Bug1 · late",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "late" },
+    };
+    const wDedup: any = {
+      id: "w-dedup",
+      title: "Bug1 · dedup",
+      cwd: CWD,
+      status: "idle",
+      provider: "antigravity-cli",
+      model: "gemini-4-neon",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "worker", job: "dedup" },
+    };
+    const leadBug: any = {
+      id: "lead-bug",
+      title: "★ Bug1 · lead",
+      cwd: CWD,
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      labels: { team: "vibesquad", lane: "bug-chaser", role: "lead", ord: "1" },
+    };
+    const agents = new Map<string, any>([
+      ["w-late", wLate],
+      ["w-dedup", wDedup],
+      ["lead-bug", leadBug],
+    ]);
+    const timelineByAgent = new Map<string, any[]>([
+      ["w-late", [{ item: { type: "assistant_message", text: "PASS: inline late copy" } }]],
+      ["w-dedup", [{ item: { type: "assistant_message", text: "PASS: already delivered to lane lead" } }]],
+    ]);
+    const h = harness(agents, { briefRoot, timelineByAgent, leadWakeCooldownMs: 20 });
+    let creates = 0;
+    (h.paseo.agents as any).create = async () => {
+      creates++;
+      throw new Error("spawnDigest must not spawn a digest agent");
+    };
+    // Concurrent [done] logged while w-late's timeline is being read -> verdictLogged() suppresses duplicate inline [done]
+    const origRef = h.paseo.agents.ref.bind(h.paseo.agents);
+    let injectedConcurrent = false;
+    (h.paseo.agents as any).ref = (id: string) => {
+      const r = origRef(id);
+      if (id !== "w-late" || injectedConcurrent) return r;
+      return {
+        ...r,
+        timeline: {
+          async refetch() {
+            injectedConcurrent = true;
+            appendVerdict("w-late", "w-late", "PASS: concurrent own done");
+            return r.timeline.refetch();
+          },
+        },
+      };
+    };
     try {
-      await h.onTurnEnded(w, { kind: "completed" }, "t-La");
+      await h.onTurnEnded(wLate, { kind: "completed" }, "t-La");
+      const lateEntries = readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("w-late"));
+      assert.deepEqual(lateEntries.map((e) => e.text), ["PASS: concurrent own done"], "verdictLogged suppressed duplicate inline [done]");
+
+      // Relay w-dedup's final to lead-bug (older timestamp so only laneLeadHasFinal suppresses the duplicate)
+      await h.onTurnEnded(leadBug);
+      appendVerdict("watch-relay", "w-dedup", "PASS: relayed summary", new Date(Date.now() - 10_000).toISOString());
+      h.scanLogs(false);
       await wait(150);
+      assert.ok(
+        h.sent.some((s) => s.to === "lead-bug" && s.text.includes("PASS: already delivered to lane lead")),
+        "lane lead received w-dedup's final message",
+      );
+
+      const beforeDedup = readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("w-dedup")).length;
+      await h.onTurnEnded(wDedup, { kind: "completed" }, "t-D1");
+      const afterDedup = readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("w-dedup")).length;
+      assert.equal(afterDedup, beforeDedup, "laneLeadHasFinal suppressed duplicate inline [done] for already-delivered final");
+
+      // A later revived turn on w-dedup with a new final is still logged inline
+      wDedup.archivedAt = null;
+      delete wDedup.labels["vs.auto-archived"];
+      await h.onTurnStarted(wDedup);
+      timelineByAgent.set("w-dedup", [{ item: { type: "assistant_message", text: "FAIL: second round regression" } }]);
+      await h.onTurnEnded(wDedup, { kind: "completed" }, "t-D2");
+      const finalDedup = readLogEntries(vsHome).filter((e) => e.type === "done" && (e.refs ?? []).includes("w-dedup"));
+      assert.equal(finalDedup.length, beforeDedup + 1, "later turn with a different final logs inline [done]");
+      assert.equal(finalDedup.at(-1).text, "FAIL: second round regression");
     } finally {
       h.stop?.();
     }
-    const lines = logLines();
-    assert.equal(lines.filter((l) => l.includes("UNVERIFIED")).length, 0);
-    assert.equal(lines.filter((l) => l.includes("logged then errored")).length, 1);
+    assert.equal(creates, 0, "zero digest agents spawned");
+    assert.equal(logLines().filter((l) => l.includes("UNVERIFIED")).length, 0);
   }),
 );
 
