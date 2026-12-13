@@ -99,6 +99,23 @@ test('pricing resolves Codex effort variants and keeps unknown models unpriced',
   assert.equal(estimateCostUsd('gpt-6.2-terra[medium]', { inputTokens: 1e6 }), null);
 });
 
+test('pricing resolves every effort the codex catalog advertises (usa-102)', () => {
+  // codex `codex debug models` lists low..xhigh, max, ultra, persistent for the GPT-6.x family, in both id forms.
+  for (const id of ['gpt-6.2-sol[medium]', 'gpt-6.2-sol[ultra]', 'gpt-6.2-sol-persistent', 'gpt-6.2-sol-max']) {
+    assert.equal(normalizeModelId(id), 'gpt-6.2-sol', id);
+    assert.deepEqual(priceFor(id), priceFor('gpt-6.2-sol'), id);
+  }
+  for (const effort of ['minimal', 'low', 'medium', 'high', 'max', 'xhigh', 'ultra', 'persistent']) {
+    for (const suffix of [`[${effort}]`, `-${effort}`]) {
+      const id = `gpt-6.3-astra${suffix}`;
+      assert.equal(normalizeModelId(id), 'gpt-6.3-astra', id);
+      assert.deepEqual(priceFor(id), priceFor('gpt-6.3-astra'), id);
+    }
+  }
+  assert.equal(estimateCostUsd('gpt-6.2-sol[ultra]', { inputTokens: 1e6 }), 2);
+  assert.equal(estimateCostUsd('gpt-6.2-sol-persistent', { inputTokens: 1e6, cachedReadTokens: 1e6 }), 0.1);
+});
+
 test('pricing resolves Gemini Hydrogen low and xhigh to the same rates', () => {
   const expected = { input: 1.5, output: 7.5, cachedRead: 0.075 };
   for (const id of ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-xhigh']) {

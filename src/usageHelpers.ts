@@ -228,6 +228,8 @@ export type ReviewMatrix = Record<string, Record<string, number>>;
 /** usa-80 provider row. Spend/units follow the squad filter; limits, credits and status are global. */
 export type ProviderStatus = "ok" | "capped" | "off" | "stale" | "not installed";
 export type ProviderLimit = { provider: string; pool?: string; window: string; usedPct: number; resetsAt?: string | null; burnPctPerHour?: number; etaToCap?: string | null; checkedAt?: string | null };
+type ProviderDay = { day: string; costUsd: number; tokens?: number };
+
 /** usa-93 (server buildSubAccounts): one billing account under a provider row, picked by the run's model route prefix. */
 export type ProviderSubAccount = {
   id: string; prefix: string; label: string; billing: "api" | "plan";
@@ -237,12 +239,12 @@ export type ProviderSubAccount = {
   limitStatus?: string | null; limitCheckedAt?: string | null;
   agents?: { live: number; byRole: Record<string, number> };
   spendTodayUsd: number; spend7dUsd: number; spendUsd?: number;
-  spendByDay?: { day: string; costUsd: number }[];
+  spendByDay?: ProviderDay[];
   tokensToday?: number; tokens7d?: number; tokens?: number;
 };
 export type ProviderRow = {
   id: string; label: string; family?: string; custom?: boolean; status: ProviderStatus; statusDetail?: string;
-  limits: ProviderLimit[]; credits?: CreditRow[];
+  limits: ProviderLimit[]; credits?: CreditRow[]; planType?: string;
   /** usa-87 f1: pool caps of this provider (opencode-qwen / opencode-llama); never part of its status. */
   subCaps?: { id: string; sub: string; reason: string }[];
   /** usa-93: billing sub-accounts keyed by route prefix (OpenCode: DeepSeek API vs OpenCode Go), each with its own chip. */
@@ -250,7 +252,7 @@ export type ProviderRow = {
   agents: { live: number; byRole: Record<string, number> };
   spendTodayUsd: number; spend7dUsd: number; spendUsd: number; units?: number;
   /** usa-83 r1: last 7 days, oldest first, zero days kept. */
-  spendByDay?: { day: string; costUsd: number }[];
+  spendByDay?: ProviderDay[];
   tokensToday?: number; tokens7d?: number; tokens?: number;
   costPerUnit: number | null; firstTryPassRate: number | null;
   reviews: { given: number; received: number };
@@ -1408,10 +1410,10 @@ export function providerWhyText(r: Pick<ProviderRow, "status" | "statusDetail" |
   return d;
 }
 export const providerSpendText = (usd: number): string => (usd > 0 ? usdText(usd) : "$0");
-/** Keep token activity visible when the recorded spend is zero. */
+/** Display recorded token volume alongside spend, including for unpriced runs. */
 export function providerUsageText(usd: number, tokens: number | undefined, estimated = false): string {
   const spend = `${estimated && usd > 0 ? "~" : ""}${providerSpendText(usd)}`;
-  return tokens && tokens > 0 ? `${spend} · ${tokText(tokens)} tokens` : spend;
+  return tokens !== undefined && Number.isFinite(tokens) ? `${spend} · ${tokText(tokens)} tok` : spend;
 }
 /** Live agents by role as "2 implement · 1 review", biggest first. */
 export function providerRolesText(byRole: Record<string, number> | undefined): string {
@@ -1425,16 +1427,25 @@ export function providerRoles7dText(rp: readonly { role: string; provider: strin
   const e = [...m].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return e.length ? e.map(([k, n]) => `${k} ${n}`).join(" · ") : "none in 7d";
 }
-/** Sparkline geometry for spendByDay: bar heights as 0..100 percentages of the max, plus a text total for screen readers. */
-export function spendSparkline(days: readonly { day: string; costUsd: number }[] | undefined): { bars: { day: string; costUsd: number; pct: number }[]; label: string; caption: string; peakCaption: string } | null {
-  if (!days || !days.length) return null;
-  const max = Math.max(...days.map((d) => d.costUsd), 0);
-  const bars = days.map((d) => ({ day: d.day, costUsd: d.costUsd, pct: max > 0 ? Math.max(d.costUsd > 0 ? 6 : 0, Math.round((d.costUsd / max) * 100)) : 0 }));
-  const total = days.reduce((a, d) => a + d.costUsd, 0);
-  const peak = days.reduce((a, d) => (d.costUsd > a.costUsd ? d : a), days[0]);
-  const peakCaption = max > 0 ? `peak ${providerSpendText(peak.costUsd)} (${peak.day.slice(5)})` : "";
-  const caption = peakCaption ? `total ${providerSpendText(total)} · ${peakCaption}` : "no spend in 7d";
-  return { bars, caption, peakCaption, label: `Spend per day, last ${days.length} days: ${days.map((d) => `${d.day.slice(5)} ${providerSpendText(d.costUsd)}`).join(", ")}; total ${providerSpendText(total)}` };
+/** Chart recorded spend, falling back to token volume for a week without spend. */
+export function spendSparkline(days: readonly ProviderDay[] | undefined) {
+  if (!days?.length) return null;
+  const showTokens = !days.some((d) => d.costUsd > 0) && days.some((d) => (d.tokens ?? 0) > 0);
+  const value = (d: ProviderDay) => showTokens ? d.tokens ?? 0 : d.costUsd;
+  const format = (n: number) => showTokens ? `${tokText(n)} tok` : providerSpendText(n);
+  const peak = days.reduce((a, d) => value(d) > value(a) ? d : a, days[0]);
+  const max = value(peak);
+  const bars = days.map((d) => {
+    const n = value(d);
+    return { ...d, pct: max > 0 && n > 0 ? Math.max(6, Math.round(n / max * 100)) : 0 };
+  });
+  const total = days.reduce((a, d) => a + value(d), 0);
+  const peakCaption = max > 0 ? `peak ${format(max)} (${peak.day.slice(5)})` : "";
+  const caption = peakCaption ? `total ${format(total)} · ${peakCaption}` : "no spend in 7d";
+  const metric = showTokens ? "Tokens" : "Spend";
+  const readings = days.map((d) => `${d.day.slice(5)} ${format(value(d))}`).join(", ");
+  const label = `${metric} per day, last ${days.length} days: ${readings}; total ${format(total)}`;
+  return { bars, caption, peakCaption, label };
 }
 /** Provider rows in the order the server sent them (registry, then custom); capped first so a problem is never below the fold. */
 export function sortProviders(rows: readonly ProviderRow[] | null | undefined): ProviderRow[] {

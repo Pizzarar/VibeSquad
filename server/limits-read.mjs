@@ -6,6 +6,7 @@
 // (provider-failover.mjs isProviderOverQuota, QUOTA_FAILOVER_THRESHOLD) judges, dropping stale and rolled-over readings.
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { CODEX_USAGE_STATE_FILE, GO_USAGE_STATE_FILE } from "../runner/usage-state-files.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { poolOfKey } from "./provider-registry.mjs";
@@ -199,7 +200,7 @@ export function readGoUsageState(home) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return null;
   let doc;
-  try { doc = JSON.parse(readFileSync(join(dir, "runner", "opencode-go-usage.json"), "utf8")); } catch { return null; }
+  try { doc = JSON.parse(readFileSync(join(dir, "runner", GO_USAGE_STATE_FILE), "utf8")); } catch { return null; }
   if (!doc || typeof doc !== "object" || typeof doc.status !== "string") return null;
   return {
     status: doc.status,
@@ -207,4 +208,13 @@ export function readGoUsageState(home) {
     checkedAt: typeof doc.checkedAt === "string" ? doc.checkedAt : null,
     rateLimited: (Array.isArray(doc.rateLimited) ? doc.rateLimited : []).filter((w) => w && typeof w.window === "string").map((w) => ({ window: w.window, resetsAt: typeof w.resetsAt === "string" ? w.resetsAt : null })),
   };
+}
+
+/** Codex plan from the runner sidecar. Quota readings and their freshness still come from readLimits. */
+export function readCodexPlanType(home) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return null;
+  let planType;
+  try { planType = JSON.parse(readFileSync(join(dir, "runner", CODEX_USAGE_STATE_FILE), "utf8"))?.plan_type; } catch { return null; }
+  return typeof planType === "string" && /^[a-z0-9_-]{1,32}$/.test(planType) ? planType : null;
 }

@@ -207,7 +207,7 @@ test("OpenCode Go keeps its own status and activity when DeepSeek API is capped"
   assert.equal(box.statusScope, "DeepSeek API");
   assert.deepEqual(boxPlanStatusLines(box.subs).map((line) => line.text), ["OpenCode Go · ok"]);
   const go = box.subs.find((sub) => sub.key === "account|opencode-go");
-  assert.equal(go.account.spendTodayText, "$0 · 31.5k tokens");
+  assert.equal(go.account.spendTodayText, "$0 · 31.5k tok");
   assert.deepEqual(go.bars.map((bar) => bar.leftPct), [100, 100, 100]);
   assert.deepEqual(box.bars, []);
 });

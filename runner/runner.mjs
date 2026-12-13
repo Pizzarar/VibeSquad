@@ -1,11 +1,11 @@
-// Agent supervisor: one child per agent, one JSONL log per agent, no pollers.
+// Agent supervisor: one child and one JSONL log per agent.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
 import { createAcpAdapter, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { LogStore } from './log.mjs';
-import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, usageTableProviders } from './limits.mjs';
+import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, usageTableProviders, createCodexUsagePoller, CODEX_LIMITS_PROVIDER } from './limits.mjs';
 import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
@@ -553,11 +553,12 @@ const DEFAULT_ROSTER_WATCH_GUARD_MS = 5000;
 export class Runner {
   // limitsFile: where limit-window records go (default: limits.jsonl next to the agents dir, i.e. the runner home).
   // pollAgy: after antigravity-cli turns, poll `agy -p /usage` (ACP carries no quota); only the real server turns it on.
+  // codexUsage: local rollout polling options. Only the real server enables it by default.
   // hubLane: (team) -> the Squad's hub lane id (its Overlord's lane). Default: the lane whose id is the team id, the
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
+  constructor({ dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
     this.store = new LogStore(dir);
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
@@ -596,6 +597,7 @@ export class Runner {
         ...(agyUsage ? { run: agyUsage, canRun: () => !this._agyBusy(provider) } : {}),
       }),
     ]) : []);
+    this._pollCodex = codexUsage ? createCodexUsagePoller({ ...codexUsage, limitStore: this.limits, watch: true }) : null;
     this.adapters = adapters;
     this.maxLive = maxLive;
     this.turnCaps = familyTurnCaps(turnCaps);
@@ -1068,7 +1070,11 @@ export class Runner {
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
       else if (type === 'session' && data.sessionId) entry.sessionId = data.sessionId;
       else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
-      else if (type === 'turn_done') this._usagePolls.get(adapterProvider(provider))?.(id);
+      else if (type === 'turn_done') {
+        const canonical = adapterProvider(provider);
+        this._usagePolls.get(canonical)?.(id);
+        if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
+      }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
       this.store.append(id, type === 'status' ? 'status' : type, data);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
@@ -2866,6 +2872,7 @@ export class Runner {
     this._coldAbort?.abort(); // a boot's prefold still folding: its worker threads are terminated
     this._coldAbort = null;
     for (const poll of this._usagePolls.values()) poll.shutdown();
+    this._pollCodex?.shutdown();
     this.closeRosterWatch(); // closes the handle and stops the guard timer (idea-594)
     clearInterval(this._quietSweep);
     this._disarmDetachedScan();

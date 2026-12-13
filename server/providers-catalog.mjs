@@ -3,7 +3,7 @@
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
 // Probing: `<cli> --version` on the resolved executable, no shell, cached with a TTL. No background timers.
 import { activeQuotaAlerts, activeTripwireAlerts } from "./quota-alert.mjs";
-import { readCredits, readGoUsageState, readLimits } from "./limits-read.mjs";
+import { readCodexPlanType, readCredits, readGoUsageState, readLimits } from "./limits-read.mjs";
 import { DEFAULT_CREDIT_THRESHOLD_USD, isProviderDeliberatelyCapped, readLiveCreditCaps } from "./credit-guard.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL } from "./exp6-arm.mjs";
 import { execFile, execFileSync } from "node:child_process";
@@ -24,6 +24,7 @@ import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // import-time side effects, and none of them import back into this module (no cycle). turnCapsFromEnv is a pure env read.
 import { codexListedModels } from "./codex-models.mjs";
 import { turnCapsFromEnv } from "../runner/runner.mjs";
+import { CODEX_LIMITS_PROVIDER } from "../runner/limits.mjs";
 import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./profiles.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -4380,7 +4381,10 @@ function providerUsageTotals() {
 function providerUsageFields(acc, dayList) {
   return {
     spendTodayUsd: round4(acc.today), spend7dUsd: round4(acc.week), spendUsd: round4(acc.total),
-    spendByDay: dayList.map((day) => ({ day, costUsd: round4(acc.byDay.get(day) ?? 0) })),
+    spendByDay: dayList.map((day) => {
+      const daily = acc.byDay.get(day);
+      return { day, costUsd: round4(daily?.costUsd ?? 0), tokens: daily?.tokens ?? 0 };
+    }),
     tokensToday: acc.tokensToday, tokens7d: acc.tokens7d, tokens: acc.tokens,
   };
 }
@@ -4430,7 +4434,7 @@ function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage,
  * Failovers count runs created in the last 7 days whose vs.route says why=failover|soft (in = landed here, out = the role's
  * default provider was skipped) or all-capped (ran here though capped).
  */
-function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until, goUsage = null }) {
+function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until, goUsage = null, codexPlanType = null }) {
   const customs = customProviders();
   const defs = [
     ...PROVIDER_IDS.map((id) => ({ id, label: REGISTRY_PROVIDERS[id].label || id, family: REGISTRY_PROVIDERS[id].family ?? id, custom: false })),
@@ -4487,7 +4491,9 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       if (w.day >= weekAgo && w.day <= today) {
         t.week += w.costUsd;
         t.tokens7d += tokens;
-        t.byDay.set(w.day, (t.byDay.get(w.day) ?? 0) + w.costUsd);
+        const daily = getOrSet(t.byDay, w.day, () => ({ costUsd: 0, tokens: 0 }));
+        daily.costUsd += w.costUsd;
+        daily.tokens += tokens;
       }
     }
   }
@@ -4566,6 +4572,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const rt = readyOf(id);
     return {
       id, label: r.label, family: r.family, custom: r.custom, status, statusDetail,
+      ...(id === CODEX_LIMITS_PROVIDER && codexPlanType ? { planType: codexPlanType } : {}),
       limits: r.limits, credits: r.credits, subCaps: subCapsOf.get(id) ?? [],
       ...(PROVIDER_SUB_ACCOUNTS[id] ? { subAccounts: buildSubAccounts({ id, r, rowCapped: cappedIds.has(id), subCaps: subCapsOf.get(id) ?? [], subAcc, dayList, goUsage, now }) } : {}),
       agents: { live: r.live, byRole: r.byRole },
@@ -5112,7 +5119,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now: now() }) : {};
   const creditRows = rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c));
   const creditThresholdUsd = loadRunnerSettings(home).creditGuard.thresholdUsd;
-  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home) });
+  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home), codexPlanType: readCodexPlanType(home) });
   const result = {
     squad, squads, autonomy,
     providers,

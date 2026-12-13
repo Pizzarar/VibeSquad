@@ -96,11 +96,11 @@ test("getUsage: deepseek/… lands under DeepSeek API, opencode-go/… under Ope
     assert.equal(go.spendByDay.at(-1).costUsd, 6);
     // the UI row: the Go sub-row says plan · API-equivalent (its ~$ is in the spend column only), the parent spend text has no Go $
     const box = providerBoxes([row], NOW).find((b) => b.id === "opencode");
-    assert.equal(box.spendTodayText, "$1.50 · 12 tokens");
+    assert.equal(box.spendTodayText, "$1.50 · 12 tok");
     assert.equal(box.apiSpendOnly, true);
     const goSub = box.subs.find((s) => s.key === "account|opencode-go");
     assert.equal(goSub.account.planNote, "plan · API-equivalent");
-    assert.equal(goSub.account.spend7dText, "~$6.00 · 24 tokens");
+    assert.equal(goSub.account.spend7dText, "~$6.00 · 24 tok");
     assert.equal(goSub.account.noLimitText, "no limit data yet · not polled yet");
     assert.equal(box.subs.find((s) => s.key === "account|deepseek").account.planNote, "");
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -443,6 +443,6 @@ test("getUsage rolls up tokens from unpriced Codex turns", () => {
     const codex = usage(home).providers.find((p) => p.id === "codex");
     assert.deepEqual([codex.tokensToday, codex.tokens7d, codex.tokens], [22_460_000, 22_460_000, 22_460_000]);
     assert.equal(codex.spendTodayUsd, 0);
-    assert.equal(providerBoxes([codex], NOW)[0].spendTodayText, "$0 · 22.5M tokens");
+    assert.equal(providerBoxes([codex], NOW)[0].spendTodayText, "$0 · 22.5M tok");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
