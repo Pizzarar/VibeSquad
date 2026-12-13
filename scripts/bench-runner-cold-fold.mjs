@@ -39,7 +39,7 @@ function generate() {
     let size = 0;
     let t = Date.parse("2026-11-01T00:00:00Z") + i * 1000;
     const ev = (type, data) => { const l = JSON.stringify({ seq: seq++, ts: (t += 37), type, ...data }) + "\n"; size += l.length; return l; };
-    let chunk = ev("created", { provider: "claude", model: "m", cwd: "/w", meta: { title: `a${i}`, labels: { team: "t", lane: "l", role: "worker" } }, systemPrompt: "You are an agent. " + pad.repeat(6) });
+    let chunk = ev("created", { provider: "fixture-a", model: "m", cwd: "/w", meta: { title: `a${i}`, labels: { team: "t", lane: "l", role: "worker" } }, systemPrompt: "You are an agent. " + pad.repeat(6) });
     chunk += ev("session", { sessionId: `s-${i}`, modes: ["default"], models: [] });
     for (let k = 0; size < bytes; k++) {
       if (k % 30 === 0) chunk += ev("input", { text: "do it " + pad.slice(0, 60) }) + ev("status", { status: "running" });
@@ -82,7 +82,7 @@ function floor() {
 }
 
 const { Runner } = await import(pathToFileURL(path.join(repo, "runner", "runner.mjs")).href);
-const adapters = { claude: { canPark: true } };
+const adapters = { 'fixture-a': { canPark: true } };
 async function pass(workers) {
   const file = path.join(root, `fold-index-${workers}.json`);
   rmSync(file, { force: true });

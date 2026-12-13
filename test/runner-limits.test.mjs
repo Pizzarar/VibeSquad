@@ -91,7 +91,7 @@ test('Runner persists claude limit events to limits.jsonl beside the agents dir,
 test('Runner writes no limits file when nothing reports a limit (and never polls agy by default)', () => {
   const home = tmp();
   const runner = new Runner({ dir: path.join(home, 'agents'), adapters: {} });
-  assert.equal(runner._pollAgy, null);
+  assert.equal(runner._usagePolls.size, 0);
   assert.equal(existsSync(path.join(home, 'limits.jsonl')), false);
 });
 
@@ -224,6 +224,8 @@ test('idea-349: Runner._agyBusy: unknown post-turn work, held work and running t
   r.live.set('a', agy({ heldSince: 5 })); assert.equal(r._agyBusy(), true);
   r.live.set('a', agy({ inflight: 1 })); assert.equal(r._agyBusy(), true);
   r.live.set('a', agy({})); assert.equal(r._agyBusy(), false, 'probed clean');
+  r.live.set('a', agy({ provider: 'antigravity', inflight: 1 }));
+  assert.equal(r._agyBusy(), true, 'legacy adapter alias shares the same usage poll');
 });
 
 test('usa-45: unchanged value between two polls still advances the sidecar checkedAt; jsonl does not grow', async () => {

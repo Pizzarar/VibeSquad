@@ -21,6 +21,11 @@ const fixture = registerHooks({
           modes: [["safe", "Safe", ""]],
           oneShotToolsOff: true, preambleTokens: 12_000, leanTools: true,
           needsToolOutputBudget: false, quotaAlertWindows: ["weekly"],
+          process: { aliases: ["acme-run"], requiredArgs: /--agent/ },
+          usageTable: {
+            args: ["quota"], stateDirectory: [".acme"], signInFiles: ["sign-in"],
+            pools: { "Acme Models": "acme" },
+          },
           models: [{ id: "forge-one", family: "forge", pool: "acme", priceRef: "plan",
             retireDate: null, status: "active", source: "fixture", bestRoles: roles(["*", "mid", "medium"]) },
             { id: "forge-cheap", family: "forge", pool: "acme", priceRef: "plan",
@@ -37,7 +42,8 @@ const { legacyRouteMeta, roleSpawnProfile, roleSpawnConfig, runnerProviderOf } =
 const { ROLE_TABLE, LEGACY_ROUTES, routeProviderFamily } = await import("../server/role-route.mjs");
 const { usageFromLimits } = await import("../server/limits-read.mjs");
 const { PROVIDER_DISPLAY_NAME } = await import("../server/spawn-reason.mjs");
-const { providerFamily, DEFAULT_TURN_CAPS } = await import("../runner/runner.mjs");
+const { Runner, configPatch, providerFamily, DEFAULT_TURN_CAPS } = await import("../runner/runner.mjs");
+const { matchProviderProcess } = await import("../runner/health-diag.mjs");
 const dir = mkdtempSync(join(tmpdir(), "router-registry-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
 const profilesPath = join(dir, "empty.json");
@@ -117,6 +123,35 @@ test("an Acme-only Squad can seed and run daily audits", async () => {
   assert.equal(configs[0].provider, "acme");
   assert.equal(configs[0].model, "forge-one");
   assert.equal(configs[0].modeId, "safe");
+});
+
+test("a fixture provider uses its process and quota metadata through the runner", async (t) => {
+  assert.equal(matchProviderProcess({ name: "acme-run.exe", cmd: "acme-run.exe --agent" }), "acme");
+  assert.equal(matchProviderProcess({ name: "acme-run.exe", cmd: "acme-run.exe quota" }), null);
+  assert.deepEqual(configPatch("acme", { modeId: "safe" }), { acpMode: "safe" });
+
+  let emit;
+  const adapter = {
+    start(args) {
+      emit = args.emit;
+      return { send() {}, cancel() {}, kill() {} };
+    },
+  };
+  const runner = new Runner({
+    dir: join(dir, "acme-run", "agents"), adapters: { acme: adapter }, pollAgy: true,
+    agyUsage: async ({ usageProvider }) => {
+      assert.equal(usageProvider.cli, "acme");
+      return "Acme Models\tFive Hour Limit Remaining\t40%\t";
+    },
+  });
+  t.after(() => runner.shutdown());
+  const id = runner.create({ provider: "acme", cwd: dir });
+  emit("turn_done", {});
+  await new Promise((resolve) => setImmediate(resolve));
+  const reading = JSON.parse(readFileSync(join(dir, "acme-run", "limits.jsonl"), "utf8"));
+  assert.equal(reading.agentId, id);
+  assert.equal(reading.provider, "acme");
+  assert.equal(reading.usedPct, 60);
 });
 
 test("disabling each runner excludes it and its hosted pools even from all-capped walks", () => {

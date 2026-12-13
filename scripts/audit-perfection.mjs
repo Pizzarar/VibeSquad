@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
+import { canonicalFamily, crossLineProviderOf, lineageOfModel, poolOfRun } from '../server/provider-registry.mjs';
 import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
 import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server/stakes-ladder.mjs';
 import { migrateModelId } from '../server/model-ids.mjs';
@@ -105,16 +106,12 @@ export function staleUsageReviewFindings({ baseHome, now = Date.now() } = {}) {
 
 const EFFORT_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh|max)$/i;
 const IGNORED_CATALOG_MODEL_RE = /^gemini-pro-orchestrator(?:-|$)/i;
-const MODEL_OWNER_RE = [
-  [/^(?:anthropic\/)?claude(?:-|$)/i, 'claude'],
-  [/^(?:google\/)?gemini(?:-|$)/i, 'antigravity-cli'],
-  [/^(?:openai\/)?(?:gpt|o[134]|codex)(?:-|$)/i, ['codex', 'openai']],
-  [/^(?:deepseek\/)?deepseek(?:-|$)/i, 'opencode'],
-];
 
 function modelOwnerProvider(modelId) {
-  for (const [re, fam] of MODEL_OWNER_RE) if (re.test(modelId)) return Array.isArray(fam) ? fam : [fam];
-  return null;
+  const bare = modelId.slice(modelId.lastIndexOf('/') + 1);
+  // Older OpenAI reasoning model names do not carry the GPT family prefix.
+  const family = lineageOfModel(bare) || (/^o[134](?:-|$)/i.test(bare) ? canonicalFamily('openai') : '');
+  return crossLineProviderOf(family);
 }
 
 /** Normalize a model id for ladder comparison: migrate retired ids and strip trailing effort suffixes. */
@@ -187,7 +184,7 @@ export async function newModelFindings({ baseHome, catalog, readCatalog = defaul
       if (!norm) continue;
       if (IGNORED_CATALOG_MODEL_RE.test(norm)) continue;
       const owner = modelOwnerProvider(norm);
-      if (owner && !owner.includes(fam)) continue;
+      if (owner && owner !== fam && !poolOfRun(fam, norm)) continue;
       const normLower = norm.toLowerCase();
       if (onLadder.has(normLower)) continue;
       const dedupeKey = `${fam}/${normLower}`;

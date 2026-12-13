@@ -1,13 +1,4 @@
 {
-  "runner/health-diag.mjs": {"opencode":4,"claude":4,"antigravity-cli":4,"codex":2,"agy":2},
-  "runner/limits.mjs": {"antigravity-cli":2,"agy":2,"deepseek":8,"opencode":5},
-  "runner/runner.mjs": {"claude":3,"antigravity-cli":3},
-  "scripts/audit-perfection.mjs": {"claude":1,"antigravity-cli":1,"codex":1,"opencode":1},
-  "scripts/bench-roster-fold.mjs": {"claude":1,"gemini":1},
-  "scripts/bench-runner-boot.mjs": {"claude":1,"gemini":1},
-  "scripts/bench-runner-cold-fold.mjs": {"claude":2},
-  "scripts/bench-runner-roster.mjs": {"claude":2},
-  "scripts/bench-runner-spec-reads.mjs": {"claude":2},
   "server/backend/runner-backend.mjs": {"claude":6,"codex":2,"antigravity-cli":2,"gemini":1},
   "server/compact-step.mjs": {"claude":2,"antigravity-cli":3,"agy":1,"antigravity":1},
   "server/coordinator-profiles.mjs": {"claude":4,"antigravity-cli":3,"codex":1,"opencode":1},

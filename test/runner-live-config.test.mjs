@@ -255,6 +255,8 @@ test('opencode (ACP): same patch path; mode lands in meta.acpMode, thinking null
   assert.deepEqual(configPatch('opencode', { thinkingOptionId: null }), { thinkingOptionId: null });
   assert.throws(() => configPatch('opencode', { thinkingOptionId: 'low' }), /opencode: thinking level is not supported/);
   assert.deepEqual(configPatch('claude', { modeId: 'acceptEdits', thinkingOptionId: 'max' }), { permissionMode: 'acceptEdits', thinkingOptionId: 'max' });
+  assert.throws(() => configPatch('claude', { modeId: 'build' }), /claude: unsupported mode/);
+  assert.deepEqual(configPatch('custom-acp', { modeId: 'build' }), { acpMode: 'build' });
 });
 
 test('route: POST /agents/:id/config -> backend.setAgentConfig; runner 400 message surfaces; runner HTTP route validates', async () => {

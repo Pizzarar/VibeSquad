@@ -5,7 +5,7 @@ import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
 import { createAcpAdapter, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { LogStore } from './log.mjs';
-import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv } from './limits.mjs';
+import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, usageTableProviders } from './limits.mjs';
 import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
@@ -312,7 +312,8 @@ export function spawnMetaForAgent(caller, meta = {}, { laneHasLiveLead = () => f
 }
 
 export function defaultAdapters(opts = {}) {
-  const adapters = { claude: createClaudeAdapter(opts) };
+  const nativeAdapter = createClaudeAdapter(opts);
+  const adapters = { [nativeAdapter.name]: nativeAdapter };
   for (const provider of acpProviderIds()) adapters[provider] = createAcpAdapter({ ...opts, provider });
   for (const [alias, target] of Object.entries(PROVIDER_ALIASES)) adapters[alias] = adapters[target];
   return withCustomAdapters(adapters, opts);
@@ -350,6 +351,8 @@ export function maxLiveFromEnv(env = process.env) {
   const n = Number(env.VS_RUNNER_MAX_LIVE);
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_LIVE;
 }
+
+const adapterProvider = (provider) => PROVIDER_ALIASES[provider] ?? provider;
 
 // Concurrent RUNNING TURNS per provider family. Over the cap a send/create is queued (FIFO), never refused.
 const turnProviders = Object.entries(PROVIDERS);
@@ -584,7 +587,15 @@ export class Runner {
     this.store.onWrite = (id) => this._foldClean.delete(id); // not onAppend: that set is the SSE subscribers
     this.limits = new LimitStore(limitsFile);
     // idea-701: the default poller runs `agy -p /usage` in an isolated HOME, so it needs no busy guard; an injected run (tests) keeps the idea-349 guard.
-    this._pollAgy = pollAgy ? createAgyUsagePoller({ store: this.limits, ...agyPollConfigFromEnv(), ...(agyUsage ? { run: agyUsage, canRun: () => !this._agyBusy() } : {}) }) : null;
+    this._usagePolls = new Map(pollAgy ? usageTableProviders.map(([provider, usageProvider]) => [
+      provider,
+      createAgyUsagePoller({
+        store: this.limits,
+        usageProvider,
+        ...agyPollConfigFromEnv(),
+        ...(agyUsage ? { run: agyUsage, canRun: () => !this._agyBusy(provider) } : {}),
+      }),
+    ]) : []);
     this.adapters = adapters;
     this.maxLive = maxLive;
     this.turnCaps = familyTurnCaps(turnCaps);
@@ -1057,7 +1068,7 @@ export class Runner {
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
       else if (type === 'session' && data.sessionId) entry.sessionId = data.sessionId;
       else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
-      else if (type === 'turn_done' && (PROVIDER_ALIASES[provider] ?? provider) === 'antigravity-cli') this._pollAgy?.(id);
+      else if (type === 'turn_done') this._usagePolls.get(adapterProvider(provider))?.(id);
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
       this.store.append(id, type === 'status' ? 'status' : type, data);
       // idea-230: _armPark's timer skips an agent with a pending permission and never re-arms; a permission that resolves while
@@ -1408,9 +1419,10 @@ export class Runner {
   // background work can exist) a post-turn probe that saw none. An agent still waiting on that probe (or parked-grace with an
   // unknown work state) counts as busy: its shell may be alive and the spawned `agy -p /usage` would announce its death.
   // The caller is not exempt: park() re-polls once a process is gone, so a refused poll is retried, never lost.
-  _agyBusy() {
+  _agyBusy(provider) {
     for (const e of this.live.values()) {
-      if ((PROVIDER_ALIASES[e.provider] ?? e.provider) !== 'antigravity-cli') continue;
+      const source = adapterProvider(e.provider);
+      if (!PROVIDERS[source]?.usageTable || (provider !== undefined && source !== provider)) continue;
       if (e.inflight > 0 || (e.heldSince !== null && e.heldSince !== undefined)) return true;
       if (this._mayHoldWork(e) && e.work?.length !== 0) return true;
     }
@@ -1539,7 +1551,7 @@ export class Runner {
     this.live.delete(id);
     entry.handle.kill();
     this._reapAfterEnd(id, entry, 'park');
-    if ((PROVIDER_ALIASES[entry.provider] ?? entry.provider) === 'antigravity-cli') this._pollAgy?.(id); // idea-349: the retry a busy turn_done poll was refused for
+    this._usagePolls.get(adapterProvider(entry.provider))?.(id); // idea-349: the retry a busy turn_done poll was refused for
   }
 
   // Drops a pending archive-stop (flag + kill timer): unarchive, park and exit all end that window.
@@ -2853,7 +2865,7 @@ export class Runner {
     this._resaveTimer = null;
     this._coldAbort?.abort(); // a boot's prefold still folding: its worker threads are terminated
     this._coldAbort = null;
-    this._pollAgy?.shutdown();
+    for (const poll of this._usagePolls.values()) poll.shutdown();
     this.closeRosterWatch(); // closes the handle and stops the guard timer (idea-594)
     clearInterval(this._quietSweep);
     this._disarmDetachedScan();
@@ -2916,6 +2928,7 @@ const effModel = (created, meta) => meta?.model ?? created.model ?? undefined;
 export { CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS };
 export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, validateEffort) {
   const patch = {};
+  const nativeConfig = PROVIDERS[provider]?.nativePermissionConfig;
   const bad = (what, v) => new Error(`${provider}: unsupported ${what} "${v}"`);
   if (model !== undefined) {
     if (typeof model !== 'string' || !model.trim() || model.startsWith('-')) throw bad('model', model);
@@ -2923,14 +2936,14 @@ export function configPatch(provider, { model, modeId, thinkingOptionId } = {}, 
   }
   if (modeId !== undefined) {
     if (typeof modeId !== 'string' || !modeId || modeId.startsWith('-')) throw bad('mode', modeId);
-    if (provider === 'claude') {
-      if (!CLAUDE_PERMISSION_MODES.includes(modeId)) throw new Error(`claude: unsupported mode "${modeId}" (one of ${CLAUDE_PERMISSION_MODES.join(', ')})`);
+    if (nativeConfig) {
+      if (!CLAUDE_PERMISSION_MODES.includes(modeId)) throw new Error(`${provider}: unsupported mode "${modeId}" (one of ${CLAUDE_PERMISSION_MODES.join(', ')})`);
       patch.permissionMode = modeId;
     } else patch.acpMode = modeId;
   }
   if (thinkingOptionId !== undefined) {
-    if (provider === 'claude') {
-      if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`claude: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
+    if (nativeConfig) {
+      if (thinkingOptionId !== null && !CLAUDE_EFFORTS.includes(thinkingOptionId)) throw new Error(`${provider}: unsupported thinking "${thinkingOptionId}" (one of ${CLAUDE_EFFORTS.join(', ')})`);
       patch.thinkingOptionId = thinkingOptionId;
     } else if (thinkingOptionId === null) patch.thinkingOptionId = null;
     else {
