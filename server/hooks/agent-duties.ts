@@ -95,6 +95,9 @@ import {
   familyResetIso,
   familyCapDetail,
   formatReviewWaits,
+  formatInvalidWriterRefusal,
+  invalidWriterTokens,
+  invalidWriterTokensOf,
   splitDisabledWaits,
   parseWriterFamilies,
   resolveWriterFamilies,
@@ -2585,6 +2588,21 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             unresolved: got.unresolved === true,
           };
           if (got.scope) logProfileMetric(reqLabels, cwd, `review-writer-scope: ${got.scope} branch=${got.branch} writer=${got.families.join("+") || "unknown"}`, []);
+          // r2 (rn-919b2d98d937 H2, U4 fail closed): an explicit writer token naming no known family ("mistral", "", the
+          // unknown half of "claude+mistral"), in any writer label, the vs.writer-family stamp or its env twin, refuses the
+          // spawn HERE, before the role route, the legacy old-name path and the final invariant: parseWriterFamilies would
+          // drop it and route the Review as if that writer were not there. Legacy spellings ("claude-cross", "opencode",
+          // model ids) are valid tokens (reviewFamilyOf reads them), so they keep routing.
+          const invalidWriter: string[] = [];
+          for (const t of [...invalidWriterTokens(reqLabels), ...invalidWriterTokensOf(env?.[WRITER_FAMILY_ENV]), ...((got as any).invalid ?? [])]) {
+            if (!invalidWriter.includes(t)) invalidWriter.push(t);
+          }
+          if (invalidWriter.length) {
+            const name = requestedProfileName || matchedProfile?.name || "Review";
+            const text = formatInvalidWriterRefusal(got.families, invalidWriter);
+            logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer-family-unknown invalid=${invalidWriter.map((t) => t || "?").join("+")} writer=${got.families.join("+") || "unknown"} source=${got.source}`, []);
+            throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
+          }
         }
         // idea-1798 claude-cross: a Claude reviewer on a Claude-written scope only on a model line no Claude writer used, and
         // only while gemini and opencode are both hard-capped (the same cappedFamilies the role route judges). Every Review

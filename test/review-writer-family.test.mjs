@@ -25,6 +25,9 @@ import {
   claudeCrossVerdict,
   claudeModelKeyOf,
   explicitWriterFamilies,
+  invalidWriterTokens,
+  readWriterValue,
+  writerStampOf,
   familyResetIso,
   formatReviewWaits,
   parseClaudeCrossLabel,
@@ -1582,3 +1585,212 @@ test("rn-3a89ae2c810d M1: a record covering every line still self-reviews, unles
   assert.equal(judge([["opus"], ["sonnet"]], "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
   assert.deepEqual([judge([["opus"], ["sonnet"]], "claude-haiku-5-5", "normal").mode], ["cross"]);
 });
+
+// ---- r2 rn-919b2d98d937 H2 (U4 fail closed): the live hook used to drop unknown writer labels before the gate saw them
+// (probe: resolved "mistral" [] false antigravity-cli). An invalid explicit token now refuses the spawn before the role route,
+// the legacy old-name path and the final invariant; legacy spellings keep routing.
+const UNKNOWN_WRITER = (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer family unknown/.test(e.message);
+
+test(
+  "r2 H2 hook: a mistral, mixed known+unknown or empty writer label refuses Review (role, legacy name, pinned, stamp, env twin)",
+  withEnv(async () => {
+    const h = harness();
+    try {
+      const cases = [
+        ["mistral", { labels: LABELS("Review", { writer: "mistral" }) }],
+        ["claude+mistral", { labels: LABELS("Review", { writer: "claude+mistral" }) }],
+        ["empty writer", { labels: LABELS("Review", { writer: "" }) }],
+        ["whitespace writerFamily", { labels: LABELS("Review", { writerFamily: "  " }) }],
+        ["pinned gemini, empty writer", { labels: LABELS("Review", { "writer-family": "", [ROUTE_OVERRIDE_LABEL]: "provider=antigravity-cli" }) }],
+        ["legacy old name", { labels: LABELS("Review - Gemini", { writer: "mistral" }) }],
+        ["legacy old name, mixed", { labels: LABELS("Review - Sonnet", { writer: "gemini+mistral" }) }],
+        ["stamp", { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "mistral" }) }],
+        ["env twin", { labels: LABELS("Review"), env: { [WRITER_FAMILY_ENV]: "claude+mistral" } }],
+        ["env twin empty", { labels: LABELS("Review"), env: { [WRITER_FAMILY_ENV]: "" } }],
+      ];
+      for (const [why, extra] of cases) {
+        await assert.rejects(() => h.spawn({ provider: "antigravity-cli", model: "gemini-4-neon" }, extra), UNKNOWN_WRITER, why);
+      }
+      // The refusal names the unknown token ("?" for an empty one) and keeps the known writer.
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: "claude+mistral" }) }), (e) => /writer family unknown \(mistral\)/.test(e.message));
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: "" }) }), (e) => /writer family unknown \(\?\)/.test(e.message));
+      // Legacy stored writer spellings still parse and route (never the writer's family).
+      for (const [legacy, fam] of [["claude-cross", "claude"], ["opencode", "deepseek"], ["agy-claude", "claude"], ["fable", "claude"]]) {
+        const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: legacy }) });
+        assert.notEqual(reviewFamilyOf(out.config.provider, out.config.model), fam, legacy);
+      }
+      // No writer label at all: today's chain, no refusal.
+      const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") });
+      assert.ok(out.config.provider);
+      // A non-Review spawn ignores writer labels.
+      await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Implement", { writer: "mistral" }) });
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "r2 H2 spawn_worker: an invalid explicit writer token stays in the stamp (never dropped before the hook)",
+  withEnv(async ({ vsHome }) => {
+    for (const [labels, stamp] of [
+      [{ [WRITER_FAMILY_LABEL]: "mistral" }, "mistral"],
+      [{ writer: "claude+mistral" }, "claude+mistral"],
+      [{ writer: "" }, "?"],
+    ]) {
+      const { ctx, creates } = swCtx({ vsHome });
+      await callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels });
+      assert.equal(creates[0].labels[WRITER_FAMILY_LABEL], stamp, JSON.stringify(labels));
+      assert.equal(creates[0].env[WRITER_FAMILY_ENV], stamp, JSON.stringify(labels));
+    }
+  }),
+);
+
+// ---- r3 rn-c8c58f1e8300 H1: array writer labels were validated (writerTokensOf) but their families were dropped
+// (explicitWriterFamilies read clean(array) = ""), and spawn_worker then stripped the original stamp: ["gemini"] routed a
+// gemini-4-neon Review. One reader (readWriterValue) now does both, through spawn_worker -> the real hook.
+test(
+  "r3 H1: readWriterValue reads arrays like strings (families + invalid from one token pass)",
+  () => {
+    assert.deepEqual(readWriterValue(["gemini"]), { families: ["gemini"], invalid: [] });
+    assert.deepEqual(readWriterValue(["gemini", "claude"]), { families: ["gemini", "claude"], invalid: [] });
+    assert.deepEqual(readWriterValue(["gemini", "mistral"]), { families: ["gemini"], invalid: ["mistral"] });
+    assert.deepEqual(readWriterValue("gemini+claude"), readWriterValue(["gemini", "claude"]));
+    // r4: an array entry is split like a string (split-and-validate): "gemini+mistral" = gemini + an invalid mistral.
+    assert.deepEqual(readWriterValue(["gemini+mistral"]), { families: ["gemini"], invalid: ["mistral"] });
+    assert.deepEqual(readWriterValue([null, ""]), { families: [], invalid: [""] });
+    assert.deepEqual(readWriterValue(undefined), { families: [], invalid: [] });
+    for (const k of ["writer", "writerFamily", "writer-family", WRITER_FAMILY_LABEL]) {
+      assert.deepEqual(explicitWriterFamilies({ [k]: ["gemini", "claude"] }), ["gemini", "claude"], k);
+      assert.deepEqual(invalidWriterTokens({ [k]: ["gemini", "claude"] }), [], k);
+    }
+    // r4: the entry's pieces are stamped like a string's (the invalid piece stays, so the hook refuses).
+    assert.deepEqual(writerStampOf({ writer: ["gemini+mistral"] }), ["gemini", "mistral"]);
+    assert.deepEqual(writerStampOf({ writer: ["gemini", ""] }), ["gemini", "?"]);
+  },
+);
+
+test(
+  "r3 H1 spawn_worker -> hook: array writer labels exclude every writer family (writer and vs.writer-family keys)",
+  withEnv(async ({ vsHome }) => {
+    const h = harness();
+    try {
+      for (const key of ["writer", WRITER_FAMILY_LABEL]) {
+        const families = (req) => reviewFamilyOf(req.config.provider, req.config.model);
+        for (const [value, excluded] of [
+          ["gemini", ["gemini"]],
+          [["gemini"], ["gemini"]],
+          [["gemini", "claude"], ["gemini", "claude"]],
+          [["claude", "gemini"], ["gemini", "claude"]],
+        ]) {
+          const why = `${key}=${JSON.stringify(value)}`;
+          const { ctx, creates } = swCtx({ vsHome, hook: h.hook });
+          let refused = null;
+          try {
+            await callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: value } });
+          } catch (e) {
+            refused = e;
+          }
+          if (refused) {
+            // Every other family capped/unrunnable: the review waits, naming every writer family (never routes same-family).
+            assert.equal(refused.code, "REVIEW_WAITS_WRITER_FAMILY", `${why}: ${refused.message}`);
+            for (const f of excluded) assert.match(refused.message, new RegExp(f), why);
+            continue;
+          }
+          assert.equal(creates.length, 1, why);
+          const req = creates[0];
+          // The stamp carries every family the array named, and the reviewer is none of them.
+          assert.deepEqual(req.labels[WRITER_FAMILY_LABEL].split("+").sort(), [...excluded].sort(), why);
+          assert.equal(req.env[WRITER_FAMILY_ENV], req.labels[WRITER_FAMILY_LABEL], why);
+          assert.ok(!excluded.includes(families(req)), `${why}: routed ${req.config.provider}/${req.config.model} (${families(req)})`);
+        }
+        // A known + unknown array still refuses (writer family unknown), through the same reader.
+        const { ctx } = swCtx({ vsHome, hook: h.hook });
+        await assert.rejects(
+          () => callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: ["gemini", "mistral"] } }),
+          UNKNOWN_WRITER,
+          `${key} gemini+mistral`,
+        );
+        // r4: one array entry holding "gemini+mistral" splits like the string: the mistral piece refuses the writer.
+        await assert.rejects(
+          () => callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: ["gemini+mistral"] } }),
+          UNKNOWN_WRITER,
+          `${key} one entry gemini+mistral`,
+        );
+      }
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+// ---- r4 rn-ffa6be89bd26 H1: a separator inside one array entry reached reviewFamilyOf whole and its prefix match won:
+// ["claude-sonnet-5-5+gemini"] stamped claude and routed a Gemini reviewer, ["deepseek+gemini"] stamped deepseek. Now
+// (split-and-validate) array entries split like strings and the resolver reads only whole ids, on every label key.
+const R4_KEYS = ["writer", "writerFamily", "writer-family", WRITER_FAMILY_LABEL];
+// [value, families it names (all excluded), refused as unknown?]
+const R4_CASES = [
+  [["claude-sonnet-5-5+gemini"], ["claude", "gemini"], false],
+  [["deepseek+gemini"], ["deepseek", "gemini"], false],
+  [["claude+gemini"], ["claude", "gemini"], false],
+  [["claude-sonnet-5-5-gemini"], [], true],
+  [["deepseekgemini"], [], true],
+  ["claude-sonnet-5-5+gemini", ["claude", "gemini"], false],
+  ["deepseek+gemini", ["deepseek", "gemini"], false],
+];
+
+test("r4: stamp round-trip: the stamp re-reads as the same families, and stays invalid when the value was", () => {
+  for (const key of R4_KEYS) {
+    for (const [value, families, refused] of R4_CASES) {
+      const why = `${key}=${JSON.stringify(value)}`;
+      const stamp = writerStampOf({ [key]: value });
+      const back = readWriterValue(stamp.join("+"));
+      assert.deepEqual([...back.families].sort(), [...families].sort(), why);
+      assert.deepEqual([...readWriterValue(value).families].sort(), [...families].sort(), why);
+      assert.equal(back.invalid.length > 0, refused, why);
+      assert.equal(invalidWriterTokens({ [key]: value }).length > 0, refused, why);
+      // An array value and the same text as a string read alike.
+      if (Array.isArray(value)) assert.deepEqual(readWriterValue(value), readWriterValue(value.join("+")), why);
+    }
+  }
+});
+
+test(
+  "r4 spawn_worker -> hook: compound entries exclude every named family; partial ids refuse (all four label keys)",
+  withEnv(async ({ vsHome }) => {
+    const h = harness();
+    try {
+      for (const key of R4_KEYS) {
+        for (const [value, excluded, refusedAsUnknown] of R4_CASES) {
+          const why = `${key}=${JSON.stringify(value)}`;
+          const { ctx, creates } = swCtx({ vsHome, hook: h.hook });
+          let refused = null;
+          try {
+            await callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: value } });
+          } catch (e) {
+            refused = e;
+          }
+          if (refusedAsUnknown) {
+            assert.ok(refused && UNKNOWN_WRITER(refused), `${why}: ${refused?.message ?? `routed ${creates[0]?.config?.provider}/${creates[0]?.config?.model}`}`);
+            continue;
+          }
+          if (refused) {
+            // No other family left: the review waits, naming every writer family (never same-family, never "unknown").
+            assert.equal(refused.code, "REVIEW_WAITS_WRITER_FAMILY", `${why}: ${refused.message}`);
+            assert.ok(!UNKNOWN_WRITER(refused), `${why}: ${refused.message}`);
+            for (const f of excluded) assert.match(refused.message, new RegExp(f), why);
+            continue;
+          }
+          assert.equal(creates.length, 1, why);
+          const req = creates[0];
+          assert.deepEqual(req.labels[WRITER_FAMILY_LABEL].split("+").sort(), [...excluded].sort(), why);
+          assert.equal(req.env[WRITER_FAMILY_ENV], req.labels[WRITER_FAMILY_LABEL], why);
+          const landed = reviewFamilyOf(req.config.provider, req.config.model);
+          assert.ok(landed && !excluded.includes(landed), `${why}: routed ${req.config.provider}/${req.config.model} (${landed})`);
+        }
+      }
+    } finally {
+      h.stop?.();
+    }
+  }),
+);

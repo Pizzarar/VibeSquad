@@ -1,5 +1,6 @@
 // Browser-safe defaults shared by the offline picker, profiles API and failover bootstrap.
 import { PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
+import { andList, planningDocsReviewText } from "./review-rule.mjs";
 
 // Preserve stored profile identities and adapter settings across registry updates.
 const legacyIds = {
@@ -13,10 +14,17 @@ export function coordinatorProviders(registry = PROVIDERS) {
     const model = active.find(m => m.family === provider.family && m.bestRoles?.some(r => r.stakes === "top"))
       ?? active[0] ?? provider.models.find(m => m.status === "trial");
     if (!model) return [];
-    const label = id === "antigravity-cli" ? MODEL_FAMILIES[provider.family].label : provider.label;
+    const label = coordinatorLabel(id, registry);
     // Codex negotiates its model from the live session. The catalog may differ by login.
     return [{ id, label, status: model.status, model: id === "codex" ? "" : model.id, disabled: false }];
   });
+}
+
+/** The provider's name in coordinator profile names ("Lead - Gemini"): antigravity-cli shows its model family. */
+export function coordinatorLabel(id, registry = PROVIDERS) {
+  const provider = registry[id];
+  if (!provider) return id;
+  return id === "antigravity-cli" ? MODEL_FAMILIES[provider.family]?.label ?? provider.label : provider.label;
 }
 
 export const COORDINATOR_PROVIDERS = coordinatorProviders();
@@ -48,12 +56,23 @@ export const COORDINATOR_PROFILES = ["lead", "brainstorm"].flatMap(role => {
   }));
 });
 
+// U4 (@mod PLAN_AGNOSTIC_FIX_1212): the per-provider tail is derived from the registry for every provider, no per-family case.
+// Lead: who reviews its planning docs (server/review-rule.mjs, the rule the server routes Review by).
+// Brainstorm: where it sits on the Brainstorm chain (ROLE_PROVIDER_CHAINS.brainstorm); the chain head gets no tail.
 export function coordinatorBody(profile, lead, brainstorm) {
-  const body = profile.role === "lead" ? lead : brainstorm;
-  if (profile.provider !== "antigravity-cli") return body;
-  return body + (profile.role === "lead"
-    ? "\nYour planning docs are Gemini-written, so Review with provider=claude reviews them."
-    : "\nBrainstorm on Gemini: the failover when Claude is capped, or picked with provider=antigravity-cli. Judge it like any role: first-try results, then fix-after-merge, then fit; $ only breaks ties.");
+  if (profile.role === "lead") {
+    const docs = planningDocsReviewText(PROVIDERS[profile.provider]?.family ?? "");
+    return docs ? `${lead}\n${docs}` : lead;
+  }
+  const chain = ROLE_PROVIDER_CHAINS.brainstorm;
+  const i = chain.indexOf(profile.provider);
+  if (i === 0) return brainstorm;
+  const name = coordinatorLabel(profile.provider);
+  const before = chain.slice(0, Math.max(i, 0)).map((id) => coordinatorLabel(id));
+  const where = i > 0
+    ? `the failover when ${andList(before)} ${before.length > 1 ? "are" : "is"} capped, or picked with provider=${profile.provider}`
+    : `not on the automatic Brainstorm chain; runs only when picked with provider=${profile.provider}`;
+  return `${brainstorm}\nBrainstorm on ${name}: ${where}. Judge it like any role: first-try results, then fix-after-merge, then fit; $ only breaks ties.`;
 }
 
 export function registryLabel(key, familyFirst = false) {

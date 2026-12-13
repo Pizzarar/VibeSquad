@@ -15,7 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, canonicalFamily, crossLineProviderOf } from "./provider-registry.mjs";
+import { ROUTE_POOLS, crossLineProviderOf } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -32,7 +32,8 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { crossLineBlocker, crossLineVerdict, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, splitDisabledWaits } from "./review-writer.mjs";
+import { crossLineBlocker, crossLineVerdict, reviewFamilyOf, routeFamiliesOf, splitDisabledWaits } from "./review-writer.mjs";
+import { reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
 export { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, isForeignModel, parseRouteOverride, routeOverrideLabel } from "./route-override.mjs";
@@ -196,13 +197,26 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   // idea-1517: a Review spawn whose writer family is known never routes into it (review-writer.mjs). The role's chain loses
   // the writer's route families before the walk; an empty chain or an all-capped rest refuses (`reviewWaits`) instead of
   // falling back to the first (capped or same-family) hop.
-  const writers = isReviewRole(found0.key) ? (Array.isArray(writerFamilies) ? writerFamilies : parseWriterFamilies(writerFamilies))
-        .filter(Boolean)
-        .map((f) => canonicalFamily(f) || f) // B1: an old `opencode` writer reads as deepseek
-    : [];
-  const writerRoute = new Set(writers.flatMap(routeFamiliesOf));
+  // U4: that is review-rule.mjs reviewRuleFor, the ONE rule for every writer family (no per-family case). Array entries are
+  // read like a label token (reviewFamilyOf: a family, alias, provider or model id; B1: an old `opencode` writer reads as
+  // deepseek); an entry that names no known family ("", "mistral") fails closed: the review waits, pinned or not.
+  // A string ("claude+gemini") is split and read token by token the same way: parseWriterFamilies would drop an unknown
+  // token silently (fail open), so it is not used here. r2 (rn-919b2d98d937 H1): review-rule.mjs writerTokensOf, never a
+  // filter: only an omitted writer or [] is "no writer"; an explicit null, "" or whitespace is an unknown token (waits).
+  // r4 (rn-ffa6be89bd26 H1): array entries split like strings; reviewFamilyOf reads only whole ids, so a partial match
+  // ("claude-sonnet-5-5-gemini", "deepseekgemini") is an unknown token here too.
+  const writerTokens = !isReviewRole(found0.key)
+    ? []
+    : writerTokensOf(writerFamilies).map((f) => reviewFamilyOf(f) || String(f ?? "").trim());
   const order0 = found0.role.providers ?? [];
-  const order = writerRoute.size ? order0.filter((p) => !writerRoute.has(routeProviderFamily(p))) : order0;
+  const rule = reviewRuleFor(writerTokens, { chain: order0, routeOf: routeProviderFamily });
+  if (rule.reason === "writer-family-unknown") {
+    const writer = [...rule.writers, ...rule.unknown.map((u) => u || "?")];
+    return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "unknown", writer, pinned: "", waitingOn: [] } };
+  }
+  const writers = rule.writers;
+  const writerRoute = new Set(writers.flatMap(routeFamiliesOf));
+  const order = writerRoute.size ? rule.order : order0;
   if (writerRoute.size && order.length !== order0.length) {
     table = { ...table, [found0.key]: { ...found0.role, providers: [...order] } };
   }
@@ -296,7 +310,8 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
     if (reviewWaits && lineData) {
       let refused = "";
       let refusedFamily = "";
-      for (const family of writers) {
+      // U4: the writer families the rule lets review themselves (review lines + an own provider), writer order.
+      for (const { family } of rule.self) {
         if (!lineData[family]) continue;
         const cross = crossLineRoute({ family, data: lineData[family], writers, writersUnresolved, caps: capList, stakes, roleTier: found.role.tier, rungs, base, table, found, explicit, ovProvider, ovModel });
         if (cross?.refused) {
@@ -392,7 +407,8 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     return ambiguous ? { refused: ambiguous.v.reason } : null;
   }
   const crossTable = { ...table, [found.key]: { ...table[found.key], providers: [provider] } };
-  const route = resolveRoute({ ...base, ...(family === "claude" ? { directClaude: true } : {}), explicit: { provider, model } }, { roles: crossTable });
+  // directClaude: the route is the family's own provider, never a pool walked beside it (a no-op for a family without one).
+  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model } }, { roles: crossTable });
   if (!route?.provider || route.capped || route.provider !== provider) return null;
   const v = crossLineVerdict({ ...pre, reviewerModel: route.model });
   if (!v.ok) return null;
