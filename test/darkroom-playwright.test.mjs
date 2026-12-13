@@ -32,6 +32,12 @@ test("Darkroom project and generated media support navigation, annotations, crop
     size: 0, modifiedAt: now, lane: "lighttable", unit: "D4b", round: 2, kind: "cast",
     verdict: "PASS", tags: ["edge detail"], prompt: "Ink against frosted glass", promotedTo: "art/frame.svg",
   };
+  const longKind = "long-manifest-kind-that-must-fit-within-the-media-bin";
+  const otherGenerated = { source: "generated", path: "other.ogg", kind: longKind };
+  const legacyItems = [
+    { source: "scratch", path: "scratch.ogg" },
+    { source: "repo-scratch", path: "repo-scratch.ogg" },
+  ];
   const png = new PNG({ width: 160, height: 100 });
   png.data.fill(255);
   const pngBytes = PNG.sync.write(png);
@@ -85,7 +91,9 @@ test("Darkroom project and generated media support navigation, annotations, crop
           if (url.pathname.endsWith("/generated")) {
             generatedRequests += 1;
             if (generatedRequests === 1) return route.fulfill({ status: 503 });
-            return route.fulfill({ json: { items: [generated], counts: { generated: 1, scratch: 0, repoScratch: 0 }, truncated: false } });
+            return route.fulfill({ json: {
+              items: [generated, otherGenerated, ...legacyItems], counts: { generated: 2, scratch: 1, repoScratch: 1 }, truncated: false,
+            } });
           }
           assert.equal(url.searchParams.get("source"), "generated");
           assert.equal(url.searchParams.get("path"), generated.path);
@@ -137,11 +145,21 @@ test("Darkroom project and generated media support navigation, annotations, crop
       await retryMedia.click();
     }
     await bin.getByRole("button", { name: "example.ogg" }).waitFor();
-    assert.equal(await retryMedia.count(), 0);
+    await mediaError.waitFor();
+    assert.equal(await mediaError.textContent(), "Could not load generated media.");
     await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "Generated" }).click();
-    await bin.getByText("No generated media available.").waitFor();
+    assert.equal(await bin.getByText("No generated media available.").count(), 0);
     await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "Project" }).click();
     await bin.getByRole("button", { name: "example.ogg" }).waitFor();
+    assert.equal(await mediaError.count(), 0);
+    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "All", exact: true }).click();
+    await retryMedia.click();
+    await bin.getByRole("button", { name: generated.path, exact: true }).getByText("generated · r2 · PASS").waitFor();
+    for (const { path, source } of legacyItems) {
+      await bin.getByRole("button", { name: path, exact: true }).getByText(source, { exact: true }).waitFor();
+    }
+    assert.equal(await retryMedia.count(), 0);
+    assert.equal(mediaRequests, 3);
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.waitForURL((url) => !url.searchParams.has("dr"));
     await page.getByTestId("project-tab-code").waitFor();
@@ -302,13 +320,24 @@ test("Darkroom project and generated media support navigation, annotations, crop
     const generatedRow = bin.getByRole("button", { name: generated.path, exact: true });
     await generatedRow.waitFor();
     assert.equal(await bin.getByRole("button", { name: "art/frame.svg", exact: true }).count(), 0);
-    const cast = bin.getByRole("group", { name: "Manifest kind" }).getByRole("button", { name: "cast", exact: true });
-    await cast.click();
+    const manifestKind = bin.getByRole("combobox", { name: "Manifest kind" });
+    const groupToggle = bin.getByRole("button", { name: "Group by folder" });
+    assert.equal(await manifestKind.inputValue(), "");
+    await manifestKind.selectOption(longKind);
+    await bin.getByRole("button", { name: otherGenerated.path, exact: true }).waitFor();
+    assert.equal(await generatedRow.count(), 0);
+    await manifestKind.selectOption("cast");
     for (const theme of ["dark", "light"]) {
       await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
-      for (const control of [generatedSource, cast]) {
-        assert.equal(await control.evaluate((button) => getComputedStyle(button).color), "rgb(79, 214, 207)");
-        assert.equal(await control.getAttribute("aria-pressed"), "true");
+      assert.equal(await generatedSource.evaluate((button) => getComputedStyle(button).color), "rgb(79, 214, 207)");
+      assert.equal(await generatedSource.getAttribute("aria-pressed"), "true");
+      const selectBox = await manifestKind.boundingBox();
+      const toggleBox = await groupToggle.boundingBox();
+      const binBox = await bin.boundingBox();
+      assert.ok(selectBox.x >= toggleBox.x + toggleBox.width && selectBox.x + selectBox.width <= binBox.x + binBox.width);
+      assert.ok(Math.abs(selectBox.y - toggleBox.y) < 2);
+      for (const control of [generatedSource, groupToggle, manifestKind]) {
+        assert.equal(await control.evaluate((element) => getComputedStyle(element).borderRadius), "6px");
       }
     }
     const search = bin.getByRole("searchbox");
@@ -320,6 +349,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     }
     await generatedRow.click();
     await page.locator(".dr-manifest").getByText("lighttable · D4b · r2 · PASS").waitFor();
+    assert.equal(await page.locator(".dr-source-badge").evaluate((element) => getComputedStyle(element).borderRadius), "999px");
     await page.getByRole("button", { name: "100%", exact: true }).click();
     await page.waitForFunction(() => document.querySelector(".dr-stage-image")?.naturalWidth === 160);
     const generatedFrame = await imageBounds(page);

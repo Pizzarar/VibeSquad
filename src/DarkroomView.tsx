@@ -65,6 +65,8 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
   const [failed, setFailed] = useState(false);
   const image = asset.kind === "image";
   const media = useMedia(cwd, asset, image && visible);
+  const manifest = asset.manifest;
+  const sourceDetails = manifest && [manifest.source, roundToken(manifest.round), manifest.verdict].filter(Boolean).join(" · ");
   useEffect(() => {
     if (selected) row.current?.scrollIntoView({ block: "nearest" });
   }, [selected]);
@@ -91,6 +93,7 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
       <span className="dr-asset-text">
         <strong>{asset.name}</strong>
         <span title={asset.path}>{asset.path}</span>
+        {sourceDetails && <span title={sourceDetails}>{sourceDetails}</span>}
         {media && "size" in media && <span>{imageSize && `${dimensions(imageSize)} · `}{formatFileSize(media.size)}</span>}
       </span>
     </button>
@@ -354,7 +357,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
 }) {
   const storybookPresent = useStorybookPresent(projectId);
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
-  const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex | null>();
+  const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex>();
+  const [generatedError, setGeneratedError] = useState("");
+  const [generatedLoadAttempt, setGeneratedLoadAttempt] = useState(0);
   const [source, setSource] = useState<SourceFilter>("all");
   const [manifestKind, setManifestKind] = useState("");
   const [error, setError] = useState("");
@@ -377,14 +382,15 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     if (!cwd) return;
     const abort = new AbortController();
     fetch(generatedMediaUrl(cwd), { signal: abort.signal }).then(async (response) => {
-      if (!response.ok) return null;
+      if (!response.ok) throw new Error("Could not load generated media.");
       const result = await response.json();
-      return Array.isArray(result?.items) ? result : null;
-    }).catch(() => null).then((result) => {
+      if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
       if (!abort.signal.aborted) setGeneratedIndex(result);
+    }).catch(() => {
+      if (!abort.signal.aborted) setGeneratedError("Could not load generated media.");
     });
     return () => abort.abort();
-  }, [cwd]);
+  }, [cwd, generatedLoadAttempt]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector(".modal-back, [role='dialog']")) return;
@@ -454,22 +460,30 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {([["all", "All"], ["project", "Project"], ["generated", "Generated"]] as const).map(([key, label]) =>
               <button key={key} type="button" aria-pressed={source === key} onClick={() => setSource(key)}>{label}</button>)}
           </div>
-          {source !== "project" && manifestKinds.length > 0 && <div className="dr-toolbar dr-filters" role="group" aria-label="Manifest kind">
-            <button type="button" aria-pressed={!manifestKind} onClick={() => setManifestKind("")}>Any kind</button>
-            {manifestKinds.map((value) => <button key={value} type="button" title={value}
-              aria-pressed={manifestKind === value} onClick={() => setManifestKind(value)}>{value}</button>)}
-          </div>}
-          <div className="dr-toolbar" role="group" aria-label="Media kind">
-            {([["all", "All"], ["image", "Images"], ["audio", "Audio"], ["video", "Video"]] as const).map(([key, label]) =>
+          <div className="dr-toolbar dr-filters" role="group" aria-label="Media kind">
+            {([["all", "All types"], ["image", "Images"], ["audio", "Audio"], ["video", "Video"]] as const).map(([key, label]) =>
               <button key={key} aria-pressed={kind === key} onClick={() => setKind(key)}>{label}</button>)}
           </div>
-          <button className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
+          <div className="dr-toolbar dr-bin-options">
+            <button type="button" className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
+            {source !== "project" && manifestKinds.length > 0 && (
+              <select aria-label="Manifest kind" value={manifestKind} onChange={(e) => setManifestKind(e.target.value)}>
+                <option value="">Any kind</option>
+                {manifestKinds.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            )}
+          </div>
           {((source !== "generated" && index?.truncated) || (source !== "project" && generatedIndex?.truncated)) && <p className="dr-bin-status" role="status">Media index limit reached. Some files are omitted.</p>}
           <div className="dr-assets">
+            {source !== "project" && generatedError && <div className="dr-toolbar dr-bin-error">
+              <p className="dr-bin-status" role="alert">{generatedError}</p>
+              <button type="button" onClick={() => { setGeneratedError(""); setGeneratedLoadAttempt(attempt => attempt + 1); }}>Retry</button>
+            </div>}
             {error ? <div>
               <p className="dr-bin-status" role="alert">{error}</p>
               <button type="button" onClick={() => { setError(""); setLoadAttempt(attempt => attempt + 1); }}>Retry</button>
             </div> : !index ? <p className="dr-bin-status" role="status">Indexing media…</p>
+              : source === "generated" && generatedError ? null
               : source === "generated" && generatedIndex === undefined ? <p className="dr-bin-status" role="status">Indexing generated media…</p>
               : source === "generated" && !generatedAssets.length ? <p className="dr-bin-status" role="status">No generated media available.</p>
               : groups.size === 0 ? <p className="dr-bin-status" role="status">{assets.length ? "No matching media." : "No media files found."}</p>
