@@ -11,7 +11,7 @@
 // model-ids.mjs re-exports these under the names every caller already uses.
 /** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
 export const AGY_CLAUDE_FAMILY = "agy-claude";
-export const ANTIGRAVITY_PROVIDER_ID = "antigravity-cli";
+const ANTIGRAVITY_PROVIDER_ID = "antigravity-cli";
 const AGY_SHARED_USAGE_KEY = "antigravity-cli/claude-gpt";
 /** Route pool for Qwen on opencode: its own ladder slots and cap key. */
 export const OPENCODE_QWEN_POOL = "opencode-qwen";
@@ -108,6 +108,7 @@ export const MODEL_FAMILIES = deepFreeze({
   gemini: {
     label: "Gemini",
     workflow: {
+      legacyReviewerFallback: true,
       arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" },
       usageProviderAlias: /antigravity|gemini/,
       usageDirectProvider: ANTIGRAVITY_PROVIDER_ID,
@@ -212,6 +213,7 @@ const providerEntries = {
       requiredArgs: /--(?:input-format|output-format)\s+stream-json\b|--strict-mcp-config\b|\s-p(?:\s|$)/i,
     },
     compact: { focus: true },
+    usageReview: { recordKey: "opus", overrideOption: "runOpus", args: ["-p", "--model"], modelKey: "NATIVE_OPUS_MODEL" },
     coordinator: {
       ids: { lead: "agent_profile_mut29zs5_43hj7ob2leq", brainstorm: "agent_profile_mvtxojgu_d9xphn5qczt" },
       color: "orange", effort: "medium",
@@ -313,7 +315,7 @@ const providerEntries = {
       requiredArgs: /\bacp\b/i,
       wrapped: /(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i,
     },
-    usageReview: { promptFile: true, recordKey: "gemini" },
+    usageReview: { recordKey: "gemini", overrideOption: "runGemini", args: ["-p"], promptFile: true },
     // Legacy usage records group these model IDs separately on the provider and its old alias.
     usageWorkflow: { aliases: ["agy"], modelFamily: ["claude", /^claude-(?:opus|sonnet)-/i] },
     usageTable: {
@@ -922,6 +924,237 @@ export function modelRowByKey(key) {
 }
 /** The model id behind a model-ids.mjs constant key. */
 export const modelIdByKey = (key) => routeId(modelRowByKey(key));
+
+// Historical snapshots, independent of current routing and pack ordering.
+export const LEGACY_COORDINATOR_DEFAULTS = deepFreeze([
+  ["claude", ANTIGRAVITY_PROVIDER_ID, "opencode"],
+  ["claude", ANTIGRAVITY_PROVIDER_ID, "codex", "opencode"],
+  ["claude", ANTIGRAVITY_PROVIDER_ID],
+]);
+
+// v1 mode source groups, in historical provider order. A group can include a saved-only alias
+// before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.
+export const LEGACY_ROLE_MODE_NAMES = deepFreeze({
+  planner: [["Planner - Sonnet"], ["Lead - Gemini"], ["Senior Reasoning - DSP"]],
+  implement: [["Implement - Sonnet"], ["Implement - Gemini (trial)", "Lead - Gemini"], ["Work Order - DSP"]],
+  "work-order": [["Work Order - DSP"], ["Implement - Sonnet"], ["Lead - Gemini"]],
+  review: [["Review - Gemini"], ["Review - Sonnet"], ["Work Order - DSP"]],
+  "ux-review": [["UX Reviewer - Opus"], ["Art Director - Gemini"]],
+  "pre-check": [["Pre-check - Flash"], ["Check - Haiku"], ["Audit - DSF"]],
+  "art-director": [["Art Director - Gemini"], ["Art Painter - Opus"], ["Work Order - DSP"]],
+  "art-painter": [["Art Painter - Opus"], ["Art Director - Gemini"], ["Work Order - DSP"]],
+});
+
+// Shipped v1 worker profiles. Model keys identify both the model and its owning provider.
+const PACK_WORKERS = [
+  {
+    id: "agent_profile_mvudgq9z_vbjndxtxxfg",
+    name: "Spec - Opus",
+    icon: "fileText",
+    color: "indigo",
+    modelKey: "NATIVE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvudhaxu_z0e5uc53htl",
+    name: "Planner - Sonnet",
+    icon: "compass",
+    color: "emerald",
+    modelKey: "NATIVE_SONNET_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mut1e4lx_us7pdrypi8q",
+    name: "Implement - Sonnet",
+    mcpExtras: ["playwright"],
+    icon: "terminal",
+    color: "orange",
+    modelKey: "NATIVE_SONNET_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mut1ermy_d30l6lq8qeh",
+    name: "Implement - Opus",
+    mcpExtras: ["playwright"],
+    icon: "terminal",
+    color: "orange",
+    modelKey: "NATIVE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvudibrj_5i1m1t2onb9",
+    name: "Work Order - DSP",
+    icon: "terminal",
+    color: "blue",
+    modelKey: "DEEPSEEK_TOP_MODEL",
+    modeId: "build",
+    thinkingOptionId: "high",
+    featureValues: {
+      auto_accept: true,
+    },
+  },
+  {
+    id: "agent_profile_mut1pwtx_5vn0k6kykj",
+    name: "Mechanical - DSF",
+    icon: "wrench",
+    color: "blue",
+    modelKey: "DEEPSEEK_CHEAP_MODEL",
+    modeId: "build",
+    thinkingOptionId: "default",
+    featureValues: {
+      auto_accept: true,
+    },
+  },
+  {
+    id: "agent_profile_mut1qpl3_5g9byvuwmd",
+    name: "Audit - DSF",
+    icon: "fileText",
+    color: "blue",
+    modelKey: "DEEPSEEK_CHEAP_MODEL",
+    modeId: "plan",
+    thinkingOptionId: "default",
+    featureValues: {
+      auto_accept: true,
+    },
+  },
+  {
+    id: "agent_profile_mut1flqr_vtuwucehsdk",
+    name: "Review - Sonnet",
+    mcpExtras: ["playwright"],
+    icon: "search",
+    color: "orange",
+    modelKey: "NATIVE_SONNET_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvdsk3gf_8xrqtncy3ly",
+    name: "Review - Gemini",
+    mcpExtras: ["playwright"],
+    icon: "search",
+    color: "emerald",
+    modelKey: "GEMINI_TOP_MODEL",
+    modeId: "default",
+    thinkingOptionId: "medium",
+    featureValues: {
+      approvalPolicy: "skip",
+    },
+  },
+  {
+    id: "agent_profile_mvwio5b4_e8sm15468n",
+    name: "Check - Haiku",
+    modelKey: "NATIVE_HAIKU_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "low",
+  },
+  {
+    id: "agent_profile_mvudk4px_3gkch41gmqx",
+    name: "Pre-check - Flash",
+    icon: "search",
+    color: "emerald",
+    modelKey: "GEMINI_CHEAP_MODEL",
+    modeId: "default",
+    thinkingOptionId: "low",
+    featureValues: {
+      approvalPolicy: "skip",
+    },
+  },
+  {
+    id: "agent_profile_mvudixp2_tgnpgduunt",
+    name: "Scout - Flash",
+    icon: "search",
+    color: "emerald",
+    modelKey: "GEMINI_CHEAP_MODEL",
+    modeId: "plan",
+    thinkingOptionId: "low",
+    featureValues: {
+      approvalPolicy: "skip",
+    },
+  },
+  {
+    id: "agent_profile_mvso6xcl_hk9afi1fz2r",
+    name: "Art Director - Gemini",
+    mcpExtras: ["playwright"],
+    icon: "palette",
+    color: "emerald",
+    modelKey: "GEMINI_TOP_MODEL",
+    modeId: "accept-edits",
+    thinkingOptionId: "medium",
+    featureValues: {
+      approvalPolicy: "skip",
+      sandbox: "off",
+      shareMcp: "off",
+    },
+  },
+  {
+    id: "agent_profile_mvwjrb2k_enr1rgj8hg5",
+    name: "Art Painter - Opus",
+    mcpExtras: ["playwright"],
+    modelKey: "NATIVE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvubmm57_98bxdnpwdc8",
+    name: "Senior Reasoning - DSP",
+    icon: "brain",
+    color: "sky",
+    modelKey: "DEEPSEEK_TOP_MODEL",
+    modeId: "build",
+    thinkingOptionId: "high",
+  },
+  {
+    id: "agent_profile_muxrvw01_ux0reviewer",
+    name: "UX Reviewer - Opus",
+    mcpExtras: ["playwright"],
+    icon: "search",
+    color: "emerald",
+    modelKey: "NATIVE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+];
+
+const packModelRows = new Map(registry.filter(row => row.key).map(row => [row.key, row]));
+export const PACK_WORKER_PROFILES = deepFreeze(PACK_WORKERS.flatMap(({ modelKey, ...profile }) => {
+  const row = packModelRows.get(modelKey);
+  return row ? [{ ...profile, role: "worker", provider: row.provider, model: routeId(row) }] : [];
+}));
+
+// Standalone failover (before profiles.mjs registers the full pack) has its own historical order and effort defaults.
+const FALLBACK_WORKERS = [
+  "Spec - Opus",
+  "Planner - Sonnet",
+  "Implement - Sonnet",
+  "Implement - Opus",
+  "Review - Sonnet",
+  "Review - Gemini",
+  "Check - Haiku",
+  "Pre-check - Flash",
+  "Art Director - Gemini",
+  "Art Painter - Opus",
+  "Work Order - DSP",
+  "Mechanical - DSF",
+  "Audit - DSF",
+  "Senior Reasoning - DSP",
+];
+const fallbackEffort = { "Mechanical - DSF": "medium", "Audit - DSF": "medium" };
+const packWorkersByName = new Map(PACK_WORKER_PROFILES.map(profile => [profile.name, profile]));
+export const PACK_FALLBACK_PROFILES = deepFreeze(FALLBACK_WORKERS.flatMap(name => {
+  const profile = packWorkersByName.get(name);
+  if (!profile) return [];
+  const { role, provider, model, modeId, thinkingOptionId } = profile;
+  const featureValues = PROVIDERS[provider].featureValues;
+  return [{
+    name, role, provider, model, modeId,
+    thinkingOptionId: fallbackEffort[name] ?? thinkingOptionId,
+    ...(featureValues ? { featureValues: { ...featureValues, ...profile.featureValues } } : {}),
+  }];
+}));
 
 const ISO_TIMESTAMP = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 function workaroundStart(marker) {

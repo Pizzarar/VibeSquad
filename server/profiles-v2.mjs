@@ -29,18 +29,13 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { ANTIGRAVITY_PROVIDER_ID, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
 export const PROFILES_BACKUP_SUFFIX = ".bak-p5";
 
-// Historical snapshots, independent of current routing and pack ordering.
-const coordinatorDefaults = [
-  [PROVIDERS.claude.id, ANTIGRAVITY_PROVIDER_ID, PROVIDERS.opencode.id],
-  [PROVIDERS.claude.id, ANTIGRAVITY_PROVIDER_ID, PROVIDERS.codex.id, PROVIDERS.opencode.id],
-  [PROVIDERS.claude.id, ANTIGRAVITY_PROVIDER_ID],
-];
+const packProviderByName = new Map(DEFAULT_PACK_PROFILES.map(({ name, provider }) => [name, provider]));
 
 /**
  * role -> provider -> v1 profile names to copy that provider's mode from, first found wins (user file, then the shipped
@@ -54,28 +49,13 @@ export const ROLE_MODE_SOURCES = deepFreeze({
     }
     return [role, sources];
   })),
-  planner: { [PROVIDERS.claude.id]: ["Planner - Sonnet"], [ANTIGRAVITY_PROVIDER_ID]: ["Lead - Gemini"], [PROVIDERS.opencode.id]: ["Senior Reasoning - DSP"] },
-  implement: {
-    [PROVIDERS.claude.id]: ["Implement - Sonnet"],
-    [ANTIGRAVITY_PROVIDER_ID]: ["Implement - Gemini (trial)", "Lead - Gemini"],
-    [PROVIDERS.opencode.id]: ["Work Order - DSP"],
-  },
-  "work-order": { [PROVIDERS.opencode.id]: ["Work Order - DSP"], [PROVIDERS.claude.id]: ["Implement - Sonnet"], [ANTIGRAVITY_PROVIDER_ID]: ["Lead - Gemini"] },
-  review: { [ANTIGRAVITY_PROVIDER_ID]: ["Review - Gemini"], [PROVIDERS.claude.id]: ["Review - Sonnet"], [PROVIDERS.opencode.id]: ["Work Order - DSP"] },
-  // R1 fu: no Gemini UX profile ships; the Gemini mode is the visual-judging Art Director's (a cross-role hop, so the
-  // prompt stays the role's own UX brief).
-  "ux-review": { [PROVIDERS.claude.id]: ["UX Reviewer - Opus"], [ANTIGRAVITY_PROVIDER_ID]: ["Art Director - Gemini"] },
-  "pre-check": { [ANTIGRAVITY_PROVIDER_ID]: ["Pre-check - Flash"], [PROVIDERS.claude.id]: ["Check - Haiku"], [PROVIDERS.opencode.id]: ["Audit - DSF"] },
-  "art-director": {
-    [ANTIGRAVITY_PROVIDER_ID]: ["Art Director - Gemini"],
-    [PROVIDERS.claude.id]: ["Art Painter - Opus"],
-    [PROVIDERS.opencode.id]: ["Work Order - DSP"],
-  },
-  "art-painter": {
-    [PROVIDERS.claude.id]: ["Art Painter - Opus"],
-    [ANTIGRAVITY_PROVIDER_ID]: ["Art Director - Gemini"],
-    [PROVIDERS.opencode.id]: ["Work Order - DSP"],
-  },
+  ...Object.fromEntries(Object.entries(LEGACY_ROLE_MODE_NAMES).map(([role, groups]) => [
+    role,
+    Object.fromEntries(groups.flatMap(names => {
+      const provider = names.map(name => packProviderByName.get(name)).find(Boolean);
+      return provider ? [[provider, names]] : [];
+    })),
+  ])),
 });
 
 function deepFreeze(o) {
@@ -143,7 +123,7 @@ export function buildRolesFromProfiles(profilesInput) {
     const own = {}; // provider -> same-role source (its prompt/tools may differ per provider)
     // Carry explicit-only modes too, without adding trial providers to automatic routing.
     // Keep the original base prompt and per-provider overrides across changes to routing order.
-    const sourcesInOrder = key === "lead" || key === "brainstorm" ? coordinatorDefaults[0] : [];
+    const sourcesInOrder = key === "lead" || key === "brainstorm" ? LEGACY_COORDINATOR_DEFAULTS[0] : [];
     for (const fam of new Set([...sourcesInOrder, ...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
       const src = pick(ROLE_MODE_SOURCES[key]?.[fam] ?? []);
       const fallback = def.modes[fam] ?? {};
@@ -319,7 +299,7 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
     // R1 persisted the worker defaults in the same order as the legacy mode sources.
     // Upgrade only exact copies. A custom order or subset remains authoritative.
     const prior = key === "lead" || key === "brainstorm"
-      ? coordinatorDefaults : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
+      ? LEGACY_COORDINATOR_DEFAULTS : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
     const stored = fill?.providers;
     if (Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };

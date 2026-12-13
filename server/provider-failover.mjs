@@ -7,8 +7,8 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
-import { DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { ANTIGRAVITY_PROVIDER_ID, PROVIDERS, modelIdByKey, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
+import { PACK_FALLBACK_PROFILES, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -123,47 +123,7 @@ const manualOnly = new Set(COORDINATOR_PROFILES.filter(p =>
   !automaticCoordinator(p.role, COORDINATOR_PROVIDERS.find(row => row.id === p.provider)),
 ).map(p => p.name));
 
-const BUILTIN_FALLBACK_PROFILES = [
-  ...COORDINATOR_PROFILES,
-  { name: "Spec - Opus", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_OPUS_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Planner - Sonnet", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_SONNET_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Implement - Sonnet", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_SONNET_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Implement - Opus", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_OPUS_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Review - Sonnet", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_SONNET_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
-  {
-    name: "Review - Gemini",
-    role: "worker",
-    provider: ANTIGRAVITY_PROVIDER_ID,
-    model: GEMINI_TOP_MODEL,
-    modeId: "default",
-    thinkingOptionId: "medium",
-    featureValues: { approvalPolicy: "skip" },
-  },
-  { name: "Check - Haiku", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_HAIKU_MODEL"), modeId: "auto", thinkingOptionId: "low" },
-  {
-    name: "Pre-check - Flash",
-    role: "worker",
-    provider: ANTIGRAVITY_PROVIDER_ID,
-    model: GEMINI_CHEAP_MODEL,
-    modeId: "default",
-    thinkingOptionId: "low",
-    featureValues: { approvalPolicy: "skip" },
-  },
-  {
-    name: "Art Director - Gemini",
-    role: "worker",
-    provider: ANTIGRAVITY_PROVIDER_ID,
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: { approvalPolicy: "skip", sandbox: "off", shareMcp: "off" },
-  },
-  { name: "Art Painter - Opus", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_OPUS_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Work Order - DSP", role: "worker", provider: PROVIDERS.opencode.id, model: DEEPSEEK_TOP_MODEL, modeId: "build", thinkingOptionId: "high" },
-  { name: "Mechanical - DSF", role: "worker", provider: PROVIDERS.opencode.id, model: modelIdByKey("DEEPSEEK_V4_FLASH_MODEL"), modeId: "build", thinkingOptionId: "medium" },
-  { name: "Audit - DSF", role: "worker", provider: PROVIDERS.opencode.id, model: modelIdByKey("DEEPSEEK_V4_FLASH_MODEL"), modeId: "plan", thinkingOptionId: "medium" },
-  { name: "Senior Reasoning - DSP", role: "worker", provider: PROVIDERS.opencode.id, model: DEEPSEEK_TOP_MODEL, modeId: "build", thinkingOptionId: "high" },
-];
+const BUILTIN_FALLBACK_PROFILES = [...COORDINATOR_PROFILES, ...PACK_FALLBACK_PROFILES];
 
 export const ROLE_FAILOVER_CHAINS = {
   "Lead - Claude": ["Lead - Gemini", "Senior Reasoning - DSP"],

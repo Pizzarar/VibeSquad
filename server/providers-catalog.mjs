@@ -14,7 +14,7 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, ANTIGRAVITY_PROVIDER_ID, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { capKin, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
@@ -1060,7 +1060,6 @@ const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
 // readLimits lives in ./limits-read.mjs (G2 idea-1012: a leaf module, so the spawn hook reads it without this catalog).
 export { readCredits, readLimits } from "./limits-read.mjs";
 
-const geminiProvider = REGISTRY_PROVIDERS[ANTIGRAVITY_PROVIDER_ID];
 const sharedUsagePoolById = new Map(PROVIDER_IDS.flatMap(id => {
   const pool = REGISTRY_PROVIDERS[id].usageTable?.sharedPool;
   return pool ? [[pool.id, { provider: id, models: pool.models }]] : [];
@@ -2861,7 +2860,8 @@ function attributeReviewerAgent(unit, implementer, index) {
   return revs.slice().sort((x, y) => (y.createdAt ?? 0) - (x.createdAt ?? 0))[0];
 }
 
-const legacyReviewerFamily = `${geminiProvider.family}-review`;
+const legacyReviewerId = Object.keys(MODEL_FAMILIES).find(id => MODEL_FAMILIES[id].workflow?.legacyReviewerFallback);
+const legacyReviewerFamily = legacyReviewerId ? `${legacyReviewerId}-review` : "unknown-review";
 
 /** usa-86: the one reviewer-less shim: an "unknown-review" unit keeps the legacy "gemini-review" name in workflow modes and byWorkflow groups. */
 function wfReviewerFamily(reviewerFamily) { return reviewerFamily === "unknown-review" ? legacyReviewerFamily : reviewerFamily; }
@@ -3732,8 +3732,12 @@ export function oneShotReviewRun(cmd, args, { promptFile = false } = {}) {
       }
     });
 }
-const defaultRunOpus = oneShotReviewRun(REGISTRY_PROVIDERS.claude.cli, ["-p", "--model", modelIdByKey("NATIVE_OPUS_MODEL")]);
-const defaultRunGemini = oneShotReviewRun(geminiProvider.cli, ["-p"], geminiProvider.usageReview);
+const usageReviewRunners = Object.values(REGISTRY_PROVIDERS).flatMap(({ cli, usageReview }) => {
+  if (!usageReview) return [];
+  const { recordKey, overrideOption, args, modelKey } = usageReview;
+  const run = oneShotReviewRun(cli, modelKey ? [...args, modelIdByKey(modelKey)] : args, usageReview);
+  return [{ recordKey, overrideOption, run }];
+});
 
 // ---------------------------------------------------------------- usa-15 / usa-19: auto-route review bullets to perfection inbox
 
@@ -3888,7 +3892,7 @@ const isBugLaneId = (laneId) => BUG_LANE_FALLBACK_IDS.includes(String(laneId || 
  * an existing card (findReviewMatch), including one filed earlier in this run, is recorded on that card instead.
  * Returns the enqueued card ids (never throws).
  */
-async function routeReviewToInbox(opusResult, geminiResult, dir, nowMs) {
+async function routeReviewToInbox(results, dir, nowMs) {
   const sent = [];
   if (!dir || isForbiddenRealHome(dir)) return sent;
   const thisRun = new Set(); // card ids filed or counted by this run: both models reporting a finding is one sighting
@@ -3910,17 +3914,16 @@ async function routeReviewToInbox(opusResult, geminiResult, dir, nowMs) {
       }
     }
   };
-  await process(opusResult, "usage-review:opus");
-  await process(geminiResult, "usage-review:gemini");
+  for (const [name, result] of results) await process(result, `usage-review:${name}`);
   return sent;
 }
 
 /**
- * Run one Opus + Gemini usage review (parallel, one-shot). `runOpus`/`runGemini` default to the real CLIs and refuse
+ * Run the registered usage reviewers in parallel. `runOpus`/`runGemini` default to the real CLIs and refuse
  * under a test runner; inject fakes in tests. One provider failing never loses the other. Appends one record to
  * usage-reviews.jsonl. A second call while one is running returns the in-flight promise (never a second spawn).
  */
-export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGemini, promptPath, now = Date.now } = {}) {
+export function runUsageReview({ home, trigger = "manual", usage, promptPath, now = Date.now, ...options } = {}) {
   if (usageReviewInFlight) return usageReviewInFlight;
   usageReviewInFlight = (async () => {
     try {
@@ -3928,8 +3931,6 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
       const last = latestUsageReview(home);
       const sinceMs = last ? toMs(last.at) : null;
       const prompt = buildUsageReviewPrompt(usage, { home, sinceMs, previousReview: last, promptPath });
-      const opusRun = runOpus ?? defaultRunOpus;
-      const geminiRun = runGemini ?? defaultRunGemini;
       // idea-319 fix1: retry a provider call once, only on an explicit `timedOut` flag from the killTree timer (never by
       // matching error text), and give the retry half the original budget so the two attempts total <= 1.5x timeoutMs.
       const withTimeoutRetry = (run) => async ({ prompt, timeoutMs }) => {
@@ -3938,15 +3939,15 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         if (first.ok || first.timedOut !== true) return first;
         return attempt(Math.floor(timeoutMs / 2));
       };
-      const results = await Promise.all([
-        withTimeoutRetry(opusRun)({ prompt, timeoutMs }),
-        withTimeoutRetry(geminiRun)({ prompt, timeoutMs }),
-      ]);
-      for (const [name, r] of [["opus", results[0]], [geminiProvider.usageReview.recordKey, results[1]]]) {
+      const results = await Promise.all(usageReviewRunners.map(async ({ recordKey, overrideOption, run }) => [
+        recordKey,
+        await withTimeoutRetry(options[overrideOption] ?? run)({ prompt, timeoutMs }),
+      ]));
+      for (const [name, r] of results) {
         console.log(`usage-review: ${name} ${r?.ok ? "ok" : "failed"} ms=${r?.ms ?? 0} timeoutMs=${timeoutMs} promptChars=${prompt.length}${r?.ok ? "" : ` error=${String(r?.error ?? "").slice(0, 120)}`}`);
       }
       const dir = home || vibesquadHome();
-      const sentCardIds = await routeReviewToInbox(results[0], results[1], dir, now());
+      const sentCardIds = await routeReviewToInbox(results, dir, now());
       const record = {
         at: new Date(now()).toISOString(),
         trigger,
@@ -3955,8 +3956,7 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         kpis: usageKpis(usage),
         kpisSinceLast: usageKpisSince(usage, last?.at),
         window: { since: sinceMs === null ? null : new Date(sinceMs).toISOString(), until: new Date(now()).toISOString() },
-        opus: results[0],
-        [geminiProvider.usageReview.recordKey]: results[1],
+        ...Object.fromEntries(results),
         sentCardIds,
       };
       try {
@@ -4549,7 +4549,18 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const full = own.find((l) => l.usedPct >= 100 && !isStale(l)); // usa-95: a stale 100% reading (usageFromLimits drops it) never caps
     if (isProviderDisabled(id, { profilesPath })) { status = "off"; statusDetail = "disabled in profiles.json"; }
     else if (probed.get(id)?.available === false) { status = "not installed"; statusDetail = probed.get(id).error ?? ""; }
-    else if (cappedIds.has(id)) { status = "capped"; const v = cappedIds.get(id); statusDetail = String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped"; const cc = r.credits.find((c) => c.capped && Number.isFinite(c.balance)); if (cc) { const bal = Number(cc.balance); statusDetail += ` · ${(String(cc.provider).toLowerCase() === REGISTRY_PROVIDERS.opencode.credentialStore.deepseekBalance.integrationId ? MODEL_FAMILIES.deepseek.label : cc.provider)} credit ${bal < 0 ? "−" : ""}$${Math.abs(bal).toFixed(2)}`; } }
+    else if (cappedIds.has(id)) {
+      status = "capped";
+      const cap = cappedIds.get(id);
+      statusDetail = String((cap && typeof cap === "object" ? cap.reason : cap) ?? "capped") || "capped";
+      const credit = r.credits.find(c => c.capped && Number.isFinite(c.balance));
+      if (credit) {
+        const key = String(credit.provider).toLowerCase();
+        const label = MODEL_FAMILIES[key]?.label ?? REGISTRY_PROVIDERS[key]?.label ?? credit.provider;
+        const balance = Number(credit.balance);
+        statusDetail += ` · ${label} credit ${balance < 0 ? "−" : ""}$${Math.abs(balance).toFixed(2)}`;
+      }
+    }
     else if (full) { status = "capped"; statusDetail = `${full.window} window at ${full.usedPct}%`; }
     else if (stale) { status = "stale"; statusDetail = "no limit reading in the last 5h"; }
     const rt = readyOf(id);
