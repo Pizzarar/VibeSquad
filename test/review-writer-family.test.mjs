@@ -619,6 +619,32 @@ test("final admission crosses model spelling with role identity and profile key"
   } finally { h.stop(); }
 }));
 
+test("route override enforces review admission for abbreviated and canonical model IDs", withEnv(async () => {
+  const pool = OPENCODE_GO_POOL;
+  const { runner, modelPrefix } = ROUTE_POOLS[pool];
+  const reviewers = modelRows().filter(r => r.pool === pool && r.status === "active" && r.bestRoles.some(b => b.role === "review"));
+  assert.equal(reviewers.length, 2);
+  const h = harness({ capGo: false });
+  try {
+    for (const row of reviewers) {
+      for (const model of [modelPrefix + row.family, row.id]) {
+        const spawn = (writer, role = "worker") => h.spawn({ provider: runner }, {
+          labels: LABELS("Review", {
+            role, [WRITER_FAMILY_LABEL]: writer, [ROUTE_OVERRIDE_LABEL]: `provider=${runner} model=${model}`,
+          }),
+        });
+        const out = await spawn("glm");
+        assert.equal(out.config.model, row.id, model);
+        assert.equal(reviewFamilyOf(out.config.provider, out.config.model), row.family, model);
+        await assert.rejects(spawn(row.family), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true }, model);
+        for (const role of ["lead", "brainstorm"]) {
+          await assert.rejects(spawn("glm", role), { code: "NO_ELIGIBLE_POOL", spawnRefused: true, role }, `${model} / ${role}`);
+        }
+      }
+    }
+  } finally { h.stop(); }
+}));
+
 const REFUSED = (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=claude/.test(e.message);
 
 test(

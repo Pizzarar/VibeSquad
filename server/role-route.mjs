@@ -430,9 +430,10 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     modeId = exMode ?? modeId ?? undefined;
   }
 
-  if (!disabledOverride && (exProvider || exModel) && modality
-    && !supportsRequestModality(resolveRegisteredModel(provider, model, effort).row, modality)) {
-    reasons.push("modality");
+  if (!disabledOverride && (exModel || (exProvider && modality))) {
+    const candidate = resolveRegisteredModel(provider, model, effort);
+    if (exModel) model = candidate.model;
+    if (!supportsRequestModality(candidate.row, modality)) reasons.push("modality");
   }
 
   if (found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
