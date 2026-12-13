@@ -673,7 +673,7 @@ test("idea-359: a repeat inside the fresh-successor window dedupes on the same p
   const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
   try {
     const first = await callTool(t.ctx, "handoff_lead", {});
-    const same = await callTool(t.ctx, "handoff_lead", { profile: "Lead - Claude" });
+    const same = await callTool(t.ctx, "handoff_lead", { profile: "Lead - Sonnet" });
     assert.equal(same.id, first.id);
     assert.equal(same.deduped, true);
     const other = await callTool(t.ctx, "handoff_lead", { profile: "Lead - Gemini" });

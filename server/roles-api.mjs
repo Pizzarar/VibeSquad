@@ -77,12 +77,12 @@ function cappedFamilies() {
  * reason, under hard and past soft; landingPick ignores it for interruptible work) and `quotaUnknown` (no fresh row).
  * `usage` is injectable for tests; default = liveQuotaUsage(). Never throws (unreadable = the disk caps alone).
  */
-function quotaRouteState(usage) {
+function quotaRouteState(usage, profilesPath) {
   const disk = cappedFamilies();
   try {
     const live = Array.isArray(usage) ? usage : liveQuotaUsage();
     const list = [...disk.map((id) => ({ id, status: "exhausted", usedPct: 100 })), ...live];
-    const opts = { ignoreDiskCaps: true };
+    const opts = { ignoreDiskCaps: true, profilesPath };
     return {
       capped: [...new Set([...disk, ...quotaCappedFamilies(list, [], opts)])],
       softCapped: softCappedFamilies(list, [], opts),
@@ -95,7 +95,7 @@ function quotaRouteState(usage) {
 
 export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
   const loaded = loadRoles(profilesPath);
-  const quota = quotaRouteState(usage);
+  const quota = quotaRouteState(usage, profilesPath);
   return {
     ok: true,
     source: loaded.source,

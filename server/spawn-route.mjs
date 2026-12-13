@@ -551,9 +551,10 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
 export function roleSpawnConfig(name, { profiles, profilesPath, lane, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   if (!roleNameHit(name, roles)) return null;
-  const caps = cappedFamilies(usageList, [], { ignoreDiskCaps: true, ...(profilesPath ? { profilesPath } : {}) }); // B2: profilesPath finds providers.disabled
-  const softCaps = softCappedFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name, softThreshold, softThresholds, env });
-  const unknown = unknownQuotaFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name });
+  const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
+  const caps = cappedFamilies(usageList, [], quotaOpts);
+  const softCaps = softCappedFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
+  const unknown = unknownQuotaFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name });
   const hit = roleSpawnProfile(name, { lane, stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
   if (!hit?.profile) return null;
   const p = hit.profile;

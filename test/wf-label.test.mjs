@@ -17,8 +17,10 @@ test("deriveWfArm: every default pack profile maps to its arm", () => {
     "Lead - OpenCode": "dsp",
     "Brainstorm - OpenCode": "dsp",
     "Lead - Claude": "opus",
+    "Lead - Sonnet": "sonnet",
     "Lead - Gemini": "gemini",
     "Brainstorm - Claude": "opus",
+    "Brainstorm - Sonnet": "sonnet",
     "Brainstorm - Gemini": "gemini",
     "Spec - Opus": "opus",
     "Planner - Sonnet": "sonnet",
@@ -64,6 +66,10 @@ test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, fa
   assert.equal(deriveWfArm({ provider: "agy", model: "gemini-4-carbon" }), "carbon");
   assert.equal(deriveWfArm({ provider: "claude" }), "claude");
   assert.equal(deriveWfArm({ provider: "codex", model: "gpt-x" }), "codex");
+  for (const name of ["Lead - Sonnet", "Brainstorm - Sonnet"]) {
+    assert.equal(deriveWfArm({ profile: { name } }), "sonnet");
+    assert.equal(deriveWfArm({ model: "claude-opus-5-5", profile: { name } }), "opus");
+  }
   assert.equal(deriveWfArm({}), "unknown");
 });
 

@@ -77,11 +77,12 @@ test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-rou
   assert.equal(creates[0].labels["vs.profile-derived"], "model,thinking");
 });
 
-test("old names and aliases keep today's findProfile path and their old label", async () => {
+test("legacy names and aliases use findProfile and label the resolved profile", async () => {
   for (const [asked, label] of [
     ["Implement - Sonnet", "Implement - Sonnet"],
     ["Review - Gemini", "Review - Gemini"],
-    ["Lead", "Lead - Claude"],
+    ["Lead", "Lead - Sonnet"],
+    ["Lead - Claude", "Lead - Claude"],
     ["worker", "Implement - Sonnet"],
   ]) {
     const { ctx, creates } = ctxFor();
@@ -100,8 +101,8 @@ test("a Buddy spawns its lane lead by the lead ROLE (profile 'lead'), labelled l
     assert.equal(creates[0].labels.role, "lead");
     assert.equal(creates[0].labels.lead, "feat");
     assert.equal(creates[0].config.provider, "claude");
-    assert.equal(creates[0].config.model, "claude-opus-5-5");
-    assert.equal(creates[0].config.thinkingOptionId, "high");
+    assert.equal(creates[0].config.model, "claude-sonnet-5-5");
+    assert.equal(creates[0].config.thinkingOptionId, "medium");
   }
   {
     const { ctx, creates } = ctxFor();

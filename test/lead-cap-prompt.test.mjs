@@ -88,7 +88,7 @@ test(
     // No cap, no quota: the stored Claude lead stays Claude, Claude prompt, no failover anywhere.
     const plain = await runHandoff(env);
     assert.equal(plain.payload.config.provider, "claude");
-    assert.equal(plain.payload.labels.profile, "Lead - Claude");
+    assert.equal(plain.payload.labels.profile, "Lead - Sonnet");
     assert.ok(!plain.payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES), "Claude lead gets no non-Claude rules");
     assert.equal(plain.payload.labels["vs.failover"], undefined);
     assert.equal(plain.payload.labels["vs.failover-from"], undefined);
@@ -103,10 +103,10 @@ test(
     assert.equal(payload.env.VS_PROFILE, "Lead - Gemini");
     assert.ok(payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES), "Gemini successor prompt carries the non-Claude cap rules");
     assert.equal(payload.prompt, payload.initialPrompt);
-    assert.equal(payload.labels["vs.failover"], "Lead - Claude -> Lead - Gemini (claude status is exhausted)");
-    assert.equal(payload.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(payload.labels["vs.failover"], "Lead - Sonnet -> Lead - Gemini (claude status is exhausted)");
+    assert.equal(payload.labels["vs.failover-from"], "Lead - Sonnet");
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
-    assert.deepEqual(res.failover, { from: "Lead - Claude", to: "Lead - Gemini", reason: "claude status is exhausted" });
+    assert.deepEqual(res.failover, { from: "Lead - Sonnet", to: "Lead - Gemini", reason: "claude status is exhausted" });
     assert.equal(res.successor.provider, "antigravity-cli");
   }),
 );
@@ -117,7 +117,7 @@ test(
     const old = { provider: "claude", model: "claude-opus-5-5", labels: { profile: "Lead - Claude" } };
     // In-memory caps (the deps.cappedProviders shape) with no quota.
     const mem = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile, cappedProviders: ["claude"], usageProviders: [] });
-    assert.deepEqual([mem.profileName, mem.spawnCfg.provider, mem.failover?.from, mem.failover?.to], ["Lead - Gemini", "antigravity-cli", "Lead - Claude", "Lead - Gemini"]);
+    assert.deepEqual([mem.profileName, mem.spawnCfg.provider, mem.failover?.from, mem.failover?.to], ["Lead - Gemini", "antigravity-cli", "Lead - Sonnet", "Lead - Gemini"]);
     // Disk cap, usageProviders omitted entirely (no quota list at all).
     vsCap(capFile, "claude");
     const disk = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
@@ -135,21 +135,21 @@ test(
     vsCap(env.capFile, "claude");
     const hop1 = await runHandoff(env);
     assert.equal(hop1.payload.labels.profile, "Lead - Gemini");
-    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Sonnet");
     const fromGemini = { provider: "antigravity-cli", labels: { profile: hop1.payload.labels.profile, "vs.failover-from": hop1.payload.labels["vs.failover-from"] } };
 
     // Cap still on: stays on Gemini, still remembers Claude, still the non-Claude prompt.
     const still = await runHandoff(env, fromGemini);
     assert.equal(still.payload.config.provider, "antigravity-cli");
     assert.equal(still.payload.labels.profile, "Lead - Gemini");
-    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Sonnet");
     assert.ok(still.payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES));
 
-    // Cap cleared: back to Lead - Claude, Claude prompt, no failover labels left.
+    // Cap cleared: back to Lead - Sonnet, Claude prompt, no failover labels left.
     vsCap(env.capFile, "claude", false);
     const back = await runHandoff(env, fromGemini);
     assert.equal(back.payload.config.provider, "claude");
-    assert.equal(back.payload.labels.profile, "Lead - Claude");
+    assert.equal(back.payload.labels.profile, "Lead - Sonnet");
     assert.ok(!back.payload.initialPrompt.includes(NON_CLAUDE_LEAD_CAP_RULES));
     assert.equal(back.payload.labels["vs.failover-from"], undefined);
     assert.equal(back.payload.labels["vs.failover"], undefined);

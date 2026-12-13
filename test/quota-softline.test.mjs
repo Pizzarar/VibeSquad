@@ -451,9 +451,29 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     const badge = roleLandingPick("implement", soft.roles.implement, soft.ladder, "normal", null, soft);
     assert.equal(badge.via, "soft"); // C fu2 m2: short badge label, no repeated route text
     assert.equal(badge.detail, "Claude (AGY) pool at 78%, soft line 70%; Claude pool at 78%, soft line 70%. Runs on Gemini.");
+    // Coordinator badges take the lane's default Claude rung and follow the same quota walk.
+    for (const lane of ["feature", "vibesquad"]) {
+      for (const roleKey of ["lead", "brainstorm"]) {
+        for (const usage of [[], ...cases]) {
+          const body = getRolesState({ ...paths, usage });
+          const badge = roleLandingPick(roleKey, body.roles[roleKey], body.ladder, "normal", null, body, undefined, lane);
+          const { route } = roleSpawnConfig(roleKey, { ...paths, lane, usageList: usage });
+          assert.equal(badge.provider, route.provider, `${lane} ${roleKey}`);
+          assert.equal(badge.model, route.model ?? "", `${lane} ${roleKey}`);
+        }
+      }
+    }
+    writeFileSync(paths.profilesPath, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES, providers: { disabled: ["claude"] } }));
+    const usage = [row("claude", 78), row("antigravity-cli", 20)];
+    const disabled = getRolesState({ ...paths, usage });
+    assert.ok(disabled.capped.includes("claude"));
+    assert.equal(disabled.softCapped.claude, undefined);
+    const disabledBadge = roleLandingPick("lead", disabled.roles.lead, disabled.ladder, "normal", null, disabled);
+    assert.equal(disabledBadge.provider, "antigravity-cli");
+    assert.equal(disabledBadge.provider, roleSpawnConfig("lead", { ...paths, usageList: usage }).route.provider);
     // The dialog feeds the badge from that same GET (useProfiles), not the bare capped list.
     const tsx = readFileSync(new URL("../src/TeamActions.tsx", import.meta.url), "utf8");
-    assert.match(tsx, /roleLandingPick\(roleKey, roleDef, ladder, stakes, override, quota\)/);
+    assert.match(tsx, /roleLandingPick\(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane\)/);
     assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, softCapped, quotaUnknown \};/g) ?? []).length, 2, "New Agent + Add Buddy");
   } finally {
     if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
