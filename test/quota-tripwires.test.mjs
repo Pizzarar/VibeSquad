@@ -89,7 +89,7 @@ test("burn: active recent burn reaches the banner, push, Overlord and metric nex
   useLimitSamples(r, { provider, resetsAt: inDays(6), samples: [[91, 5], [90, 10], [30, 22], [0, 28]] });
   const [hit] = await r.burn();
   assert.equal(hit?.reason, "rate");
-  const displayed = "Gemini weekly burning fast: 12%/hr (last 90 min) vs 1.2%/hr avg · 28% used · cap in ~6h at this rate";
+  const displayed = "Gemini weekly burning fast: 12%/hr (last 90 min) vs 1.2%/hr avg · 28% used · cap in ~6h";
   assert.equal(hit.text, displayed);
   assert.equal(activeTripwireAlerts(r.home, { now: T, limits: r.limits })[0].text, displayed);
   assert.equal(r.pushes[0].title, displayed);
