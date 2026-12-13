@@ -1597,6 +1597,7 @@ html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn { paddi
   html[data-vibe="boring"] .boring-composer-cfg select[aria-label="Model"], html[data-vibe="boring"] .boring-composer-cfg input[aria-label="Model"] { flex: 1 1 80px; min-width: 0; }
   html[data-vibe="boring"] .boring-composer-field select { max-width: 96px; }
   html[data-vibe="boring"] .boring-composer-actions { order: 2; }
+  html[data-vibe="boring"] .boring-composer-bar > .btn .drawer-switch-verb { display: none; }
   html[data-vibe="boring"] .boring-composer-bar > .btn.small { order: 3; padding: 0 8px; font-size: 11px; }
   html[data-vibe="boring"] .boring-composer-send { order: 4; gap: 4px; }
   html[data-vibe="boring"] .boring-composer-send .composer-interrupt-btn { padding: 0 8px; font-size: 12px; }

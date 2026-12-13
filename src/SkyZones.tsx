@@ -227,7 +227,7 @@ function Zone({
   onClose?: () => void;
   /** The @art sky-CRT bezel as a border-image style (from sky-crt.json + PNG) when both exist; null → the CSS bezel. */
   frameStyle: Record<string, string> | null;
-  onSuccessor: (id: string) => void;
+  onSuccessor: (id: string, profileName?: string) => void;
   /** Start (no Buddy) or resume (dormant) RiffBot: App's onSpinUpPin, the same path as the Spin Up button. */
   onSpinUp?: () => void;
   /** The Overlord spawn is running: its Spin Up / Resume button is disabled. */
@@ -403,7 +403,7 @@ export function SkyZones({
   initialOpen = null,
 }: {
   view: TeamView;
-  onSuccessor: (id: string) => void;
+  onSuccessor: (id: string, profileName?: string) => void;
   /** App's onSpinUpPin (the Spin Up button's path): starts a fresh RiffBot session or resumes a dormant one. */
   onSpinUp?: (pin: Pin) => void;
   /** Spawn the hub lead (Spin Up / Resume Overlord); the new agent lands in the right zone once the store has it. */

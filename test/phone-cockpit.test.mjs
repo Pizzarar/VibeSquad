@@ -107,7 +107,7 @@ test("drawer lane list: a no-agent pinned lane from `vs pin new` appears (state 
 test("PhoneCockpit drawer renders the lane list and wires tap to openBuddy / onSpinUp", () => {
   const s = src("PhoneCockpit.tsx");
   assert.ok(s.includes("phoneLaneRows(view)") && s.includes("phone-lane-"));
-  assert.ok(/state === "none"\) onSpinUp\(r\.pin(?:,\s*[^)]+)?\);\s*openBuddy\(r\.laneId\)/.test(s));
+  assert.ok(/state === "none" && profile\) onSpinUp\(r\.pin(?:,\s*[^)]+)?\);\s*openBuddy\(r\.laneId\)/.test(s));
 });
 
 test("idea-838: phone shell has a Storybook entry gated by the known-missing probe, opens via openStorybook, Back returns to cockpit", () => {
@@ -133,7 +133,7 @@ test("idea-838 m2: Storybook entry names the project like the desktop item, proj
   assert.match(css, /\.phone-storybook-name \{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
 });
 
-test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, Claude/Gemini switcher & corpo settings search", () => {
+test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, registry provider switcher & corpo settings search", () => {
   const app = src("App.tsx");
   const gate = app.indexOf("if (phoneShell)");
   const endGate = app.indexOf('if (vibe === "boring")', gate);
@@ -144,8 +144,6 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, Claude/Gemini switcher &
   const c = src("PhoneCockpit.tsx");
   for (const id of [
     "phone-provider-toggle",
-    "phone-provider-claude",
-    "phone-provider-gemini",
     "phone-settings-btn",
     "phone-provider-bar",
     "phone-active-provider",
@@ -155,7 +153,9 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, Claude/Gemini switcher &
   }
   assert.doesNotMatch(c, /phone-vibe|Corpo/); // B9: vibe toggle moved to Settings > About (Legacy: Psycho mode)
   assert.match(c, /⚙ Settings/);
-  assert.match(c, /oppositeProviderTarget/);
+  assert.match(c, /nextProviderSwitchTarget/);
+  assert.match(c, /providerChoices\.map\(/);
+  assert.match(c, /data-testid=\{`phone-provider-\$\{profile\.provider\}`\}/);
   assert.match(c, /triggerBrainstormRestart/);
 
   const hits = searchSettings("corpo");

@@ -1,16 +1,18 @@
-import { defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
+import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
 import { sendMessage, spawnTeamAgent, updateAgent } from "./paseo";
 import { DEMO } from "./demoFlag";
-import { buildName, Field, Modal, TITLE_LIMIT, findProfile, useProfiles } from "./TeamActions";
+import { getProfilesState, useProfiles } from "./profiles";
+import { buildName, Field, Modal, TITLE_LIMIT } from "./TeamActions";
 import { postLog } from "./TeamFeed";
 import { fmtTok, isHubLaneId, ordOf, retiredLeadTitle, usedTokens, type Member, type TeamView } from "./teams";
 import { agentDisplayName } from "./identity";
 
 const PARENT = "vs.parent"; // the runner's one parent key (server/identity.mjs, lead-handoff repoint)
-const labelsOf = (m: Member) => m.agent.labels as Record<string, string>;
+const labelsOf = (m: Member) => (m.agent.labels ?? {}) as Record<string, string>;
 
 type Packet = { exists: boolean; path: string; running?: boolean; error?: string };
 
@@ -52,29 +54,26 @@ async function runHandoff(team: string, lane: string, agentId: string): Promise<
 }
 
 /** Spawn the ord+1 lead, retitle the old lead, re-parent its live lane workers, and log the handoff. */
-export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamView; lead: Member; onClose: () => void; onCreated: (id: string) => void }) {
-  const { profiles } = useProfiles();
+export function HandoffModal({ view, lead, initialProfileName, onClose, onCreated }: { view: TeamView; lead: Member; initialProfileName?: string; onClose: () => void; onCreated: (id: string) => void }) {
+  const profilesState = useProfiles();
   const team = view.team;
   const laneId = lead.laneId ?? "";
   const lane = view.lanes.find((l) => l.lane.id === laneId)?.lane;
   const laneName = lane?.name ?? laneId;
   const ord = ordOf(lead.agent);
-  const claudeProfile = defaultClaudeCoordinatorProfile("lead", laneId);
-  const fallbackLeadProfile = lead.agent.provider.startsWith("antigravity-cli") ? "Lead - Gemini" : claudeProfile;
   const oldLabels = labelsOf(lead);
   const inherited = inheritedCoordinatorProfile("lead", laneId, oldLabels["vs.failover-from"] || oldLabels.profile || "");
-  const initialLeadProfile = findProfile(inherited, profiles, laneId)?.role === "lead" ? inherited : fallbackLeadProfile;
-  const [targetProfileName, setTargetProfileName] = useState<string>(initialLeadProfile);
-  const profile = findProfile(targetProfileName, profiles, laneId);
-  const targetProvider = profile?.provider ?? "claude";
-  const targetModel = profile?.model ?? "";
-  const defaults = defaultSpawnConfigFor(targetProvider);
+  const [preferred, setPreferred] = useState(initialProfileName ?? inherited);
+  const choices = coordinatorSwitchChoices(profilesState, "lead", laneId, preferred);
+  const profile = selectCoordinator(choices, preferred, coordinatorProviderId(lead.agent.provider))?.profile;
+  const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
+  const defaults = profile && defaultSpawnConfigFor(profile.provider);
   const next = buildName({
     team: team.id,
     laneId,
     laneName,
     role: "lead",
-    profile: profile?.name ?? targetProfileName,
+    profile: profile?.name ?? "",
     ord: String(ord + 1),
     topic: "",
     task: "",
@@ -108,6 +107,7 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
   const prompt = promptDraft || defaultPrompt;
 
   const go = async () => {
+    if (!profile || !defaults) return;
     setBusy(true);
     setErr("");
     try {
@@ -117,19 +117,23 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
         p = await runHandoff(team.id, laneId, lead.agent.id);
         if (!p.exists) throw new Error(`Packet not found at ${p.path}. Run \`vs handoff\` from the lead first.`);
       }
+      const available = coordinatorSwitchChoices(getProfilesState(), "lead", laneId, profile.name);
+      if (!available.some(choice => choice.name === profile.name && choice.profile.provider === profile.provider)) {
+        throw new Error("The selected Lead provider is unavailable.");
+      }
       setStep("Spawning successor…");
       const r = await spawnTeamAgent({
-        provider: targetProvider,
-        model: targetModel,
-        modeId: profile?.modeId ?? defaults.modeId,
-        thinkingOptionId: profile?.thinkingOptionId,
-        featureValues: profile?.featureValues,
-        notes: profile?.notes,
+        provider: profile.provider,
+        model: profile.model,
+        modeId: profile.modeId ?? defaults.modeId,
+        thinkingOptionId: profile.thinkingOptionId,
+        featureValues: profile.featureValues,
+        notes: profile.notes,
         approvalPolicy: defaults.approvalPolicy,
         sandbox: defaults.sandbox,
         shareMcp: defaults.shareMcp,
         title,
-        labels: { ...next.labels, profile: profile?.name ?? targetProfileName },
+        labels: next.labels,
         prompt,
         cwd: lead.agent.cwd,
       });
@@ -168,7 +172,7 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
           <button className="btn ghost" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn hot" disabled={busy || !title.trim() || title.length > TITLE_LIMIT || !prompt.trim()} onClick={go}>
+          <button className="btn hot" disabled={busy || !profile || !title.trim() || title.length > TITLE_LIMIT || !prompt.trim()} onClick={go}>
             {busy ? "Working…" : `Spawn ord${ord + 1}`}
           </button>
         </>
@@ -182,16 +186,19 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
       </Field>
       <div className="pills" style={{ margin: "8px 0", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <span className="chip">
-          {targetProvider}/{targetModel} ({profile?.name ?? targetProfileName})
+          {profile ? `${profile.provider}/${profile.model} (${profile.name})` : "No active Lead provider"}
         </span>
-        <button
-          type="button"
-          className="btn ghost small"
-          data-testid="handoff-switch-provider-btn"
-          onClick={() => setTargetProfileName((prev) => (prev === "Lead - Gemini" ? claudeProfile : "Lead - Gemini"))}
-        >
-          ⇄ Switch Provider (Claude ↔ Gemini)
-        </button>
+        {profile && nextChoice && (
+          <button
+            type="button"
+            className="btn ghost small"
+            data-testid="handoff-switch-provider-btn"
+            disabled={busy}
+            onClick={() => setPreferred(nextChoice.name)}
+          >
+            ⇄ Switch to {nextChoice.label}
+          </button>
+        )}
         <span className="chip">role=lead ord={ord + 1}</span>
         <span className="chip">old → {oldTitle} (role=former-lead)</span>
         <span className="chip">{workers.length} worker(s) re-parented</span>

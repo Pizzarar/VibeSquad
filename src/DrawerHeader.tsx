@@ -1,7 +1,9 @@
-import { COORDINATOR_PROFILES, defaultClaudeCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { defaultSpawnConfigFor } from "./antigravity";
+import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
+import { coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { providerOfRouteName } from "../server/provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, ROUTE_POOLS, providerOfRouteName } from "../server/provider-registry.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -28,7 +30,7 @@ import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, needsYouBa
 import { AGENT_TYPE_LABEL, isHubLaneId, kindOf, leadLadderFor, leadVariant } from "./teams";
 import type { AgentType, Member } from "./teams";
 import { agentDisplayName } from "./identity";
-import { roleNameFor, shortModel, useProfiles } from "./profiles";
+import { profileRoleName, roleNameFor, shortModel, useProfiles, type ProfilesState } from "./profiles";
 import type { Entry } from "./Timeline";
 import { openAgent, openAgentInTab, usePanes } from "./panes";
 import { exportFileName, forkSummaryPrompt, forkTitle, transcriptToJson, transcriptToMarkdown } from "./sessionLifecycle";
@@ -417,79 +419,52 @@ export function buildProviderModelOptions(
 
 export const providerModelsCache = new Map<string, Array<{ id: string }>>();
 
-const COUNTERPART_PROFILE_MAP: Record<string, string> = {
-  "Lead - Claude": "Lead - Gemini",
-  "Lead - Sonnet": "Lead - Gemini",
-  "Lead - Gemini": "Lead - Claude",
-  "Brainstorm - Claude": "Brainstorm - Gemini",
-  "Brainstorm - Sonnet": "Brainstorm - Gemini",
-  "Brainstorm - Gemini": "Brainstorm - Claude",
-  "Review - Sonnet": "Review - Gemini",
-  "Review - Gemini": "Review - Sonnet",
-  "Check - Haiku": "Pre-check - Flash",
-  "Pre-check - Flash": "Check - Haiku",
-  "Art Painter - Opus": "Art Director - Gemini",
-  "Art Director - Gemini": "Art Painter - Opus",
-  "Implement - Sonnet": "Lead - Gemini",
-  "Implement - Opus": "Lead - Gemini",
-  "Planner - Sonnet": "Lead - Gemini",
-  "Spec - Opus": "Lead - Gemini",
-};
+export type ProviderOption = ProviderSwitchTarget & { label: string };
 
-export type OppositeProviderTarget = {
-  provider: "claude" | "antigravity-cli";
-  model: string;
-  providerSpec: string;
-  modeId: string;
-  label: "⇄ Switch to Gemini" | "⇄ Switch to Claude";
-  profile?: string;
-};
-
-export function oppositeProviderTarget(provider: string, profileName?: string): OppositeProviderTarget | null {
-  const norm = normalizeProviderId(provider);
-  const rawProf = String(profileName ?? "").trim();
-  const resolveSwitchedProfile = (toGemini: boolean): string | undefined => {
-    if (!rawProf) return undefined;
-    if (COUNTERPART_PROFILE_MAP[rawProf]) return COUNTERPART_PROFILE_MAP[rawProf];
-    if (toGemini && /(?:\s*-\s*)Claude$/i.test(rawProf)) {
-      return rawProf.replace(/(-\s*)Claude$/i, "$1Gemini");
-    }
-    if (!toGemini && /(?:\s*-\s*)Gemini$/i.test(rawProf)) {
-      return rawProf.replace(/(-\s*)Gemini$/i, "$1Claude");
-    }
-    return undefined;
-  };
-  if (norm === "claude") {
-    return {
-      provider: "antigravity-cli",
-      model: GEMINI_TOP_MODEL,
-      providerSpec: `antigravity-cli/${GEMINI_TOP_MODEL}`,
-      modeId: "accept-edits",
-      label: "⇄ Switch to Gemini",
-      profile: resolveSwitchedProfile(true),
-    };
+export function providerSwitchOptions(
+  state: Pick<ProfilesState, "profiles" | "providers" | "roles">,
+  profileName?: string,
+  role?: "lead" | "brainstorm",
+  lane = "",
+): ProviderOption[] {
+  if (role) {
+    return coordinatorSwitchChoices(state, role, lane, profileName).map(({ label, profile }) => ({
+      provider: profile.provider,
+      label,
+      model: profile.model,
+      modeId: profile.modeId ?? defaultSpawnConfigFor(profile.provider).modeId,
+      profile: profile.name,
+      thinkingOptionId: profile.thinkingOptionId,
+    }));
   }
-  if (norm === "antigravity-cli") {
+  const workerRole = profileRoleName(profileName, state.roles);
+  const roleKey = workerRole?.toLowerCase().replace(/\s+/g, "-") ?? "";
+  const runners = ((ROLE_PROVIDER_CHAINS[roleKey] ?? []) as string[]).map(pool => ROUTE_POOLS[pool]?.runner);
+  const rank = (id: string) => runners.includes(id) ? runners.indexOf(id) : runners.length;
+  const profileHead = (name: string) => name.split(/\s+-\s+/)[0].trim().toLowerCase();
+  const active = state.providers.filter(p => p.status === "active" && !p.disabled);
+  return active.sort((a, b) => rank(a.id) - rank(b.id)).map(({ id, label, model }) => {
+    const profile = profileName && (
+      state.profiles.find(p => p.provider === id && p.name === profileName)
+      ?? state.profiles.find(p => p.provider === id && (workerRole
+        ? profileRoleName(p.name, state.roles) === workerRole
+        : profileHead(p.name) === profileHead(profileName)))
+    ) || undefined;
+    const stock = COORDINATOR_PROFILES.find(p => p.provider === id);
     return {
-      provider: "claude",
-      model: "claude-opus-5-5",
-      providerSpec: "claude/claude-opus-5-5",
-      modeId: "auto",
-      label: "⇄ Switch to Claude",
-      profile: resolveSwitchedProfile(false),
+      provider: id,
+      label,
+      model: profile?.model ?? model,
+      modeId: profile?.modeId ?? stock?.modeId ?? defaultSpawnConfigFor(id).modeId,
+      profile: profile?.name,
+      thinkingOptionId: profile?.thinkingOptionId,
     };
-  }
-  return null;
+  });
 }
 
-export type ProviderOption = { id: string; label: string; model: string; modeId: string };
-
-export const PROVIDER_OPTIONS: ProviderOption[] = [
-  { id: "antigravity-cli", label: "◆ Gemini", model: GEMINI_TOP_MODEL, modeId: "accept-edits" },
-  { id: "claude", label: "✶ Claude", model: "claude-opus-5-5", modeId: "auto" },
-  { id: "opencode", label: "▲ OpenCode", model: "deepseek/deepseek-v4-pro", modeId: "auto" },
-  { id: "codex", label: "● Codex", model: "", modeId: "auto" },
-];
+export function nextProviderSwitchTarget(options: ProviderOption[], provider: string) {
+  return nextProviderChoice(options, normalizeProviderId(provider), option => option.provider);
+}
 
 /** A staged switch to the provider the agent is already on is no switch at all (stale staging, alias mismatch). */
 export function effectiveStagedSwitch(staged: ProviderSwitchTarget | null | undefined, currentProvider: string): ProviderSwitchTarget | null {
@@ -502,7 +477,7 @@ export function showProviderSwitchBtn(switchTarget: { provider: string } | null 
   return !!switchTarget && !archived && !staged && normalizeProviderId(switchTarget.provider) !== normalizeProviderId(effectiveProvider);
 }
 
-export type ProviderSwitchTarget = { provider: string; model: string; modeId: string; profile?: string; thinkingOptionId?: string | null };
+export type ProviderSwitchTarget = { provider: string; model: string; modeId?: string; profile?: string; thinkingOptionId?: string | null };
 
 /** An empty picker value leaves model selection to the new ACP session. */
 export function providerSwitchConfig({ provider, model, modeId, thinkingOptionId }: ProviderSwitchTarget) {
@@ -510,34 +485,13 @@ export function providerSwitchConfig({ provider, model, modeId, thinkingOptionId
 }
 
 /** Where choosing `targetProviderId` in the provider dropdown lands; null when it is the current provider or unknown. */
-export function resolveProviderSwitchTarget(currentProvider: string, targetProviderId: string, profileName?: string, role?: string, lane?: string): ProviderSwitchTarget | null {
+export function resolveProviderSwitchTarget(options: ProviderOption[], currentProvider: string, targetProviderId: string): ProviderSwitchTarget | null {
   const targetId = normalizeProviderId(targetProviderId);
   if (targetId === normalizeProviderId(currentProvider)) return null;
-  const opt = PROVIDER_OPTIONS.find((o) => o.id === targetId);
-  if (!opt) return null;
-  let profile: string | undefined;
-  if (targetId === "claude" || targetId === "antigravity-cli") {
-    if (role === "brainstorm") {
-      profile = targetId === "claude" ? defaultClaudeCoordinatorProfile(role, lane) : "Brainstorm - Gemini";
-    } else if (role === "lead") {
-      profile = targetId === "claude" ? defaultClaudeCoordinatorProfile(role, lane) : "Lead - Gemini";
-    } else {
-      const rawProf = String(profileName ?? "").trim();
-      if (rawProf) {
-        // Only flip to the counterpart profile if `profileName` does NOT already point at the target provider,
-        // otherwise an earlier switch leaves us inverting right back to the provider we're leaving.
-        const alreadyTarget =
-          targetId === "antigravity-cli"
-            ? /(?:Gemini|Flash)$/i.test(rawProf)
-            : /(?:Claude|Sonnet|Opus|Haiku)$/i.test(rawProf);
-        profile = alreadyTarget ? rawProf : oppositeProviderTarget(currentProvider, profileName)?.profile;
-      }
-    }
-  }
-  const coordinator = targetId === "claude" && (role === "lead" || role === "brainstorm")
-    ? COORDINATOR_PROFILES.find(p => p.name === profile)
-    : undefined;
-  return { provider: opt.id, model: coordinator?.model ?? opt.model, modeId: opt.modeId, profile };
+  const target = options.find(option => option.provider === targetId);
+  if (!target) return null;
+  const { provider, model, modeId, profile, thinkingOptionId } = target;
+  return { provider, model, modeId, profile, thinkingOptionId };
 }
 
 export type DrawerHeaderProps = {
@@ -554,7 +508,7 @@ export type DrawerHeaderProps = {
   entries: Entry[];
   active: boolean;
   onClose: () => void;
-  onSuccessor?: () => void;
+  onSuccessor?: (profileName?: string) => void;
   /** Staged (not-yet-committed) provider switch from the top-bar dropdown; null when none is pending. */
   stagedSwitch?: ProviderSwitchTarget | null;
   /** Controlled setter for stagedSwitch; when omitted DrawerHeader keeps its own internal fallback state. */
@@ -1147,7 +1101,7 @@ export function DrawerHeader({
       {kindOf(agent) === "lead" && onSuccessor && !agent.archivedAt && (
         <div className="lint-bar successor-bar">
           <span>Lead handoff</span>
-          <button className="btn hot" onClick={onSuccessor}>
+          <button className="btn hot" onClick={() => onSuccessor()}>
             Initiate Handoff / Spawn Successor
           </button>
         </div>

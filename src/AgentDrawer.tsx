@@ -1,3 +1,4 @@
+import { useProfiles } from "./profiles";
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
@@ -146,7 +147,7 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: () => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
@@ -160,7 +161,11 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const switchLabel = `${prov.symbol} ${prov.name}${agent.model ? ` (${agent.model})` : ""}`;
   const { entries, error, hasMore, loadingMore, loadMore, loaded } = useTimeline(agent.id, agent.status, active, predecessorId, switchLabel);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
-  const [stagedSwitch, setStagedSwitchState] = useState<ProviderSwitchTarget | null>(() => stagedSwitchByAgent.get(agent.id) ?? null);
+  const { providers } = useProfiles();
+  const [pendingSwitch, setStagedSwitchState] = useState<ProviderSwitchTarget | null>(() => stagedSwitchByAgent.get(agent.id) ?? null);
+  const stagedSwitch = providers.some(p => p.id === pendingSwitch?.provider && p.status === "active" && !p.disabled)
+    ? pendingSwitch
+    : null;
   const setStagedSwitch = (t: ProviderSwitchTarget | null) => {
     if (t) stagedSwitchByAgent.set(agent.id, t);
     else stagedSwitchByAgent.delete(agent.id);
@@ -426,7 +431,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
             if (switchTarget.profile) setLastBrainstormProfile(switchTarget.profile);
             await doRestart("provider-switch", recentTurnsAndMessage, switchTarget.profile, switchTarget.model, switchTarget.modeId, switchTarget.thinkingOptionId);
           } else if (kindOf(agent) === "lead" && onSuccessor) {
-            onSuccessor();
+            onSuccessor(switchTarget.profile);
           } else {
             const spawned = await runnerSpawn({
               config: {

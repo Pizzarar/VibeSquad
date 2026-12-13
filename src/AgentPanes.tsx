@@ -143,7 +143,7 @@ export const DrawerSlot = memo(function DrawerSlot(props: {
   id: string;
   pane: Pane;
   shown: boolean;
-  onSuccessor: (id: string) => void;
+  onSuccessor: (id: string, profileName?: string) => void;
   /** Sky zones: chat messages + composer only, no right dock (see AgentDrawer). */
   chatOnly?: boolean;
 }) {
@@ -154,7 +154,7 @@ export const DrawerSlot = memo(function DrawerSlot(props: {
   }, [shown]);
   const agent = useAgent(id);
   const close = useCallback(() => closeTab(id), [id]);
-  const successor = useCallback(() => onSuccessor(id), [onSuccessor, id]);
+  const successor = useCallback((profileName?: string) => onSuccessor(id, profileName), [onSuccessor, id]);
   if (!everShown) {
     return <div className={`pane-slot pane-${pane}`} data-agent={id} style={{ display: "none" }} />;
   }
@@ -193,7 +193,7 @@ function EmptyPane({ pane, focus }: { pane: Pane; focus: boolean }) {
  * `excludeIds` (sky-gods hub): agents that another surface already mounts (the sky zones). They are NOT mounted here at all,
  * so their drawer portals, key handlers and timeline subscriptions exist exactly once.
  */
-export const AgentPanes = memo(function AgentPanes({ onSuccessor, header, excludeIds }: { onSuccessor: (id: string) => void; header?: ReactNode; excludeIds?: readonly string[] }) {
+export const AgentPanes = memo(function AgentPanes({ onSuccessor, header, excludeIds }: { onSuccessor: (id: string, profileName?: string) => void; header?: ReactNode; excludeIds?: readonly string[] }) {
   const s = usePanes();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
