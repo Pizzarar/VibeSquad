@@ -181,11 +181,14 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     setGraduated(false);
     setPitching(true);
     setError("");
+    setMessage("");
     try {
       const { room } = await conference.pitch(id, message.trim());
       setRoom(room);
-      setMessage("");
-    } catch (error) { setError(errorText(error)); }
+    } catch (error) {
+      setMessage(message);
+      setError(errorText(error));
+    }
     finally { setPitching(false); lock.current = false; }
   }
 
@@ -271,7 +274,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
         </aside>
         <div className="conf-center">
           <section className="conf-panel conf-lineup" aria-label="Lineup" data-testid="conf-lineup" onDragOver={acceptDrop} onDrop={event => drop(event, lineup.length)}>
-            <h2>Lineup</h2>
+            <div className="conf-lineup-heading">
+              <h2>Lineup ({lineup.length}/{MAX_LINEUP})</h2>
+              {lineup.length > 0 && <span className="conf-finalizer-hint">★ = Finalizer</span>}
+            </div>
             {!lineup.length && <p>Add a seat to start.</p>}
             <ol>
               {lineup.map((seat, i) => (
@@ -308,7 +314,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
                   </article>
                 ))}
                 {round === latest && thinking && <article className="conf-reply" role="status">
-                  <header><GuestFace family={thinking.family} size={32} /><strong>{thinking.label}</strong><span>thinking…</span></header>
+                  <header><GuestFace family={thinking.family} size={32} /><strong>{thinking.label}</strong><span className="conf-thinking">thinking…</span></header>
                 </article>}
               </section>
             ))}

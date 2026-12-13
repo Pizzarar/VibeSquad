@@ -77,14 +77,17 @@ for (const phone of [false, true]) {
       isMobile: phone, hasTouch: phone,
     });
     try {
-      await context.addInitScript(() => {
+      const theme = phone ? "dark" : "light";
+      await context.addInitScript(theme => {
         localStorage.setItem("vs.vibePicked", "1");
-        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));
-      });
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
+      }, theme);
       const page = await context.newPage();
       page.setDefaultTimeout(8000);
       const errors = [];
       const graduatePosts = [];
+      const rejectedPitch = Promise.withResolvers();
+      let rejectNextPitch = true;
       page.on("request", request => {
         const path = new URL(request.url()).pathname;
         if (request.method() === "POST" && path.endsWith("/graduate")) graduatePosts.push(path);
@@ -95,6 +98,11 @@ for (const phone of [false, true]) {
         const url = new URL(route.request().url());
         if (url.pathname.startsWith("/__vibesquad/conference/")) {
           const req = route.request();
+          if (rejectNextPitch && req.method() === "POST" && url.pathname.endsWith("/round")) {
+            rejectNextPitch = false;
+            await rejectedPitch.promise;
+            return route.fulfill({ status: 503, json: { error: "Test pitch rejected" } });
+          }
           const response = await fetch(fixture.url + url.pathname + url.search, {
             method: req.method(),
             body: req.postData() ?? undefined,
@@ -131,6 +139,8 @@ for (const phone of [false, true]) {
       assert.ok(await disabled.getByRole("button").isDisabled());
       assert.ok(await screen.getByRole("button", { name: "Pitch", exact: true }).isDisabled());
 
+      assert.equal(await screen.evaluate(element => getComputedStyle(element).colorScheme), theme);
+      await screen.getByRole("heading", { name: "Lineup (0/8)", exact: true }).waitFor();
       const graduate = screen.getByTestId("conf-graduate-btn");
       assert.ok(await graduate.isDisabled());
       const chips = screen.getByTestId("conf-lineup-seat");
@@ -142,6 +152,13 @@ for (const phone of [false, true]) {
         await chips.nth(i).waitFor();
       }
       assert.deepEqual(await models(chips), lineup.map(seat => seat.model));
+      await screen.getByRole("heading", { name: "Lineup (3/8)", exact: true }).waitFor();
+      assert.ok(await screen.getByText("★ = Finalizer", { exact: true }).isVisible());
+      if (phone) {
+        const actions = await chips.first().getByRole("button").evaluateAll(buttons =>
+          buttons.map(button => ({ width: button.offsetWidth, height: button.offsetHeight })));
+        assert.ok(actions.every(({ width, height }) => width >= 44 && height >= 44));
+      }
       if (phone) await screen.getByRole("button", { name: "Move seat 3 earlier" }).tap();
       else await chips.nth(2).dragTo(chips.nth(1));
       const expected = [lineup[0].model, lineup[2].model, lineup[1].model];
@@ -153,8 +170,19 @@ for (const phone of [false, true]) {
         await screen.getByRole("button", { name: "Pitch", exact: true }).click();
       };
       const rounds = screen.getByTestId("conf-round");
+      const compose = screen.getByRole("textbox", { name: "Pitch", exact: true });
+      const draft = `  ${firstPitch}  `;
+      await pitch(draft);
+      try {
+        assert.equal(await compose.inputValue(), "");
+      } finally {
+        rejectedPitch.resolve();
+      }
+      await screen.getByText("Test pitch rejected", { exact: true }).waitFor();
+      assert.equal(await compose.inputValue(), draft);
       await pitch(firstPitch);
       await screen.getByText("thinking…").waitFor();
+      assert.equal(await compose.inputValue(), "");
       assert.ok(await screen.getByRole("button", { name: "Remove seat 1" }).isDisabled());
       assert.ok(await screen.getByRole("button", { name: "Stop", exact: true }).isVisible());
       fixture.firstSeat.resolve();
