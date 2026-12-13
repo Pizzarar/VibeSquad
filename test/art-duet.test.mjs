@@ -82,10 +82,15 @@ test('Art partner does not inherit the caller provider/model/thinking (M2)', asy
 });
 
 test('continuation Art Painter (cont. N) reuses an existing live Art Director without spawning a duplicate', async () => {
-  const existingDir = { id: 'rn-dir-7', status: 'idle', labels: { profile: 'Art Director', job: 'raid aim', lane: 'OWN' } };
-  const deadPainter = { id: 'rn-p-1', status: 'closed', labels: { profile: 'Art Painter', job: 'raid aim', lane: 'own' } };
+  const existingDir = { id: 'rn-dir-7', status: 'idle', labels: { profile: 'Art Director', job: 'portrait pass', lane: 'OWN' } };
+  const deadPainter = { id: 'rn-p-1', status: 'closed', labels: { profile: 'Art Painter', job: 'portrait pass', lane: 'own' } };
   const ctx = ctxWith([deadPainter, existingDir]);
-  const out = await callTool(ctx, 'spawn_worker', { title: 'raid aim (cont. 2)', profile: 'Art Painter', prompt: 'continue round 3' });
+  const out = await callTool(ctx, 'spawn_worker', {
+    title: 'Continue portrait',
+    profile: 'Art Painter',
+    prompt: 'continue round 3',
+    labels: { job: 'portrait pass (cont. 2)' },
+  });
   assert.equal(out.id, 'rn-1');
   assert.equal(out.partner, 'rn-dir-7');
   const creates = ctx.calls.filter((c) => c[0] === 'create');
@@ -96,7 +101,10 @@ test('continuation Art Painter (cont. N) reuses an existing live Art Director wi
 });
 
 test('explicit partnerId reuses a live Art Director; a closed/archived Director spawns a fresh one', async () => {
-  const liveByExplicit = ctxWith([{ id: 'rn-dir-explicit', status: 'idle', labels: { profile: 'Art Director - Gemini', job: 'older-job', lane: 'own' } }]);
+  const liveByExplicit = ctxWith([
+    { id: 'rn-dir-job', status: 'idle', labels: { profile: 'Art Director - Gemini', job: 'renamed continuation', lane: 'own' } },
+    { id: 'rn-dir-explicit', status: 'idle', labels: { profile: 'Art Director - Gemini', job: 'older-job', lane: 'own' } },
+  ]);
   const out = await callTool(liveByExplicit, 'spawn_worker', {
     title: 'renamed continuation',
     profile: 'Art Painter - Opus',
@@ -116,4 +124,42 @@ test('explicit partnerId reuses a live Art Director; a closed/archived Director 
   assert.equal(out2.id, 'rn-1');
   assert.equal(out2.partner, 'rn-2');
   assert.equal(deadDir.calls.filter((c) => c[0] === 'create').length, 2);
+});
+
+test('distinct jobs reuse their own Directors across continuation suffixes', async () => {
+  const directors = [
+    { id: 'rn-dir-portrait', status: 'idle', labels: { profile: 'Art Director', job: 'portrait pass', lane: 'own' } },
+    { id: 'rn-dir-lighting', status: 'idle', labels: { profile: 'Art Director', job: 'lighting pass (CONT 3)', lane: 'own' } },
+  ];
+
+  for (const [job, directorId] of [
+    ['portrait pass (cont. 2)', 'rn-dir-portrait'],
+    ['lighting pass (cont. 2)', 'rn-dir-lighting'],
+  ]) {
+    const ctx = ctxWith(directors);
+    const out = await callTool(ctx, 'spawn_worker', {
+      title: 'Continue painting',
+      profile: 'Art Painter',
+      prompt: 'continue',
+      labels: { job },
+    });
+    assert.equal(out.partner, directorId, job);
+    assert.equal(ctx.calls.filter((c) => c[0] === 'create').length, 1);
+  }
+});
+
+test('an explicit Painter id falls back to the matching live Director', async () => {
+  const ctx = ctxWith([
+    { id: 'rn-painter', status: 'idle', labels: { profile: 'Art Painter', job: 'portrait pass', lane: 'own' } },
+    { id: 'rn-director', status: 'idle', labels: { profile: 'Art Director', job: 'portrait pass', lane: 'own' } },
+  ]);
+  const out = await callTool(ctx, 'spawn_worker', {
+    title: 'Continue portrait',
+    profile: 'Art Painter',
+    prompt: 'continue',
+    labels: { job: 'portrait pass (cont. 2)' },
+    partnerId: 'rn-painter',
+  });
+  assert.equal(out.partner, 'rn-director');
+  assert.equal(ctx.calls.filter((c) => c[0] === 'create').length, 1);
 });
