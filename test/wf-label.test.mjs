@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { clearCustomProviders, registerCustomProvider } from "../server/provider-registry.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../server/wf-label.mjs";
 
@@ -73,6 +74,18 @@ test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, fa
     assert.equal(deriveWfArm({ model: "claude-opus-5-5", profile: { name } }), "opus");
   }
   assert.equal(deriveWfArm({}), "unknown");
+});
+
+test("deriveWfArm uses a registered custom model's family", () => {
+  registerCustomProvider({
+    id: "acme", family: "acme-base", models: [{ id: "acme-main", family: "acme-specialist" }],
+  });
+  try {
+    assert.equal(deriveWfArm({ provider: "acme", model: "acme-main" }), "acme-specialist");
+    assert.equal(deriveWfArm({ provider: "acme" }), "acme-base");
+  } finally {
+    clearCustomProviders();
+  }
 });
 
 test("resolveWfLabel: caller label > VS_WF env > derived; caller values are normalised", () => {

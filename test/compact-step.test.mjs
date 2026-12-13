@@ -9,6 +9,13 @@ import { createCompactor, compactSpendFromLog, canCompact, compactCommand, COMPA
 import { compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
 import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 
+test("compact commands honor a new provider's registry capability", () => {
+  const registry = { acme: { compact: { focus: true, aliases: ["acme-cli"] } }, other: {} };
+  assert.equal(canCompact({ provider: "acme-cli" }, registry), true);
+  assert.equal(compactCommand({ provider: "acme" }, "keep context", registry), "/compact keep context");
+  assert.equal(canCompact({ provider: "other" }, registry), false);
+});
+
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 

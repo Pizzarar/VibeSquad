@@ -74,6 +74,24 @@ test("first run checks Codex and OpenCode credential locations", async () => {
   }
 });
 
+test("first run discovers a new provider with registry setup metadata", async () => {
+  const registry = {
+    acme: {
+      cli: "acme-cli", label: "Acme",
+      models: [{ id: "acme-main", status: "active" }],
+      setup: { aliases: ["acme"], dataCredentials: "acme/auth.json", loginHint: "Run acme login" },
+    },
+  };
+  const files = new Set(["/agent-bin/acme", "/agent-data/acme/auth.json"]);
+  const result = await firstRun.inspectFirstRunStatus({
+    registry, env: { PATH: "/agent-bin", HOME: "/agent-home", XDG_DATA_HOME: "/agent-data" },
+    platform: "linux", augmentPath: async () => [], probeVersions: false, exists: file => files.has(file),
+  });
+  assert.equal(result.ready, true);
+  assert.deepEqual(result.providers.map(({ id, installed, loggedIn, loginHint }) => [id, installed, loggedIn, loginHint]),
+    [["acme", true, true, "Run acme login"]]);
+});
+
 test("the Paseo installer / daemon starter exports and the install-paseo route are gone", async () => {
   for (const name of ["ensurePaseoDaemon", "findPaseoCli", "managedPaseoPrefix", "PINNED_PASEO_VERSION", "isDaemonListening"]) {
     assert.ok(!(name in firstRun), `${name} is gone`);

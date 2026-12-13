@@ -864,6 +864,26 @@ test("R19 managed-scratch rule: same text in all sources, after R18 (idea-2040, 
   }
 });
 
+test("coordinator profiles use a new provider's registry defaults", async () => {
+  const { coordinatorProviders, coordinatorProfiles } = await import("../server/coordinator-profiles.mjs");
+  const registry = {
+    acme: {
+      label: "Acme Runner",
+      routeLabel: "Acme",
+      modes: [["default"]],
+      roleMode: "edit",
+      roleEffort: "high",
+      coordinator: { negotiateModel: true },
+      models: [{ id: "acme-main", status: "active" }],
+    },
+  };
+  assert.deepEqual(coordinatorProviders(registry), [
+    { id: "acme", label: "Acme", status: "active", model: "", disabled: false },
+  ]);
+  assert.deepEqual(coordinatorProfiles(registry).map(({ name, modeId, thinkingOptionId }) => [name, modeId, thinkingOptionId]),
+    [["Lead - Acme", "edit", "high"], ["Brainstorm - Acme", "edit", "high"]]);
+});
+
 test("coordinator choices exclude watch/off, allow trial explicitly and reconcile stale selections", async () => {
   const { coordinatorProviders } = await import("../server/coordinator-profiles.mjs");
   const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");

@@ -8,6 +8,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEAD_COMPACT_FOCUS, leadUsedTokens } from "./lead-handoff.mjs";
 import { compactPending } from "./compact-crossing.mjs";
+import { PROVIDERS } from "./provider-registry.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 
 export const COMPACTED_AT_LABEL = "vs.compacted-at";
@@ -75,28 +76,26 @@ export function readAgentLogTail(id, maxBytes = 512 * 1024) {
   } catch { return []; }
 }
 
-export function isClaudeAgent(agent) {
-  return String(agent?.provider ?? "").toLowerCase() === "claude";
+// A capability is present only when the adapter emits the in-place compaction boundary.
+export const COMPACT_PROVIDERS = Object.freeze(Object.fromEntries(
+  Object.entries(PROVIDERS).filter(([, provider]) => provider.compact)
+    .map(([id, { compact }]) => [id, { focus: compact.focus }]),
+));
+
+function compactProvider(agent, registry) {
+  const id = String(agent?.provider ?? "").toLowerCase();
+  return (Object.hasOwn(registry, id) ? registry[id].compact : undefined)
+    ?? Object.values(registry).find(p => p.compact?.aliases?.includes(id))?.compact;
 }
 
-/**
- * K2b: providers whose /compact compacts in place AND ends in a `compacted` boundary the step can wait on. opencode compacts and
- * marks it too (the adapter emits the boundary), but runs no lead or Buddy and its meter stays stale until the next turn: not enabled.
- * Value: whether `/compact` takes a focus argument (agy's is unverified, and its adapter only trusts a bare `/compact`).
- */
-export const COMPACT_PROVIDERS = Object.freeze({ claude: { focus: true }, "antigravity-cli": { focus: false } });
-const PROVIDER_ALIASES = { agy: "antigravity-cli", antigravity: "antigravity-cli" };
-const compactProvider = (agent) => {
-  const p = String(agent?.provider ?? "").toLowerCase();
-  return COMPACT_PROVIDERS[PROVIDER_ALIASES[p] ?? p] ?? null;
-};
 /** True when the agent's provider has a working /compact (the callers' crossing trackers only arm for these). */
-export function canCompact(agent) {
-  return !!compactProvider(agent);
+export function canCompact(agent, registry = PROVIDERS) {
+  return !!compactProvider(agent, registry);
 }
+
 /** The /compact line for this agent: with the focus where the provider takes one. */
-export function compactCommand(agent, focus) {
-  return compactProvider(agent)?.focus ? `/compact ${focus ?? ""}`.trim() : "/compact";
+export function compactCommand(agent, focus, registry = PROVIDERS) {
+  return compactProvider(agent, registry)?.focus ? `/compact ${focus ?? ""}`.trim() : "/compact";
 }
 
 /** Idle = not mid-turn. A `/compact` while running would steer into the live turn, so the caller defers or skips. */

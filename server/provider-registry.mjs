@@ -87,6 +87,7 @@ const LOCAL_ROUTE_RE = new RegExp(`^(?:${Object.keys(LOCAL_MODEL_ROUTES).join("|
 export const MODEL_FAMILIES = deepFreeze({
   claude: {
     label: "Claude",
+    workflow: { arms: [["opus", /opus/], ["sonnet", /sonnet/], ["haiku", /haiku/], ["fable", /fable/]] },
     match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/,
     routes: ["claude", AGY_CLAUDE_FAMILY],
     // B3 cross-line (idea-1798/2217): model lines told apart; reviewLines = the lines a self-review needs all of (Fable never
@@ -101,6 +102,7 @@ export const MODEL_FAMILIES = deepFreeze({
   },
   gemini: {
     label: "Gemini",
+    workflow: { arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" } },
     match: /^gemini(?:$|-)/,
     routes: ["antigravity-cli"],
     aliases: ["google"],
@@ -113,6 +115,7 @@ export const MODEL_FAMILIES = deepFreeze({
   // The old review-family string `opencode` (records and writer labels before B1) reads as deepseek.
   deepseek: {
     label: "DeepSeek",
+    workflow: { arms: [["dsf", /flash|\bdsf\b/]], defaultArm: "dsp", providerAlias: /deepseek|^dsp$/ },
     match: /^deepseek/,
     routes: ["opencode"],
     aliases: ["opencode"],
@@ -175,6 +178,18 @@ export const PROVIDERS = deepFreeze({
     cli: "claude",
     adapter: "claude",
     commandHook: "drain",
+    compact: { focus: true },
+    coordinator: {
+      ids: { lead: "agent_profile_mut29zs5_43hj7ob2leq", brainstorm: "agent_profile_mvtxojgu_d9xphn5qczt" },
+      color: "orange", effort: "medium",
+      laneVariant: { label: "Sonnet", stakes: "mid", idSuffix: "claude_sonnet" },
+    },
+    setup: {
+      legacyKey: "claude",
+      installUrl: "https://docs.anthropic.com/en/docs/claude-code/overview",
+      loginHint: "Run 'claude' once to log in",
+      credentials: [".claude/.credentials.json", ".claude.json"],
+    },
     label: "Claude",
     family: "claude",
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
@@ -196,6 +211,13 @@ export const PROVIDERS = deepFreeze({
   },
   codex: {
     commandHook: "config",
+    coordinator: { negotiateModel: true },
+    modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
+    setup: {
+      installUrl: "https://github.com/agentclientprotocol/codex-acp",
+      credentials: [".codex/auth.json"],
+      loginHint: "Run 'codex login'",
+    },
     turnCap: 4,
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
@@ -220,6 +242,20 @@ export const PROVIDERS = deepFreeze({
   },
   "antigravity-cli": {
     commandHook: "add-dir",
+    compact: { focus: false, aliases: ["agy", "antigravity"] },
+    coordinator: {
+      ids: { lead: "agent_profile_mvvfgdj7_7n0kl0cefr6", brainstorm: "agent_profile_mvvfejr0_bsr00nolmzo" },
+      effort: "medium", featureValues: { shareMcp: "on" },
+    },
+    modelDrift: { thinkingSuffixes: true },
+    setup: {
+      legacyKey: "gemini",
+      aliases: ["antigravity", "gemini"],
+      installUrl: "https://github.com/google-gemini/gemini-cli",
+      installationMarker: ".gemini/antigravity-cli",
+      credentials: [".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".gemini/credentials.json",
+        ".gemini/antigravity-cli/jetski_state.pbtxt", ".gemini/antigravity-cli/installation_id"],
+    },
     turnCap: 3,
     legacyTurnCap: "antigravity",
     routeLabel: "Gemini",
@@ -254,6 +290,13 @@ export const PROVIDERS = deepFreeze({
   },
   opencode: {
     commandHook: "shell",
+    modelDrift: { lines: ["models"] },
+    setup: {
+      installUrl: "https://opencode.ai/docs/",
+      loginHint: "Run 'opencode auth login'",
+      credentials: [".local/share/opencode/auth.json"],
+      dataCredentials: "opencode/auth.json",
+    },
     editPermissionConfig: "OPENCODE_CONFIG_CONTENT",
     turnCap: 4,
     legacyTurnCap: "other",
