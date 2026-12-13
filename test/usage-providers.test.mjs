@@ -82,6 +82,12 @@ test("usa-83: ?usageProvider= is its own key, keeps other params, and round-trip
 // ---- real-app e2e ----
 let pw, exe, server, baseUrl, browser, unavailable;
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+let launched, tearingDown = false;
+// Bounded steps (I2b2 r2): every browser-test has a per-test timeout; context/page creation and close are step-bounded, defaults capped.
+const T = { timeout: 120_000 };
+const newCtx = async (opts) => { const c = await withStepTimeout("browser.newContext", () => browser.newContext(opts), 15_000); c.setDefaultTimeout(30_000); c.setDefaultNavigationTimeout(30_000); return c; };
+const newPg = (c) => withStepTimeout("context.newPage", () => c.newPage(), 15_000);
+const closeCtx = (c) => withStepTimeout("context.close", () => c.close(), 5_000).catch(() => {});
 before(async () => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
@@ -99,13 +105,13 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
-  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
-  let abandoned = false;
-  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
-  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
+  // Whenever the launch settles (even after its step timed out or after() ran) the browser is recorded and, once teardown began, force-closed.
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
 });
 after(async () => {
-  await closeBrowser(browser);
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
 });
 
@@ -113,19 +119,19 @@ async function newPage({ phone = false, mutate, scheme = "dark" } = {}) {
   const data = structuredClone(BASE);
   mutate?.(data);
   const body = JSON.stringify(data);
-  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone, colorScheme: scheme });
+  const context = await newCtx({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone, colorScheme: scheme });
   await context.route("**/__vibesquad/**", (r) => {
     const u = r.request().url();
     if (u.includes("/providers/usage") && !u.includes("review") && !u.includes("export")) return r.fulfill({ contentType: "application/json", body });
     return r.fulfill({ contentType: "application/json", body: "{}" });
   });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   return { context, page, errs };
 }
-test("U5 e2e: Codex setup and registry provider choices", async (t) => {
+test("U5 e2e: Codex setup and registry provider choices", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ scheme: "light" });
   const providers = [
@@ -214,7 +220,7 @@ test("U5 e2e: Codex setup and registry provider choices", async (t) => {
     const state = await page.evaluate(() => ({ vibe: document.documentElement.dataset.vibe, text: document.body.innerText.slice(0, 1800) }));
     throw new Error(`${error.message} ${JSON.stringify({ state, errs })}`, { cause: error });
   } finally {
-    await context.close();
+    await closeCtx(context);
   }
 });
 
@@ -227,7 +233,7 @@ async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) 
 const rowStatus = (page, tid = "usage-provider-box") => page.locator(`[data-testid="${tid}"]`).evaluateAll((els) => Object.fromEntries(els.map((e) => [e.getAttribute("data-provider"), e.getAttribute("data-status")])));
 const provParam = (page) => page.evaluate(() => new URLSearchParams(location.search).get("usageProvider"));
 
-test("usa-83 e2e: Overview strip is data-driven: custom provider, off, capped, stale, codex 'no limit data yet'", async (t) => {
+test("usa-83 e2e: Overview strip is data-driven: custom provider, off, capped, stale, codex 'no limit data yet'", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: (d) => { d.providers.push({ ...structuredClone(d.providers[0]), id: "brand-new", label: "Brand New", custom: true, status: "stale", limits: [], spendTodayUsd: 0 }); } });
   try {
@@ -252,10 +258,10 @@ test("usa-83 e2e: Overview strip is data-driven: custom provider, off, capped, s
     assert.deepEqual(await agy.locator('[data-testid="usage-pbar"]').evaluateAll((els) => els.map((e) => e.getAttribute("data-window"))).then((w) => w.slice(0, 2)), ["5h", "weekly"], "both Gemini windows in one box, 5h first");
     assert.match(await agy.locator('.usage-pbox-body [data-window="weekly"]').innerText(), /% used/);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-83 e2e: Overview fits 1920x1080 with no vertical scroll in the dashboard", async (t) => {
+test("usa-83 e2e: Overview fits 1920x1080 with no vertical scroll in the dashboard", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage();
   try {
@@ -269,10 +275,10 @@ test("usa-83 e2e: Overview fits 1920x1080 with no vertical scroll in the dashboa
     });
     assert.ok(m.sh <= m.ch + 1, `Overview scroll container fits (scrollHeight ${m.sh} vs ${m.ch})`);
     assert.ok(m.doc <= m.win + 1, `page itself does not scroll (${m.doc} vs ${m.win})`);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-83 e2e: Providers table, row click opens detail + sets ?usageProvider=, reload restores, close clears", async (t) => {
+test("usa-83 e2e: Providers table, row click opens detail + sets ?usageProvider=, reload restores, close clears", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage();
   try {
@@ -307,10 +313,10 @@ test("usa-83 e2e: Providers table, row click opens detail + sets ?usageProvider=
     assert.equal(await page.locator('[data-testid="usage-provider-detail"]').count(), 0);
     assert.equal(await provParam(page), null);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-83 r1 e2e: detail shows Roles (7d) for a provider with zero live agents, a spend sparkline, and Escape closes it", async (t) => {
+test("usa-83 r1 e2e: detail shows Roles (7d) for a provider with zero live agents, a spend sparkline, and Escape closes it", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: (d) => { d.providers.find((p) => p.id === "codex").agents = { live: 0, byRole: {} }; } });
   try {
@@ -329,10 +335,10 @@ test("usa-83 r1 e2e: detail shows Roles (7d) for a provider with zero live agent
     await page.keyboard.press("Escape");
     assert.equal(await page.locator('[data-testid="usage-provider-detail"]').count(), 0, "Escape closes the detail");
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-83 e2e: a strip row jumps to the Providers tab with that provider's detail open", async (t) => {
+test("usa-83 e2e: a strip row jumps to the Providers tab with that provider's detail open", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage();
   try {
@@ -342,10 +348,10 @@ test("usa-83 e2e: a strip row jumps to the Providers tab with that provider's de
     assert.equal(await page.locator('[data-testid="usage-tab-providers"]').getAttribute("aria-selected"), "true");
     assert.equal(await provParam(page), "qwen-local");
     assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("usageTab")), "providers");
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-83 e2e (phone): strip + table + detail fit 390px with no sideways page scroll", async (t) => {
+test("usa-83 e2e (phone): strip + table + detail fit 390px with no sideways page scroll", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ phone: true });
   try {
@@ -357,10 +363,10 @@ test("usa-83 e2e (phone): strip + table + detail fit 390px with no sideways page
     await page.waitForSelector('[data-testid="usage-provider-detail"]');
     assert.equal(await fits(), true, "Providers + detail");
     assert.equal(await provParam(page), "claude");
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-83 shots: Overview / Providers / detail, 1080p + 390px, dark + light (USA83_SHOTS=<existing dir>)", async (t) => {
+test("usa-83 shots: Overview / Providers / detail, 1080p + 390px, dark + light (USA83_SHOTS=<existing dir>)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   if (!SHOTS) return t.skip("set USA83_SHOTS to an existing directory to write screenshots");
   for (const scheme of ["dark", "light"]) {
@@ -386,7 +392,7 @@ test("usa-83 shots: Overview / Providers / detail, 1080p + 390px, dark + light (
         await page.waitForSelector('[data-testid="usage-provider-detail"]');
         await page.waitForTimeout(250);
         await page.screenshot({ path: path.join(SHOTS, `${tag}-detail.png`) });
-      } finally { await context.close(); }
+      } finally { await closeCtx(context); }
     }
   }
 });
@@ -417,7 +423,7 @@ function allProviders87(d) {
 }
 const boxOrder87 = (page) => page.locator('[data-testid="usage-provider-box"]').evaluateAll((els) => els.map((e) => `${e.getAttribute("data-provider")}:${e.getAttribute("data-status")}`));
 
-test("usa-92 e2e: Overview rows share status order, with fill and drain meters, nested sub-accounts and spend", async (t) => {
+test("usa-92 e2e: Overview rows share status order, with fill and drain meters, nested sub-accounts and spend", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: allProviders87 });
   try {
@@ -468,10 +474,10 @@ test("usa-92 e2e: Overview rows share status order, with fill and drain meters, 
     const dim = await page.locator('[data-testid="usage-provider-box"][data-provider="old-cli"]').evaluate((e) => getComputedStyle(e).opacity);
     assert.ok(Number(dim) < 1, `disabled box is dimmed (opacity ${dim})`);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, not in every box", async (t) => {
+test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, not in every box", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: (d) => { d.squad = "vibesquad"; d.squads = ["vibesquad"]; allProviders87(d); } });
   try {
@@ -482,7 +488,7 @@ test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, n
     assert.match(await page.locator('[data-testid="usage-limits-squad"]').innerText(), /spend: squad Vibesquad/);
     assert.doesNotMatch(await page.locator('[data-testid="usage-provider-spend"]').first().innerText(), /squad/);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
 /** usa-88: OpenCode with a capped DeepSeek credit, Qwen / Llama sub-caps, and a failed + a positive credit check in other boxes. */
@@ -497,7 +503,7 @@ function opencode88(d) {
   codex.credits = [{ provider: "kimi", balance: 12.34, currency: "USD", checkedAt: new Date(NOW87() - 60_000).toISOString(), status: "ok" }, { provider: "mistral", balance: null, currency: "USD", checkedAt: new Date(NOW87() - 60_000).toISOString(), status: "error" }];
 }
 
-test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), the row shows the sub-caps, no 'cli cap' anywhere", async (t) => {
+test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), the row shows the sub-caps, no 'cli cap' anywhere", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: opencode88 });
   try {
@@ -531,10 +537,10 @@ test("usa-88 e2e: OpenCode detail uses the box wording (why, credit, sub-caps), 
     assert.match(det, /Llama · capped: daily request cap reached/);
     for (const txt of [box, row, det]) assert.doesNotMatch(txt, /cli cap|\u2212/);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-88 e2e: long credit text ('$12.34 left', 'balance check failed') stays inside its box and a failed check has no meter", async (t) => {
+test("usa-88 e2e: long credit text ('$12.34 left', 'balance check failed') stays inside its box and a failed check has no meter", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const phone of [false, true]) {
     const { context, page, errs } = await newPage({ phone, mutate: opencode88 });
@@ -554,11 +560,11 @@ test("usa-88 e2e: long credit text ('$12.34 left', 'balance check failed') stays
       assert.equal(await meter.getAttribute("aria-valuenow"), "100");
       assert.equal(await meter.getAttribute("aria-valuetext"), "$12.34 left");
       assert.deepEqual(errs, []);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
 
-test("usa-88 e2e: a light-theme amber / red bar fill is a flat colour at least 3:1 against its track, with a 2px floor", async (t) => {
+test("usa-88 e2e: a light-theme amber / red bar fill is a flat colour at least 3:1 against its track, with a 2px floor", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ scheme: "light", mutate: allProviders87 });
   try {
@@ -580,10 +586,10 @@ test("usa-88 e2e: a light-theme amber / red bar fill is a flat colour at least 3
     });
     for (const k of ["amber", "red", "gray", "teal"]) { assert.ok(r[k], `${k}: a real ${k} bar exists in the fixture`); assert.equal(r[k].inlineMin, "2px", `${k}: component sets minWidth`); assert.equal(r[k].img, "none", `${k}: no sprite in light`); assert.ok(r[k].ratio >= 3, `${k} contrast ${r[k].ratio}`); assert.ok(r[k].w >= 2, `${k} width ${r[k].w}`); }
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-92 e2e: providers occupy full-width rows, with aligned desktop columns and stacked phone content", async (t) => {
+test("usa-92 e2e: providers occupy full-width rows, with aligned desktop columns and stacked phone content", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const phone of [false, true]) {
     const { context, page, errs } = await newPage({ phone, mutate: opencode88 });
@@ -618,11 +624,11 @@ test("usa-92 e2e: providers occupy full-width rows, with aligned desktop columns
         }
       }
       assert.deepEqual(errs, []);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
 
-test("usa-92 e2e: phone provider bars and sub-accounts come before spend", async (t) => {
+test("usa-92 e2e: phone provider bars and sub-accounts come before spend", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ phone: true, mutate: opencode88 });
   try {
@@ -647,10 +653,10 @@ test("usa-92 e2e: phone provider bars and sub-accounts come before spend", async
       }
     }
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-89 f1 e2e: the sub-account rule, label spacing and toned value contrast hold, Boring/Fun x light/dark x 1080/390", async (t) => {
+test("usa-89 f1 e2e: the sub-account rule, label spacing and toned value contrast hold, Boring/Fun x light/dark x 1080/390", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const vibe of ["boring", "fun"]) for (const scheme of ["dark", "light"]) for (const phone of [false, true]) {
     const { context, page, errs } = await newPage({ phone, scheme, mutate: allProviders87 });
@@ -696,11 +702,11 @@ test("usa-89 f1 e2e: the sub-account rule, label spacing and toned value contras
         if (scheme === "dark" && x.ownLum != null) assert.ok(x.subLum <= x.ownLum + 0.001, `${name} ${x.id}: sub label ${x.subLum.toFixed(3)} brighter than own ${x.ownLum.toFixed(3)}`);
       }
       assert.deepEqual(errs, []);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
 
-test("usa-92 e2e: Boring with its sidebar keeps bars visible and readings intact at 1920×1080 and 1024×768", async (t) => {
+test("usa-92 e2e: Boring with its sidebar keeps bars visible and readings intact at 1920×1080 and 1024×768", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const now = NOW87();
   const { context, page, errs } = await newPage({ scheme: "light", mutate: (data) => {
@@ -764,10 +770,10 @@ test("usa-92 e2e: Boring with its sidebar keeps bars visible and readings intact
       assert.ok(lines.every((line) => !/^·|·$/.test(line)), `${size}: ${lines.join(" / ")}`);
     }
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-92 shots: provider rows at 1920x1080, 1024x768, and 390px (USA92_SHOTS=<existing dir>)", async (t) => {
+test("usa-92 shots: provider rows at 1920x1080, 1024x768, and 390px (USA92_SHOTS=<existing dir>)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const dir = process.env.USA92_SHOTS;
   if (!dir) return t.skip("set USA92_SHOTS to an existing directory to write screenshots");
@@ -812,7 +818,7 @@ test("usa-92 shots: provider rows at 1920x1080, 1024x768, and 390px (USA92_SHOTS
       }
       await section.screenshot({ path: path.join(dir, name), animations: "disabled" });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} no sideways scroll`);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
 
@@ -835,7 +841,7 @@ function opencode93(d) {
   });
 }
 
-test("usa-93 e2e: OpenCode row shows DeepSeek API and OpenCode Go sub-rows with own chips; Go 5h drains, weekly/monthly fill; plan $ is API-equivalent", async (t) => {
+test("usa-93 e2e: OpenCode row shows DeepSeek API and OpenCode Go sub-rows with own chips; Go 5h drains, weekly/monthly fill; plan $ is API-equivalent", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: opencode93 });
   try {
@@ -861,7 +867,7 @@ test("usa-93 e2e: OpenCode row shows DeepSeek API and OpenCode Go sub-rows with 
     const text = await row.innerText();
     assert.equal(text.match(/DeepSeek credit/g)?.length ?? 0, 0, "the credit is shown once, on the DeepSeek API sub-row");
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
 // usa-93 r1: Go has no limit data (no stored key): the reason is visible on the row, not only in a hover.
@@ -879,7 +885,7 @@ function opencode93GoCapped(d) {
   Object.assign(oc.subAccounts.find((s) => s.id === "opencode-go"), { status: "capped", statusDetail: "rate-limited (5h)", limitStatus: "rate-limited" });
 }
 
-test("usa-93 r1 e2e: no-data Go shows its reason inline; a capped Go adds a 'Go capped' suffix to the ok parent chip", async (t) => {
+test("usa-93 r1 e2e: no-data Go shows its reason inline; a capped Go adds a 'Go capped' suffix to the ok parent chip", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const [mutate, check] of [
     [opencode93NoData, async (row, go) => {
@@ -903,11 +909,11 @@ test("usa-93 r1 e2e: no-data Go shows its reason inline; a capped Go adds a 'Go 
       await row.waitFor();
       await check(row, row.locator('[data-sub="account|opencode-go"]'));
       assert.deepEqual(errs, []);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
 
-test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA93_SHOTS=<existing dir>)", async (t) => {
+test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA93_SHOTS=<existing dir>)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const dir = process.env.USA93_SHOTS;
   if (!dir) return t.skip("set USA93_SHOTS to an existing directory to write screenshots");
@@ -928,6 +934,6 @@ test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA9
       const name = `boring-dark-opencode${suffix}-${phone ? 390 : 1080}.png`;
       await row.screenshot({ path: path.join(dir, name), animations: "disabled" });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} no sideways scroll`);
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
