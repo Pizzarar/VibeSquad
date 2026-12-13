@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { TIERS, modelLineOf, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { PROVIDERS, TIERS, modelLineOf, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
@@ -99,8 +99,16 @@ const LEGACY_STAKES_TIER_KEYS = [
 export function routeProviderFamily(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
-  if (s === "deepseek" || s.startsWith("deepseek/") || s.startsWith("deepseek-")) return "opencode";
-  return normalizeProviderFamily(s);
+  for (const [provider, entry] of Object.entries(PROVIDERS)) {
+    if (entry.capAliases?.some(a => s === a || s.startsWith(a + "/") || s.startsWith(a + "-"))) return provider;
+  }
+  // A normalized pool (including effort-suffixed ids) wins over a model
+  // lookup, which can strip the suffix and find the direct runner instead.
+  const normalized = normalizeProviderFamily(s);
+  if (normalized !== s) return normalized;
+  // A registered bare model may have no provider prefix (e.g. a GPT id).
+  const row = registryRow(s);
+  return row && row.provider === row.pool ? row.pool : normalized;
 }
 
 /** The tier stakes force, or null when the role's default tier applies (normal / missing / unknown). */

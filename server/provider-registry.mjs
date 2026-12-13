@@ -160,10 +160,15 @@ export const MODEL_FAMILIES = deepFreeze({
  * in the catalog's model picker), modes ([id, label, description]), listModels (args of a cheap model-list command),
  * routeNames / routePrefixes (other spellings normalizeProviderFamily reads as this provider), capAliases (cap keys that
  * are the same cap as this provider, idea-705), featureValues (spawn defaults the provider always needs) }.
+ * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
+ * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
+ * for this family; legacyTurnCap keeps old queue overrides readable.
  * Order = probe order in the catalog.
  */
 export const PROVIDERS = deepFreeze({
   claude: {
+    turnCap: 12,
+    roleMode: "auto",
     cli: "claude",
     adapter: "claude",
     label: "Claude",
@@ -186,6 +191,8 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   codex: {
+    turnCap: 4,
+    legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
     label: "Codex",
@@ -206,6 +213,11 @@ export const PROVIDERS = deepFreeze({
     modes: [["default", "Default", ""]],
   },
   "antigravity-cli": {
+    turnCap: 3,
+    legacyTurnCap: "antigravity",
+    routeLabel: "Gemini",
+    roleMode: "accept-edits",
+    roleModes: { review: "default", "pre-check": "default" },
     cli: "agy",
     adapter: "acp",
     label: "Antigravity (Gemini)",
@@ -234,6 +246,13 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   opencode: {
+    turnCap: 4,
+    legacyTurnCap: "other",
+    vendorModelIds: true,
+    roleMode: "build",
+    roleModes: { "pre-check": "plan" },
+    roleEffort: "high",
+    cheapEffort: "default",
     cli: "opencode",
     adapter: "acp",
     label: "OpenCode",
@@ -282,7 +301,7 @@ export const PROVIDERS = deepFreeze({
  * just before in a worker walk (and yields to when every family is capped), `keys` = cap/pool keys read as this pool.
  */
 export const ROUTE_POOLS = deepFreeze({
-  [AGY_CLAUDE_FAMILY]: { runner: "antigravity-cli", family: "claude", direct: "claude", keys: ["antigravity-cli/claude-gpt"] },
+  [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: ["antigravity-cli/claude-gpt"] },
   // B6: Qwen / Llama on the opencode runner. Separate cap keys, no automatic rungs. No role
   // chain walks them (no live spend until the plan's Open item is answered): a spawn reaches them only by a pin.
   // lineageStrict: a GPT / Claude / ... id named on the pool is not a Qwen / Llama run (familyOfProviderModel fails closed).
@@ -292,7 +311,7 @@ export const ROUTE_POOLS = deepFreeze({
   // pool and cap key for every model id under the prefix; the model family is the id's own lineage (deepseek / claude /
   // codex / gemini ..., lineageOfModel strips the prefix), so the pool has no family of its own. A Go cap never stops the
   // direct DeepSeek key (`opencode` / `deepseek`) and the reverse: it has no cap kin.
-  [OPENCODE_GO_POOL]: { runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [] },
+  [OPENCODE_GO_POOL]: { label: "OpenCode Go", runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [] },
 });
 
 export const REVIEW_FAMILY_IDS = Object.freeze(Object.keys(MODEL_FAMILIES));

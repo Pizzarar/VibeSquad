@@ -40,8 +40,8 @@ export function isForeignModel(provider, model) {
   if (!lineage || !family) return false;
   // R10: Antigravity serves Claude Opus and Sonnet through its Claude pool.
   if (prov === AGY_CLAUDE_FAMILY) return !isAgyClaudeModel(m);
-  if (prov === "antigravity-cli" && isAgyClaudeModel(m)) return false;
-  if (prov === "opencode" && m.includes("/")) return false;
+  if (prov === ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner && isAgyClaudeModel(m)) return false;
+  if (PROVIDERS[prov]?.vendorModelIds && m.includes("/")) return false;
   return lineage !== family;
 }
 
