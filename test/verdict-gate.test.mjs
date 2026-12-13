@@ -233,7 +233,7 @@ test("idea-1200: profile and role label decide before the title; the title is on
   assert.equal(isReviewerAgent({ title: "UX review R3", labels: {} }), false);
   assert.equal(isReviewerAgent({ title: "R2 re-review idea-160", labels: { role: "worker" } }), true);
   // Implementer profiles never count as reviewers, whatever the title says.
-  for (const p of ["Implement", "Implement - Sonnet", "Implement - Gemini (trial)", "Planner", "Spec - Opus", "Work Order - DSP", "Mechanical - DSF", "Senior Reasoning - DSP", "Art Director", "Art Painter - Opus", "Lead - Claude", "Brainstorm"]) {
+  for (const p of ["Implement", "Implement - Sonnet", "Implement - Gemini (trial)", "Planner", "Spec - Opus", "Work Order - DSP", "Mechanical - DSF", "Senior Reasoning - DSP", "Art Director", "Art Painter - Opus", "Lead", "Brainstorm"]) {
     for (const title of ["Review - Gemini", "R2 re-review", "R1 review", "Reviewer pass"]) {
       const agent = { title, labels: { profile: p } };
       assert.equal(isReviewerAgent(agent), false, JSON.stringify(agent));
