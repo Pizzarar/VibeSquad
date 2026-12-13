@@ -1,6 +1,6 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-12T22:16:07.273Z",
+  "updatedAt": "2026-12-13T12:10:01.874Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
@@ -302,6 +302,15 @@
         "runner/agy-hook.mjs",
         "runner/agy-gate/.agents/hooks.json",
         "test/agy-hook.test.mjs"
+      ],
+      "doneCheck": "",
+      "status": "todo"
+    },
+    {
+      "id": "@model-agnostic-ops",
+      "goal": "L2 (rn-cfac4c004b6f): vs provider list reads readDisabledProviders() from disk (cli/vs.mjs ~:3399) instead of GET /__vibesquad/providers/disabled; can diverge if VIBESQUAD_PORT targets a server with a different profiles path",
+      "files": [
+        "cli/vs.mjs"
       ],
       "doneCheck": "",
       "status": "todo"
