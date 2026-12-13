@@ -43,7 +43,7 @@ import {
   writerFamiliesOfRun,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
-import { OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
@@ -573,16 +573,48 @@ test("L5: bare Claude names (fable, opus-5-5, sonnet-5-5-medium) are the claude 
   for (const id of ["opusx", "fabled", "gemini-4-neon"]) assert.notEqual(reviewFamilyOf(id), "claude", id);
 });
 
-test("final Review admission resolves abbreviated models before checking the writer lineage", withEnv(async () => {
+test("final admission crosses model spelling with role identity and profile key", withEnv(async () => {
+  const pool = OPENCODE_GO_POOL;
+  const { runner, modelPrefix } = ROUTE_POOLS[pool];
+  const rows = modelRows().filter(r => r.pool === pool);
+  const reviewers = rows.filter(r => r.status === "active" && r.bestRoles.some(b => b.role === "review"));
+  assert.equal(reviewers.length, 2);
+  const forms = [
+    ...reviewers.flatMap(row => [
+      { model: modelPrefix + row.family, row },
+      { model: row.id, row },
+    ]),
+    { model: modelPrefix.slice(0, -1), row: rows[0] },
+  ];
+  assert.equal(rows[0].status, "off");
   const h = harness({ capGo: false });
   try {
-    const { runner, modelPrefix } = ROUTE_POOLS[OPENCODE_GO_POOL];
-    const families = reviewFamiliesOfRoute(OPENCODE_GO_POOL);
-    assert.equal(families.length, 2);
-    for (const family of families) {
-      const config = { provider: runner, model: modelPrefix + family };
-      const labels = LABELS("Review", { "profile-override": "1", [WRITER_FAMILY_LABEL]: family });
-      await assert.rejects(h.spawn(config, { labels }), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true });
+    for (const { model, row } of forms) {
+      const other = reviewers.find(r => r.family !== row.family);
+      for (const role of ["worker", "lead", "brainstorm"]) {
+        for (const profile of ["Implement", "Review", "UX Review"]) {
+          const at = [model, role, profile].join(" / ");
+          const spawn = writer => h.spawn({ provider: runner, model }, {
+            labels: LABELS(profile, {
+              role, "profile-override": "1", [WRITER_FAMILY_LABEL]: writer,
+              // A prefilled UX model reaches final admission without an earlier explicit-pin refusal.
+              ...(profile === "UX Review" ? { "vs.profile-derived": "model" } : {}),
+            }),
+          });
+          if (role !== "worker" || row.status !== "active" || profile === "UX Review") {
+            const expected = { code: "NO_ELIGIBLE_POOL", spawnRefused: true };
+            if (role !== "worker") expected.role = role;
+            await assert.rejects(spawn(other.family), expected, at);
+          } else {
+            const out = await spawn(other.family);
+            assert.equal(out.config.model, row.id, at);
+            assert.equal(reviewFamilyOf(out.config.provider, out.config.model), row.family, at);
+          }
+          if (profile === "Review" && row.status === "active") {
+            await assert.rejects(spawn(row.family), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true }, at);
+          }
+        }
+      }
     }
   } finally { h.stop(); }
 }));

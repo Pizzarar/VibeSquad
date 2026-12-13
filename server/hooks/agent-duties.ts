@@ -756,6 +756,39 @@ export function splitProviderModel(provider?: string | null, model?: string | nu
   return { provider: raw.slice(0, slash), model: String(model ?? "").trim() || raw.slice(slash + 1) };
 }
 
+/** Resolve the launch target once, after all routing and overrides. Keep request
+ * spellings private to this boundary, including the effort-alias comparison. */
+function resolveAdmission(input: {
+  provider: string; model?: string; effort?: string;
+  identity: string; profileKey: string; review: boolean;
+  tier: string; stakes?: string; modality?: string; reserveProfile: boolean;
+}) {
+  const { provider, model: requested } = splitProviderModel(input.provider, input.model);
+  const { model, row } = resolveRegisteredModel(provider, requested, input.effort);
+  const pool = spawnFamily(provider, model);
+  const family = reviewFamilyOf(provider, model);
+  const profileRole = input.review && !isReviewRole(input.profileKey) ? "review" : input.profileKey;
+  const coordinator = input.identity === "lead" || input.identity === "brainstorm";
+  return Object.freeze({
+    provider, model, row, pool, family,
+    // Unknown lineage must exclude every family the runner might represent.
+    possibleFamilies: !family && input.review ? writerFamiliesOfRun({ provider, model }).families : [],
+    role: coordinator ? input.identity : profileRole,
+    profileRole, review: input.review, tier: input.tier, stakes: normalizeStakes(input.stakes),
+    modality: input.modality, reserve: input.identity === "worker" || input.reserveProfile,
+    replaceModel: model !== requested && (registryRow(requested) !== row || spawnFamily(provider, requested) !== pool),
+  });
+}
+
+function admissionRoleFits({ pool, model, role, profileRole, tier }: ReturnType<typeof resolveAdmission>) {
+  const ladder = loadTierLadder();
+  if (!sharedPoolAllows(pool, tier, role, model, ladder)) return false;
+  if (role === profileRole) return true;
+  // A coordinator using a worker profile needs a coordinator fit even on a
+  // scalar route. The profile's own shared-pool restrictions still apply.
+  return automaticRung(pool, tier, role, model) && sharedPoolAllows(pool, tier, profileRole, model, ladder);
+}
+
 /**
  * Fields where an explicit profile and the caller disagree. Only fields the profile
  * sets count; `caller` is "" when the caller left the field blank (a fill, not a clash).
@@ -2818,7 +2851,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           MODEL_FAMILIES[family]?.legacyCrossReview
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
             : (reviewWriter?.lines?.[family] ?? { writerModels: [], records: [], writerModelsKnown: false });
-        const crossJudge = (family: string, model: string) => {
+        const crossJudge = (family: string, model: string, stakes = stakesRaw) => {
           const d = crossData(family);
           return crossLineVerdict({
             family,
@@ -2829,7 +2862,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             writerModelsKnown: d.writerModelsKnown,
             caps: crossCaps,
             disabled: crossDisabled,
-            stakes: stakesRaw,
+            stakes,
             reviewerModel: model,
           });
         };
@@ -3748,23 +3781,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           delete nextReqLabels[CLAUDE_CROSS_LABEL];
           changed = true;
         }
-        // Resolve caller overrides once. Lineage, tier checks and reservation must all
-        // see the same model that will be launched, including abbreviated IDs.
-        const final = splitProviderModel(next.provider ?? provider, next.model);
-        const resolved = resolveRegisteredModel(final.provider, final.model, next.thinkingOptionId);
-        const finalModel = resolved.model;
-        if (reviewSpawn && reviewModelRequiresTierA(finalModel, stakesRaw)) refuseTierAReviewModel(finalModel);
-        if (reviewWriter?.families.length) {
-          const finalFam = reviewFamilyOf(final.provider, finalModel);
-          // B3: a reviewer of an unresolved family (a model of a lineage its provider has no row for, an unknown model or
-          // provider) may be any family it could be (writerFamiliesOfRun's fail-closed set); it never reviews a scope one of
-          // those families wrote.
-          const finalMaybe = finalFam ? [] : writerFamiliesOfRun({ provider: final.provider, model: finalModel }).families;
-          const finalMaybeWriter = finalMaybe.filter((f: string) => reviewWriter!.families.includes(f));
-          if (finalFam && reviewWriter.families.includes(finalFam) && crossOk(finalFam, finalModel)) {
+        const admission = resolveAdmission({
+          provider: next.provider ?? provider, model: next.model, effort: next.thinkingOptionId,
+          identity: explicitRole || titleRole || role,
+          profileKey: roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role,
+          review: reviewSpawn, tier: stampTier, stakes: stakesRaw,
+          modality: config.modality ?? reqLabels.modality,
+          reserveProfile: Boolean(matchedProfile && (wasExplicit || legacySpill)),
+        });
+        const { model: finalModel, family: finalFam, pool, role: key } = admission;
+        if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
+        if (admission.review && reviewWriter?.families.length) {
+          const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
+          const pinned = [admission.provider, finalModel].filter(Boolean).join("/") || finalFam || "unknown";
+          const verdict = finalFam && reviewWriter.families.includes(finalFam)
+            ? crossJudge(finalFam, finalModel, admission.stakes) : null;
+          if (verdict?.ok) {
             // idea-1798 claude-cross (B3: cross-line, any family): allowed. Metric line now; the spot-check is queued once the
             // reviewer has an id.
-            const v = crossJudge(finalFam, finalModel);
             // rn-3420d9683a8e M5: the spot-check targets the branch the reviewer reads (its worktree), not a branch label.
             const tipBranch = String(reviewWriter.tipBranch || reviewWriter.branch || "");
             const tips = reviewWriter.tips ?? {};
@@ -3776,9 +3810,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             const info = {
               family: finalFam,
-              reviewer: v.reviewer,
+              reviewer: verdict.reviewer,
               // idea-2217: mode=self = a binding same-model review (every review line wrote, or the writer models are unknown).
-              mode: v.mode,
+              mode: verdict.mode,
               model: finalModel,
               writers: crossData(finalFam).writerModels,
               scope: reviewWriter.scope ? (reviewWriter.scope.includes("range") ? "range" : reviewWriter.scope) : "branch",
@@ -3792,14 +3826,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               changed = true;
             }
             claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
-          } else if (finalFam && reviewWriter.families.includes(finalFam)) {
-            const pinned = [String(next.provider ?? provider ?? ""), String(next.model ?? "")].filter(Boolean).join("/") || finalFam;
+          } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: crossWhy(finalFam, finalModel), family: finalFam });
+            const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} final=${pinned}${keepCaller ? " profile-override" : ""}`, []);
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           } else if (finalMaybeWriter.length) {
-            const pinned = [String(next.provider ?? provider ?? ""), String(next.model ?? "")].filter(Boolean).join("/") || "unknown";
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const text = formatReviewWaits({ writer: reviewWriter.families, pinned });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} final=${pinned} reviewer-family-unknown maybe=${finalMaybeWriter.join("+")}${keepCaller ? " profile-override" : ""}`, []);
@@ -3807,28 +3839,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        const pool = spawnFamily(final.provider, resolved.model);
-        const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
-        const modality = config.modality ?? reqLabels.modality;
-        // A worker profile cannot remove the coordinator identity's own restrictions.
-        const coordinator = role === "lead" || role === "brainstorm" ? role : titleRole;
-        const finalRole = reviewSpawn && !isReviewRole(key) ? "review" : key;
-        if ((coordinator && coordinator !== finalRole && !automaticRung(pool, stampTier, coordinator, finalModel)) ||
-            !sharedPoolAllows(pool, stampTier, finalRole, finalModel, loadTierLadder())) {
+        if (!admissionRoleFits(admission)) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
         }
-        if (!supportsRequestModality(resolved.row, modality)) {
+        if (!supportsRequestModality(admission.row, admission.modality)) {
           throw spillRefusal(key, { [pool]: "modality" });
         }
-        if (pool && (role === "worker" || (matchedProfile && (wasExplicit || legacySpill)))) {
+        if (pool && admission.reserve) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
         }
-        // Keep the admitted id unless the caller already named the same row and pool via an effort alias.
-        if (resolved.model !== final.model &&
-            (registryRow(final.model) !== resolved.row || spawnFamily(final.provider, final.model) !== pool)) {
-          next.model = resolved.model;
+        if (admission.replaceModel) {
+          next.model = finalModel;
           changed = true;
         }
 
