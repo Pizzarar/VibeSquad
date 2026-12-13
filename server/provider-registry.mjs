@@ -188,6 +188,7 @@ export const PROVIDERS = deepFreeze({
     adapter: "acp",
     label: "Codex",
     family: "codex",
+    routeNames: ["openai"],
     models: [
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.

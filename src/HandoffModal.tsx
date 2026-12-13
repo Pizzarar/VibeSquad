@@ -186,7 +186,7 @@ export function HandoffModal({ view, lead, initialProfileName, onClose, onCreate
       </Field>
       <div className="pills" style={{ margin: "8px 0", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
         <span className="chip">
-          {profile ? `${profile.provider}/${profile.model} (${profile.name})` : "No active Lead provider"}
+          {profile ? `${profile.model ? `${profile.provider}/${profile.model}` : profile.provider} (${profile.name})` : "No active Lead provider"}
         </span>
         {profile && nextChoice && (
           <button

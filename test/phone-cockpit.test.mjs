@@ -162,6 +162,17 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, registry provider switch
   assert.ok(hits.some((h) => h.id === "legacy-psycho"), "searchSettings('corpo') finds Legacy: Psycho mode");
 });
 
+test("phone switches directly with three or more destinations and uses a button with two", () => {
+  const c = src("PhoneCockpit.tsx");
+  assert.match(c, /switchOptions\.length === 2 \? nextProviderSwitchTarget/);
+  assert.match(c, /switchOptions\.length > 2 \? \(\s*<select/);
+  assert.match(c, /onSwitchActiveProvider\(resolveProviderSwitchTarget\(switchOptions, activeProvider, e\.target\.value\)\)/);
+  assert.match(c, /\) : switchTarget && \(\s*<button/);
+  assert.match(c, /onSwitchActiveProvider\(switchTarget\)/);
+  assert.match(c, /providerChoices\.length === 0 \? \(\s*<p[^>]*>No active providers — enable one in Settings/);
+  assert.match(c, /providerChoices\.length > 2 \? " phone-seg-grid"/);
+});
+
 test("E1b: top safe-area inset applied once on the cockpit (App's .app padding is not mounted in the phone shell)", () => {
   const tsx = src("PhoneCockpit.tsx");
   assert.ok(tsx.includes('data-android={isAndroidUserAgent() ? "true" : undefined}'));

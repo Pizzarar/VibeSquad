@@ -1584,7 +1584,7 @@ html[data-vibe="boring"] .boring-composer-cfg { flex: 0 1 auto; gap: 4px 6px; }
 html[data-vibe="boring"] .boring-composer-pair { display: inline-flex; align-items: center; gap: 4px 6px; flex-wrap: nowrap; min-width: 0; }
 html[data-vibe="boring"] .boring-composer-field { white-space: nowrap; flex: 0 1 auto; min-width: 0; }
 html[data-vibe="boring"] .boring-composer-cfg select, html[data-vibe="boring"] .boring-composer-cfg input { max-width: 172px; }
-html[data-vibe="boring"] .boring-composer-cfg select[aria-label="Provider"] { max-width: 112px; }
+html[data-vibe="boring"] .boring-composer-cfg select[aria-label="Provider"] { max-width: 136px; }
 html[data-vibe="boring"] .boring-composer-field select { max-width: 108px; }
 html[data-vibe="boring"] .boring-composer-bar > .btn.small { min-height: 32px; padding: 0 10px; font-size: 12px; white-space: nowrap; }
 html[data-vibe="boring"] .boring-composer-send { white-space: nowrap; }
@@ -1593,7 +1593,7 @@ html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn { paddi
 @container boring-composer (max-width: 680px) {
   html[data-vibe="boring"] .boring-composer-bar { gap: 6px; }
   html[data-vibe="boring"] .boring-composer-cfg { flex: 1 0 100%; order: 1; }
-  html[data-vibe="boring"] .boring-composer-cfg select[aria-label="Provider"] { max-width: 96px; }
+  html[data-vibe="boring"] .boring-composer-cfg select[aria-label="Provider"] { max-width: 112px; }
   html[data-vibe="boring"] .boring-composer-cfg select[aria-label="Model"], html[data-vibe="boring"] .boring-composer-cfg input[aria-label="Model"] { flex: 1 1 80px; min-width: 0; }
   html[data-vibe="boring"] .boring-composer-field select { max-width: 96px; }
   html[data-vibe="boring"] .boring-composer-actions { order: 2; }

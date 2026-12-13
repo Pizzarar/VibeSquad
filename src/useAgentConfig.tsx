@@ -192,7 +192,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     <button
       data-testid="drawer-switch-provider-btn"
       className="btn ghost small"
-      title={`Switch this ${kindOf(agent) || "agent"} from ${agent.provider} to ${switchTarget.label}`}
+      title={`Switch this ${kindOf(agent) || "agent"} from ${effectiveProv.name} to ${switchTarget.label}`}
       aria-label={`Switch to ${switchTarget.label}`}
       disabled={switchBusy}
       onClick={() => void switchToProvider(switchTarget.provider)}
@@ -209,9 +209,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       className="drawer-provider-select"
       style={{ "--prov-color": effectiveProv.color } as React.CSSProperties}
       value={providerKnown ? effectiveProviderId : ""}
-      disabled={switchBusy || !!agent.archivedAt}
+      disabled={switchBusy || !!agent.archivedAt || (providerOptions.length === 0 && !staged)}
       aria-label="Provider"
-      title={`Provider: ${effectiveProvider}`}
+      title={`Provider: ${effectiveProv.name}`}
       onChange={(e) => {
         const val = e.target.value;
         // Choosing the current provider again just clears any pending staged switch.
@@ -228,7 +228,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
         if (isBs && target.profile) setLastBrainstormProfile(target.profile);
       }}
     >
-      {!currentProviderKnown && <option value="" disabled={!staged}>{staged ? "Cancel staged switch" : "Current provider unavailable"}</option>}
+      {!currentProviderKnown && <option value="" disabled={!staged}>{staged ? "Cancel staged switch" : `${effectiveProv.symbol} ${effectiveProv.name} (off)`}</option>}
       {providerOptions.map(({ provider, label }) => (
         <option key={provider} value={provider}>
           {providerSpec(provider, label).symbol} {label}
@@ -326,7 +326,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               data-testid="drawer-model-input"
               className="drawer-model-input drawer-cfg-ctl drawer-cfg-w120 drawer-cfg-h18"
               aria-label="Model"
-              title={`Custom model (${effectiveProvider})`}
+              title={`Custom model (${effectiveProv.name})`}
               list={modelListId}
               value={modelValue}
               autoFocus
@@ -364,7 +364,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               data-testid="drawer-model-select"
               className="drawer-model-input drawer-cfg-ctl drawer-cfg-w120"
               aria-label="Model"
-              title={`Model (${effectiveProvider})`}
+              title={`Model (${effectiveProv.name})`}
               value={staged?.model ?? (modelValue || modelOptions[0] || "")}
               onChange={(e) => {
                 const val = e.target.value;
@@ -379,7 +379,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                 }
               }}
             >
-              {staged?.provider === "codex" && <option value="">Session default</option>}
+              {staged && !staged.model && <option value="">Session default</option>}
               {modelOptions.map((m) => (
                 <option key={m} value={m}>
                   {m}

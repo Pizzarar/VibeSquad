@@ -1,9 +1,9 @@
 import { defaultSpawnConfigFor } from "./antigravity";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
-import { coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
+import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { ROLE_PROVIDER_CHAINS, ROUTE_POOLS, providerOfRouteName } from "../server/provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -370,11 +370,7 @@ export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
 };
 
 export function normalizeProviderId(provider: string): string {
-  const norm = String(provider ?? "").trim().toLowerCase().split("/")[0];
-  if (providerOfRouteName(norm) === "antigravity-cli") return "antigravity-cli";
-  if (norm === "claude" || norm === "anthropic" || norm.startsWith("claude-")) return "claude";
-  if (norm === "codex" || norm === "openai") return "codex";
-  return norm;
+  return coordinatorProviderId(provider ?? "");
 }
 
 export function buildProviderModelOptions(

@@ -13,6 +13,7 @@ import { coordinatorChoices, coordinatorSwitchChoices, nextProviderChoice, selec
 import { COORDINATOR_PROFILES, coordinatorProviders, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
 import { PROVIDERS } from "../server/provider-registry.mjs";
 import { matchesFilter } from "../src/timelineFilter.ts";
+import { overlordProfile } from "../src/skyZonesLogic.ts";
 
 const drawerSrc = readFileSync(new URL("../src/DrawerHeader.tsx", import.meta.url), "utf8") + readFileSync(new URL("../src/useAgentConfig.tsx", import.meta.url), "utf8");
 const agentSrc = readFileSync(new URL("../src/AgentDrawer.tsx", import.meta.url), "utf8");
@@ -47,9 +48,9 @@ async function drawerSwitchHelpers() {
   const switchers = drawerSrc.slice(drawerSrc.indexOf("export type ProviderOption"), drawerSrc.indexOf("export type DrawerHeaderProps"));
   const { stripTypeScriptTypes } = await import("node:module");
   const moduleSource = `
-import { providerOfRouteName, ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+import { ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { COORDINATOR_PROFILES } from ${JSON.stringify(new URL("../server/coordinator-profiles.mjs", import.meta.url).href)};
-import { coordinatorSwitchChoices, nextProviderChoice } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
+import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 import { defaultSpawnConfigFor } from ${JSON.stringify(new URL("../src/antigravity.ts", import.meta.url).href)};
 const profileRoleName = name => name?.split(" - ")[0];
 ${stripTypeScriptTypes(norm + switchers)}
@@ -72,6 +73,10 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
     assert.equal(target.profile, choices.find(choice => choice.label === "Acme").name);
     assert.deepEqual(providerSwitchConfig(target), { provider: "acme", model: "acme-one", modeId: "build" });
     assert.equal(nextProviderSwitchTarget(options, expected.at(-1)).provider, expected[0]);
+    // The phone can select Acme even when a different provider is next in the ring.
+    const current = expected.find(id => id !== beforeAcme && id !== "acme");
+    assert.notEqual(nextProviderSwitchTarget(options, current).provider, "acme");
+    assert.deepEqual(resolveProviderSwitchTarget(options, current, "acme"), target);
   }
   const workerOptions = providerSwitchOptions(state, "Review - Gemini");
   assert.equal(resolveProviderSwitchTarget(workerOptions, "gemini", "acme").profile, "Review - Acme");
@@ -84,6 +89,34 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
   assert.equal(providerSwitchConfig({ ...codex, model: "gpt-6.2-sol", thinkingOptionId: "high" }).thinkingOptionId, "high");
   assert.match(agentSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(switchTarget\)/);
   assert.match(drawerSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(target\)/);
+});
+
+test("Overlord honors the Acme override and dormant lead, and falls back to active providers", () => {
+  const stateWithDisabled = (isDisabled) => ({
+    providers: fixtureProviders.map(p => ({ ...p, disabled: isDisabled(p.id) })),
+    profiles: fixtureProfiles,
+  });
+  const emptyHub = { team: { id: "sq1", lanes: [] }, lanes: [], members: [] };
+  const dormantHub = {
+    ...emptyHub,
+    members: [{ kind: "lead", laneId: "sq1", agent: { id: "old", status: "closed", provider: "acme" } }],
+  };
+  const state = stateWithDisabled(() => false);
+  const defaultProfile = overlordProfile(emptyHub, state);
+
+  assert.equal(overlordProfile(emptyHub, state, "Lead - Acme")?.name, "Lead - Acme");
+  assert.equal(overlordProfile(dormantHub, state)?.name, "Lead - Acme");
+  const acmeDisabled = stateWithDisabled(id => id === "acme");
+  assert.equal(overlordProfile(dormantHub, acmeDisabled), defaultProfile);
+  assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme"), defaultProfile);
+
+  assert.notEqual(defaultProfile.provider, "acme");
+  const defaultDisabled = stateWithDisabled(id => id === defaultProfile.provider);
+  const fallback = overlordProfile(emptyHub, defaultDisabled);
+  assert.ok(fallback);
+  assert.notEqual(fallback.provider, defaultProfile.provider);
+  assert.equal(overlordProfile(emptyHub, stateWithDisabled(id => id !== "acme"))?.name, "Lead - Acme");
+  assert.equal(overlordProfile(dormantHub, stateWithDisabled(() => true), "Lead - Acme"), undefined);
 });
 
 test("a disabled provider disappears from drawer, handoff and phone switchers even with a saved profile", async () => {

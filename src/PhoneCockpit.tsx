@@ -3,7 +3,7 @@ import { useProfiles } from "./profiles";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
-import { nextProviderSwitchTarget, providerSwitchOptions } from "./DrawerHeader";
+import { nextProviderSwitchTarget, normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget, type ProviderSwitchTarget } from "./DrawerHeader";
 import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions";
 import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
@@ -251,15 +251,15 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
   const activeRole = activeMember?.kind;
   const activeLabels = activeMember?.agent.labels as Record<string, string> | undefined;
   const laneId = activeMember?.laneId || activeLabels?.lane || "";
-  const switchTarget = activeMember && (activeRole === "lead" || activeRole === "brainstorm")
-    ? nextProviderSwitchTarget(
-      providerSwitchOptions(profilesState, activeLabels?.profile, activeRole, laneId), activeMember.agent.provider,
-    )
-    : null;
+  const activeProvider = activeMember?.agent.provider ?? "";
+  const switchOptions = activeRole === "lead" || activeRole === "brainstorm"
+    ? providerSwitchOptions(profilesState, activeLabels?.profile, activeRole, laneId)
+    : [];
+  const switchTarget = switchOptions.length === 2 ? nextProviderSwitchTarget(switchOptions, activeProvider) : null;
 
-  const onSwitchActiveProvider = async () => {
-    if (!activeMember || !switchTarget?.profile || switching) return;
-    const nextProfile = switchTarget.profile;
+  const onSwitchActiveProvider = async (target: ProviderSwitchTarget | null) => {
+    if (!activeMember || !target?.profile || switching) return;
+    const nextProfile = target.profile;
     if (activeMember.kind === "brainstorm") {
       chooseDefaultProfile(nextProfile);
       setSwitching(true);
@@ -277,7 +277,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
       }
       return;
     }
-    const buddyDefault = providerChoices.find(choice => choice.profile.provider === switchTarget.provider);
+    const buddyDefault = providerChoices.find(choice => choice.profile.provider === target.provider);
     if (buddyDefault) chooseDefaultProfile(buddyDefault.name);
     onSuccessor(activeMember.agent.id, nextProfile);
   };
@@ -418,20 +418,25 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
           </button>
           <div className="phone-seg-group" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
             <span className="phone-lanes-head">PROVIDER</span>
-            <div className="phone-seg-row">
-              {providerChoices.map(({ label, name, profile }) => (
-                <button
-                  key={profile.provider}
-                  type="button"
-                  className={`phone-seg-btn ${defaultProv === profile.provider ? "on" : ""}`}
-                  data-testid={`phone-provider-${profile.provider}`}
-                  aria-pressed={defaultProv === profile.provider}
-                  onClick={() => chooseDefaultProfile(name)}
-                >
-                  {providerSpec(profile.provider, label).symbol} {label}
-                </button>
-              ))}
-            </div>
+            {providerChoices.length === 0 ? (
+              <p className="muted small">No active providers — enable one in Settings</p>
+            ) : (
+              <div className={`phone-seg-row${providerChoices.length > 2 ? " phone-seg-grid" : ""}`}>
+                {providerChoices.map(({ label, name, profile }) => (
+                  <button
+                    key={profile.provider}
+                    type="button"
+                    className={`phone-seg-btn ${defaultProv === profile.provider ? "on" : ""}`}
+                    data-testid={`phone-provider-${profile.provider}`}
+                    aria-pressed={defaultProv === profile.provider}
+                    title={label}
+                    onClick={() => chooseDefaultProfile(name)}
+                  >
+                    {providerSpec(profile.provider, label).symbol} {label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <div className="phone-lanes" data-testid="phone-lanes">
             <div className="phone-lanes-head">TEAMS</div>
@@ -491,13 +496,28 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
                 </span>
               )}
             </span>
-            {switchTarget && (
+            {switchOptions.length > 2 ? (
+              <select
+                className="drawer-provider-select phone-switch-provider-select"
+                style={{ "--prov-color": activeProv.color } as React.CSSProperties}
+                data-testid="phone-switch-provider-select"
+                aria-label="Switch provider"
+                value=""
+                disabled={switching}
+                onChange={(e) => void onSwitchActiveProvider(resolveProviderSwitchTarget(switchOptions, activeProvider, e.target.value))}
+              >
+                <option value="" disabled>{switching ? "Switching…" : "Switch provider"}</option>
+                {switchOptions.filter(({ provider }) => provider !== normalizeProviderId(activeProvider)).map(({ provider, label }) => (
+                  <option key={provider} value={provider}>{providerSpec(provider, label).symbol} {label}</option>
+                ))}
+              </select>
+            ) : switchTarget && (
               <button
                 type="button"
                 className="btn ghost small phone-switch-provider-btn"
                 data-testid="phone-switch-provider-btn"
                 disabled={switching}
-                onClick={() => void onSwitchActiveProvider()}
+                onClick={() => void onSwitchActiveProvider(switchTarget)}
               >
                 {switching ? "Switching…" : `⇄ Switch to ${switchTarget.label}`}
               </button>

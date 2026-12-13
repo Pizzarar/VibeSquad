@@ -6503,8 +6503,10 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-host-block { display: flex; flex-direction: column; gap: 2px; padding: 0 0 4px 18px; }
 .phone-seg-group { display: flex; flex-direction: column; gap: 4px; }
 .phone-seg-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.phone-seg-row.phone-seg-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .phone-seg-btn {
   flex: 1;
+  min-width: 0;
   min-height: 40px;
   padding: 0 10px;
   border: 1px solid var(--line);
@@ -6513,6 +6515,10 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   color: var(--text);
   font: inherit;
   font-weight: 600;
+  white-space: nowrap;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .phone-seg-btn.on { border-color: var(--violet); background: var(--violet-dim); font-weight: 700; }
 .phone-settings-btn, .phone-restart .btn, .phone-pair-slot .btn, .phone-storybook-btn { min-height: 44px; width: 100%; }
@@ -6538,6 +6544,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-active-provider .pap-why { flex: 0 0 auto; white-space: pre; }
 .phone-active-provider .pap-why[data-reason="all-capped"], .phone-active-provider .pap-why[data-reason="failover"] { color: var(--pink-t); }
 .phone-switch-provider-btn { min-height: 40px; padding: 0 12px; white-space: nowrap; flex: none; }
+.phone-switch-provider-select { min-height: 40px; max-width: 55%; text-overflow: ellipsis; flex: none; }
 .phone-cockpit[data-vibe="boring"] .phone-bar { box-shadow: none; }
 .phone-cockpit[data-vibe="boring"] .phone-tab.on { border-top-color: var(--text); }
 .phone-back-pill {
