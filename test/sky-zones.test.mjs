@@ -233,7 +233,7 @@ test("G1-fix: face cell size + fps come from faces.json (48x48 @ 3fps), scaled b
 const withCwd = (m, cwd) => ({ ...m, agent: { ...m.agent, cwd } });
 const profileState = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS };
 const overlordProfileName = (view) => overlordProfile(view, profileState)?.name;
-const profile = { name: "Lead - Claude", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" };
+const profile = { name: "Lead", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" };
 
 test("O3: off state renders Spin Up Overlord (sky-start-overlord) wired to App's onSpinUpOverlord", () => {
   const sky = src("SkyZones.tsx");
@@ -254,7 +254,7 @@ test("O3: spinUpOverlord spawns role=lead on the hub lane with the Squad's Lead 
   assert.equal(req.labels.role, "lead");
   assert.equal(req.labels.lane, "sq1"); // the hub lane of the Squad
   assert.equal(req.labels.team, "sq1");
-  assert.equal(req.labels.profile, "Lead - Claude");
+  assert.equal(req.labels.profile, "Lead");
   assert.equal(req.labels.ord, "1");
   assert.equal(req.provider, "claude");
   assert.equal(req.model, "claude-opus-5-5");
