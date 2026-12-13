@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
 import { redactSecrets } from './log.mjs';
+import { providerOfRouteName } from '../server/provider-registry.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
 
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
@@ -766,6 +767,9 @@ export function createOpencodeGoUsagePoller({
 // ---- Codex rollout usage (usa-101) ----------------------------------------------------------------------------------
 const CODEX_USAGE_POLL_INTERVAL_MS = 30 * 60_000;
 const CODEX_USAGE_STATE_FILE = 'codex-usage.json';
+export const CODEX_LIMITS_PROVIDER = providerOfRouteName('openai');
+// Codex's rollout protocol identifies the subscription bucket with this wire id.
+const CODEX_SUBSCRIPTION_LIMIT_ID = /^codex$/;
 const codexPlanType = (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/.test(v) ? v : null;
 
 async function newestCodexRollouts(dir) {
@@ -792,7 +796,8 @@ async function readCodexRollout(file) {
         const rateLimits = event?.payload?.rate_limits;
         const at = Date.parse(event?.timestamp);
         if (event?.type === 'event_msg' && event.payload.type === 'token_count'
-          && rateLimits?.limit_id === 'codex' && Number.isFinite(at)) {
+          && typeof rateLimits?.limit_id === 'string' && CODEX_SUBSCRIPTION_LIMIT_ID.test(rateLimits.limit_id)
+          && Number.isFinite(at)) {
           sample = { at, rateLimits };
         }
       } catch { /* malformed or partially written JSONL line */ }
@@ -859,7 +864,7 @@ export function createCodexUsagePoller({ limitStore, env, realHome, now = Date.n
       const sample = await readCodexRolloutUsage({ env, realHome, now: at }).catch(() => null);
       if (stopped) return;
       for (const window of sample?.windows ?? []) {
-        try { limitStore.record({ provider: 'codex', ...window, source: 'provider' }, at); } catch { /* best effort */ }
+        try { limitStore.record({ provider: CODEX_LIMITS_PROVIDER, ...window, source: 'provider' }, at); } catch { /* best effort */ }
       }
       if (sample) planType = sample.plan_type;
       if (canPersist) {

@@ -5,7 +5,7 @@ import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
 import { createAcpAdapter, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { LogStore } from './log.mjs';
-import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, createCodexUsagePoller } from './limits.mjs';
+import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, createCodexUsagePoller, CODEX_LIMITS_PROVIDER } from './limits.mjs';
 import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
@@ -1062,7 +1062,7 @@ export class Runner {
       else if (type === 'turn_done') {
         const canonical = PROVIDER_ALIASES[provider] ?? provider;
         if (canonical === 'antigravity-cli') this._pollAgy?.(id);
-        if (canonical === 'codex') this._pollCodex?.onTurnEnd();
+        if (canonical === CODEX_LIMITS_PROVIDER) this._pollCodex?.onTurnEnd();
       }
       if (CRITICAL_TOOL_CLEAR.has(type)) entry.criticalTools.clear();
       this.store.append(id, type === 'status' ? 'status' : type, data);
