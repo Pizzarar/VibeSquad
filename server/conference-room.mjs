@@ -63,9 +63,9 @@ function required(value, name, max) {
   return value.trim().slice(0, max);
 }
 
-function validateLineup(lineup, capOpts) {
-  if (!Array.isArray(lineup) || !lineup.length || lineup.length > MAX_LINEUP_SEATS) {
-    throw new RoomError(400, `lineup must contain 1 to ${MAX_LINEUP_SEATS} seats`);
+function validateLineup(lineup, capOpts, minSeats = 1) {
+  if (!Array.isArray(lineup) || lineup.length < minSeats || lineup.length > MAX_LINEUP_SEATS) {
+    throw new RoomError(400, `lineup must contain ${minSeats} to ${MAX_LINEUP_SEATS} seats`);
   }
   return lineup.map(guest => {
     // findSeat derives availability from guestSeats on every call. Never trust
@@ -84,12 +84,14 @@ function edit(room, input, capOpts) {
     room.archived = input.archived;
   }
   if (input.lineup !== undefined || !room.lineup) {
-    room.lineup = validateLineup(input.lineup, capOpts);
+    room.lineup = validateLineup(input.lineup === undefined ? [] : input.lineup, capOpts, 0);
     room.finalizer = room.lineup.length - 1;
+    delete room.finalizerPinned;
   }
   if (input.finalizer !== undefined) {
     if (!Number.isInteger(input.finalizer) || !room.lineup[input.finalizer]) throw new RoomError(400, "invalid finalizer index");
     room.finalizer = input.finalizer;
+    room.finalizerPinned = true;
   }
   if (input.slate !== undefined) {
     if (typeof input.slate !== "string") throw new RoomError(400, "invalid slate");

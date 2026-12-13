@@ -179,10 +179,14 @@ test("owner create, detail, patch, archive and squad filters", async () => {
   assert.equal((await call("GET", "rooms?squad=alpha")).rooms.length, 1);
   const edits = { title: "Plan", archived: true, finalizer: 0, slate: "edited" };
   const updated = await call("PATCH", `rooms/${room.id}`, edits);
-  assert.deepEqual(updated.room, { ...room, ...edits, updatedAt: updated.room.updatedAt });
+  assert.deepEqual(updated.room, { ...room, ...edits, finalizerPinned: true, updatedAt: updated.room.updatedAt });
   assert.equal((await call("GET", "rooms")).rooms.length, 0);
   assert.equal((await call("GET", "rooms?includeArchived=1")).rooms[0].id, room.id);
-  for (const body of [{ lineup: [] }, { lineup: lineup(9) }, { finalizer: -1 }, { finalizer: 3 }]) {
+  const empty = await call("PATCH", `rooms/${room.id}`, { lineup: [] });
+  assert.deepEqual(empty.room.lineup, []);
+  assert.equal(empty.room.finalizer, -1);
+  assert.equal((await call("POST", `rooms/${room.id}/round`, { message: "Pitch" })).status, 400);
+  for (const body of [{ lineup: null }, { lineup: lineup(9) }, { finalizer: -1 }, { finalizer: 3 }]) {
     assert.equal((await call("PATCH", `rooms/${room.id}`, body)).status, 400);
   }
 });

@@ -41,7 +41,7 @@ export type UrlSlot = "overlord" | "riffbot" | "bugs";
 /** U1 (idea-895): the Overview sub-tab; the default Overview tab is omitted from the URL. */
 export type UrlTab = "inbox" | "standup";
 /** D4 (PLAN_DESK_DECISION_DESK): cross-Squad Decision Desk URL key (`?view=decisions`). */
-export type UrlView = "decisions";
+export type UrlView = "decisions" | "conference";
 /** P3 (idea-1000): which role's empty card a lane (or the Bugs slot) shows; only `lead` is written (Brainstorm is the default, omitted). */
 export type UrlRole = "lead";
 /** `lane` (P3): a feature lane's empty card (`?lane=<laneId>`, + `&role=lead` for its Lead card). Lane ids are free-form, so they get
@@ -59,7 +59,8 @@ export function parseUrlState(search: string): UrlState {
   const role: UrlRole | null = (slot === "bugs" || lane) && p.get("role") === "lead" ? "lead" : null;
   const rawTab = p.get("tab");
   const tab = !agent && !slot && !lane && (rawTab === "inbox" || rawTab === "standup") ? rawTab : null;
-  const view: UrlView | null = !agent && !slot && !lane && !tab && p.get("view") === "decisions" ? "decisions" : null;
+  const rawView = p.get("view");
+  const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference") ? rawView : null;
   return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}) };
 }
 
@@ -75,6 +76,9 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
   p.delete("tab");
   if (state.view === "decisions") {
     p.set("view", "decisions");
+  } else if (state.view === "conference") {
+    p.set("view", "conference");
+    if (state.team) p.set("team", state.team);
   } else {
     if (state.squadsHome) p.set("view", "squads"); // Squads Home survives a reload/reconnect
     if (state.team) p.set("team", state.team);
@@ -736,6 +740,7 @@ export type PaletteActions = {
   toggleFocus: () => void;
   /** Ctrl+J: open the top NEEDS YOU agent. */
   needsYou?: () => void;
+  conference?: () => void;
 };
 
 type Overlay = "palette" | "search" | "shortcuts" | "quickOpen" | "findInFiles";
@@ -897,6 +902,7 @@ export function CommandPaletteHost(props: {
     const hasQuery = Boolean(q.trim());
     return [
       act("new", "New Agent"),
+      ...(props.actions.conference ? [act("conference", "Conference Room")] : []),
       act("quickOpen", "Quick Open File…"),
       act("findInFiles", "Find in Files…"),
       act("search", "Search All Transcripts…"),
@@ -915,7 +921,7 @@ export function CommandPaletteHost(props: {
       // Last so an empty query still lists agents first; typing "settings" or a setting name finds them.
       ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings" })),
     ];
-  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev]);
+  }, [all, props.members, props.views, props.actions.conference, bindings, paletteOpen, q, storybookProbeRev]);
 
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {
@@ -978,6 +984,7 @@ export function CommandPaletteHost(props: {
   const runAction = (id: string) => {
     setMode(null);
     if (id === "new") props.actions.newAgent();
+    else if (id === "conference") props.actions.conference?.();
     else if (id === "search") setMode("search");
     else if (id === "shortcuts") setMode("shortcuts");
     else if (id === "settings") props.actions.settings();

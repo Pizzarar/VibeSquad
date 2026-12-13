@@ -36,7 +36,7 @@ function useUnsplit(laneId: string, refreshKey: string): number | null {
   return n;
 }
 
-export function HubBar({ view, onOpen }: { view: TeamView | undefined; onOpen: (pin: Pin) => void | Promise<unknown> }) {
+export function HubBar({ view, onOpen, onConference }: { view: TeamView | undefined; onOpen: (pin: Pin) => void | Promise<unknown>; onConference?: () => void }) {
   const hub = view ? hubPinForSquad(view) : null;
   const starting = useSyncExternalStore(subscribePinStarts, () => (hub ? isPinStarting(hub) : false));
   const unsplit = useUnsplit(hub?.lane.id ?? "", hub?.brainstorm?.agent.updatedAt ?? "");
@@ -50,6 +50,7 @@ export function HubBar({ view, onOpen }: { view: TeamView | undefined; onOpen: (
         <span className="hub-bar-short">Riff</span>
         <span className="hub-bar-long">{label}</span>
       </button>
+      {onConference && <button type="button" className="hub-bar-btn" onClick={onConference}>Conference</button>}
       {unsplit !== null && unsplit > 0 && (
         <span className="hub-bar-badge" data-testid="hub-bar-unsplit" title="Threads with no Team yet (from the brief)">
           {unsplit} unsplit
