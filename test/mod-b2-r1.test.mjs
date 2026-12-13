@@ -69,13 +69,13 @@ test("M1: an implicit profiles.json with providers.disabled is never read under 
 test("L1: a profile on antigravity-cli with a Claude model is disabled when claude is; a Gemini one is not", () => {
   const opts = { disabledProviders: ["claude"] };
   const agyClaude = { name: "Lead - AgyClaude", role: "lead", provider: "antigravity-cli", model: "claude-opus-5-5" };
-  const agyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: GEMINI_TOP_MODEL };
+  const agyGemini = { name: "Lead", role: "lead", provider: "antigravity-cli", model: GEMINI_TOP_MODEL };
   assert.equal(isProfileDisabled(agyClaude, opts), true);
   assert.equal(isProfileDisabled(agyGemini, opts), false);
-  assert.equal(pickRoleProfile([agyClaude, agyGemini], "lead", "", opts)?.name, "Lead - Gemini");
+  assert.equal(pickRoleProfile([agyClaude, agyGemini], "lead", "", opts)?.name, "Lead");
   const fo = resolveProfileWithFailover(agyClaude, [agyClaude, agyGemini], [], opts);
   assert.equal(fo.failedOver, true);
-  assert.equal(fo.profile.name, "Lead - Gemini");
+  assert.equal(fo.profile.model, GEMINI_TOP_MODEL);
 });
 
 test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all providers 400, owner write keeps other keys", async () => {

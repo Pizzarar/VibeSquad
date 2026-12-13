@@ -173,12 +173,12 @@ test(
         const seen = [];
         const res = await saveTeams((cur) => {
           seen.push(cur[0].lanes.map((l) => l.id));
-          return patchLane(cur, "efi", "scav-ui", { lastProfile: "Brainstorm - Gemini" });
+          return patchLane(cur, "efi", "scav-ui", { lastProfile: "Brainstorm" });
         });
         assert.equal(res.disk, true);
         assert.deepEqual(seen, [["scav-ui"], ["scav-ui", "audio"]], "updater ran once locally, then once on the fresh file");
         const lanes = readJson(file).teams[0].lanes;
-        assert.deepEqual(lanes.map((l) => [l.id, l.lastProfile ?? null]), [["scav-ui", "Brainstorm - Gemini"], ["audio", null]]);
+        assert.deepEqual(lanes.map((l) => [l.id, l.lastProfile ?? null]), [["scav-ui", "Brainstorm"], ["audio", null]]);
       } finally {
         globalThis.fetch = realFetch;
       }
