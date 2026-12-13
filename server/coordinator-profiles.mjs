@@ -8,9 +8,12 @@ export function isOpusCoordinatorLane(lane) {
   return OPUS_COORDINATOR_LANES.includes(String(lane ?? "").trim().toLowerCase());
 }
 
+const profileName = (role, label) => `${role === "lead" ? "Lead" : "Brainstorm"} - ${label}`;
+const laneVariantProvider = Object.entries(PROVIDERS).find(([, p]) => p.coordinator?.laneVariant);
+
 export function defaultClaudeCoordinatorProfile(role, lane) {
-  const name = role === "lead" ? "Lead" : "Brainstorm";
-  return `${name} - ${isOpusCoordinatorLane(lane) ? "Claude" : "Sonnet"}`;
+  const [id, provider] = laneVariantProvider;
+  return profileName(role, isOpusCoordinatorLane(lane) ? coordinatorLabel(id) : provider.coordinator.laneVariant.label);
 }
 
 export function coordinatorProfileAlias(name, lane) {
@@ -28,12 +31,6 @@ export function inheritedCoordinatorProfile(role, lane, name) {
     : name;
 }
 
-// Preserve stored profile identities and adapter settings across registry updates.
-const legacyIds = {
-  claude: { lead: "agent_profile_mut29zs5_43hj7ob2leq", brainstorm: "agent_profile_mvtxojgu_d9xphn5qczt" },
-  "antigravity-cli": { lead: "agent_profile_mvvfgdj7_7n0kl0cefr6", brainstorm: "agent_profile_mvvfejr0_bsr00nolmzo" },
-};
-
 export function coordinatorProviders(registry = PROVIDERS) {
   return Object.entries(registry).flatMap(([id, provider]) => {
     const active = provider.models.filter(m => m.status === "active");
@@ -42,15 +39,14 @@ export function coordinatorProviders(registry = PROVIDERS) {
     if (!model) return [];
     const label = coordinatorLabel(id, registry);
     // Codex negotiates its model from the live session. The catalog may differ by login.
-    return [{ id, label, status: model.status, model: id === "codex" ? "" : model.id, disabled: false }];
+    return [{ id, label, status: model.status, model: provider.coordinator?.negotiateModel ? "" : model.id, disabled: false }];
   });
 }
 
-/** The provider's name in coordinator profile names ("Lead - Gemini"): antigravity-cli shows its model family. */
+/** The registry's short label for coordinator profiles. */
 export function coordinatorLabel(id, registry = PROVIDERS) {
   const provider = registry[id];
-  if (!provider) return id;
-  return id === "antigravity-cli" ? MODEL_FAMILIES[provider.family]?.label ?? provider.label : provider.label;
+  return provider?.routeLabel ?? provider?.label ?? id;
 }
 
 export const COORDINATOR_PROVIDERS = coordinatorProviders();
@@ -65,29 +61,41 @@ export function orderedCoordinatorProviders(role, providers = COORDINATOR_PROVID
   return [...providers].sort((a, b) => rank(a.id) - rank(b.id));
 }
 
-export const COORDINATOR_PROFILES = ["lead", "brainstorm"].flatMap(role => {
-  const profiles = orderedCoordinatorProviders(role).map(({ id: provider, label, model }) => ({
-    id: legacyIds[provider]?.[role] ?? `agent_profile_${role}_${provider}`,
-    name: `${role === "lead" ? "Lead" : "Brainstorm"} - ${label}`,
-    role, provider, model,
-    icon: role === "lead" ? "brain" : "flask",
-    color: provider === "claude" ? "orange" : "emerald",
-    modeId: PROVIDERS[provider].modes[0][0],
-    ...(provider === "opencode" && { modeId: "build", thinkingOptionId: "high" }),
-    ...(provider === "claude" && { modeId: "auto", thinkingOptionId: "medium" }),
-    ...(provider === "antigravity-cli" && {
-      modeId: "accept-edits", thinkingOptionId: "medium",
-      featureValues: { ...PROVIDERS[provider].featureValues, shareMcp: "on" },
-    }),
-  }));
-  const opus = profiles.find(p => p.provider === "claude");
-  return [...profiles, {
-    ...opus,
-    id: `agent_profile_${role}_claude_sonnet`,
-    name: defaultClaudeCoordinatorProfile(role),
-    model: "claude-sonnet-5-5",
-  }];
-});
+export function coordinatorProfiles(registry = PROVIDERS) {
+  const providers = coordinatorProviders(registry);
+  return ["lead", "brainstorm"].flatMap(role => {
+    const profiles = orderedCoordinatorProviders(role, providers).map(({ id: provider, label, model }) => {
+      const { coordinator = {}, roleMode, roleEffort, modes, featureValues } = registry[provider];
+      const effort = coordinator.effort ?? roleEffort;
+      return {
+        id: coordinator.ids?.[role] ?? `agent_profile_${role}_${provider}`,
+        name: profileName(role, label),
+        role, provider, model,
+        icon: role === "lead" ? "brain" : "flask",
+        color: coordinator.color ?? "emerald",
+        modeId: roleMode ?? modes[0][0],
+        ...(effort && { thinkingOptionId: effort }),
+        ...(coordinator.featureValues && { featureValues: { ...featureValues, ...coordinator.featureValues } }),
+      };
+    });
+    const variants = profiles.flatMap(profile => {
+      const provider = registry[profile.provider];
+      const variant = provider.coordinator?.laneVariant;
+      if (!variant) return [];
+      const model = provider.models.find(m => m.status === "active" && m.family === provider.family
+        && m.bestRoles?.some(r => r.stakes === variant.stakes));
+      return model ? [{
+        ...profile,
+        id: `agent_profile_${role}_${variant.idSuffix}`,
+        name: profileName(role, variant.label),
+        model: model.id,
+      }] : [];
+    });
+    return [...profiles, ...variants];
+  });
+}
+
+export const COORDINATOR_PROFILES = coordinatorProfiles();
 
 // U4 (@mod PLAN_AGNOSTIC_FIX_1212): the per-provider tail is derived from the registry for every provider, no per-family case.
 // Lead: who reviews its planning docs (server/review-rule.mjs, the rule the server routes Review by).

@@ -3,7 +3,8 @@
 // The arm vocabulary matches the pilot tags already in git history: sonnet / opus / haiku / fable (Claude tiers),
 // gemini / flash / carbon (Antigravity), dsp / dsf (DeepSeek pro / flash via opencode).
 
-import { modelLineOf } from "./provider-registry.mjs";
+import { canonicalFamily, familyOfProviderModel, lineageOfModel, MODEL_FAMILIES, modelLineOf,
+  poolOfKey, providerOfRouteName } from "./provider-registry.mjs";
 
 /** Label key carrying the workflow arm. Not protected or stripped by the runner, so a caller may set it (override wins). */
 export const WF_LABEL = "wf";
@@ -24,45 +25,30 @@ export function normalizeWfLabel(raw) {
   return s.slice(0, MAX_LEN);
 }
 
-function familyOf(provider) {
-  const p = String(provider ?? "").trim().toLowerCase().split("/")[0];
-  if (!p) return "";
-  if (p === "claude" || p === "anthropic" || p.startsWith("claude-")) return "claude";
-  if (p === "antigravity-cli" || p === "antigravity" || p === "agy" || p === "gemini" || p.startsWith("gemini-")) return "gemini";
-  if (p === "opencode" || p.includes("deepseek") || p === "dsp") return "deepseek";
-  return p;
+function familyOf(provider, model) {
+  const key = String(provider ?? "").trim().toLowerCase();
+  if (!key) return "";
+  const name = key.split("/")[0];
+  const route = poolOfKey(key) || providerOfRouteName(name) || name;
+  return familyOfProviderModel(route, model) || familyOfProviderModel(route) || canonicalFamily(name)
+    || Object.entries(MODEL_FAMILIES).find(([, f]) => f.workflow?.providerAlias?.test(name))?.[0]
+    || name;
 }
 
-/**
- * Default arm from the resolved provider + model (the model the spawn ends up with after failover and the stakes ladder),
- * falling back to the profile's model, then its name. Returns "unknown" only when nothing identifies the arm.
- */
+/** Default arm from the resolved provider and model, falling back to the profile and model lineage. */
 export function deriveWfArm({ provider, model, profile } = {}) {
-  const profModel = String(profile?.model ?? "").trim();
   const profName = String(profile?.name ?? "").trim().toLowerCase();
-  const m = String(model ?? "").trim().toLowerCase() || profModel.toLowerCase();
-  // A model id may name its own family (e.g. "deepseek/deepseek-flash", "claude-opus-5-5") when the provider is missing.
-  const fam0 = familyOf(provider) || familyOf(profile?.provider) || familyOf(m);
-  // R10: Claude on agy (antigravity-cli + claude-opus/sonnet id) is the same model as direct Claude: wf sonnet/opus.
-  const fam = fam0 === "gemini" && /^claude-(?:opus|sonnet)-/.test(m) ? "claude" : fam0;
-  // The resolved model decides; the profile name only when no model is known (a ladder-upgraded Sonnet profile is opus).
-  const hay = m || profName;
-  if (fam === "claude") {
-    for (const tier of ["opus", "sonnet", "haiku", "fable"]) if (hay.includes(tier)) return tier;
-    return "claude";
-  }
-  // Hydrogen (including effort variants) belongs to the registry's Flash line. Keep historical Flash names and the Carbon arm.
-  if (fam === "gemini") return /flash/.test(hay) || modelLineOf(fam, m) === "flash" ? "flash" : /carbon/.test(hay) ? "carbon" : "gemini";
-  if (fam === "deepseek") return /flash|\bdsf\b/.test(hay) ? "dsf" : "dsp";
-  if (!fam && /^(lead|brainstorm) - sonnet$/.test(profName)) return "sonnet";
-  return normalizeWfLabel(fam) || "unknown";
+  const m = (String(model ?? "").trim() || String(profile?.model ?? "").trim()).toLowerCase();
+  const family = familyOf(provider, m) || familyOf(profile?.provider, m) || lineageOfModel(m);
+  if (!family && /^(lead|brainstorm) - sonnet$/.test(profName)) return "sonnet";
+  const workflow = MODEL_FAMILIES[family]?.workflow;
+  const line = modelLineOf(family, m);
+  const arm = workflow?.arms.find(([label, pattern]) => label === line || pattern.test(m || profName));
+  return arm?.[0] ?? workflow?.defaultArm ?? (normalizeWfLabel(family) || "unknown");
 }
 
-// R0 (PLAN_PER_ROLES_LADDER_1125): an implementer arm picked by spawn_worker (`vs.arm` label) names its wf only when the
-// spawn really runs on that arm's family: the Neon arm on Gemini is wf=neon (Gemini reviewers/leads keep wf=gemini); a Neon
-// pick that failed over to Claude derives sonnet/opus like any other spawn. X2: the Carbon arm is wf=carbon only when the
-// model really is Carbon (a pick whose arm model was dropped, e.g. a failover hop, derives what it ran).
-const ARM_WF_FROM = { neon: "gemini", carbon: "carbon" };
+const ARM_WF_FROM = Object.assign({ carbon: "carbon" },
+  ...Object.values(MODEL_FAMILIES).map(f => f.workflow?.overrides));
 
 /** The `wf` label for a spawn: the caller's label, else its VS_WF env, else the derived arm (refined by a `vs.arm` pick). */
 export function resolveWfLabel({ labels, env, provider, model, profile } = {}) {

@@ -17,7 +17,7 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isWorkaroundOverdue, modelRows } from "./provider-registry.mjs";
+import { isWorkaroundOverdue, modelRows, PROVIDERS } from "./provider-registry.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 
 export const DRIFT_RETIRE_WINDOW_DAYS = 14;
@@ -25,7 +25,6 @@ export const DRIFT_WEEK_MS = 7 * 24 * 3600_000;
 export const DRIFT_RETRY_MS = 3 * 3600_000; // a run with a failed list retries after this, not after a week
 export const THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/;
 const baseOf = (id) => String(id).toLowerCase().replace(THINKING_SUFFIX_RE, "");
-const SUFFIXED = new Set(["antigravity-cli"]); // providers that list only thinking-suffixed ids
 const DAY_MS = 24 * 3600_000;
 const RESEARCH_DIR = fileURLToPath(new URL("../docs/lanes/usage/", import.meta.url));
 
@@ -68,20 +67,21 @@ const goneVisible = (l) => Boolean(l?.loaded && !l.cached);
 /**
  * Pure diff. lists: { [provider]: { loaded: boolean, ids: string[] } }. Returns [{ kind, id, provider, row?, days? }].
  */
-/** @param {{ rows?: any[], lists?: any, now?: number, windowDays?: number }} [o] */
-export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(), windowDays = DRIFT_RETIRE_WINDOW_DAYS } = {}) {
+/** @param {{ rows?: any[], lists?: any, now?: number, windowDays?: number, registry?: any }} [o] */
+export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(), windowDays = DRIFT_RETIRE_WINDOW_DAYS, registry = PROVIDERS } = {}) {
   const out = [];
   const known = new Map(); // lowercase id (and alsoIds) -> row
   for (const r of rows) {
     known.set(r.id.toLowerCase(), r);
     for (const a of r.alsoIds ?? []) known.set(String(a).toLowerCase(), r);
   }
+  const suffixedProvider = id => registry[id]?.modelDrift?.thinkingSuffixes;
   const knownBase = new Map(); // base of a suffixed-provider row id -> row
-  for (const r of rows) if (SUFFIXED.has(r.provider)) knownBase.set(baseOf(r.id), r);
+  for (const r of rows) if (suffixedProvider(r.provider)) knownBase.set(baseOf(r.id), r);
   const seenNew = new Set();
   for (const [provider, l] of Object.entries(lists)) {
     if (!l?.loaded) continue;
-    const suffixed = SUFFIXED.has(provider);
+    const suffixed = suffixedProvider(provider);
     for (const id of l.ids ?? []) {
       const k = String(id).toLowerCase();
       const row = known.get(k) ?? (suffixed ? known.get(baseOf(k)) ?? knownBase.get(baseOf(k)) : undefined);
@@ -97,7 +97,7 @@ export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(),
     const l = lists[r.provider];
     if (goneVisible(l)) {
       const ids = new Set((l.ids ?? []).map((x) => String(x).toLowerCase()));
-      if (SUFFIXED.has(r.provider)) for (const x of [...ids]) ids.add(baseOf(x));
+      if (suffixedProvider(r.provider)) for (const x of [...ids]) ids.add(baseOf(x));
       if (!ids.has(r.id.toLowerCase())) out.push({ kind: "gone", id: r.id, provider: r.provider, row: r });
     }
     if (l?.loaded && r.retireDate) {
@@ -124,7 +124,13 @@ function researchedReplacements(dir) {
   return replacements;
 }
 
-const LIST_POINTER = { "antigravity-cli": "`agy models`", opencode: "`opencode models`", codex: "`~/.codex/models_cache.json`" }; // where the full id list of a "+N more" card lives
+function listPointer(provider) {
+  const row = PROVIDERS[provider];
+  const args = row?.modelDrift?.lines ?? row?.listModels;
+  const location = row?.modelDrift?.cache?.path ?? (args && [row.cli, ...args].join(" "));
+  return location && `\`${location}\``;
+}
+
 const cut = (s, n = 240) => String(s).slice(0, n);
 /** ids sharing a "vendor/" prefix print once: opencode-go/{a, b}; keeps 8 ids inside the 240-char field. */
 const groupIds = (ids) => {
@@ -148,8 +154,8 @@ export function needsYouFor(c) {
   let text; let decides; let lean; let alts; let kind = "answer";
   if (c.kind === "new") {
     text = newText(c.provider, c.ids?.length ? c.ids : [c.id]);
-    const many = (c.ids?.length ?? 1) > 1;
-    decides = `Whether the model enters the registry (watch rows never route).${many && LIST_POINTER[c.provider] ? ` Full list: ${LIST_POINTER[c.provider]}.` : ""}`;
+    const pointer = (c.ids?.length ?? 1) > 1 && listPointer(c.provider);
+    decides = `Whether the model enters the registry (watch rows never route).${pointer ? ` Full list: ${pointer}.` : ""}`;
     lean = (c.ids?.length ?? 1) > 1 ? "add all as watch rows" : "add as watch row"; alts = ["ignore: leave them unlisted"]; kind = "yesno";
   } else if (c.kind === "new-on-sub") {
     text = `Model drift: ${c.id} (a watch row, not subscribed) now shows on the ${c.provider} list.`;
@@ -271,11 +277,11 @@ export function shouldResearch({ now = Date.now(), file = driftStatePath() } = {
   return st.tick > 0 && st.tick % 2 === 0 && now - (st.lastResearchAt || 0) >= 14 * DAY_MS;
 }
 
-/** `opencode models`: one id per line (async execFile, own timeout). */
-export function opencodeList({ execImpl = execFile, timeout = 15_000 } = {}) {
+/** Read a CLI model list with one vendor/model id per line. */
+export function lineModelList({ cli, modelDrift }, { execImpl = execFile, timeout = 15_000 } = {}) {
   return new Promise((resolve) => {
     try {
-      execImpl("opencode", ["models"], { shell: false, windowsHide: true, timeout, maxBuffer: 1 << 20 }, (err, stdout) => {
+      execImpl(cli, modelDrift.lines, { shell: false, windowsHide: true, timeout, maxBuffer: 1 << 20 }, (err, stdout) => {
         if (err) return resolve({ loaded: false, ids: [] });
         const ids = String(stdout).split("\n").map((l) => l.trim().split(/\s+/)[0]).filter((x) => x && x.includes("/"));
         resolve({ loaded: ids.length > 0, ids });
@@ -284,14 +290,26 @@ export function opencodeList({ execImpl = execFile, timeout = 15_000 } = {}) {
   });
 }
 
-/** Real probe: agy via probeModelLists (loaded = a live probe, not a cache/static fallback), opencode via `opencode models`, codex via its cache file (cached: new only, never gone). */
-/** @param {{ probeModelLists?: any, codexListedModels?: any, opencodeModels?: any }} [o] */
-export async function liveLists({ probeModelLists, codexListedModels, opencodeModels = opencodeList } = {}) {
-  const out = {};
-  const [probed, oc] = await Promise.all([probeModelLists().catch(() => ({})), opencodeModels()]);
-  for (const [p, v] of Object.entries(probed ?? {})) out[p] = { loaded: v.source === "probe" && !v.error, ids: (v.models ?? []).map((m) => m.id) };
-  out.opencode = oc;
-  const c = codexListedModels();
-  out.codex = { loaded: c.source === "codex cache", cached: true, ids: (c.models ?? []).map((m) => m.id) };
+/** Live catalog and line probes can report new or gone models. Cache snapshots can report new models only. */
+/** @param {{ probeModelLists?: any, codexListedModels?: any, probeLineModels?: typeof lineModelList, registry?: any }} [o] */
+export async function liveLists({
+  probeModelLists, codexListedModels, probeLineModels = lineModelList, registry = PROVIDERS,
+} = {}) {
+  const [probed, supplemental] = await Promise.all([
+    probeModelLists().catch(() => ({})),
+    Promise.all(Object.entries(registry).map(async ([id, provider]) => {
+      const drift = provider.modelDrift;
+      if (drift?.lines) return [id, await probeLineModels(provider)];
+      if (drift?.cache) {
+        const catalog = codexListedModels();
+        return [id, { loaded: catalog.source === drift.cache.source, cached: true, ids: (catalog.models ?? []).map(m => m.id) }];
+      }
+      return null;
+    })),
+  ]);
+  const out = Object.fromEntries(Object.entries(probed ?? {}).map(([id, v]) => [
+    id, { loaded: v.source === "probe" && !v.error, ids: (v.models ?? []).map(m => m.id) },
+  ]));
+  for (const entry of supplemental) if (entry) out[entry[0]] = entry[1];
   return out;
 }

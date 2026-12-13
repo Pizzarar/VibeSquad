@@ -106,7 +106,7 @@ test("watch rows: never gone; on a live list they are new-on-sub; validator rule
 });
 
 // ---- review-Opus rn-09992b55df52 fixes ----
-import { driftDue, liveLists, opencodeList, readDriftState } from "../server/model-drift.mjs";
+import { driftDue, liveLists, lineModelList, readDriftState } from "../server/model-drift.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { readInboxCards } from "../server/inbox.mjs";
 
@@ -197,13 +197,30 @@ test("retiring without replacedBy: plain alt", () => {
   assert.deepEqual(n.alt, ["mark off now; no replacement row yet"]);
 });
 
-test("opencodeList parses `opencode models`; a failing CLI is not loaded", async () => {
-  const ok = await opencodeList({ execImpl: (f, a, o, cb) => cb(null, "deepseek/deepseek-flash\nopencode-go/glm-5\n") });
-  assert.deepEqual(ok, { loaded: true, ids: ["deepseek/deepseek-flash", "opencode-go/glm-5"] });
-  assert.equal((await opencodeList({ execImpl: (f, a, o, cb) => cb(new Error("x"), "") })).loaded, false);
-  const l = await liveLists({ probeModelLists: async () => ({}), codexListedModels: () => ({ source: "fallback", models: [] }), opencodeModels: async () => ok });
-  assert.equal(l.opencode.loaded, true);
-  assert.equal(l.codex.loaded, false);
+test("model drift probes a new provider's registered CLI and normalizes its thinking suffixes", async () => {
+  const acme = { cli: "acme-cli", modelDrift: { lines: ["catalog"], thinkingSuffixes: true } };
+  const probeLineModels = provider => lineModelList(provider, {
+    execImpl: (file, args, options, done) => {
+      assert.equal(file, "acme-cli");
+      assert.deepEqual(args, ["catalog"]);
+      done(null, "acme/main-high\nacme/main-low\n");
+    },
+  });
+  assert.equal((await lineModelList(acme, { execImpl: (f, a, o, cb) => cb(new Error("x"), "") })).loaded, false);
+  const registry = { acme };
+  const lists = await liveLists({ registry, probeModelLists: async () => ({}), probeLineModels });
+  assert.deepEqual(lists.acme, { loaded: true, ids: ["acme/main-high", "acme/main-low"] });
+  assert.deepEqual(diffRegistry({ rows: [], lists, registry }), [{ kind: "new", id: "acme/main", provider: "acme" }]);
+});
+
+test("model drift distinguishes a missing catalog cache from a live CLI list", async () => {
+  const lists = await liveLists({
+    probeModelLists: async () => ({}),
+    codexListedModels: () => ({ source: "fallback", models: [] }),
+    probeLineModels: async () => ({ loaded: true, ids: ["example/model"] }),
+  });
+  assert.deepEqual(lists.codex, { loaded: false, cached: true, ids: [] });
+  assert.deepEqual(lists.opencode, { loaded: true, ids: ["example/model"] });
 });
 
 test("duty hook: boot queues a Usage card, and an inbox failure still leaves a needs-you", async () => {
