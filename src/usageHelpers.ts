@@ -1,9 +1,11 @@
 // Pure helpers for UsageDashboard (.ts so node tests can import them).
 
 // @ts-expect-error The shared JS module has no declarations.
-import { canonicalFamily, customProviders, lineageOfModel, modelRowByKey, modelLineOf, poolOfKey, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { canonicalFamily, customProviders, lineageOfModel, modelRows, modelLineOf, poolOfKey, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { priceFor } from "../runner/adapters/pricing.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { deriveWfArm } from "../server/wf-label.mjs";
 import { registryLabel } from "../server/coordinator-profiles.mjs";
 import type { InboxCard } from "./types";
 import { etDateTime } from "./etTime.ts";
@@ -1751,14 +1753,21 @@ export function reviewMatrixModel(m: ReviewMatrix | undefined): { writers: strin
   return { writers: order.filter((f) => entries.some((e) => e[0] === f)), reviewers: order.filter((f) => entries.some((e) => e[1] === f)), cell: (w, r) => m?.[w]?.[r] ?? 0, total, self, selfPct: known ? self / known : null, unknownReviewer: entries.filter((e) => e[1] === "unknown").reduce((s, e) => s + e[2], 0) };
 }
 
+// Older review matrices stored workflow arms in place of family keys.
+const workflowFamilyLabels = new Map<string, string>();
+for (const row of modelRows()) {
+  if (PROVIDERS[row.provider]?.family !== row.family || row.pool !== row.provider) continue;
+  const label = registryLabel(row.family, true);
+  if (label) workflowFamilyLabels.set(deriveWfArm({ provider: row.provider, model: row.id }), label);
+}
+
 /** Review-matrix family key -> label. Keys are workflow families (providerFamily), not provider ids. */
 export function familyLabel(key: string, providers?: readonly { id: string; label?: string }[]): string {
   const k = String(key ?? "").trim();
   const id = k.toLowerCase();
   if (id === "unknown") return "Unknown";
-  // Older review matrices stored the Pro model nickname in place of its family.
-  const family = id === "dsp" ? modelRowByKey("DEEPSEEK_TOP_MODEL")?.family : id;
-  return registryLabel(family, true) ?? providers?.find(p => p.id === id)?.label ?? customProviders().get(id)?.label ?? k;
+  return registryLabel(id, true) ?? providers?.find(p => p.id === id)?.label
+    ?? customProviders().get(id)?.label ?? workflowFamilyLabels.get(id) ?? k;
 }
 /** Failover header: "Showing N of TOTAL (7d) · K all capped" (never presents the list length as the total or as "newest N"). */
 export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined, shown: number = listLen): string {

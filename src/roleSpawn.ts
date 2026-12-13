@@ -5,7 +5,7 @@
 //   - an override sends provider (+ model) AND the `vs.route-override` label (same shape spawn_worker stamps).
 
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
-import { isOpusCoordinatorLane, registryLabel } from "../server/coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { modelRows, automaticRung, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
@@ -82,7 +82,7 @@ export function spawnChipTitle(opts: { role?: string; model?: string; reason: st
 export const PROVIDER_NAME: Record<string, string> = PROVIDER_DISPLAY_NAME;
 export const providerName = (id: string) => PROVIDER_NAME[id] ?? registryLabel(id) ?? id;
 
-const COORDINATOR_ROLES = new Set(["lead", "brainstorm"]);
+const isCoordinatorRole = (role: string): role is "lead" | "brainstorm" => role === "lead" || role === "brainstorm";
 const indirectRoutes = Object.entries<{ direct?: string }>(ROUTE_POOLS)
   .flatMap(([pool, { direct }]) => direct ? [{ pool, direct }] : []);
 
@@ -123,7 +123,7 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
   const order = walkOrder(role, stakes).filter(pool => !ladder || automaticRung(pool, tier, key, ladder[pool]?.[tier]?.model));
-  if (COORDINATOR_ROLES.has(key)) return order;
+  if (isCoordinatorRole(key)) return order;
   for (const { pool, direct } of indirectRoutes) {
     const index = order.indexOf(direct);
     if (index >= 0 && !order.includes(pool) && automaticRung(pool, tier, key, ladder?.[pool]?.[tier]?.model)) {
@@ -179,9 +179,15 @@ export function landingPick(
   const capped = opts.capped ?? [];
   const tier = tierFor(role, stakes);
   const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase();
-  const coordinatorMid = stakes !== "tierA-security" && stakes !== "tierA-invariant" && tier === "top"
-    && COORDINATOR_ROLES.has(roleKey) && !isOpusCoordinatorLane(opts.lane);
-  const modelOf = (provider: string) => ladder?.[provider]?.[coordinatorMid && indirectRoutes.some(({ direct }) => direct === provider) ? "mid" : tier]?.model ?? "";
+  const coordinatorProfiles = stakes !== "tierA-security" && stakes !== "tierA-invariant"
+    && tier === "top" && isCoordinatorRole(roleKey)
+    ? COORDINATOR_PROFILES.filter(profile => profile.role === roleKey
+      && inheritedCoordinatorProfile(roleKey, opts.lane, profile.name) !== profile.name)
+    : [];
+  const modelOf = (provider: string) => {
+    const modelTier = coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
+    return ladder?.[provider]?.[modelTier]?.model ?? "";
+  };
   if (ov && !capped.includes(ov.provider)) {
     return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
   }

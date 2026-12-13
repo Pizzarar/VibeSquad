@@ -56,9 +56,13 @@ test("a configured provider can be the sole route and disabling it clears the la
   assert.equal(disabled.provider, "");
   assert.equal(disabled.refused, true);
   assert.equal(ladderPick({ ...role, providers: [] }, ladder, "normal").provider, "");
+  const lead = { name: "Lead", tier: "top", providers: ["acme"] };
+  const coordinatorLadder = { acme: { top: { model: "acme-top" }, mid: { model: "acme-mid" } } };
+  assert.equal(landingPick(lead, coordinatorLadder, "normal", { lane: "test-lane" }).model, "acme-top");
 });
 
 test("usage renders reviewer and family names from provider metadata or the source key", () => {
   assert.deepEqual(inboxFrom({ source: "usage-review:acme" }), { key: "acme", label: "ACME" });
   assert.equal(familyLabel("acme", [{ id: "acme", label: "Acme Cloud" }]), "Acme Cloud");
+  assert.equal(familyLabel("dsp"), "DeepSeek");
 });
