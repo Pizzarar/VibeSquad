@@ -94,11 +94,23 @@ Expect zero failures, only promoted pools in automatic chains, direct API absent
 - **Quota policy** — Adopt headroom spill with one concurrent unknown-quota canary per approved Codex role (recommended), or keep fixed ordering and manual Codex picks.
 - **Blocked normal Review** — Wait for an independent Gemini or Sonnet reviewer (recommended), or require an explicit owner exception for Opus.
 
-## 5. One Buddy per project, using the existing RiffBot
+## 5. One council room per Squad, chaired by RiffBot
 
-**Dec 12, 8:35 PM ET clarification.** Make each Squad's RiffBot its only brainstorming agent, on any suitable model. Keep feature lanes, their leads and their parallel execution. The owner is asking about Opus and Neon as Buddies only. Worker, independent Review and security routes stay intact. Per5's GPT review restriction (`idea-2231`, `docs/lanes/perfection/SPAWN_LEAKS_1213.md:16-17`) is unaffected.
+**Dec 12, 8:35 PM ET clarification.** Make each Squad's RiffBot its only persistent Buddy, on any suitable model. Keep feature lanes, their leads and their parallel execution. The owner is asking about Opus and Neon as Buddies only. Worker, independent Review and security routes stay intact. Per5's GPT review restriction (`idea-2231`, `docs/lanes/perfection/SPAWN_LEAKS_1213.md:16-17`) is unaffected.
 
-**Recommendation.** Pilot this in VibeSquad first. That would take 20 current Buddy sessions to one, including the hub. Keep the old chats readable and stop creating new lane Buddies during the pilot. One Buddy per Squad keeps unrelated projects and permissions apart. It also serializes owner conversations within a project, so avoid sending routine worker results to RiffBot.
+**Dec 12, 8:45 PM ET recommendation.** Make the council the single brainstorm surface. Use one room per Squad with one persistent RiffBot and temporary guests. This takes VibeSquad from 20 resident Buddies to one while keeping multiple perspectives available. Preserve old chats and lane briefs. The room serializes owner conversations, so keep worker results with leads. The open idea is in the main checkout's `docs/brainstorm/conference.md:16-17` (Conference Buddy `rn-864ed0abd078`). This is a proposal, not a live room.
+
+### Who gets a seat?
+
+- **Default to one.** RiffBot answers routine questions, records decisions and handles handoffs alone. A fixed three-seat panel repeats context even on “send it.” Let the owner choose Solo, Auto or named guests. Start on Solo. With Auto enabled, the room controller applies the following rules to the chair's recommendation. Show the selected models, reason and expected extra tokens before dispatch. Guests cannot invite others.
+- **Two for a real tradeoff.** Invite one independent specialist for one turn, e.g. Gemini for visual judgment or Sol for implementation feasibility on an explicit trial. **Three maximum** for a consequential, disputed cross-lane or Tier A design, with separate feasibility and failure-mode questions. Guests answer independently, then the chair synthesizes once. Allow another round only on owner request. Discussion never satisfies independent Review.
+- **Choose by fit, then headroom.** Prefer distinct model families, exclude disabled, capped and unqualified seats, then use section 2's pool ranking. Skip optional guests under pressure. Require an explicit pick for trial or unknown-quota guests. If a named seat is unavailable, show the gap and keep the chair available. No automatic premium substitution. Today's Buddy rules require owner-requested worker participation (`server/profiles.mjs:94`), so ship manual invitations before automatic seating.
+
+**Cost per riff.** Illustrative single-call text turn with 80k chair input and 500 output. Give each guest 4k total input including setup and at most 500 output, then include its answer in the chair's one response. Solo costs 80.5k tokens, two seats 85.5k (+6%), three 90.5k (+12%). Three full-history seats would cost ~242.5k. A guest reading 4k uncached tokens and writing 500 costs an estimated $0.0195 on Neon or $0.013 on Sol before synthesis (`runner/adapters/pricing.mjs:13,26`). These are price-table estimates. Measure actual setup, cache and tool usage. If the adapter cannot fit that packet, show its real cost. A separate 80k synthesis wake would erase the advantage.
+
+**Smallest useful build.** Add “Ask a second model” to RiffBot's existing thread. The owner picks a guest and previews the lane, question and selected context. Show both answers with distinct faces and model labels. Run the guest read-only once, with no tools, delivery rights or persistent lane session. On timeout show the missing answer and let the chair finish. Keep disagreement visible. Test this with one guest before building Auto, multi-round debate or retiring any lane Buddy.
+
+**Graduate once.** The chair records alternatives, dissent, decision, destination and done-checks. Only owner approval turns that into a plan. Follow the delivery steps below for an existing lane. For new work reuse the confirmed spin-off card (`src/Timeline.tsx:461-468`) with `startBuddies: false` (`src/pinActions.ts:769-790`), then request the lead from the Overlord. For a separate project create a Squad only on confirmation and transfer the approved brief to its own room. Leave unrelated transcript history behind.
 
 ### Wake cost and savings
 
@@ -119,7 +131,7 @@ The 77 switches count consecutive completions in different lanes, including auto
 | 80k | 15.36M | 4.33M saved |
 | 138k | 26.50M | 6.80M extra |
 
-`vs who brainstorm` returned RiffBot idle at 138k (`rn-cf9d78d4bd37`). Start the pilot with a fresh brief. Simply forwarding every wake to that existing thread risks increasing traffic. Break-even before overhead is ~102.6k per first input. At 80k, even an additional 5k read per switch outside the first call costs ~0.39M/day. Count actual total Buddy **and lead** traffic to catch work displaced onto leads.
+`vs who brainstorm` returned RiffBot idle at 138k (`rn-cf9d78d4bd37`). Start the pilot with a fresh brief. Simply forwarding every wake to that existing thread risks increasing traffic. Break-even before overhead is ~102.6k per first input. At 80k, an extra 5k read per switch costs ~0.39M/day. One 5k guest increment on 20% of 192 turns costs ~0.19M/day, leaving ~3.75M/day of the modeled first-call saving before restart overhead. Count actual total Buddy **and lead** traffic to catch work displaced onto leads.
 
 ### Plan delivery and context cadence
 
@@ -138,7 +150,7 @@ The 77 switches count consecutive completions in different lanes, including auto
 | Riff links and pins | `vs:riff @lane` calls `openBuddy(laneId)` and selects Active Buddy or Bugs (`src/DecisionCard.tsx:59-61`, `src/PhoneCockpit.tsx:217-242`). Preserve old links. Resolve their lane inside the current Squad and open RiffBot with the target and source decision visible. Keep the Bugs operations tab separate. A click must neither spawn nor approve. Show lane work status instead of a missing-Buddy indicator (`src/pins.ts:106-118`). |
 | Release Desk | The release handoff explicitly addresses @rel's Buddy (`server/profiles.mjs:50`). Before retiring it, move receipt to a verified desk-owned endpoint with acknowledgement and update the rule. RiffBot gains no release authority. Keep the current recipient until the replacement passes a dry run. |
 
-**Pilot check.** Replay two interleaved approvals, a missing lead, a duplicate send, a restart with an unanswered idea, a legacy riff link and a release handoff dry run. Require one Buddy, one acknowledgement per approved plan, no wrong-lane sends and no lost questions. Compare two matched days of tokens per delivered plan, handoff delay and owner corrections. Restore lane routing from retained briefs if delivery regresses.
+**Pilot check.** Compare Solo against one guest on decision changes, owner wait and actual tokens. Verify a guest timeout cannot dispatch a plan. Replay two interleaved approvals, a missing lead, a duplicate send, a restart with an unanswered idea, a legacy riff link and a release handoff dry run. Require one Buddy, one acknowledgement per approved plan, no wrong-lane sends and no lost questions. Compare two matched days of tokens per delivered plan, handoff delay and owner corrections. Restore lane routing from retained briefs if delivery regresses.
 
 ### Separate earlier question about Sonnet leads
 
