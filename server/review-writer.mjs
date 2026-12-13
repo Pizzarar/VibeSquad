@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
@@ -66,9 +66,12 @@ const ID_PIECES = /[-_.:\/@\[\]]+/;
 
 /**
  * r4: true when id text `s` resolved to `fam` only by a partial match. A whole family / alias / provider / route pool name
- * ("opencode-qwen", "agy-claude", "openai") is exact. Otherwise the id is read as "/" segments: leading known provider /
- * pool / family heads ("opencode/", "opencode-go/", "antigravity-cli/") are skipped, the last segment is the model leaf, the
- * rest are vendor heads ("ollama/", "meta-llama/", "openrouter/"). No piece may name another family: a piece that is
+ * ("opencode-qwen", "agy-claude", "openai") is exact. Otherwise the id is read as "/" segments: leading provider / pool
+ * heads ("opencode/", "opencode-go/", "antigravity-cli/") and non-family CLI aliases ("agy/", "antigravity/") are skipped,
+ * and a head that spells a family ("gemini/", "google/") is skipped only when it names the SAME family the leaf resolved
+ * to (r5, rn-165ac79591d4 M1: "gemini" is an antigravity-cli routeName — over another family's leaf it is a two-family
+ * token, refused below, never silently dropped); the last segment is the model leaf, the rest are vendor heads ("ollama/",
+ * "meta-llama/", "openrouter/"). No piece may name another family: a piece that is
  * another family, alias or of another lineage ("claude-sonnet-5-5-gemini", "deepseek-google"), a leaf containing another
  * family id ("deepseek-v4gemini"), a vendor head piece starting with one ("geminix/claude-opus-5-5"; heads are only
  * prefix-checked, as "ollama" holds "llama"). And the lineage match must end at a boundary ("deepseekgemini", "qwenx").
@@ -77,10 +80,13 @@ function partialFamilyMatch(s, fam) {
   if (!s) return false;
   // Built-in names only: registering a custom provider or family never changes how a built-in id reads (r1 M1).
   const canonicalFamily = builtinFamilyName;
-  const known = (t) => Boolean(canonicalFamily(t) || ROUTE_POOLS[t] || PROVIDER_IDS.includes(t));
+  const known = (t) => Boolean(canonicalFamily(t) || Object.hasOwn(ROUTE_POOLS, t) || PROVIDER_IDS.includes(t));
   if (known(s)) return false;
   const segs = s.split("/");
-  while (segs.length > 1 && known(segs[0])) segs.shift();
+  // r5 (rn-165ac79591d4 M1) + L1: own-key table reads (a prototype key like "constructor" is not a pool), a family head
+  // neutral only when it names `fam`, and a non-family CLI alias skipped via providerOfAlias (idea-2471, registry-driven).
+  const skipHead = (t) => Boolean(Object.hasOwn(ROUTE_POOLS, t) || PROVIDER_IDS.includes(t) || (!canonicalFamily(t) && providerOfAlias(t))) || canonicalFamily(t) === fam;
+  while (segs.length > 1 && skipHead(segs[0])) segs.shift();
   const leaf = segs.pop() ?? "";
   const foreign = (f) => Boolean(f) && f !== fam;
   const foreignIds = REVIEW_FAMILY_IDS.filter((id) => id !== fam);
@@ -110,10 +116,15 @@ function reviewFamilyOfRaw(p, m) {
   // "claude-opus-5-5", "gemini-4-neon", "codex", "antigravity-cli/<model>"): the family of the model it serves.
   const route = spawnFamily(p, m) || normalizeProviderFamily(p);
   // custom-provider-family-rows: a registered custom provider resolves like a built-in one (its family row).
-  if (ROUTE_POOLS[route] || PROVIDER_IDS.includes(route) || isKnownProvider(route)) {
+  // r5 (rn-165ac79591d4 L1): own-key read — a prototype key ("constructor") is not a route pool.
+  if (Object.hasOwn(ROUTE_POOLS, route) || PROVIDER_IDS.includes(route) || isKnownProvider(route)) {
     const slash = p.indexOf("/");
     // opencode-go: the pool's model ids carry the pool prefix ("opencode-go/deepseek-v4.1-flash"), so the whole string is the model.
-    const inline = slash > 0 && ROUTE_POOLS[p.slice(0, slash)]?.modelPrefix ? p : slash > 0 && isKnownProvider(p.slice(0, slash)) ? p.slice(slash + 1) : "";
+    // idea-2471: the head is stripped at ANY registered spelling of the provider (id or alias: "antigravity-cli/", "agy/",
+    // "antigravity/") — exactly the head normalizeProviderFamily read as this provider for `route` (providerOfAlias reads
+    // the registry; never a hardcoded provider list), so the model leaf decides the family ("agy/gpt-6.2-sol" is codex,
+    // not the provider's default gemini).
+    const inline = slash > 0 && ROUTE_POOLS[p.slice(0, slash)]?.modelPrefix ? p : slash > 0 && providerOfAlias(p.slice(0, slash)) ? p.slice(slash + 1) : "";
     return familyOfProviderModel(route, m || inline);
   }
   // A family name or alias ("google", "deepseek", "openai"), else a bare model id ("fable", "deepseek/deepseek-v4-pro").
