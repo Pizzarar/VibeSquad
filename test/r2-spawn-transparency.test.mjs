@@ -306,16 +306,13 @@ test("digest reviewer stamp names the model: `reviewer=<profile> · <actual mode
 });
 
 test(
-  "all-capped: Implement at normal with every provider capped shows `all-capped` (not arm) in vs.route why= and result.spawned",
+  "all-capped: Implement at normal refuses before dispatch",
   withEnv(async () => {
     const caps = Object.fromEntries(["claude", "agy-claude", "antigravity-cli", "opencode", "codex"].map((k) => [k, { capped: true }]));
     const { go, creates, stop } = rig({ hookCaps: caps });
     try {
-      const res = await go({ profile: "Implement", stakes: "normal" });
-      const c = last(creates);
-      assert.match(String(c.out.labels[ROUTE_LABEL]), /reason=all-capped .*why=all-capped$/);
-      assert.equal(res.spawned.split(" · ")[2], "all-capped");
-      assertNoLabelDrift(res, c, "all-capped");
+      await assert.rejects(() => go({ profile: "Implement", stakes: "normal" }), { code: "NO_ELIGIBLE_POOL", reason: "all-capped" });
+      assert.equal(creates.length, 0);
     } finally {
       stop?.();
     }

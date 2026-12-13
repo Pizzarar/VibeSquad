@@ -1,5 +1,6 @@
 // R10 (@per, docs/PLAN_PER_ROLES_LADDER_1125.md): agy-claude as a quota family on the antigravity-cli runner.
 // Temp homes only: never reads or writes the host's ~/.vibesquad.
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -99,7 +100,7 @@ function harness(overrides = {}) {
   })(server);
   const spawn = async (config = {}, extra = {}) => {
     const req = { config: { cwd: CWD, ...config }, ...extra };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return inspectSpawn(before.get("agent.create"), req);
   };
   return { stop, spawn };
 }
@@ -115,16 +116,16 @@ const landed = (out) => ({
   modeId: out.config.modeId,
 });
 
-// Case 1: below soft (<70%), the Sonnet arm and the Tier A fallback with Codex capped use agy-claude.
+// Case 1: below soft (<70%), the Sonnet arm and the Tier A fallback with the regular top rungs capped use agy-claude.
 // At 84% (<85% hard, >=70% soft), hard overQuota is still false (85% hard line unchanged), while non-interruptible spawns prefer claude under soft.
 test(
-  "R10-1: fresh claude-gpt pool row <70% routes the Implement Sonnet arm to agy-claude sonnet-medium and tierA to opus-high when Codex is capped, both with family=agy-claude; 84% is under hard (85%)",
+  "R10-1: fresh claude-gpt pool row <70% routes the Implement Sonnet arm to agy-claude sonnet-medium and tierA to opus-high when the regular top rungs are capped, both with family=agy-claude; 84% is under hard (85%)",
   withEnv(async () => {
     const u84 = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 84)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u84).overQuota, false, "hard line stays at 85%");
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 69)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, false);
-    const h = harness({ usageProviders: u, cappedProviders: { codex: { capped: true } } });
+    const h = harness({ usageProviders: u, cappedProviders: { codex: { capped: true }, [A]: { capped: true } } });
     try {
       const normal = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
       assert.deepEqual(landed(normal), { provider: A, model: AGY_CLAUDE_MID_MODEL, effort: "medium", modeId: "accept-edits" });
@@ -408,7 +409,7 @@ test(
     assert.equal(pickModel("claude-opus-5-5", advertised), "claude-opus-5-5-medium");
     assert.equal(pickModel(AGY_CLAUDE_TOP_MODEL, advertised), "claude-opus-5-5-high");
 
-    const h = harness({ usageProviders: [], cappedProviders: { codex: { capped: true } } });
+    const h = harness({ cappedProviders: { codex: { capped: true }, [A]: { capped: true } } });
     let routed;
     try {
       routed = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });

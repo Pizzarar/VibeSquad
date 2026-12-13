@@ -1,3 +1,4 @@
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import { runnerProviderOf } from "../server/spawn-route.mjs";
 // R1 fix UI r2: the request a New Agent / Add Buddy role row sends (src/roleSpawn.ts) resolves through the spawn hook
 // (in-process, like spawn-route-hook.test.mjs) to the expected provider/model, with no legacy-name route.
@@ -49,14 +50,14 @@ function harness() {
   const spawn = async (req, base = {}) => {
     const labels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: req.profile, ...base, ...req.labels };
     const config = { cwd: CWD, provider: req.provider, ...(req.model ? { model: req.model } : {}) };
-    return (await before.get("agent.create")({ request: { config, labels } })) ?? { config, labels };
+    return inspectSpawn(before.get("agent.create"), { config, labels });
   };
   // Paseo: the hook gets only {config, env} (no labels). env = spawnEnvFor(labels), exactly what src/paseo.ts sends.
   const spawnEnvOnly = async (req, base = {}) => {
     const labels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: req.profile, ...base, ...req.labels };
     const config = { cwd: CWD, provider: req.provider, ...(req.model ? { model: req.model } : {}) };
     const env = { ...spawnEnvFor(labels), VS_LANE: "vibesquad", VS_TEAM: "vibesquad" };
-    return (await before.get("agent.create")({ request: { config, env } })) ?? { config, env };
+    return inspectSpawn(before.get("agent.create"), { config, env });
   };
   return { stop, spawn, spawnEnvOnly };
 }

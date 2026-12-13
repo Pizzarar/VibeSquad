@@ -1126,7 +1126,7 @@ test("idea-1381 L2: spawnViaVsServer accepts only a 1-5 digit VIBESQUAD_PORT in 
   assert.equal(calls.length, 4);
 });
 
-test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in createAgent (hooks off, failed hook, admin or forwarded agent), so enforceProfileAfterSpawn keeps its backstop; a hook that ran sets it", async () => {
+test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in createAgent (hooks off, admin or forwarded agent), so enforceProfileAfterSpawn keeps its backstop; a hook that ran sets it", async () => {
   const s = await squad();
   try {
     const home = tmp();
@@ -1139,8 +1139,9 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     assert.equal(s.runner.status(off.id).meta.labels["vs.spawn-configured"], undefined, "hooks off: nothing ran, nothing claims it did");
     assert.equal(s.runner.status(off.id).meta.labels.job, "j");
     const failing = { before: async () => { throw new Error("boom"); } };
-    const failed = await mk(failing).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "f" }, labels: forged });
-    assert.equal(s.runner.status(failed.id).meta.labels["vs.spawn-configured"], undefined, "a failed hook: the backstop must run");
+    const count = s.runner.list().length;
+    await assert.rejects(() => mk(failing).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "f" }, labels: forged }), { message: "boom" });
+    assert.equal(s.runner.list().length, count, "a failed attached hook must prevent dispatch");
     const seen = [];
     const passThrough = { before: async (_n, { request }) => { seen.push({ ...(request.labels ?? {}) }); return request; } };
     const ran = await mk(passThrough).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "r" }, labels: forged });

@@ -1,3 +1,4 @@
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,7 +54,7 @@ test("before(agent.create) adds lean providerOptions to claude spawns only", asy
   const stop = createPlugin({ startWatcher: false })(server);
   const create = async (config, env) => {
     const req = { config: { cwd: dir, ...config }, ...(env ? { env } : {}) };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return inspectSpawn(before.get("agent.create"), req);
   };
   try {
     const c = await create({ provider: "claude", model: "claude-sonnet-5-5", title: "w" });
@@ -84,7 +85,7 @@ function roleHarness(profiles) {
   const stop = createPlugin({ startWatcher: false })({ before: (n, f) => (before.set(n, f), () => {}), on: () => () => {} });
   const create = async (config, env) => {
     const req = { config: { cwd: dir, provider: "claude", ...config }, ...(env ? { env } : {}) };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return inspectSpawn(before.get("agent.create"), req);
   };
   const done = () => {
     stop?.();

@@ -33,7 +33,12 @@ test("pre-check Haiku override keeps the legacy route unless Claude is capped an
     for (const base of CAP_SETS) {
       for (const caps of [base, [...base, "opencode-go"]]) {
         const old = resolveRoute({ role: "Check - Haiku", stakes, caps });
-        const { profile } = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
+        const { profile, refusal } = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
+        if (old.capped && caps.includes("opencode-go")) {
+          assert.equal(profile, null);
+          assert.equal(refusal?.code, "NO_ELIGIBLE_POOL");
+          continue;
+        }
         const expected = caps.includes("claude") && !caps.includes("opencode-go")
           ? { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low", modeId: "plan" }
           : { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId };

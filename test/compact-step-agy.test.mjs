@@ -12,11 +12,11 @@ import { Runner } from "../runner/runner.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { reduceTurn } from "../server/backend/runner-backend.mjs";
 import { createCompactor } from "../server/compact-step.mjs";
+import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 
 const tmpDirs = [];
 test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
 const tmp = () => { const d = mkdtempSync(path.join(os.tmpdir(), "vs-k2b-")); tmpDirs.push(d); return d; };
-const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
 
 /** Fake `agy acp`: prompt n is answered by replies[n](child, msg); records every prompt text. */
 function fakeAgy(replies) {
@@ -30,7 +30,10 @@ function fakeAgy(replies) {
       for (const l of String(d).split("\n").filter(Boolean)) {
         const m = JSON.parse(l);
         if (m.method === "initialize") push({ id: m.id, result: { protocolVersion: 1 } });
-        if (m.method === "session/new") push({ id: m.id, result: { sessionId: "S" } });
+        if (m.method === "session/new") {
+          const models = { currentModelId: GEMINI_CHEAP_MODEL, availableModels: [{ modelId: GEMINI_CHEAP_MODEL }] };
+          push({ id: m.id, result: { sessionId: "S", models } });
+        }
         if (m.method === "session/prompt") {
           prompts.push(m.params.prompt[0].text);
           const reply = replies[Math.min(prompts.length - 1, replies.length - 1)];
@@ -62,6 +65,16 @@ function harness(replies, opts = {}) {
   });
   const labels = [];
   const agentNow = (id) => ({ id, provider: "antigravity-cli", status: turn.get(id)?.status ?? "idle", usedTokens: meter.get(id) ?? 0, labels: {} });
+  // Wait for the turn boundary before sending /compact. The usage update can
+  // arrive while the first turn is still running.
+  const firstTurn = new Promise(resolve => {
+    const listener = (event) => {
+      if (event.kind !== "turn_ended") return;
+      listeners.delete(listener);
+      resolve(event.outcome);
+    };
+    listeners.add(listener);
+  });
   const shim = {
     subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
     async sendAgentPrompt(id, text) { const r = runner.send(id, text); return { ok: true, queued: r?.queued === true }; },
@@ -70,17 +83,19 @@ function harness(replies, opts = {}) {
   };
   const lines = [];
   const c = createCompactor({ runner: shim, timeoutMs: 400, settleMs: 60, idlePollMs: 10, readEvents: (id) => runner.timeline(id), log: (e) => lines.push(e.text), ...opts });
-  return { runner, agy, c, lines, labels, agentNow };
+  return { runner, agy, c, lines, labels, agentNow, firstTurn };
 }
 
-test("K2b e2e: agy lead at 150k -> bare /compact, synthesized boundary, ok with after = the summary, spend off the log", async () => {
+test("K2b e2e: agy lead at 150k -> bare /compact, synthesized boundary, ok with after = the summary, spend off the log", { timeout: 5_000 }, async (t) => {
   const h = harness([
     (push, m) => { usageUpd(push, 150_000); push({ id: m.id, result: { stopReason: "end_turn" } }); },
     (push, m) => { usageUpd(push, 152_000); push({ id: m.id, result: { stopReason: "end_turn", usage: { inputTokens: 3_000, cachedReadTokens: 147_000, outputTokens: 4_000 } } }); },
   ]);
-  const id = h.runner.create({ provider: "antigravity-cli", model: "gemini-4-neon-low", cwd: ".", prompt: "hello" });
-  for (let i = 0; i < 20 && h.agentNow(id).usedTokens !== 150_000; i++) await tick();
-  await tick(30);
+  t.after(() => h.runner.shutdown());
+  const id = h.runner.create({ provider: "antigravity-cli", model: GEMINI_CHEAP_MODEL, cwd: ".", prompt: "hello" });
+  const firstTurn = await h.firstTurn;
+  assert.equal(firstTurn.kind, "completed", firstTurn.error?.message);
+  assert.equal(h.agentNow(id).usedTokens, 150_000);
   const res = await h.c.run(h.agentNow(id), { focus: "keep the plan", cap: 150_000, kind: "lead", armed: true, labels: { "vs.compact-count": "1" } });
   assert.equal(res.outcome, "ok", h.lines.join("\n"));
   assert.deepEqual([res.before, res.after, res.attempts, res.tokens], [150_000, 4_000, 1, 154_000]);
@@ -88,17 +103,18 @@ test("K2b e2e: agy lead at 150k -> bare /compact, synthesized boundary, ok with 
   assert.deepEqual(h.agy.prompts.slice(1), ["/compact"]);
   assert.equal(h.labels.length, 1);
   assert.match(h.lines[0], /^compact-step lead agent=\S+ outcome=ok before=150000 after=4000 cap=150000 ms=\d+ costUsd=[\d.]+ tokens=154000 attempts=1$/);
-  h.runner.shutdown();
 });
 
-test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, failed after its one send (the caller's handoff runs, no hang, no re-send)", async () => {
+test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, failed after its one send (the caller's handoff runs, no hang, no re-send)", { timeout: 5_000 }, async (t) => {
   const h = harness([
     (push, m) => { usageUpd(push, 150_000); push({ id: m.id, result: { stopReason: "end_turn" } }); },
     (push, m) => push({ id: m.id, result: { stopReason: "max_tokens" } }),
   ]);
+  t.after(() => h.runner.shutdown());
   const id = h.runner.create({ provider: "antigravity-cli", cwd: ".", prompt: "hello" });
-  for (let i = 0; i < 20 && h.agentNow(id).usedTokens !== 150_000; i++) await tick();
-  await tick(30);
+  const firstTurn = await h.firstTurn;
+  assert.equal(firstTurn.kind, "completed", firstTurn.error?.message);
+  assert.equal(h.agentNow(id).usedTokens, 150_000);
   const t0 = Date.now();
   const res = await h.c.run(h.agentNow(id), { cap: 150_000, armed: true, labels: {} });
   assert.equal(res.outcome, "failed");
@@ -106,5 +122,4 @@ test("K2b e2e: an agy /compact that never ends in end_turn -> no boundary, faile
   assert.equal(res.attempts, 1);
   assert.deepEqual(h.agy.prompts.slice(1), ["/compact"]);
   assert.ok(Date.now() - t0 < 2_000);
-  h.runner.shutdown();
 });

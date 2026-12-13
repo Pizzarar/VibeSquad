@@ -124,8 +124,7 @@ test(
     assert.deepEqual([disk.profileName, disk.spawnCfg.provider], ["Lead - Gemini", "antigravity-cli"]);
     // Claude + Gemini capped: never hop onto the capped Gemini lead.
     vsCap(capFile, "antigravity-cli");
-    const both = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
-    assert.notEqual(both.spawnCfg.provider, "antigravity-cli");
+    assert.throws(() => resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile }), { code: "NO_ELIGIBLE_POOL", role: "lead" });
   }),
 );
 

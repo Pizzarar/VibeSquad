@@ -1,4 +1,5 @@
 // PLAN_PER_POST03 P1 (idea-223): every spawn carries a `wf` workflow-arm label at dispatch; the caller's label wins.
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -133,7 +134,7 @@ function harness(overrides = {}) {
   const stop = createPlugin({ startWatcher: false, setLabels: async () => {}, archiveAgent: async () => {}, ...overrides })(server);
   const spawn = async (config = {}, extra = {}) => {
     const req = { config: { cwd: CWD, ...config }, ...extra };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return inspectSpawn(before.get("agent.create"), req);
   };
   return { stop, spawn, onCreated: on.get("agent.created") };
 }

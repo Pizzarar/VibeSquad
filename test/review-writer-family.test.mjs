@@ -3,6 +3,7 @@
 // -> today's chain + review-writer=unknown; pins to the writer's family -> refused; caller labels cannot hide the writer.
 // Temp homes only: never reads or writes the host's ~/.vibesquad.
 import "./setup/hermetic.mjs";
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -356,7 +357,7 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
   let paseoClient = null;
   const spawn = async (config, extra = {}) => {
     const req = { config: { title: "Rev", cwd: CWD, ...config }, prompt: "review this diff", ...extra };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return inspectSpawn(before.get("agent.create"), req);
   };
   /** Hand the hook a Paseo client (as agent.created does live) whose agent list is `agents`. */
   const attachPaseo = async (agents) => {

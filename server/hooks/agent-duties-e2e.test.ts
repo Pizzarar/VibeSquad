@@ -2134,7 +2134,7 @@ test(
     const repo = mkdtempSync(join(tmpdir(), "vs-gitskip-"));
     try {
       execFileSync("git", ["init", "-q"], { cwd: repo });
-      const h = harness(new Map(), { briefRoot });
+      const h = harness(new Map(), { briefRoot, usageProviders: [{ id: "claude", usedPct: 10 }] });
       try {
         _resetGitHelperCaches();
         const skipped = await h.beforeCreate({

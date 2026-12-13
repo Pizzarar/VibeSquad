@@ -214,7 +214,7 @@ test("1101-1: agy third-party quota mid-run -> resumes on native claude in SAME 
     model: "claude-opus-5-5-high",
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
-  await emitQuotaWall(f, "rn-mid-agy", AGY_NOTICE, { cappedProviders: ["codex", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-agy", AGY_NOTICE, { cappedProviders: ["antigravity-cli", "codex", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   const n = f.created[0];
   assert.equal(spawnFamily(n.provider, n.model), "claude", n.provider);
@@ -313,7 +313,7 @@ test("1101-3: Gemini quota -> classified with reset TTL, caps antigravity-cli, e
     labels: { profile: "Review" },
     timeline: MIDRUN_TIMELINE(GEMINI_QUOTA),
   });
-  await emitQuotaWall(f, "rn-mid-gem", GEMINI_QUOTA, { cappedProviders: ["antigravity-cli", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-gem", GEMINI_QUOTA, { cappedProviders: ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   assert.equal(spawnFamily(f.created[0].provider, f.created[0].model), "claude");
   assert.equal(f.created[0].cwd, LINKED_WT);
@@ -350,7 +350,7 @@ test("1101-3b: M1 — a Gemini quota error naming its googleapis service is flag
   const f = fakeRunner({ id: "rn-mid-gapi", provider: "antigravity-cli", model: "gemini-4-neon-medium", labels: { profile: "Review" }, timeline: MIDRUN_TIMELINE(GAPI) });
   const sends = [];
   f.backend.sendAgentPrompt = async (aid, p) => { sends.push([aid, p]); return { queued: false }; };
-  await emitQuotaWall(f, "rn-mid-gapi", GAPI, { cappedProviders: ["antigravity-cli", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-gapi", GAPI, { cappedProviders: ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY] });
   await new Promise((r) => setTimeout(r, 150)); // past retryBaseMs: a scheduled A4 resend would have fired
   assert.equal(f.created.length, 1, "resumed, not skipped as a4-retry-scheduled");
   assert.equal(spawnFamily(f.created[0].provider, f.created[0].model), "claude");
@@ -382,7 +382,7 @@ test("1101-4: OpenCode / DeepSeek credit error -> caps opencode, emits single up
     labels: { profile: "Work Order" },
     timeline: MIDRUN_TIMELINE(DEEPSEEK_CREDIT),
   });
-  await emitQuotaWall(f, "rn-mid-oc", DEEPSEEK_CREDIT, { cappedProviders: ["opencode", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-oc", DEEPSEEK_CREDIT, { cappedProviders: ["codex", "antigravity-cli", "opencode", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   assert.equal(spawnFamily(f.created[0].provider, f.created[0].model), "claude");
   assert.equal(f.created[0].cwd, LINKED_WT);

@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -324,7 +325,7 @@ test("Done-when #2: Spawn validation handles no team, wrong team, unknown lane +
           role: "worker",
         },
       };
-      await beforeCreate({ request: reqNoTeam });
+      await inspectSpawn(beforeCreate, reqNoTeam);
       assert.equal(reqNoTeam.labels.team, "site");
       assert.equal(reqNoTeam.labels.lane, "site-polish");
       assert.equal(reqNoTeam.labels.role, "worker");
@@ -343,7 +344,7 @@ test("Done-when #2: Spawn validation handles no team, wrong team, unknown lane +
           role: "worker",
         },
       };
-      await beforeCreate({ request: reqWrongTeam });
+      await inspectSpawn(beforeCreate, reqWrongTeam);
       assert.equal(reqWrongTeam.labels.team, "site");
       assert.equal(reqWrongTeam.labels.lane, "site-polish");
 

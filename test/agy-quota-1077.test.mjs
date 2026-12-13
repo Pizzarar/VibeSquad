@@ -123,15 +123,17 @@ test("1077-4: an owner cli cap on agy-claude is never overwritten or cleared: th
 // ---- 3. routing while the pool is capped ----
 
 test("1077-5: a capped agy-claude pool routes a ladder Claude spawn to native claude, same model; agy Gemini stays routable", () => {
-  const top = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["codex"] });
-  assert.equal(top.provider, AGY_CLAUDE_FAMILY, "the agy-claude rung leads when Codex is capped");
+  const topCaps = ["codex", "antigravity-cli"];
+  assert.equal(resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["codex"] }).provider, "antigravity-cli", "B5 uses an eligible Gemini rung before spilling onto Opus");
+  const top = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: topCaps });
+  assert.equal(top.provider, AGY_CLAUDE_FAMILY, "the agy-claude Opus rung leads when the regular top rungs are capped");
   assert.equal(top.model, "claude-opus-5-5-high");
-  const capped = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["codex", AGY_CLAUDE_FAMILY] });
+  const capped = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [...topCaps, AGY_CLAUDE_FAMILY] });
   assert.equal(capped.provider, "claude");
   assert.equal(capped.model, "claude-opus-5-5");
   assert.equal(capped.effort, "high");
   assert.ok(capped.reasons.includes("failover"));
-  const mid = resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY] });
+  const mid = resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY], quota: { claude: { usedPct: 10, hard: 95 } } });
   assert.equal(mid.provider, "claude");
   assert.equal(mid.model, "claude-sonnet-5-5");
   // Next uncapped rung of the same chain: Codex and both Claude pools out -> agy Gemini.
@@ -277,7 +279,7 @@ async function respawn(id, cappedProviders, timeline = DEAD_TL) {
 }
 
 test("1077-10: a quota-dead agy-claude worker with no real turn is re-spawned once on native claude (same model), with failover labels", async () => {
-  const created = await respawn("rn-qd1", ["codex", AGY_CLAUDE_FAMILY]);
+  const created = await respawn("rn-qd1", ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY]);
   assert.equal(created.length, 1);
   const n = created[0];
   assert.equal(spawnFamily(n.provider, n.model), "claude", n.provider);
@@ -358,7 +360,7 @@ test("1080-L2: reads don't count as work (respawned); any edit, shell or unknown
 
 test("1080-L2: a read-only agy-claude worker that hit the quota mid-turn is respawned once on native claude", async () => {
   const tl = [DEAD_TL[0], ...READ_CALLS, DEAD_TL[1]];
-  const created = await respawn("rn-1080b", ["codex", AGY_CLAUDE_FAMILY], tl);
+  const created = await respawn("rn-1080b", ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY], tl);
   assert.equal(created.length, 1);
   assert.equal(spawnFamily(created[0].provider, created[0].model), "claude", created[0].provider);
   assert.equal(created[0].prompt, DEAD_TL[0].item.text);

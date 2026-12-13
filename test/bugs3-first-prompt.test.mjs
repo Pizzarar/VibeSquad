@@ -1,3 +1,4 @@
+import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -113,7 +114,7 @@ function makeFakeDaemon(agents, { firstPromptRedeliverMs = 40, timelineEntries =
     sent,
     paseo,
     async beforeCreate(req) {
-      return (await before.get("agent.create")({ request: req })) ?? req;
+      return inspectSpawn(before.get("agent.create"), req);
     },
     onCreated(agent) {
       return on.get("agent.created")({ agent }, { paseo });

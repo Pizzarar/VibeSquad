@@ -85,10 +85,20 @@ function fixtureCopy(dir, name = "profiles.json") {
 
 const load = (f) => loadProfiles(f, { paseoProfiles: [], autoSeed: false });
 
-/** Legacy failover replay over the real user file, including the approved UX Review ceiling. */
+/** Legacy failover replay for the migration, including its named fallback hops. */
 function today(name, caps, stakes) {
-  const fo = resolveProfileWithFailover(name, LIVE_PROFILES, [], { cappedProviders: caps, ignoreDiskCaps: true });
-  const p = fo.profile;
+  // These named routes have migration-specific hops. Stored-profile failover
+  // filters by role fit and can refuse while the route preview still has a hop.
+  let fallback;
+  if (caps.includes(C) && !caps.includes(A) && name === "UX Reviewer - Opus") {
+    fallback = "Review - Gemini";
+  } else if (caps.includes(A) && !caps.includes(C) &&
+    (name === "Scout - Flash" || (name === "Audit - DSF" && caps.includes(O)))) {
+    fallback = "Implement - Sonnet";
+  }
+  const p = fallback
+    ? LIVE_PROFILES.find(profile => profile.name === fallback) ?? DEFAULT_PACK_PROFILES.find(profile => profile.name === fallback)
+    : resolveProfileWithFailover(name, LIVE_PROFILES, [], { cappedProviders: caps, ignoreDiskCaps: true, stakes }).profile;
   if (p.name === "UX Reviewer - Opus" && stakes !== "tierA-security" && stakes !== "tierA-invariant") {
     return { provider: p.provider, model: "claude-sonnet-5-5", effort: "medium", modeId: p.modeId };
   }
