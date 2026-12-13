@@ -495,8 +495,18 @@ export const PROVIDERS = deepFreeze(Object.fromEntries(
  * Route families that are a pool, not a provider id (R10): a runner provider serving another family's models under its
  * own cap key. `runner` = the provider that runs it, `family` = its model family, `direct` = the provider route it sits
  * just before in a worker walk (and yields to when every family is capped), `keys` = cap/pool keys read as this pool.
+ * @type {Readonly<Record<string, {
+ *   runner: string,
+ *   family: string,
+ *   keys: string[],
+ *   direct?: string,
+ *   label?: string,
+ *   quotaMatchers?: string[],
+ *   lineageStrict?: boolean,
+ *   modelPrefix?: string,
+ * }>>}
  */
-export const ROUTE_POOLS = deepFreeze({
+export const ROUTE_POOLS = {
   [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: [AGY_SHARED_USAGE_KEY], quotaMatchers: ["third-party"] },
   // B6: Qwen / Llama on the opencode runner. Separate cap keys, no automatic rungs. No role
   // chain walks them (no live spend until the plan's Open item is answered): a spawn reaches them only by a pin.
@@ -508,9 +518,11 @@ export const ROUTE_POOLS = deepFreeze({
   // codex / gemini ..., lineageOfModel strips the prefix), so the pool has no family of its own. A Go cap never stops the
   // direct DeepSeek key (`opencode` / `deepseek`) and the reverse: it has no cap kin.
   [OPENCODE_GO_POOL]: { label: "OpenCode Go", runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [], quotaMatchers: ["opencode-go"] },
-});
+};
+deepFreeze(ROUTE_POOLS);
 
-export const HOSTED_POOLS = deepFreeze(Object.entries(ROUTE_POOLS).filter(([, pool]) => pool.direct));
+export const HOSTED_POOLS = Object.entries(ROUTE_POOLS).filter(([, pool]) => pool.direct);
+deepFreeze(HOSTED_POOLS);
 
 // Pool keys precede provider IDs and lineage aliases in a quota fault's scope.
 export function quotaMatcherFamilies(matcher) {

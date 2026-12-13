@@ -2790,6 +2790,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (!reviewWriter) return null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
           for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
+            if (f === undefined) continue;
             const d = crossData(f);
             out[f] = { models: d.writerModels, records: d.records, modelsKnown: d.writerModelsKnown };
           }
