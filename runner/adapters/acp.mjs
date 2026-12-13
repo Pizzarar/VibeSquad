@@ -698,6 +698,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         get configPending() { return configuring || effortChanges.length > 0; },
         validateEffort(effort, targetModel) {
           if (!sessionReady || stopped || lifetime.signal.aborted) throw new Error(`${name}: no live session ready to change thinking level`);
+          // A restart refreshes model-specific config options after selecting the target model.
+          if (targetModel !== undefined && modelFamily(targetModel) !== modelFamily(activeModel) && effortOption(configOptions)) return;
           effortRequest(effort, targetModel);
         },
         setEffort(effort) {

@@ -2291,8 +2291,9 @@ export class Runner {
     const provider = f.created.provider;
     const e = this.live.get(id);
     const handle = e?.handle;
+    const validateEffort = handle?.validateEffort?.bind(handle);
     const patch = configPatch(PROVIDER_ALIASES[provider] ?? provider, { model, modeId, thinkingOptionId },
-      handle?.validateEffort?.bind(handle));
+      validateEffort && ((effort, model) => validateEffort(effort, model ?? (e.configStale ? f.meta?.model : undefined))));
     // An ACP agent that has told us what it offers: anything else is refused here (HTTP 400), not skipped at the next start.
     const offered = f.offered;
     if (offered && patch.acpMode !== undefined && offered.modes.length && !offered.modes.includes(patch.acpMode)) throw new Error(`${provider}: mode "${patch.acpMode}" is not offered (one of ${offered.modes.join(', ')})`);

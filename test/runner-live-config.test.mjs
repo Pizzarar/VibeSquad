@@ -112,7 +112,7 @@ test('claude: rejects unsupported values with a clear error and appends nothing'
 });
 
 // ACP fake: advertises models + modes, records set_model / set_mode / resume per process.
-function acpSpawn({ session: offered, holdFirst = false } = {}) {
+function acpSpawn({ session: offered, holdFirst = false, modelConfigOptions } = {}) {
   const state = { procs: [] };
   const impl = () => {
     const proc = { calls: [] };
@@ -128,6 +128,8 @@ function acpSpawn({ session: offered, holdFirst = false } = {}) {
         const finish = () => reply({ stopReason: 'end_turn' });
         if (holdFirst && !proc.finishFirst) proc.finishFirst = finish;
         else finish();
+      } else if (m.method === 'session/set_config_option' && m.params.configId === 'model' && modelConfigOptions) {
+        reply({ configOptions: modelConfigOptions(m.params.value) });
       } else if (m.method === 'session/set_config_option' && m.params.value === 'rejected') {
         child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'provider rejected effort' } });
       } else reply({});
@@ -193,6 +195,60 @@ for (const mechanism of ['config option', 'bracketed model']) {
     }
   });
 }
+
+test('ACP applies a combined model and effort patch using the target model’s config options on restart', async (t) => {
+  const modelConfigOptions = (model) => [
+    { id: 'model', currentValue: model, options: [{ value: 'm' }, { value: 'other' }] },
+    { id: 'reasoning_effort', currentValue: 'medium', options: [{ value: 'medium' }, { value: model === 'm' ? 'low' : 'high' }] },
+  ];
+  const spawnImpl = acpSpawn({ session: { sessionId: 'S1', configOptions: modelConfigOptions('m') }, modelConfigOptions });
+  const adapter = createAcpAdapter({ spawnImpl, provider: 'acme', command: 'acme', args: [], mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  const runner = new Runner({ dir: tmp(), adapters: { acme: adapter }, parkGraceMs: 60_000 });
+  const id = runner.create({ provider: 'acme', model: 'm', cwd: '.', prompt: 'first' });
+  t.after(() => runner.kill(id));
+  for (let i = 0; i < 8 && runner.status(id).status !== 'idle'; i++) await tick();
+  assert.equal(runner.status(id).status, 'idle');
+
+  assert.deepEqual(runner.setConfig(id, { model: 'other', thinkingOptionId: 'high' }), { appliesFrom: 'next-turn', busy: false });
+  assert.equal(runner.status(id).status, 'parked');
+  runner.send(id, 'next');
+  for (let i = 0; i < 8 && runner.status(id).status !== 'idle'; i++) await tick();
+
+  assert.equal(runner.status(id).status, 'idle');
+  const calls = spawnImpl.state.procs[1].calls;
+  assert.deepEqual(calls.map((c) => c.method), ['initialize', 'session/resume', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
+  assert.deepEqual(calls.slice(2, 4).map((c) => c.params), [
+    { sessionId: 'S1', configId: 'model', value: 'other' },
+    { sessionId: 'S1', configId: 'reasoning_effort', value: 'high' },
+  ]);
+});
+
+test('ACP validates effort against the model queued for restart during a running turn', async (t) => {
+  const session = { sessionId: 'S1', models: { currentModelId: 'm[medium]', availableModels: ['m[medium]', 'm[low]', 'other[medium]', 'other[high]'].map((modelId) => ({ modelId })) } };
+  const spawnImpl = acpSpawn({ session, holdFirst: true });
+  const adapter = createAcpAdapter({ spawnImpl, provider: 'acme', command: 'acme', args: [], mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  const runner = new Runner({ dir: tmp(), adapters: { acme: adapter }, parkGraceMs: 60_000 });
+  const id = runner.create({ provider: 'acme', model: 'm', cwd: '.', prompt: 'first' });
+  t.after(() => runner.kill(id));
+  for (let i = 0; i < 8 && !spawnImpl.state.procs[0]?.finishFirst; i++) await tick();
+  const [first] = spawnImpl.state.procs;
+  assert.equal(typeof first.finishFirst, 'function');
+
+  assert.deepEqual(runner.setConfig(id, { model: 'other' }), { appliesFrom: 'next-turn', busy: true });
+  assert.throws(() => runner.setConfig(id, { thinkingOptionId: 'low' }), /reasoning effort "low" is not offered/);
+  assert.deepEqual(runner.setConfig(id, { thinkingOptionId: 'high' }), { appliesFrom: 'next-turn', busy: true });
+  assert.deepEqual(first.calls.map((c) => c.method), ['initialize', 'session/new', 'session/prompt']);
+  first.finishFirst();
+  for (let i = 0; i < 8 && runner.status(id).status !== 'parked'; i++) await tick();
+  assert.equal(runner.status(id).status, 'parked');
+
+  runner.send(id, 'next');
+  for (let i = 0; i < 8 && !spawnImpl.state.procs[1]?.finishFirst; i++) await tick();
+  const [, second] = spawnImpl.state.procs;
+  assert.deepEqual(second.calls.map((c) => c.method), ['initialize', 'session/resume', 'session/set_model', 'session/prompt']);
+  assert.deepEqual(second.calls[2].params, { sessionId: 'S1', modelId: 'other[high]' });
+  second.finishFirst();
+});
 
 test('opencode (ACP): same patch path; mode lands in meta.acpMode, thinking null clears, thinking value refused', () => {
   assert.deepEqual(configPatch('opencode', { model: 'deepseek/deepseek-flash', modeId: 'build' }), { model: 'deepseek/deepseek-flash', acpMode: 'build' });
