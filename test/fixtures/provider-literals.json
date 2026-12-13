@@ -1,7 +1,7 @@
 {
   "runner/health-diag.mjs": {"opencode":4,"claude":4,"antigravity-cli":4,"codex":2,"agy":2},
   "runner/limits.mjs": {"antigravity-cli":2,"agy":2,"deepseek":8,"opencode":5},
-  "runner/runner.mjs": {"claude":3,"antigravity-cli":3,"codex":1},
+  "runner/runner.mjs": {"claude":3,"antigravity-cli":3},
   "scripts/audit-perfection.mjs": {"claude":1,"antigravity-cli":1,"codex":1,"opencode":1},
   "scripts/bench-roster-fold.mjs": {"claude":1,"gemini":1},
   "scripts/bench-runner-boot.mjs": {"claude":1,"gemini":1},

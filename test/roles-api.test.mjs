@@ -209,7 +209,7 @@ test("invalid role input is a 400 and never falls back silently (tier, providers
     const cases = [
       [{ implement: { ...base, tier: "huge" } }, /unknown tier "huge"/],
       [{ implement: { ...base, providers: [] } }, /at least one provider/],
-      [{ implement: { ...base, providers: ["claude", "openai"] } }, /unknown provider "openai"/],
+      [{ implement: { ...base, providers: ["claude", "unknown-provider"] } }, /unknown provider "unknown-provider"/],
       [{ implement: { ...base, modes: { ...base.modes, bogus: { modeId: "auto" } } } }, /unknown provider "bogus"/],
       [{ implement: { ...base, modes: { ...base.modes, claude: { modeId: "auto", effort: "turbo" } } } }, /unknown effort "turbo"/],
       [{ implement: { ...base, name: "  " } }, /needs a name/],
@@ -259,7 +259,7 @@ test("saveLadder: unknown provider/effort are 400s; {} deletes the override key;
   const t = setup();
   try {
     for (const [ladder, re] of [
-      [{ openai: { top: { model: "gpt" } } }, /Unknown provider "openai"/],
+      [{ "unknown-provider": { top: { model: "gpt" } } }, /Unknown provider "unknown-provider"/],
       [{ claude: { top: { effort: "turbo" } } }, /unknown effort "turbo"/],
       [{ claude: { top: "x" } }, /must be an object/],
       [{ claude: { top: { model: "claude-fable-5-2" } } }, /Fable/],

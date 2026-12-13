@@ -16,7 +16,8 @@ async function loadDrawerModelHelpers() {
   assert.ok(startIdx >= 0 && endIdx > startIdx, "Could not locate PROVIDER_MODEL_HINTS and buildProviderModelOptions in DrawerHeader.tsx");
   const tsSnippet = drawerSrc.slice(startIdx, endIdx);
   // src imports GEMINI_TOP_MODEL from server/model-ids.mjs; the extracted snippet gets the same value inline.
-  const jsSnippet = `import { CODEX_LISTED_FALLBACK, providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const jsSnippet = `import { CODEX_LISTED_FALLBACK } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
 const GEMINI_CHEAP_MODEL = ${JSON.stringify(GEMINI_CHEAP_MODEL)};
 ${stripTypeScriptTypes(tsSnippet)}`;
