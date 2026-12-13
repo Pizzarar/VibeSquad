@@ -406,6 +406,7 @@ function routingLiteralCounts() {
 
 test("routing literals outside the registry and adapters stay within the P3 allowlists", () => {
   const allowed = JSON.parse(readFileSync(new URL("./fixtures/provider-literals.json", import.meta.url), "utf8"));
+  assert.deepEqual(allowed, {});
   const { providerIds, profileLabels } = routingLiteralCounts();
   const allowedProfiles = JSON.parse(readFileSync(new URL("./fixtures/legacy-profile-labels.json", import.meta.url), "utf8"));
   assert.deepEqual(providerIds, allowed);

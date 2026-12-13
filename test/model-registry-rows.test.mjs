@@ -27,15 +27,19 @@ test("validator catches each rule", () => {
   assert.deepEqual(run({ status: "off", bestRoles: [], pool: "", family: "", priceRef: "" }), []); // off rows are not held to pool/family/price
 });
 
-test("trial rows: Go DeepSeek, Codex GPT-6, local Qwen; off rows: local Llama, direct DeepSeek API", () => {
+test("trial and off rows retain their catalog policies", () => {
   const by = (s) => modelRows().filter((r) => r.status === s).map((r) => r.id);
   const trial = by("trial");
   const codexActive = ["gpt-6.2-sol", "gpt-6.3-astra"];
   assert.deepEqual(CODEX_LISTED_FALLBACK.filter((id) => !trial.includes(id)), codexActive);
   assert.ok(codexActive.every((id) => by("active").includes(id)));
-  assert.ok(trial.includes("ollama/qwen3-coder:30b") && trial.includes("opencode-go/deepseek-v4-pro"));
+  assert.ok(trial.includes("ollama/qwen3-coder:30b"));
+  const { status, source } = modelRowOf("opencode-go/deepseek-v4-pro");
+  assert.equal(status, "off");
+  assert.equal(source, "China-hosted; account region gate off (owner call)");
+  assert.deepEqual(modelRowOf("opencode-go/deepseek-v4-pro").bestRoles, []);
   assert.deepEqual(trial.filter((id) => id.startsWith("opencode-go/")).sort(), [
-    "opencode-go/deepseek-v4-pro", "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash",
+    "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash",
     "opencode-go/kimi-k3.1-pro", "opencode-go/minimax-m3",
   ]);
   assert.ok(trial.every((id) => modelRowOf(id).bestRoles.length === 0), "trial rows never sit on the ladder");
@@ -97,7 +101,7 @@ test("real automatic tables are checked independently of bestRoles on inactive r
     assert.notEqual(roleSpawnProfile("Pre-check", { ladder }).profile.model, row.id);
   }
   assert.match(validateModelRegistry({ priceFor, chains: { lead: ["codex"] } }).join(), /no active role slot/);
-  for (const id of ["ollama/qwen3-coder:30b", "gpt-6.3-astra", "opencode-go/deepseek-v4-pro"]) {
+  for (const id of ["ollama/qwen3-coder:30b", "gpt-6.3-astra"]) {
     const { provider, pool } = modelRowOf(id);
     const r = roleSpawnProfile("Implement", { kind: "spike", override: { provider, model: id } });
     assert.deepEqual([r.route.provider, r.profile.provider, r.profile.model], [pool, provider, id]);
