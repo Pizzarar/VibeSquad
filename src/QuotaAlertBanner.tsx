@@ -50,15 +50,19 @@ export function QuotaAlertBanner({ canOpenUsage = true, testAlerts }: { canOpenU
       {shown.map((a) => (
         <div key={quotaAlertKey(a)} className="quota-alert" role="alert" data-testid="quota-alert" data-provider={a.provider} data-window={a.window}>
           <span className="quota-alert-text">{quotaAlertText(a, now)}</span>
-          {canOpenUsage && <button type="button" className="quota-alert-open" data-testid="quota-alert-open" onClick={requestOpenUsage}>Open Usage</button>}
-          <button type="button" className="quota-alert-dismiss" data-testid="quota-alert-dismiss" aria-label={`Dismiss ${a.provider} ${a.window} quota alert`} onClick={() => dismiss(a)}>✕</button>
+          <div className="quota-alert-actions">
+            {canOpenUsage && <button type="button" className="quota-alert-open" data-testid="quota-alert-open" onClick={requestOpenUsage}>Open Usage</button>}
+            <button type="button" className="quota-alert-dismiss" data-testid="quota-alert-dismiss" aria-label={`Dismiss ${a.provider} ${a.window} quota alert`} onClick={() => dismiss(a)}>✕</button>
+          </div>
         </div>
       ))}
       {shownTrip.map((w) => (
         <div key={w.key} className="quota-alert" role="alert" data-testid="tripwire-alert" data-kind={w.kind}>
           <span className="quota-alert-text">{w.text}</span>
-          {canOpenUsage && <button type="button" className="quota-alert-open" onClick={requestOpenUsage}>Open Usage</button>}
-          <button type="button" className="quota-alert-dismiss" aria-label={`Dismiss ${w.kind} alert`} onClick={() => dismissTrip(w.key)}>✕</button>
+          <div className="quota-alert-actions">
+            {canOpenUsage && <button type="button" className="quota-alert-open" onClick={requestOpenUsage}>Open Usage</button>}
+            <button type="button" className="quota-alert-dismiss" aria-label={`Dismiss ${w.kind} alert`} onClick={() => dismissTrip(w.key)}>✕</button>
+          </div>
         </div>
       ))}
     </div>

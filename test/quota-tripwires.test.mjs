@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readLimits } from "../server/limits-read.mjs";
+import { ANTIGRAVITY_PROVIDER_ID } from "../server/provider-registry.mjs";
 import {
   checkBurnAlerts, checkWowAlerts, burnCrossings, wowCrossings, activeTripwireAlerts, isoWeek, startQuotaAlertWatcher,
   BURN_ALERT_PCT_PER_HOUR, BURN_ALERT_EARLY_PCT, BURN_ALERT_EARLY_HOURS, WOW_ALERT_INCREASE, WOW_MIN_UNITS,
@@ -58,6 +60,102 @@ test("burn: >15% within 6h of rollover fires; 15% or later than 6h does not", ()
   assert.equal(burnCrossings([wk(30, 0, rolledHoursAgo(7))], { now: T }).length, 0);
 });
 
+function useLimitSamples(r, { resetsAt, samples, checkedMinutesAgo, provider = wk(0, 0, resetsAt).provider }) {
+  const dir = path.join(r.home, "runner");
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (minutesAgo) => new Date(T - minutesAgo * 60_000).toISOString();
+  fs.writeFileSync(path.join(dir, "limits.jsonl"), samples.map(([minutesAgo, usedPct, reset = resetsAt]) =>
+    JSON.stringify({ provider, window: "weekly", at: at(minutesAgo), usedPct, resetsAt: reset })).join("\n"));
+  if (checkedMinutesAgo !== undefined) {
+    fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ [`${provider}|weekly`]: at(checkedMinutesAgo) }));
+  }
+  r.limits = readLimits(r.home, { now: T });
+}
+
+const resetAfterRollover = (hours) => new Date(T - hours * 3600_000 + 7 * DAY).toISOString();
+
+test("burn: a flat recent window suppresses an old burst, including during the early window", async () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(4), samples: [[230, 5], [95, 40], [45, 40], [0, 40]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.deepEqual(await r.burn(), []);
+  assert.deepEqual(r.pushes, []);
+  assert.deepEqual(r.calls, []);
+});
+
+test("burn: active recent burn reaches the banner, push, Overlord and metric next to the weekly average", async () => {
+  const r = rig();
+  const provider = ANTIGRAVITY_PROVIDER_ID;
+  useLimitSamples(r, { provider, resetsAt: inDays(6), samples: [[91, 5], [90, 10], [30, 22], [0, 28]] });
+  const [hit] = await r.burn();
+  assert.equal(hit?.reason, "rate");
+  const displayed = "Gemini weekly burning fast: 12%/hr (last 90 min) vs 1.2%/hr avg · 28% used · cap in ~6h at this rate";
+  assert.equal(hit.text, displayed);
+  assert.equal(activeTripwireAlerts(r.home, { now: T, limits: r.limits })[0].text, displayed);
+  assert.equal(r.pushes[0].title, displayed);
+  assert.ok(r.calls.find((c) => c[0] === "send")[2].includes(displayed));
+  assert.ok(r.calls.find((c) => c[0] === "log")[2].includes(displayed));
+
+  useLimitSamples(r, { provider, resetsAt: inDays(6), samples: [[100, 10], [30, 28]], checkedMinutesAgo: 0 });
+  assert.deepEqual(activeTripwireAlerts(r.home, { now: T, limits: r.limits }), []);
+});
+
+test("burn: cap ETA is omitted when the reset is sooner than or equal to the projection", async () => {
+  for (const hoursUntilReset of [5.9, 6]) {
+    const r = rig();
+    const resetsAt = new Date(T + hoursUntilReset * 3600_000).toISOString();
+    useLimitSamples(r, { resetsAt, samples: [[90, 10], [0, 28]] });
+    const [hit] = await r.burn();
+    assert.equal(hit.text, "Gemini weekly burning fast: 12%/hr (last 90 min) vs 0.2%/hr avg · 28% used");
+  }
+});
+
+test("burn: sparse recent samples fall back to the labelled weekly average without crossing resets", async () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(1), samples: [[75, 10, resetAfterRollover(169)], [0, 12]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null);
+  const [hit] = await r.burn();
+  assert.equal(hit?.reason, "rate");
+  assert.equal(hit.text, "Gemini weekly burning fast: 12.0%/hr avg (fallback: insufficient recent samples) · 12% used");
+});
+
+test("burn: a deduped quota check counts as an unchanged recent sample", async () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(4), samples: [[100, 5], [45, 40]], checkedMinutesAgo: 0 });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.deepEqual(await r.burn(), []);
+});
+
+test("burn: a recent check keeps an old burst cooled after all samples leave the recent window", async () => {
+  const r = rig();
+  const resetsAt = resetAfterRollover(4);
+  r.limits = [wk(40, 8, resetsAt)];
+  assert.equal((await r.burn()).length, 1);
+
+  useLimitSamples(r, { resetsAt, samples: [[200, 5], [100, 40]], checkedMinutesAgo: 0 });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.deepEqual(activeTripwireAlerts(r.home, { now: T, limits: r.limits }), []);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("burn: a stale check leaves recent burn unknown after all samples leave the window", async () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(4), samples: [[200, 5], [100, 40]], checkedMinutesAgo: 91 });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null);
+  const [hit] = await r.burn();
+  assert.match(hit.text, /fallback: insufficient recent samples/);
+});
+
+test("burn: persisted samples with unknown usage do not replace a valid reading", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [0, null]] });
+  assert.equal(r.limits[0].usedPct, 40);
+});
+
+test("burn: rows with unknown usage are skipped even when the average exceeds the threshold", () => {
+  assert.deepEqual(burnCrossings([wk(null, 8, inDays(3))], { now: T }), []);
+});
+
 test("burn: dedupe once per pool|window|resetsAt, a new resetsAt fires again", async () => {
   const r = rig();
   r.limits = [wk(40, 8, inDays(3))];
@@ -103,7 +201,7 @@ test("12-12 replay: Gemini weekly 21% in <4h after reset fires burn exactly once
   for (let i = 0; i < 4; i++) await r.burn();
   assert.equal(r.pushes.length, 1);
   assert.equal(r.calls.filter((c) => c[0] === "log" && c[1] === "metric").length, 1);
-  assert.match(r.pushes[0].title, /Gemini weekly burn: 21% used/);
+  assert.match(r.pushes[0].title, /^Gemini weekly burning fast: .* · 21% used$/);
 });
 
 test("wow: tokens/unit and runs/unit >35% above prior 7d trigger", () => {
