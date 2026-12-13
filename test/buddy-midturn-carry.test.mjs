@@ -94,7 +94,7 @@ function setup() {
     async cancelAgent() {},
     async sendAgentPrompt(id, text, opts) { sends.push({ id, text, opts }); },
   };
-  const oldAgent = { id: "rn-2391c3a0b51f", provider: "antigravity-cli", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", profile: "Brainstorm - Gemini" } };
+  const oldAgent = { id: "rn-2391c3a0b51f", provider: "antigravity-cli", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l", profile: "Brainstorm" } };
   return { rootDir, profilesPath, agentClient, creates, sends, oldAgent };
 }
 

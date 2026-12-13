@@ -175,7 +175,7 @@ test("performBrainstormRestart spawns the staged model/modeId/thinkingOptionId i
       title: "OLD BUDDY",
       provider: "claude",
       status: "idle",
-      labels: { team: "vibesquad", lane: "art-direction", role: "brainstorm", profile: "Brainstorm - Claude" },
+      labels: { team: "vibesquad", lane: "art-direction", role: "brainstorm", profile: "Brainstorm" },
     },
   );
   try {

@@ -84,13 +84,13 @@ test("registry tables feed the catalog, chains and cap kin unchanged", () => {
 
 test("pickRoleProfile: by role, caller's provider first, else the role chain order (no provider-named first pick)", () => {
   const P = (name, role, provider) => ({ name, role, provider, model: "m" });
-  const list = [P("Senior - DSP", "lead", "opencode"), P("Lead - Gemini", "lead", "antigravity-cli"), P("Lead - Claude", "lead", "claude"), P("Brainstorm - Gemini", "brainstorm", "antigravity-cli")];
-  assert.equal(pickRoleProfile(list, "lead").name, "Lead - Gemini", "chain order: Gemini first");
-  assert.equal(pickRoleProfile(list, "lead", "antigravity-cli").name, "Lead - Gemini", "caller's own provider");
-  assert.equal(pickRoleProfile(list, "lead", "antigravity-cli/claude-opus-5-5-high").name, "Lead - Gemini", "agy runner");
-  assert.equal(pickRoleProfile(list, "lead", "codex").name, "Lead - Gemini", "no codex lead -> chain");
-  assert.equal(pickRoleProfile(list.filter((p) => p.provider !== "claude"), "lead").name, "Lead - Gemini", "Claude gone -> next in chain");
-  assert.equal(pickRoleProfile(list, "brainstorm").name, "Brainstorm - Gemini");
+  const list = [P("Senior - DSP", "lead", "opencode"), P("Lead", "lead", "antigravity-cli"), P("Lead", "lead", "claude"), P("Brainstorm", "brainstorm", "antigravity-cli")];
+  assert.equal(pickRoleProfile(list, "lead").provider, "antigravity-cli", "chain order: Gemini first");
+  assert.equal(pickRoleProfile(list, "lead", "antigravity-cli").provider, "antigravity-cli", "caller's own provider");
+  assert.equal(pickRoleProfile(list, "lead", "antigravity-cli/claude-opus-5-5-high").provider, "antigravity-cli", "agy runner");
+  assert.equal(pickRoleProfile(list, "lead", "codex").provider, "antigravity-cli", "no codex lead -> chain");
+  assert.equal(pickRoleProfile(list.filter((p) => p.provider !== "claude"), "lead").provider, "antigravity-cli", "Claude gone -> next in chain");
+  assert.equal(pickRoleProfile(list, "brainstorm").name, "Brainstorm");
   assert.equal(pickRoleProfile(list, "worker"), null, "no chain for worker");
   assert.equal(pickRoleProfile([], "lead"), null);
 });

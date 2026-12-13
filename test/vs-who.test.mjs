@@ -304,10 +304,13 @@ test("Done-when #3 & Audit §2 + §3A: 0 hits for paseo ls -g, prior-art check r
   assert.equal(BRAINSTORM_PACK.includes("A plan with an unnamed workaround is not ready to hand off."), true);
   assert.equal(readFileSync(resolve(REPO_ROOT, "docs/profiles/DEFAULT_PACK.md"), "utf8").includes(priorArtNeedle), true);
 
-  for (const name of ["Brainstorm - Claude", "Brainstorm - Gemini", "Lead - Claude", "Lead - Gemini"]) {
-    const prof = DEFAULT_PROFILES.find((p) => p.name === name);
-    assert.ok(prof, `Missing profile ${name}`);
-    assert.equal(prof.notes.includes(priorArtNeedle), true, `Profile ${name} missing prior-art check rule`);
+  // Each coordinator role (not a pinned provider name) carries the prior-art check rule.
+  for (const role of ["brainstorm", "lead"]) {
+    const profiles = DEFAULT_PROFILES.filter((p) => p.role === role);
+    assert.ok(profiles.length > 0, `Missing ${role} profiles`);
+    for (const prof of profiles) {
+      assert.equal(prof.notes.includes(priorArtNeedle), true, `Profile ${prof.name} missing prior-art check rule`);
+    }
   }
 
   const clientProfilesSource = readFileSync(resolve(REPO_ROOT, "src/profiles.ts"), "utf8");
@@ -364,11 +367,16 @@ test("Audit §3B & §3C & §3D: inspectGitSpawnState injected at agent.create, v
     const profLead = env.runVs(["profiles", "--role", "lead"]);
     assert.equal(profLead.status, 0);
     const lines = profLead.stdout.trim().split(/\r?\n/);
-    assert.equal(lines.length, DEFAULT_PROFILES.filter(p => p.role === "lead").length);
-    assert.match(lines[0], /^Lead - Gemini · \S+ · antigravity-cli\/gemini-4-neon · mode=accept-edits$/);
+    const leadProfiles = DEFAULT_PROFILES.filter(p => p.role === "lead");
+    assert.equal(lines.length, leadProfiles.length);
+    // The first lead profile comes from the registry, not a pinned legacy name.
+    assert.ok(lines[0].startsWith(`${leadProfiles[0].name} · `), lines[0]);
+    assert.match(lines[0], / · mode=\S+$/);
     assert.equal(profLead.stdout.includes("Root coordinator"), false, "Compact mode must omit notes");
 
-    const profWithNotes = env.runVs(["profiles", "--name", "Lead - Claude", "--notes"]);
+    const claudeLead = leadProfiles.find(p => p.provider === "claude");
+    assert.ok(claudeLead, "Expected a Claude lead profile");
+    const profWithNotes = env.runVs(["profiles", "--name", claudeLead.name, "--notes"]);
     assert.equal(profWithNotes.status, 0);
     assert.equal(profWithNotes.stdout.includes("Root coordinator"), true, "--notes must include notes");
 

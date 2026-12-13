@@ -363,14 +363,14 @@ test("usa-14: providerLabel names the Antigravity 3rd-party pool; limitTooltip e
 test("usa-12 fix1: buildProfiles carries successRate/basis; no-signal renders — not 0%; old servers fall back to passRate", () => {
   const base = { provider: "claude", runs: 2, turns: 4, avgTurnsPerRun: 2, workingMs: 0, idleMs: 0, passRate: 0, avgReviewRounds: 0, costPerMergedUnit: null, mergedUnits: 0, fixAfterMergeRate: 0 };
   const d = { limits: [], lanes: [], byRole: [], byProfile: [
-    { ...base, profile: "Lead - Claude", role: "lead", successRate: null, successBasis: "no-signal" },
+    { ...base, profile: "Lead", role: "lead", successRate: null, successBasis: "no-signal" },
     { ...base, profile: "Implement - Sonnet", role: "worker", mergedUnits: 4, successRate: 0.75, successBasis: "implementer-first-try-pass" },
     { ...base, profile: "Review - Old", role: "worker", passRate: 0.5 },
   ] };
   const by = Object.fromEntries(buildProfiles(d).map((p) => [p.profile, p]));
-  assert.equal(by["Lead - Claude"].successRate, null);
-  assert.equal(successText(by["Lead - Claude"]), "—");
-  assert.match(successTooltip(by["Lead - Claude"]), /No reliable log signal/);
+  assert.equal(by["Lead"].successRate, null);
+  assert.equal(successText(by["Lead"]), "—");
+  assert.match(successTooltip(by["Lead"]), /No reliable log signal/);
   assert.equal(successText(by["Implement - Sonnet"]), "75%");
   assert.match(successTooltip(by["Implement - Sonnet"]), /first try/);
   assert.equal(successText(by["Review - Old"]), "50%", "older server: passRate fallback");

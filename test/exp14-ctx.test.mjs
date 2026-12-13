@@ -214,7 +214,7 @@ test("spawn_worker: other models, leads and a failed agent list get no vs.ctx; c
     const { go, creates, logs } = spawnCtx();
     await go({ profile: "Review - Gemini", stakes: "normal", labels: { [CTX_LABEL]: "160", [CTX_REASON_LABEL]: "alternation" } });
     await go({ profile: "Mechanical - Haiku", stakes: "normal" });
-    await go({ profile: "Lead - Claude", labels: { role: "lead", [CTX_LABEL]: "160" } });
+    await go({ profile: "Lead", labels: { role: "lead", [CTX_LABEL]: "160" } });
     for (const c of creates) assert.deepEqual(ctxLabels(c), [undefined, undefined], c.labels.profile);
     assert.equal(logs.filter((e) => /^worker-ctx-arm:/.test(e.text)).length, 0);
   }

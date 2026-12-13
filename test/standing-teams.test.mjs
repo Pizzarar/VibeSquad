@@ -18,7 +18,7 @@ function makePin({ laneId = "android-app", name = "Android App", standing = fals
     lane,
     state,
     order: 0,
-    brainstorm: { agent: { id: "bs-1", status: "idle", labels: { profile: "Brainstorm - Claude" } } },
+    brainstorm: { agent: { id: "bs-1", status: "idle", labels: { profile: "Brainstorm" } } },
     lead: { agent: { id: "lead-1", status: "idle", labels: {} } },
     workers: [],
     needsYou: 0,
@@ -58,7 +58,7 @@ test("(1) disposable pin runMarkComplete sets state: 'done' and appends Done YYY
   assert.deepEqual(res, { ok: true });
   assert.equal(teams[0].lanes[0].state, "done");
   assert.equal(teams[0].lanes[0].doneAt, now().toISOString());
-  assert.equal(teams[0].lanes[0].lastProfile, "Brainstorm - Claude");
+  assert.equal(teams[0].lanes[0].lastProfile, "Brainstorm");
   assert.match(brief, /\nDone 2026-11-06\n$/);
   assert.deepEqual(retired, ["bs-1", "lead-1"]);
   assert.deepEqual(archived, ["bs-1"]);
@@ -120,7 +120,7 @@ test("(2) standing pin runMarkComplete keeps state: 'pinned', moves ## Done when
   assert.equal(savedLane.state, "pinned");
   assert.equal(savedLane.doneAt, undefined);
   assert.equal(savedLane.standing, true);
-  assert.equal(savedLane.lastProfile, "Brainstorm - Claude");
+  assert.equal(savedLane.lastProfile, "Brainstorm");
   assert.deepEqual(retired, ["bs-1", "lead-1"]);
   assert.deepEqual(archived, ["bs-1"]);
 

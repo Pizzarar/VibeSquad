@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { ROLE_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { defaultCoordinatorProfile } from "../server/provider-failover.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -389,10 +390,11 @@ test("first Buddy: two concurrent restart_buddy calls start exactly one Buddy", 
 
 test("first Buddy: --profile / --provider pick the Buddy's brainstorm profile", async () => {
   for (const [lane, args, want] of [
-    ["fresh", { profile: "Brainstorm - Gemini" }, "Brainstorm - Gemini"],
-    ["fresh", { provider: "gemini" }, "Brainstorm - Gemini"],
-    ["fresh", { provider: "claude" }, "Brainstorm - Sonnet"],
-    ["bug-chaser", { provider: "claude" }, "Brainstorm - Claude"],
+    // A role-key profile spawn routes from the registry, so no provider is pinned by the label.
+    ["fresh", { profile: "brainstorm" }, "brainstorm"],
+    ["fresh", { provider: "gemini" }, defaultCoordinatorProfile("brainstorm", "gemini", { lane: "fresh" }).name],
+    ["fresh", { provider: "claude" }, defaultCoordinatorProfile("brainstorm", "claude", { lane: "fresh" }).name],
+    ["bug-chaser", { provider: "claude" }, defaultCoordinatorProfile("brainstorm", "claude", { lane: "bug-chaser" }).name],
   ]) {
     const t = setup({ callerRole: "lead", callerId: "rn-hub-lead", lane: "site-hub" });
     wireRoute(t);
@@ -413,7 +415,7 @@ test("vs buddy restart: CLI passes --profile / --provider through", async () => 
   const t = setup({ callerRole: "lead", callerId: "rn-lead-fresh", lane: "fresh" });
   try {
     await commandAgentVerb("buddy", { _: ["restart"], lane: "fresh", provider: "gemini" }, () => t.ctx, () => {});
-    assert.equal(t.sent[0].profileName, "Brainstorm - Gemini");
+    assert.equal(t.sent[0].profileName, defaultCoordinatorProfile("brainstorm", "gemini", { lane: "fresh" }).name);
     assert.equal(t.sent[0].agentId, "start-brainstorm");
   } finally { t.cleanup(); }
 });

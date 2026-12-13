@@ -232,7 +232,7 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
         lane: "vibesquad",
         role: "lead",
         ord: "1",
-        profile: "Lead - Claude",
+        profile: "Lead",
       },
       lastUsage: { contextWindowUsedTokens: 120_000 },
     };
@@ -380,7 +380,7 @@ test("a 250k lead with usage, re-prompted and wedged in initializing, auto-hands
       lastPromptAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(), // the re-prompt, 2h ago
       lastProgressAt: new Date(Date.now() - 2 * 60 * 60 * 1000 - 60 * 1000).toISOString(), // last output BEFORE the re-prompt
       lastUsage: { contextWindowUsedTokens: 250_000 }, // it ran turns to reach budget
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead - Claude" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
     };
     agents.set(lead.id, lead);
 
@@ -649,7 +649,7 @@ test("Plugin integration: successor turn_ended automatically confirms takeover a
       model: "claude-opus-5-5",
       cwd: env.dir,
       status: "idle",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead - Claude" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
       lastUsage: { contextWindowUsedTokens: 255_000 },
     };
     store.set(oldLead.id, oldLead);
@@ -802,7 +802,7 @@ test("HTTP handoff with a real-shaped daemon client re-points the open workers t
       cwd: env.dir,
       status: "idle",
       createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead - Claude" },
+      labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead" },
     };
     const worker = (id, over = {}) => ({
       id,
@@ -844,7 +844,7 @@ test("idea-418: the handoff re-owns the predecessor's armed watch sets to the su
       cwd: env.dir,
       status: "idle",
       createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead - Claude" },
+      labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead" },
     };
     const w1 = { id: "w1", title: "SITE POLISH · w1", provider: "claude", model: "claude-sonnet-5-5", cwd: env.dir, status: "running", labels: { team: "site", lane: "site-polish", role: "worker", job: "w1", "vs.parent": oldLead.id } };
     const opts = { home: env.vsHome };
@@ -896,7 +896,7 @@ test("idea-418: a corrupt watches.json does not stop the handoff, and the regist
       cwd: env.dir,
       status: "idle",
       createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead - Claude" },
+      labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead" },
     };
     const w1 = { id: "w1", title: "SITE POLISH · w1", provider: "claude", model: "claude-sonnet-5-5", cwd: env.dir, status: "running", labels: { team: "site", lane: "site-polish", role: "worker", job: "w1", "vs.parent": oldLead.id } };
     const file = join(env.vsHome, "watches.json");
@@ -936,7 +936,7 @@ test("idea-418: a reownWatches that throws does not stop the handoff (successor 
       cwd: env.dir,
       status: "idle",
       createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead - Claude" },
+      labels: { team: "site", lane: "site-polish", role: "lead", ord: "5", profile: "Lead" },
     };
     const worker = { id: "w-run-1", title: "SITE POLISH · job", provider: "claude", model: "claude-sonnet-5-5", cwd: env.dir, status: "running", labels: { team: "site", lane: "site-polish", role: "worker", job: "job", "vs.parent": oldLead.id } };
     const agents = new Map([oldLead, worker].map((a) => [a.id, a]));
@@ -1004,7 +1004,7 @@ test("HTTP self-handoff without oldLead resolves Hub8 from daemon, titles succes
       cwd: env.dir,
       status: "idle",
       createdAt: "2026-11-02T18:00:00.000Z",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "8", job: "sec followups", profile: "Lead - Claude" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "8", job: "sec followups", profile: "Lead" },
     };
     const agents = new Map([[hub8.id, hub8]]);
     const client = fakeDaemonClient(agents, 10);
@@ -1049,7 +1049,7 @@ test("HTTP self-handoff with slow createAgent returns 202 + handoffId quickly wi
       cwd: env.dir,
       status: "idle",
       createdAt: "2026-11-02T18:00:00.000Z",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "8", job: "parity", profile: "Lead - Claude" },
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "8", job: "parity", profile: "Lead" },
     };
     const agents = new Map([[hub8.id, hub8]]);
     const baseClient = fakeDaemonClient(agents, 10);
@@ -1105,7 +1105,7 @@ test("idea-105: a 30-worker repoint writes only vs.parent per worker (no full-la
     cwd: env.dir,
     status: "idle",
     createdAt: "2026-10-31T00:00:00.000Z",
-    labels: { team: "site", lane: "site-polish", role: "lead", ord: "9", profile: "Lead - Claude" },
+    labels: { team: "site", lane: "site-polish", role: "lead", ord: "9", profile: "Lead" },
   };
   const agents = new Map([[oldLead.id, oldLead]]);
   const workerIds = new Set();

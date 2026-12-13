@@ -44,13 +44,13 @@ const HUB_BUDDY = {
   id: "a38b803b-0000-0000-0000-000000000000",
   title: "Hub Buddy",
   status: "idle",
-  labels: { team: "vibesquad", lane: "vibesquad", lead: "vibesquad", role: "brainstorm", profile: "Brainstorm - Claude", "vs.restarted-from": "start-brainstorm", "vs.fresh-session": "brief" },
+  labels: { team: "vibesquad", lane: "vibesquad", lead: "vibesquad", role: "brainstorm", profile: "Brainstorm", "vs.restarted-from": "start-brainstorm", "vs.fresh-session": "brief" },
 };
 const HUB6 = {
   id: "ee6c4542-0000-0000-0000-000000000000",
   title: "★ Hub6 · handoff",
   status: "idle",
-  labels: { role: "lead", team: "vibesquad", lane: "vibesquad", profile: "Lead - Claude", ord: "6", job: "handoff", "paseo.parent-server-id": "srv_y4w_YYb5vJ_0", "handoff-flagged": "1", "handoff-ready": "1" },
+  labels: { role: "lead", team: "vibesquad", lane: "vibesquad", profile: "Lead", ord: "6", job: "handoff", "paseo.parent-server-id": "srv_y4w_YYb5vJ_0", "handoff-flagged": "1", "handoff-ready": "1" },
 };
 
 test("refreshWhosHere that reads an empty brief leaves the file untouched (the 80-byte wipe)", () =>

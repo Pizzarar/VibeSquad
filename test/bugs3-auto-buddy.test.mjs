@@ -51,7 +51,7 @@ test(
             team: "vibesquad",
             lane: "bug-chaser",
             role: "brainstorm",
-            profile: "Brainstorm - Claude",
+            profile: "Brainstorm",
           },
         },
       ],
@@ -110,7 +110,7 @@ test(
     assert.equal(res.retired, true);
     assert.equal(res.newAgentId, "bs-new-1");
     assert.equal(createdPayloads.length, 1);
-    assert.equal(createdPayloads[0].labels.profile, "Brainstorm - Claude");
+    assert.match(createdPayloads[0].labels.profile, /^Brainstorm/);
     assert.ok(
       createdPayloads[0].initialPrompt.includes("--- BEGIN docs/brainstorm/bug-chaser.md ---"),
       "brief inlined in initialPrompt",
@@ -160,7 +160,7 @@ test(
             lane: "bug-chaser",
             topic: "icons",
             role: "brainstorm",
-            profile: "Brainstorm - Gemini",
+            profile: "Brainstorm",
           },
         },
       ],
@@ -213,7 +213,7 @@ test(
     assert.equal(res.newAgentId, "bs-topic-new");
     const created = agents.get("bs-topic-new");
     assert.equal(created.labels.topic, "icons");
-    assert.equal(created.labels.profile, "Brainstorm - Gemini");
+    assert.match(created.labels.profile, /^Brainstorm/);
     assert.ok(created.title.includes("icons"), created.title);
   }),
 );

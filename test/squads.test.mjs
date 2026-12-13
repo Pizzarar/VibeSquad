@@ -61,12 +61,15 @@ test("1. Prompt layers and default profiles include Buddy mascot and spin-up-a-b
     assert.deepEqual(detectNoteWarnings(profile.notes), []);
   }
 
-  for (const name of ["Brainstorm - Claude", "Brainstorm - Gemini", "Lead - Claude", "Lead - Gemini"]) {
-    const p = DEFAULT_PROFILES.find((x) => x.name === name);
-    assert.ok(p, `Expected profile ${name}`);
-    assert.match(p.notes, /Buddy/);
-    assert.match(p.notes, /spin up a buddy/i);
-    assert.match(p.notes, /overlap/i);
+  // Every coordinator profile (by role, not a pinned provider name) carries the Buddy rules.
+  for (const role of ["brainstorm", "lead"]) {
+    const profiles = DEFAULT_PROFILES.filter((x) => x.role === role);
+    assert.ok(profiles.length > 0, `Expected at least one ${role} profile`);
+    for (const p of profiles) {
+      assert.match(p.notes, /Buddy/, p.name);
+      assert.match(p.notes, /spin up a buddy/i, p.name);
+      assert.match(p.notes, /overlap/i, p.name);
+    }
   }
 });
 

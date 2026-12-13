@@ -101,7 +101,7 @@ test("profiles GET includes eligible providers and respects providers.disabled w
     for (const path of ["/api/profiles", "/__vibesquad/profiles"]) {
       const { status, json } = await as("owner", "GET", path);
       assert.equal(status, 200);
-      const { choices, selected } = coordinatorChoices(json, "brainstorm", "Brainstorm - Claude");
+      const { choices, selected } = coordinatorChoices(json, "brainstorm");
       const eligible = Object.keys(PROVIDERS).filter(id => PROVIDERS[id].models.some(m => ["active", "trial"].includes(m.status)));
       const chain = ROLE_PROVIDER_CHAINS.brainstorm;
       assert.deepEqual(choices.map(p => p.profile.provider), [
@@ -112,7 +112,7 @@ test("profiles GET includes eligible providers and respects providers.disabled w
       assert.equal(selected.disabled, false);
       assert.equal(selected.status, "active");
       assert.equal(selected.label, "Gemini");
-      assert.equal(coordinatorChoices(json, "brainstorm").selectedProfile, "Brainstorm - Gemini");
+      assert.equal(coordinatorChoices(json, "brainstorm").selected.profile.provider, "antigravity-cli");
       assert.equal(coordinatorChoices(json, "brainstorm", "Brainstorm - Codex").selected.profile.provider, "codex");
     }
     assert.deepEqual(JSON.parse(readFileSync(PROFILES)).profiles.map(p => p.name), data.profiles.map(p => p.name));

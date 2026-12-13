@@ -97,12 +97,14 @@ const asks = (out) => out.config.providerOptions.disallowedTools.includes("AskUs
 const sys = (out) => String(out.config.systemPrompt ?? "");
 
 test("role-less stored profile: role derived from its name (VS_PROFILE only)", async () => {
-  const h = roleHarness([{ name: "Brainstorm - Claude", provider: "claude", model: "claude-opus-5-5" }, { name: "Lead - Claude", provider: "claude" }]);
+  // Bare "Brainstorm"/"Lead" are coordinator aliases (matchStoredProfile maps them before an exact stored match),
+  // so suffix the names to keep this a genuine name-derived-role test without pinning a model label.
+  const h = roleHarness([{ name: "Brainstorm - Ops", provider: "claude", model: "claude-opus-5-5" }, { name: "Lead - Ops", provider: "claude" }]);
   try {
-    const b = await h.create({ title: "x" }, { VS_PROFILE: "Brainstorm - Claude" });
+    const b = await h.create({ title: "x" }, { VS_PROFILE: "Brainstorm - Ops" });
     assert.equal(asks(b), false);
     assert.match(sys(b), /Role: brainstorm/);
-    assert.match(sys(await h.create({ title: "x" }, { VS_PROFILE: "Lead - Claude" })), /Role: lead/);
+    assert.match(sys(await h.create({ title: "x" }, { VS_PROFILE: "Lead - Ops" })), /Role: lead/);
   } finally {
     h.done();
   }
@@ -142,7 +144,7 @@ test("MCP create_agent: title convention <Code> Buddy → brainstorm (Role: brai
 
 test("spawnEnvFor carries role and profile into env for label-only spawn paths", async () => {
   const { spawnEnvFor } = await import("../src/spawn-env.ts");
-  assert.deepEqual(spawnEnvFor({ role: "brainstorm", lane: "x", profile: "Brainstorm - Claude" }), { VS_ROLE: "brainstorm", VS_PROFILE: "Brainstorm - Claude" });
+  assert.deepEqual(spawnEnvFor({ role: "brainstorm", lane: "x", profile: "Brainstorm" }), { VS_ROLE: "brainstorm", VS_PROFILE: "Brainstorm" });
   assert.deepEqual(spawnEnvFor({ role: "lead" }), { VS_ROLE: "lead" });
   assert.equal(spawnEnvFor({ role: "former-lead" }), undefined);
   assert.equal(spawnEnvFor({}), undefined);

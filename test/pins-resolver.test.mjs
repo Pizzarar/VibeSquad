@@ -66,7 +66,7 @@ test("quick start spawns one Brainstorm from the brief, labelled for lane integr
       teamId: "sq",
       laneId: "pin-test",
       laneName: "Pin Test",
-      profile: "Brainstorm - Claude",
+      profile: "Brainstorm",
       agentClient: daemon,
       profilesPath: env.profilesPath,
     };
@@ -75,7 +75,7 @@ test("quick start spawns one Brainstorm from the brief, labelled for lane integr
     assert.equal(a.newAgentId, "new-1");
     assert.equal(b.newAgentId, "new-1");
     assert.equal(b.reused, true);
-    assert.equal(a.profile, "Brainstorm - Claude");
+    assert.match(a.profile, /^Brainstorm/);
     assert.deepEqual(daemon.archived, []);
 
     const req = daemon.created[0];
@@ -130,9 +130,9 @@ test("briefDiffSummary names the changed sections", () => {
 
 test("patchLane renames a lane and records lastProfile", () => {
   const teams = [{ id: "sq", name: "Squad", lanes: [{ id: "x", name: "X" }], paths: [] }];
-  const next = patchLane(teams, "sq", "x", { name: "Renamed", lastProfile: "Brainstorm - Gemini" });
+  const next = patchLane(teams, "sq", "x", { name: "Renamed", lastProfile: "Brainstorm" });
   assert.equal(next[0].lanes[0].name, "Renamed");
-  assert.equal(next[0].lanes[0].lastProfile, "Brainstorm - Gemini");
+  assert.equal(next[0].lanes[0].lastProfile, "Brainstorm");
   assert.equal(teams[0].lanes[0].name, "X");
 });
 

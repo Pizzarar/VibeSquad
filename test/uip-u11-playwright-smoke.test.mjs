@@ -8,7 +8,7 @@
 //      + Right Rail Active Buddy Card (`pin-rail-active-buddy`) render with 0 page errors.
 //   2. Change `Provider ▾` (Claude → ◆ Gemini) → top bar updates in place without wiping the
 //      timeline or firing `/__vibesquad/brainstorm-restart`; type + Enter → restart is called
-//      with `reason: "provider-switch"`, `profileName: "Brainstorm - Gemini"`, and a
+//      with `reason: "provider-switch"`, a Brainstorm-role `profileName`, and a
 //      `pendingPrompt` containing the typed message.
 //   3. Change `Model ▾` while staged on Gemini → the selected model updates in place.
 //   4. Click `★ Lead` and a worker under `Team under this Buddy` → the center chat switches
@@ -232,7 +232,7 @@ test("U11: live click-through of the 5 core UI flows", { skip, timeout: 180000 }
           await waitFor(() => restartBodies.length > restartCountBefore, 15000, "/__vibesquad/brainstorm-restart");
           const body = restartBodies[restartBodies.length - 1];
           assert.equal(body.reason, "provider-switch");
-          assert.equal(body.profileName, "Brainstorm - Gemini");
+          assert.match(body.profileName, /^Brainstorm\b/, "restart should carry the Brainstorm role profile");
           assert.equal(typeof body.pendingPrompt, "string", "pendingPrompt should be a string carrying the typed message");
           assert.ok(
             body.pendingPrompt.includes(msg),

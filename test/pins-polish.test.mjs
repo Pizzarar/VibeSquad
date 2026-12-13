@@ -4,7 +4,7 @@ import test from "node:test";
 import { findProfile, findProfileOrFallback } from "../server/profiles.mjs";
 
 const profiles = [
-  { id: "agent_profile_aaa", name: "Brainstorm - Claude", role: "brainstorm" },
+  { id: "agent_profile_aaa", name: "Brainstorm", role: "brainstorm" },
   { id: "agent_profile_bbb", name: "Check - Haiku", role: "worker" },
 ];
 
@@ -15,15 +15,15 @@ test("findProfile matches an exact profile id", () => {
 
 test("unknown profile falls back with a warning naming the fallback", () => {
   const warnings = [];
-  const p = findProfileOrFallback("agent_profile_nope", "Brainstorm - Claude", profiles, (m) => warnings.push(m));
-  assert.equal(p.name, "Brainstorm - Claude");
+  const p = findProfileOrFallback("agent_profile_nope", "Brainstorm", profiles, (m) => warnings.push(m));
+  assert.equal(p.role, "brainstorm");
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /agent_profile_nope.*Brainstorm - Claude/);
+  assert.match(warnings[0], /agent_profile_nope.*Brainstorm/);
 });
 
 test("known profile (by id) does not warn", () => {
   const warnings = [];
-  const p = findProfileOrFallback("agent_profile_bbb", "Brainstorm - Claude", profiles, (m) => warnings.push(m));
+  const p = findProfileOrFallback("agent_profile_bbb", "Brainstorm", profiles, (m) => warnings.push(m));
   assert.equal(p.name, "Check - Haiku");
   assert.equal(warnings.length, 0);
 });

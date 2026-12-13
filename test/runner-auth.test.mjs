@@ -235,7 +235,7 @@ test("X1a: POST /agents from an agent (via the VS server, idea-1214): lead spawn
     assert.equal((await spawn(ids.buddy, { role: "lead", lane: "art" })).status, 403, "Buddy + role lead while the lane has a live lead");
     for (const who of [ids.worker, ids.lead, ids.buddy, ids.overlord]) {
       assert.equal((await spawn(who, { role: "brainstorm", lane: "art" })).status, 403, "role brainstorm");
-      assert.equal((await spawn(who, { profile: "Brainstorm - Claude", lane: "art" })).status, 403, "Brainstorm profile");
+      assert.equal((await spawn(who, { profile: "Brainstorm", lane: "art" })).status, 403, "Brainstorm profile");
       assert.equal((await spawn(who, { profile: "Pre-check - Flash", labels: { digestFor: ids.worker } })).status, 403, "Pre-check profile");
     }
     runner.updateMeta(ids.lead, { role: "former-lead" }); // the lane is now leadless
@@ -296,7 +296,7 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
   try {
     const { ids, runner } = s;
     const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
-    const patches = [{ role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead - Claude" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
+    const patches = [{ role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
       { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
       { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }, // idea-1205, idea-1381
       { labels: { "vs.claude-cross": "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234" } }]; // idea-1798
@@ -885,7 +885,7 @@ test("idea-1214 #1-3: runner POST /agents: agent headers alone → 403 'spawn vi
     assert.equal(m.labels["vs.spawn-configured"], "1", "#5: the server hook's vs.spawn-configured is kept");
     for (const [who, meta, what] of [
       [ids.lead, { role: "brainstorm", lane: "art" }, "Buddy"],
-      [ids.lead, { profile: "Brainstorm - Claude" }, "Buddy profile"],
+      [ids.lead, { profile: "Brainstorm" }, "Buddy profile"],
       [ids.overlord, { labels: { digestFor: ids.worker } }, "digest"],
       [ids.worker, { role: "lead", lane: "art" }, "worker spawning a lead"],
     ]) {

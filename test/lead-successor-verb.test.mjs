@@ -28,9 +28,9 @@ function setup({ callerRole, callerId, lane = "site-polish" }) {
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = vsHome;
   const mk = (id, role, over = {}) => ({ id, title: id, provider: "claude", model: "claude-opus-5-5", cwd: dir, status: "idle", createdAt: "2026-11-01T00:00:00.000Z",
-    labels: { team: "site", lane: "site-polish", role, ...(role === "lead" ? { ord: "3", profile: "Lead - Claude" } : {}), ...(over.labels ?? {}) }, ...over, ...{ labels: undefined } });
+    labels: { team: "site", lane: "site-polish", role, ...(role === "lead" ? { ord: "3", profile: "Lead" } : {}), ...(over.labels ?? {}) }, ...over, ...{ labels: undefined } });
   const agents = new Map();
-  const add = (id, role, over = {}) => { const a = mk(id, role, over); a.labels = { team: "site", lane: "site-polish", role, ...(role === "lead" ? { ord: "3", profile: "Lead - Claude" } : {}), ...(over.labels ?? {}) }; agents.set(id, a); return a; };
+  const add = (id, role, over = {}) => { const a = mk(id, role, over); a.labels = { team: "site", lane: "site-polish", role, ...(role === "lead" ? { ord: "3", profile: "Lead" } : {}), ...(over.labels ?? {}) }; agents.set(id, a); return a; };
   add("rn-lead", "lead");
   add("rn-lead-b", "lead", { labels: { lane: "other" } });
   add("rn-worker", "worker", { status: "running", labels: { "vs.parent": "rn-lead" } });
@@ -359,7 +359,7 @@ test("vs lead handoff goes through the same tool", async () => {
 
 // O2: the Squad's hub lead (Overlord) acts across lanes of its own Squad.
 const overlord = (over = {}) => setup({ callerRole: "lead", callerId: "rn-hub-lead", lane: "site-hub", ...over });
-const spawnLead = (ctx, extra = {}) => callTool(ctx, "spawn_worker", { title: "L", profile: "Lead - Claude", prompt: "lead", labels: { role: "lead" }, ...extra });
+const spawnLead = (ctx, extra = {}) => callTool(ctx, "spawn_worker", { title: "L", profile: "Lead", prompt: "lead", labels: { role: "lead" }, ...extra });
 
 test("Overlord can hand off another lane's lead in its Squad; steer reaches the successor prompt (trigger overlord)", async () => {
   const t = overlord();
@@ -652,27 +652,27 @@ test("idea-359: profile switches the successor's provider/model/mode; default st
 test("idea-359: unknown and non-lead profiles are refused before any spawn; the old lead stays live", async () => {
   const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
   try {
-    await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Lead - Nope" }), /unknown profile "Lead - Nope" \(lead profiles: .*"Lead - Gemini".*"Lead - Claude".*vs profiles --role lead/);
+    await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Lead - Nope" }), /unknown profile "Lead - Nope" \(lead profiles: .*vs profiles --role lead/);
     await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Implement - Sonnet" }), /profile "Implement - Sonnet" has role "worker", not lead/);
-    await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Brainstorm - Claude" }), /has role "brainstorm", not lead/);
+    await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: "Brainstorm" }), /has role "brainstorm", not lead/);
     await assert.rejects(callTool(t.ctx, "handoff_lead", { profile: 7 }), /profile must be a string/);
-    await assert.rejects(callTool(t.ctx, "handoff_lead", { action: "retire", profile: "Lead - Claude" }), /applies to a handoff, not a retire/);
+    await assert.rejects(callTool(t.ctx, "handoff_lead", { action: "retire", profile: "Lead" }), /applies to a handoff, not a retire/);
     assert.equal(t.calls.createAgent.length, 0);
     assert.equal(t.agents.get("rn-lead").labels.role, "lead");
     // Server re-check on a direct call, and the auto triggers never take a profile.
     await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "buddy", callerId: "rn-buddy", profile: "Implement - Sonnet", ...t.deps }, t.dir), (e) => e.status === 400 && /not lead/.test(e.message));
-    await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "auto-250", profile: "Lead - Gemini", usedTokens: 260_000, ...t.deps }, t.dir), (e) => e.status === 400 && /only applies to a self, buddy or overlord/.test(e.message));
+    await assert.rejects(performLeadHandoffHttp({ agentId: "rn-lead", trigger: "auto-250", profile: "Lead", usedTokens: 260_000, ...t.deps }, t.dir), (e) => e.status === 400 && /only applies to a self, buddy or overlord/.test(e.message));
     assert.equal(t.calls.createAgent.length, 0);
     // CLI: a bare --profile and --profile on retire are usage errors.
     await assert.rejects(commandAgentVerb("lead", { _: ["handoff"], profile: true }, () => t.ctx, () => {}), /--profile needs a lead profile name/);
-    await assert.rejects(commandAgentVerb("lead", { _: ["retire"], profile: "Lead - Claude" }, () => t.ctx, () => {}), /does not take --profile/);
+    await assert.rejects(commandAgentVerb("lead", { _: ["retire"], profile: "Lead" }, () => t.ctx, () => {}), /does not take --profile/);
   } finally { t.cleanup(); }
 });
 
 test("idea-359: a repeat inside the fresh-successor window dedupes on the same profile, but a different profile hands off again", async () => {
   const t = setup({ callerRole: "brainstorm", callerId: "rn-buddy" });
   try {
-    const first = await callTool(t.ctx, "handoff_lead", {});
+    const first = await callTool(t.ctx, "handoff_lead", { profile: "Lead - Sonnet" });
     const same = await callTool(t.ctx, "handoff_lead", { profile: "Lead - Sonnet" });
     assert.equal(same.id, first.id);
     assert.equal(same.deduped, true);
@@ -788,7 +788,7 @@ test("idea-360 review: settleDeduped evicts a slot entry from another old lead o
     const first = await callTool(t.ctx, "handoff_lead", { lane: "other" });
     // The successor is retired some other way (not through --force), and a new ord1 lead appears in the lane.
     t.agents.get(first.id).labels.role = "former-lead";
-    t.agents.set("rn-rep", { id: "rn-rep", title: "rn-rep", provider: "claude", model: "claude-opus-5-5", cwd: t.dir, status: "idle", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "site", lane: "other", role: "lead", ord: "1", profile: "Lead - Claude" } });
+    t.agents.set("rn-rep", { id: "rn-rep", title: "rn-rep", provider: "claude", model: "claude-opus-5-5", cwd: t.dir, status: "idle", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "site", lane: "other", role: "lead", ord: "1", profile: "Lead" } });
     const r = await performLeadHandoffHttp({ agentId: "rn-rep", trigger: "overlord", callerId: "rn-hub-lead", retireImmediately: true, ...t.deps }, t.dir);
     assert.notEqual(r.deduped, true);
     assert.equal(r.oldLeadId, "rn-rep");
