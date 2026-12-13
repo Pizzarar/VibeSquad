@@ -36,13 +36,32 @@ const TEST_MS = 120_000;
 const BEFORE_MS = E.LOCK_WAIT_MS + E.VITE_BUILD_MS + 90_000;
 const AFTER_MS = 30_000;
 
+const activeChildHandles = () =>
+  typeof process._getActiveHandles === "function"
+    ? new Set(process._getActiveHandles().filter((h) => h && Number.isInteger(h.pid) && typeof h.kill === "function"))
+    : new Set();
+
 let unavailable = null, server = null, browser = null, ctx = null, page = null, baseUrl = "", forceClose = false;
+let preLaunchKids = null;
+const spawnedKids = new Set();
+const captureNewKids = () => {
+  if (!preLaunchKids) return [];
+  for (const h of activeChildHandles()) {
+    if (!preLaunchKids.has(h)) spawnedKids.add(h);
+  }
+  return [...spawnedKids];
+};
 let cleanupPromise = null;
 const teardown = (force = false) => {
-  cleanupPromise ??= Promise.all([
-    E.closeServer(server, CLOSE_MS),
-    E.closeBrowser(browser, { timeoutMs: CLOSE_MS, force }),
-  ]);
+  cleanupPromise ??= (async () => {
+    if (!force && ctx) {
+      await E.withStepTimeout("context.close", () => ctx.close(), CLOSE_MS).catch(() => {});
+    }
+    await Promise.all([
+      E.closeServer(server, CLOSE_MS),
+      E.closeBrowser(browser, { timeoutMs: CLOSE_MS, force, extraProcs: captureNewKids() }),
+    ]);
+  })();
   return cleanupPromise;
 };
 
@@ -56,14 +75,16 @@ before(async (t) => {
   try {
     await step("ensureDist", () => E.ensureDist(), E.LOCK_WAIT_MS + E.VITE_BUILD_MS + 5_000);
     ({ server, baseUrl } = await step("serveDist", () => E.serveDist()));
+    preLaunchKids = activeChildHandles();
     const launchPromise = Promise.resolve().then(() =>
       pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: LAUNCH_MS }),
     );
     launchPromise.then(
-      (b) => { if (forceClose || signal?.aborted) void E.closeBrowser(b, { timeoutMs: CLOSE_MS, force: true }); },
+      (b) => { if (forceClose || signal?.aborted) void E.closeBrowser(b, { timeoutMs: CLOSE_MS, force: true, extraProcs: captureNewKids() }); },
       () => {},
     );
     browser = await step("chromium.launch", () => launchPromise, LAUNCH_MS + 2_000);
+    captureNewKids();
     ctx = await step("browser.newContext", () => browser.newContext({ viewport: { width: 3200, height: 1800 } }));
     ctx.setDefaultTimeout?.(STEP_MS);
     ctx.setDefaultNavigationTimeout?.(STEP_MS);

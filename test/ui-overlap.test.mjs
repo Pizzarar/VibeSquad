@@ -67,7 +67,7 @@ test("settings header is clean, allow-list free", opts, async () => {
 });
 
 // Cheap and always meaningful when enabled: the allow-list may not mention these surfaces at all.
-test("allow-list has no entries for the composer chip, chip row or settings header", { skip }, () => {
+test("allow-list has no entries for the composer chip, chip row or settings header", { skip, timeout: DEFAULT_STEP_TIMEOUT_MS }, () => {
   const allow = JSON.parse(fs.readFileSync(new URL("../scripts/ui-overlap/allowlist.json", import.meta.url), "utf8")).allow;
   const forbidden = /drawer-config|config-summary|composer|subagent|settings|modal-head/i;
   const bad = allow.filter((a) => forbidden.test(`${a.selector ?? ""} ${a.other ?? ""} ${a.text ?? ""} ${a.surface ?? ""}`));
@@ -90,7 +90,7 @@ const pw = resolvePlaywright({ npx: false }), exe = findBrowser();
 // hard failure under UI_OVERLAP_REQUIRE_BROWSER=1.
 const browserSkip = browserSkipReason({ pw, exe });
 if (browserSkip) console.warn(`[ui-overlap] SKIPPED all browser-gated tests: ${browserSkip}`);
-test("ui-overlap browser harness is available (a skip here means the geometry/click guards did NOT run)", { skip: browserSkip && process.env.UI_OVERLAP_REQUIRE_BROWSER !== "1" ? browserSkip : false }, () => {
+test("ui-overlap browser harness is available (a skip here means the geometry/click guards did NOT run)", { skip: browserSkip && process.env.UI_OVERLAP_REQUIRE_BROWSER !== "1" ? browserSkip : false, timeout: DEFAULT_STEP_TIMEOUT_MS }, () => {
   assert.ok(pw && exe, browserSkip || "browser harness missing");
 });
 // idea-309: every always-on browser test is bounded (node:test has no default timeout, so a wedged launch/page wait held the suite slot 30+ min).
@@ -117,38 +117,59 @@ test("compact guard: geometry checks fire on massive scrolls / overbearing menus
         url: null,
         defaultTimeout: STEP_MS,
       });
-      const kinds = async (label, body) => {
-        await step(`${label}: setContent`, () => page.setContent(fixtureHtml(body)));
-        const res = await step(`${label}: page-audit`, () =>
-          page.evaluate(`(${AUDIT_SRC})(${JSON.stringify({ tolerance: 2, rootSelectors: null })})`),
-        );
-        return res.hits.filter((h) => h.kind.startsWith("compact-"));
-      };
-      const scroll = await kinds("big-list", BIG_LIST);
-      assert.deepEqual(scroll.map((h) => h.kind), ["compact-scroll"], "2000px list in a 300px panel (6.7x, > viewport) is a massive scroll");
-      assert.equal(scroll[0].split, "ours");
-      assert.deepEqual(await kinds("small-list", SMALL_LIST), [], "500px in a 300px panel (1.7x, under one viewport) is compact");
-      const menu = await kinds("big-menu", BIG_MENU);
-      assert.deepEqual(menu.map((h) => h.kind), ["compact-menu"], "a 90vw x 80vh menu covers 72% of the viewport");
-      assert.deepEqual(await kinds("small-menu", SMALL_MENU), [], "a 200x240 menu is compact");
-      await step("compact-guard: context.close", () => context.close());
+      try {
+        const kinds = async (label, body) => {
+          await step(`${label}: setContent`, () => page.setContent(fixtureHtml(body)));
+          const res = await step(`${label}: page-audit`, () =>
+            page.evaluate(`(${AUDIT_SRC})(${JSON.stringify({ tolerance: 2, rootSelectors: null })})`),
+          );
+          return res.hits.filter((h) => h.kind.startsWith("compact-"));
+        };
+        const scroll = await kinds("big-list", BIG_LIST);
+        assert.deepEqual(scroll.map((h) => h.kind), ["compact-scroll"], "2000px list in a 300px panel (6.7x, > viewport) is a massive scroll");
+        assert.equal(scroll[0].split, "ours");
+        assert.deepEqual(await kinds("small-list", SMALL_LIST), [], "500px in a 300px panel (1.7x, under one viewport) is compact");
+        const menu = await kinds("big-menu", BIG_MENU);
+        assert.deepEqual(menu.map((h) => h.kind), ["compact-menu"], "a 90vw x 80vh menu covers 72% of the viewport");
+        assert.deepEqual(await kinds("small-menu", SMALL_MENU), [], "a 200x240 menu is compact");
+      } finally {
+        await withStepTimeout("context.close", () => context.close(), CLOSE_MS).catch(() => {});
+      }
     },
   );
 });
 
 // Click audit 1109 (docs/PLAN_CLICK_AUDIT_1109.md, block A3): one test per FAIL row from A1 (17 rows).
 // Clicks the control in takeover / hub / compact and asserts the view is unchanged and the menu/popover is open and unclipped.
+const activeChildHandles = () =>
+  typeof process._getActiveHandles === "function"
+    ? new Set(process._getActiveHandles().filter((h) => h && Number.isInteger(h.pid) && typeof h.kill === "function"))
+    : new Set();
 const clickSkip = browserSkip;
 let clickEnvPromise = null;
 let clickCleanupPromise = null;
 let clickForceClose = false;
-const clickPartial = {}; // server/browser as soon as they exist, so teardown can close them even when getClickEnv rejects or hangs
+let clickPreLaunchKids = null;
+const clickSpawnedKids = new Set();
+const captureClickKids = () => {
+  if (!clickPreLaunchKids) return [];
+  for (const h of activeChildHandles()) {
+    if (!clickPreLaunchKids.has(h)) clickSpawnedKids.add(h);
+  }
+  return [...clickSpawnedKids];
+};
+const clickPartial = {}; // server/browser/context as soon as they exist, so teardown can close them even when getClickEnv rejects or hangs
 const closeClickEnv = (force = false) => {
   if (!clickEnvPromise && !clickPartial.server && !clickPartial.browser) return Promise.resolve();
-  clickCleanupPromise ??= Promise.all([
-    closeServer(clickPartial.server, CLOSE_MS),
-    closeBrowser(clickPartial.browser, { timeoutMs: CLOSE_MS, force }),
-  ]);
+  clickCleanupPromise ??= (async () => {
+    if (!force && clickPartial.context) {
+      await withStepTimeout("context.close", () => clickPartial.context.close(), CLOSE_MS).catch(() => {});
+    }
+    await Promise.all([
+      closeServer(clickPartial.server, CLOSE_MS),
+      closeBrowser(clickPartial.browser, { timeoutMs: CLOSE_MS, force, extraProcs: captureClickKids() }),
+    ]);
+  })();
   return clickCleanupPromise;
 };
 async function getClickEnv(signal) {
@@ -159,16 +180,19 @@ async function getClickEnv(signal) {
         await step("ensureDist", () => ensureDist(), LOCK_WAIT_MS + VITE_BUILD_MS + 5_000);
         const { server, baseUrl } = await step("serveDist", () => serveDist());
         clickPartial.server = server;
+        clickPreLaunchKids = activeChildHandles();
         const launchPromise = Promise.resolve().then(() =>
           pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: LAUNCH_MS }),
         );
         launchPromise.then(
-          (b) => { if (clickForceClose || signal?.aborted) void closeBrowser(b, { timeoutMs: CLOSE_MS, force: true }); },
+          (b) => { if (clickForceClose || signal?.aborted) void closeBrowser(b, { timeoutMs: CLOSE_MS, force: true, extraProcs: captureClickKids() }); },
           () => {},
         );
         const browser = await step("chromium.launch", () => launchPromise, LAUNCH_MS + 2_000);
         clickPartial.browser = browser;
+        captureClickKids();
         const context = await step("browser.newContext", () => browser.newContext({ viewport: { width: 1920, height: 1080 } }));
+        clickPartial.context = context;
         context.setDefaultTimeout?.(STEP_MS);
         context.setDefaultNavigationTimeout?.(STEP_MS);
         await step("context.addInitScript", () =>
