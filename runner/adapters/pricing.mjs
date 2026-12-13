@@ -1,6 +1,6 @@
 // Per-model price table (USD per 1M tokens) so ACP adapters can put a costUsd on turn_done like the claude adapter does.
 // Dated 2026-11-07, LIST-PRICE ESTIMATES (not read from any provider API): verify against the provider's pricing page
-// when a number matters. Keys match by longest prefix after stripping a "provider/" (or "provider/vendor/") prefix and a bracketed or dash effort suffix.
+// when a number matters. Keys match by longest prefix after stripping an effort suffix and any provider/vendor prefix.
 // Entries may be a flat { input, output, cachedRead } or a list of { from?: ISO date, input, output, cachedRead } tiers.
 // Unknown model -> no price -> callers omit costUsd (never write 0).
 import { localRouteOf } from '../../server/provider-registry.mjs';
@@ -66,8 +66,10 @@ export function validateModelPrices(prices = MODEL_PRICES) {
 validateModelPrices(MODEL_PRICES);
 
 export function normalizeModelId(model) {
-  // B6: the whole vendor path goes ("openrouter/qwen/qwen3-coder-plus" -> "qwen3-coder-plus"); no price key has a "/".
-  return String(model ?? '').toLowerCase().replace(/^.*\//, '').replace(/(?:-(?:minimal|low|medium|high|max|xhigh)|\[(?:minimal|low|medium|high|max|xhigh)\])$/, '');
+  // Strip effort first so "openai/gpt-6.2-sol/medium" keeps the model when the vendor path is removed.
+  return String(model ?? '').toLowerCase()
+    .replace(/(?:[-/](?:minimal|low|medium|high|max|xhigh|thinking)|\[(?:minimal|low|medium|high|max|xhigh|thinking)\])$/, '')
+    .replace(/^.*\//, '');
 }
 
 export function pickTier(entry, atMs) {
