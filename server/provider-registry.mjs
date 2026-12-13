@@ -513,6 +513,11 @@ export function isKnownProvider(id) {
   return Boolean(p && (PROVIDERS[p] || customProviders().has(p)));
 }
 
+/** Explicit providers.disabled switches include individual route pools and registered custom providers. */
+export function providerSwitchIds() {
+  return [...new Set([...PROVIDER_IDS, ...Object.keys(ROUTE_POOLS), ...customProviders().keys()])];
+}
+
 /** A family name or alias -> the family id ("opencode" -> "deepseek", "google" -> "gemini"); a custom-only family's own id; "" when unknown. */
 export function canonicalFamily(name) {
   const hit = builtinFamily(name);

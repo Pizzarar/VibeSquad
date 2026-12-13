@@ -1,13 +1,13 @@
-// B2 fix round 1: test isolation of providers.disabled (M1), model-family match (L1), the owner-only API (L3).
+// B2 fix round 1: test isolation of providers.disabled (M1), model-family match (L1), the provider switch API (L3).
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
 import test, { after } from "node:test";
 
-const BASE = join(homedir(), ".cache", "vs-test-tmp", "mod-b2-r1");
+const BASE = tmpdir();
 mkdirSync(BASE, { recursive: true });
 const HOME = mkdtempSync(join(BASE, "t-"));
 const ROOT = mkdtempSync(join(BASE, "root-"));
@@ -15,13 +15,42 @@ after(() => { rmSync(HOME, { recursive: true, force: true }); rmSync(ROOT, { rec
 const PROFILES = join(HOME, "profiles.json");
 process.env.VIBESQUAD_HOME = HOME;
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+process.env.VIBESQUAD_TEAMS_FILE = join(ROOT, "teams.json");
 delete process.env.VIBESQUAD_PROFILES_PATH;
 for (const k of ["VS_AGENT_ID", "VS_AGENT_TOKEN", "PASEO_AGENT_ID"]) delete process.env[k];
-writeFileSync(join(ROOT, "teams.json"), JSON.stringify({ teams: [{ id: "sq", name: "Squad", paths: [], lanes: [{ id: "sq", hub: true }] }] }));
+writeFileSync(join(ROOT, "teams.json"), JSON.stringify({ teams: [{ id: "sq", name: "Squad", paths: [], lanes: [{ id: "sq", hub: true }, { id: "feature" }] }] }));
 
 const { isProviderOverQuota, isProfileDisabled, pickRoleProfile, readDisabledList, resetDisabledCache, resolveProfileWithFailover } = await import("../server/provider-failover.mjs");
-const { AGENT_ID_HEADER, AGENT_TOKEN_HEADER, getLocalToken } = await import("../server/auth.mjs");
+const { AGENT_ID_HEADER, AGENT_TOKEN_HEADER, createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+
+async function listen(api) {
+  const srv = http.createServer((req, res) => api(req, res, () => { res.statusCode = 404; res.end("no"); }));
+  const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
+  after(() => new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); }));
+  return port;
+}
+const agents = {
+  worker: { role: "worker", lane: "sq" },
+  buddy: { role: "brainstorm", lane: "sq" },
+  lead: { role: "lead", lane: "feature" },
+  hub: { role: "lead", lane: "sq" },
+};
+const port = await listen(createVibesquadMiddleware(ROOT, {
+  verifyAgent: async ({ id, token }) => token === "t0k" && agents[id] ? { id, team: "sq", ...agents[id] } : null,
+}));
+const tester = await redeemPairCode({ rawCode: createPairCode(undefined, null, { role: "bug-tester", allowedTeams: ["sq"] }) });
+assert.equal(tester.state, "paired");
+async function as(who, method, body, token = "t0k") {
+  const headers = who === "owner" ? { "x-vibesquad-token": getLocalToken() }
+    : who === "tester" ? { authorization: `Bearer ${tester.token}` }
+    : agents[who] ? { [AGENT_ID_HEADER]: who, [AGENT_TOKEN_HEADER]: token } : {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const r = await fetch(`http://127.0.0.1:${port}/__vibesquad/providers/disabled`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, text, json };
+}
 
 test("M1: an implicit profiles.json with providers.disabled is never read under a test; an explicit path is", () => {
   writeFileSync(PROFILES, JSON.stringify({ profiles: [], providers: { disabled: ["claude"] } }));
@@ -45,33 +74,21 @@ test("L1: a profile on antigravity-cli with a Claude model is disabled when clau
   assert.equal(fo.profile.name, "Lead - Gemini");
 });
 
-async function listen(api) {
-  const srv = http.createServer((req, res) => api(req, res, () => { res.statusCode = 404; res.end("no"); }));
-  const port = await new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
-  after(() => new Promise((r) => { srv.closeAllConnections?.(); srv.close(() => r()); }));
-  return port;
-}
-const port = await listen(createVibesquadMiddleware(ROOT));
-const agentPort = await listen(createVibesquadMiddleware(ROOT, { verifyAgent: async ({ id }) => ({ id, team: "sq", lane: "sq", role: "lead", overlord: true }) }));
-async function as(who, method, body) {
-  const headers = who === "owner" ? { "x-vibesquad-token": getLocalToken() } : who === "agent" ? { [AGENT_ID_HEADER]: "probe-lead", [AGENT_TOKEN_HEADER]: "t0k" } : {};
-  if (body !== undefined) headers["content-type"] = "application/json";
-  const r = await fetch(`http://127.0.0.1:${who === "agent" ? agentPort : port}/__vibesquad/providers/disabled`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
-  const text = await r.text();
-  let json = null; try { json = JSON.parse(text); } catch {}
-  return { status: r.status, text, json };
-}
-
-test("L3: /__vibesquad/providers/disabled: agent 403, non-array 400, all providers 400, owner write keeps other keys", async () => {
+test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all providers 400, owner write keeps other keys", async () => {
   mkdirSync(HOME, { recursive: true });
   writeFileSync(PROFILES, JSON.stringify({ profiles: [{ name: "X", provider: "claude" }], providers: { other: 1 }, keep: "me" }));
   const before = readFileSync(PROFILES, "utf8");
-  assert.equal((await as("agent", "POST", { disabled: ["claude"] })).status, 403);
-  assert.equal((await as("read-only", "POST", { disabled: ["claude"] })).status, 403);
+  for (const method of ["POST", "PUT"]) {
+    assert.equal((await as("hub", method, { disabled: [] }, "invalid")).status, 403);
+    for (const who of ["worker", "buddy", "lead", "tester", "read-only"]) {
+      assert.equal((await as(who, method, { disabled: [], role: "lead", lane: "sq" })).status, 403, who);
+    }
+  }
   assert.equal(readFileSync(PROFILES, "utf8"), before, "untouched by refused writes");
   const bad = await as("owner", "POST", { disabled: "claude" });
   assert.equal(bad.status, 400, bad.text);
   const { PROVIDER_IDS } = await import("../server/provider-registry.mjs");
+  assert.equal((await as("hub", "PUT", { disabled: PROVIDER_IDS })).status, 400);
   const all = await as("owner", "POST", { disabled: [...PROVIDER_IDS] });
   assert.equal(all.status, 400, all.text);
   assert.match(all.json.error, /every provider/);
@@ -84,4 +101,35 @@ test("L3: /__vibesquad/providers/disabled: agent 403, non-array 400, all provide
   assert.equal(doc.keep, "me");
   assert.equal(doc.profiles.length, 1);
   assert.deepEqual((await as("read-only", "GET")).json.disabled, ["claude"]);
+  assert.equal((await as("tester", "GET")).status, 403);
+  assert.equal((await as("worker", "GET")).status, 200);
+  const hub = await as("hub", "PUT", { disabled: [], providers: { custom: [{ id: "ignored" }] }, who: "owner" });
+  assert.equal(hub.status, 200, hub.text);
+  assert.deepEqual(JSON.parse(readFileSync(PROFILES, "utf8")).providers, { other: 1 });
+  assert.equal((await as("owner", "PUT", { disabled: [] })).status, 200);
+  const log = readFileSync(join(HOME, "logs", "sq--sq.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(log.map(e => [e.agent, e.text]), [
+    ["owner", 'providers.disabled {"who":"owner","before":[],"after":["claude"]}'],
+    ["hub", 'providers.disabled {"who":"hub","before":["claude"],"after":[]}'],
+  ]);
+});
+
+test("vs provider validates registry IDs and applies only the requested switch as the verified caller", async () => {
+  const { commandProvider } = await import("../cli/vs.mjs");
+  const { PROVIDER_IDS, AGY_CLAUDE_FAMILY } = await import("../server/provider-registry.mjs");
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [] }));
+  resetDisabledCache();
+  const run = async (agentId, ...args) => {
+    let output = "";
+    const ctx = { env: { VIBESQUAD_PORT: port }, identity: { agentId, token: "t0k" } };
+    await commandProvider({ _: args }, ctx, s => { output += s; });
+    return output;
+  };
+  await assert.rejects(run("worker", "disable", PROVIDER_IDS[0]), /403/);
+  await assert.rejects(run("hub", "disable", "missing-provider"), /unknown provider/);
+  await Promise.all([PROVIDER_IDS[0], AGY_CLAUDE_FAMILY].map(id => run("hub", "disable", id)));
+  assert.deepEqual(new Set((await as("read-only", "GET")).json.disabled), new Set([PROVIDER_IDS[0], AGY_CLAUDE_FAMILY]));
+  assert.equal(await run("worker", "list", AGY_CLAUDE_FAMILY), `${AGY_CLAUDE_FAMILY}: disabled\n`);
+  await run("hub", "enable", AGY_CLAUDE_FAMILY);
+  assert.deepEqual((await as("read-only", "GET")).json.disabled, [PROVIDER_IDS[0]]);
 });

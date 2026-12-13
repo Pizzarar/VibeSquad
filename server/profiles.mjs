@@ -582,7 +582,7 @@ export function readDisabledProviders(profilesPath) {
   return readDisabledList({ profilesPath: getProfilesPath(profilesPath) });
 }
 
-/** Set (or clear, with []) `providers.disabled`, keeping every other key of the file. Owner-only (the settings route). */
+/** Set (or clear, with []) `providers.disabled`, keeping every other key of the file. The settings route authorizes the owner or Overlord. */
 export function writeDisabledProviders(list, profilesPath) {
   const targetPath = getProfilesPath(profilesPath);
   const clean = [...new Set((Array.isArray(list) ? list : []).map((x) => String(x ?? "").trim().toLowerCase()).filter((x) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(x)))];

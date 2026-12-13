@@ -44,6 +44,7 @@ import {
   effectiveAgentRole as resolveEffectiveAgentRole,
   findBugLane,
   findLaneInRegistry,
+  hubLeadSeat,
   findTeamInRegistry,
   isHubLane,
   isHiddenLane,
@@ -59,10 +60,10 @@ import {
   whoCandidate,
 } from "../server/identity.mjs";
 import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } from "../server/restart-coord.mjs";
-import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles } from "../server/profiles.mjs";
+import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, readDisabledProviders } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
-import { registryRow, modelRows, automaticRung } from "../server/provider-registry.mjs";
+import { registryRow, modelRows, automaticRung, providerSwitchIds } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
@@ -600,6 +601,7 @@ Usage:
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
+  vs provider list [<id>] | vs provider disable <id> | vs provider enable <id>   permanent provider and route pool switches (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
@@ -3089,12 +3091,11 @@ export async function assertRestartCaller(identity, teams = TEAM_DEFS, env = pro
     if (!rec || String(rec.id ?? "") !== id) throw new Error(`vs restart: 403: the runner does not know ${id}; refusing.`);
     who = { role: String(rec.role ?? "").trim().toLowerCase(), team: { id: rec.team ?? "" }, lane: rec.lane ?? "" };
   }
-  const team = teams.find((t) => String(t.id).toLowerCase() === String(who.team?.id ?? "").toLowerCase());
-  const lane = team ? findLaneInRegistry(who.lane, teams, team.id)?.lane : null;
-  if (who.role !== "lead" || !team || !lane || !isHubLane(team, lane)) {
+  const seat = hubLeadSeat({ role: who.role, team: who.team?.id, lane: who.lane }, teams);
+  if (!seat) {
     throw new Error(`vs restart: ${id} is a ${who.role || "worker"}; restarting the runtime cuts every agent's turn, so only the owner or the Overlord (hub lead) may. Ask your lead.`);
   }
-  return { owner: false, id, team: team.id, lane: lane.id };
+  return { owner: false, id, team: seat.team.id, lane: seat.lane.id };
 }
 
 /**
@@ -3384,6 +3385,20 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
 log: ${logFile}
 result: ${vsHome}/restart-<ts>.json (also check: vs restart --dry-run)
 `);
+  return 0;
+}
+
+export async function commandProvider(flags, ctx = createContext(), out = (s) => process.stdout.write(s)) {
+  const [action = "list", rawId] = flags._;
+  const id = String(rawId ?? "").trim().toLowerCase();
+  if (!["list", "disable", "enable"].includes(action) || flags._.length > 2 || (action !== "list" && !id)) {
+    throw new Error("usage: vs provider list [<id>] | disable <id> | enable <id>");
+  }
+  const ids = providerSwitchIds();
+  if (id && !ids.includes(id)) throw new Error(`unknown provider or route pool "${id}". See vs provider list`);
+  const disabled = action === "list" ? readDisabledProviders()
+    : (await postToVsServer(ctx, "/__vibesquad/providers/disabled", { action, id })).disabled;
+  for (const key of id ? [id] : ids) out(`${key}: ${disabled.includes(key) ? "disabled" : "enabled"}\n`);
   return 0;
 }
 
@@ -4086,6 +4101,7 @@ export function main(argv) {
     if (command === "pin") return commandPin(flags);
     if (command === "spec") return commandSpec(flags);
     if (command === "task") return commandTask(flags);
+    if (command === "provider") return commandProvider(flags);
     if (command === "cap") return commandCap(flags);
     if (command === "restart") return ["request", "status", "abort", "extend"].includes(String(flags._[0] ?? "")) ? commandRestartRequest(flags) : commandRestart(flags);
     if (command === "worktree") return commandWorktree(flags);
