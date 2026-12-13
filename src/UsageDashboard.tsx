@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerSpendText, providerBoxes, boxCreditLines, boxSubCapLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
@@ -145,18 +145,19 @@ function TriageCrt({ now, review, running, status, error, onInterval, onRun }: T
   );
 }
 
-function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; status: string; why: string; subs: BoxSub[]; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
+function ProviderDetail({ onKeyDown, r, status, statusScope, why, subs, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; status: string; statusScope?: string; why: string; subs: BoxSub[]; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {
   const models = providerModels(profiles, r, allIds);
-  const spark = spendSparkline(r.spendByDay);
+  const spend = spendSparkline(r.spendByDay);
+  const spark = r.tokens7d && !spend?.peakCaption ? null : spend;
   const limits = sortProviderLimits(r.limits);
   const rt = r.readyTime;
   const creditLines = boxCreditLines(subs);
-  const capLines = boxSubCapLines(subs);
+  const accountLines = [...boxSubCapLines(subs), ...boxPlanStatusLines(subs)];
   return (
     <section className="usage-prov-detail" id="usage-provider-detail" data-testid="usage-provider-detail" data-provider={r.id} aria-label={`${r.label} detail`} onKeyDown={onKeyDown}>
       <div className="usage-prov-detail-head">
         <h3 tabIndex={-1}>{r.label || providerLabel(r.id)}</h3>
-        <span className={`usage-prov-status is-${status.replace(" ", "-")}`}>{status}</span>
+        <span className={`usage-prov-status is-${status.replace(" ", "-")}`}>{statusScope ? `${statusScope} ${status}` : status}</span>
         {why && <span className="small muted" data-testid="usage-provider-why">{why}</span>}
         <button type="button" className="usage-prov-close" onClick={onClose} aria-label="Close provider detail">Close</button>
       </div>
@@ -183,7 +184,7 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
         <dl className="usage-prov-facts" data-testid="usage-provider-facts">
           <dt>Roles (7d)</dt><dd data-testid="usage-provider-roles7d">{providerRoles7dText(roleProvider7d, r.id)}{r.agents.live > 0 ? ` · ${r.agents.live} live` : ""}</dd>
           <dt>Models</dt><dd data-testid="usage-provider-models">{models.length ? models.map((m) => `${m.model} (${m.runs})`).join(" · ") : "—"}</dd>
-          <dt>Spend</dt><dd>{providerSpendText(r.spendTodayUsd)} today · {providerSpendText(r.spend7dUsd)} / 7d · {providerSpendText(r.spendUsd)} in range
+          <dt>Usage</dt><dd>{providerUsageText(r.spendTodayUsd, r.tokensToday)} today · {providerUsageText(r.spend7dUsd, r.tokens7d)} / 7d · {providerUsageText(r.spendUsd, r.tokens)} in range
             {spark && <SpendSparkline spark={spark} testId="usage-provider-spark" />}
             {spark && <span className="usage-prov-spark-cap small muted" data-testid="usage-provider-spark-caption">{spark.caption}</span>}
           </dd>
@@ -193,7 +194,7 @@ function ProviderDetail({ onKeyDown, r, status, why, subs, now, profiles, rolePr
           <dt>Failovers ({r.failovers.windowDays}d)</dt><dd>{r.failovers.in} in · {r.failovers.out} out{r.failovers.allCapped ? ` · ${r.failovers.allCapped} all-capped` : ""}</dd>
           <dt>Ready time</dt><dd>{rt && rt.count ? `${dur(rt.medianFirstResponseExclQueueMs)} median · ${dur(rt.p90FirstResponseExclQueueMs)} p90 · queued ${dur(rt.medianQueuedMs)} (${rt.count} runs)` : "—"}</dd>
           <dt>Credits</dt><dd data-testid="usage-provider-credits">{creditLines.length ? creditLines.map((c) => `${c.label}: ${c.text}`).join(" · ") : "—"}</dd>
-          {capLines.length > 0 && <><dt>Sub-accounts</dt><dd data-testid="usage-provider-subcaps">{capLines.map((c) => <div key={c.key}>{c.text}</div>)}</dd></>}
+          {accountLines.length > 0 && <><dt>Sub-accounts</dt><dd data-testid="usage-provider-subcaps">{accountLines.map((c) => <div key={c.key}>{c.text}</div>)}</dd></>}
         </dl>
       </div>
     </section>
@@ -285,7 +286,7 @@ function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void
         <div className="usage-pbox-head">
           <button type="button" className="usage-pbox-name" data-testid="usage-provider-open" onClick={onOpen} title={why || `Open ${b.label} detail`}>{b.label}</button>
           {b.custom && <span className="small muted">custom</span>}
-          <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.status}</span>
+          <span className={`usage-prov-status is-${slug}`} data-testid="usage-provider-status">{b.statusScope ? `${b.statusScope} ${b.status}` : b.status}</span>
           {b.subNote && <span className={`small ${b.subNote.status === "capped" ? "usage-prov-subcap" : "usage-pbar-eta"}`} data-testid="usage-provider-subnote" data-status={b.subNote.status} title={b.subNote.title}>{b.subNote.text}</span>}
         </div>
         <div className="small muted" data-testid="usage-provider-agents">{b.row.agents.live > 0 ? `live: ${b.agentsText}` : "none live"}</div>
@@ -319,7 +320,7 @@ function ProviderOverviewRow({ b, onOpen }: { b: ProviderBox; onOpen: () => void
         {spark?.peakCaption ? <>
           <SpendSparkline spark={spark} testId="usage-overview-spark" />
           <span className="muted">{spark.peakCaption}</span>
-        </> : !b.row.spend7dUsd && <span className="muted">{spark?.caption ?? "no spend in 7d"}</span>}
+        </> : !b.row.spend7dUsd && !b.row.tokens7d && <span className="muted">{spark?.caption ?? "no spend in 7d"}</span>}
       </div>
     </article>
   );
@@ -634,7 +635,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
   const boxes = providerBoxes(providerRows, now, creditThreshold);
   const secLimits = (
     <div className="usage-limits" data-testid="usage-limits">
-      {activeSquad && boxes.length > 0 && <div className="usage-limits-caption small muted" data-testid="usage-limits-squad">spend: squad {squadLabel(activeSquad)} (limit bars are global)</div>}
+      {activeSquad && boxes.length > 0 && <div className="usage-limits-caption small muted" data-testid="usage-limits-squad">usage for squad {squadLabel(activeSquad)} (limit bars are global)</div>}
       {boxes.length === 0
         ? <div className="usage-empty muted small" data-testid="usage-providers-empty">no provider data yet</div>
         : boxes.map((b) => <ProviderOverviewRow key={b.id} b={b} onOpen={() => pickProvider(b.id, "providers")} />)}
@@ -658,11 +659,11 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                       <button type="button" className="usage-prov-pick" aria-pressed={r.id === provId} aria-controls="usage-provider-detail" onClick={(e) => { e.stopPropagation(); pickProvider(r.id === provId ? null : r.id); }}>{r.label || providerLabel(r.id)}</button>
                       {r.custom && <span className="small muted"> custom</span>}
                     </td>
-                    <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}{boxSubCapLines(b.subs).map((c) => <div key={c.key} className="usage-prov-why usage-prov-subcap small" data-testid="usage-provider-row-subcap">{c.text}</div>)}</td>
+                    <td><span className={`usage-prov-status is-${b.status.replace(" ", "-")}`}>{b.statusScope ? `${b.statusScope} ${b.status}` : b.status}</span>{b.why && <div className="usage-prov-why small muted">{b.why}</div>}{boxSubCapLines(b.subs).map((c) => <div key={c.key} className="usage-prov-why usage-prov-subcap small" data-testid="usage-provider-row-subcap">{c.text}</div>)}{boxPlanStatusLines(b.subs).map((line) => <div key={line.key} className="small" data-testid="usage-provider-row-plan-status">{line.text}</div>)}</td>
                     <td className="usage-prov-limit-cell">{providerLimitText(r, now)}</td>
                     <td className="num usage-prov-opt">{r.agents.live}</td>
-                    <td className="num">{providerSpendText(r.spendTodayUsd)}</td>
-                    <td className="num usage-prov-opt">{providerSpendText(r.spend7dUsd)}</td>
+                    <td className="num">{b.spendTodayText}</td>
+                    <td className="num usage-prov-opt">{b.spend7dText}</td>
                     <td className="num">{r.costPerUnit === null ? "—" : usdText(r.costPerUnit)}</td>
                     <td className="num usage-prov-opt">{pctText(r.firstTryPassRate)}</td>
                   </tr>
@@ -672,7 +673,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           </div>
         )}
       </section>
-      {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} status={selBox?.status ?? selProv.status} why={selBox?.why ?? ""} subs={selBox?.subs ?? []} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
+      {selProv ? <ProviderDetail onKeyDown={onProvEsc} r={selProv} status={selBox?.status ?? selProv.status} statusScope={selBox?.statusScope} why={selBox?.why ?? ""} subs={selBox?.subs ?? []} now={now} profiles={data.byProfile} roleProvider7d={data.routing?.roleProvider7d} allIds={providerRows.map((p) => p.id)} onClose={() => pickProvider(null)} /> : providerRows.length > 0 && <div className="usage-empty muted small" data-testid="usage-provider-hint">Pick a provider to see its limit windows, roles, models and routing.</div>}
     </>
   );
   const routing = data.routing;

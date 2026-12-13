@@ -51,6 +51,7 @@ const jsonRes = (status, body) => ({ status, ok: status >= 200 && status < 300, 
 function seedRuns(home) {
   const run = (id, model, cost, role = "worker") => writeLog(home, id, [
     { type: "created", ts: "2026-12-12T10:00:00Z", provider: "opencode", model, meta: { role, lane: "usage", team: "alpha", profile: "Implement" } },
+    { type: "usage", ts: "2026-12-12T10:04:00Z", inputTokens: 10, outputTokens: 2 },
     { type: "turn_done", ts: "2026-12-12T10:05:00Z", costUsd: cost },
   ]);
   run("a-ds", "deepseek/deepseek-chat", 1.5);
@@ -84,6 +85,10 @@ test("getUsage: deepseek/… lands under DeepSeek API, opencode-go/… under Ope
     assert.equal(go.billing, "plan");
     assert.equal(go.spendTodayUsd, 6, "opencode-go/claude-… is billed under Go (prefix, not model name)");
     assert.equal(go.spend7dUsd, 6);
+    assert.equal(go.tokensToday, 24);
+    assert.equal(go.tokens7d, 24);
+    assert.equal(row.tokensToday, 12);
+    assert.equal(row.tokens, 12);
     // lead 12-12: Go is a flat plan, so its API-equivalent $ stays off the parent row
     assert.equal(row.spendTodayUsd, 1.5);
     assert.equal(row.spend7dUsd, 1.5);
@@ -91,11 +96,11 @@ test("getUsage: deepseek/… lands under DeepSeek API, opencode-go/… under Ope
     assert.equal(go.spendByDay.at(-1).costUsd, 6);
     // the UI row: the Go sub-row says plan · API-equivalent (its ~$ is in the spend column only), the parent spend text has no Go $
     const box = providerBoxes([row], NOW).find((b) => b.id === "opencode");
-    assert.equal(box.spendTodayText, "$1.50");
+    assert.equal(box.spendTodayText, "$1.50 · 12 tokens");
     assert.equal(box.apiSpendOnly, true);
     const goSub = box.subs.find((s) => s.key === "account|opencode-go");
     assert.equal(goSub.account.planNote, "plan · API-equivalent");
-    assert.equal(goSub.account.spend7dText, "~$6.00");
+    assert.equal(goSub.account.spend7dText, "~$6.00 · 24 tokens");
     assert.equal(goSub.account.noLimitText, "no limit data yet · not polled yet");
     assert.equal(box.subs.find((s) => s.key === "account|deepseek").account.planNote, "");
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -424,5 +429,20 @@ test("Mod4: a high opencode-go limits row trips opencode-go only (opencode = Dee
     const over = (id) => isProviderOverQuota(id, up, undefined, { ignoreDiskCaps: true }).overQuota;
     assert.equal(over("opencode-go"), true);
     for (const id of ["opencode", "deepseek", "opencode-qwen", "opencode-llama"]) assert.equal(over(id), false, `${id} must stay clear`);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("getUsage rolls up tokens from unpriced Codex turns", () => {
+  const home = makeHome();
+  try {
+    writeLog(home, "codex-unpriced", [
+      { type: "created", ts: "2026-12-12T10:00:00Z", provider: "codex", model: "gpt-6.2-terra[medium]", meta: { role: "worker", lane: "usage", team: "alpha" } },
+      { type: "usage", ts: "2026-12-12T10:04:00Z", inputTokens: 22_000_000, outputTokens: 460_000 },
+      { type: "turn_done", ts: "2026-12-12T10:05:00Z" },
+    ]);
+    const codex = usage(home).providers.find((p) => p.id === "codex");
+    assert.deepEqual([codex.tokensToday, codex.tokens7d, codex.tokens], [22_460_000, 22_460_000, 22_460_000]);
+    assert.equal(codex.spendTodayUsd, 0);
+    assert.equal(providerBoxes([codex], NOW)[0].spendTodayText, "$0 · 22.5M tokens");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
