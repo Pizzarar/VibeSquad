@@ -55,7 +55,7 @@ import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuo
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
-import { normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
+import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -3814,7 +3814,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const modality = config.modality ?? reqLabels.modality;
         // Profile overrides and abbreviated caller IDs are only authoritative here.
         const finalRole = reviewSpawn && !isReviewRole(key) ? "review" : key;
-        if (!sharedPoolAllows(pool, stampTier, finalRole, resolved.model)) {
+        if (!sharedPoolAllows(pool, stampTier, finalRole, resolved.model, loadTierLadder())) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
         }
         if (!supportsRequestModality(resolved.row, modality)) {

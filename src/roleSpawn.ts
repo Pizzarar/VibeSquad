@@ -7,7 +7,7 @@
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
 import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { modelRows, HOSTED_POOLS, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { modelRows, HOSTED_POOLS, ROUTE_POOLS, sharedPoolAllows, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { rankSpill, roleRungs } from "../server/headroom-spill.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
@@ -180,22 +180,25 @@ export function landingPick(
     ? COORDINATOR_PROFILES.filter(profile => profile.role === roleKey
       && inheritedCoordinatorProfile(roleKey, opts.lane, profile.name) !== profile.name)
     : [];
+  const tierOf = (provider: string) => coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
   const modelOf = (provider: string) => {
-    const modelTier = coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
+    const modelTier = tierOf(provider);
     return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier])[0]?.model ?? "";
   };
-  if (ov && !capped.includes(ov.provider)) {
-    return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
-  }
-  // idea-1414: an explicit provider/model pin on a review-kind spawn never hops across provider families; when hard-capped it is refused.
-  if (ov && capped.includes(ov.provider) && isReviewRoleKey(role, opts.roleKey)) {
-    return {
-      provider: ov.provider,
-      model: ov.model ?? modelOf(ov.provider),
-      via: `refused (${providerName(ov.provider)} capped)`,
-      allCapped: false,
-      refused: true,
-    };
+  let overrideModel = "";
+  if (ov) {
+    const overrideTier = tierOf(ov.provider);
+    overrideModel = ov.model || modelOf(ov.provider) || ladder?.[ov.provider]?.[overrideTier]?.model || "";
+    if (!sharedPoolAllows(ov.provider, overrideTier, roleKey, overrideModel, ladder)) {
+      return { provider: ov.provider, model: overrideModel, via: "refused (no eligible model for this role and tier)", allCapped: false, refused: true };
+    }
+    if (!capped.includes(ov.provider)) {
+      return { provider: ov.provider, model: overrideModel, via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
+    }
+    // Capped review pins stay in their original provider family.
+    if (isReviewRoleKey(role, opts.roleKey)) {
+      return { provider: ov.provider, model: overrideModel, via: `refused (${providerName(ov.provider)} capped)`, allCapped: false, refused: true };
+    }
   }
   const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey).filter(p => !disabled.has(p));
   if (!providers.length && !ov && disabled.size) {
@@ -243,7 +246,7 @@ export function landingPick(
   const direct = ROUTE_POOLS[first]?.direct;
   const stay = ov?.provider ?? (direct && providers.includes(direct) ? direct : first);
   const skipped = [...(ov ? [`${providerName(ov.provider)} capped`] : []), ...walk.filter((p) => p !== ov?.provider && capped.includes(p)).map((p) => `${providerName(p)} capped`)];
-  return { provider: stay, model: ov?.model ?? modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true };
+  return { provider: stay, model: ov ? overrideModel : modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true };
 }
 
 /** The caps a New Agent / Add Buddy badge walks: GET /__vibesquad/roles `capped`, `disabled`, `softCapped`, `quotaUnknown` (C fu1 L2). */

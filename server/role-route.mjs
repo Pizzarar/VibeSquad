@@ -10,7 +10,7 @@ import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinator
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, poolOfRun, automaticRung, routingRow, registryRow, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
+import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, poolOfRun, sharedPoolAllows, registryRow, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -22,7 +22,7 @@ import {
   stakesTier,
 } from "./stakes-ladder.mjs";
 
-export { routeProviderFamily };
+export { routeProviderFamily, sharedPoolAllows };
 
 /** R10 agy-claude pool (registry ROUTE_POOLS): runs on `runner`, sits just before its `direct` provider in worker walks. */
 const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
@@ -189,16 +189,6 @@ export const AGY_CLAUDE_EXCLUDED_ROLES = COORDINATOR_ROLES;
 
 /** idea-1414: review-kind roles whose explicit provider/model pin must never failover across provider families. */
 export const REVIEW_ROLES = Object.freeze(new Set(["review", "ux-review"]));
-
-// Explicit pins on shared rungs cannot substitute a different role's model
-// for a reviewer, coordinator or Tier A worker. Single-model routes retain
-// their existing explicit-only policies (including cross-line Review pins).
-export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_LADDER) {
-  if (tier !== "top" && !REVIEW_ROLES.has(role) && !COORDINATOR_ROLES.has(role)) return true;
-  const levels = DEFAULT_TIER_LADDER[pool] ?? ladder[pool];
-  if (!Object.values(levels ?? {}).some(r => r.alternatives)) return true;
-  return !!routingRow(pool, model) && automaticRung(pool, tier, role, model);
-}
 
 export function isReviewRole(nameOrKey, opts) {
   const k = lookupRole(nameOrKey, opts)?.key ?? roleKey(nameOrKey);

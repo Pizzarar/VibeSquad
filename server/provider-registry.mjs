@@ -719,6 +719,16 @@ export function automaticRung(pool, tier, role, model, requestedTier = tier, row
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
 }
 
+// Explicit pins on shared rungs cannot substitute a different role's model
+// for a reviewer, coordinator or Tier A worker. Single-model routes retain
+// their existing explicit-only policies (including cross-line Review pins).
+export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_LADDER) {
+  if (tier !== "top" && !["review", "ux-review", "lead", "brainstorm"].includes(role)) return true;
+  const levels = DEFAULT_TIER_LADDER[pool] ?? ladder[pool];
+  if (!Object.values(levels ?? {}).some(r => r.alternatives)) return true;
+  return !!routingRow(pool, model) && automaticRung(pool, tier, role, model);
+}
+
 const FAMILY_BY_NAME = (() => {
   const m = new Map();
   for (const [id, f] of Object.entries(MODEL_FAMILIES)) {

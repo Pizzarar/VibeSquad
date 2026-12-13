@@ -44,7 +44,7 @@ export function roleRungs(pool, tier, role, rung, {
     });
   }
   if (eligible.length > 1) {
-    for (const c of eligible) c.cost = spillCost(c.row ?? c, now, lookup);
+    for (const c of eligible) c.cost = spillCost(c.row ?? { id: c.model }, now, lookup);
     eligible.sort((a, b) => Number(a.unsupported) - Number(b.unsupported)
       || Number(a.late) - Number(b.late)
       || a.cost - b.cost
