@@ -14,12 +14,15 @@ export interface LaneUnit {
   agentId?: string;
 }
 
-export function laneArtifactDir(teamId: string, laneId: string, rootDir?: string): string;
+export function laneArtifactWorktree(teamId: string, laneId: string, rootDir: string, cwd: string): string | undefined;
+
+export function laneArtifactDir(teamId: string, laneId: string, rootDir?: string, baseDir?: string): string;
 
 export function readLaneSpec(
   teamId: string,
   laneId: string,
   rootDir?: string,
+  baseDir?: string,
 ): { laneId: string; path: string; fullPath: string; exists: boolean; content: string };
 
 export function writeLaneSpec(
@@ -27,12 +30,14 @@ export function writeLaneSpec(
   laneId: string,
   content: string,
   rootDir?: string,
+  baseDir?: string,
 ): { laneId: string; path: string; fullPath: string; bytes: number };
 
 export function readLaneTasks(
   teamId: string,
   laneId: string,
   rootDir?: string,
+  baseDir?: string,
 ): { laneId: string; path: string; fullPath: string; exists: boolean; units: LaneUnit[]; updatedAt: string; unreadable: boolean };
 
 export function upsertLaneTask(
@@ -40,6 +45,7 @@ export function upsertLaneTask(
   laneId: string,
   unitPatch: Partial<LaneUnit> & { id: string },
   rootDir?: string,
-): { unit: LaneUnit; units: LaneUnit[] };
+  baseDir?: string,
+): { unit: LaneUnit; units: LaneUnit[]; fullPath: string };
 
 export function renderLaneArtifactBlock(teamId: string, laneId: string, rootDir?: string): string;
