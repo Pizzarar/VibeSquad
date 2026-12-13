@@ -30,7 +30,9 @@ test("validator catches each rule", () => {
 test("trial rows: Go DeepSeek, Codex GPT-6, local Qwen; off rows: local Llama, direct DeepSeek API", () => {
   const by = (s) => modelRows().filter((r) => r.status === s).map((r) => r.id);
   const trial = by("trial");
-  for (const id of CODEX_LISTED_FALLBACK) assert.ok(id === "gpt-6.2-sol" || trial.includes(id), id);
+  const codexActive = ["gpt-6.2-sol", "gpt-6.3-astra"];
+  assert.deepEqual(CODEX_LISTED_FALLBACK.filter((id) => !trial.includes(id)), codexActive);
+  assert.ok(codexActive.every((id) => by("active").includes(id)));
   assert.ok(trial.includes("ollama/qwen3-coder:30b") && trial.includes("opencode-go/deepseek-v4-pro"));
   assert.ok(trial.filter((i) => i.startsWith("opencode-go/")).every((i) => /^opencode-go\/deepseek-/.test(i)));
   assert.ok(trial.every((id) => modelRowOf(id).bestRoles.length === 0), "trial rows never sit on the ladder");

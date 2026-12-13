@@ -133,11 +133,15 @@ test("golden rows and hop pins match the shipped profile definitions", () => {
   for (const g of GOLDEN) assert.deepEqual(LEGACY_HOP_PROFILES[g.name], row(g.provider, g.model, g.effort, g.modeId), g.name);
 });
 
-test("done check: Implement + tierA-invariant -> agy-claude opus-5-5-high (R10), direct claude opus-5-5/high when agy-claude is capped", () => {
-  const r = resolveRoute({ role: "Implement", stakes: "tierA-invariant" });
-  assert.deepEqual([r.provider, r.model, r.effort, r.modeId, r.tier, r.reason], [AGY, "claude-opus-5-5-high", "high", "accept-edits", "top", "stakes"]);
-  const d = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [AGY] });
-  assert.deepEqual([d.provider, d.model, d.effort, d.modeId, d.tier, d.reasons], [C, "claude-opus-5-5", "high", "auto", "top", ["failover", "stakes"]]);
+test("Tier A Implement selects Astra, then Claude on agy, then direct Claude", () => {
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const r = resolveRoute({ role: "Implement", stakes });
+    assert.deepEqual([r.provider, r.model, r.effort, r.modeId, r.tier, r.reason], ["codex", "gpt-6.3-astra", "high", "default", "top", "stakes"]);
+    const agy = resolveRoute({ role: "Implement", stakes, caps: ["codex"] });
+    assert.deepEqual([agy.provider, agy.model, agy.effort, agy.modeId, agy.tier], [AGY, "claude-opus-5-5-high", "high", "accept-edits", "top"]);
+    const d = resolveRoute({ role: "Implement", stakes, caps: ["codex", AGY] });
+    assert.deepEqual([d.provider, d.model, d.effort, d.modeId, d.tier, d.reasons], [C, "claude-opus-5-5", "high", "auto", "top", ["failover", "stakes"]]);
+  }
 });
 
 test("done check: Review + normal -> gemini-4-neon (antigravity first)", () => {

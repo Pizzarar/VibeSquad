@@ -49,7 +49,14 @@ test("explicit wins and is reported", () => {
 });
 
 test("unknown provider has no rung -> default", () => {
-  assert.equal(resolveStakesRoute("codex", { model: "m" }, "tierA-security", false).apply, false);
+  assert.equal(resolveStakesRoute("unknown-provider", { model: "m" }, "tierA-security", false).apply, false);
+});
+
+test("Codex legacy stakes ladder selects Astra at both Tier A stakes", () => {
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const { model, effort } = resolveStakesRoute("codex", { model: "gpt-6.2-sol" }, stakes, false, { ladder: DEFAULT_STAKES_LADDER });
+    assert.deepEqual([model, effort], ["gpt-6.3-astra", "high"]);
+  }
 });
 
 test("override file merges rungs; bad file falls back to defaults", () => {

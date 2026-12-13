@@ -123,10 +123,10 @@ test("1077-4: an owner cli cap on agy-claude is never overwritten or cleared: th
 // ---- 3. routing while the pool is capped ----
 
 test("1077-5: a capped agy-claude pool routes a ladder Claude spawn to native claude, same model; agy Gemini stays routable", () => {
-  const top = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [] });
-  assert.equal(top.provider, AGY_CLAUDE_FAMILY, "the 1057 agy rung still leads");
+  const top = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["codex"] });
+  assert.equal(top.provider, AGY_CLAUDE_FAMILY, "the agy-claude rung leads when Codex is capped");
   assert.equal(top.model, "claude-opus-5-5-high");
-  const capped = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [AGY_CLAUDE_FAMILY] });
+  const capped = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["codex", AGY_CLAUDE_FAMILY] });
   assert.equal(capped.provider, "claude");
   assert.equal(capped.model, "claude-opus-5-5");
   assert.equal(capped.effort, "high");
@@ -277,7 +277,7 @@ async function respawn(id, cappedProviders, timeline = DEAD_TL) {
 }
 
 test("1077-10: a quota-dead agy-claude worker with no real turn is re-spawned once on native claude (same model), with failover labels", async () => {
-  const created = await respawn("rn-qd1", [AGY_CLAUDE_FAMILY]);
+  const created = await respawn("rn-qd1", ["codex", AGY_CLAUDE_FAMILY]);
   assert.equal(created.length, 1);
   const n = created[0];
   assert.equal(spawnFamily(n.provider, n.model), "claude", n.provider);
@@ -292,7 +292,7 @@ test("1077-10: a quota-dead agy-claude worker with no real turn is re-spawned on
 });
 
 test("1077-11: with native claude capped too it takes the next uncapped rung of its chain (agy Gemini); a worker with a real turn is not respawned", async () => {
-  const created = await respawn("rn-qd2", [AGY_CLAUDE_FAMILY, "claude"]);
+  const created = await respawn("rn-qd2", ["codex", AGY_CLAUDE_FAMILY, "claude"]);
   assert.equal(created.length, 1);
   assert.equal(spawnFamily(created[0].provider, created[0].model), "antigravity-cli", created[0].provider);
   const busy = [
@@ -307,11 +307,11 @@ test("1077-11: with native claude capped too it takes the next uncapped rung of 
 
 test("1077-12: under the owner's No-DeepSeek cap (opencode capped) the respawn never lands on opencode: agy Gemini, else no respawn", async () => {
   const noDs = { opencode: { reason: "cli cap", updatedAt: new Date(NOW).toISOString() } };
-  const toGemini = await respawn("rn-qd4", { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs });
+  const toGemini = await respawn("rn-qd4", { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs });
   assert.equal(toGemini.length, 1);
   assert.equal(spawnFamily(toGemini[0].provider, toGemini[0].model), "antigravity-cli", toGemini[0].provider);
   // Every rung of the chain out (agy Gemini too): no replacement at all, never opencode; the lead decides.
-  const none = await respawn("rn-qd5", { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs });
+  const none = await respawn("rn-qd5", { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs });
   assert.deepEqual(none.map((a) => a.provider), []);
   assert.ok(teamLog().some((e) => e.type === "metric" && /result=skipped reason=no-alternate agent=rn-qd5 /.test(e.text)));
 });
@@ -358,7 +358,7 @@ test("1080-L2: reads don't count as work (respawned); any edit, shell or unknown
 
 test("1080-L2: a read-only agy-claude worker that hit the quota mid-turn is respawned once on native claude", async () => {
   const tl = [DEAD_TL[0], ...READ_CALLS, DEAD_TL[1]];
-  const created = await respawn("rn-1080b", [AGY_CLAUDE_FAMILY], tl);
+  const created = await respawn("rn-1080b", ["codex", AGY_CLAUDE_FAMILY], tl);
   assert.equal(created.length, 1);
   assert.equal(spawnFamily(created[0].provider, created[0].model), "claude", created[0].provider);
   assert.equal(created[0].prompt, DEAD_TL[0].item.text);

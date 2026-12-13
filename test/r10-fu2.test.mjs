@@ -86,15 +86,18 @@ test("fu2-2 (L3): role-spawn sonnet needs BOTH agy-claude and claude capped; leg
   assert.equal(legacyPick.reason, "capped:claude");
 });
 
-// 3. All capped: direct claude, not agy-claude.
-test("fu2-3: tierA with all families capped falls back to direct claude, not agy-claude", () => {
-  const r = resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: ["antigravity-cli", "claude", AGY_CLAUDE_FAMILY, "opencode", "deepseek"] });
-  assert.equal(r.walk[0], AGY_CLAUDE_FAMILY, "agy-claude leads the walk");
-  assert.equal(r.provider, "claude");
-  assert.ok(r.reasons.includes("all-capped"));
-  assert.ok(r.model, "claude rung model");
-  // not all capped: unchanged walk
-  assert.equal(resolveRoute({ role: "Implement", stakes: "tierA-invariant", caps: [] }).provider, AGY_CLAUDE_FAMILY);
+// 3. All capped: keep the head unless that head is agy-claude, which uses direct Claude.
+test("fu2-3: all-capped Tier A Implement keeps Astra and Planner uses direct Claude", () => {
+  const caps = ["codex", "antigravity-cli", "claude", AGY_CLAUDE_FAMILY, "opencode", "deepseek"];
+  for (const [role, head, provider, model] of [
+    ["Implement", "codex", "codex", "gpt-6.3-astra"],
+    ["Planner", AGY_CLAUDE_FAMILY, "claude", "claude-opus-5-5"],
+  ]) {
+    const r = resolveRoute({ role, stakes: "tierA-invariant", caps });
+    assert.deepEqual([r.walk[0], r.provider, r.model], [head, provider, model], role);
+    assert.ok(r.reasons.includes("all-capped"), role);
+    assert.equal(resolveRoute({ role, stakes: "tierA-invariant", caps: [] }).provider, head);
+  }
 });
 
 // 4. Explicit model on a failover: metric and why agree.
