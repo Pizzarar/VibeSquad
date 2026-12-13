@@ -47,13 +47,6 @@ test('codexListedModels accepts 2 MiB and falls back above it, even for valid JS
   assert.equal(codexListedModels({ path }).source, 'codex cache');
 });
 
-test('DrawerHeader codex hints match the server fallback in order', () => {
-  const source = readFileSync(new URL('../src/DrawerHeader.tsx', import.meta.url), 'utf8');
-  assert.match(source, /import \{ CODEX_LISTED_FALLBACK, [^}]+\} from "\.\.\/server\/provider-registry\.mjs"/);
-  assert.match(source, /const PROVIDER_MODEL_HINTS\b[^}]*?\bcodex:\s*\[\.\.\.CODEX_LISTED_FALLBACK\]/);
-  assert.ok(!CODEX_LISTED_FALLBACK.includes('gpt-6.2-astra'));
-});
-
 test('codexListedModels reads the file, falls back when missing/unreadable/empty', () => {
   const f = join(dir, 'models_cache.json');
   writeFileSync(f, CACHE);

@@ -167,6 +167,9 @@ export const MODEL_FAMILIES = deepFreeze({
  * in the catalog's model picker), modes ([id, label, description]), listModels (args of a cheap model-list command),
  * routeNames / routePrefixes (other spellings normalizeProviderFamily reads as this provider), capAliases (cap keys that
  * are the same cap as this provider, idea-705), featureValues (spawn defaults the provider always needs) }.
+ * spawnDefaults: frontend spawn settings that override the provider's shared defaults.
+ * contextFiles: project files loaded by the CLI. contextFamily overrides the route for context display and lookup.
+ * nativeFolders: the CLI resolves @folder mentions itself.
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
@@ -209,6 +212,8 @@ const providerEntries = {
       loginHint: "Run 'claude' once to log in",
       credentials: [".claude/.credentials.json", ".claude.json"],
     },
+    contextFiles: ["CLAUDE.md", ".claude/CLAUDE.md"],
+    nativeFolders: true,
     label: "Claude",
     family: "claude",
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
@@ -237,6 +242,8 @@ const providerEntries = {
       credentials: [".codex/auth.json"],
       loginHint: "Run 'codex login'",
     },
+    spawnDefaults: { approvalPolicy: "never", sandbox: "danger-full-access", shareMcp: true },
+    contextFiles: ["AGENTS.md"],
     turnCap: 4,
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
@@ -280,6 +287,8 @@ const providerEntries = {
       credentials: [".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".gemini/credentials.json",
         ".gemini/antigravity-cli/jetski_state.pbtxt", ".gemini/antigravity-cli/installation_id"],
     },
+    contextFamily: "gemini",
+    contextFiles: ["AGENTS.md", "GEMINI.md"],
     turnCap: 3,
     legacyTurnCap: "antigravity",
     routeLabel: "Gemini",
@@ -333,6 +342,7 @@ const providerEntries = {
       credentials: [".local/share/opencode/auth.json"],
       dataCredentials: "opencode/auth.json",
     },
+    contextFiles: ["AGENTS.md"],
     editPermissionConfig: "OPENCODE_CONFIG_CONTENT",
     turnCap: 4,
     legacyTurnCap: "other",

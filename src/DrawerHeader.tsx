@@ -1,9 +1,8 @@
 import { defaultSpawnConfigFor } from "./antigravity";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
-import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { CODEX_LISTED_FALLBACK, ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { customProviders, DEFAULT_TIER_LADDER, lineageOfModel, PROVIDERS, registryRow, ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -157,7 +156,7 @@ export function HardeningBar({ agent, entries, hideHungTool }: { agent: PaseoAge
       {a.a1Stalled && (
         <HardeningBanner
           tone="warn"
-          text={`Running >90s with no activity — Antigravity may be waiting on an unsurfaced permission (${a.a1Stalled.idleSeconds}s idle)`}
+          text={a.a1Stalled.message}
           action="Nudge"
           onAction={nudge(PROMISED_RUN_NUDGE_PROMPT)}
         />
@@ -293,17 +292,23 @@ export const FALLBACK_MODES = [
   { id: "bypassPermissions", label: "Bypass Perms" },
 ];
 
-// Runner agents carry their provider's real modes (toAgent.availableModes); the Claude-flavoured FALLBACK_MODES are only for DEMO
+// Runner agents carry their provider's real modes (toAgent.availableModes); the shared FALLBACK_MODES are only for DEMO
 // and for a staged provider switch (the target is not running yet). A live agent with none known yet offers no mode picker.
 export function modesFor(agent: { availableModes?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean) {
   return useFallback ? FALLBACK_MODES : ((agent.availableModes ?? []) as Array<{ id: string; label?: string }>);
 }
 
 /** Thinking levels the agent's provider accepts (toAgent.thinkingOptions); empty = no thinking picker. */
-export function thinkingLevelsFor(agent: { thinkingOptions?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean, provider?: string): string[] {
-  // runner.setConfig takes a thinking level for claude only (configPatch); Gemini/others carry effort in the model id (-low/-high...),
-  // so the fallback list must not give them a second, rejected effort control.
-  if (useFallback) return provider === undefined || normalizeProviderId(provider) === "claude" ? ["low", "medium", "high"] : [];
+export function thinkingLevelsFor(agent: { provider?: string; thinkingOptions?: ReadonlyArray<{ id: string }> | null }, useFallback: boolean, provider = agent.provider): string[] {
+  if (useFallback) {
+    const id = normalizeProviderId(provider ?? "");
+    const metadata = PROVIDERS[id];
+    // The native runner applies thinking separately. ACP picks effort through its model or session options.
+    if (!metadata || metadata.adapter === "acp") return [];
+    const ladder = DEFAULT_TIER_LADDER[id];
+    return [...new Set<string>(["cheap", "mid", "top"].flatMap(tier =>
+      ladder?.[tier]?.effort ? [ladder[tier].effort] : []))];
+  }
   return (agent.thinkingOptions ?? []).map((o) => o.id);
 }
 
@@ -357,17 +362,6 @@ export async function setThinkingHelper(agent: PaseoAgent, optionId: string | nu
   return applyConfigOptimistically(agent, { thinkingOptionId: optionId }, () => runnerSetConfig(agent.id, { thinkingOptionId: optionId }));
 }
 
-export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5"],
-  "antigravity-cli": [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL],
-  antigravity: [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
-  gemini: [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
-  codex: [...CODEX_LISTED_FALLBACK],
-  openai: [...CODEX_LISTED_FALLBACK],
-  opencode: ["deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"],
-  codewhale: ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.4"],
-};
-
 export function normalizeProviderId(provider: string): string {
   return coordinatorProviderId(provider ?? "");
 }
@@ -380,14 +374,16 @@ export function buildProviderModelOptions(
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  // The Gemini runner (antigravity-cli) also serves Claude through the agy-claude pool, but that pool takes routed spawns only:
-  // a Gemini picker lists Gemini ids. The agent's own current model is always kept, so an agy-claude agent still shows its pick.
   const providerId = normalizeProviderId(provider);
-  const geminiRunner = providerId === "antigravity-cli";
+  const metadata = PROVIDERS[providerId];
+  const routedFamilies = new Set(Object.values<{ runner: string; direct?: string; family: string }>(ROUTE_POOLS)
+    .filter(pool => pool.runner === providerId && pool.direct)
+    .map(pool => pool.family));
   const current = typeof currentModel === "string" ? currentModel.trim() : "";
   const add = (val?: string | null) => {
     const trimmed = typeof val === "string" ? val.trim() : "";
-    if (geminiRunner && trimmed !== current && /^claude/i.test(trimmed)) return;
+    const family = registryRow(trimmed)?.family || lineageOfModel(trimmed);
+    if (trimmed !== current && routedFamilies.has(family)) return;
     if (trimmed && !seen.has(trimmed)) {
       seen.add(trimmed);
       out.push(trimmed);
@@ -401,14 +397,10 @@ export function buildProviderModelOptions(
   }
   // Models the ACP session offered are the only ones runner.setConfig accepts, so they always make the list.
   if (Array.isArray(offeredModels)) for (const m of offeredModels) add(typeof m === "string" ? m : m?.id);
-  const normProvider = String(provider ?? "").trim();
-  const hints =
-    PROVIDER_MODEL_HINTS[normProvider] ??
-    PROVIDER_MODEL_HINTS[normProvider.toLowerCase().split("/")[0]] ??
-    (geminiRunner ? PROVIDER_MODEL_HINTS[providerId] : []);
-  for (const h of hints) {
-    add(h);
+  for (const row of metadata?.models ?? []) {
+    if ((row.status === "active" || row.status === "trial") && row.listed !== false) add(row.routeId ?? row.id);
   }
+  for (const row of customProviders().get(providerId)?.models ?? []) add(row.id);
   return out;
 }
 

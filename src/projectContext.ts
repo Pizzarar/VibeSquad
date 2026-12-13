@@ -17,7 +17,8 @@ export function providerFamily(provider: string | null | undefined): ProviderFam
     || Object.keys(PROVIDERS).find((key) => PROVIDERS[key].cli === source)
     || Object.keys(PROVIDERS).find((key) => PROVIDERS[key].family === lineage);
   // Context loading is a CLI property, so OpenCode keeps its identity across all model families it serves.
-  return route === "antigravity-cli" ? PROVIDERS[route].family : route || "other";
+  const metadata = PROVIDERS[route];
+  return (metadata?.contextFamily ?? route) || "other";
 }
 
 export const FAMILY_LABEL: Record<ProviderFamily, string> = {
@@ -30,13 +31,16 @@ export const FAMILY_LABEL: Record<ProviderFamily, string> = {
 
 export type ContextFile = { path: string; loadedBy: ProviderFamily[]; note?: string };
 
-/** The one provider→file table. VS never injects these; each provider's CLI loads its own. */
-export const CONTEXT_FILES: ContextFile[] = [
-  { path: "AGENTS.md", loadedBy: ["gemini", "codex", "opencode"] },
-  { path: "CLAUDE.md", loadedBy: ["claude"] },
-  { path: "GEMINI.md", loadedBy: ["gemini"] },
-  { path: ".claude/CLAUDE.md", loadedBy: ["claude"] },
-];
+/** CLI context-file conventions. VS displays these files and leaves loading to the runner. */
+type ContextProvider = { contextFiles?: string[]; nativeFolders?: boolean };
+const nativeContext = Object.entries<ContextProvider>(PROVIDERS).map(([id, provider]) => ({
+  family: providerFamily(id),
+  files: provider.contextFiles ?? [],
+  nativeFolders: provider.nativeFolders ?? false,
+}));
+export const CONTEXT_FILES: ContextFile[] = [...new Set(nativeContext.flatMap(({ files }) => files))]
+  .map(path => ({ path, loadedBy: nativeContext.filter(({ files }) => files.includes(path)).map(({ family }) => family) }))
+  .sort((a, b) => Number(a.path.includes("/")) - Number(b.path.includes("/")) || a.path.localeCompare(b.path));
 
 /** Context files for a lane: the fixed table plus the lane's brainstorm doc (read by VS agents on request, no provider autoloads it). */
 export function contextFilesFor(lane?: string | null): ContextFile[] {
@@ -159,20 +163,10 @@ export function folderMentions(text: string): string[] {
   return out;
 }
 
-/**
- * Whether a provider resolves `@dir/` itself. Probed 2026-11-02 with throwaway agents sent
- * "@docs/ list the files in that folder". false = VS expands on send.
- * - claude: Claude Code attaches an ls-style listing itself; the agent answered with no tool call.
- * - gemini (antigravity-cli): the token arrives as plain text; the agent had to run Get-ChildItem.
- * - codex/opencode/other: not probed, so expand (a redundant line is harmless; a missing one isn't).
- */
-export const FOLDER_NATIVE: Record<ProviderFamily, boolean> = {
-  claude: true,
-  gemini: false,
-  codex: false,
-  opencode: false,
-  other: false,
-};
+/** Whether the runner resolves `@dir/` itself. Expand for unknown runners. */
+export const FOLDER_NATIVE: Record<ProviderFamily, boolean> = Object.fromEntries(
+  nativeContext.map(({ family, nativeFolders }) => [family, nativeFolders]),
+);
 
 export function shouldExpandFolders(provider: string | null | undefined): boolean {
   return !FOLDER_NATIVE[providerFamily(provider)];

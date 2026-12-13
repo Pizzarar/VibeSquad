@@ -1,4 +1,6 @@
 import type { PaseoAgent } from "./agentTypes";
+// @ts-expect-error The shared JS module has no declarations.
+import { PROVIDERS, poolOfKey, providerOfRouteName, ROUTE_POOLS } from "../server/provider-registry.mjs";
 
 // Pure detectors and guards for the Antigravity issues A1-A9 (docs/PLAN_STEP5_AGY_HARDENING.md).
 // No React, no daemon calls: Unit 5B feeds these the agent snapshot and projected timeline tail.
@@ -6,8 +8,12 @@ import type { PaseoAgent } from "./agentTypes";
 // Shape of a projected timeline entry as the drawer reads it (see AgentDrawer.tsx).
 export type TimelineEntry = { item: any; timestamp?: string; seqStart?: number };
 
-const AGY = "antigravity-cli";
-const isAgy = (a: PaseoAgent) => a.provider === AGY;
+const metadataFor = (provider: string | null | undefined) => {
+  const id = String(provider ?? "").trim().toLowerCase();
+  const route = ROUTE_POOLS[poolOfKey(id)]?.runner ?? providerOfRouteName(id);
+  return PROVIDERS[route];
+};
+const needsPermissionAudit = (a: PaseoAgent) => metadataFor(a.provider)?.featureValues?.approvalPolicy === "skip";
 const hasPending = (a: PaseoAgent) => !!a.pendingPermissions?.length;
 const itemOf = (e: TimelineEntry) => (e?.item && typeof e.item === "object" ? e.item : null);
 const textOf = (e: TimelineEntry): string => String(itemOf(e)?.text ?? "").trim();
@@ -26,19 +32,11 @@ export type SpawnDefaults = {
   shareMcp: boolean;
 };
 
-export function defaultSpawnConfigFor(provider: string): SpawnDefaults {
-  switch (provider) {
-    case AGY:
-      return { approvalPolicy: "skip", modeId: "accept-edits", shareMcp: true };
-    case "claude":
-      return { modeId: "auto", shareMcp: true };
-    case "codex":
-      return { approvalPolicy: "never", sandbox: "danger-full-access", shareMcp: true };
-    case "opencode":
-      return { modeId: "build", shareMcp: true };
-    default:
-      return { shareMcp: true };
-  }
+export function defaultSpawnConfigFor(provider: string | null | undefined): SpawnDefaults {
+  const metadata = metadataFor(provider);
+  const modeId = metadata?.roleMode;
+  const approvalPolicy = metadata?.featureValues?.approvalPolicy;
+  return { ...(modeId && { modeId }), ...(approvalPolicy && { approvalPolicy }), shareMcp: true, ...metadata?.spawnDefaults };
 }
 
 export const STALLED_PERMISSION_SECONDS = 90;
@@ -47,7 +45,7 @@ export function detectStalledAgyPermission(
   agent: PaseoAgent,
   nowMs: number = Date.now(),
 ): { stalled: boolean; idleSeconds: number; message: string } | null {
-  if (!isAgy(agent) || agent.status !== "running" || hasPending(agent)) return null;
+  if (!needsPermissionAudit(agent) || agent.status !== "running" || hasPending(agent)) return null;
   const updated = Date.parse(agent.updatedAt ?? "");
   if (Number.isNaN(updated)) return null;
   const idleSeconds = Math.max(0, Math.floor((nowMs - updated) / 1000));
@@ -55,7 +53,7 @@ export function detectStalledAgyPermission(
   return {
     stalled: true,
     idleSeconds,
-    message: `Running with no update for ${idleSeconds}s and no visible permission request. Antigravity may be waiting on a permission VibeSquad never shows (check approvalPolicy: skip).`,
+    message: `Running with no update for ${idleSeconds}s and no visible permission request. ${metadataFor(agent.provider).label} may be waiting on a permission VibeSquad never shows (check approvalPolicy: skip).`,
   };
 }
 
@@ -85,7 +83,7 @@ export function detectPromisedRunIdle(
   agent: PaseoAgent,
   events: TimelineEntry[],
 ): { flagged: boolean; excerpt: string } | null {
-  if (!isAgy(agent) || agent.status !== "idle" || hasPending(agent)) return null;
+  if (!needsPermissionAudit(agent) || agent.status !== "idle" || hasPending(agent)) return null;
   const ai = lastIndexOfType(events, "assistant_message");
   if (ai < 0) return null;
   const text = textOf(events[ai]);
@@ -361,7 +359,7 @@ export function auditAntigravityAgent(
   events: TimelineEntry[] = [],
   nowMs: number = Date.now(),
 ): AntigravityAudit {
-  const agy = isAgy(agent);
+  const agy = needsPermissionAudit(agent);
   return {
     a1Stalled: detectStalledAgyPermission(agent, nowMs),
     a2PromisedIdle: detectPromisedRunIdle(agent, events),
