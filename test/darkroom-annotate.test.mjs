@@ -57,3 +57,16 @@ test("markdown contains asset dimensions, numbered geometry, and fix notes", () 
     "- **#2 Pin** · point (x=120, y=80)\n  > Fix highlight.",
   ].join("\n\n"));
 });
+
+test("adds generated source and manifest context to the send note", () => {
+  const path = "lighttable/D4b/frame.png";
+  const manifest = { source: "generated", unit: "D4b", lane: "lighttable", round: 2, kind: "cast",
+    verdict: "PASS", promotedTo: "art/canon.png" };
+  const markdown = formatAnnotationMarkdown(path, image, [box], manifest);
+  for (const line of [`**Asset:** ${path}`, "**Source:** generated", "**Unit:** D4b", "**Lane:** lighttable",
+    "**Round:** 2", "**Kind:** cast", "**Verdict:** PASS", "**PromotedTo:** art/canon.png"]) {
+    assert.ok(markdown.split("\n").includes(line), line);
+  }
+  assert.match(markdown, /Brighten the edge/);
+  assert.doesNotMatch(formatAnnotationMarkdown(path, image, [], { source: "scratch" }), /\*\*Round:/);
+});

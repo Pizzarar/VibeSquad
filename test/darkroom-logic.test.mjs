@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  centerImage, darkroomCloseAction, darkroomUrl, filterMedia, groupMedia, imageToStage, indexMedia,
-  panStage, readDarkroomProject, stageToImage, zoomStage,
+  assetKey, centerImage, darkroomCloseAction, darkroomUrl, filterMedia, generatedMediaUrl, groupMedia, imageToStage, indexGeneratedMedia, indexMedia,
+  panStage, readDarkroomProject, resolvePromotedAsset, stageToImage, zoomStage,
 } from "../src/darkroomLogic.ts";
 import { listFilesAsync, handleFileList } from "../server/file-search.mjs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -63,4 +63,55 @@ test("media mode filters the project index independently of quick-open", async (
   assert.deepEqual(body.files, ["art/demo.MOV", "art/frame.BMP"]);
   assert.deepEqual(await listFilesAsync(cwd), full);
   assert.equal((await getMedia([])).status, 403);
+});
+
+const generatedItem = {
+  source: "generated", path: "art/frame.png", name: "frame.png", ext: "png", size: 170, modifiedAt: "",
+  unit: "D4b", lane: "lighttable", round: 2, kind: "cast", tags: ["warm lighting"],
+  prompt: "A silhouette on frosted glass", verdict: "PASS", palette: "navy", provider: "fixture",
+  model: "painter-v3", agent: "Scout", promotedTo: "art/canon.png",
+};
+
+test("filters project and generated sources, including both legacy sources, by manifest kind", () => {
+  const project = indexMedia([generatedItem.path]);
+  const generated = indexGeneratedMedia([
+    generatedItem, { ...generatedItem, source: "scratch", kind: "ui" },
+    { ...generatedItem, source: "repo-scratch", kind: undefined },
+  ]);
+  const assets = [...project, ...generated];
+  assert.equal(new Set(assets.map(assetKey)).size, 4);
+  assert.deepEqual(filterMedia(assets, "", "all", "generated"), generated);
+  assert.deepEqual(filterMedia(assets, "", "all", "project", "cast"), project);
+  assert.deepEqual(filterMedia(assets, "", "all", "all", "cast"), [generated[0]]);
+  assert.deepEqual(filterMedia(assets, "", "audio", "generated", "cast"), []);
+});
+
+test("matches every manifest search field and exact round tokens", () => {
+  const [first, second, tenth] = indexGeneratedMedia([
+    { ...generatedItem, path: "a.png", round: 1 }, { ...generatedItem, path: "b.png" },
+    { ...generatedItem, path: "c.png", round: 10 },
+  ]);
+  const assets = [first, second, tenth];
+  for (const query of ["D4B", "lighttable", "cast", "warm lighting", "frosted glass", "pass", "navy",
+    "fixture", "painter-v3", "scout", "art/canon.png", "frame.png"]) {
+    assert.deepEqual(filterMedia([second], query, "all"), [second], query);
+  }
+  assert.deepEqual(filterMedia(assets, " R1 ", "all"), [first]);
+  assert.deepEqual(filterMedia(assets, "r2", "all"), [second]);
+  assert.deepEqual(filterMedia(assets, "r3", "all"), []);
+});
+
+test("encodes generated routes and resolves promotions only to indexed canon assets", () => {
+  const cwd = "/work/My Art/";
+  const path = "art/a+b?#.png";
+  assert.equal(generatedMediaUrl(cwd, { source: "repo-scratch", path }),
+    "/__vibesquad/darkroom/asset?project=My%20Art&cwd=%2Fwork%2FMy%20Art%2F&source=repo-scratch&path=art%2Fa%2Bb%3F%23.png");
+  const [canon] = indexMedia([path]);
+  const assets = [...indexGeneratedMedia([{ ...generatedItem, path }]), canon];
+  for (const target of [path, "./art\\a+b?#.png", cwd + path]) {
+    assert.equal(resolvePromotedAsset(assets, cwd, target), canon);
+  }
+  for (const target of ["art/missing.png", "../" + path, "/elsewhere/" + path, undefined]) {
+    assert.equal(resolvePromotedAsset(assets, cwd, target), undefined);
+  }
 });

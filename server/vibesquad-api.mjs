@@ -39,6 +39,7 @@ import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
+import { handleDarkroomAssets } from "./darkroom-assets.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -2972,6 +2973,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
           const project = readTeamsConfig(rootDir).teams.find((team) => team.id === id);
           return project?.paths?.map((path) => resolveProjectPath(path, rootDir)).find(Boolean);
         });
+      case "/__vibesquad/darkroom/generated":
+      case "/__vibesquad/darkroom/asset":
+        return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/list":
         return handleFsList(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/resolve":

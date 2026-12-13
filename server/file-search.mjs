@@ -8,13 +8,16 @@ import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } f
 // installed), or `rg --json` when ripgrep is on PATH. Args are arrays, never a shell string.
 
 // These GETs expose file names / contents: owner-gated reads. Wire into isGatedRead (security S3) in one line.
-export const ADE_GATED_READ_PATHS = ["/__vibesquad/files", "/__vibesquad/search", "/__vibesquad/fs/list", "/__vibesquad/fs/read", "/__vibesquad/fs/resolve", "/__vibesquad/fs/watch"];
+export const ADE_GATED_READ_PATHS = [
+  "/__vibesquad/files", "/__vibesquad/search", "/__vibesquad/fs/list", "/__vibesquad/fs/read",
+  "/__vibesquad/fs/resolve", "/__vibesquad/fs/watch", "/__vibesquad/darkroom/generated", "/__vibesquad/darkroom/asset",
+];
 
 export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
-const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|mp4|webm|mov)$/i.test(path);
+export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
 
@@ -476,6 +479,17 @@ export function findInWorktrees(cwd, rel, candidates) {
   return all.length ? { ambiguous: all.map((h) => h.cwd) } : {};
 }
 
+export function setFileReadHeaders(res, { mime, modifiedAt, size }) {
+  res.statusCode = 200;
+  res.setHeader("content-type", mime);
+  res.setHeader("x-content-type-options", "nosniff");
+  // SVG/HTML served from our origin must not run script if opened directly.
+  res.setHeader("content-security-policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("x-vs-modified", modifiedAt);
+  res.setHeader("x-vs-size", String(size));
+}
+
 /** `worktreesFor(cwd)` (optional) lists the lane's other worktrees to try when the file is missing under cwd. */
 export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor = (d) => basename(d)) {
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
@@ -495,14 +509,7 @@ export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor =
       if (alt.found) r = fsRead(alt.found.cwd, alt.found.rel, max);
     }
     if (r.error) return sendJson(res, r.status ?? 400, { ok: false, error: r.error, size: r.size });
-    res.statusCode = 200;
-    res.setHeader("content-type", r.mime);
-    res.setHeader("x-content-type-options", "nosniff");
-    // SVG/HTML served from our origin must not run script if opened directly.
-    res.setHeader("content-security-policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
-    res.setHeader("cache-control", "no-store");
-    res.setHeader("x-vs-modified", r.modifiedAt);
-    res.setHeader("x-vs-size", String(r.size));
+    setFileReadHeaders(res, r);
     res.end(r.bytes);
   });
 }

@@ -11,19 +11,31 @@ import { DEMO, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
-import { centerImage, filterMedia, groupMedia, indexMedia, panStage, zoomStage, type MediaAsset, type MediaKind, type Point, type Size, type StageTransform } from "./darkroomLogic";
+import {
+  assetKey, centerImage, filterMedia, generatedMediaUrl, groupMedia, indexGeneratedMedia, indexMedia,
+  panStage, resolvePromotedAsset, roundToken, zoomStage,
+  type GeneratedAssetIndex, type MediaAsset, type MediaKind, type Point, type Size, type SourceFilter, type StageTransform,
+} from "./darkroomLogic";
 import { vsListProjectMedia, vsReadMedia } from "./vsFiles";
 import "./darkroom.css";
 
 type MediaLoad = { url: string; size: number } | { error: string };
 
-function useMedia(cwd: string, path: string, enabled = true) {
+function useMedia(cwd: string, asset: MediaAsset, enabled = true) {
+  const { path, manifest } = asset;
+  const generatedUrl = manifest && generatedMediaUrl(cwd, manifest);
   const [media, setMedia] = useState<MediaLoad>();
   useEffect(() => {
     if (!enabled) return;
     const abort = new AbortController();
     let url: string | undefined;
-    vsReadMedia(cwd, path, abort.signal).then(async (blob) => {
+    const read = generatedUrl
+      ? fetch(generatedUrl, { signal: abort.signal }).then((response) => {
+        if (!response.ok) throw new Error("Could not load generated media.");
+        return response.blob();
+      })
+      : vsReadMedia(cwd, path, abort.signal);
+    read.then(async (blob) => {
       if (abort.signal.aborted) return;
       // Data URLs keep an SVG preview in an opaque origin if opened in a new tab.
       if (blob.type === "image/svg+xml") {
@@ -40,7 +52,7 @@ function useMedia(cwd: string, path: string, enabled = true) {
       abort.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [cwd, path, enabled]);
+  }, [cwd, path, generatedUrl, enabled]);
   return media;
 }
 
@@ -52,7 +64,12 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
   const [imageSize, setImageSize] = useState<Size>();
   const [failed, setFailed] = useState(false);
   const image = asset.kind === "image";
-  const media = useMedia(cwd, asset.path, image && visible);
+  const media = useMedia(cwd, asset, image && visible);
+  const manifest = asset.manifest;
+  const sourceDetails = manifest && [manifest.source, roundToken(manifest.round), manifest.verdict].filter(Boolean).join(" · ");
+  useEffect(() => {
+    if (selected) row.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
   useEffect(() => {
     if (!image || !row.current) return;
     const observer = new IntersectionObserver(([entry]) => {
@@ -76,6 +93,7 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
       <span className="dr-asset-text">
         <strong>{asset.name}</strong>
         <span title={asset.path}>{asset.path}</span>
+        {sourceDetails && <span title={sourceDetails}>{sourceDetails}</span>}
         {media && "size" in media && <span>{imageSize && `${dimensions(imageSize)} · `}{formatFileSize(media.size)}</span>}
       </span>
     </button>
@@ -279,14 +297,25 @@ function ImageStage({ src, overlay, ...annotationState }: StageAnnotations & { s
   </>;
 }
 
-function AssetPreview({ cwd, asset, overlay, ...annotationState }: StageAnnotations & { cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay }) {
-  const media = useMedia(cwd, asset.path);
+function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annotationState }: StageAnnotations & {
+  cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay; promotedAsset?: MediaAsset; onPromoted: (asset: MediaAsset) => void;
+}) {
+  const media = useMedia(cwd, asset);
   const [failed, setFailed] = useState(false);
+  const manifest = asset.manifest;
+  const details = manifest && [manifest.lane, manifest.unit, roundToken(manifest.round), manifest.verdict].filter(Boolean).join(" · ");
   return <>
     <div className="dr-preview-heading">
       <strong title={asset.path}>{asset.path}</strong>
       {media && "size" in media && <span>{formatFileSize(media.size)}</span>}
     </div>
+    {manifest && <div className="dr-manifest">
+      <span className="dr-source-badge" data-legacy={manifest.source !== "generated"}>{manifest.source}</span>
+      {details && <span title={details}>{details}</span>}
+      {promotedAsset ? <button type="button" className="dr-promotion" title={promotedAsset.path}
+        onClick={() => onPromoted(promotedAsset)}>Promoted to {promotedAsset.path}</button>
+        : manifest.promotedTo && <span title={manifest.promotedTo}>Promoted to {manifest.promotedTo} (unavailable)</span>}
+    </div>}
     {!media ? <div className="dr-stage dr-stage-message" role="status">Loading preview…</div>
       : "error" in media || failed ? <div className="dr-stage dr-stage-message" role="status">{"error" in media ? media.error : "This format could not be played by the browser."}</div>
       : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} {...annotationState} />
@@ -328,6 +357,11 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
 }) {
   const storybookPresent = useStorybookPresent(projectId);
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
+  const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex>();
+  const [generatedError, setGeneratedError] = useState("");
+  const [generatedLoadAttempt, setGeneratedLoadAttempt] = useState(0);
+  const [source, setSource] = useState<SourceFilter>("all");
+  const [manifestKind, setManifestKind] = useState("");
   const [error, setError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [search, setSearch] = useState("");
@@ -343,6 +377,20 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     }).catch((e: Error) => { if (!abort.signal.aborted) setError(e.message); });
     return () => abort.abort();
   }, [projectId, loadAttempt]);
+  const cwd = index?.cwd;
+  useEffect(() => {
+    if (!cwd) return;
+    const abort = new AbortController();
+    fetch(generatedMediaUrl(cwd), { signal: abort.signal }).then(async (response) => {
+      if (!response.ok) throw new Error("Could not load generated media.");
+      const result = await response.json();
+      if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
+      if (!abort.signal.aborted) setGeneratedIndex(result);
+    }).catch(() => {
+      if (!abort.signal.aborted) setGeneratedError("Could not load generated media.");
+    });
+    return () => abort.abort();
+  }, [cwd, generatedLoadAttempt]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector(".modal-back, [role='dialog']")) return;
@@ -353,9 +401,26 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     return () => window.removeEventListener("keydown", key, true);
   }, [onClose]);
 
-  const assets = useMemo(() => indexMedia(index?.files ?? []), [index]);
-  const groups = useMemo(() => groupMedia(filterMedia(assets, search, kind), folders), [assets, search, kind, folders]);
-  const asset = assets.find((item) => item.path === selected);
+  const projectAssets = useMemo(() => indexMedia(index?.files ?? []), [index]);
+  const generatedAssets = useMemo(() => indexGeneratedMedia(generatedIndex?.items ?? []), [generatedIndex]);
+  const assets = useMemo(() => [...projectAssets, ...generatedAssets], [projectAssets, generatedAssets]);
+  const manifestKinds = useMemo(() => [...new Set(generatedAssets.flatMap(({ manifest }) => manifest?.kind || []))].sort(), [generatedAssets]);
+  const groups = useMemo(() => groupMedia(filterMedia(assets, search, kind, source, manifestKind), folders),
+    [assets, search, kind, source, manifestKind, folders]);
+  const asset = assets.find((item) => assetKey(item) === selected);
+  const selectAsset = (item: MediaAsset) => {
+    const key = assetKey(item);
+    if (selected === key) return;
+    setImage(undefined);
+    setSelected(key);
+  };
+  const jumpToPromoted = (item: MediaAsset) => {
+    setSource("project");
+    setSearch("");
+    setKind("all");
+    setManifestKind("");
+    selectAsset(item);
+  };
   const { annotations, selectedId } = annotationsByPath.get(selected) ?? emptyAnnotations;
   const updateAnnotations = (update: (state: AssetAnnotations) => AssetAnnotations) => {
     setAnnotationsByPath((current) => new Map(current).set(selected, update(current.get(selected) ?? emptyAnnotations)));
@@ -370,7 +435,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     };
   });
   const buildExport = image && asset?.kind === "image"
-    ? () => buildDarkroomExportPayload(image, asset.path, annotations)
+    ? () => buildDarkroomExportPayload(image, asset.path, annotations, asset.manifest)
     : undefined;
   const footer = inspector?.(asset, annotations.length, buildExport);
 
@@ -391,31 +456,47 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         <aside className="dr-bin" aria-label="Media bin">
           <h2>Media bin</h2>
           <input type="search" aria-label="Search media" placeholder="Search media…" value={search} onChange={(e) => setSearch(e.target.value)} />
-          <div className="dr-toolbar" role="group" aria-label="Media kind">
-            {([["all", "All"], ["image", "Images"], ["audio", "Audio"], ["video", "Video"]] as const).map(([key, label]) =>
+          <div className="dr-toolbar dr-filters" role="group" aria-label="Media source">
+            {([["all", "All"], ["project", "Project"], ["generated", "Generated"]] as const).map(([key, label]) =>
+              <button key={key} type="button" aria-pressed={source === key} onClick={() => setSource(key)}>{label}</button>)}
+          </div>
+          <div className="dr-toolbar dr-filters" role="group" aria-label="Media kind">
+            {([["all", "All types"], ["image", "Images"], ["audio", "Audio"], ["video", "Video"]] as const).map(([key, label]) =>
               <button key={key} aria-pressed={kind === key} onClick={() => setKind(key)}>{label}</button>)}
           </div>
-          <button className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
-          {index?.truncated && <p className="dr-bin-status" role="status">Media index limit reached. Some files are omitted.</p>}
+          <div className="dr-toolbar dr-bin-options">
+            <button type="button" className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
+            {source !== "project" && manifestKinds.length > 0 && (
+              <select aria-label="Manifest kind" value={manifestKind} onChange={(e) => setManifestKind(e.target.value)}>
+                <option value="">Any kind</option>
+                {manifestKinds.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            )}
+          </div>
+          {((source !== "generated" && index?.truncated) || (source !== "project" && generatedIndex?.truncated)) && <p className="dr-bin-status" role="status">Media index limit reached. Some files are omitted.</p>}
           <div className="dr-assets">
+            {source !== "project" && generatedError && <div className="dr-toolbar dr-bin-error">
+              <p className="dr-bin-status" role="alert">{generatedError}</p>
+              <button type="button" onClick={() => { setGeneratedError(""); setGeneratedLoadAttempt(attempt => attempt + 1); }}>Retry</button>
+            </div>}
             {error ? <div>
               <p className="dr-bin-status" role="alert">{error}</p>
               <button type="button" onClick={() => { setError(""); setLoadAttempt(attempt => attempt + 1); }}>Retry</button>
             </div> : !index ? <p className="dr-bin-status" role="status">Indexing media…</p>
+              : source === "generated" && generatedError ? null
+              : source === "generated" && generatedIndex === undefined ? <p className="dr-bin-status" role="status">Indexing generated media…</p>
+              : source === "generated" && !generatedAssets.length ? <p className="dr-bin-status" role="status">No generated media available.</p>
               : groups.size === 0 ? <p className="dr-bin-status" role="status">{assets.length ? "No matching media." : "No media files found."}</p>
               : [...groups].map(([folder, entries]) => <section key={folder}>
                 {folders && <h3 title={folder}>{folder || "Project root"}</h3>}
-                {entries.map((item) => <AssetRow key={item.path} asset={item} cwd={index.cwd} selected={item.path === selected}
-                  onSelect={() => {
-                    if (selected === item.path) return;
-                    setImage(undefined);
-                    setSelected(item.path);
-                  }} />)}
+                {entries.map((item) => <AssetRow key={assetKey(item)} asset={item} cwd={index.cwd} selected={assetKey(item) === selected}
+                  onSelect={() => selectAsset(item)} />)}
               </section>)}
           </div>
         </aside>
         <section className="dr-preview" aria-label="Media preview">
-          {asset && index ? <AssetPreview key={asset.path} cwd={index.cwd} asset={asset}
+          {asset && index ? <AssetPreview key={selected} cwd={index.cwd} asset={asset}
+            promotedAsset={resolvePromotedAsset(projectAssets, index.cwd, asset.manifest?.promotedTo)} onPromoted={jumpToPromoted}
             annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
             overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
             : <div className="dr-stage dr-stage-message">Select media to preview.</div>}
@@ -526,5 +607,5 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
     onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou}
     inspector={(asset, annotationCount, buildExport) => buildExport &&
-      <DispatchFooter key={asset?.path} targets={targets} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
+      <DispatchFooter key={asset && assetKey(asset)} targets={targets} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
 }

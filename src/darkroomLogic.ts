@@ -1,5 +1,34 @@
 export type MediaKind = "image" | "audio" | "video";
-export type MediaAsset = { path: string; name: string; folder: string; kind: MediaKind };
+export type AssetSource = "generated" | "scratch" | "repo-scratch";
+export type SourceFilter = "all" | "project" | "generated";
+export type GeneratedAssetItem = {
+  source: AssetSource;
+  path: string;
+  name: string;
+  ext: string;
+  size: number;
+  modifiedAt: string;
+  unit?: string;
+  lane?: string;
+  file?: string;
+  round?: number;
+  kind?: string;
+  tags?: string[];
+  prompt?: string;
+  agent?: string;
+  provider?: string;
+  model?: string;
+  verdict?: string;
+  palette?: string;
+  promotedTo?: string;
+  ts?: string;
+};
+export type GeneratedAssetIndex = {
+  items: GeneratedAssetItem[];
+  counts: { generated: number; scratch: number; repoScratch: number };
+  truncated: boolean;
+};
+export type MediaAsset = { path: string; name: string; folder: string; kind: MediaKind; manifest?: GeneratedAssetItem };
 
 const MEDIA_EXTENSION: Readonly<Record<string, MediaKind>> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", svg: "image", bmp: "image", ico: "image",
@@ -7,18 +36,60 @@ const MEDIA_EXTENSION: Readonly<Record<string, MediaKind>> = {
   mp4: "video", webm: "video", mov: "video",
 };
 
-export function indexMedia(paths: readonly string[]): MediaAsset[] {
-  return paths.flatMap((path) => {
-    const kind = MEDIA_EXTENSION[/\.([a-z0-9]+)$/i.exec(path)?.[1].toLowerCase() ?? ""];
-    if (kind !== "image" && kind !== "audio" && kind !== "video") return [];
-    const split = path.lastIndexOf("/");
-    return [{ path, kind, name: path.slice(split + 1), folder: path.slice(0, Math.max(0, split)) }];
-  }).sort((a, b) => a.path.localeCompare(b.path));
+function mediaAsset(path: string): MediaAsset[] {
+  const kind = MEDIA_EXTENSION[/\.([a-z0-9]+)$/i.exec(path)?.[1].toLowerCase() ?? ""];
+  if (kind !== "image" && kind !== "audio" && kind !== "video") return [];
+  const split = path.lastIndexOf("/");
+  return [{ path, kind, name: path.slice(split + 1), folder: path.slice(0, Math.max(0, split)) }];
 }
 
-export function filterMedia(assets: readonly MediaAsset[], search: string, kind: MediaKind | "all"): MediaAsset[] {
+export function indexMedia(paths: readonly string[]): MediaAsset[] {
+  return paths.flatMap(mediaAsset).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function indexGeneratedMedia(items: readonly GeneratedAssetItem[]): MediaAsset[] {
+  return items.flatMap((manifest) => mediaAsset(manifest.path).map((asset) => ({ ...asset, manifest })))
+    .sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export const assetKey = (asset: MediaAsset) => `${asset.manifest?.source ?? "project"}:${asset.path}`;
+export const roundToken = (round?: number) => round == null ? undefined : `r${round}`;
+
+export function generatedMediaUrl(cwd: string, asset?: Pick<GeneratedAssetItem, "source" | "path">): string {
+  const project = cwd.replaceAll("\\", "/").replace(/\/+$/, "").split("/").pop() ?? "";
+  const query = `project=${encodeURIComponent(project)}&cwd=${encodeURIComponent(cwd)}`;
+  return asset
+    ? `/__vibesquad/darkroom/asset?${query}&source=${encodeURIComponent(asset.source)}&path=${encodeURIComponent(asset.path)}`
+    : `/__vibesquad/darkroom/generated?${query}`;
+}
+
+export function resolvePromotedAsset(assets: readonly MediaAsset[], cwd: string, promotedTo?: string): MediaAsset | undefined {
+  if (!promotedTo) return;
+  const root = cwd.replaceAll("\\", "/").replace(/\/+$/, "") + "/";
+  const target = promotedTo.replaceAll("\\", "/");
+  const relative = target.startsWith(root) ? target.slice(root.length) : target;
+  if (/^(?:\/|[a-z]:)/i.test(relative) || relative.split("/").includes("..")) return;
+  const path = relative.split("/").filter((segment) => segment && segment !== ".").join("/");
+  return assets.find((asset) => !asset.manifest && asset.path === path);
+}
+
+export function filterMedia(
+  assets: readonly MediaAsset[], search: string, kind: MediaKind | "all",
+  source: SourceFilter = "all", manifestKind = "",
+): MediaAsset[] {
   const query = search.trim().toLowerCase();
-  return assets.filter((asset) => (kind === "all" || asset.kind === kind) && asset.path.toLowerCase().includes(query));
+  return assets.filter((asset) => {
+    const manifest = asset.manifest;
+    if ((source === "project" && manifest) || (source === "generated" && !manifest)) return false;
+    if (kind !== "all" && asset.kind !== kind) return false;
+    if (source !== "project" && manifestKind && manifest?.kind !== manifestKind) return false;
+    if (asset.path.toLowerCase().includes(query)) return true;
+    if (!manifest) return false;
+    if (roundToken(manifest.round) === query) return true;
+    const { unit, lane, kind: tagKind, tags, prompt, verdict, palette, provider, model, agent, promotedTo } = manifest;
+    return [manifest.name, unit, lane, tagKind, ...(tags ?? []), prompt, verdict, palette, provider, model, agent, promotedTo]
+      .some((field) => field?.toLowerCase().includes(query));
+  });
 }
 
 export function groupMedia(assets: readonly MediaAsset[], byFolder: boolean): Map<string, MediaAsset[]> {

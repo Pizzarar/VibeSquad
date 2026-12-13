@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
+import { PNG } from "pngjs";
 import { handleFileList, handleFsRead } from "../server/file-search.mjs";
 import { findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
@@ -15,7 +16,7 @@ const sendJson = (_res, status, json) => ({ status, json });
 const zoomText = (page) => page.getByLabel("Zoom level").textContent();
 const imageBounds = (page) => page.locator(".dr-stage-image").boundingBox();
 
-test("Darkroom navigation, media retry, annotation tools, and dispatch work from Code", { timeout: 75000 }, async (t) => {
+test("Darkroom project and generated media support navigation, annotations, crops, and dispatch", { timeout: 75000 }, async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
@@ -26,6 +27,21 @@ test("Darkroom navigation, media retry, annotation tools, and dispatch work from
   await writeFile(join(cwd, "example.ogg"), "");
   await writeFile(join(cwd, "art", "other.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>');
   const now = new Date().toISOString();
+  const generated = {
+    source: "generated", path: "lighttable/D4b/ink + dusk.png", name: "ink + dusk.png", ext: "png",
+    size: 0, modifiedAt: now, lane: "lighttable", unit: "D4b", round: 2, kind: "cast",
+    verdict: "PASS", tags: ["edge detail"], prompt: "Ink against frosted glass", promotedTo: "art/frame.svg",
+  };
+  const longKind = "long-manifest-kind-that-must-fit-within-the-media-bin";
+  const otherGenerated = { source: "generated", path: "other.ogg", kind: longKind };
+  const legacyItems = [
+    { source: "scratch", path: "scratch.ogg" },
+    { source: "repo-scratch", path: "repo-scratch.ogg" },
+  ];
+  const png = new PNG({ width: 160, height: 100 });
+  png.data.fill(255);
+  const pngBytes = PNG.sync.write(png);
+  generated.size = pngBytes.length;
   const agents = ["Art Director", "Art Painter", "Lead"].map((profile, index) => ({
     id: `rn-test-${index}`, title: `Test ${profile}`, provider: "fixture", model: null, status: "idle",
     labels: {
@@ -36,6 +52,7 @@ test("Darkroom navigation, media retry, annotation tools, and dispatch work from
   }));
   const requests = [];
   let mediaRequests = 0;
+  let generatedRequests = 0;
   const retry = Promise.withResolvers();
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const errors = [];
@@ -67,6 +84,20 @@ test("Darkroom navigation, media retry, annotation tools, and dispatch work from
           if (mediaRequests === 1) return route.fulfill({ contentType: "text/html", body: "<!doctype html>" });
           if (mediaRequests === 2) return route.fulfill({ contentType: "application/json", body: "{" });
           return route.fulfill(await handleFileList(req, {}, [cwd], sendJson, (id) => id === project.id ? cwd : undefined));
+        }
+        if (url.pathname === "/__vibesquad/darkroom/generated" || url.pathname === "/__vibesquad/darkroom/asset") {
+          assert.equal(url.searchParams.get("project"), basename(cwd));
+          assert.equal(url.searchParams.get("cwd"), cwd);
+          if (url.pathname.endsWith("/generated")) {
+            generatedRequests += 1;
+            if (generatedRequests === 1) return route.fulfill({ status: 503 });
+            return route.fulfill({ json: {
+              items: [generated, otherGenerated, ...legacyItems], counts: { generated: 2, scratch: 1, repoScratch: 1 }, truncated: false,
+            } });
+          }
+          assert.equal(url.searchParams.get("source"), "generated");
+          assert.equal(url.searchParams.get("path"), generated.path);
+          return route.fulfill({ contentType: "image/png", body: pngBytes });
         }
         if (url.pathname === "/__vibesquad/fs/read") {
           const headers = {};
@@ -114,7 +145,21 @@ test("Darkroom navigation, media retry, annotation tools, and dispatch work from
       await retryMedia.click();
     }
     await bin.getByRole("button", { name: "example.ogg" }).waitFor();
+    await mediaError.waitFor();
+    assert.equal(await mediaError.textContent(), "Could not load generated media.");
+    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "Generated" }).click();
+    assert.equal(await bin.getByText("No generated media available.").count(), 0);
+    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "Project" }).click();
+    await bin.getByRole("button", { name: "example.ogg" }).waitFor();
+    assert.equal(await mediaError.count(), 0);
+    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "All", exact: true }).click();
+    await retryMedia.click();
+    await bin.getByRole("button", { name: generated.path, exact: true }).getByText("generated · r2 · PASS").waitFor();
+    for (const { path, source } of legacyItems) {
+      await bin.getByRole("button", { name: path, exact: true }).getByText(source, { exact: true }).waitFor();
+    }
     assert.equal(await retryMedia.count(), 0);
+    assert.equal(mediaRequests, 3);
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.waitForURL((url) => !url.searchParams.has("dr"));
     await page.getByTestId("project-tab-code").waitFor();
@@ -268,6 +313,64 @@ test("Darkroom navigation, media retry, annotation tools, and dispatch work from
     await tab.click();
     await page.getByRole("button", { name: "1 needs you", exact: true }).click();
     await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("agent") === agents[2].id);
+    await tab.click();
+    const sources = bin.getByRole("group", { name: "Media source" });
+    const generatedSource = sources.getByRole("button", { name: "Generated" });
+    await generatedSource.click();
+    const generatedRow = bin.getByRole("button", { name: generated.path, exact: true });
+    await generatedRow.waitFor();
+    assert.equal(await bin.getByRole("button", { name: "art/frame.svg", exact: true }).count(), 0);
+    const manifestKind = bin.getByRole("combobox", { name: "Manifest kind" });
+    const groupToggle = bin.getByRole("button", { name: "Group by folder" });
+    assert.equal(await manifestKind.inputValue(), "");
+    await manifestKind.selectOption(longKind);
+    await bin.getByRole("button", { name: otherGenerated.path, exact: true }).waitFor();
+    assert.equal(await generatedRow.count(), 0);
+    await manifestKind.selectOption("cast");
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+      assert.equal(await generatedSource.evaluate((button) => getComputedStyle(button).color), "rgb(79, 214, 207)");
+      assert.equal(await generatedSource.getAttribute("aria-pressed"), "true");
+      const selectBox = await manifestKind.boundingBox();
+      const toggleBox = await groupToggle.boundingBox();
+      const binBox = await bin.boundingBox();
+      assert.ok(selectBox.x >= toggleBox.x + toggleBox.width && selectBox.x + selectBox.width <= binBox.x + binBox.width);
+      assert.ok(Math.abs(selectBox.y - toggleBox.y) < 2);
+      for (const control of [generatedSource, groupToggle, manifestKind]) {
+        assert.equal(await control.evaluate((element) => getComputedStyle(element).borderRadius), "6px");
+      }
+    }
+    const search = bin.getByRole("searchbox");
+    await search.fill("missing fixture");
+    await bin.getByText("No matching media.").waitFor();
+    for (const query of ["cast", "pass", "edge detail", "frosted glass", "r2"]) {
+      await search.fill(query);
+      await generatedRow.waitFor();
+    }
+    await generatedRow.click();
+    await page.locator(".dr-manifest").getByText("lighttable · D4b · r2 · PASS").waitFor();
+    assert.equal(await page.locator(".dr-source-badge").evaluate((element) => getComputedStyle(element).borderRadius), "999px");
+    await page.getByRole("button", { name: "100%", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".dr-stage-image")?.naturalWidth === 160);
+    const generatedFrame = await imageBounds(page);
+    await page.getByRole("button", { name: "Box", exact: true }).click();
+    await page.mouse.move(generatedFrame.x + 10, generatedFrame.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(generatedFrame.x + 50, generatedFrame.y + 35);
+    await page.mouse.up();
+    await page.getByRole("button", { name: "Pin", exact: true }).click();
+    await page.mouse.click(generatedFrame.x + 100, generatedFrame.y + 60);
+    await boxNote.fill("Refine the shadow.");
+    await cropImages.nth(1).waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll(".dr-crop")].every(img => img.naturalWidth > 0));
+    await send.click();
+    await tray.getByRole("status").filter({ hasText: "Sent to Test Art Painter" }).waitFor();
+    assert.match(requests.at(-1).body.text, /\*\*Source:\*\* generated/);
+    assert.match(requests.at(-1).body.text, /Refine the shadow/);
+    await page.getByRole("button", { name: "Promoted to art/frame.svg" }).click();
+    assert.equal(await sources.getByRole("button", { name: "Project" }).getAttribute("aria-pressed"), "true");
+    assert.equal(await bin.getByRole("button", { name: "art/frame.svg", exact: true }).getAttribute("aria-pressed"), "true");
+    assert.equal(await search.inputValue(), "");
     await page.goto(`${baseUrl}/?demo=1&dr=${project.id}`, { waitUntil: "domcontentloaded" });
     await bin.getByRole("button", { name: "art/frame.svg" }).click();
     const demoSend = tray.getByRole("button", { name: "Send image", exact: true });

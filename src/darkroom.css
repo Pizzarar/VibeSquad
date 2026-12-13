@@ -20,10 +20,12 @@
   background: var(--dr-panel);
   color: var(--dr-ink);
   border: 1px solid var(--dr-line);
-  border-radius: 6px;
   font: inherit;
   padding: 5px 9px;
 }
+html:root .dr-root button,
+html:root .dr-root input,
+html:root .dr-root select { border-radius: 6px; }
 
 .dr-root button { cursor: pointer; }
 .dr-root button:hover, .dr-root button:focus-visible { border-color: var(--dr-active); }
@@ -80,7 +82,16 @@ html:root .dr-root .dr-header .project-tabs button.boring-switch-pill.on {
 .dr-bin input { width: 100%; box-sizing: border-box; background: var(--dr-bg); }
 .dr-bin input::placeholder { color: var(--dr-muted); }
 .dr-toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.dr-group-toggle { align-self: flex-start; }
+.dr-bin-options { flex-wrap: nowrap; }
+.dr-group-toggle { flex-shrink: 0; white-space: nowrap; }
+.dr-bin-options select {
+  min-width: 0;
+  color-scheme: dark;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.dr-bin-error { margin-bottom: 8px; }
+.dr-bin-error p { margin: 0; }
 .dr-assets { overflow: auto; min-height: 0; }
 .dr-assets section { display: grid; gap: 4px; padding-bottom: 8px; }
 .dr-assets h3 {
@@ -211,3 +222,48 @@ p.dr-stage-message { position: absolute; inset: 0; margin: 0; }
 .dr-root .dr-send { background: var(--dr-active); color: var(--dr-bg); font-weight: 600; }
 .dr-root .dr-send:disabled { opacity: 0.4; filter: grayscale(0.6); cursor: not-allowed; }
 .dr-inspector-footer:empty { display: none; }
+
+.dr-bin .dr-filters { flex-wrap: nowrap; flex-shrink: 0; overflow-x: auto; }
+html:root .dr-root .dr-bin .dr-filters button,
+html:root .dr-root .dr-bin-options > button,
+html:root .dr-root .dr-bin-options > select {
+  background: var(--dr-panel);
+  color: var(--dr-ink);
+  border: 1px solid var(--dr-line);
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 8px;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-shadow: none;
+}
+.dr-bin .dr-filters button { flex-shrink: 0; }
+html:root .dr-root .dr-bin .dr-filters button:hover,
+html:root .dr-root .dr-bin .dr-filters button:focus-visible,
+html:root .dr-root .dr-bin-options > :is(button, select):is(:hover, :focus-visible) { border-color: var(--dr-active); }
+html:root .dr-root .dr-bin .dr-filters button[aria-pressed="true"],
+html:root .dr-root .dr-bin-options > button[aria-pressed="true"] {
+  background: var(--dr-control);
+  color: var(--dr-active);
+  border-color: var(--dr-active);
+}
+.dr-manifest {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--dr-muted);
+  font-size: 12px;
+}
+.dr-manifest > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html:root .dr-root .dr-source-badge { padding: 0 6px; border: 1px solid var(--dr-line); border-radius: 999px; color: var(--dr-active); }
+html:root .dr-root .dr-source-badge[data-legacy="true"] { color: var(--dr-muted); }
+html:root .dr-root .dr-manifest button.dr-promotion {
+  padding: 0 2px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--dr-active);
+  text-decoration: underline;
+  box-shadow: none;
+}
