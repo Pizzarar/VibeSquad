@@ -18,6 +18,12 @@ let pw, exe, server, baseUrl, browser, unavailable;
 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 
+let launched, tearingDown = false;
+// Bounded steps (I2b2 r2): every browser-test has a per-test timeout; context/page creation and close are step-bounded, defaults capped.
+const T = { timeout: 120_000 };
+const newCtx = async (opts) => { const c = await withStepTimeout("browser.newContext", () => browser.newContext(opts), 15_000); c.setDefaultTimeout(30_000); c.setDefaultNavigationTimeout(30_000); return c; };
+const newPg = (c) => withStepTimeout("context.newPage", () => c.newPage(), 15_000);
+const closeCtx = (c) => withStepTimeout("context.close", () => c.close(), 5_000).catch(() => {});
 before(async () => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
@@ -36,14 +42,14 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
-  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
-  let abandoned = false;
-  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
-  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
+  // Whenever the launch settles (even after its step timed out or after() ran) the browser is recorded and, once teardown began, force-closed.
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
 });
 
 after(async () => {
-  await closeBrowser(browser);
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
 });
 
@@ -58,11 +64,11 @@ const HISTORY_WRAP = `(() => {
 })()`;
 
 async function openChat(theme, setup) {
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
+  const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
   if (setup) await setup(context); // routes must exist before the first request (e.g. the Storybook HEAD probe)
   await context.addInitScript(HISTORY_WRAP);
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
   await page.waitForTimeout(900);
@@ -72,10 +78,10 @@ async function openChat(theme, setup) {
 const pushes = (s) => s.h.filter((k) => k === "pushState").length;
 
 async function drive(t, theme) {
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
+  const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
   await context.addInitScript(HISTORY_WRAP);
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
@@ -117,21 +123,21 @@ async function drive(t, theme) {
   assert.equal(fwd.hlen, projState.hlen, `history.length unchanged across Forward (${projState.hlen} -> ${fwd.hlen})`);
 
   assert.deepEqual(errs, [], "no page errors");
-  await context.close();
+  await closeCtx(context);
 }
 
-test("B1 e2e: cross-project Back/Forward never pushState while a pop settles (dark)", async (t) => {
+test("B1 e2e: cross-project Back/Forward never pushState while a pop settles (dark)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   await drive(t, "dark");
 });
-test("B1 e2e: cross-project Back/Forward never pushState while a pop settles (light)", async (t) => {
+test("B1 e2e: cross-project Back/Forward never pushState while a pop settles (light)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   await drive(t, "light");
 });
 
 // (1)+(2) A pop settles over 2+ renders (stale render, BoringAde's navGen effect, boringShown catching up): 0 pushes. Then a user
 // click right after Back (no timer advance) is a real navigation: exactly 1 push (the old 1s window turned it into replaceState).
-test("B1 e2e: pop never pushes; an immediate user navigation after Back pushes exactly once", async (t) => {
+test("B1 e2e: pop never pushes; an immediate user navigation after Back pushes exactly once", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
@@ -150,11 +156,11 @@ test("B1 e2e: pop never pushes; an immediate user navigation after Back pushes e
   await page.waitForTimeout(900);
   const nav = await take();
   assert.equal(pushes(nav), 1, `Back then an immediate user navigation: exactly 1 pushState (got ${JSON.stringify(nav.h)})`);
-  await context.close();
+  await closeCtx(context);
 });
 
 // (3) Popping to an agent that cannot be represented (unknown id) must not leave the flag armed: the next user navigation pushes.
-test("B1 e2e: pop to an unknown agent, then a user navigation, still pushes", async (t) => {
+test("B1 e2e: pop to an unknown agent, then a user navigation, still pushes", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.evaluate(() => history.pushState(null, "", "?team=vibesquad&agent=no-such-agent")); // an entry the app cannot show
@@ -168,7 +174,7 @@ test("B1 e2e: pop to an unknown agent, then a user navigation, still pushes", as
   await page.waitForTimeout(900);
   const nav = await take();
   assert.ok(pushes(nav) >= 1, `flag cleared: the next user navigation pushes (got ${JSON.stringify(nav.h)})`);
-  await context.close();
+  await closeCtx(context);
 });
 
 // (a)-(d) R24/Gemini: the pop ends when BoringAde reports the settle, not when URLs match. Each case: land on a pop whose settled URL differs
@@ -182,7 +188,7 @@ async function mixedChat(page, take) {
   await page.waitForTimeout(900);
   await take();
 }
-test("B1 e2e (a,d): Back onto a mixed team=A&agent=<B's agent> entry: 0 pushes while settling; 3 clicks then push 3 entries", async (t) => {
+test("B1 e2e (a,d): Back onto a mixed team=A&agent=<B's agent> entry: 0 pushes while settling; 3 clicks then push 3 entries", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await mixedChat(page, take);
@@ -209,10 +215,10 @@ test("B1 e2e (a,d): Back onto a mixed team=A&agent=<B's agent> entry: 0 pushes w
   assert.equal(pushed, 3, `3 clicks after a mixed pop each push (>=1 entry; same-project) - got ${pushed}: ${JSON.stringify(urls)}`);
   assert.equal(end - len0, pushed - 1, "history.length = before + pushes - 1: the one Forward entry (?team=efi) was dropped by the first push");
   for (let i = trail.length - 2; i >= 0; i--) { await page.goBack(); await page.waitForTimeout(500); assert.equal(await page.evaluate(() => location.search), trail[i], `Back walks the pushed trail in order (${i})`); }
-  await context.close();
+  await closeCtx(context);
 });
 
-test("B1 e2e (b,c): Back to ?team=gone and to a non-canonical ?agent=..&team=.. entry: the next user nav pushes", async (t) => {
+test("B1 e2e (b,c): Back to ?team=gone and to a non-canonical ?agent=..&team=.. entry: the next user nav pushes", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const popped of ["?demo=&team=gone", "?demo=&agent=demo-aud&team=vibesquad"]) {
     const { context, page, take } = await openChat("dark");
@@ -226,12 +232,12 @@ test("B1 e2e (b,c): Back to ?team=gone and to a non-canonical ?agent=..&team=.. 
     await page.waitForTimeout(900);
     const nav = await take();
     assert.ok(pushes(nav) >= 1, `${popped}: the next user navigation pushes (got ${JSON.stringify(nav.h)})`);
-    await context.close();
+    await closeCtx(context);
   }
 });
 
 // (a) M1: the pop must not stick when BoringApp is not mounted (Storybook takeover etc.): the first user input ends it, so the next nav pushes.
-test("B1 e2e (a): a pop followed by a non-Boring route and then a user nav pushes", async (t) => {
+test("B1 e2e (a): a pop followed by a non-Boring route and then a user nav pushes", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.evaluate(() => { history.pushState(null, "", "?demo=&team=vibesquad&sb=1"); history.pushState(null, "", "?demo=&team=vibesquad"); });
@@ -244,11 +250,11 @@ test("B1 e2e (a): a pop followed by a non-Boring route and then a user nav pushe
   await page.waitForTimeout(900);
   const nav = await take();
   assert.ok(pushes(nav) >= 1, `a user nav after the pop pushes (got ${JSON.stringify(nav.h)})`);
-  await context.close();
+  await closeCtx(context);
 });
 
 // (b) L1: a double Back retargets: the screen lands on the 2nd target (rows[0]'s URL), and a click on a DIFFERENT agent pushes.
-test("B1 e2e (b): double Back lands on the 2nd target; a click on a different agent pushes", async (t) => {
+test("B1 e2e (b): double Back lands on the 2nd target; a click on a different agent pushes", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   const rows = (await sameProjectRows(page));
@@ -266,11 +272,11 @@ test("B1 e2e (b): double Back lands on the 2nd target; a click on a different ag
   const nav = await take();
   assert.ok(pushes(nav) >= 1, `a click on a different agent pushes (got ${JSON.stringify(nav.h)})`);
   assert.equal(nav.url, urls[2]);
-  await context.close();
+  await closeCtx(context);
 });
 
 // R28 M1: go(-2) over a mixed entry, Forward x2, Back x3: every pop lands on the right screen, history.length never changes, 0 pushes.
-test("B1 e2e: go(-2) over a mixed entry, Forward x2, Back x3 never pushes and never traps", async (t) => {
+test("B1 e2e: go(-2) over a mixed entry, Forward x2, Back x3 never pushes and never traps", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
@@ -301,7 +307,7 @@ test("B1 e2e: go(-2) over a mixed entry, Forward x2, Back x3 never pushes and ne
   await stepTo("Back 2", () => history.back(), chatUrl);
   const b3 = await stepTo("Back 3", () => history.back(), /team=vibesquad(&|$)(?!.*agent)/);
   assert.equal(b3.chat, false, "Back 3 walks out to the VibeSquad Overview (no trap)");
-  await context.close();
+  await closeCtx(context);
 });
 
 // urlSyncDecision: takeStorybookReplace honored; while a pop is active every write is replace-if-differs (the pop ends only on the
@@ -356,7 +362,7 @@ const B2_FROM_OVERVIEW = new Set(["f notification click from the Overview"]);
 const B2_FINAL = { "a Ctrl+K agent pick": "?demo=&team=efi&agent=demo-lead-ui", "b Needs-you row": "?demo=&team=efi&agent=demo-lead-efi", "c sidebar agent row": "?demo=&team=efi&agent=demo-lead-ui", "d project row": "?demo=&team=efi", "e notification click": "?demo=&team=efi&agent=demo-lead-ui", "f notification click from the Overview": "?demo=&team=efi&agent=demo-lead-ui", "g notification click with focus=needs-you": "?demo=&team=efi&agent=demo-lead-ui" };
 for (const [route, act] of Object.entries(B2_ROUTES)) {
   const fromOv = B2_FROM_OVERVIEW.has(route);
-  test(`B2 e2e (${route}): cross-project nav from ${fromOv ? "the Overview" : "a chat"} = exactly 1 entry, no mixed entry, one Back returns`, async (t) => {
+  test(`B2 e2e (${route}): cross-project nav from ${fromOv ? "the Overview" : "a chat"} = exactly 1 entry, no mixed entry, one Back returns`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page, take } = await openChat("dark");
     const errs = [];
@@ -385,7 +391,7 @@ for (const [route, act] of Object.entries(B2_ROUTES)) {
     assert.equal(s2.chat, s0.chat, "one Back shows the start screen again (not a dead Back)");
     assert.equal(pushes(s2), 0, `Back never pushes (${JSON.stringify(s2.h)})`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   });
 }
 
@@ -491,7 +497,7 @@ const overlordTile = async (page, team) => {
   return page.locator(sel).first().click();
 };
 
-test("U1 e2e (idea-997): the empty Start Overlord card has its own URL (?slot=overlord): one push; Back, Forward, reload restore it", async (t) => {
+test("U1 e2e (idea-997): the empty Start Overlord card has its own URL (?slot=overlord): one push; Back, Forward, reload restore it", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const theme of ["dark", "light"]) {
     const { context, page, take } = await openChat(theme);
@@ -511,11 +517,11 @@ test("U1 e2e (idea-997): the empty Start Overlord card has its own URL (?slot=ov
       to: { url: "?demo=&team=efi&slot=overlord", card: "Start Overlord", tab: null, chat: false },
     });
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
-test("U1 e2e (idea-997): opening another project's empty Overlord card from a chat is one entry (team + slot land together)", async (t) => {
+test("U1 e2e (idea-997): opening another project's empty Overlord card from a chat is one entry (team + slot land together)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.evaluate(() => { window.__w = []; for (const k of ["pushState", "replaceState"]) { const o = history[k].bind(history); history[k] = (...a) => { window.__w.push([k, String(a[2]).replace(/^.*\?/, "?")]); return o(...a); }; } });
@@ -534,11 +540,11 @@ test("U1 e2e (idea-997): opening another project's empty Overlord card from a ch
   assert.deepEqual(writes.map(([, u]) => u).filter((u) => u !== nav.sc.url), [], `no interim URL (${JSON.stringify(writes)})`);
   const back = await u1Step(page, take, "Back", () => page.goBack(), { url: chat.url, card: null, tab: null, chat: true });
   assert.equal(pushes(back.s), 0);
-  await context.close();
+  await closeCtx(context);
 });
 
 for (const [tab, label] of [["inbox", "Idea Inbox"], ["feed", "Standup"]]) {
-  test(`U1 e2e (idea-895): the ${label} tab has its own URL: one push; Back, Forward, reload restore it`, async (t) => {
+  test(`U1 e2e (idea-895): the ${label} tab has its own URL: one push; Back, Forward, reload restore it`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     for (const theme of ["dark", "light"]) {
       const { context, page, take } = await openChat(theme);
@@ -548,12 +554,12 @@ for (const [tab, label] of [["inbox", "Idea Inbox"], ["feed", "Standup"]]) {
       await take();
       await u1Drive(page, take, { label: `${label} tab (${theme})`, from: OV("vibesquad"), act: () => page.locator(`[data-testid="boring-tab-${tab}"]`).click(), to: OV("vibesquad", tab) });
       assert.deepEqual(errs, [], "no page errors");
-      await context.close();
+      await closeCtx(context);
     }
   });
 }
 
-test("U1 e2e (idea-895): the sub-tab resets on project change; Back restores the old project's tab, Forward and reload the new Overview", async (t) => {
+test("U1 e2e (idea-895): the sub-tab resets on project change; Back restores the old project's tab, Forward and reload the new Overview", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const tab of ["inbox", "feed"]) {
     const { context, page, take } = await openChat("dark");
@@ -582,16 +588,16 @@ test("U1 e2e (idea-895): the sub-tab resets on project change; Back restores the
     await page.goBack();
     await page.waitForTimeout(900);
     assert.deepEqual(await screenOf(page), OV("vibesquad", tab), "cross-project Back restores the tab its entry names");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
-test("U1 e2e: unknown ?slot= / ?tab= values fall back to the Overview and are dropped from the URL", async (t) => {
+test("U1 e2e: unknown ?slot= / ?tab= values fall back to the Overview and are dropped from the URL", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+  const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   await context.addInitScript(HISTORY_WRAP);
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   for (const q of ["slot=nope", "tab=bogus", "slot=nope&tab=bogus", "tab=overview"]) {
@@ -603,7 +609,7 @@ test("U1 e2e: unknown ?slot= / ?tab= values fall back to the Overview and are dr
     assert.equal(sc.url, "?demo=&team=vibesquad", `${q}: the canonical Overview URL`);
   }
   assert.deepEqual(errs, [], "no page errors");
-  await context.close();
+  await closeCtx(context);
 });
 
 // U1 unit: the real serializeUrlState / parseUrlState (extracted from CommandPalette.tsx) + urlSyncScreen.
@@ -654,13 +660,13 @@ test("U1: serializeUrlState/parseUrlState round-trip slot and tab with agent, vi
 
 // U1 + Storybook (?sb=) coexistence: the takeover unmounts BoringApp; the entry keeps its ?tab= / ?slot=, and leaving Storybook
 // (Esc on a cold ?sb= link strips ?sb= in place) lands on the screen the URL names.
-test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closing it lands on that tab / card", async (t) => {
+test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closing it lands on that tab / card", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const [q, want] of [["team=vibesquad&tab=inbox", OV("vibesquad", "inbox")], ["team=efi&slot=overlord", { url: "?demo=&team=efi&slot=overlord", card: "Start Overlord", tab: null, chat: false }]]) {
-    const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+    const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(HISTORY_WRAP);
     await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-    const page = await context.newPage();
+    const page = await newPg(context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.goto(`${baseUrl}/?demo=&${q}&sb=vibesquad`, { waitUntil: "domcontentloaded" });
@@ -674,7 +680,7 @@ test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closi
     const sc = await screenOf(page);
     assert.deepEqual({ url: sc.url, card: sc.card, tab: sc.tab, chat: sc.chat }, want, `${q}: closing Storybook lands on the URL's screen`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
@@ -685,7 +691,7 @@ const crumbOf = (page) => page.evaluate(() => [...document.querySelectorAll(".bo
 const sortedQ = (u) => [...new URLSearchParams(u)].map((kv) => kv.join("=")).sort().join("&");
 
 // M1: the BoringApp unmount (screen keys cleared) must never write history; a key-order-only difference is the same URL.
-test("U1 r2 e2e (R33 M1): opening Storybook is +1 entry; Esc goes back to the screen before it; Back then leaves Storybook behind", async (t) => {
+test("U1 r2 e2e (R33 M1): opening Storybook is +1 entry; Esc goes back to the screen before it; Back then leaves Storybook behind", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const tab of ["overview", "inbox"]) {
     const { context, page, take } = await openChat("dark", withStorybook);
@@ -721,17 +727,17 @@ test("U1 r2 e2e (R33 M1): opening Storybook is +1 entry; Esc goes back to the sc
     assert.equal(await page.locator(".boring-sidebar").count(), 1, `${tab}: Back does not reopen Storybook`);
     assert.deepEqual(await screenOf(page), OV("vibesquad", "feed"), `${tab}: Back lands on the entry before (Standup)`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
 // Gemini Major 1: ?slot= / ?tab= of the URL BoringApp mounts on belong to that URL's team only.
-test("U1 r2 e2e (Gemini Major 1): a fallback view on cold load never adopts the unknown team's ?tab= / ?slot=", async (t) => {
+test("U1 r2 e2e (Gemini Major 1): a fallback view on cold load never adopts the unknown team's ?tab= / ?slot=", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+  const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   await context.addInitScript(HISTORY_WRAP);
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   for (const q of ["team=gone&tab=inbox", "team=gone&tab=standup", "team=gone&slot=overlord"]) {
     await page.goto(`${baseUrl}/?demo=&${q}`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
@@ -740,10 +746,10 @@ test("U1 r2 e2e (Gemini Major 1): a fallback view on cold load never adopts the 
     assert.deepEqual({ card: sc.card, tab: sc.tab, chat: sc.chat }, { card: null, tab: "overview", chat: false }, `${q}: the fallback project's Overview tab`);
     assert.doesNotMatch(sc.url, /[?&](tab|slot)=/, `${q}: no stale key in the URL (${sc.url})`);
   }
-  await context.close();
+  await closeCtx(context);
 });
 
-test("U1 r2 e2e (Gemini Major 1): Storybook over a tab, then a Ctrl+K project switch lands on the new project's Overview tab", async (t) => {
+test("U1 r2 e2e (Gemini Major 1): Storybook over a tab, then a Ctrl+K project switch lands on the new project's Overview tab", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const tab of ["inbox", "feed"]) {
     const { context, page, take } = await openChat("dark", withStorybook);
@@ -761,24 +767,24 @@ test("U1 r2 e2e (Gemini Major 1): Storybook over a tab, then a Ctrl+K project sw
     await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
     await page.waitForTimeout(900);
     assert.deepEqual(await screenOf(page), OV("efi"), `${tab}: Ctrl+K to Main Game Project shows its Overview tab (no stale tab)`);
-    await context.close();
+    await closeCtx(context);
   }
 });
 
 // Gemini Major 2: on a real server the URL's team can resolve after BoringApp mounted (registry / roster arrive late); its ?tab= must
 // survive that. /api/teams answers late with an extra project, so the first render shows a fallback view.
-test("U1 r2 e2e (Gemini Major 2): cold load of ?team=<late>&tab=inbox keeps the tab when the team's view resolves after mount", async (t) => {
+test("U1 r2 e2e (Gemini Major 2): cold load of ?team=<late>&tab=inbox keeps the tab when the team's view resolves after mount", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { readFileSync } = await import("node:fs");
   const reg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
   const late = { ...reg, teams: [...reg.teams, { id: "late", name: "Late Project", color: "#4a9", paths: ["late"], lanes: [{ id: "late", name: "Late", paths: ["late"] }] }] };
   for (const [q, want] of [["tab=inbox", "inbox"], ["tab=standup", "feed"]]) {
-    const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+    const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(HISTORY_WRAP);
     await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
     let served = 0;
     await context.route("**/api/teams", async (r) => { if (r.request().method() !== "GET") return r.fulfill({ status: 404, body: "nf" }); served++; await new Promise((res) => setTimeout(res, 1500)); r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(late) }); });
-    const page = await context.newPage();
+    const page = await newPg(context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.goto(`${baseUrl}/?demo=&team=late&${q}`, { waitUntil: "domcontentloaded" });
@@ -792,13 +798,13 @@ test("U1 r2 e2e (Gemini Major 2): cold load of ?team=<late>&tab=inbox keeps the 
     const sc = await screenOf(page);
     assert.deepEqual({ url: sc.url, card: sc.card, tab: sc.tab, chat: sc.chat }, OV("late", want), `${q}: the late project shows the URL's tab`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
 // Same root, pre-existing since SB5/R5-4: over an Overview reached from a chat (the pane still holds that agent), BoringApp's unmount
 // cleared its shown agent, urlAgentId flipped to the pane's agent, and sbNav closed Storybook the moment it opened (landing in the chat).
-test("U1 r2 e2e (R33 M1): Storybook over an Overview reached from a chat stays open; Esc goes back to that Overview", async (t) => {
+test("U1 r2 e2e (R33 M1): Storybook over an Overview reached from a chat stays open; Esc goes back to that Overview", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark", withStorybook);
   const errs = [];
@@ -831,11 +837,11 @@ test("U1 r2 e2e (R33 M1): Storybook over an Overview reached from a chat stays o
   assert.equal(back.url, "?demo=&team=vibesquad&agent=demo-aud", "Back lands on the Audit chat entry");
   assert.equal(back.chat, true);
   assert.deepEqual(errs, [], "no page errors");
-  await context.close();
+  await closeCtx(context);
 });
 
 // UX m1: the breadcrumb names the sub-tab on screen (SPEC R2 #4: breadcrumb derived from what's on screen).
-test("U1 r2 e2e (R33 m1): the breadcrumb names the Idea Inbox / Standup Feed tab, Overview otherwise", async (t) => {
+test("U1 r2 e2e (R33 m1): the breadcrumb names the Idea Inbox / Standup Feed tab, Overview otherwise", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await openChat("dark");
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Overview"]);
@@ -849,7 +855,7 @@ test("U1 r2 e2e (R33 m1): the breadcrumb names the Idea Inbox / Standup Feed tab
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Overview"]);
   assert.deepEqual(await screenOf(page), OV("vibesquad"));
-  await context.close();
+  await closeCtx(context);
 });
 
 // U1 r2 unit (R33 M1): the real urlSyncDecision: a key-order-only difference is the same URL (no write), any value change still writes.
@@ -922,7 +928,7 @@ test("P3: serializeUrlState/parseUrlState/sameQuery/urlSyncScreen carry ?lane= a
 const laneHead = (page) => page.evaluate(() => (document.querySelector('[data-testid="boring-lane-no-agent-head"]')?.textContent ?? "").trim() || null);
 const LANE_CARD = { url: "?demo=&team=vibesquad&lane=runner-pilot", card: "Start Brainstorm", tab: null, chat: false };
 
-test("P3 e2e (idea-1000): a lane's empty card has its own URL (?lane=): one push; go elsewhere, Back shows the card, Forward returns, reload keeps it", async (t) => {
+test("P3 e2e (idea-1000): a lane's empty card has its own URL (?lane=): one push; go elsewhere, Back shows the card, Forward returns, reload keeps it", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   const errs = [];
@@ -955,15 +961,15 @@ test("P3 e2e (idea-1000): a lane's empty card has its own URL (?lane=): one push
   await u1Reload(page, "lane card", LANE_CARD);
   assert.equal(await laneHead(page), "Runner Pilot · Lead idle · no Brainstorm", "reload shows the lane's card");
   assert.deepEqual(errs, [], "no page errors");
-  await context.close();
+  await closeCtx(context);
 });
 
-test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=lead): load, go elsewhere, Back, Forward, reload", async (t) => {
+test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=lead): load, go elsewhere, Back, Forward, reload", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+  const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   await context.addInitScript(HISTORY_WRAP);
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   // ?riff=1: the demo's Bug Chaser lane has a Brainstorm and no Lead.
@@ -1005,10 +1011,10 @@ test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=le
   assert.equal(pushes(s4), 0, "reload writes no entry");
   assert.equal(await laneHead(page), head, "reload shows the Lead card");
   assert.deepEqual(errs, [], "no page errors");
-  await context.close();
+  await closeCtx(context);
 });
 
-test("P3 e2e (Bor3): the split's right-pane lane card (rightCard) writes no URL key and no history entry", async (t) => {
+test("P3 e2e (Bor3): the split's right-pane lane card (rightCard) writes no URL key and no history entry", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
@@ -1025,17 +1031,17 @@ test("P3 e2e (Bor3): the split's right-pane lane card (rightCard) writes no URL 
   assert.doesNotMatch(s1.url, /[?&](lane|slot|role)=/);
   assert.deepEqual(s1.h, [], `no history write (${JSON.stringify(s1.h)})`);
   assert.equal(s1.hlen, s0.hlen);
-  await context.close();
+  await closeCtx(context);
 });
 
 // ── S1 (PLAN_DESK_SWEEP_1127; idea-1096, idea-1104, idea-1105): empty Lead cell/pill + split + reload ─────────────────────────────────
 for (const theme of ["dark", "light"]) {
-  test(`S1 e2e (${theme}, 1920): empty Lead cell & pill keep split and show Lead card; reload keeps card and right pane`, async (t) => {
+  test(`S1 e2e (${theme}, 1920): empty Lead cell & pill keep split and show Lead card; reload keeps card and right pane`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
-    const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
+    const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
     await context.addInitScript(HISTORY_WRAP);
     await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"})); }catch{}`);
-    const page = await context.newPage();
+    const page = await newPg(context);
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
@@ -1104,6 +1110,6 @@ for (const theme of ["dark", "light"]) {
     assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "right pane is not the empty picker");
 
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   });
 }
