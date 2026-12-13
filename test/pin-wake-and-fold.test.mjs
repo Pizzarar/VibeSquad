@@ -226,7 +226,7 @@ test("(4) describeIdeaAction returns 'Wakes <Team>'s Buddy and sends your idea.'
     describeIdeaAction({
       mode: "existing",
       teamName: "",
-      profile: "Brainstorm - Claude",
+      profile: "Brainstorm",
       targetPin: { lane: { name: "Android App" }, brainstorm: null },
     }),
     "Wakes Android App's Buddy and sends your idea.",
@@ -235,7 +235,7 @@ test("(4) describeIdeaAction returns 'Wakes <Team>'s Buddy and sends your idea.'
     describeIdeaAction({
       mode: "existing",
       teamName: "",
-      profile: "Brainstorm - Claude",
+      profile: "Brainstorm",
       targetPin: { lane: { name: "Android App" }, brainstorm: { agent: { id: "bs-1" } } },
     }),
     "Goes to Android App's Buddy.",
@@ -244,7 +244,7 @@ test("(4) describeIdeaAction returns 'Wakes <Team>'s Buddy and sends your idea.'
     describeIdeaAction({
       mode: "existing",
       teamName: "",
-      profile: "Brainstorm - Claude",
+      profile: "Brainstorm",
       targetPin: null,
     }),
     "Goes to team's inbox (no Buddy live).",
@@ -289,7 +289,7 @@ test("(5) createPin and vs pin new reopen a same-squad done or removed lane inst
     saveTeams: async (updater) => {
       teams = updater(teams);
     },
-    lastProfile: "Brainstorm - Gemini",
+    lastProfile: "Brainstorm",
     fetch: async (url, init) => {
       if (init?.method === "POST") {
         const body = JSON.parse(init.body);
@@ -305,7 +305,7 @@ test("(5) createPin and vs pin new reopen a same-squad done or removed lane inst
   assert.equal(teams[0].lanes[0].id, "bug-chaser");
   assert.equal(teams[0].lanes[0].state, "pinned");
   assert.equal(teams[0].lanes[0].removedAt, undefined);
-  assert.equal(teams[0].lanes[0].lastProfile, "Brainstorm - Gemini");
+  assert.equal(teams[0].lanes[0].lastProfile, "Brainstorm");
   assert.deepEqual(teams[0].lanes[0].aliases, ["bugc"]);
   assert.match(savedBrief, /Keep existing decisions\./);
   assert.match(savedBrief, /## Open\n- chase spawn hang\n  and shim\n/);
