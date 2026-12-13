@@ -65,14 +65,14 @@ test("Mark complete is safe to retry after the lead retire throws", async () => 
     archive: async () => {},
     saveTeams: async (update) => void (teams = update(teams)),
   };
-  const bs = { agent: { id: "bs", status: "idle", labels: { profile: "Brainstorm - Gemini" } } };
+  const bs = { agent: { id: "bs", status: "idle", labels: { profile: "Brainstorm" } } };
   const lead = { agent: { id: "lead", status: "idle", labels: {} } };
   const first = { squad: teams[0], lane: teams[0].lanes[0], brainstorm: bs, lead, workers: [] };
 
   assert.deepEqual(await runMarkComplete(first, fx), { ok: true });
   const lane1 = teams[0].lanes[0];
   assert.equal(lane1.state, "done", "state is saved even when retire throws on the lead");
-  assert.equal(lane1.lastProfile, "Brainstorm - Gemini", "profile is kept before the Brainstorm is archived");
+  assert.equal(lane1.lastProfile, "Brainstorm", "profile is kept before the Brainstorm is archived");
   assert.deepEqual(retired, ["bs"]);
 
   // Retry: the Brainstorm is gone now, the pin is rebuilt from teams.json.
@@ -81,7 +81,7 @@ test("Mark complete is safe to retry after the lead retire throws", async () => 
   assert.deepEqual(await runMarkComplete(retry, fx), { ok: true });
   const lane2 = teams[0].lanes[0];
   assert.equal(lane2.state, "done");
-  assert.equal(lane2.lastProfile, "Brainstorm - Gemini");
+  assert.equal(lane2.lastProfile, "Brainstorm");
   assert.equal(brief.match(/^Done 2026-11-01$/gm)?.length, 1, "exactly one Done line after the retry");
   assert.deepEqual(retired, ["bs", "lead"]);
   assert.equal(pinsForSquad({ team: teams[0], lanes: [{ lane: lane2, members: [] }], members: [] }).done.length, 1);
