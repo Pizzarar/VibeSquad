@@ -8,10 +8,39 @@ import { spawn } from 'node:child_process';
 import { spawnCaptureOffLoop } from './spawn-off-loop.mjs';
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'ksh', 'tcsh', 'csh', 'nu', 'cmd', 'powershell', 'pwsh']);
+const POSIX_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'ksh', 'tcsh', 'csh']);
 const imageOf = (name) => String(name ?? '').split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+
 // A tool shell's launcher (Claude Code: shell-snapshots / CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; agy/gemini PowerShell:
 // `-Command "try { $OutputEncoding ...`) is always work, whatever its command mentions.
 const TOOL_SHELL = /shell-snapshots|CLAUDE_CODE_SHELL_LAUNCHER|\$OutputEncoding/i;
+const SHELL_META_RE = /[;&|`$()<>\r\n]/;
+const POSIX_SH_C_RE = /^(?:"[^"]+"|'[^']+'|\S+)\s+-c\s+([\s\S]+)$/;
+const CMD_C_RE = /^(?:"[^"]+"|'[^']+'|\S+)(?:\s+\/[a-z](?::\S+)?)*\s+\/c\s+([\s\S]+)$/i;
+// Exact launcher allowlist for runner-spawned npx trees (`runner/adapters/acp.mjs` codexAcpLaunch):
+// `npx-cli.js -y @agentclientprotocol/codex-acp` spawns `sh -c codex-acp` (POSIX) or `cmd.exe /d /s /c codex-acp` (Windows).
+// Disallows spaces and extra arguments so tool shells mentioning `codex-acp` (e.g. `bash -c "node scripts/codex-acp"`,
+// `bash -c "codex-acp --help"`) never qualify.
+const PROVIDER_LAUNCHER_BIN_RE = /^(?:[^\s"']*[\\/])?codex-acp(?:\.(?:cmd|exe))?$/i;
+
+// idea-2482: a direct-child shell of rootPid whose command is ONLY the codex-acp launcher bin is part of the CLI, not
+// background work. Rejects TOOL_SHELL launchers, POSIX `-l`/`-lc` tool shells, script invocations (`sh <script>`),
+// compound shell syntax (`&&`, `;`, `|`, redirects, subshells), and any command with arguments.
+function isProviderLauncherShell(p) {
+  const cmd = String(p?.cmd ?? '').trim();
+  if (!cmd || TOOL_SHELL.test(cmd)) return false;
+  const img = imageOf(p?.name);
+  let m = null;
+  if (img === 'cmd') m = CMD_C_RE.exec(cmd);
+  else if (POSIX_SHELLS.has(img)) m = POSIX_SH_C_RE.exec(cmd);
+  if (!m) return false;
+  let inner = m[1].trim();
+  if (!inner || SHELL_META_RE.test(inner)) return false;
+  if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+    inner = inner.slice(1, -1).trim();
+  }
+  return PROVIDER_LAUNCHER_BIN_RE.test(inner);
+}
 // An MCP server a CLI (or a wrapper it runs, e.g. `opencode serve`) launched, maybe via a shell (`cmd /c npx some-mcp`):
 // real launcher shapes only, never a bare "mcp" substring (`npm run test:mcp`, `node scripts/check-mcp.mjs` are work).
 const END = String.raw`(?=$|[\s"'@])`;
@@ -54,7 +83,11 @@ export function backgroundWork(procs, rootPid) {
       seen.add(c.pid);
       if (parent?.createdMs && c.createdMs && c.createdMs + Math.max(50, c.createdTolMs ?? 0, parent.createdTolMs ?? 0) < parent.createdMs) continue; // createdTolMs: ps etimes is whole seconds, read per row
       if (isSidecar(c)) continue; // at any depth: wrapper CLIs start their MCP servers one level down
-      if (SHELLS.has(imageOf(c.name))) { out.push({ pid: c.pid, name: imageOf(c.name), cmd: shellCmdTail(c.cmd, 240), ...(c.createdMs ? { createdMs: c.createdMs } : {}) }); continue; } // createdMs: a restart drain refuses holds on work started after it (Runner._drainRefusesHold)
+      if (SHELLS.has(imageOf(c.name))) {
+        if (pid === rootPid && isProviderLauncherShell(c)) { walk(c.pid); continue; } // direct child of provider root only (e.g. npx's `sh -c codex-acp`), not work; children can still be real work
+        out.push({ pid: c.pid, name: imageOf(c.name), cmd: shellCmdTail(c.cmd, 240), ...(c.createdMs ? { createdMs: c.createdMs } : {}) });
+        continue;
+      } // createdMs: a restart drain refuses holds on work started after it (Runner._drainRefusesHold)
       walk(c.pid);
     }
   };
