@@ -126,6 +126,11 @@ test("idea-2471: an alias-prefixed writer id (agy/gpt-6.2-sol) names the model's
   // A bare alias still reads as the provider's own family (gemini), and a two-family id still refuses (r4).
   assert.equal(reviewFamilyOf("agy"), "gemini");
   assert.equal(reviewFamilyOf("antigravity-cli/claude-gpt"), "");
+  // r5 (rn-165ac79591d4 M1): the routeName "gemini" spells a family, so it is not a neutral head over another family's
+  // leaf: the r4 whole-id guard refuses the two-family token instead of silently dropping "gemini/" (was: the leaf's family).
+  assert.equal(reviewFamilyOf("gemini/gpt-6.2-sol"), "");
+  assert.equal(reviewFamilyOf("gemini/claude-opus-5-5"), "");
+  assert.equal(reviewFamilyOf("gemini/gemini-4-neon"), "gemini", "an own-family head still strips");
 });
 
 test("formatReviewWaits: capped text names family + reset + retry hint; pinned text; no-family text", () => {

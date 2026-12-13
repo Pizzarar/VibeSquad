@@ -826,7 +826,8 @@ function customFamilyRow(id) {
 /** A built-in or custom provider id. */
 export function isKnownProvider(id) {
   const p = String(id ?? "").trim().toLowerCase();
-  return Boolean(p && (PROVIDERS[p] || customProviders().has(p)));
+  // r5 (rn-165ac79591d4 L1): own-key read — a prototype key ("constructor") is not a known provider.
+  return Boolean(p && (Object.hasOwn(PROVIDERS, p) || customProviders().has(p)));
 }
 
 /** Explicit providers.disabled switches include individual route pools and registered custom providers. */
@@ -859,10 +860,12 @@ export function lineageOfModel(model) {
 
 /** Families a provider (or route pool) serves, from its model rows, the lineages it runs without a row, and its own family. */
 export function servedFamilies(providerOrPool) {
-  const pool = ROUTE_POOLS[providerOrPool];
+  // r5 (rn-165ac79591d4 L1): own-key reads — a prototype key ("constructor") is neither a pool nor a provider row
+  // (before, it read the Object constructor and threw on `.models.filter`).
+  const pool = Object.hasOwn(ROUTE_POOLS, providerOrPool) ? ROUTE_POOLS[providerOrPool] : undefined;
   // opencode-go serves any lineage its models have: no fixed list (familyOfProviderModel answers by lineage).
   if (pool) return pool.family ? [pool.family] : [];
-  const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
+  const p = (Object.hasOwn(PROVIDERS, providerOrPool) ? PROVIDERS[providerOrPool] : undefined) ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
   // r1: a custom provider's claims (built-in families it named) are families it may serve (fail-closed set).
   return [...new Set([p.family, ...p.models.filter((r) => r.status !== "watch" && !ROUTE_POOLS[r.pool]?.modelPrefix).map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
@@ -878,7 +881,9 @@ export function servedFamilies(providerOrPool) {
  */
 export function familyOfProviderModel(provider, model = "") {
   // opencode-go: `opencode` running an `opencode-go/<model>` id is the Go pool, whatever name the caller used.
-  const pool = ROUTE_POOLS[poolOfRun(provider, model) || provider];
+  // r5 (rn-165ac79591d4 L1): own-key reads — a prototype key ("constructor") is neither a pool nor a provider row.
+  const poolKey = poolOfRun(provider, model) || provider;
+  const pool = Object.hasOwn(ROUTE_POOLS, poolKey) ? ROUTE_POOLS[poolKey] : undefined;
   if (pool?.modelPrefix) return lineageOfModel(model); // by lineage alone; "" (unknown, fails closed) for an unknown id
   if (pool) {
     // B6: a lineage-strict pool (opencode-qwen / opencode-llama) running a model of another known lineage is unknown
@@ -886,7 +891,7 @@ export function familyOfProviderModel(provider, model = "") {
     const lin = pool.lineageStrict ? lineageOfModel(model) : "";
     return lin && lin !== pool.family ? "" : pool.family;
   }
-  const p = PROVIDERS[provider];
+  const p = Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider] : undefined;
   if (!p) return customFamilyOfModel(provider, model);
   if (!String(model ?? "").trim()) return p.family;
   const served = servedFamilies(provider);
@@ -1005,7 +1010,8 @@ export function providerOfRouteName(raw) {
 export function providerOfAlias(raw) {
   const n = String(raw ?? "").trim().toLowerCase();
   if (!n) return "";
-  if (PROVIDERS[n]) return n;
+  // r5 (rn-165ac79591d4 L1): own-key read — "constructor" / "__proto__" (prototype keys) never resolve.
+  if (Object.hasOwn(PROVIDERS, n)) return n;
   for (const [id, p] of Object.entries(PROVIDERS)) if ((p.routeNames ?? []).includes(n)) return id;
   return customProviders().has(n) ? n : "";
 }
