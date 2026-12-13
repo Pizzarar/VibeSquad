@@ -220,10 +220,9 @@ test("provider gate catches arguments, cases, keys, comparisons and default stri
 });
 
 test("P2 routing code uses registry provider names", () => {
-  // Only the exact legacy profile identifiers and the on-disk usage filename may name a provider.
+  // Only the exact legacy profile identifiers may name a provider.
   const allowed = {
     "server/role-route": ["Implement - Gemini (trial)", "Lead - Gemini"],
-    "server/limits-read": ["opencode-go-usage.json"],
   };
   for (const file of ["server/role-route", "server/spawn-route", "server/stakes-ladder", "server/route-override",
     "server/spawn-reason", "server/limits-read", "runner/measure", "runner/runner"]) {

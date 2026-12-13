@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
 import { redactSecrets } from './log.mjs';
+import { CODEX_USAGE_STATE_FILE } from './usage-state-files.mjs';
 import { providerOfRouteName } from '../server/provider-registry.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
 
@@ -593,7 +594,7 @@ export const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage'
 export const OPENCODE_GO_PROVIDER = 'opencode-go';
 export const GO_USAGE_POLL_INTERVAL_MS = 30 * 60_000;
 export const GO_USAGE_MAX_BACKOFF_MS = 6 * 3600_000;
-export const GO_USAGE_STATE_FILE = 'opencode-go-usage.json';
+export { GO_USAGE_STATE_FILE } from './usage-state-files.mjs';
 const GO_FETCH_TIMEOUT_MS = 15_000;
 const GO_WINDOW_KEYS = Object.freeze({
   rolling: '5h', '5h': '5h', five_hour: '5h', fiveHour: '5h',
@@ -766,7 +767,6 @@ export function createOpencodeGoUsagePoller({
 
 // ---- Codex rollout usage (usa-101) ----------------------------------------------------------------------------------
 const CODEX_USAGE_POLL_INTERVAL_MS = 30 * 60_000;
-const CODEX_USAGE_STATE_FILE = 'codex-usage.json';
 export const CODEX_LIMITS_PROVIDER = providerOfRouteName('openai');
 // Codex's rollout protocol identifies the subscription bucket with this wire id.
 const CODEX_SUBSCRIPTION_LIMIT_ID = /^codex$/;

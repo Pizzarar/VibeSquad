@@ -24,6 +24,7 @@ import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 // import-time side effects, and none of them import back into this module (no cycle). turnCapsFromEnv is a pure env read.
 import { codexListedModels } from "./codex-models.mjs";
 import { turnCapsFromEnv } from "../runner/runner.mjs";
+import { CODEX_LIMITS_PROVIDER } from "../runner/limits.mjs";
 import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./profiles.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -4548,7 +4549,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const rt = readyOf(id);
     return {
       id, label: r.label, family: r.family, custom: r.custom, status, statusDetail,
-      ...(id === "codex" && codexPlanType ? { planType: codexPlanType } : {}),
+      ...(id === CODEX_LIMITS_PROVIDER && codexPlanType ? { planType: codexPlanType } : {}),
       limits: r.limits, credits: r.credits, subCaps: subCapsOf.get(id) ?? [],
       ...(PROVIDER_SUB_ACCOUNTS[id] ? { subAccounts: buildSubAccounts({ id, r, rowCapped: cappedIds.has(id), subCaps: subCapsOf.get(id) ?? [], subAcc, dayList, goUsage, now }) } : {}),
       agents: { live: r.live, byRole: r.byRole },
