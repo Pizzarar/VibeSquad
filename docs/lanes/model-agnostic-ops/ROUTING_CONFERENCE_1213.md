@@ -94,11 +94,13 @@ Expect zero failures, only promoted pools in automatic chains, direct API absent
 - **Quota policy** — Adopt headroom spill with one concurrent unknown-quota canary per approved Codex role (recommended), or keep fixed ordering and manual Codex picks.
 - **Blocked normal Review** — Wait for an independent Gemini or Sonnet reviewer (recommended), or require an explicit owner exception for Opus.
 
-## 5. One Buddy, Sonnet leads, no Opus or Neon?
+## 5. One Buddy per project, using the existing RiffBot
 
-Owner question, Dec 12 at 8:25 PM ET. **Use one front door per Squad, leave specialist Buddies available on demand, and test Sonnet leadership separately. Keep Neon available for independent review while alternatives qualify.** This is a scenario beyond the approved Mod4 changes.
+**Dec 12, 8:35 PM ET clarification.** Make each Squad's RiffBot its only brainstorming agent, on any suitable model. Keep feature lanes, their leads and their parallel execution. The owner is asking about Opus and Neon as Buddies only. Worker, independent Review and security routes stay intact. Per5's GPT review restriction (`idea-2231`, `docs/lanes/perfection/SPAWN_LEAKS_1213.md:16-17`) is unaffected.
 
-### What could actually be saved?
+**Recommendation.** Pilot this in VibeSquad first. That would take 20 current Buddy sessions to one, including the hub. Keep the old chats readable and stop creating new lane Buddies during the pilot. One Buddy per Squad keeps unrelated projects and permissions apart. It also serializes owner conversations within a project, so avoid sending routine worker results to RiffBot.
+
+### Wake cost and savings
 
 I used the live Usage JSON with `?since=2026-12-12&until=2026-12-12`. Its `byRole` reports turns and tokens, with no idle/active run split (`server/providers-catalog.mjs:5082-5089`). Provider `agents.byRole` counts recent unfinished runs (`:4217,4461-4464`). For actual counts I joined `listRunnerAgentsLive` (`cli/vs.mjs:805-833`) to per-id runner events, using the same usage and turn_done rules (`server/providers-catalog.mjs:637-652,721-724,743`). Day totals reconcile exactly to `byRole`. Current means unarchived Buddy still holding the role, created before day end. Idle here means zero completed turns that day. All idle rows also had zero usage.
 
@@ -107,37 +109,39 @@ I used the live Usage JSON with `?since=2026-12-12&until=2026-12-12`. Its `byRol
 | All Squads | 97 / 16 | 18 | 247 | 100,337,130 | 121 |
 | VibeSquad alone | 11 / 9 | 10 | 192 | 79,264,681 | 77 |
 
-The switches are time-ordered Buddy completions, including automated work. They approximate interleaving, not owner message counts. Across Squads, 92.54M Buddy tokens were cache reads. @mod and @rel alone handled 159 of VibeSquad's 192 turns. Centralization leaves that work in place.
+The 77 switches count consecutive completions in different lanes, including automated work. They approximate how often one thread might change subject. @mod and @rel accounted for 159 of the 192 turns. No usage arose from the 11 idle sessions. Across Squads, 92.54M of the 100.34M tokens were cache reads.
 
-| Change, same daily workload | Traffic moved or avoided | Estimated net tokens saved/day |
-|---|---|---|
-| Remove idle Buddies | 0 tokens | 0 |
-| Shared VibeSquad Buddy | Up to 79.26M tokens handled centrally | Budget 0. A 10% reduction in duplicate work saves 7.93M. An extra 20k read on each of 192 turns costs 3.84M before tool calls. |
-| Every lead on Sonnet | Of 680.94M lead tokens across Squads, 675.44M were Opus. Beyond Mod4, only 168.64M more move (Hub 60.71M, @bug 73.12M, @rel 34.80M). | ~0 at equal turns and length. 5% extra work on the exceptions costs 8.43M. Sonnet still uses Claude quota. |
-| Remove every Opus and Neon variant | Usage `rows` gives 1,453.01M Opus + 36.83M Neon = 1,489.84M/day to replace, including leads and Buddies above | ~0 at parity. A 5% retry overhead adds ~74.5M. Only traffic sent outside Claude relieves its token load at equal length. |
+**The saving comes from shorter wakes.** I summed the first positive `usage.inputTokens` between consecutive `turn_done` boundaries per Buddy on the same day. All 192 VibeSquad turns had a sample, median 104,026, 142 above 80k, total 19.69M. This measures the first call including cached input. Subsequent tool calls, output and restart overhead remain outside this estimate.
 
-These are one-day sensitivity estimates with cached input included. Do not add overlapping rows or equate token volume with subscription percentage. Measure accepted work, rework, quota burn and response delay alongside tokens.
+| Mean first input after consolidation | Daily first inputs at 192 turns | Change vs 19.69M |
+|---|---:|---:|
+| 60k | 11.52M | 8.17M saved |
+| 80k | 15.36M | 4.33M saved |
+| 138k | 26.50M | 6.80M extra |
 
-### A. Shared brainstorming and handoff cadence
+`vs who brainstorm` returned RiffBot idle at 138k (`rn-cf9d78d4bd37`). Start the pilot with a fresh brief. Simply forwarding every wake to that existing thread risks increasing traffic. Break-even before overhead is ~102.6k per first input. At 80k, even an additional 5k read per switch outside the first call costs ~0.39M/day. Count actual total Buddy **and lead** traffic to catch work displaced onto leads.
 
-- A Buddy per lane keeps parallel conversations, brief history and recipients separate. One shared thread reduces pin clutter and repeated setup but serializes competing questions and can carry decisions into the wrong project. The existing hub Buddy can already start a first Buddy in its own Squad (`server/buddy-restart-auth.mjs:3-5`). Reuse that path. Keep @rel reachable because release handoff explicitly addresses its Buddy (`server/profiles.mjs:50`).
-- On each topic switch save the current @lane, decision, open question and plan path. Load only the destination brief. At approval update that lane's SPEC/TASKS, send the plan and exact approval scope to `vs who lead --lane <code>` in the destination Squad, confirm receipt and park undecided items in its inbox. Unqualified `vs who lead` would select the hub. See `server/profiles.mjs:87-96`, `docs/WORKFLOWS.md:20-22`.
-- Default Buddy warning/restart thresholds are 80k/150k (`server/token-watch.mjs:24-37`). Keep the shared index under 5k, checkpoint at every decision and refresh at 80k (`server/brainstorm.mjs:367-377`). Assuming 2k retained per turn and 5k initial context, expect a warning around turn 38 and a restart threshold around turn 73. At 192 turns that's two crossings/day without compaction, at 247 three. At 4k retained, VibeSquad alone reaches five. Usage totals include repeated context and cannot predict actual restarts. Split sustained topics back out when simultaneous decisions or repeated reloads delay the owner.
+### Plan delivery and context cadence
 
-### B. Sonnet for the three exceptions
+1. **Intake.** Keep one visible target chip per idea with Squad, @lane and decision or plan ref. When the owner changes topic, save the outgoing decision and pending question, then load only the target lane's brief and relevant SPEC/TASKS entries. Keep unsorted ideas in the hub's Unsplit threads. Split multi-lane work into linked plans with explicit ownership.
+2. **Design.** Change both hub instructions first. RiffBot currently sorts and delegates design, is forbidden to write plans, and sends follow-ups to Team Buddies (`server/hooks/agent-duties.ts:545-553`, `server/brainstorm.mjs:278-282`). Give it the existing Buddy planning duties (`server/profiles.mjs:87-96`). Keep lead creation with the Overlord. A new pin already creates a lane and brief without spawning a Buddy (`cli/vs.mjs:1853,2290`).
+3. **Dispatch.** On approval resolve `vs who lead --lane <code>` in the selected Squad. Send the current lead the approval quote and ET time, decision ref, destination plan path, next step and limits. For NONE or CONFLICT, hold the card for the Overlord to resolve. Use the lane inbox for parked items. The lane lead acknowledges receipt and owns execution. A bare `vs who lead` targets the hub here.
+4. **Record once.** MCP send auto-logs a plan only for the Buddy's own lane lead (`server/mcp/tools.mjs:348-357,779-789`). Have the receiving lead record the destination handoff until same-Squad routing can attribute it directly. Deduplicate retries by destination and plan, including lead succession (`server/brainstorm.mjs:258-260`). Return only decisions and blockers to RiffBot.
+5. **Refresh.** Keep the hub index under 5k and checkpoint each decision. At 80k save open threads, pending approvals, recipient IDs and acknowledgements. For the pilot rotate at the next clean topic boundary after that warning. Defaults warn at 80k and attempt compaction or restart at 150k (`server/token-watch.mjs:24-37,180-216,260`). At an assumed 2k retained per turn from a 5k boot, that means ~38 turns per early rotation, about five per 192-turn day, versus ~73 turns and two hard-limit crossings otherwise. At 4k retained the early cadence doubles. Never rotate mid-reply. Resume from the index and current lane, without replaying delivered approvals.
+
+### What breaks if lane Buddies simply disappear?
+
+| Surface | Current behavior and required change |
+|---|---|
+| Restart, spin-up and permissions | `vs buddy restart --lane <code>` can start a missing Buddy (`server/mcp/tools.mjs:1088-1092,1154-1160`). Under one-Buddy mode return the hub link with that lane selected. Never let a feature lead restart the shared agent through this alias. Require explicit hub restart by an authorized caller. Guard the server start/restart paths, topic creation and desktop/phone spin-up too (`server/brainstorm.mjs:578-597`, `src/PhoneCockpit.tsx:442-443`). |
+| Briefs and completion | Retain `docs/brainstorm/<lane>.md` as topic memory. Scope lookups to the Squad, check slug collisions and leave the generated roster alone. Hub boot omits the lane completion prompt (`server/brainstorm.mjs:367-375`). Move “looks done” proposals to the lane lead, preserving owner confirmation. |
+| Riff links and pins | `vs:riff @lane` calls `openBuddy(laneId)` and selects Active Buddy or Bugs (`src/DecisionCard.tsx:59-61`, `src/PhoneCockpit.tsx:217-242`). Preserve old links. Resolve their lane inside the current Squad and open RiffBot with the target and source decision visible. Keep the Bugs operations tab separate. A click must neither spawn nor approve. Show lane work status instead of a missing-Buddy indicator (`src/pins.ts:106-118`). |
+| Release Desk | The release handoff explicitly addresses @rel's Buddy (`server/profiles.mjs:50`). Before retiring it, move receipt to a verified desk-owned endpoint with acknowledgement and update the rule. RiffBot gains no release authority. Keep the current recipient until the replacement passes a dry run. |
+
+**Pilot check.** Replay two interleaved approvals, a missing lead, a duplicate send, a restart with an unanswered idea, a legacy riff link and a release handoff dry run. Require one Buddy, one acknowledgement per approved plan, no wrong-lane sends and no lost questions. Compare two matched days of tokens per delivered plan, handoff delay and owner corrections. Restore lane routing from retained briefs if delivery regresses.
+
+### Separate earlier question about Sonnet leads
+
+All-Squad lead traffic was 680.94M tokens/day, 675.44M on Opus. Beyond Mod4 the three exceptions would move 168.64M more (Hub 60.71M, @bug 73.12M, @rel 34.80M). Expect ~0 net tokens saved at equal length. Sonnet still consumes Claude quota. This change is independent of Buddy count.
 
 Pilot one exception at a time after Mod4. Keep the approved ~100k lead handoff target. Start @bug on routine triage, keep Tier A investigation with qualified workers and check reopened bugs. Next try Hub on dispatch with explicit lane and approval records, checking dropped or misdirected work. Try @rel last on a dry run with independent checklist verification. Preserve desk-only authority. A missed release check or approval boundary ends the pilot. Sonnet leadership does not require lowering worker stakes.
-
-### C. Strict exclusion of Opus and every Neon variant
-
-**Current constraint.** Per5 cites `idea-2231` (no GPT reviewer before January) and the Sonnet self-review conflict in `docs/lanes/perfection/SPAWN_LEAKS_1213.md:16-17`. All Codex reviewer entries below are future candidates only, subject to policy clearance and validation. Removing Neon now leaves Sonnet writers waiting for an independent reviewer unless a qualified alternative is approved. Keep Gemini available in the interim.
-
-| Writer / task | Independent reviewer or fallback under exclusion |
-|---|---|
-| Sonnet or Haiku, normal | Sol-medium after a scored review trial. Go Pro only after its own review trial. No Flash on substantive review. |
-| Sol or Astra, normal | Sonnet. Another Codex model has the same lineage. |
-| Go DeepSeek, normal | Sonnet, then qualified Sol. Direct and Go DeepSeek share lineage. |
-| Tier A security | Prefer Astra-high writer with independently qualified Claude security reviewer. For a qualified Claude writer use Astra-high review after validation. Fable remains extra only. If either side lacks evidence, is capped, or both families wrote the change, hold the merge for independent human review or an explicit model exception. |
-| Visual UX, art and cheap checks | Qualify a screenshot-capable replacement before removing both specialist defaults. Haiku or promoted Go Flash can cover text checks. Hold unsupported visual gates. |
-
-**No proven drop-in reviewer today.** Usage `byProfile` shows only three normal Sol reviewer runs with one PASS marker across history. `ROLE_FIT_MAP.md:16-18,34` leaves Codex Review unscored and Go unevaluated. Compare blinded verdicts on previously reviewed changes, including known misses, before granting roles. Never count a different runner as a different maker (`server/provider-registry.mjs:84-87,116-119`). A strict rule must also cover pins, legacy aliases, low-effort Neon, agy Claude, inherited models and missing-profile restart fallbacks (`server/lead-handoff.mjs:627-639`, `server/brainstorm.mjs:968-977`). Test refusal with every eligible reviewer capped. Keep the existing cross-family option until those gates pass.
