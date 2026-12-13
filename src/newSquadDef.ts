@@ -11,6 +11,15 @@ import { allLaneIds, slugLaneId, uniqueLaneId, type PinLane } from "./pins.ts";
 import { seedStandingLane } from "../server/lane-pure.mjs";
 import { freezeLaneCodes } from "./identity.ts";
 
+/** The server supplies a resolved projects directory and its native separator. */
+export function githubCloneHintPath(projectsDir: string, repoSpec: string | null, pathSeparator?: "/" | "\\"): string {
+  if (!projectsDir || !repoSpec) return projectsDir;
+  // Older servers only supply projectsDir.
+  const separator = pathSeparator ?? (projectsDir.includes("\\") && !projectsDir.includes("/") ? "\\" : "/");
+  const prefix = projectsDir.endsWith(separator) ? projectsDir : projectsDir + separator;
+  return prefix + repoSpec.split("/")[1];
+}
+
 /** Seeds the Squad's standing, hidden Bug Runner and Perfection (audit) lanes. Idempotent: a lane the Squad already has (flagged or by fallback id) is kept as is. Lane ids are unique across Squads, so a second Squad gets `bug-runner-2`. */
 export function withBugLane(team: TeamDef, existingTeams: TeamDef[] = []): TeamDef {
   return seedStandingLane(seedStandingLane(team, "bug", existingTeams), "audit", existingTeams) as TeamDef;

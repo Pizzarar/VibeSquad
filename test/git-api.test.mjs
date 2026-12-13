@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { after, before, describe, test } from "node:test";
 import {
   handleGitApi, isGitPath, parseUnifiedDiff, parseStatus, parseCommits, badRefName, badRepoPath,
@@ -322,6 +322,7 @@ describe("idea-343 routes with a stubbed gh", () => {
     const r = await call("GET", "gh-repos");
     assert.equal(r.status, 200);
     assert.equal(r.body.projectsDir, projects);
+    assert.equal(r.body.pathSeparator, sep);
     assert.deepEqual(r.body.repos, [
       { nameWithOwner: "IdleMinds-Dev/SportsBallBattles", name: "SportsBallBattles", description: "ball", isPrivate: true, updatedAt: "2026-11-18T00:00:00Z" },
       { nameWithOwner: "o/r", name: "r", description: "", isPrivate: false, updatedAt: "2026-11-01T00:00:00Z" },

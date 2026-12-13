@@ -3,6 +3,7 @@
 // to avoid importing JSX files. The createPin lastProfile chain is tested via
 // resolvePin from pins.ts which IS importable.
 import assert from "node:assert/strict";
+import { posix, win32 } from "node:path";
 import test from "node:test";
 import { resolvePin } from "../src/pins.ts";
 import { slugLaneId, uniqueLaneId, allLaneIds } from "../src/pins.ts";
@@ -291,7 +292,7 @@ test("U5 ideaModalFieldOrder puts Name before idea in new mode", () => {
 // ── idea-343: From GitHub tab ────────────────────────────────────────────────
 import { readFileSync } from "node:fs";
 import { parseGithubRepoSpec } from "../server/git-api.mjs";
-import { buildNewSquadTeamDef as realBuildNewSquadTeamDef } from "../src/newSquadDef.ts";
+import { buildNewSquadTeamDef as realBuildNewSquadTeamDef, githubCloneHintPath } from "../src/newSquadDef.ts";
 
 // Mirrored from src/NewSquadModal.tsx (githubSpecFromInput)
 const GH_SEGMENT = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -335,6 +336,22 @@ test("idea-343 a cloned path registers by folder name plus the absolute clone pa
   assert.deepEqual(t.paths, ["SportsBallBattles", "C:\\Users\\you\\projects\\SportsBallBattles"]);
 });
 
+test("idea-2452 the clone hint matches the server join on POSIX and Windows", () => {
+  for (const [path, dir] of [
+    [posix, "/home/you/projects"],
+    [posix, "/home/you/project\\files"],
+    [posix, "/"],
+    [win32, "C:\\Users\\you\\projects"],
+    [win32, "C:\\"],
+    [win32, "\\\\host\\share\\"],
+  ]) {
+    assert.equal(githubCloneHintPath(dir, "owner/Rekit", path.sep), path.join(dir, "Rekit"));
+    assert.equal(githubCloneHintPath(dir, null, path.sep), dir);
+  }
+  assert.equal(githubCloneHintPath("/home/you/projects", "owner/Rekit"), "/home/you/projects/Rekit");
+  assert.equal(githubCloneHintPath("C:\\projects", "owner/Rekit"), "C:\\projects\\Rekit");
+});
+
 test("idea-343 NewSquadModal wires the From GitHub tab to gh-repos / gh-clone and the saveTeams flow", () => {
   for (const id of ["new-squad-source-path", "new-squad-source-github", "new-squad-github-input", "new-squad-github-list", "new-squad-submit"]) {
     assert.match(modalSrc, new RegExp(`data-testid="${id}"`), id);
@@ -345,6 +362,7 @@ test("idea-343 NewSquadModal wires the From GitHub tab to gh-repos / gh-clone an
   assert.match(modalSrc, /if \(DEMO\) \{\s*setGhRepos\(DEMO_GH_REPOS\)/); // no live gh call in DEMO
   assert.match(modalSrc, /const github = source === "github"/); // live in remote mode too: a remote owner device may clone (host-side dest)
   assert.match(modalSrc, /\(await cloneGhRepo\(ghSpec\)\)\.path/);
+  assert.match(modalSrc, /Clones into \{githubCloneHintPath\(ghDir, ghSpec, ghPathSeparator\)\}/);
   assert.match(modalSrc, /folderPath: finalPath/);
   assert.match(modalSrc, /await saveTeams\(\[\.\.\.teams, newTeam\]\)/);
   assert.match(modalSrc, /"Cloning…"/);
