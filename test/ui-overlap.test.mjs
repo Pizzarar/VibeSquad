@@ -12,7 +12,23 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { resolvePlaywright, findBrowser, browserSkipReason, ensureDist, serveDist, installRoutes } from "../scripts/ui-overlap/env.mjs";
+import {
+  DEFAULT_CLOSE_TIMEOUT_MS,
+  DEFAULT_LAUNCH_TIMEOUT_MS,
+  DEFAULT_STEP_TIMEOUT_MS,
+  LOCK_WAIT_MS,
+  VITE_BUILD_MS,
+  browserSkipReason,
+  closeBrowser,
+  closeServer,
+  ensureDist,
+  findBrowser,
+  installRoutes,
+  resolvePlaywright,
+  serveDist,
+  withBrowserSession,
+  withStepTimeout,
+} from "../scripts/ui-overlap/env.mjs";
 
 const on = process.env.UI_OVERLAP === "1";
 const skip = on ? false : "set UI_OVERLAP=1 (fails until V1b + @art U4b land)";
@@ -79,69 +95,117 @@ test("ui-overlap browser harness is available (a skip here means the geometry/cl
 });
 // idea-309: every always-on browser test is bounded (node:test has no default timeout, so a wedged launch/page wait held the suite slot 30+ min).
 // Budget: ensureDist lock wait 60s + vite build 150s (killed, lock released) + launch 60s < 300s, so a slow build fails with its own error first.
-const CLICK_TEST_MS = 300000;
-const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms}ms`)), ms).unref())]);
+const STEP_MS = DEFAULT_STEP_TIMEOUT_MS;
+const LAUNCH_MS = DEFAULT_LAUNCH_TIMEOUT_MS;
+const CLOSE_MS = DEFAULT_CLOSE_TIMEOUT_MS;
+const CLICK_CASE_MS = 90_000;
+const CLICK_TEST_MS = LOCK_WAIT_MS + VITE_BUILD_MS + CLICK_CASE_MS + 90_000;
 const fixtureHtml = (body) => `<!doctype html><body style="margin:0;height:100vh;overflow:hidden">${body}</body>`;
 const BIG_LIST = `<div id="p" style="position:absolute;left:0;top:0;width:300px;height:300px;overflow-y:auto"><div style="height:2000px">rows</div></div>`;
 const SMALL_LIST = `<div id="p" style="position:absolute;left:0;top:0;width:300px;height:300px;overflow-y:auto"><div style="height:500px">rows</div></div>`;
 const BIG_MENU = `<div role="menu" id="m" style="position:absolute;left:0;top:0;width:90vw;height:80vh;background:#ccc">menu</div>`;
 const SMALL_MENU = `<div role="menu" id="m" style="position:absolute;left:0;top:0;width:200px;height:240px;background:#ccc">menu</div>`;
 
-test("compact guard: geometry checks fire on massive scrolls / overbearing menus and not on compact ones", { skip: browserSkip, timeout: CLICK_TEST_MS }, async () => {
-  const browser = await pw.chromium.launch({ executablePath: exe, headless: true, timeout: 60000 });
-  try {
-    const page = await (await browser.newContext({ viewport: { width: 1280, height: 720 } })).newPage();
-    const kinds = async (body) => {
-      await page.setContent(fixtureHtml(body));
-      const res = await page.evaluate(`(${AUDIT_SRC})(${JSON.stringify({ tolerance: 2, rootSelectors: null })})`);
-      return res.hits.filter((h) => h.kind.startsWith("compact-"));
-    };
-    const scroll = await kinds(BIG_LIST);
-    assert.deepEqual(scroll.map((h) => h.kind), ["compact-scroll"], "2000px list in a 300px panel (6.7x, > viewport) is a massive scroll");
-    assert.equal(scroll[0].split, "ours");
-    assert.deepEqual(await kinds(SMALL_LIST), [], "500px in a 300px panel (1.7x, under one viewport) is compact");
-    const menu = await kinds(BIG_MENU);
-    assert.deepEqual(menu.map((h) => h.kind), ["compact-menu"], "a 90vw x 80vh menu covers 72% of the viewport");
-    assert.deepEqual(await kinds(SMALL_MENU), [], "a 200x240 menu is compact");
-  } finally {
-    await browser.close();
-  }
+test("compact guard: geometry checks fire on massive scrolls / overbearing menus and not on compact ones", { skip: browserSkip, timeout: CLICK_TEST_MS }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, chromium: pw.chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    async ({ step, openPage }) => {
+      const { context, page } = await openPage({
+        label: "compact-guard",
+        contextOptions: { viewport: { width: 1280, height: 720 } },
+        routes: false,
+        url: null,
+        defaultTimeout: STEP_MS,
+      });
+      const kinds = async (label, body) => {
+        await step(`${label}: setContent`, () => page.setContent(fixtureHtml(body)));
+        const res = await step(`${label}: page-audit`, () =>
+          page.evaluate(`(${AUDIT_SRC})(${JSON.stringify({ tolerance: 2, rootSelectors: null })})`),
+        );
+        return res.hits.filter((h) => h.kind.startsWith("compact-"));
+      };
+      const scroll = await kinds("big-list", BIG_LIST);
+      assert.deepEqual(scroll.map((h) => h.kind), ["compact-scroll"], "2000px list in a 300px panel (6.7x, > viewport) is a massive scroll");
+      assert.equal(scroll[0].split, "ours");
+      assert.deepEqual(await kinds("small-list", SMALL_LIST), [], "500px in a 300px panel (1.7x, under one viewport) is compact");
+      const menu = await kinds("big-menu", BIG_MENU);
+      assert.deepEqual(menu.map((h) => h.kind), ["compact-menu"], "a 90vw x 80vh menu covers 72% of the viewport");
+      assert.deepEqual(await kinds("small-menu", SMALL_MENU), [], "a 200x240 menu is compact");
+      await step("compact-guard: context.close", () => context.close());
+    },
+  );
 });
 
 // Click audit 1109 (docs/PLAN_CLICK_AUDIT_1109.md, block A3): one test per FAIL row from A1 (17 rows).
 // Clicks the control in takeover / hub / compact and asserts the view is unchanged and the menu/popover is open and unclipped.
 const clickSkip = browserSkip;
 let clickEnvPromise = null;
-const clickPartial = {}; // server/browser as soon as they exist, so after() can close them even when getClickEnv rejects
-async function getClickEnv() {
+let clickCleanupPromise = null;
+let clickForceClose = false;
+const clickPartial = {}; // server/browser as soon as they exist, so teardown can close them even when getClickEnv rejects or hangs
+const closeClickEnv = (force = false) => {
+  if (!clickEnvPromise && !clickPartial.server && !clickPartial.browser) return Promise.resolve();
+  clickCleanupPromise ??= Promise.all([
+    closeServer(clickPartial.server, CLOSE_MS),
+    closeBrowser(clickPartial.browser, { timeoutMs: CLOSE_MS, force }),
+  ]);
+  return clickCleanupPromise;
+};
+async function getClickEnv(signal) {
   if (!clickEnvPromise) {
     clickEnvPromise = (async () => {
-      await ensureDist({ lockWaitMs: 60000 }); // bounded inside: lock wait capped, vite build killed at 150s (a withTimeout wrapper here would leave Vite + .dist-build.lock running)
-      const { server, baseUrl } = await serveDist();
-      clickPartial.server = server;
-      const browser = await pw.chromium.launch({ executablePath: exe, headless: true, timeout: 60000 });
-      clickPartial.browser = browser;
-      const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
-      await context.addInitScript(`try { localStorage.setItem("vs.vibeMigratedNormal", "1"); const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.vibe": "fun" })); } catch {}`); // B9: Normal is the default; these click-audit rows target Psycho
-      await installRoutes(context);
-      const page = await context.newPage();
-      return { server, baseUrl, browser, context, page };
+      const step = (label, work, ms = STEP_MS) => withStepTimeout(label, work, ms, { signal });
+      try {
+        await step("ensureDist", () => ensureDist(), LOCK_WAIT_MS + VITE_BUILD_MS + 5_000);
+        const { server, baseUrl } = await step("serveDist", () => serveDist());
+        clickPartial.server = server;
+        const launchPromise = Promise.resolve().then(() =>
+          pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: LAUNCH_MS }),
+        );
+        launchPromise.then(
+          (b) => { if (clickForceClose || signal?.aborted) void closeBrowser(b, { timeoutMs: CLOSE_MS, force: true }); },
+          () => {},
+        );
+        const browser = await step("chromium.launch", () => launchPromise, LAUNCH_MS + 2_000);
+        clickPartial.browser = browser;
+        const context = await step("browser.newContext", () => browser.newContext({ viewport: { width: 1920, height: 1080 } }));
+        context.setDefaultTimeout?.(STEP_MS);
+        context.setDefaultNavigationTimeout?.(STEP_MS);
+        await step("context.addInitScript", () =>
+          context.addInitScript(`try { localStorage.setItem("vs.vibeMigratedNormal", "1"); const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.vibe": "fun" })); } catch {}`),
+        ); // B9: Normal is the default; these click-audit rows target Psycho
+        await step("installRoutes", () => installRoutes(context));
+        const page = await step("context.newPage", () => context.newPage());
+        page.setDefaultTimeout?.(STEP_MS);
+        page.setDefaultNavigationTimeout?.(STEP_MS);
+        return { server, baseUrl, browser, context, page };
+      } catch (err) {
+        clickForceClose = true;
+        await closeClickEnv(true);
+        throw err;
+      }
     })();
   }
   return clickEnvPromise;
 }
 
-after(async () => {
-  if (!clickEnvPromise) return;
-  const env = await clickEnvPromise.catch(() => null) ?? clickPartial; // failed setup: still close what it opened
-  if (!env.browser && !env.server) return;
-  // Bounded teardown: a browser.close() that never returns must not outlive the file; kill the Edge child instead.
-  if (env.browser) await withTimeout(env.browser.close(), 15000, "browser.close").catch(() => { try { env.browser.process?.()?.kill("SIGKILL"); } catch {} });
-  if (env.server) {
-    env.server.closeAllConnections?.();
-    await withTimeout(new Promise((r) => env.server.close(r)), 5000, "server.close").catch(() => {});
+const clickAudit = (label, fn) => async (t) => {
+  const onAbort = () => { clickForceClose = true; };
+  t.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await getClickEnv(t.signal);
+    await withStepTimeout(label, () => fn(t), CLICK_CASE_MS, { signal: t.signal });
+  } catch (err) {
+    if (/timed out after \d+ms|aborted/.test(String(err?.message ?? ""))) clickForceClose = true;
+    throw err;
+  } finally {
+    t.signal?.removeEventListener("abort", onAbort);
   }
-});
+};
+
+after(async () => {
+  await closeClickEnv(clickForceClose);
+}, { timeout: 30_000 });
 
 let bootDone = false;
 async function ensureBooted(page, baseUrl) {
@@ -248,7 +312,7 @@ async function assertHubMultiPointClickable(page) {
   assert.deepEqual(leftover, { detailsOpen: false, takeoverOverlay: false, openCls: false, dataOpen: "none" });
 }
 
-test("click-audit A0: data-sky-owner portal targets + SKY_POPOVER_SELECTOR + page stays clickable at all hub points after thinking change & every sky exit path", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A0: data-sky-owner portal targets + SKY_POPOVER_SELECTOR + page stays clickable at all hub points after thinking change & every sky exit path", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A0", async () => {
   const { SKY_POPOVER_SELECTOR, SKY_OWNER_SELECTOR } = await import("../src/skyZonesLogic.ts");
   for (const sel of ["[data-sky-owner]", ".drawer-head-compact", ".drawer-config-popover"]) {
     assert.ok(SKY_POPOVER_SELECTOR.includes(sel), `SKY_POPOVER_SELECTOR must include ${sel}`);
@@ -297,9 +361,9 @@ test("click-audit A0: data-sky-owner portal targets + SKY_POPOVER_SELECTOR + pag
   await page.keyboard.press("Escape"); // close <details> popover
   await page.locator('[data-testid="sky-chat-close-riffbot"]').click();
   await assertHubMultiPointClickable(page);
-});
+}));
 
-test("click-audit M1 & M2: real outside clicks close takeover, and Overlord takeover does not leak into shared panes state", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit M1 & M2: real outside clicks close takeover, and Overlord takeover does not leak into shared panes state", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit M1 & M2", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "overlord");
   await page.locator('.pin-focus-slot[data-sky-owner="demo-hub-overlord"]').waitFor({ state: "attached", timeout: 5000 }); // the rail mounts a beat after the takeover opens
@@ -313,9 +377,9 @@ test("click-audit M1 & M2: real outside clicks close takeover, and Overlord take
   await page.locator(".pin-rail-active-head").click();
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "none");
   await assertHubMultiPointClickable(page); // closing the takeover returns to the rail-less hub home, so the slot owner is gone with the rail
-});
+}));
 
-test("click-audit A3 #1: drawer-config-menu-btn in takeover opens unclipped, keeps takeover, and closes on outside/Escape", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #1: drawer-config-menu-btn in takeover opens unclipped, keeps takeover, and closes on outside/Escape", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #1", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-config-menu-btn"]').click();
@@ -326,15 +390,15 @@ test("click-audit A3 #1: drawer-config-menu-btn in takeover opens unclipped, kee
   assert.equal(await page.locator('[data-testid="drawer-config-menu"]').evaluate((el) => el.hasAttribute("open")), false);
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #2: hub home at rest has no drawer config menu or PinRail (it lives in takeover / Buddy chat)", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #2: hub home at rest has no drawer config menu or PinRail (it lives in takeover / Buddy chat)", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #2", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, null);
   await assertHubMultiPointClickable(page);
-});
+}));
 
-test("click-audit A3 #3: drawer-config-menu-btn in compact closes on outside click and Escape without exiting pin-focus", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #3: drawer-config-menu-btn in compact closes on outside click and Escape without exiting pin-focus", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #3", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openCompactLane(page, baseUrl);
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-config-menu-btn"]').click();
@@ -347,9 +411,9 @@ test("click-audit A3 #3: drawer-config-menu-btn in compact closes on outside cli
   assert.equal(await page.locator('[data-testid="drawer-config-menu"]').evaluate((el) => el.hasAttribute("open")), false);
   assert.equal(await page.locator('[data-testid="pin-focus-bar"]').count(), 1, "must stay in compact pin-focus view on Escape");
   await assertPageClickable(page, { hub: false });
-});
+}));
 
-test("click-audit A3 #4: drawer-thinking-select in takeover is reachable and keeps takeover & menu open", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #4: drawer-thinking-select in takeover is reachable and keeps takeover & menu open", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #4", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-config-menu-btn"]').click();
@@ -360,15 +424,15 @@ test("click-audit A3 #4: drawer-thinking-select in takeover is reachable and kee
   assert.equal(await page.locator('[data-testid="drawer-config-menu"]').evaluate((el) => el.hasAttribute("open")), true);
   await page.keyboard.press("Escape");
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #5: hub home at rest has no thinking select (reachable in takeover, covered by #4)", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #5: hub home at rest has no thinking select (reachable in takeover, covered by #4)", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #5", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, null);
   await assertHubMultiPointClickable(page);
-});
+}));
 
-test("click-audit A3 #8: drawer-mode-select in takeover is reachable and keeps takeover & menu open", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #8: drawer-mode-select in takeover is reachable and keeps takeover & menu open", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #8", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-config-menu-btn"]').click();
@@ -379,24 +443,24 @@ test("click-audit A3 #8: drawer-mode-select in takeover is reachable and keeps t
   assert.equal(await page.locator('[data-testid="drawer-config-menu"]').evaluate((el) => el.hasAttribute("open")), true);
   await page.keyboard.press("Escape");
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #9: hub home at rest has no mode select (reachable in takeover, covered by #8)", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #9: hub home at rest has no mode select (reachable in takeover, covered by #8)", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #9", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, null);
   await assertHubMultiPointClickable(page);
-});
+}));
 
-test("click-audit A3 #12: drawer-provider-select in takeover keeps takeover and binds to Overlord on Overlord TV takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #12: drawer-provider-select in takeover keeps takeover and binds to Overlord on Overlord TV takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #12", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "overlord");
   assert.equal(await page.locator('[data-testid="pin-focus-bar"] .drawer-head-compact-title').count(), 1, "compact header must bind to Overlord on Overlord TV takeover");
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-provider-select"]').click();
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "overlord");
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #16: drawer-model-select and custom input in takeover keep takeover open", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #16: drawer-model-select and custom input in takeover keep takeover open", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #16", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-model-select"]').click();
@@ -405,9 +469,9 @@ test("click-audit A3 #16: drawer-model-select and custom input in takeover keep 
   await page.locator('[data-testid="pin-focus-bar"] [data-testid="drawer-model-input"]').click();
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #20: brainstorm-park-inbox-btn in takeover opens inbox popover and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #20: brainstorm-park-inbox-btn in takeover opens inbox popover and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #20", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await page.locator('.pin-rail-active-inspector [data-testid="brainstorm-park-inbox-btn"]').click();
@@ -415,27 +479,27 @@ test("click-audit A3 #20: brainstorm-park-inbox-btn in takeover opens inbox popo
   assert.equal(await page.locator('[data-testid="brainstorm-inbox-popover"]').isVisible(), true);
   await page.keyboard.press("Escape");
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #22: btn-brainstorm-summary in takeover opens summary preview and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #22: btn-brainstorm-summary in takeover opens summary preview and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #22", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await page.locator(".pin-rail-active-inspector .btn-brainstorm-summary").click();
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
   assert.equal(await page.locator(".pin-rail-active-inspector .brainstorm-summary-preview").isVisible(), true);
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #24: drawer-more-toggle in takeover expands secondary tools and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #24: drawer-more-toggle in takeover expands secondary tools and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #24", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await ensureMoreExpanded(page);
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
   assert.equal(await page.locator('.pin-rail-active-inspector [data-testid="drawer-sandbox-btn"]').isVisible(), true);
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #26: drawer-sandbox-btn in takeover opens unclipped sandbox panel inside viewport and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #26: drawer-sandbox-btn in takeover opens unclipped sandbox panel inside viewport and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #26", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await ensureMoreExpanded(page);
@@ -444,15 +508,15 @@ test("click-audit A3 #26: drawer-sandbox-btn in takeover opens unclipped sandbox
   await assertElementUnclipped(page, '[data-testid="drawer-sandbox-panel"]');
   await page.locator('.pin-rail-active-inspector [data-testid="drawer-sandbox-btn"]').click();
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #27: hub home at rest has no sandbox button (reachable in takeover, covered by #26)", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #27: hub home at rest has no sandbox button (reachable in takeover, covered by #26)", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #27", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, null);
   await assertHubMultiPointClickable(page);
-});
+}));
 
-test("click-audit A3 #28: drawer-sandbox-btn in compact opens unclipped sandbox panel inside viewport", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #28: drawer-sandbox-btn in compact opens unclipped sandbox panel inside viewport", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #28", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openCompactLane(page, baseUrl);
   await ensureMoreExpanded(page);
@@ -461,9 +525,9 @@ test("click-audit A3 #28: drawer-sandbox-btn in compact opens unclipped sandbox 
   await assertElementUnclipped(page, '[data-testid="drawer-sandbox-panel"]');
   await page.locator('.pin-rail-active-inspector [data-testid="drawer-sandbox-btn"]').click();
   await assertPageClickable(page, { hub: false });
-});
+}));
 
-test("click-audit A3 #30: drawer-export-btn in takeover opens export options and keeps takeover open", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #30: drawer-export-btn in takeover opens export options and keeps takeover open", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #30", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "riffbot");
   await ensureMoreExpanded(page);
@@ -471,9 +535,9 @@ test("click-audit A3 #30: drawer-export-btn in takeover opens export options and
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "riffbot");
   assert.equal(await page.locator('.pin-rail-active-inspector [data-testid="drawer-export-md"]').isVisible(), true);
   await assertPageClickable(page);
-});
+}));
 
-test("click-audit A3 #32: AgentTitleEdit in Overlord takeover opens inline rename input and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #32: AgentTitleEdit in Overlord takeover opens inline rename input and keeps takeover", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #32", async () => {
   const { page, baseUrl } = await getClickEnv();
   await openHubSky(page, baseUrl, "overlord");
   const titleSpan = page.locator('[data-testid="pin-focus-bar"] .drawer-head-compact-title span[title="Double-click to rename"]');
@@ -486,9 +550,9 @@ test("click-audit A3 #32: AgentTitleEdit in Overlord takeover opens inline renam
   // Escape cancels the rename and exits the takeover (same as every other takeover exit), landing on the rail-less hub home.
   assert.equal(await page.locator('[data-testid="sky-zones"]').getAttribute("data-open"), "none");
   await assertHubMultiPointClickable(page);
-});
+}));
 
-test("click-audit A3 #35-39: sky/hub controls (both panels open/closed, composer-more-tab, sky-idle Spin Up, Escape & outside clicks) keep page clickable", { skip: clickSkip, timeout: CLICK_TEST_MS }, async () => {
+test("click-audit A3 #35-39: sky/hub controls (both panels open/closed, composer-more-tab, sky-idle Spin Up, Escape & outside clicks) keep page clickable", { skip: clickSkip, timeout: CLICK_TEST_MS }, clickAudit("click-audit A3 #35-39", async () => {
   const { page, baseUrl } = await getClickEnv();
 
   // #35 & #37: RiffBot takeover + composer-more-tab ◂ menu + close
@@ -529,4 +593,4 @@ test("click-audit A3 #35-39: sky/hub controls (both panels open/closed, composer
   await page.locator('[data-testid="sky-start-riffbot"]').waitFor({ state: "visible", timeout: 8000 });
   await assertElementUnclipped(page, '[data-testid="sky-start-riffbot"]');
   await assertElementUnclipped(page, '[data-testid="sky-start-overlord"]');
-});
+}));
