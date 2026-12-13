@@ -5,7 +5,7 @@ import path from "node:path";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
-import { QUOTA_WINDOW_MS } from "./limits-read.mjs";
+import { QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
@@ -114,6 +114,7 @@ export const BURN_ALERT_PCT_PER_HOUR = 5;
 /** ...or when more than this % is used within the first BURN_ALERT_EARLY_HOURS after resetsAt rolled over. */
 export const BURN_ALERT_EARLY_PCT = 15;
 export const BURN_ALERT_EARLY_HOURS = 6;
+const BURN_COOLING_PCT_PER_HOUR = 0.01;
 export const WEEKLY_WINDOW_MS = 7 * 86400_000;
 /** `wow` fires when the rolling-7d metric is more than this fraction above the prior 7d. */
 export const WOW_ALERT_INCREASE = 0.35;
@@ -136,6 +137,8 @@ export function isoWeek(ms) {
   return `${thu.getUTCFullYear()}-W${String(wk).padStart(2, "0")}`;
 }
 
+const isCooling = (l) => Number.isFinite(l?.recentBurnPctPerHour) && l.recentBurnPctPerHour <= BURN_COOLING_PCT_PER_HOUR;
+
 /** Weekly-window rows (every pool) that burn too fast or used too much right after a rollover. */
 export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDOW_MS, perHour = BURN_ALERT_PCT_PER_HOUR, earlyPct = BURN_ALERT_EARLY_PCT, earlyHours = BURN_ALERT_EARLY_HOURS } = {}) {
   const out = [];
@@ -147,9 +150,15 @@ export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDO
     if (!Number.isFinite(used)) continue;
     const winMs = windowMs[String(l.window)] ?? WEEKLY_WINDOW_MS;
     const sinceRoll = now - (reset - winMs);
-    const rate = Number(l.burnPctPerHour) > perHour;
+    // Confirmed flat usage suppresses both triggers. Sparse samples fall back to the
+    // cumulative average since the weekly reset, through the last observation.
+    if (isCooling(l)) continue;
+    const observedAt = Date.parse(l.checkedAt ?? l.at ?? "");
+    const observedHours = (Math.min(now, observedAt) - (reset - winMs)) / 3600_000;
+    const weeklyAverage = observedHours > 0 ? used / observedHours : Number(l.burnPctPerHour);
+    const rate = (l.recentBurnPctPerHour ?? weeklyAverage) > perHour;
     const early = sinceRoll >= 0 && sinceRoll <= earlyHours * 3600_000 && used > earlyPct;
-    if (rate || early) out.push({ ...l, reason: rate ? "rate" : "early", sinceRollHours: Math.round(Math.max(0, sinceRoll) / 360_000) / 10 });
+    if (rate || early) out.push({ ...l, weeklyAverage, reason: rate ? "rate" : "early", sinceRollHours: Math.round(Math.max(0, sinceRoll) / 360_000) / 10 });
   }
   return out;
 }
@@ -189,7 +198,15 @@ export function wowCrossings(ledger, { now = Date.now(), increase = WOW_ALERT_IN
 }
 
 const fmtNum = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
-const burnText = (l) => `${cap(l.provider)} ${l.window} burn: ${Math.round(l.usedPct)}% used, ${l.reason === "early" ? `${l.sinceRollHours}h after reset` : `${l.burnPctPerHour}%/hr`}`;
+const formatBurnRate = (rate) => Number.isFinite(rate) ? `${Math.round(rate * 100) / 100}%/hr` : "unavailable";
+const burnText = (l) => {
+  const average = `${formatBurnRate(l.weeklyAverage)} weekly average`;
+  const rates = l.recentBurnPctPerHour == null
+    ? `${average} (fallback: insufficient recent samples)`
+    : `${formatBurnRate(l.recentBurnPctPerHour)} recent (${RECENT_BURN_MINUTES} min) · ${average}`;
+  const early = l.reason === "early" ? `, ${l.sinceRollHours}h after reset` : "";
+  return `${cap(l.provider)} ${l.window} burn: ${Math.round(l.usedPct)}% used${early}, ${rates}`;
+};
 const wowText = (w) => `Week over week: ${w.metric === "tokensPerUnit" ? "tokens" : "runs"} per merged unit +${w.pct}% (${fmtNum(w.current)} vs ${fmtNum(w.prior)}, ${w.curUnits}/${w.priorUnits} units)`;
 
 /** Resolve the hub Overlord (`vs who lead --lane vibesquad`) at fire time: first rn-id in the output, or null. */
@@ -216,7 +233,7 @@ export async function checkBurnAlerts({ home, readLimits, push, pushEnabled = ()
   const t = now();
   const state = readQuotaState(home);
   const pruned = pruneFired(state, t);
-  const fresh = burnCrossings(readLimits(home), { now: t, ...opts }).filter((l) => !state.fired[burnKey(l)]);
+  const fresh = burnCrossings(readLimits(home, { now: t }), { now: t, ...opts }).filter((l) => !state.fired[burnKey(l)]);
   if (!fresh.length) { if (pruned) writeQuotaState(home, state); return []; }
   const firedAt = new Date(t).toISOString();
   for (const l of fresh) state.fired[burnKey(l)] = { firedAt, usedPct: l.usedPct, kind: "burn", text: burnText(l), provider: l.provider, window: l.window, resetsAt: l.resetsAt };
@@ -224,7 +241,7 @@ export async function checkBurnAlerts({ home, readLimits, push, pushEnabled = ()
   const out = [];
   for (const l of fresh) {
     const text = burnText(l);
-    await deliverTripwire({ text, tag: `burn-${l.provider}-${l.window}`, extra: `resets ${relTime(l.resetsAt, t)}; burn ${l.burnPctPerHour}%/hr, ${l.reason === "early" ? `${l.sinceRollHours}h into the window` : "over the rate limit"}.`, push, pushEnabled, runVs, log });
+    await deliverTripwire({ text, tag: `burn-${l.provider}-${l.window}`, extra: `Resets ${relTime(l.resetsAt, t)}.`, push, pushEnabled, runVs, log });
     out.push({ kind: "burn", provider: l.provider, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, reason: l.reason, firedAt, text });
   }
   return out;
@@ -250,11 +267,12 @@ export async function checkWowAlerts({ home, readLedger, push, pushEnabled = () 
   return out;
 }
 
-/** Fired burn/wow alerts still relevant for the banner: burn until its resetsAt, wow for 7d after firing. */
-export function activeTripwireAlerts(home, { now = Date.now() } = {}) {
+/** Fired burn/wow alerts still relevant for the banner: burn until its reset or confirmed cooling, wow for 7d after firing. */
+export function activeTripwireAlerts(home, { now = Date.now(), limits = [] } = {}) {
+  const cooling = new Set(limits.filter(isCooling).map(burnKey));
   const out = [];
   for (const [key, v] of Object.entries(readQuotaState(home).fired)) {
-    if (!v?.firedAt || !v.text || (v.kind !== "burn" && v.kind !== "wow")) continue;
+    if (cooling.has(key) || !v?.firedAt || !v.text || (v.kind !== "burn" && v.kind !== "wow")) continue;
     const until = v.kind === "burn" ? Date.parse(v.resetsAt ?? "") : Date.parse(v.firedAt) + WEEKLY_WINDOW_MS;
     if (Number.isFinite(until) && until > now) out.push({ key, kind: v.kind, text: v.text, firedAt: v.firedAt });
   }
@@ -282,7 +300,7 @@ export function startQuotaAlertWatcher({ home, intervalMs = 30_000, wowIntervalM
       try { const st = stat(file); s = `${st.mtimeMs}:${st.size}`; } catch { s = null; }
       if (s === null || s === sig) return;
       let rows = null; // one limits read per tick, shared by the quota and burn checks
-      const readLimits = (h) => rows ?? (rows = deps.readLimits(h));
+      const readLimits = (h) => rows ?? (rows = deps.readLimits(h, { now: clock() }));
       await checkQuotaAlerts({ home: dir, ...deps, readLimits });
       await checkBurnAlerts({ home: dir, ...deps, readLimits });
       sig = s;

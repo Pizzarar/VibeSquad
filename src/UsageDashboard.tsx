@@ -146,7 +146,7 @@ function TriageCrt({ now, review, running, status, error, onInterval, onRun }: T
 }
 
 function ProviderPlanChip({ planType }: { planType?: string }) {
-  return planType ? <span className="usage-prov-status muted" data-testid="usage-provider-plan" title="Subscription plan">{planType}</span> : null;
+  return planType ? <span className="usage-prov-status muted" data-testid="usage-provider-plan" title="Subscription plan" role="group" aria-label={`Subscription plan: ${planType}`}>{planType}</span> : null;
 }
 
 function ProviderDetail({ onKeyDown, r, status, statusScope, why, subs, now, profiles, roleProvider7d, allIds, onClose }: { onKeyDown?: (e: React.KeyboardEvent) => void; r: ProviderRow; status: string; statusScope?: string; why: string; subs: BoxSub[]; now: number; profiles?: ProfileRow[]; roleProvider7d?: { role: string; provider: string; runs: number }[]; allIds?: string[]; onClose: () => void }) {

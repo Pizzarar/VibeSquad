@@ -12,6 +12,7 @@ import { vibesquadHome } from "./user-settings.mjs";
 import { poolOfKey } from "./provider-registry.mjs";
 
 const BURN_LOOKBACK_MS = 2 * 3600_000;
+export const RECENT_BURN_MINUTES = 90;
 
 const toMs = (v) => {
   if (v === null || v === undefined || v === "") return null;
@@ -71,12 +72,18 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     }
     const sidecarMs = tsMs(checked[`${last.provider}|${last.window}`]);
     const checkedMs = sidecarMs === null ? last.atMs : Math.max(sidecarMs, last.atMs);
+    const cutoff = now - RECENT_BURN_MINUTES * 60_000;
+    const firstRecent = pts.find((p, i) => i >= start && p.atMs >= cutoff);
+    // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
+    const recentHours = (checkedMs - (firstRecent?.atMs ?? checkedMs)) / 3600_000;
+    const recentBurnPctPerHour = checkedMs <= now && firstRecent && recentHours > 0
+      ? (last.used - firstRecent.used) / recentHours : null;
     out.push({
       provider: last.provider, window: last.window, usedPct: last.used,
       resetsAt: last.resetMs === null ? null : new Date(last.resetMs).toISOString(),
       source: last.source ?? "provider", agentId: last.agentId ?? null, at: new Date(last.atMs).toISOString(),
       checkedAt: new Date(checkedMs).toISOString(),
-      burnPctPerHour: Math.round(burn * 100) / 100, etaToCap,
+      burnPctPerHour: Math.round(burn * 100) / 100, recentBurnPctPerHour, etaToCap,
     });
   }
   return out.sort((x, y) => x.provider.localeCompare(y.provider) || x.window.localeCompare(y.window));
