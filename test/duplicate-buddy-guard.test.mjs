@@ -68,7 +68,7 @@ function startBody(env, backend) {
     teamId: "sq",
     laneId: "pin-test",
     laneName: "Pin Test",
-    profile: "Brainstorm - Claude",
+    profile: "Brainstorm",
     clientFactory: () => backend, 
     profilesPath: env.profilesPath,
   };
