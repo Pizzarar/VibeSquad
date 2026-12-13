@@ -15,7 +15,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { disabledFamilies, QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, PROVIDER_IDS, DEFAULT_TIER_LADDER, registryRow, automaticRung, crossLineProviderOf } from "./provider-registry.mjs";
+import { ROUTE_POOLS, PROVIDER_IDS, DEFAULT_TIER_LADDER, registryRow, automaticRung, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -570,7 +570,7 @@ export function routeRoleKeyOf(name) {
  * `writerSkip` / `reviewWriter` (idea-1517): Review spawns only. `+skip-writer-family:<fam>` on the reason when the writer's
  * family was dropped from the chain; ` review-writer=<source>:<fam>` or ` review-writer=unknown` (counted by @per).
  */
-export function routeMetricText({ stakes, model, effort, reason, legacyName = false, tier, role, explicitCapped = false, modelDropped = false, shadow = "", family = "", softReason = "", writerSkip = "", reviewWriter = "" }) {
+export function routeMetricText({ stakes, model, effort, reason, legacyName = false, tier, role, explicitCapped = false, modelDropped = false, shadow = "", family = "", softReason = "", writerSkip = "", reviewWriter = "" }, { now = Date.now() } = {}) {
   let r = legacyName ? (reason === "default" ? "legacy-name" : `${reason}+legacy-name`) : reason;
   // idea-1517: a Review route that dropped the writer's family names it (`reason=skip-writer-family:claude`, or appended).
   if (writerSkip) r = r === "default" ? `skip-writer-family:${writerSkip}` : `${r}+skip-writer-family:${writerSkip}`;
@@ -582,7 +582,8 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
     (shadow ? ` shadow=${shadow}` : "") +
     (family ? ` family=${family}` : "") +
     (softReason ? ` soft="${softReason}"` : "") +
-    (reviewWriter ? ` review-writer=${reviewWriter}` : "")
+    (reviewWriter ? ` review-writer=${reviewWriter}` : "") +
+    (isWorkaroundOverdue(registryRow(model), now) ? " workaround-overdue" : "")
   );
 }
 

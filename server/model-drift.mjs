@@ -6,6 +6,7 @@
 //   new-on-sub  a live id that matches a `watch` row not yet seen listed (`listed` unset; owner 12-12 2:48 PM ET)   lean: add as trial row
 //   gone        an active/trial row whose provider's list LOADED but lacks the id   lean: mark off (alt: swap id)
 //   retiring    an active/trial row with retireDate within 14 days       lean: swap to <replacedBy>
+//   workaround-ttl  a registry workaround older than 48h                lean: swap to a researched id or extend 48h
 // A provider whose list failed to load is "unknown", never "gone". A `watch` row is never reported gone.
 // A list marked `cached` (codex models_cache.json, any age) may raise "new" but never "gone".
 // agy lists only thinking-suffixed ids (gemini-4-neon-high); a row id `<base>` is present when any `<base>-<low|medium|high|xhigh>` is
@@ -15,7 +16,8 @@ import fs from "node:fs";
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { modelRows } from "./provider-registry.mjs";
+import { fileURLToPath } from "node:url";
+import { isWorkaroundOverdue, modelRows } from "./provider-registry.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 
 export const DRIFT_RETIRE_WINDOW_DAYS = 14;
@@ -25,6 +27,7 @@ export const THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/;
 const baseOf = (id) => String(id).toLowerCase().replace(THINKING_SUFFIX_RE, "");
 const SUFFIXED = new Set(["antigravity-cli"]); // providers that list only thinking-suffixed ids
 const DAY_MS = 24 * 3600_000;
+const RESEARCH_DIR = fileURLToPath(new URL("../docs/lanes/usage/", import.meta.url));
 
 export const driftStatePath = (env = process.env) =>
   path.join(path.resolve(env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad")), "model-drift.json");
@@ -89,6 +92,7 @@ export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(),
     }
   }
   for (const r of rows) {
+    if (isWorkaroundOverdue(r, now)) out.push({ kind: "workaround-ttl", id: r.key ?? r.id, provider: r.provider, row: r });
     if (r.status !== "active" && r.status !== "trial") continue;
     const l = lists[r.provider];
     if (goneVisible(l)) {
@@ -102,6 +106,22 @@ export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(),
     }
   }
   return out;
+}
+
+// Research proposal format: - Workaround `<key or drift id>` → `<replacement model id>`
+function researchedReplacements(dir) {
+  const replacements = new Map();
+  let files;
+  try { files = fs.readdirSync(dir).sort(); } catch { return replacements; }
+  for (const file of files) {
+    if (!/^MODEL_RESEARCH_.*\.md$/.test(file)) continue;
+    let note;
+    try { note = fs.readFileSync(path.join(dir, file), "utf8"); } catch { continue; }
+    for (const [, key, replacement] of note.matchAll(/^\s*[-*]\s+Workaround\s+`([^`\r\n]+)`\s*(?:→|->)\s*`([a-z0-9][a-z0-9._:/-]*)`\s*$/gim)) {
+      replacements.set(key.toLowerCase(), replacement);
+    }
+  }
+  return replacements;
 }
 
 const LIST_POINTER = { "antigravity-cli": "`agy models`", opencode: "`opencode models`", codex: "`~/.codex/models_cache.json`" }; // where the full id list of a "+N more" card lives
@@ -139,6 +159,11 @@ export function needsYouFor(c) {
     text = `Model drift: ${c.id} (${c.row.status}) is missing from the loaded ${c.provider} list.`;
     decides = c.row.status === "active" ? "Routing treats the row as off until you answer; this picks its fate." : "Whether the registry row stays.";
     lean = "mark off"; alts = ["swap id <x>: the model was renamed, give me the new id"];
+  } else if (c.kind === "workaround-ttl") {
+    text = `Model workaround for ${c.row.workaround.for} on ${c.id} is over 48 hours old.`;
+    decides = "Whether to replace the temporary model pin or extend it for another 48 hours.";
+    lean = c.replacement ? `swap to ${c.replacement}` : "extend 48h";
+    alts = [c.replacement ? "extend 48h" : "provide a replacement model id"];
   } else {
     const to = c.row.replacedBy ? `row ${c.row.replacedBy}` : "";
     text = `Model drift: ${c.id} retires ${c.row.retireDate} (${c.days < 0 ? `${-c.days} days ago` : `in ${c.days} days`}).`;
@@ -153,22 +178,29 @@ export function needsYouFor(c) {
 
 /**
  * One drift run. Raises each new (id, kind) once and persists state before queuing research cards.
- * Returns { raised: entry[], changes, tick }. A probe that throws raises nothing (all lists unknown).
+ * Returns { raised: entry[], changes, tick }. TTL alerts use registry timestamps even when all lists are unknown.
  * R4 extension point: state.tick counts runs, state.lastResearchAt is R4's last research spawn; shouldResearch() reads them.
  */
 /** Dedupe entries are { at, provider }; a pre-fix entry was the bare ISO string (provider unknown, read from the rows). */
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
+const changeKey = (c) => `${c.kind === "workaround-ttl" ? c.id : c.id.toLowerCase()}|${c.kind}`;
 
-/** @param {{ probe?: () => Promise<any>, log?: (e: any) => void, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean }} [o] */
-export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false } = {}) {
+/** @param {{ probe?: () => Promise<any>, log?: (e: any) => void, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean, researchDir?: string }} [o] */
+export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false, researchDir = RESEARCH_DIR } = {}) {
   let lists = {};
   try { lists = (await probe()) ?? {}; } catch { lists = {}; }
   const st = readDriftState(file);
   const allRows = rows ?? modelRows();
   const changes = diffRegistry({ rows, lists, now });
-  const live = new Set(changes.map((c) => `${c.id.toLowerCase()}|${c.kind}`));
+  const live = new Map(changes.map((c) => [changeKey(c), c]));
   for (const k of Object.keys(st.raised)) {
     const [id, kind] = [k.slice(0, k.lastIndexOf("|")), k.slice(k.lastIndexOf("|") + 1)];
+    if (kind === "workaround-ttl") {
+      const marker = live.get(k)?.row.workaround;
+      // An extended or replaced marker starts a fresh 48-hour period.
+      if (!marker || marker.since !== st.raised[k]?.since || marker.for !== st.raised[k]?.for) delete st.raised[k];
+      continue;
+    }
     // a resolved condition re-arms, but only when ITS provider's own list loaded (a failed agy probe must not re-arm agy items)
     if (live.has(k) || !(kind === "retiring" || kind === "gone" || kind === "new" || kind === "new-on-sub")) continue;
     const prov = entryOf(st.raised[k]).provider ?? allRows.find((r) => r.id.toLowerCase() === id)?.provider;
@@ -184,17 +216,28 @@ export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(
   const research = [];
   const stamp = new Date(now).toISOString();
   const mark = (c) => {
-    const key = `${c.id.toLowerCase()}|${c.kind}`;
-    if (!st.raised[key]) research.push(`${c.kind}: ${c.id} (${stamp.slice(0, 10)})`);
-    st.raised[key] = { at: stamp, provider: c.provider };
+    const key = changeKey(c);
+    if (c.kind === "workaround-ttl") {
+      const { since, for: task } = c.row.workaround;
+      st.raised[key] = { at: stamp, provider: c.provider, since, for: task };
+    } else {
+      if (!st.raised[key]) research.push(`${c.kind}: ${c.id} (${stamp.slice(0, 10)})`);
+      st.raised[key] = { at: stamp, provider: c.provider };
+    }
   };
+  let replacements;
   const newBy = new Map(); // provider -> unraised new changes: ONE needs-you per provider per run
   for (const c of changes) {
-    const key = `${c.id.toLowerCase()}|${c.kind}`;
+    const key = changeKey(c);
     if (c.kind === "gone" && c.row.status === "active") st.off[c.id.toLowerCase()] = stamp;
     if (st.raised[key]) continue;
     if (c.kind === "new") { (newBy.get(c.provider) ?? newBy.set(c.provider, []).get(c.provider)).push(c); continue; }
-    const entry = needsYouFor(c);
+    let replacement;
+    if (c.kind === "workaround-ttl") {
+      replacements ??= researchedReplacements(researchDir);
+      replacement = replacements.get(c.id.toLowerCase()) ?? replacements.get(c.row.workaround.for.toLowerCase());
+    }
+    const entry = needsYouFor({ ...c, replacement });
     log(entry);
     mark(c);
     raised.push(entry);

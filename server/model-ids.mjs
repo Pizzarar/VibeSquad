@@ -1,5 +1,6 @@
 // The Gemini model ids routing and pickers use (N1, 2026-11-21): ONE place to change when Google ships the next one.
-// A leaf module (no imports) so provider-failover, stakes-ladder, profile-aliases and src/ can all read it without cycles.
+// For temporary model pins, put workaround metadata on the registry row. A `// workaround:` comment
+// here must start with its registry key or sit immediately above the corresponding constant.
 //
 // `agy models` ids carry the effort as a suffix (gemini-4-neon-{low,medium,high,xhigh}); profiles + ladders name the bare
 // family id and pass the effort as thinkingOptionId, and runner/adapters/acp.mjs pickModel() picks the advertised variant.
