@@ -150,9 +150,9 @@ test("spinUpPin(pin, profile) forwards profile to openPin and clears spinUpError
     ];
     return "bs-spawned-1";
   };
-  const id = await pinFocusMod.spinUpPin(pin, "Brainstorm - Gemini");
+  const id = await pinFocusMod.spinUpPin(pin, "Brainstorm");
   assert.equal(id, "bs-spawned-1");
-  assert.deepEqual(calls, [{ laneId: "lane-a", profile: "Brainstorm - Gemini" }]);
+  assert.deepEqual(calls, [{ laneId: "lane-a", profile: "Brainstorm" }]);
   assert.equal(pinFocusMod.getPinFocus()?.agentId, "bs-spawned-1");
   assert.equal(pinFocusMod.getPinFocus()?.spinUpError, null);
   assert.equal(pinFocusMod.getSpinUpError(), null);
@@ -164,7 +164,7 @@ test("spinUpPin sets spinUpError on failure and clears it when changing pins or 
   };
   const pinA = makePin("lane-timeout");
   await assert.rejects(
-    () => pinFocusMod.spinUpPin(pinA, "Brainstorm - Claude"),
+    () => pinFocusMod.spinUpPin(pinA, "Brainstorm"),
     /Timed out refreshing Claude after 120000ms; pending: version/,
   );
 
@@ -183,9 +183,9 @@ test("spinUpPin sets spinUpError on failure and clears it when changing pins or 
 test("openPin in pinActions forwards explicit profile as profileName (accepted by remote relay policy)", async () => {
   const posted = [];
   const spawned = [];
-  const pin = makePin("lane-remote", "Brainstorm - Claude");
+  const pin = makePin("lane-remote", "Brainstorm");
   const id = await pinActionsMod.openPin(pin, {
-    profile: "Brainstorm - Gemini",
+    profile: "Brainstorm",
     agents: new Map(),
     onSpawned: (agent) => spawned.push(agent),
     saveTeams: async () => {},
@@ -195,7 +195,7 @@ test("openPin in pinActions forwards explicit profile as profileName (accepted b
         ok: true,
         status: 200,
         async json() {
-          return { ok: true, newAgentId: "bs-gemini-1", profile: "Brainstorm - Gemini", spawnConfig: { provider: "acme", model: "acme-chat", cwd: "/project" } };
+          return { ok: true, newAgentId: "bs-gemini-1", profile: "Brainstorm", spawnConfig: { provider: "acme", model: "acme-chat", cwd: "/project" } };
         },
       };
     },
@@ -207,7 +207,7 @@ test("openPin in pinActions forwards explicit profile as profileName (accepted b
   assert.equal(spawned[0].cwd, "/project");
   assert.equal(posted.length, 1);
   assert.equal(posted[0].url, "/__vibesquad/brainstorm-restart");
-  assert.equal(posted[0].body.profileName, "Brainstorm - Gemini");
+  assert.equal(posted[0].body.profileName, "Brainstorm");
   assert.equal("profile" in posted[0].body, false, "profile key must not be sent so remote relay never rejects with 403");
 
 });
