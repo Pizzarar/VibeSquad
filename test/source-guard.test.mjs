@@ -11,7 +11,8 @@ import { PROVIDERS, customProviders, registerCustomProvider, clearCustomProvider
 import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { agentEnv } from '../runner/runner.mjs';
-import { sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
+import { agyHookDecision } from '../runner/agy-hook.mjs';
+import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'vs-source-'));
 const main = join(root, 'main repo');
@@ -28,7 +29,7 @@ const base = { ...process.env, SHELL: '/bin/bash' };
 delete base.CODEX_CONFIG;
 
 // Capture the actual adapter launch, then run its installed hook without a provider login.
-function launch(provider, commandHook, role) {
+function launch(provider, commandHook, role, cwd = main) {
   let call;
   const spawnImpl = (file, args, opts) => {
     call = { args, env: opts.env };
@@ -40,7 +41,7 @@ function launch(provider, commandHook, role) {
   const options = { provider, spawnImpl, command: process.execPath, args: [], mcp: false, promptsDir: root, resolved: { file: process.execPath, args: [] } };
   const adapter = commandHook === 'drain' ? createClaudeAdapter(options) : createAcpAdapter(options);
   const env = agentEnv('fixture', { role }, base);
-  const handle = adapter.start({ id: 'fixture', cwd: main, env, meta: { role }, emit() {}, onExit() {} });
+  const handle = adapter.start({ id: 'fixture', cwd, env, meta: { role }, emit() {}, onExit() {} });
   handle.kill?.();
   return call;
 }
@@ -129,3 +130,43 @@ test('B1 direct edits, patches, shell composition, destination checkout and merg
     assert.equal(sourceToolRefusal(tool, linked), null);
   }
 });
+
+for (const name of ['write_file', 'edit_file']) test('H1 agy ' + name, () => {
+  const toolCall = { name, args: { Path: 'src/new.js' } };
+  const env = { VS_ROLE: 'brainstorm' };
+  assert.match(sourceToolRefusal(toolCall, main), /R17/);
+  assert.equal(agyHookDecision({ cwd: main, toolCall }, { env })?.decision, 'deny');
+  assert.equal(agyHookDecision({ cwd: linked, toolCall }, { env }), null);
+  assert.equal(agyHookDecision({ cwd: main, toolCall }, { env: { VS_ROLE: 'worker' } }), null);
+});
+
+test('M2 dangling symlinks', { skip: !posix }, () => {
+  symlinkSync('../src/new.js', join(main, 'docs/dangling'));
+  symlinkSync('dangling', join(main, 'docs/chain'));
+  for (const name of ['dangling', 'chain']) assert.match(sourceCommandRefusal('echo > docs/' + name, { cwd: main }), /R17/);
+});
+
+test('L1 Git Bash cwd', { skip: posix }, () => {
+  const cwd = main.replaceAll('\\', '/').replace(/^([a-z]):/i, '/$1');
+  assert.match(sourceToolRefusal({ name: 'edit', args: { path: 'server/x' } }, cwd), /R17/);
+});
+
+for (const [id, { commandHook, editPermissionConfig: key }] of Object.entries(PROVIDERS)) {
+  if (!key) continue;
+  test('M3 ' + id + ' relative and physical edit rules', { skip: !posix }, () => {
+    const alias = join(root, id + '-alias');
+    const sub = join(root, id + '-sub');
+    symlinkSync(main, alias);
+    symlinkSync(join(main, 'docs'), sub);
+    const rules = cwd => JSON.parse(launch(id, commandHook, 'lead', cwd).env[key] || '{}').permission?.edit ?? {};
+    for (const cwd of [main, alias, sub]) {
+      const edit = rules(cwd);
+      for (const dir of ['runner', 'server', 'src']) {
+        assert.equal(edit[dir + '/*'], 'deny');
+        assert.equal(edit[join(main, dir, '*')], 'deny');
+        if (cwd === alias) assert.equal(edit[join(alias, dir, '*')], 'deny');
+      }
+    }
+    assert.equal(rules(linked)['src/*'], undefined);
+  });
+}

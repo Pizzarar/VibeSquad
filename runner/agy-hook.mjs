@@ -28,7 +28,7 @@ import { acpGateRefusal } from './rule-gates.mjs';
 /** The dir passed to `agy acp --add-dir`: its `.agents/hooks.json` names this file (relative: agy runs a hook in the hooks.json dir). */
 export const AGY_GATE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'agy-gate');
 /** agy tools whose args carry agent-written shell text: one PreToolUse group each in agy-gate/.agents/hooks.json. */
-export const AGY_EDIT_TOOLS = new Set(['write_to_file', 'replace_file_content', 'multi_replace_file_content']);
+export const AGY_EDIT_TOOLS = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);
 export const AGY_COMMAND_TOOLS = new Set(['run_command', 'manage_task', 'send_command_input', 'shell_exec']);
 
 /** The pass output for run_command: agy's normal permission request. Never `{}`: agy reads a missing decision as deny. */

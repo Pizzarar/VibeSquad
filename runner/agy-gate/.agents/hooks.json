@@ -6,6 +6,14 @@
         "hooks": [{ "type": "command", "command": "NODE_OPTIONS= \"${VS_SHELL_GATE_NODE:-node}\" ../../agy-hook.mjs", "timeout": 10 }]
       },
       {
+        "matcher": "write_file",
+        "hooks": [{ "type": "command", "command": "NODE_OPTIONS= \"${VS_SHELL_GATE_NODE:-node}\" ../../agy-hook.mjs", "timeout": 10 }]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [{ "type": "command", "command": "NODE_OPTIONS= \"${VS_SHELL_GATE_NODE:-node}\" ../../agy-hook.mjs", "timeout": 10 }]
+      },
+      {
         "matcher": "write_to_file",
         "hooks": [{ "type": "command", "command": "NODE_OPTIONS= \"${VS_SHELL_GATE_NODE:-node}\" ../../agy-hook.mjs", "timeout": 10 }]
       },

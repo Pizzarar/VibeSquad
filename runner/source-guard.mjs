@@ -1,16 +1,27 @@
 // B1 / R17. Check the destination's checkout, including a missing file below a symlink.
 // Like R19 this judges visible paths, not arbitrary program effects. Unknown paths pass.
 // Hook entry points fail open on a broken checker. The PATH shim fails closed.
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { destructiveGit, msysToWin, parseGitArgv, repoKind, tokenize } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
-function physical(file) {
+export function physical(file) {
+  const seen = new Set();
   const tail = [];
   for (;;) {
-    try { return path.join(realpathSync(file), ...tail.reverse()); } catch {
+    try { return path.join(realpathSync(file), ...tail.reverse()); } catch (error) {
+      // realpath cannot follow a link whose destination has yet to be created.
+      if (error.code === 'ENOENT' && !seen.has(file) && seen.size < 40) {
+        try {
+          if (lstatSync(file).isSymbolicLink()) {
+            seen.add(file);
+            file = path.resolve(path.dirname(file), readlinkSync(file));
+            continue;
+          }
+        } catch { /* missing component, try its parent */ }
+      }
       const parent = path.dirname(file);
       if (parent === file) return path.join(file, ...tail.reverse());
       tail.push(path.basename(file));
@@ -22,7 +33,7 @@ function physical(file) {
 function check(cwd, targets) {
   for (const target of targets) {
     if (typeof target !== 'string' || !target) continue;
-    const file = path.resolve(cwd, msysToWin(target));
+    const file = path.resolve(msysToWin(cwd), msysToWin(target));
     for (const dest of new Set([file, physical(file)])) {
       const { kind, root } = repoKind(dest);
       if (kind !== 'main') continue;
@@ -184,8 +195,8 @@ export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env) 
   if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
     return sourceCommandRefusal(input.command, { cwd, env, powershell: name === 'PowerShell' });
   }
-  if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
-  return check(cwd, [input.file_path, input.notebook_path, input.path, input.filePath, input.TargetFile,
+  if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
+  return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
     ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
     ...(Array.isArray(tool.locations) ? tool.locations.map(l => l?.path) : []),
     ...(Array.isArray(tool.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])]);

@@ -9,8 +9,8 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { localRouteOf, localRouteOpencodeConfig, registryRow, PROVIDERS, customProviders } from '../../server/provider-registry.mjs';
-import { SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
-import { isLeadAgent, isWorkerAgent, repoKind } from '../git-guard.mjs';
+import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
+import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { codexGateEnv } from '../codex-hook.mjs';
@@ -242,15 +242,19 @@ export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = rea
 // Native edits need not invoke a shell or ask the ACP client. Append only
 // main-checkout deny patterns to the provider's existing inline permission rules.
 function guardEditPermissions(env, key, cwd) {
-  const { kind, root } = repoKind(cwd);
-  if (kind !== 'main') return;
+  // A symlink to a subdirectory can hide the .git ancestor from a lexical walk.
+  const dirPath = path.resolve(msysToWin(cwd));
+  const roots = new Set([dirPath, physical(dirPath)].map(dir => repoKind(dir))
+    .filter(repo => repo.kind === 'main').map(repo => repo.root));
+  if (!roots.size) return;
+  roots.add(''); // edit requests can also carry repo-relative paths
   let config;
   try { config = JSON.parse(env[key] || '{}'); } catch { return; }
   if (!config || typeof config !== 'object' || Array.isArray(config)) return;
   const rules = value => typeof value === 'string' ? { '*': value } : { ...value };
   const permission = rules(config.permission);
   const edit = rules(permission.edit);
-  for (const dir of SOURCE_DIRS) {
+  for (const root of roots) for (const dir of SOURCE_DIRS) {
     const pattern = path.join(root, dir, '*').replaceAll('\\', '/');
     delete edit[pattern]; // last matching rule wins
     edit[pattern] = 'deny';
