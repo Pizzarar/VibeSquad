@@ -17,7 +17,7 @@ const PROFILES = [
   },
   { name: "Worker - Codex", role: "worker", provider: "codex", model: "gpt-5.5", modeId: "full-access", thinkingOptionId: "medium" },
   { name: "Worker - Gemini", role: "worker", provider: "antigravity-cli", model: "gemini-3.8-pro" },
-  { name: "Lead - Claude", role: "lead", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", thinkingOptionId: "high" },
+  { name: "Lead", role: "lead", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions", thinkingOptionId: "high" },
 ];
 
 const CWD = "/projects/VibeSquad/.worktrees/profile-test";
@@ -186,7 +186,7 @@ test(
       );
       assert.equal(byRole.config.model, "claude-haiku-5-5");
       assert.equal(byRole.config.modeId, "plan");
-      assert.equal(byRole.config.thinkingOptionId, "medium", "the Sonnet role default fills a blank");
+      assert.equal(byRole.config.thinkingOptionId, "high", "the lead role default fills a blank");
       assert.deepEqual(metrics(vsHome), []);
     } finally {
       h.stop?.();
