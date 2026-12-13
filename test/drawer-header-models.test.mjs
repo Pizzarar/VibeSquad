@@ -16,7 +16,8 @@ async function loadDrawerModelHelpers() {
   assert.ok(startIdx >= 0 && endIdx > startIdx, "Could not locate PROVIDER_MODEL_HINTS and buildProviderModelOptions in DrawerHeader.tsx");
   const tsSnippet = drawerSrc.slice(startIdx, endIdx);
   // src imports GEMINI_TOP_MODEL from server/model-ids.mjs; the extracted snippet gets the same value inline.
-  const jsSnippet = `const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
+  const jsSnippet = `import { providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
 const GEMINI_CHEAP_MODEL = ${JSON.stringify(GEMINI_CHEAP_MODEL)};
 ${stripTypeScriptTypes(tsSnippet)}`;
   const mod = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(jsSnippet)}`);
@@ -45,6 +46,7 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
   assert.ok(agyOpts.length >= 3, `Expected >= 3 antigravity-cli options, got ${agyOpts.length}`);
   assert.equal(agyOpts[0], "gemini-4-argon");
   assert.ok(agyOpts.includes(GEMINI_CHEAP_MODEL));
+  assert.deepEqual(buildProviderModelOptions("agy", "gemini-4-argon", [{ id: "claude-opus-5-5" }]), agyOpts);
 
   const codexOpts = buildProviderModelOptions("codex", "gpt-5.4");
   assert.ok(codexOpts.length >= 4, `Expected >= 4 codex options, got ${codexOpts.length}`);

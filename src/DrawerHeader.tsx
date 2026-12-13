@@ -1,4 +1,6 @@
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { providerOfRouteName } from "../server/provider-registry.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -366,7 +368,7 @@ export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
 
 export function normalizeProviderId(provider: string): string {
   const norm = String(provider ?? "").trim().toLowerCase().split("/")[0];
-  if (norm === "antigravity" || norm === "gemini" || norm === "antigravity-cli" || norm.startsWith("gemini-")) return "antigravity-cli";
+  if (providerOfRouteName(norm) === "antigravity-cli") return "antigravity-cli";
   if (norm === "claude" || norm === "anthropic" || norm.startsWith("claude-")) return "claude";
   if (norm === "codex" || norm === "openai") return "codex";
   return norm;
@@ -382,7 +384,8 @@ export function buildProviderModelOptions(
   const out: string[] = [];
   // The Gemini runner (antigravity-cli) also serves Claude through the agy-claude pool, but that pool takes routed spawns only:
   // a Gemini picker lists Gemini ids. The agent's own current model is always kept, so an agy-claude agent still shows its pick.
-  const geminiRunner = normalizeProviderId(provider) === "antigravity-cli";
+  const providerId = normalizeProviderId(provider);
+  const geminiRunner = providerId === "antigravity-cli";
   const current = typeof currentModel === "string" ? currentModel.trim() : "";
   const add = (val?: string | null) => {
     const trimmed = typeof val === "string" ? val.trim() : "";
@@ -404,7 +407,7 @@ export function buildProviderModelOptions(
   const hints =
     PROVIDER_MODEL_HINTS[normProvider] ??
     PROVIDER_MODEL_HINTS[normProvider.toLowerCase().split("/")[0]] ??
-    [];
+    (geminiRunner ? PROVIDER_MODEL_HINTS[providerId] : []);
   for (const h of hints) {
     add(h);
   }
@@ -440,7 +443,7 @@ export type OppositeProviderTarget = {
 };
 
 export function oppositeProviderTarget(provider: string, profileName?: string): OppositeProviderTarget | null {
-  const norm = String(provider ?? "").trim().toLowerCase().split("/")[0];
+  const norm = normalizeProviderId(provider);
   const rawProf = String(profileName ?? "").trim();
   const resolveSwitchedProfile = (toGemini: boolean): string | undefined => {
     if (!rawProf) return undefined;
@@ -453,7 +456,7 @@ export function oppositeProviderTarget(provider: string, profileName?: string): 
     }
     return undefined;
   };
-  if (norm === "claude" || norm === "anthropic" || norm.startsWith("claude-")) {
+  if (norm === "claude") {
     return {
       provider: "antigravity-cli",
       model: GEMINI_TOP_MODEL,
@@ -463,7 +466,7 @@ export function oppositeProviderTarget(provider: string, profileName?: string): 
       profile: resolveSwitchedProfile(true),
     };
   }
-  if (norm === "antigravity-cli" || norm === "antigravity" || norm === "gemini" || norm.startsWith("gemini-")) {
+  if (norm === "antigravity-cli") {
     return {
       provider: "claude",
       model: "claude-opus-5-5",

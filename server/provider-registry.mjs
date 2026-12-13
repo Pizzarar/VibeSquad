@@ -206,7 +206,7 @@ export const PROVIDERS = deepFreeze({
     adapter: "acp",
     label: "Antigravity (Gemini)",
     family: "gemini",
-    routeNames: ["antigravity", "gemini"],
+    routeNames: ["agy", "antigravity", "gemini"],
     routePrefixes: ["gemini-"],
     listModels: ["models"],
     // A1: Antigravity must never wait on a permission prompt.

@@ -333,22 +333,72 @@ test(
   }),
 );
 
+test("agy spawn overrides keep Gemini and R10 Claude models and drop GPT models", withEnv(async () => {
+  const h = harness({ cappedProviders: {} });
+  try {
+    for (const [model, expectedModel, dropped] of [
+      ["gemini-4-carbon-high", "gemini-4-carbon-high", false],
+      ["claude-opus-5-5", "claude-opus-5-5", false],
+      ["gpt-6.2-sol", DEFAULT_TIER_LADDER[A].top.model, true],
+    ]) {
+      const override = { provider: "agy", model };
+      const routed = roleSpawnProfile("Review", { stakes: "tierA-invariant", override });
+      assert.equal(routed.override.modelDropped, dropped, model);
+      assert.equal(routed.route.provider, model === "claude-opus-5-5" ? AGY : A, model);
+      const out = await h.spawn(override, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("agy", model) }) });
+      assert.deepEqual([out.config.provider, out.config.model], [A, expectedModel], model);
+      assert.equal(out.labels[ROUTE_LABEL].includes("model-dropped=family"), dropped, model);
+    }
+    for (const [model, expected] of [
+      ["gemini-4-carbon-high", "gemini-4-carbon-high"],
+      ["gpt-6.2-sol", DEFAULT_TIER_LADDER[A].top.model],
+    ]) {
+      const caller = await h.spawn({ provider: "agy", model }, { labels: LABELS("Review", { stakes: "tierA-invariant" }) });
+      assert.deepEqual([caller.config.provider, caller.config.model], [A, expected], model);
+      assert.equal(caller.labels[ROUTE_LABEL].includes("reason=explicit+ladder"), model === expected, model);
+    }
+  } finally {
+    h.stop?.();
+  }
+}));
+
 // r2 (rn-a5cd265243b5 L1): provider + a model of another family must not launch e.g. claude/gemini-4-neon. The foreign
 // model is dropped, the provider kept with its own rung, and the metric says model-dropped=family.
-test("r2 isForeignModel: another ladder family's model is foreign; opencode vendor ids and unknown ids are not", () => {
+test("r2 isForeignModel checks registry lineage and preserves supported vendor ids", () => {
   const rows = [
     ["claude", "gemini-4-neon", true],
     ["claude", "deepseek/deepseek-flash", true],
+    ["claude", "gpt-6.2-sol", true],
+    ["claude", "qwen/qwen3-coder-plus", true],
+    ["claude", "meta-llama/llama-4-maverick", true],
+    ["claude", "ollama/qwen3-coder:30b", true],
     ["opencode", "claude-opus-5-5", true],
+    ["opencode", "gpt-6.2-sol", true],
     // R10: agy serves Claude opus/sonnet (agy-claude), so those ids are not foreign on antigravity-cli; Haiku still is.
     ["antigravity-cli", "claude-sonnet-5-5", false],
     ["antigravity-cli", "claude-opus-5-5-high", false],
     ["antigravity-cli", "claude-haiku-5-5", true],
     [AGY, "claude-sonnet-5-5-medium", false],
+    [AGY, "claude-opus-5-5", false],
+    [AGY, "claude-haiku-5-5", true],
     [AGY, "gemini-4-neon", true],
+    [AGY, "gpt-6.2-sol", true],
     ["opencode", "gemini-4-neon", true],
     ["claude", "claude-sonnet-5-5", false],
     ["antigravity-cli", "gemini-4-neon-low", false],
+    ["agy", "gemini-4-carbon-high", false],
+    ["agy", "claude-opus-5-5", false],
+    ["agy", "gpt-6.2-sol", true],
+    ["antigravity-cli", "gpt-6.2-sol", true],
+    ...["agy", "antigravity-cli"].flatMap((provider) => [
+      "qwen/qwen3-coder-plus",
+      "meta-llama/llama-4-maverick",
+      "ollama/qwen3-coder:30b",
+      "fable",
+    ].map((model) => [provider, model, true])),
+    ["codex", "gpt-6.2-sol", false],
+    ["opencode-qwen", "qwen/qwen3-coder-plus", false],
+    ["opencode-llama", "meta-llama/llama-4-maverick", false],
     ["opencode", "deepseek/deepseek-flash", false],
     ["opencode", "anthropic/claude-opus-5-5", false],
     ["claude", "some-unknown-model", false],

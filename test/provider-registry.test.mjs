@@ -75,7 +75,7 @@ test("registry tables feed the catalog, chains and cap kin unchanged", () => {
   assert.deepEqual(capKin("opencode"), ["opencode", "deepseek"]);
   assert.deepEqual(capKin("deepseek"), ["deepseek", "opencode"]);
   assert.equal(capAliasRoute("deepseek/deepseek-v4-pro"), "opencode");
-  for (const [raw, want] of [["anthropic", "claude"], ["sonnet", "claude"], ["claude-opus-5-5", "claude"], ["gemini", "antigravity-cli"], ["gemini-4-neon", "antigravity-cli"], ["antigravity", "antigravity-cli"], ["antigravity-cli/claude-gpt", "agy-claude"], ["claude-sonnet-5-5-medium", "agy-claude"], ["codex", "codex"], ["deepseek", "deepseek"]]) {
+  for (const [raw, want] of [["anthropic", "claude"], ["sonnet", "claude"], ["claude-opus-5-5", "claude"], ["gemini", "antigravity-cli"], ["gemini-4-neon", "antigravity-cli"], ["antigravity", "antigravity-cli"], ["agy", "antigravity-cli"], ["antigravity-cli/claude-gpt", "agy-claude"], ["claude-sonnet-5-5-medium", "agy-claude"], ["codex", "codex"], ["deepseek", "deepseek"]]) {
     assert.equal(normalizeProviderFamily(raw), want, raw);
   }
 });
