@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, test } from "node:test";
-import { AGY_COMMAND_TOOLS, AGY_GATE_DIR, agyCommandText, agyGateArgs, agyHookDecision, agyPassOutput } from "../runner/agy-hook.mjs";
+import { AGY_EDIT_TOOLS, AGY_COMMAND_TOOLS, AGY_GATE_DIR, agyCommandText, agyGateArgs, agyHookDecision, agyPassOutput } from "../runner/agy-hook.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { agentEnv } from "../runner/runner.mjs";
 import { applyShellGate } from "../runner/shell-gate.mjs";
@@ -76,7 +76,7 @@ test("the shipped hooks.json, run as agy runs it (sh -c in its dir, payload on s
   const spec = JSON.parse(readFileSync(join(agents, "hooks.json"), "utf8"));
   const groups = spec["vibesquad-gate"].PreToolUse;
   // One group per gated tool (agy matchers are tool-name regexes; one exact name each avoids alternation syntax), same command.
-  assert.deepEqual(groups.map((g) => g.matcher).sort(), [...AGY_COMMAND_TOOLS].sort());
+  assert.deepEqual(groups.map((g) => g.matcher).sort(), [...AGY_COMMAND_TOOLS, ...AGY_EDIT_TOOLS].sort());
   const [group] = groups;
   for (const g of groups) assert.equal(g.hooks[0].command, group.hooks[0].command);
   const exec = (input, role, opts, env = envFor(role, opts)) =>
@@ -138,7 +138,7 @@ test("adapter: agy gets --add-dir runner/agy-gate exactly when the shell gate is
   assert.ok(added(w), w.args.join(" "));
   assert.equal(w.args[0], "acp");
   assert.ok(added(launch("agy", "lead", { withDrain: true })));
-  assert.ok(!added(launch("antigravity-cli", "lead")));
+  assert.ok(added(launch("antigravity-cli", "lead")));
   assert.ok(!added(launch("opencode", "worker"))); // opencode runs `$SHELL -c`: the shell gate reaches it
   assert.deepEqual(agyGateArgs(["acp", "--add-dir", AGY_GATE_DIR], { gate: true, platform: "linux" }), ["acp", "--add-dir", AGY_GATE_DIR]);
   assert.deepEqual(agyGateArgs(["acp"], { gate: true, platform: "win32" }), ["acp"]);

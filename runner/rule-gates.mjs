@@ -7,10 +7,14 @@
 //              runner/shell-gate-check.mjs -> shellCommandRefusal): it judges only the agent's own top-level command.
 //   agy     -> runs run_command in a PTY terminal, never `$SHELL -c`, so its native PreToolUse hook (runner/agy-hook.mjs, installed
 //              by the ACP adapter with --add-dir runner/agy-gate) calls the same acpGateRefusal.
+//   R17     -> lead/Buddy source edits use source-guard.mjs through native edit hooks, the shell gate and source-shim.
+//              Hook failures allow with the existing provider behavior. A failed PATH checker refuses the invocation.
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
+import { isLeadAgent } from './git-guard.mjs';
+import { sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
 
 /** R6: a foreground `sleep` this long (seconds) is a wait, not a pause. Waiting is `vs wait <id> --timeout` / `vs watch add`. */
@@ -110,14 +114,16 @@ export function shellCommandRefusal(command, { drain = null, worker = false, now
  * gate points, so their scoping cannot drift: the $SHELL shim's check (runner/shell-gate-check.mjs) and agy's native PreToolUse
  * hook (runner/agy-hook.mjs; agy runs run_command in a PTY terminal, never `$SHELL -c`).
  */
-export function acpGateRefusal(command, { env = process.env, now = Date.now() } = {}) {
+export function acpGateRefusal(command, { env = process.env, cwd = process.cwd(), now = Date.now() } = {}) {
   const drainFile = env.VS_SHELL_GATE_DRAIN;
   const worker = String(env.VS_ROLE ?? '').trim().toLowerCase() === 'worker';
-  return shellCommandRefusal(command, { drain: drainFile ? activeDrain(drainFile, now) : null, worker, now });
+  return shellCommandRefusal(command, { drain: drainFile ? activeDrain(drainFile, now) : null, worker, now })
+    ?? (isLeadAgent({}, env) ? sourceCommandRefusal(command, { cwd, env }) : null);
 }
 
-/** The PATH gate's decision for one command (`mkdir`) and its argv. */
+/** The PATH gate's decision for one expanded command and its argv (R17 or worker R19). */
 export function argvRuleRefusal(cmd, args, opts) {
+  if (isLeadAgent({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
   if (cmd === 'mkdir') return mkdirArgvRefusal(args, opts);
   return null;
 }

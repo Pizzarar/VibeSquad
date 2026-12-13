@@ -9,7 +9,8 @@
 #   restart drain open (VS_SHELL_GATE_DRAIN names drain.json and it exists): a command that backgrounds itself (&, nohup,
 #     setsid, disown) is refused, every role;
 #   R6 (VS_ROLE=worker): a sleep >= 30s, or >= 3s inside while/until/for.
-# Everything else (no -c, no `sleep` in the text, no drain file) execs the real shell with no node start. A check that cannot
+#   R17 (lead and brainstorm): check all -c commands for source writes, even without a drain.
+# Other commands exec the real shell with no node start. A check that cannot
 # run (node missing, a crash) ALLOWS with a warning: failing closed here would refuse every command the agent runs.
 real=${VS_SHELL_REAL:-}
 if [ -z "$real" ] || [ ! -x "$real" ] || [ "$real" -ef "$0" ]; then
@@ -42,6 +43,7 @@ export VS_SHELL_GATE
 if [ -z "$hasc" ] || [ -z "$found" ]; then exec "$real" "$@"; fi
 
 need=
+case ${VS_ROLE:-} in [Ll][Ee][Aa][Dd]|[Bb][Rr][Aa][Ii][Nn][Ss][Tt][Oo][Rr][Mm]) need=1 ;; esac
 case ${VS_ROLE:-} in [Ww][Oo][Rr][Kk][Ee][Rr]) case $cmd in *[Ss][Ll][Ee][Ee][Pp]*) need=1 ;; esac ;; esac
 if [ -z "$need" ] && [ -n "${VS_SHELL_GATE_DRAIN:-}" ] && [ -f "$VS_SHELL_GATE_DRAIN" ]; then need=1; fi
 [ -z "$need" ] && exec "$real" "$@"

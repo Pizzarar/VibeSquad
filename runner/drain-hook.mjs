@@ -127,7 +127,8 @@ if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.arg
   // idea-673: a request drain whose request already ended (or was replaced) is lifted here, before the server's next tick.
   const drain = activeDrain(drainPath);
   const draining = Boolean(drain);
-  if (!draining && !gitGuard) process.exit(0); // the common case for leads/Buddies: no stdin read at all
+  const sourceGuard = ['lead', 'brainstorm'].includes(process.env.VS_ROLE?.trim().toLowerCase());
+  if (!draining && !gitGuard && !sourceGuard) process.exit(0);
   let raw = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (c) => { raw += c; });
@@ -136,6 +137,14 @@ if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.arg
     let input = null;
     try { input = JSON.parse(raw); } catch { process.exit(0); }
     let why = draining ? drainHookDecision(input, drain) : null;
+    if (!why && sourceGuard) {
+      try {
+        const { sourceToolRefusal } = await import('./source-guard.mjs');
+        why = sourceToolRefusal(input, input?.cwd || process.cwd(), process.env);
+      } catch (e) {
+        process.stderr.write(`vs source-guard: check failed (${e.message}); command allowed\n`);
+      }
+    }
     if (!why && gitGuard) {
       try {
         const { gitGuardDecision } = await import('./git-guard.mjs');

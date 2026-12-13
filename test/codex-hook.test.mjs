@@ -47,7 +47,7 @@ const payload = (command, tool = CODEX_SHELL_TOOL) => ({ session_id: "s", turn_i
 
 /** Run the hook command from CODEX_CONFIG the way codex does: through a POSIX shell, payload on stdin, the agent's env. */
 function runHook(command, env, tool) {
-  const group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse.find((g) => g.matcher === CODEX_SHELL_TOOL);
+  const group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse.find((g) => g.matcher === CODEX_SHELL_TOOL || g.matcher === "*");
   const r = spawnSync("/bin/sh", ["-c", group.hooks[0].command], { input: JSON.stringify(payload(command, tool)), env, encoding: "utf8", cwd: root });
   return { status: r.status, out: r.stdout.trim() ? JSON.parse(r.stdout) : null, stderr: r.stderr };
 }
@@ -119,7 +119,7 @@ test("CODEX_CONFIG: merged into an existing config, trust scoped to our hook (no
   codexGateEnv(env, { gate: true, worker: true, platform: "linux" });
   assert.deepEqual(JSON.parse(env.CODEX_CONFIG), cfg, "a second install (an inherited gated env) does not stack");
   codexGateEnv(env, { gate: true, worker: false, platform: "linux" });
-  assert.equal(JSON.parse(env.CODEX_CONFIG).features.unified_exec_tty, undefined, "a lead keeps TTY sessions");
+  assert.equal(JSON.parse(env.CODEX_CONFIG).features.unified_exec_tty, undefined, "a role outside the guards keeps TTY sessions");
   codexGateEnv(env, { gate: false, platform: "linux" });
   assert.deepEqual(JSON.parse(env.CODEX_CONFIG), orig);
   assert.equal(env[CODEX_GATE_MARK_ENV], undefined);
@@ -217,6 +217,9 @@ test("codex itself: our session-flag hook is trusted by its scoped entry; a plan
   assert.equal(by("sessionFlags").find((h) => h.command === "/bin/true")?.trustStatus, "untrusted", "the owner's untrusted hook is not trusted by ours");
   assert.equal(by("project").length, 1, JSON.stringify(hooks));
   assert.equal(by("project")[0].trustStatus, "untrusted");
+  const lead = JSON.parse(gatedEnv("lead").CODEX_CONFIG);
+  const entries = await hooksList(BIN, project, [`hooks=${toml(lead.hooks)}`]);
+  assert.equal(entries.find(h => h.command === codexHookCommand())?.trustStatus, "trusted");
 });
 
 function fakeSpawn() {
@@ -253,8 +256,8 @@ test("adapter: codex gets the hook exactly when the shell gate is on (worker, or
   assert.equal(w.features.unified_exec_tty, false);
   const lead = launch("codex", "lead", { withDrain: true });
   assert.ok(hooked(lead));
-  assert.equal(lead.features?.unified_exec_tty, undefined);
-  assert.equal(launch("codex", "lead"), null);
+  assert.equal(lead.features?.unified_exec_tty, false);
+  assert.ok(hooked(launch("codex", "lead")));
   assert.equal(launch("opencode", "worker"), null);
   assert.equal(launch("antigravity-cli", "worker"), null);
 });

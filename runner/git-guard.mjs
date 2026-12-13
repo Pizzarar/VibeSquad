@@ -1,7 +1,7 @@
 // Worker main-checkout git guard (idea-767, R12 from EFI lesson 9011cb76: a worker's `git reset` in EFI's shared main
 // checkout wiped 3 Buddies' uncommitted edits). Runs inside the claude PreToolUse hook (runner/drain-hook.mjs
 // --git-guard), which adapters/claude.mjs installs for every role=worker agent on this runner, so it covers every Squad
-// on the machine. Leads and Buddies get no --git-guard flag and are never blocked.
+// on the machine. Leads and Buddies use the separate source guard (R17).
 //
 // A worker's Bash/PowerShell call is refused when it would run a destructive git command (reset --hard, checkout of
 // paths / `checkout .` / checkout -f, switch -f, clean (not -n), stash push/pop/apply/drop/clear/branch, restore) in a
@@ -102,7 +102,7 @@ function readBalanced(s, i, open, close) {
  * unresolvable variable). Each word's `subs` holds its $(...) / `...` bodies, checked as commands in the dir the shell is
  * in when that word is expanded; the top-level `subs` lists them all.
  */
-export function tokenize(src, { env = process.env, vars = {}, powershell = false } = {}) {
+export function tokenize(src, { env = process.env, vars = {}, powershell = false, redirects = false } = {}) {
   const s = String(src ?? '');
   const out = [];
   const subs = [];
@@ -199,6 +199,13 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       continue;
     }
     if (c === ' ' || c === '\t' || c === '\r') { flush(); i++; continue; }
+    // Keep quoted > literal. Only the source guard needs output operators as separate tokens.
+    if (redirects && c === '>' && s[i + 1] !== '&') {
+      flush();
+      out.push({ type: 'output' });
+      i += ['>', '|'].includes(s[i + 1]) ? 2 : 1;
+      continue;
+    }
     const op = OPS.find((o) => s.startsWith(o, i));
     if (op) {
       // redirections like 2>&1 / &> are not separators
@@ -721,7 +728,10 @@ export function gitGuardDecision(input, { env = process.env } = {}) {
 // ---- provider-neutral PATH gate (idea-888) ----
 
 /** The runner role that gets the guard (hook and PATH gate): the agent env (runner agentEnv's VS_ROLE) wins, then meta. */
-export const isWorkerAgent = (meta = {}, env = {}) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase() === 'worker';
+const agentRole = (meta, env) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase();
+export const isWorkerAgent = (meta, env) => agentRole(meta, env) === 'worker';
+export const isLeadAgent = (meta, env) => ['lead', 'brainstorm'].includes(agentRole(meta, env));
+export const SOURCE_SHIM_DIR = fileURLToPath(new URL('./source-shim', import.meta.url));
 
 /** The dir whose shims go first on a worker's PATH: `git` (idea-888) plus the B4 rule gate `mkdir` (R19). No `sleep` shim: it ran for a worker's whole process tree and broke test child processes (R6 is hook-only). */
 export const GIT_SHIM_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'git-shim');
@@ -764,7 +774,7 @@ export function isGitShimDir(dir) {
 }
 
 /**
- * Put the git shim first on PATH for a worker, in place on `env` (runner.mjs agentEnv's copy). Every role first loses EVERY
+ * Install the worker git shim or the lead/Buddy source shim first on PATH, in place on `env` (runner.mjs agentEnv's copy). Every role first loses EVERY
  * inherited git-shim entry, whichever copy it is (isGitShimDir; idea-1167): a runner or a test suite started from a worker's
  * shell carries the runtime copy (~/.vibesquad/runtime/runner/git-shim), not this module's, and must not gate its leads.
  * Workers then carry exactly one shim, their own `shimDir`, first. win32: no-op (the shim is a POSIX sh script; cmd/PowerShell
@@ -772,13 +782,18 @@ export function isGitShimDir(dir) {
  */
 export function applyGitShim(env, { worker = false, platform = process.platform, execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
   if (platform === 'win32' || !env) return env;
-  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d));
+  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d) && !(path.basename(d) === 'source-shim' && exists(path.join(d, 'source-write'))));
   delete env[GIT_SHIM_NODE_ENV];
+  delete env.VS_SOURCE_NODE;
   if (worker) {
     for (const cmd of SHIM_COMMANDS) ensureExecutable(path.join(shimDir, cmd));
     env.PATH = [shimDir, ...rest].join(':');
     // Only a real node binary: a runner hosted in another executable (electron etc.) leaves the shim on PATH's node.
     if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env[GIT_SHIM_NODE_ENV] = execPath;
+  } else if (isLeadAgent({}, env)) {
+    ensureExecutable(path.join(SOURCE_SHIM_DIR, 'source-write'));
+    env.PATH = [SOURCE_SHIM_DIR, ...rest].join(':');
+    if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env.VS_SOURCE_NODE = execPath;
   } else if (env.PATH !== undefined) {
     env.PATH = rest.join(':');
   }

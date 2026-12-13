@@ -474,7 +474,7 @@ test('adapter: --git-guard only for role=worker (even without a drain path); lea
   assert.match(worker.hooks[0].command, /^node .*drain-hook\.mjs .*drain\.json --git-guard$/);
   assert.match(start({ VS_ROLE: 'worker' }).PreToolUse[0].hooks[0].command, /^node .*drain-hook\.mjs - --git-guard$/);
   assert.match(start({ VS_ROLE: 'lead' }, drainFile).PreToolUse[0].hooks[0].command, /drain\.json"?$/);
-  assert.equal(start({ VS_ROLE: 'brainstorm' }), undefined);
+  assert.match(start({ VS_ROLE: 'brainstorm' }).PreToolUse[0].matcher, /Write/);
 
   // the installed command runs through a shell and refuses in the main checkout
   const cmd = drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard: true }).PreToolUse[0].hooks[0].command;

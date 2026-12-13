@@ -1,0 +1,14 @@
+#!/bin/sh
+# B1. The shell already expanded argv. Like git-shim/mkdir, refuse on check failure.
+cmd=${0##*/}
+dir=${0%/*}
+real=
+IFS=:
+set -f
+for d in $PATH; do
+  case "$d" in ''|*/source-shim|*/source-shim/) continue ;; esac
+  if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ]; then real=$d/$cmd; break; fi
+done
+if [ -z "$real" ]; then echo "vs source-guard: missing $cmd on PATH" >&2; exit 127; fi
+NODE_OPTIONS= "${VS_SOURCE_NODE:-node}" "$dir/../cmd-guard-check.mjs" "$cmd" "$@" || exit 77
+exec "$real" "$@"

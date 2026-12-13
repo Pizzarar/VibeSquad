@@ -49,14 +49,14 @@ export function pluginsOffSettings(home = os.homedir(), extra = {}) {
 export const DRAIN_HOOK_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'drain-hook.mjs');
 // idea-767: role=worker agents also get --git-guard (runner/git-guard.mjs: no destructive git in a repo's main checkout);
 // a worker on a runner without a drain path still gets the hook, with `-` for the drain file.
-export function drainHookSettings(drainFile, script = DRAIN_HOOK_SCRIPT, { gitGuard = false } = {}) {
+export function drainHookSettings(drainFile, script = DRAIN_HOOK_SCRIPT, { gitGuard = false, sourceGuard = false } = {}) {
   const arg = (p) => { const s = path.resolve(p).replace(/\\/g, '/'); return /\s/.test(s) ? `"${s}"` : s; };
   const command = `node ${arg(script)} ${drainFile ? arg(drainFile) : '-'}${gitGuard ? ' --git-guard' : ''}`;
-  return { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [{ type: 'command', command, timeout: 10 }] }] };
+  return { PreToolUse: [{ matcher: sourceGuard ? 'Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit' : 'Bash|PowerShell', hooks: [{ type: 'command', command, timeout: 10 }] }] };
 }
 // One definition (runner/git-guard.mjs), shared with runner.mjs agentEnv's PATH gate (idea-888); the hook stays as defense in depth.
 export { isWorkerAgent } from '../git-guard.mjs';
-import { isWorkerAgent } from '../git-guard.mjs';
+import { isWorkerAgent, isLeadAgent } from '../git-guard.mjs';
 // Extras are opt-in: a profile with mcpExtras:["playwright"] (server/profiles.mjs; the backend stamps it as the vs.mcp label)
 // or any agent labelled vs.mcp=playwright (comma list).
 export const wantsExtra = (meta = {}, name) => String(meta.labels?.['vs.mcp'] ?? '').split(',').map((s) => s.trim().toLowerCase()).includes(name);
@@ -104,7 +104,9 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       args.push('--permission-mode', effectivePermissionMode(meta));
       if (CLAUDE_EFFORTS.includes(meta.thinkingOptionId)) args.push('--effort', meta.thinkingOptionId);
       const gitGuard = isWorkerAgent(meta, env);
-      args.push('--settings', pluginsOffSettings(os.homedir(), drainFile || gitGuard ? { hooks: drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard }) } : {}));
+      const sourceGuard = isLeadAgent(meta, env);
+      if (sourceGuard && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
+      args.push('--settings', pluginsOffSettings(os.homedir(), drainFile || gitGuard || sourceGuard ? { hooks: drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard, sourceGuard }) } : {}));
       if (mcp) {
         const spec = mcpServerSpec({ env, path: mcpPath });
         // Via a file too: server args/env grow without bound toward the same 32,767-char cap.
