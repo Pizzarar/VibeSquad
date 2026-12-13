@@ -4368,7 +4368,10 @@ function providerUsageTotals() {
 function providerUsageFields(acc, dayList) {
   return {
     spendTodayUsd: round4(acc.today), spend7dUsd: round4(acc.week), spendUsd: round4(acc.total),
-    spendByDay: dayList.map((day) => ({ day, costUsd: round4(acc.byDay.get(day) ?? 0) })),
+    spendByDay: dayList.map((day) => {
+      const daily = acc.byDay.get(day);
+      return { day, costUsd: round4(daily?.costUsd ?? 0), tokens: daily?.tokens ?? 0 };
+    }),
     tokensToday: acc.tokensToday, tokens7d: acc.tokens7d, tokens: acc.tokens,
   };
 }
@@ -4475,7 +4478,9 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       if (w.day >= weekAgo && w.day <= today) {
         t.week += w.costUsd;
         t.tokens7d += tokens;
-        t.byDay.set(w.day, (t.byDay.get(w.day) ?? 0) + w.costUsd);
+        const daily = getOrSet(t.byDay, w.day, () => ({ costUsd: 0, tokens: 0 }));
+        daily.costUsd += w.costUsd;
+        daily.tokens += tokens;
       }
     }
   }

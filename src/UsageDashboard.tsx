@@ -216,7 +216,7 @@ function SpendSparkline({ spark, testId }: { spark: NonNullable<ReturnType<typeo
   const today = new Date().toISOString().slice(0, 10);
   return (
     <span className="usage-prov-spark" data-testid={testId} role="img" aria-label={spark.label} title={spark.label}>
-      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-today={b.day === today || undefined} data-cost={b.costUsd} />)}
+      {spark.bars.map((b) => <span key={b.day} className="usage-prov-spark-bar" style={{ height: `${b.pct}%` }} data-day={b.day} data-today={b.day === today || undefined} data-cost={b.costUsd} data-tokens={b.tokens} />)}
     </span>
   );
 }

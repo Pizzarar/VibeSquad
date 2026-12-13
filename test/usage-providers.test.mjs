@@ -998,3 +998,87 @@ test("usa-103 r1 e2e: an unpriced Codex row charts seven token days at 1080px", 
     assert.deepEqual(errs, []);
   } finally { await closeCtx(context); }
 });
+
+test("usa-103 r1 shots: priced Codex with Claude and Gemini at 1080 and 390", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const dir = process.env.USA103_SHOTS;
+  if (!dir) return t.skip("set USA103_SHOTS to an existing directory to write screenshots");
+  for (const [vibe, scheme] of [["boring", "dark"], ["fun", "light"]]) {
+    for (const phone of [false, true]) {
+      const { context, page, errs } = await newPage({ phone, scheme, mutate: (data) => {
+        allProviders87(data);
+        const [claude, codex, gemini] = data.providers;
+        gemini.label = "Gemini";
+        gemini.limits = [lim87(gemini.id, "5h", 92)];
+        Object.assign(codex, {
+          planType: "prolite", spendTodayUsd: 3.25, spend7dUsd: 3.25,
+          tokensToday: 2_450_000, tokens7d: 22_460_000,
+          limits: [
+            lim87("codex", "weekly", 28, { resetsAt: new Date(NOW87() + 5 * 86400_000).toISOString() }),
+            lim87("codex", "5h", 75, { checkedAt: new Date(NOW87() - 6 * 3600_000).toISOString(), resetsAt: null }),
+          ],
+          spendByDay: codex.spendByDay.map(({ day }, i) => ({
+            day, costUsd: i === 6 ? 3.25 : 0, tokens: i === 5 ? 20_010_000 : i === 6 ? 2_450_000 : 0,
+          })),
+        });
+        data.providers = [claude, gemini, codex];
+      } });
+      try {
+        await context.addInitScript(({ vibe, scheme }) => {
+          localStorage.setItem("vs.vibeMigratedNormal", "1");
+          localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": vibe, "app.theme": scheme }));
+        }, { vibe, scheme });
+        if (phone) {
+          await page.goto(`${baseUrl}/?demo=&usage=1`, { waitUntil: "domcontentloaded" });
+        } else {
+          await page.setViewportSize({ width: 1080, height: 900 });
+          if (vibe === "boring") await openDesktopUsage(page);
+          else {
+            await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+            await page.locator("nav, header").getByText("Squads", { exact: true }).first().click();
+          }
+        }
+        const section = page.getByTestId("usage-limits");
+        const row = section.locator('[data-provider="codex"]');
+        await row.waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        assert.equal(await row.getByTestId("usage-provider-spend").innerText(), "today $3.25 · 2.5M tok");
+        assert.match(await row.locator(".usage-pbox-spend").innerText(), /7d \$3\.25 · 22\.5M tok[\s\S]*peak \$3\.25/);
+        assert.equal(await row.getByTestId("usage-overview-spark").locator("[data-day]").count(), 7);
+        const name = `${vibe}-${scheme}-codex-${phone ? 390 : 1080}.png`;
+        const shot = { path: path.join(dir, name), animations: "disabled" };
+        const target = phone ? row : section;
+        await target.evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+        if (!phone) {
+          const rows = await section.getByTestId("usage-provider-box").evaluateAll((boxes) => boxes.map((box) => {
+            const [identity, bars, spend] = [".usage-pbox-identity", ".usage-pbox-body", ".usage-pbox-spend"]
+              .map((selector) => box.querySelector(selector).getBoundingClientRect());
+            const totalsFit = [...box.querySelectorAll(".usage-pbox-spend-totals > span")].every((total) => {
+              const text = total.getBoundingClientRect();
+              return text.left >= spend.left && text.right <= spend.right;
+            });
+            return { id: box.dataset.provider, x: [identity.left, bars.left, spend.left],
+              aligned: identity.right <= bars.left && bars.right <= spend.left, totalsFit };
+          }));
+          assert.deepEqual(rows.map((r) => r.id).sort(), ["antigravity-cli", "claude", "codex"]);
+          assert.equal(rows.at(-1).id, "codex");
+          for (const r of rows) {
+            assert.ok(r.aligned, `${r.id} uses three columns in ${name}`);
+            assert.deepEqual(r.x, rows[0].x);
+            assert.ok(r.totalsFit, `${r.id} totals fit the spend column in ${name}`);
+          }
+        }
+        const bounds = await target.boundingBox();
+        const { width, height } = page.viewportSize();
+        assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= height, `${name}: rows at ${bounds.y}..${bounds.y + bounds.height} fit within ${height}`);
+        if (!phone && vibe === "boring") await page.screenshot(shot);
+        else {
+          const y = Math.floor(bounds.y);
+          await page.screenshot({ ...shot, clip: { x: 0, y, width, height: Math.ceil(bounds.y + bounds.height) - y } });
+        }
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+        assert.deepEqual(errs, []);
+      } finally { await closeCtx(context); }
+    }
+  }
+});
