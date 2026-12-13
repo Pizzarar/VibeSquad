@@ -652,11 +652,14 @@ function win32ShellDrivePath(target) {
  * win32 rules. A target rooted without a drive (/x, \x) names a different place per writer (native tool: <cwd drive>:\x,
  * Git Bash: <Git root>\x, WSL: the distro's /x), so it is judged outside only when every reading is: a drive path
  * (/c/..., /cygdrive/c/..., /mnt/c/...) is judged as C:\... and as its native reading; any other rooted form fails closed.
- * When the cwd itself has no drive (rooted on the current drive) both share that root and are judged as-is.
+ * With no drive letter on the cwd, only two plain driveless paths can safely be compared on the current drive.
  */
 function win32PathOutsideCwd(t, c, p) {
   const cwd = p.resolve(c);
-  if (/^[\\/]/.test(t) && /^[A-Za-z]:/.test(c)) {
+  const hasDrive = /^[A-Za-z]:/;
+  if (!hasDrive.test(c)) {
+    if (hasDrive.test(t) || win32ShellDrivePath(t) || win32ShellDrivePath(c)) return false;
+  } else if (/^[\\/]/.test(t)) {
     const mapped = win32ShellDrivePath(t);
     if (!mapped) return false;
     return win32JudgeOutside(p.resolve(cwd, mapped), cwd, p) && win32JudgeOutside(p.resolve(cwd, t), cwd, p);

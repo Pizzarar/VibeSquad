@@ -631,7 +631,7 @@ test("idea-2385: win32 paths are normalized before the scratch check; forms that
   for (const t of ["/c/Windows/x", "/mnt/c/Users/u/.vibesquad/worktrees/VibeSquad/unit-y/a.ts", "/cygdrive/d/x/a.ts", "/d/x/a.ts"]) {
     assert.equal(outside(t), true, t);
   }
-  // A cwd rooted without a drive shares the target's root: judged as-is (both are on the current drive).
+  // Two plain driveless paths share the current drive.
   assert.equal(outside("/home/u/.gemini/brain/x.gd", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), true);
   assert.equal(outside("/home/u/.vibesquad/worktrees/VibeSquad/unit-x/a.ts", "/home/u/.vibesquad/worktrees/VibeSquad/unit-x"), false);
   // POSIX rules unchanged on a POSIX host.
@@ -641,6 +641,22 @@ test("idea-2385: win32 paths are normalized before the scratch check; forms that
   assert.equal(pathOutsideCwd("/home/u/.gemini/brain/x.gd", pc, path.posix), true);
   assert.equal(pathOutsideCwd("/home/u/.cachex/a", pc, path.posix), true);
 });
+
+for (const [cwd, target] of [
+  ["\\wt\\repo", "C:\\wt\\repo\\a.js"],
+  ["\\wt\\repo", "/c/wt/repo/a.js"],
+  ["\\wt\\repo", "/mnt/c/wt/repo/a.js"],
+  ["\\wt\\repo", "/cygdrive/c/wt/repo/a.js"],
+  ["/wt/repo", "/c/wt/repo/a.js"],
+  ["/wt/repo", "C:\\wt\\repo\\a.js"],
+  ["/c/wt/repo", "C:\\wt\\repo\\a.js"],
+  ["/c/wt/repo", "/mnt/c/wt/repo/a.js"],
+  ["/c/wt/repo", "/wt/repo/a.js"], // Only the cwd has a shell drive.
+]) {
+  test("idea-2455: win32 fails closed for driveless cwd " + cwd + " and target " + target, () => {
+    assert.equal(pathOutsideCwd(target, cwd, path.win32), false);
+  });
+}
 
 test("idea-2455: win32 checks normalized shell drives and fails closed on climbs out of a drive", () => {
   const outside = (target) => pathOutsideCwd(target, "C:\\wt\\repo", path.win32);
