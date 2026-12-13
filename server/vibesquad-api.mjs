@@ -743,7 +743,7 @@ function handleTeams(req, res, rootDir, opts = {}) {
     }
     if (result.status === 200) {
       try {
-        seedHubBriefs(result.prevTeams, result.body.teams, rootDir);
+        seedHubBriefs(result.prevTeams, result.body.teams, rootDir, undefined, result.seedPitches);
       } catch (e) {
         console.warn(`[vibesquad] hub brief seed failed after a teams write: ${e?.message ?? e}`); // the write landed
       }

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { laneWorkingDir } from "../server/brainstorm.mjs";
 import { resolveTeamsFilePath, resolveTeamsWritePath } from "../server/teams-file.mjs";
@@ -101,6 +101,76 @@ test(
 
       const again = await (await fetch(`${base}/__vibesquad/teams`)).json();
       assert.deepEqual(again.teams[0].lanes.map((l) => l.id), ["pinned", "fresh"]);
+    });
+  }),
+);
+
+test(
+  "PUT seeds each new pitch, keeps it out of the registry and response, and preserves existing briefs",
+  withEnv(async ({ repo, vsHome }) => {
+    const file = join(vsHome, "teams.json");
+    const brief = (id) => join(repo, id, "docs", "brainstorm", `${id}.md`);
+    const team = (id) => ({ id, name: id, paths: [join(repo, id)], lanes: [{ id, hub: true }] });
+    const existing = team("existing");
+    const pitched = team("pitched");
+    const cloned = team("cloned");
+    const empty = team("empty");
+    for (const squad of [existing, pitched, cloned, empty]) mkdirSync(squad.paths[0]);
+    mkdirSync(dirname(brief("cloned")), { recursive: true });
+    writeFileSync(brief("cloned"), "Checked-in brief\n");
+    writeJson(file, { teams: [existing] });
+    await withServer(repo, async (base) => {
+      const put = (teams) => fetch(`${base}/api/teams`, {
+        method: "PUT",
+        headers: ownerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ teams }),
+      });
+      for (const invalid of ["x".repeat(8_001), null, 42]) {
+        const response = await put([existing, { ...pitched, seedPitch: invalid }]);
+        assert.equal(response.status, 400);
+        assert.deepEqual(readJson(file).teams, [existing]);
+        assert.equal(existsSync(brief("pitched")), false);
+      }
+      const response = await put([
+        { ...existing, seedPitch: ["ignored even though invalid"] },
+        { ...pitched, seedPitch: "  First\u0000 paragraph.\r\n\r\nSecond\tparagraph.\u0085  " },
+        { ...cloned, seedPitch: "Keep the checked-in brief." },
+        { ...empty, seedPitch: "" },
+      ]);
+      assert.equal(response.status, 200);
+      const cleanTeams = [existing, pitched, cloned, empty];
+      assert.deepEqual((await response.json()).teams, cleanTeams);
+      assert.deepEqual(readJson(file).teams, cleanTeams);
+      assert.match(readFileSync(brief("pitched"), "utf8"), /## Pitch\nFirst paragraph\.\n\nSecond\tparagraph\.\n$/);
+      assert.equal(existsSync(brief("existing")), false);
+      assert.equal(readFileSync(brief("cloned"), "utf8"), "Checked-in brief\n");
+      assert.equal(readFileSync(brief("empty"), "utf8"), [
+        "# Brainstorm Summary · EMPTY (`empty`)",
+        "",
+        "> Rolling team brief (< ~5k tokens). Updated on every decision.",
+        "",
+        "## Who's here",
+        "- (VibeSquad fills this in)",
+        "",
+        "## Done when",
+        "- (what makes this team finished)",
+        "",
+        "## Decided",
+        "- (none recorded yet)",
+        "",
+        "## Open",
+        "- (none recorded yet)",
+        "",
+        "## In flight",
+        "- (none recorded yet)",
+        "",
+        "## Teams",
+        "- (none yet: one line per Team, state + current block)",
+        "",
+        "## Unsplit threads",
+        "- (none yet)",
+        "",
+      ].join("\n"));
     });
   }),
 );

@@ -13,7 +13,7 @@ const SAFE_LANE = /^[A-Za-z0-9_-]+$/;
  * (no id-fallback guess for a brand-new Squad). `workDir(teamId, laneId)` -> project folder or null (skipped; boot self-heals).
  * Returns the paths written. Never throws: a seed failure must not fail the teams save.
  */
-export function seedHubBriefs(prevTeams, nextTeams, rootDir, workDir = (teamId, laneId) => laneWorkingDir(teamId, laneId, rootDir)) {
+export function seedHubBriefs(prevTeams, nextTeams, rootDir, workDir = (teamId, laneId) => laneWorkingDir(teamId, laneId, rootDir), seedPitches = new Map()) {
   const known = new Set((prevTeams ?? []).map((t) => t?.id));
   const written = [];
   for (const team of nextTeams ?? []) {
@@ -27,7 +27,8 @@ export function seedHubBriefs(prevTeams, nextTeams, rootDir, workDir = (teamId, 
         const file = join(dir, `${lane.id}.md`);
         if (existsSync(file)) continue;
         mkdirSync(dir, { recursive: true });
-        writeFileSync(file, newPinBrief(lane.id, lane.name || team.name, "", { hub: true }), { encoding: "utf8", flag: "wx" });
+        const pitch = seedPitches.get(team.id) ?? "";
+        writeFileSync(file, newPinBrief(lane.id, lane.name || team.name, pitch, { hub: true, ideaAsPitch: true }), { encoding: "utf8", flag: "wx" });
         written.push(file);
       } catch {}
     }
