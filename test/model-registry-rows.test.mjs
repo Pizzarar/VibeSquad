@@ -38,10 +38,7 @@ test("trial and off rows retain their catalog policies", () => {
   assert.equal(status, "off");
   assert.equal(source, "China-hosted; account region gate off (owner call)");
   assert.deepEqual(modelRowOf("opencode-go/deepseek-v4-pro").bestRoles, []);
-  assert.deepEqual(trial.filter((id) => id.startsWith("opencode-go/")).sort(), [
-    "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash",
-    "opencode-go/kimi-k3.1-pro", "opencode-go/minimax-m3",
-  ]);
+  assert.ok(trial.every((id) => !id.startsWith(ids.OPENCODE_GO_PREFIX)));
   assert.ok(trial.every((id) => modelRowOf(id).bestRoles.length === 0), "trial rows never sit on the ladder");
   for (const id of ["ollama/llama3.3:70b", "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash", "deepseek/deepseek-v4-flash"]) assert.ok(by("off").includes(id), id);
   assert.ok(modelRows().filter((r) => r.pool === "opencode-go").every((r) => r.priceRef === "plan" && ROUTE_POOLS["opencode-go"]));

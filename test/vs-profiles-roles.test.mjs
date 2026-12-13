@@ -40,7 +40,7 @@ test("vs profiles (no flags): roles + ladder, custom profiles, old names hidden 
   assert.match(r.stdout, /^Implement · label=Implement · tier=mid/m);
   assert.doesNotMatch(r.stdout, /Work Order/, "hidden role is not listed");
   assert.match(r.stdout, /^Tier ladder/m);
-  assert.match(r.stdout, /^Trial .*opencode-go\/deepseek-v4-pro.*qwen3-coder:30b/m);
+  assert.match(r.stdout, /^Trial .*qwen3-coder:30b/m);
   assert.doesNotMatch(r.stdout, /^Trial .*gpt-6\.[23]-astra/m);
   assert.match(r.stdout, /^Other profiles \(spawn by exact name;.*\):\n(?:.*\[built-in\]\n)*My Custom · c1 · claude\/claude-sonnet-5-5 · mode=auto\n/m);
   assert.match(r.stdout, /^\d+ legacy aliases hidden \(--aliases\)$/m);
