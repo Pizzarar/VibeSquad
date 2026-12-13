@@ -91,3 +91,49 @@ Expect zero failures, only promoted pools in automatic chains, direct API absent
 - **Go** — Approve Flash text first and Pro only after separate fit evidence (recommended), or retain explicit trials.
 - **Quota policy** — Adopt headroom spill with one concurrent unknown-quota canary per approved Codex role (recommended), or keep fixed ordering and manual Codex picks.
 - **Blocked normal Review** — Wait for an independent Gemini or Sonnet reviewer (recommended), or require an explicit owner exception for Opus.
+
+## 5. One Buddy, Sonnet leads, no Opus or Neon?
+
+Owner question, Dec 12 at 8:25 PM ET. **Use one front door per Squad, leave specialist Buddies available on demand, and test Sonnet leadership separately. Keep Neon available for independent review while alternatives qualify.** This is a scenario beyond the approved Mod4 changes.
+
+### What could actually be saved?
+
+I used the live Usage JSON with `?since=2026-12-12&until=2026-12-12`. Its `byRole` reports turns and tokens, with no idle/active run split (`server/providers-catalog.mjs:5082-5089`). Provider `agents.byRole` counts recent unfinished runs (`:4217,4461-4464`). For actual counts I joined `listRunnerAgentsLive` (`cli/vs.mjs:805-833`) to per-id runner events, using the same usage and turn_done rules (`server/providers-catalog.mjs:637-652,721-724,743`). Day totals reconcile exactly to `byRole`. Current means unarchived Buddy still holding the role, created before day end. Idle here means zero completed turns that day. All idle rows also had zero usage.
+
+| Scope | Current idle / active | Active including since-retired runs | Turns | Input + output | Consecutive turns changing lane |
+|---|---:|---:|---:|---:|---:|
+| All Squads | 97 / 16 | 18 | 247 | 100,337,130 | 121 |
+| VibeSquad alone | 11 / 9 | 10 | 192 | 79,264,681 | 77 |
+
+The switches are time-ordered Buddy completions, including automated work. They approximate interleaving, not owner message counts. Across Squads, 92.54M Buddy tokens were cache reads. @mod and @rel alone handled 159 of VibeSquad's 192 turns. Centralization leaves that work in place.
+
+| Change, same daily workload | Traffic moved or avoided | Estimated net tokens saved/day |
+|---|---|---|
+| Remove idle Buddies | 0 tokens | 0 |
+| Shared VibeSquad Buddy | Up to 79.26M tokens handled centrally | Budget 0. A 10% reduction in duplicate work saves 7.93M. An extra 20k read on each of 192 turns costs 3.84M before tool calls. |
+| Every lead on Sonnet | Of 680.94M lead tokens across Squads, 675.44M were Opus. Beyond Mod4, only 168.64M more move (Hub 60.71M, @bug 73.12M, @rel 34.80M). | ~0 at equal turns and length. 5% extra work on the exceptions costs 8.43M. Sonnet still uses Claude quota. |
+| Remove every Opus and Neon variant | Usage `rows` gives 1,453.01M Opus + 36.83M Neon = 1,489.84M/day to replace, including leads and Buddies above | ~0 at parity. A 5% retry overhead adds ~74.5M. Only traffic sent outside Claude relieves its token load at equal length. |
+
+These are one-day sensitivity estimates with cached input included. Do not add overlapping rows or equate token volume with subscription percentage. Measure accepted work, rework, quota burn and response delay alongside tokens.
+
+### A. Shared brainstorming and handoff cadence
+
+- A Buddy per lane keeps parallel conversations, brief history and recipients separate. One shared thread reduces pin clutter and repeated setup but serializes competing questions and can carry decisions into the wrong project. The existing hub Buddy can already start a first Buddy in its own Squad (`server/buddy-restart-auth.mjs:3-5`). Reuse that path. Keep @rel reachable because release handoff explicitly addresses its Buddy (`server/profiles.mjs:50`).
+- On each topic switch save the current @lane, decision, open question and plan path. Load only the destination brief. At approval update that lane's SPEC/TASKS, send the plan and exact approval scope to `vs who lead --lane <code>` in the destination Squad, confirm receipt and park undecided items in its inbox. Unqualified `vs who lead` would select the hub. See `server/profiles.mjs:87-96`, `docs/WORKFLOWS.md:20-22`.
+- Default Buddy warning/restart thresholds are 80k/150k (`server/token-watch.mjs:24-37`). Keep the shared index under 5k, checkpoint at every decision and refresh at 80k (`server/brainstorm.mjs:367-377`). Assuming 2k retained per turn and 5k initial context, expect a warning around turn 38 and a restart threshold around turn 73. At 192 turns that's two crossings/day without compaction, at 247 three. At 4k retained, VibeSquad alone reaches five. Usage totals include repeated context and cannot predict actual restarts. Split sustained topics back out when simultaneous decisions or repeated reloads delay the owner.
+
+### B. Sonnet for the three exceptions
+
+Pilot one exception at a time after Mod4. Keep the approved ~100k lead handoff target. Start @bug on routine triage, keep Tier A investigation with qualified workers and check reopened bugs. Next try Hub on dispatch with explicit lane and approval records, checking dropped or misdirected work. Try @rel last on a dry run with independent checklist verification. Preserve desk-only authority. A missed release check or approval boundary ends the pilot. Sonnet leadership does not require lowering worker stakes.
+
+### C. Strict exclusion of Opus and every Neon variant
+
+| Writer / task | Independent reviewer or fallback under exclusion |
+|---|---|
+| Sonnet or Haiku, normal | Sol-medium after a scored review trial. Go Pro only after its own review trial. No Flash on substantive review. |
+| Sol or Astra, normal | Sonnet. Another Codex model has the same lineage. |
+| Go DeepSeek, normal | Sonnet, then qualified Sol. Direct and Go DeepSeek share lineage. |
+| Tier A security | Prefer Astra-high writer with independently qualified Claude security reviewer. For a qualified Claude writer use Astra-high review after validation. Fable remains extra only. If either side lacks evidence, is capped, or both families wrote the change, hold the merge for independent human review or an explicit model exception. |
+| Visual UX, art and cheap checks | Qualify a screenshot-capable replacement before removing both specialist defaults. Haiku or promoted Go Flash can cover text checks. Hold unsupported visual gates. |
+
+**No proven drop-in reviewer today.** Usage `byProfile` shows only three normal Sol reviewer runs with one PASS marker across history. `ROLE_FIT_MAP.md:16-18,34` leaves Codex Review unscored and Go unevaluated. Compare blinded verdicts on previously reviewed changes, including known misses, before granting roles. Never count a different runner as a different maker (`server/provider-registry.mjs:84-87,116-119`). A strict rule must also cover pins, legacy aliases, low-effort Neon, agy Claude, inherited models and missing-profile restart fallbacks (`server/lead-handoff.mjs:627-639`, `server/brainstorm.mjs:968-977`). Test refusal with every eligible reviewer capped. Keep the existing cross-family option until those gates pass.
