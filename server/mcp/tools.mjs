@@ -8,7 +8,10 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // a claim until then. Calls to the VS server carry x-vs-agent-id + x-vs-agent-token and never the owner's local token.
 // X1d: an agent id without its token is a 403 before any request leaves the process; there is no fallback to the env
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
 import { isRunnerId } from "../backend/runner-backend.mjs";
+import { vibesquadHome } from "../teams-file.mjs";
 import { fetchWithLocalToken, localTokenPath, readLocalToken } from "../local-token.mjs";
 import { coalesceReplies } from "../reply-coalesce.mjs";
 import { effectiveAgentRole, findLaneInRegistry, findTeamInRegistry, isHubLane, isLiveAgent, isRetiredAgent, loadTeamsRegistry, resolveLeadWinner, whoCandidate } from "../identity.mjs";
@@ -1406,6 +1409,24 @@ const PAINTER_SPRITES = { ...SPRITE_PATHS, description: "Art Painter batch targe
 const STAKES_REASON_PARAM = { type: "string", description: "Required when stakes is tierA-security or tierA-invariant: short reason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant; sets labels.stakesReason." };
 const REWORK_PARAM = { type: "boolean", description: "True for fixer/rework respawns; defaults stakes to normal unless an explicit tierA stakesReason is supplied." };
 
+/** Shared by the CLI and MCP. Ad hoc calls without a lane keep the renderer's local default. */
+export async function renderUnitArtGallery({ lane, env = process.env, cwd = process.cwd(), unit, sprites, out, outDir }) {
+  const segment = /^[a-z0-9][a-z0-9._-]*$/i;
+  if (out === undefined && outDir === undefined &&
+      lane && lane !== "unassigned" && segment.test(lane) && unit && segment.test(unit)) {
+    const { repoRoot } = await gitCheckoutKind(cwd);
+    const project = path.basename(repoRoot ?? path.resolve(cwd));
+    if (project && !project.startsWith(".") && !project.includes("..") &&
+        !/[/\\:\p{Cc}]/u.test(project) && !/[. ]$/.test(project) && project === project.trim()) {
+      const home = path.resolve(env.VIBESQUAD_HOME || vibesquadHome());
+      const dir = path.join(home, "generated", project, lane, unit);
+      await mkdir(dir, { recursive: true });
+      out = path.join(dir, "gallery.png");
+    }
+  }
+  return renderArtGallery({ unit, sprites, out, outDir, cwd });
+}
+
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
@@ -1414,11 +1435,14 @@ export const VS_TOOLS = {
     run: spawnWorker,
   },
   art_gallery: {
-    description: "Render 1–3 sprite PNGs into one crisp 2x gallery (max 1024px wide). Overwrites gallery-<unit>.png each round. Paths are relative to the MCP working directory.",
+    description: "Render 1–3 sprite PNGs into one crisp 2x gallery (max 1024px wide). Defaults to generated/<project>/<lane>/<unit>/gallery.png under VibeSquad home when a lane is known. Relative paths resolve from the MCP working directory.",
     inputSchema: obj({ unit: S, sprites: SPRITE_PATHS, out: S, outDir: S }, ["unit", "sprites"]),
     run: async (ctx, args) => {
-      await verifyCaller(ctx);
-      return renderArtGallery({ unit: args.unit, sprites: args.sprites, out: args.out, outDir: args.outDir, cwd: ctx.cwd });
+      const caller = await verifyCaller(ctx);
+      return renderUnitArtGallery({
+        lane: caller ? ctx.identity.lane : ctx.env.VS_LANE,
+        env: ctx.env, cwd: ctx.cwd, unit: args.unit, sprites: args.sprites, out: args.out, outDir: args.outDir,
+      });
     },
   },
   send: { description: "Send a follow-up message to an agent.", inputSchema: obj({ id: S, text: S }, ["id", "text"]), run: sendTool },
