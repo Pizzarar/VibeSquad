@@ -449,6 +449,11 @@ export function matchesTeamFilter(card, teamFilter, teams = []) {
   return false;
 }
 
+/** New cards share the parked status with held cards. Only a triage stamp makes the hold explicit. */
+export function parkedByTriage(card) {
+  return card.status === "parked" && !!card.parkedAt;
+}
+
 export function listInboxCards(filter = {}, rootDir = REPO_ROOT) {
   const cards = readInboxCards(filter.baseHome);
   const teams = loadTeamsForInbox(rootDir);
@@ -798,6 +803,8 @@ function triageInboxCardsWith(update, body, rootDir) {
         "relatedReason",
       ];
       for (const key of allowed) {
+        // Status is optional on edits. A null status must preserve the current state and hold.
+        if (key === "status" && patch.status === null) continue;
         if (key in patch && patch[key] !== undefined) {
           card[key] = patch[key];
         }

@@ -13,7 +13,7 @@ import { briefRootFor } from "./brief-path.mjs";
 import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
 import { modelRows } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { getInboxPath } from "./inbox.mjs";
+import { getInboxPath, parkedByTriage } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 
 // C2 (PLAN_CRUNCH_MODE): re-exported for read-only reuse by crunch-toggle.mjs (liveness / role / busy predicates).
@@ -169,22 +169,25 @@ export function readCapFamilies({
   return [...out];
 }
 
-/** An explicitly parked card: status "parked" with the parkedAt stamp every triage --park writes (inbox.mjs). A never-triaged
- * new card is also status "parked" but has no stamp, and still counts. Bounce/delivery/merge bump updatedAt on open cards,
- * so updatedAt is never a parked signal (idea-2236). */
-function parkedByTriage(c) {
-  return c.status === "parked" && !!c.parkedAt;
+async function readLaneInbox(baseHome) {
+  const inbox = await readJsonAsync(getInboxPath(baseHome), []);
+  return Array.isArray(inbox) ? inbox : Array.isArray(inbox?.cards) ? inbox.cards : [];
+}
+
+export async function laneOpenWork(options) {
+  const items = await laneOpenWorkItems(options);
+  return items.map(({ text }) => text);
 }
 
 /** Open work in priority order: TASKS.json live units, then plan blocks not PASS in the brief.
  * Inbox cards are triage items, not lane work, EXCEPT a plain new card (status "parked", no parkedAt marker)
  * and an "accepted" card (Review L1: accepted is actionable), which still count. An explicitly parked card
  * (triage --park stamps parkedAt) and archived/handed-off/rejected cards are skipped (idea-481). */
-export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = () => readCapFamilies({ baseHome }) }) {
+async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = () => readCapFamilies({ baseHome }) }) {
   const root = briefRootFor(teamId, laneId, rootDir);
-  const items = await openTaskUnits(join(root, "docs", "lanes", laneId, "TASKS.json"));
-  const inbox = await readJsonAsync(getInboxPath(baseHome), []);
-  const cards = Array.isArray(inbox) ? inbox : Array.isArray(inbox?.cards) ? inbox.cards : [];
+  const units = await openTaskUnits(join(root, "docs", "lanes", laneId, "TASKS.json"));
+  const items = units.map((text) => ({ text }));
+  const cards = await readLaneInbox(baseHome);
   // One lazy, shared read of the lane log tail (needs-you holds + planIsComplete); skipped when nothing needs it.
   let logP;
   const logText = () => (logP ??= tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)));
@@ -210,14 +213,19 @@ export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = 
     held ??= await needsYouCardIds({ nowMs, text: await logText() });
     const needTs = held.get(String(c.id ?? "").toLowerCase());
     if (needTs !== undefined && c.status !== "accepted" && !(Date.parse(c.updatedAt) > needTs)) continue;
-    items.push(`${c.id} ${String(c.title ?? c.text ?? "").slice(0, 80)}`.trim());
+    items.push({
+      text: `${c.id} ${String(c.title ?? c.text ?? "").slice(0, 80)}`.trim(),
+      inboxCardId: c.id,
+    });
   }
   try {
     const brief = await readFile(join(root, "docs", "brainstorm", `${laneId}.md`), "utf8");
     // idea-569: a plan that is finished (done plan=<path> PASS in the lane log, or the plan file says COMPLETE) has no open blocks,
     // so a stale non-PASS block line in the brief must not keep kicking/escalating a lane. A logged owner hold has no structured
     // form yet (decision entries are free text); the done-plan signal is the only one honoured.
-    if (!(await planIsComplete({ teamId, laneId, brief, root, baseHome, logText: await logText() }))) items.push(...openPlanBlocks(brief));
+    if (!(await planIsComplete({ teamId, laneId, brief, root, baseHome, logText: await logText() }))) {
+      items.push(...openPlanBlocks(brief).map((text) => ({ text })));
+    }
   } catch {}
   return items;
 }
@@ -234,7 +242,7 @@ export function createIdleLaneKick({
   teams = () => loadTeamsRegistry(rootDir),
   armedOwners = () => armedWatchOwners(baseHome), // async: ONE read of watches.json per tick
   openNeedsYou = (teamId, laneId, agents) => laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents, nowMs: now() }),
-  openWork = (teamId, laneId) => laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs: now() }),
+  openWork = (teamId, laneId) => laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs: now() }),
   workTtlMs = IDLE_KICK_WORK_TTL_MS,
   log = ({ teamId, laneId, text }) => appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type: "metric", text }),
   // B11a: lowercased ids of asleep Squads, read EVERY tick (mtime-cached), never via the 5-min regCache, so a wake lands next tick.
@@ -308,8 +316,17 @@ export function createIdleLaneKick({
       let wc = workCache.get(k);
       if (!wc || t0 - wc.at > workTtlMs) workCache.set(k, (wc = { at: t0, items: await openWork(lane.teamId, lane.laneId) }));
       if (!wc.items.length) continue;
-      const item = wc.items[0];
+      const top = wc.items[0];
+      const item = typeof top === "string" ? top : top.text;
       for (const key of [...itemState.keys()]) if (key.startsWith(`${k}|`) && key !== `${k}|${item}`) itemState.delete(key); // item changed: reset
+      // A triage hold can land after the cached work list was read.
+      const card = top.inboxCardId
+        ? (await readLaneInbox(baseHome)).find((c) => c.id === top.inboxCardId)
+        : undefined;
+      if (top.inboxCardId && (!card || parkedByTriage(card))) {
+        workCache.delete(k);
+        continue;
+      }
       const fresh = await freshAgent(target.id);
       if (fresh && String(fresh.status ?? "").toLowerCase() !== "idle") continue; // never kick mid-turn
       const st = itemState.get(`${k}|${item}`);
@@ -331,7 +348,10 @@ export function createIdleLaneKick({
       }
       ep.acted = true;
       itemState.set(`${k}|${item}`, { at: t0, escalated: false });
-      await send(target.id, kickText(item));
+      const holdHint = card?.status === "parked"
+        ? ` Inbox card ${card.id} is untriaged. To hold it, run \`vs inbox triage --park ${card.id}\`.`
+        : "";
+      await send(target.id, kickText(item) + holdHint);
       log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-kick lane=${lane.laneId} item=${item}` });
       results.push({ lane: lane.laneId, action: "kick", item });
     }
