@@ -911,22 +911,50 @@ test("a clean promptless exit releases the dispatch lease without ending a turn"
   const b = await bootCtl();
   const slots = createDispatchSlots();
   try {
-    const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots } });
+    const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots, usageProviders: [] } });
     b.tap(lc);
     const { provider, model } = req().config;
     const id = b.runner.create({ provider, model, cwd: b.home });
     await until(async () => b.count("agent.created", id) === 1 && (await b.backend.getAgent(id)).status === "idle");
-    await slots.reserve(provider, "worker", { usedPct: 10, hard: 95 }, id);
-    assert.equal(slots.state(provider, "worker", true).count, 1);
+    await slots.reserve(provider, "worker", {}, id);
+    assert.equal(slots.state(provider, "worker", false).blocked, "canary-in-flight");
 
     b.ctl.exit({ code: 0 });
     await until(() => slots.state(provider, "worker", true).count === 0, 6000, "dispatch lease release on clean exit");
+    assert.equal(slots.state(provider, "worker", false).blocked, undefined);
     assert.equal(b.count("agent.closed", id), 1);
     assert.equal(b.count("agent.turn_ended", id), 0);
     assert.equal(b.count("agent.archived", id), 0);
     assert.equal(b.count("agent.upstream_exit", id), 0);
   } finally { await b.close(); }
 });
+
+for (const { status, exit } of [
+  { status: "initializing", exit: { code: 1 } },
+  { status: "idle", exit: { code: null, error: "killed" } },
+]) {
+  test(`a failed promptless exit from ${status} releases the lease and records canary failure`, async () => {
+    const b = await bootCtl();
+    const slots = createDispatchSlots();
+    try {
+      const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots, usageProviders: [] } });
+      b.tap(lc);
+      const { provider, model } = req().config;
+      const id = b.runner.create({ provider, model, cwd: b.home });
+      b.runner.store.append(id, "status", { status: status === "initializing" ? "starting" : "idle" });
+      await until(async () => b.count("agent.created", id) === 1 && (await b.backend.getAgent(id)).status === status);
+      await slots.reserve(provider, "worker", {}, id);
+      assert.equal(slots.state(provider, "worker", false).blocked, "canary-in-flight");
+
+      b.ctl.exit(exit);
+      await until(() => slots.state(provider, "worker", false).blocked === "canary-failed", 6000, "canary failure on promptless exit");
+      assert.equal(slots.state(provider, "worker", true).count, 0);
+      assert.equal(b.count("agent.closed", id), 1);
+      assert.equal(b.count("agent.turn_ended", id), 0);
+      assert.equal(b.count("agent.upstream_exit", id), 0);
+    } finally { await b.close(); }
+  });
+}
 
 test("an attached spawn hook error refuses creation while a bare backend can create", async () => {
   const b = await bootCtl();

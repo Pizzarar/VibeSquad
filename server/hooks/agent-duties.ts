@@ -3814,8 +3814,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           : undefined;
     };
 
-    const releaseDispatch = async ({ agentId }: { agentId: string }) => {
-      await slots.finish(agentId).catch(e => log(`dispatch release failed: ${e}`));
+    const releaseDispatch = async ({ agentId, failed }: { agentId: string; failed?: boolean }) => {
+      await slots.finish(agentId, Boolean(failed)).catch(e => log(`dispatch release failed: ${e}`));
     };
     stops.push(server.on("agent.archived" as any, releaseDispatch));
     stops.push(server.on("agent.closed" as any, releaseDispatch));

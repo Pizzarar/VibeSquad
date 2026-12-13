@@ -2037,8 +2037,8 @@ export class RunnerBackend {
       if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
       if (!emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
-      } else if (!emittedUpstream && !lifecycle && e.code === 0 && !e.error) {
-        this.emitEvent({ kind: "closed", agentId: id, agent: shown });
+      } else if (!emittedUpstream && !lifecycle) {
+        this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || (e.code ?? 0) !== 0) });
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);
