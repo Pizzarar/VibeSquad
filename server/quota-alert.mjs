@@ -210,7 +210,7 @@ const burnText = (l, now) => {
   const early = l.reason === "early" ? ` (${l.sinceRollHours}h after reset)` : "";
   const capAt = now + (recent > 0 ? (100 - l.usedPct) / recent : Infinity) * 3600_000;
   const eta = capAt > now && capAt < Date.parse(l.resetsAt)
-    ? ` · cap ${relTime(new Date(capAt).toISOString(), now).replace("in ", "in ~")} at this rate`
+    ? ` · cap ${relTime(new Date(capAt).toISOString(), now).replace("in ", "in ~")}`
     : "";
   return `${providerName(l.provider)} ${l.window} burning fast: ${rates} · ${Math.round(l.usedPct)}% used${early}${eta}`;
 };
