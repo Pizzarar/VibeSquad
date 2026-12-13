@@ -203,6 +203,8 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   // A string ("claude+gemini") is split and read token by token the same way: parseWriterFamilies would drop an unknown
   // token silently (fail open), so it is not used here. r2 (rn-919b2d98d937 H1): review-rule.mjs writerTokensOf, never a
   // filter: only an omitted writer or [] is "no writer"; an explicit null, "" or whitespace is an unknown token (waits).
+  // r4 (rn-ffa6be89bd26 H1): array entries split like strings; reviewFamilyOf reads only whole ids, so a partial match
+  // ("claude-sonnet-5-5-gemini", "deepseekgemini") is an unknown token here too.
   const writerTokens = !isReviewRole(found0.key)
     ? []
     : writerTokensOf(writerFamilies).map((f) => reviewFamilyOf(f) || String(f ?? "").trim());

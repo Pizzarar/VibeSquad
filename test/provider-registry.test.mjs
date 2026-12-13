@@ -36,7 +36,9 @@ test("review family = model lineage, not the CLI (Decided)", () => {
   assert.equal(reviewFamilyOf("opencode"), "deepseek");
   assert.equal(reviewFamilyOf("antigravity-cli", "claude-opus-5-5-high"), "claude", "agy-claude is claude");
   assert.equal(reviewFamilyOf("agy-claude"), "claude");
-  assert.equal(reviewFamilyOf("antigravity-cli/claude-gpt"), "claude");
+  assert.equal(reviewFamilyOf("antigravity-cli/claude-opus-5-5"), "claude");
+  // r4 (rn-ffa6be89bd26 H1): an id naming two lineages (claude + gpt) is a partial match, unknown (was claude by prefix).
+  assert.equal(reviewFamilyOf("antigravity-cli/claude-gpt"), "");
   assert.equal(reviewFamilyOf("antigravity-cli", "gemini-4-neon"), "gemini");
   assert.equal(reviewFamilyOf("antigravity-cli", "gpt-6"), "codex", "agy GPT pool is codex by lineage (agy-gpt-codex-family, B6)");
   assert.equal(reviewFamilyOf("", "qwen/qwen3-coder"), "qwen");

@@ -1656,15 +1656,16 @@ test(
     assert.deepEqual(readWriterValue(["gemini", "claude"]), { families: ["gemini", "claude"], invalid: [] });
     assert.deepEqual(readWriterValue(["gemini", "mistral"]), { families: ["gemini"], invalid: ["mistral"] });
     assert.deepEqual(readWriterValue("gemini+claude"), readWriterValue(["gemini", "claude"]));
-    assert.deepEqual(readWriterValue(["gemini+mistral"]), { families: [], invalid: ["gemini+mistral"] });
+    // r4: an array entry is split like a string (split-and-validate): "gemini+mistral" = gemini + an invalid mistral.
+    assert.deepEqual(readWriterValue(["gemini+mistral"]), { families: ["gemini"], invalid: ["mistral"] });
     assert.deepEqual(readWriterValue([null, ""]), { families: [], invalid: [""] });
     assert.deepEqual(readWriterValue(undefined), { families: [], invalid: [] });
     for (const k of ["writer", "writerFamily", "writer-family", WRITER_FAMILY_LABEL]) {
       assert.deepEqual(explicitWriterFamilies({ [k]: ["gemini", "claude"] }), ["gemini", "claude"], k);
       assert.deepEqual(invalidWriterTokens({ [k]: ["gemini", "claude"] }), [], k);
     }
-    // A whole invalid array entry never re-reads as valid tokens once the stamp is joined with "+".
-    assert.deepEqual(writerStampOf({ writer: ["gemini+mistral"] }), ["gemini_mistral"]);
+    // r4: the entry's pieces are stamped like a string's (the invalid piece stays, so the hook refuses).
+    assert.deepEqual(writerStampOf({ writer: ["gemini+mistral"] }), ["gemini", "mistral"]);
     assert.deepEqual(writerStampOf({ writer: ["gemini", ""] }), ["gemini", "?"]);
   },
 );
@@ -1710,12 +1711,83 @@ test(
           UNKNOWN_WRITER,
           `${key} gemini+mistral`,
         );
-        // One array entry holding "gemini+mistral" is one invalid token: refused, never re-read as gemini + mistral pieces.
+        // r4: one array entry holding "gemini+mistral" splits like the string: the mistral piece refuses the writer.
         await assert.rejects(
-          () => callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: ["claude+gemini"] } }),
+          () => callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: ["gemini+mistral"] } }),
           UNKNOWN_WRITER,
-          `${key} one entry claude+gemini`,
+          `${key} one entry gemini+mistral`,
         );
+      }
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+// ---- r4 rn-ffa6be89bd26 H1: a separator inside one array entry reached reviewFamilyOf whole and its prefix match won:
+// ["claude-sonnet-5-5+gemini"] stamped claude and routed a Gemini reviewer, ["deepseek+gemini"] stamped deepseek. Now
+// (split-and-validate) array entries split like strings and the resolver reads only whole ids, on every label key.
+const R4_KEYS = ["writer", "writerFamily", "writer-family", WRITER_FAMILY_LABEL];
+// [value, families it names (all excluded), refused as unknown?]
+const R4_CASES = [
+  [["claude-sonnet-5-5+gemini"], ["claude", "gemini"], false],
+  [["deepseek+gemini"], ["deepseek", "gemini"], false],
+  [["claude+gemini"], ["claude", "gemini"], false],
+  [["claude-sonnet-5-5-gemini"], [], true],
+  [["deepseekgemini"], [], true],
+  ["claude-sonnet-5-5+gemini", ["claude", "gemini"], false],
+  ["deepseek+gemini", ["deepseek", "gemini"], false],
+];
+
+test("r4: stamp round-trip: the stamp re-reads as the same families, and stays invalid when the value was", () => {
+  for (const key of R4_KEYS) {
+    for (const [value, families, refused] of R4_CASES) {
+      const why = `${key}=${JSON.stringify(value)}`;
+      const stamp = writerStampOf({ [key]: value });
+      const back = readWriterValue(stamp.join("+"));
+      assert.deepEqual([...back.families].sort(), [...families].sort(), why);
+      assert.deepEqual([...readWriterValue(value).families].sort(), [...families].sort(), why);
+      assert.equal(back.invalid.length > 0, refused, why);
+      assert.equal(invalidWriterTokens({ [key]: value }).length > 0, refused, why);
+      // An array value and the same text as a string read alike.
+      if (Array.isArray(value)) assert.deepEqual(readWriterValue(value), readWriterValue(value.join("+")), why);
+    }
+  }
+});
+
+test(
+  "r4 spawn_worker -> hook: compound entries exclude every named family; partial ids refuse (all four label keys)",
+  withEnv(async ({ vsHome }) => {
+    const h = harness();
+    try {
+      for (const key of R4_KEYS) {
+        for (const [value, excluded, refusedAsUnknown] of R4_CASES) {
+          const why = `${key}=${JSON.stringify(value)}`;
+          const { ctx, creates } = swCtx({ vsHome, hook: h.hook });
+          let refused = null;
+          try {
+            await callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels: { [key]: value } });
+          } catch (e) {
+            refused = e;
+          }
+          if (refusedAsUnknown) {
+            assert.ok(refused && UNKNOWN_WRITER(refused), `${why}: ${refused?.message ?? `routed ${creates[0]?.config?.provider}/${creates[0]?.config?.model}`}`);
+            continue;
+          }
+          if (refused) {
+            // No other family left: the review waits, naming every writer family (never same-family, never "unknown").
+            assert.equal(refused.code, "REVIEW_WAITS_WRITER_FAMILY", `${why}: ${refused.message}`);
+            assert.ok(!UNKNOWN_WRITER(refused), `${why}: ${refused.message}`);
+            for (const f of excluded) assert.match(refused.message, new RegExp(f), why);
+            continue;
+          }
+          assert.equal(creates.length, 1, why);
+          const req = creates[0];
+          assert.deepEqual(req.labels[WRITER_FAMILY_LABEL].split("+").sort(), [...excluded].sort(), why);
+          assert.equal(req.env[WRITER_FAMILY_ENV], req.labels[WRITER_FAMILY_LABEL], why);
+          const landed = reviewFamilyOf(req.config.provider, req.config.model);
+          assert.ok(landed && !excluded.includes(landed), `${why}: routed ${req.config.provider}/${req.config.model} (${landed})`);
+        }
       }
     } finally {
       h.stop?.();

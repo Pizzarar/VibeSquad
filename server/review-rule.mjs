@@ -83,17 +83,24 @@ export function selfReviewCapable(family) {
 }
 
 /**
- * The raw writer tokens of a writer value, unfiltered (rule 3/4): undefined or [] = none; an array = its entries as given
- * (null and "" kept, so they fail closed); null = one empty token; a string = its trimmed "+"/","/whitespace pieces, where
- * "" or whitespace alone is one empty token and an empty piece ("claude+") stays an empty token. Never drops a token.
+ * The raw writer tokens of a writer value, unfiltered (rule 3/4): undefined or [] = none; null = one empty token; a string
+ * = its trimmed "+"/","/whitespace pieces, where "" or whitespace alone is one empty token and an empty piece ("claude+")
+ * stays an empty token. r4 (rn-ffa6be89bd26 H1, split-and-validate): an array's entries are split exactly like a string
+ * (["claude-sonnet-5-5+gemini"] = "claude-sonnet-5-5+gemini" = claude-sonnet-5-5, gemini); a null / undefined / blank entry
+ * is one empty token. Every piece is then judged on its own (a piece naming no family refuses the whole writer), so a
+ * separator never reaches a family resolver inside one token. Never drops a token.
  * @param {unknown} writers
  * @returns {unknown[]}
  */
 export function writerTokensOf(writers) {
   if (writers === undefined) return [];
-  if (Array.isArray(writers)) return writers;
+  if (Array.isArray(writers)) return writers.flatMap((w) => splitWriterText(w == null ? "" : w));
   if (writers === null) return [null];
-  const s = String(writers).trim();
+  return splitWriterText(writers);
+}
+/** One writer text's "+"/","/whitespace pieces ("" or whitespace alone = one empty token). */
+function splitWriterText(v) {
+  const s = String(v).trim();
   return s ? s.split(/\s*[+,\s]\s*/) : [""];
 }
 

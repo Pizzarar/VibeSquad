@@ -14,7 +14,7 @@
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 import path from "node:path";
-import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
@@ -43,7 +43,69 @@ export function reviewFamilyOf(provider, model = "") {
   const p = String(provider ?? "").trim().toLowerCase();
   const m = String(model ?? "").trim().toLowerCase();
   if (!p && !m) return "";
-  if (!p) return reviewFamilyOf(m);
+  // r4 (rn-ffa6be89bd26 H1): only a whole, well-formed id resolves. A prefix match is not enough: "claude-sonnet-5-5+gemini"
+  // and "deepseek+gemini" used to read as claude / deepseek (lineage regexes match a prefix), so a writer naming two
+  // families resolved to one and a Review could land on the other. Any text outside the id charset (a writer separator
+  // "+" "," whitespace, or ";" "|" ...), a piece naming another family, or a lineage match running into more letters
+  // ("deepseekgemini") is "" (unknown: writer readers refuse it, run readers fail closed).
+  if (!isWholeId(p) || !isWholeId(m)) return "";
+  // Each half is judged by what it names alone (a pair's provider/model fit stays familyOfProviderModel's call:
+  // agy-claude + gemini-4-neon is still claude).
+  for (const half of [p, m]) {
+    const own = half ? reviewFamilyOfRaw(half, "") : "";
+    if (own && partialFamilyMatch(half, own)) return "";
+  }
+  return reviewFamilyOfRaw(p, m);
+}
+
+/** r4: the provider / model id charset (lowercased). "" passes (an omitted half). */
+const ID_CHARSET = /^(?:[a-z0-9][a-z0-9._:\/@\[\]-]*)?$/;
+const isWholeId = (s) => ID_CHARSET.test(s);
+/** Id pieces: the text between id punctuation ("opencode-go/claude-opus-5-5[1m]" -> opencode, go, claude, opus, 5, 5, 1m). */
+const ID_PIECES = /[-_.:\/@\[\]]+/;
+
+/**
+ * r4: true when id text `s` resolved to `fam` only by a partial match. A whole family / alias / provider / route pool name
+ * ("opencode-qwen", "agy-claude", "openai") is exact. Otherwise the id is read as "/" segments: leading known provider /
+ * pool / family heads ("opencode/", "opencode-go/", "antigravity-cli/") are skipped, the last segment is the model leaf, the
+ * rest are vendor heads ("ollama/", "meta-llama/", "openrouter/"). No piece may name another family: a piece that is
+ * another family, alias or of another lineage ("claude-sonnet-5-5-gemini", "deepseek-google"), a leaf containing another
+ * family id ("deepseek-v4gemini"), a vendor head piece starting with one ("geminix/claude-opus-5-5"; heads are only
+ * prefix-checked, as "ollama" holds "llama"). And the lineage match must end at a boundary ("deepseekgemini", "qwenx").
+ */
+function partialFamilyMatch(s, fam) {
+  if (!s) return false;
+  // Built-in names only: registering a custom provider or family never changes how a built-in id reads (r1 M1).
+  const canonicalFamily = builtinFamilyName;
+  const known = (t) => Boolean(canonicalFamily(t) || ROUTE_POOLS[t] || PROVIDER_IDS.includes(t));
+  if (known(s)) return false;
+  const segs = s.split("/");
+  while (segs.length > 1 && known(segs[0])) segs.shift();
+  const leaf = segs.pop() ?? "";
+  const foreign = (f) => Boolean(f) && f !== fam;
+  const foreignIds = REVIEW_FAMILY_IDS.filter((id) => id !== fam);
+  const piecesOf = (t) => t.split(ID_PIECES).filter(Boolean);
+  const foreignPiece = (piece) => foreign(canonicalFamily(piece)) || foreign(lineageOfModel(piece));
+  if (foreignIds.some((id) => leaf.includes(id)) || piecesOf(leaf).some(foreignPiece)) return true;
+  for (const head of segs) {
+    if (piecesOf(head).some((piece) => foreignPiece(piece) || foreignIds.some((id) => piece.startsWith(id)))) return true;
+  }
+  let body = [...segs, leaf].join("/");
+  if (body.startsWith(OPENCODE_GO_PREFIX)) body = body.slice(OPENCODE_GO_PREFIX.length);
+  const lin = lineageOfModel(body);
+  const hit = lin ? MODEL_FAMILIES[lin]?.match.exec(body) : null;
+  // The match must end at a boundary: its own last char is punctuation/digit ("claude-", "sonnet5") or the next one is.
+  const end = hit ? hit.index + hit[0].length : 0;
+  return Boolean(hit && /[a-z]/.test(body.charAt(end - 1)) && /[a-z]/.test(body.charAt(end)));
+}
+
+/** r4: a built-in family id or alias -> its family ("google" -> gemini), else "" (custom families never read). */
+const BUILTIN_FAMILY_NAMES = new Map(Object.entries(MODEL_FAMILIES).flatMap(([id, f]) => [[id, id], ...(f.aliases ?? []).map((a) => [a, id])]));
+const builtinFamilyName = (t) => BUILTIN_FAMILY_NAMES.get(t) ?? "";
+
+/** reviewFamilyOf before the r4 whole-id check (inputs already trimmed + lowercased). */
+function reviewFamilyOfRaw(p, m) {
+  if (!p) return reviewFamilyOfRaw(m, "");
   // A route pool or registry provider, under any spelling normalizeProviderFamily reads ("agy-claude", "anthropic",
   // "claude-opus-5-5", "gemini-4-neon", "codex", "antigravity-cli/<model>"): the family of the model it serves.
   const route = spawnFamily(p, m) || normalizeProviderFamily(p);
@@ -72,7 +134,8 @@ function writerTokenText(tok) {
 
 /**
  * r3 (rn-c8c58f1e8300 H1): the ONE reading of a writer value. Every token review-rule.mjs writerTokensOf yields (a string's
- * "+"/","/whitespace pieces, an array's entries as given, null as one empty token) is judged by reviewFamilyOf: `families`
+ * "+"/","/whitespace pieces; r4: an array entry's pieces, split the same way; null as one empty token) is judged by
+ * reviewFamilyOf, which reads only a whole id (r4: "claude-sonnet-5-5-gemini" is invalid, never claude): `families`
  * = the known ones (order kept, deduped), `invalid` = the rest as given ("" for an empty token, deduped). Validation and
  * family extraction both read this, so an accepted token always reaches the gate with its family (["gemini"] excludes
  * gemini exactly like "gemini"). undefined = not given (both empty).
@@ -132,8 +195,9 @@ export function invalidWriterTokens(labels) {
 
 /**
  * r3 H1: the vs.writer-family stamp spawn_worker forwards for a Review spawn: every explicit writer label's families, then
- * its invalid tokens (so the hook refuses them). An invalid token is stamped so it cannot re-read as valid tokens once
- * joined with "+": empty = "?", separators inside it ("gemini+mistral" given as ONE array entry) become "_".
+ * its invalid tokens (so the hook refuses them). An invalid token is stamped so it re-reads as invalid once joined with
+ * "+": empty = "?". r4: tokens hold no separator any more (array entries are split like strings); the "_" mapping stays as
+ * a guard.
  */
 export function writerStampOf(labels) {
   const out = [...explicitWriterFamilies(labels)];

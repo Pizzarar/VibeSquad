@@ -223,3 +223,99 @@ test("a Neon-written Gemini review with Claude and DeepSeek capped waits (Flash 
   assert.equal(flash.reviewWaits, undefined);
   assert.equal(flash.route.crossLine.mode, "cross");
 });
+
+// ---- r4 rn-ffa6be89bd26 H1: separator-containing array entries reached reviewFamilyOf whole, and its prefix match read
+// ["claude-sonnet-5-5+gemini"] as claude (a Gemini reviewer) and ["deepseek+gemini"] as deepseek. Split-and-validate: array
+// entries split exactly like strings, and the resolver only reads a whole id.
+test("r4: array entries split like strings (split-and-validate); every piece judged alone", () => {
+  for (const [arr, str] of [
+    [["claude-sonnet-5-5+gemini"], "claude-sonnet-5-5+gemini"],
+    [["deepseek+gemini"], "deepseek+gemini"],
+    [["claude+gemini"], "claude+gemini"],
+    [["claude-sonnet-5-5, gemini"], "claude-sonnet-5-5, gemini"],
+    [["deepseek gemini"], "deepseek gemini"],
+    [["gemini", "claude+"], "gemini+claude+"],
+  ]) {
+    assert.deepEqual(writerTokensOf(arr), writerTokensOf(str), JSON.stringify(arr));
+    assert.deepEqual(parseWriterFamilies(arr), parseWriterFamilies(str), JSON.stringify(arr));
+    assert.deepEqual(invalidWriterTokensOf(arr), invalidWriterTokensOf(str), JSON.stringify(arr));
+  }
+  assert.deepEqual(writerTokensOf(["claude-sonnet-5-5+gemini"]), ["claude-sonnet-5-5", "gemini"]);
+  assert.deepEqual(writerTokensOf([null, undefined, " "]), ["", "", ""]);
+  assert.deepEqual(writerTokensOf([["gemini", "claude"]]), ["gemini", "claude"]);
+});
+
+test("r4: reviewFamilyOf reads only a whole id; a partial or compound match is unknown", () => {
+  for (const bad of [
+    "claude-sonnet-5-5+gemini",
+    "deepseek+gemini",
+    "claude+gemini",
+    "claude-sonnet-5-5,gemini",
+    "deepseek gemini",
+    "deepseek;gemini",
+    "claude-sonnet-5-5|gemini",
+    "claude-sonnet-5-5-gemini",
+    "deepseekgemini",
+    "deepseek-v4gemini",
+    "deepseek-google",
+    "geminix/claude-opus-5-5",
+    "qwenx",
+    "gpt-5.4&gemini",
+  ]) {
+    assert.equal(reviewFamilyOf(bad), "", bad);
+    assert.equal(reviewFamilyOf("", bad), "", `model ${bad}`);
+    // On opencode, a model of no known lineage keeps the provider's B6 fallback (deepseek); every other one is refused.
+    if (bad !== "geminix/claude-opus-5-5") assert.equal(reviewFamilyOf("opencode", bad), "", `opencode + ${bad}`);
+  }
+  assert.equal(reviewFamilyOf("opencode/geminix/claude-opus-5-5"), "", "inline opencode/geminix/claude-opus-5-5");
+  for (const [ok, fam] of [
+    ["claude-sonnet-5-5", "claude"],
+    ["claude-opus-5-5[1m]", "claude"],
+    ["sonnet-5-5-medium", "claude"],
+    ["claude-cross", "claude"],
+    ["agy-claude", "claude"],
+    ["antigravity-cli/claude-opus-5-5", "claude"],
+    ["opencode-go/claude-opus-5-5", "claude"],
+    ["gemini-4-neon", "gemini"],
+    ["google", "gemini"],
+    ["deepseek/deepseek-v4-pro", "deepseek"],
+    ["opencode-go/deepseek-v4.1-flash", "deepseek"],
+    ["opencode", "deepseek"],
+    ["gpt-5.3-codex", "codex"],
+    ["openai", "codex"],
+    ["ollama/qwen3-coder:30b", "qwen"],
+    ["opencode/ollama/qwen3-coder:30b", "qwen"],
+    ["openrouter/qwen/qwen3-coder-plus", "qwen"],
+    ["opencode-qwen", "qwen"],
+    ["meta-llama/llama-4-maverick", "llama"],
+    ["ollama/llama3.3:70b", "llama"],
+  ]) {
+    assert.equal(reviewFamilyOf(ok), fam, ok);
+  }
+  // A pair's provider/model fit is unchanged (agy-claude serves claude whatever model it names).
+  assert.equal(reviewFamilyOf("agy-claude", "gemini-4-neon"), "claude");
+  assert.equal(reviewFamilyOf("claude", "claude-sonnet-5-5"), "claude");
+});
+
+test("r4: a compound writer excludes every family it names; a partial id waits (kind unknown), pinned or not", () => {
+  for (const [w, fams] of [
+    [["claude-sonnet-5-5+gemini"], ["claude", "gemini"]],
+    [["deepseek+gemini"], ["deepseek", "gemini"]],
+    [["claude+gemini"], ["claude", "gemini"]],
+    ["claude-sonnet-5-5+gemini", ["claude", "gemini"]],
+    ["deepseek+gemini", ["deepseek", "gemini"]],
+  ]) {
+    const why = JSON.stringify(w);
+    const r = roleSpawnProfile("Review", { writerFamilies: w });
+    if (r?.reviewWaits) continue; // no other family left in this chain: waits, never same-family
+    assert.deepEqual([...r.route.writerFamilies].sort(), [...fams].sort(), why);
+    assert.ok(!fams.includes(landedFamily(r)), `${why} landed ${landedFamily(r)}`);
+  }
+  for (const bad of [["claude-sonnet-5-5-gemini"], ["deepseekgemini"], ["gemini+mistral"], "claude-sonnet-5-5-gemini", "deepseek;gemini"]) {
+    for (const override of [undefined, { provider: "antigravity-cli" }, { provider: "codex", model: "gpt-5.4" }]) {
+      const r = roleSpawnProfile("Review", { writerFamilies: bad, override });
+      assert.equal(r?.reviewWaits?.kind, "unknown", `${JSON.stringify(bad)} pin=${JSON.stringify(override)}`);
+      assert.equal(r.route, null);
+    }
+  }
+});
