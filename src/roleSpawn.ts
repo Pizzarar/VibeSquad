@@ -263,18 +263,22 @@ export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderL
 /** Admission refuses a spawn while every eligible provider is capped. */
 export const allCappedNote = () => "All eligible providers are capped. Try again when quota is available.";
 
-/** Override choices grouped by provider: the role's provider list, each with its ladder models (top > mid > cheap). */
-export function overrideGroups(role: RoleLike, ladder: LadderLike | undefined): Array<{ provider: string; models: string[] }> {
-  return role.providers.map((provider) => {
-    const models: string[] = [];
-    for (const t of ["top", "mid", "cheap"]) {
-      const key = (role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-      for (const { model } of roleRungs(provider, t, key, ladder?.[provider]?.[t])) {
-        if (model && !models.includes(model)) models.push(model);
+/** Explicit pins can draw from any rung the admission rules allow at the selected stakes. */
+export function overrideGroups(role: RoleLike, ladder: LadderLike | undefined, stakes = "normal", roleKey?: string, lane?: string) {
+  const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  const groups = [];
+  for (const provider of role.providers) {
+    const allows = (override: Override) => !landingPick(role, ladder, stakes, { override, roleKey: key, lane }).refused;
+    const providerOnly = allows({ provider });
+    const models = new Set<string>();
+    for (const tier of ["top", "mid", "cheap"]) {
+      for (const { model } of roleRungs(provider, tier, key, ladder?.[provider]?.[tier])) {
+        if (model && !models.has(model) && allows({ provider, model })) models.add(model);
       }
     }
-    return { provider, models };
-  });
+    if (providerOnly || models.size) groups.push({ provider, providerOnly, models: [...models] });
+  }
+  return groups;
 }
 
 /** Select value <-> override: "" = from ladder, "<provider>" = that provider's ladder model, "<provider>|<model>". */
@@ -283,6 +287,13 @@ export function parseOverrideValue(v: string): Override | null {
   if (!v) return null;
   const [provider, model] = v.split("|");
   return model ? { provider: provider!, model } : { provider: provider! };
+}
+
+export function selectedOverride(value: string, groups: ReturnType<typeof overrideGroups>): Override | null {
+  const override = parseOverrideValue(value);
+  if (!override) return null;
+  const group = groups.find(({ provider }) => provider === override.provider);
+  return (override.model ? group?.models.includes(override.model) : group?.providerOnly) ? override : null;
 }
 
 export type RoleSpawn = { provider: string; model?: string; profile: string; labels: Record<string, string> };
