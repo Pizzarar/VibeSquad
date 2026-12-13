@@ -36,8 +36,7 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
-import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, verifyCaller } from "../server/mcp/tools.mjs";
-import { renderArtGallery } from "../server/art-gallery.mjs";
+import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { evaluateVerdictGate } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
@@ -4056,7 +4055,7 @@ export function suggestVerb(raw, verbs = KNOWN_VERBS) {
 async function commandArt(flags) {
   const [action, unit, ...sprites] = flags._;
   if (action !== "gallery" || !unit) throw new Error("usage: vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]");
-  const gallery = await renderArtGallery({ unit, sprites, out: flags.out, outDir: flags.outDir });
+  const gallery = await renderUnitArtGallery({ lane: flags.lane ?? process.env.VS_LANE, unit, sprites, out: flags.out, outDir: flags.outDir });
   process.stdout.write((flags.json ? JSON.stringify(gallery) : gallery.path) + "\n");
   return 0;
 }

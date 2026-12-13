@@ -941,7 +941,7 @@ test("Art Painter profile note bounds batches and directs painters to reuse one 
   const { ART_PAINTER_NOTE_BODY } = await import("../server/profiles.mjs");
   assert.match(ART_PAINTER_NOTE_BODY, /at most 3 sprites per spawn/i);
   assert.match(ART_PAINTER_NOTE_BODY, /render a 2x gallery of this batch only \(max 1024px wide\) via `vs art gallery <unit> <sprite\.\.\.>`/i);
-  assert.match(ART_PAINTER_NOTE_BODY, /overwrite `gallery-<unit>\.png`/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /overwrite `gallery\.png`/i);
   assert.match(ART_PAINTER_NOTE_BODY, /never re-open old round PNGs/i);
   const painter = DEFAULT_PACK_PROFILES.find((p) => p.name === "Art Painter - Opus");
   assert.ok(painter, "Art Painter - Opus profile missing");

@@ -54,6 +54,7 @@ export async function startRunnerLifecycle({ runner = sharedRunnerBackend(), sta
     try {
       await baseline; // the hwm / turn baseline must be complete before any event is replayed or dispatched
       host = await runner.attachHooks({ startWatcher, deps });
+      if (!host) throw new Error("runner lifecycle hook host was not attached");
     } catch (err) {
       // Loud, stop buffering, and let a later start retry from scratch.
       logHooksUnavailable(err);

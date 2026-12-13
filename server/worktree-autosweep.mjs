@@ -122,6 +122,7 @@ export const AUTOSWEEP_HEAVY = {
     try {
       const results = [];
       const scratchFilters = [];
+      const generatedRepos = [];
       for (const { repo, def, moves } of groups) {
         const heads = new Map();
         const names = new Map();
@@ -132,7 +133,10 @@ export const AUTOSWEEP_HEAVY = {
           }
         }
         if (!heads.size && !names.size) continue;
-        if (scratchRoot) scratchFilters.push(scratchCandidateFilter({ repoRoot: repo.repoRoot, heads, names, git }));
+        if (scratchRoot) {
+          scratchFilters.push(scratchCandidateFilter({ repoRoot: repo.repoRoot, heads, names, git }));
+          generatedRepos.push({ project: repo.name, repoRoot: repo.repoRoot });
+        }
         const res = sweepMergedWorktrees(repo.repoRoot, {
           apply,
           liveCwds,
@@ -162,8 +166,9 @@ export const AUTOSWEEP_HEAVY = {
           now,
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
+          only: (rec) => (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           worktreeRoot: root,
-          only: (rec) => retry.has(scratchKey(rec)) || scratchFilters.some((f) => f(rec)),
+          generatedRepos,
           dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),
         });
         scratch = { results: s.results, remote: s.remote, ...(s.skipped ? { skipped: s.skipped } : {}) };
@@ -333,8 +338,17 @@ export function createWorktreeAutoSweep({
     }
     // Rebuild from this pass: absent records and terminal outcomes leave the queue.
     // A remote candidate without a final result stays queued for its next host check.
-    const next = new Map(judged.map((r) => [scratchKey(r), pendingScratch.get(scratchKey(r))]));
+    const next = new Map();
+    for (const r of judged) {
+      if (r.action !== "remote-check") continue;
+      const key = scratchKey(r);
+      next.set(key, pendingScratch.get(key));
+    }
     for (const r of scratch) {
+      if (r.lane !== undefined) {
+        say(`generated-autosweep ${r.action} unit=${r.project}/${r.lane}/${r.unit}${r.files ? ` files=${r.files}` : ""}${r.reason ? ` reason=${r.reason}` : ""}`);
+        continue;
+      }
       const key = scratchKey(r);
       if (r.action === "kept" && RETRYABLE_SCRATCH_REASONS.has(r.reason)) {
         next.set(key, r.reason);

@@ -502,7 +502,17 @@ if (isMain) {
   getLocalToken();
   installUncaughtGuard();
   startLoopLagMonitor("server");
-  server.listen(port, "127.0.0.1", () => {
+  server.listen(port, "127.0.0.1", async () => {
+    // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
+    if (process.env.VS_RUNNER_HOOKS !== "0") {
+      try {
+        await startRunnerLifecycle();
+      } catch (err) {
+        console.error("Runner lifecycle failed to start:", err);
+        server.close();
+        process.exit(1);
+      }
+    }
     console.log(`VibeSquad serving ${distDir} on ${url}`);
     logServerStart({ rootDir });
     // idea-116: clear server-restart debt for whatever commit this process loaded, so a manual/desktop-respawn restart
@@ -574,11 +584,6 @@ if (isMain) {
       }
     } catch (err) {
       console.warn("relay not started:", err?.message ?? err);
-    }
-    // Agent lifecycle hooks (prompt layering lives in createAgent; this feeds created / turn events + lead wakeups).
-    // First, so its baseline + subscription exist before the push watcher opens the shared runner event stream.
-    if (process.env.VS_RUNNER_HOOKS !== "0") {
-      startRunnerLifecycle().catch((err) => console.warn("runner lifecycle hooks not started:", err?.message ?? err));
     }
     startPushWatcher(rootDir);
     if (process.env.VS_QUOTA_ALERT !== "0" && !underTestRunner()) {

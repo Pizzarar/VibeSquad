@@ -33,7 +33,7 @@ writeFileSync(
 const { Runner } = await import('../runner/runner.mjs');
 const { createServer, writeDiscovery } = await import('../runner/server.mjs');
 const { RunnerClient } = await import('../server/backend/runner-client.mjs');
-const { RunnerBackend } = await import('../server/backend/runner-backend.mjs');
+const { RunnerBackend, reduceTurn } = await import('../server/backend/runner-backend.mjs');
 const { startRunnerLifecycle: startLifecycle, stopRunnerLifecycle } = await import('../server/backend/runner-lifecycle.mjs');
 const { createPlugin } = await import('../server/hooks/agent-duties.ts');
 
@@ -286,6 +286,14 @@ test('runner events: turn_started / turn_ended (completed, failed) are derived f
   }
 });
 
+test('a signal-only exit marks the active turn errored', () => {
+  const turn = { status: 'running', errored: false };
+  const ended = reduceTurn(turn, { type: 'exit', seq: 1, code: null, signal: 'SIGKILL' });
+  assert.equal(ended.outcome.kind, 'failed');
+  assert.equal(ended.outcome.error.message, 'agent exited (signal SIGKILL)');
+  assert.equal(turn.errored, true);
+});
+
 test('ACP-style failure before the first "running" still ends the turn as failed (status error, not closed)', async () => {
   const starts = [];
   const bad = { start({ emit }) { starts.push(1); return { send() { emit('error', { message: 'init failed' }); }, cancel() {}, kill() {} }; } };
@@ -469,7 +477,7 @@ async function bootCtl({ delayStream = 0 } = {}) {
   };
   const backend = new RunnerBackend({ client: rc, rootDir: ROOT, lanes: () => new Set(['bug-chaser']) });
   const seen = [];
-  const tap = (lc) => { const real = lc.host.emit.bind(lc.host); lc.host.emit = async (hook, payload) => { seen.push([hook, payload.agent?.id, payload.outcome?.kind]); return real(hook, payload); }; };
+  const tap = (lc) => { const real = lc.host.emit.bind(lc.host); lc.host.emit = async (hook, payload) => { seen.push([hook, payload.agent?.id, payload.outcome?.kind, payload.failed]); return real(hook, payload); }; };
   return {
     ctl, backend, seen, tap, runner, home,
     count: (hook, id) => seen.filter(([h, i]) => h === hook && i === id).length,
@@ -532,8 +540,8 @@ test('ordering: lifecycle subscribes before another listener opens the stream; s
   try {
     const realAttach = b.backend.attachHooks.bind(b.backend);
     b.backend.attachHooks = async (o) => { await settle(700); return realAttach(o); }; // cold plugin import
-    const ready = startRunnerLifecycle({ runner: b.backend, startWatcher: false }); // not awaited, like serve.mjs
-    b.backend.subscribeEvents(() => {}); // the push watcher opens the shared stream right after
+    const ready = startRunnerLifecycle({ runner: b.backend, startWatcher: false });
+    b.backend.subscribeEvents(() => {}); // another consumer subscribes during attachment
     const a = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'lead' }));
     const lc = await ready;
     b.tap(lc);
@@ -587,8 +595,12 @@ test('lifecycle: a failing attachHooks is loud, stops buffering and lets a later
     b.backend.attachHooks = async (o) => { if (++calls === 1) throw new Error('plugin import failed'); return real(o); };
     await assert.rejects(startRunnerLifecycle({ runner: b.backend, startWatcher: false }), /plugin import failed/);
     assert.ok(teamLogAll().some((e) => /runner hooks unavailable.*plugin import failed/.test(e.text)), 'metric written');
+    b.backend.attachHooks = async () => null;
+    await assert.rejects(startRunnerLifecycle({ runner: b.backend, startWatcher: false }), /hook host was not attached/);
+
+    b.backend.attachHooks = real;
     const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false });
-    assert.ok(lc.host, 'second start succeeds');
+    assert.ok(lc.host, 'start succeeds after both failed attempts');
   } finally { await b.close(); }
 });
 
@@ -932,8 +944,9 @@ test("a clean promptless exit releases the dispatch lease without ending a turn"
 for (const { status, exit } of [
   { status: "initializing", exit: { code: 1 } },
   { status: "idle", exit: { code: null, error: "killed" } },
+  { status: "idle", exit: { code: null, signal: "SIGKILL" } },
 ]) {
-  test(`a failed promptless exit from ${status} releases the lease and records canary failure`, async () => {
+  test(`a failed promptless exit from ${status} (${exit.signal ?? exit.error ?? exit.code}) releases the lease and records canary failure`, async () => {
     const b = await bootCtl();
     const slots = createDispatchSlots();
     try {
@@ -949,7 +962,8 @@ for (const { status, exit } of [
       b.ctl.exit(exit);
       await until(() => slots.state(provider, "worker", false).blocked === "canary-failed", 6000, "canary failure on promptless exit");
       assert.equal(slots.state(provider, "worker", true).count, 0);
-      assert.equal(b.count("agent.closed", id), 1);
+      assert.deepEqual(b.seen.filter(([hook, agentId]) => hook === "agent.closed" && agentId === id),
+        [["agent.closed", id, undefined, true]]);
       assert.equal(b.count("agent.turn_ended", id), 0);
       assert.equal(b.count("agent.upstream_exit", id), 0);
     } finally { await b.close(); }
