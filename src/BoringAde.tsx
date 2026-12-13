@@ -1387,7 +1387,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
                 </span>
               ))}
             </nav>
-            {view && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
+            {view && mode !== "decisions" && mode !== "usage" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
           </div>
           {mode === "chat" && inLane && (
             <div className="boring-topbar-switcher">

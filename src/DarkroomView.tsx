@@ -317,15 +317,19 @@ type AssetAnnotations = { annotations: Annotation[]; nextNumber: number; selecte
 const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
-export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
+export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector }: {
   projectId: string;
   name: string;
+  onClose: () => void;
+  needsYou?: number;
+  onNeedsYou?: () => void;
   stageOverlay?: (asset: MediaAsset, image: Size, transform: StageTransform) => ReactNode;
-  inspector?: (asset: MediaAsset | undefined, buildExport?: BuildExport) => ReactNode;
+  inspector?: (asset: MediaAsset | undefined, annotationCount: number, buildExport?: BuildExport) => ReactNode;
 }) {
   const storybookPresent = useStorybookPresent(projectId);
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
   const [error, setError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<MediaKind | "all">("all");
   const [folders, setFolders] = useState(true);
@@ -338,16 +342,16 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
       if (!abort.signal.aborted) setIndex(result);
     }).catch((e: Error) => { if (!abort.signal.aborted) setError(e.message); });
     return () => abort.abort();
-  }, [projectId]);
+  }, [projectId, loadAttempt]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector(".modal-back, [role='dialog']")) return;
       e.preventDefault();
-      closeDarkroom();
+      onClose();
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, []);
+  }, [onClose]);
 
   const assets = useMemo(() => indexMedia(index?.files ?? []), [index]);
   const groups = useMemo(() => groupMedia(filterMedia(assets, search, kind), folders), [assets, search, kind, folders]);
@@ -368,13 +372,20 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
   const buildExport = image && asset?.kind === "image"
     ? () => buildDarkroomExportPayload(image, asset.path, annotations)
     : undefined;
-  const footer = inspector?.(asset, buildExport);
+  const footer = inspector?.(asset, annotations.length, buildExport);
 
   return (
     <main className="dr-root">
       <header className="dr-header">
+        <button type="button" aria-label="Back" onClick={() => onClose()}>← Back</button>
         <h1>{name}</h1>
         <ProjectTabs projectId={projectId} name={name} active="darkroom" storybookPresent={storybookPresent} />
+        {needsYou > 0 && onNeedsYou && (
+          <button type="button" className="dr-needs" onClick={onNeedsYou}
+            title="Leave Darkroom and open the top Needs-you item (Ctrl+J)">
+            {needsYou} need{needsYou === 1 ? "s" : ""} you
+          </button>
+        )}
       </header>
       <div className="dr-layout">
         <aside className="dr-bin" aria-label="Media bin">
@@ -387,7 +398,10 @@ export function DarkroomView({ projectId, name, stageOverlay, inspector }: {
           <button className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
           {index?.truncated && <p className="dr-bin-status" role="status">Media index limit reached. Some files are omitted.</p>}
           <div className="dr-assets">
-            {!index ? <p className="dr-bin-status" role="status">{error || "Indexing media…"}</p>
+            {error ? <div className="dr-bin-error">
+              <p className="dr-bin-status" role="alert">{error}</p>
+              <button type="button" onClick={() => { setError(""); setLoadAttempt(attempt => attempt + 1); }}>Retry</button>
+            </div> : !index ? <p className="dr-bin-status" role="status">Indexing media…</p>
               : groups.size === 0 ? <p className="dr-bin-status" role="status">{assets.length ? "No matching media." : "No media files found."}</p>
               : [...groups].map(([folder, entries]) => <section key={folder}>
                 {folders && <h3 title={folder}>{folder || "Project root"}</h3>}
@@ -443,8 +457,9 @@ type Targets = ReturnType<typeof resolveDarkroomTargets>;
 type Agent = Targets["artAgents"][number];
 const targetLabel = ({ title, labels, id }: Agent) => [labels.profile || labels.role, title || id, labels.lane].filter(Boolean).join(" · ");
 
-function DispatchFooter({ targets, buildExport, onJump }: {
+function DispatchFooter({ targets, annotationCount, buildExport, onJump }: {
   targets: Targets;
+  annotationCount: number;
   buildExport: BuildExport;
   onJump: (id: string) => void;
 }) {
@@ -473,7 +488,7 @@ function DispatchFooter({ targets, buildExport, onJump }: {
   };
   const options = (agents: Agent[]) => agents.map(a => <option key={a.id} value={a.id}>{targetLabel(a)}</option>);
   return <>
-    <label htmlFor="dr-recipient">Send annotations to</label>
+    <label htmlFor="dr-recipient">Send to</label>
     <select id="dr-recipient" value={target?.id ?? ""} disabled={sending || !defaultTarget}
       onChange={e => { setChoice(e.target.value); setError(""); setSent(undefined); }}>
       {!target && <option value="" disabled>{defaultTarget ? "Choose another agent" : "No live agents"}</option>}
@@ -484,7 +499,8 @@ function DispatchFooter({ targets, buildExport, onJump }: {
       : !defaultTarget ? <span>No live agents in this Squad. Spawn an Art Painter to send annotations.</span>
       : !hasArtAgent && <span>No Art Agent is live in this Squad. Choose another agent or spawn an Art Painter.</span>}
     <button className="dr-send" disabled={!target || sending || DEMO} onClick={send}>
-      {sending ? "Sending…" : target && artAgents.includes(target) ? "Send to Art Agent" : "Send to selected agent"}
+      {sending ? "Sending…" : annotationCount === 0 ? "Send image"
+        : target && artAgents.includes(target) ? "Send to Art Agent" : `Send with ${annotationCount} ${annotationCount === 1 ? "note" : "notes"}`}
     </button>
     {error && <span role="alert">Send failed. {error}</span>}
     {sent && <>
@@ -494,7 +510,12 @@ function DispatchFooter({ targets, buildExport, onJump }: {
   </>;
 }
 
-export function DarkroomHost({ project, onJump }: { project?: TeamView; onJump: (id: string) => void }) {
+export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
+  project?: TeamView;
+  needsYou?: number;
+  onNeedsYou?: () => void;
+  onJump: (id: string) => void;
+}) {
   const target = useDarkroomTarget();
   const selectedAgentId = useSelectedId();
   if (!target) return null;
@@ -503,6 +524,7 @@ export function DarkroomHost({ project, onJump }: { project?: TeamView; onJump: 
     { projectId: target.projectId, selectedAgentId },
   );
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
-    inspector={(asset, buildExport) => buildExport &&
-      <DispatchFooter key={asset?.path} targets={targets} buildExport={buildExport} onJump={onJump} />} />;
+    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou}
+    inspector={(asset, annotationCount, buildExport) => buildExport &&
+      <DispatchFooter key={asset?.path} targets={targets} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
 }

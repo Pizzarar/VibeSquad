@@ -2112,7 +2112,7 @@ export function App() {
   // Storybook (SB5): read-only per-project view, opened from the project ⋯ menu; replaces the cockpit until Back.
   if (darkroomTarget && deviceRole !== "bug-tester") {
     const project = views.find(v => v.team.id === darkroomTarget.projectId);
-    return (<><DarkroomHost project={project} onJump={(id) => {
+    return (<><DarkroomHost project={project} needsYou={needsYouTotal(filterAwakeViews(views, getFolders()), nowTickValue())} onNeedsYou={openTopNeedsYou} onJump={(id) => {
       closeDarkroom("replace");
       if (project && vibe !== "boring") routeNeedsYou(project, id);
       else onAgent(darkroomTarget.projectId, id);

@@ -15,7 +15,7 @@ const sendJson = (_res, status, json) => ({ status, json });
 const zoomText = (page) => page.getByLabel("Zoom level").textContent();
 const imageBounds = (page) => page.locator(".dr-stage-image").boundingBox();
 
-test("Darkroom opens from Code, pans and zooms, and sends annotated images and jumps to the Painter", { timeout: 75000 }, async (t) => {
+test("Darkroom navigation, media retry, annotation tools, and dispatch work from Code", { timeout: 75000 }, async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
@@ -28,10 +28,14 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
   const now = new Date().toISOString();
   const agents = ["Art Director", "Art Painter", "Lead"].map((profile, index) => ({
     id: `rn-test-${index}`, title: `Test ${profile}`, provider: "fixture", model: null, status: "idle",
-    labels: { team: project.id, lane: project.id, role: index === 2 ? "lead" : "worker", profile },
+    labels: {
+      team: project.id, lane: project.id, role: index === 2 ? "lead" : "worker", profile,
+      ...(index === 2 ? { "needs-you": "Review the project" } : {}),
+    },
     cwd, createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
   }));
   const requests = [];
+  let mediaRequests = 0;
   const retry = Promise.withResolvers();
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const errors = [];
@@ -59,6 +63,9 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
         if (url.pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
         if (url.pathname === "/__vibesquad/files") {
           assert.equal(url.searchParams.get("media"), "1");
+          mediaRequests += 1;
+          if (mediaRequests === 1) return route.fulfill({ contentType: "text/html", body: "<!doctype html>" });
+          if (mediaRequests === 2) return route.fulfill({ contentType: "application/json", body: "{" });
           return route.fulfill(await handleFileList(req, {}, [cwd], sendJson, (id) => id === project.id ? cwd : undefined));
         }
         if (url.pathname === "/__vibesquad/fs/read") {
@@ -80,7 +87,17 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
     await page.waitForURL(/dr=vibesquad/);
     assert.equal(await page.getByTestId("project-tab-storybook").count(), 0);
     const bin = page.getByRole("complementary", { name: "Media bin" });
-    await page.goBack();
+    const mediaError = bin.getByRole("alert");
+    const retryMedia = bin.getByRole("button", { name: "Retry", exact: true });
+    for (const attempt of [1, 2]) {
+      await mediaError.waitFor();
+      assert.equal(await mediaError.textContent(), "Could not load project media.");
+      assert.equal(mediaRequests, attempt);
+      await retryMedia.click();
+    }
+    await bin.getByRole("button", { name: "example.ogg" }).waitFor();
+    assert.equal(await retryMedia.count(), 0);
+    await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.waitForURL((url) => !url.searchParams.has("dr"));
     await page.getByTestId("project-tab-code").waitFor();
     await page.goForward();
@@ -104,6 +121,7 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
     await bin.getByRole("button", { name: "art/frame.svg" }).click();
     const stage = page.getByTestId("darkroom-stage");
     await page.getByRole("button", { name: "100%", exact: true }).click();
+    await page.getByRole("button", { name: "Send image", exact: true }).waitFor();
     assert.equal(await zoomText(page), "100%");
     assert.equal((await imageBounds(page)).width, 160);
     const { x, y, width, height } = await stage.boundingBox();
@@ -195,11 +213,11 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
     assert.equal(await tray.getByRole("button", { name: "Delete #3 Pin" }).count(), 0);
     assert.equal(await pinNote.inputValue(), "Fix highlight.");
 
-    const picker = tray.getByLabel("Send annotations to");
+    const picker = tray.getByLabel("Send to", { exact: true });
     assert.equal(await picker.inputValue(), agents[1].id);
     assert.deepEqual(await picker.locator("optgroup").evaluateAll(groups => groups.map(group => group.label)), ["Art Agents", "Other Squad agents"]);
     await picker.selectOption(agents[2].id);
-    await tray.getByRole("button", { name: "Send to selected agent" }).waitFor();
+    await tray.getByRole("button", { name: "Send with 2 notes" }).waitFor();
     await picker.selectOption(agents[1].id);
     const send = tray.getByRole("button", { name: "Send to Art Agent" });
     await send.click();
@@ -209,6 +227,7 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
     const sending = tray.getByRole("button", { name: "Sending…" });
     await sending.waitFor();
     assert.ok(await sending.isDisabled());
+    assert.equal(await sending.evaluate(button => getComputedStyle(button).opacity), "0.4");
     retry.resolve();
     await tray.getByRole("status").filter({ hasText: "Sent to Test Art Painter" }).waitFor();
     assert.equal(requests.length, 2);
@@ -228,6 +247,17 @@ test("Darkroom opens from Code, pans and zooms, and sends annotated images and j
     await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("agent") === agents[1].id);
     await page.locator('[data-testid="boring-agent-header"][data-agent-id="rn-test-1"]').waitFor();
     assert.equal(await bin.count(), 0);
+    await tab.click();
+    await page.getByRole("button", { name: "1 needs you", exact: true }).click();
+    await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("agent") === agents[2].id);
+    await page.goto(`${baseUrl}/?demo=1&dr=${project.id}`, { waitUntil: "domcontentloaded" });
+    await bin.getByRole("button", { name: "art/frame.svg" }).click();
+    const demoSend = tray.getByRole("button", { name: "Send image", exact: true });
+    await demoSend.waitFor();
+    assert.ok(await demoSend.isDisabled());
+    assert.equal(await picker.inputValue(), "demo-art-o");
+    assert.deepEqual(await picker.locator('optgroup[label="Art Agents"] option').evaluateAll(options =>
+      options.map(option => option.value)), ["demo-art-o", "demo-art-g"]);
     assert.deepEqual(errors, []);
   });
 });

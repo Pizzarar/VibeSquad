@@ -116,8 +116,11 @@ export function vsWatchFile(cwd: string, path: string, onChange: () => void): ()
 export async function vsListProjectMedia(project: string, signal: AbortSignal): Promise<{ cwd: string; files: string[]; truncated: boolean }> {
   const query = new URLSearchParams({ project, media: "1" });
   const response = await fetch(`/__vibesquad/files?${query}`, { signal });
-  const result = await response.json();
-  if (!response.ok) throw new VsFilesError(result.error || `HTTP ${response.status}`);
+  const message = "Could not load project media.";
+  const contentType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (contentType !== "application/json") throw new VsFilesError(message);
+  const result = await response.json().catch(() => { throw new VsFilesError(message); });
+  if (!response.ok) throw new VsFilesError(result?.error || message);
   return result;
 }
 
