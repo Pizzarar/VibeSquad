@@ -49,9 +49,9 @@ test('codexListedModels accepts 2 MiB and falls back above it, even for valid JS
 
 test('DrawerHeader codex hints match the server fallback in order', () => {
   const source = readFileSync(new URL('../src/DrawerHeader.tsx', import.meta.url), 'utf8');
-  const hints = source.match(/const PROVIDER_MODEL_HINTS\b[^}]*?\bcodex:\s*(\[[^\]]*\])/);
-  assert.ok(hints, 'expected PROVIDER_MODEL_HINTS.codex array');
-  assert.deepEqual(JSON.parse(hints[1]), CODEX_LISTED_FALLBACK);
+  assert.match(source, /import \{ CODEX_LISTED_FALLBACK, [^}]+\} from "\.\.\/server\/provider-registry\.mjs"/);
+  assert.match(source, /const PROVIDER_MODEL_HINTS\b[^}]*?\bcodex:\s*\[\.\.\.CODEX_LISTED_FALLBACK\]/);
+  assert.ok(!CODEX_LISTED_FALLBACK.includes('gpt-6.2-astra'));
 });
 
 test('codexListedModels reads the file, falls back when missing/unreadable/empty', () => {
@@ -78,13 +78,16 @@ test('catalog codex models come from the cache file; hidden gpt-5.6 not listed; 
   assert.ok(fb.codex.models.some((m) => m.id === 'gpt-6.3-astra'));
 });
 
-test('pricing: gpt-6 rows only where census priced; gpt-5 prefix never prices other gpt-6 ids', () => {
+test('pricing: sourced rows use list prices and unknown GPT-6 models stay unpriced', () => {
   assert.deepEqual([priceFor('gpt-6.2-sol').input, priceFor('gpt-6.2-sol').output], [2, 10]);
-  assert.equal(priceFor('gpt-6.2-astra').input, 8);
-  assert.deepEqual([priceFor('gpt-6.3-astra').input, priceFor('gpt-6.3-astra').output], [8, 40]);
+  assert.deepEqual(priceFor('gpt-6.2-astra'), { input: 8, output: 40, cachedRead: 0.40 });
+  assert.deepEqual(priceFor('gpt-6.3-astra'), { input: 8, output: 40, cachedRead: 0.40 });
+  assert.deepEqual(priceFor('gpt-6.1-terra'), { input: 1, output: 5, cachedRead: 0.05 });
+  assert.deepEqual(priceFor('gpt-6-luna'), { input: 0.1, output: 0.5, cachedRead: 0.01 });
+  assert.deepEqual(priceFor('gpt-5.6-luna'), { input: 0.2, output: 1.2, cachedRead: 0.02 });
+  assert.deepEqual(priceFor('claude-fable-5-1'), { input: 10, output: 50, cachedRead: 0.25 });
   assert.deepEqual([priceFor('claude-fable-5-2').input, priceFor('claude-fable-5-2').output], [8, 40]);
-  for (const id of ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol']) assert.equal(priceFor(id), null, id);
-  assert.equal(estimateCostUsd('gpt-6.1-terra', { inputTokens: 1 }), null);
+  assert.equal(priceFor('gpt-6-sol'), null);
   assert.equal(priceFor('gpt-5.4').input, 1.25);
 });
 
@@ -98,6 +101,7 @@ test('pricing resolves Codex effort variants and keeps unknown models unpriced',
     }
   }
   assert.equal(estimateCostUsd('gpt-6.3-astra[max]', { inputTokens: 1e6 }), 8);
+  assert.equal(estimateCostUsd('gpt-6.3-astra[max]', { inputTokens: 1e6, cachedReadTokens: 1e6 }), 0.40);
   assert.equal(priceFor('gpt-6.2-terra[medium]'), null);
   assert.equal(estimateCostUsd('gpt-6.2-terra[medium]', { inputTokens: 1e6 }), null);
 });

@@ -393,11 +393,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
           }
+          const modelRow = registryRow(model);
+          const fallbackId = modelRow?.routeId === model && modelRow.provider === (PROVIDER_ALIASES[provider] ?? provider)
+            ? modelRow.fallbackId : undefined;
+          if (!id && fallbackId && advertised.some((m) => (m?.modelId ?? m?.id) === fallbackId)) {
+            id = fallbackId;
+            emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
+          }
           if (!id && viaConfig) {
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile
             // A missing registry rung must fail through model-unavailable, never substitute a trial or higher tier.
-            else if (isCodex && !registryRow(model)?.bestRoles.length) {
+            else if (isCodex && !modelRow?.bestRoles.length) {
               // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
               // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
@@ -405,8 +412,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
             }
           }
-          // Never fall back silently (flash-gone): the session advertises models, the profile's is not among them, and this is not codex's
-          // catalog fallback. Name it, then fail the session start as a model-unavailable exit: the server respawns this one spawn on another route, with no provider cap.
+          // Report a missing model after trying catalog fallbacks. The server retries the spawn on another route without capping the provider.
           if (!id && advertised.length) {
             const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
             modelUnavailable = modelUnavailableMessage(provider, model, ids);

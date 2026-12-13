@@ -85,6 +85,29 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
   });
 }
 
+test('Antigravity prefers Hydrogen Low and falls back to advertised Neon Low', async () => {
+  for (const hasHydrogen of [true, false]) {
+    const models = ['gemini-4-neon-medium', 'gemini-4-neon-low'];
+    if (hasHydrogen) models.push('gemini-4-hydrogen-low');
+    const spawnImpl = fakeSpawn((m, child) => {
+      if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: {
+        sessionId: 'S',
+        models: { currentModelId: models[0], availableModels: models.map((modelId) => ({ modelId })) },
+      } });
+      if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
+      if (m.method === 'session/prompt') child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+    });
+    const provider = 'antigravity-cli';
+    const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+    const id = runner.create({ provider, model: 'gemini-4-hydrogen-low', cwd: '.', prompt: 'hi' });
+    await tick();
+    const expected = hasHydrogen ? 'gemini-4-hydrogen-low' : 'gemini-4-neon-low';
+    assert.equal(spawnImpl.last.written.find((m) => m.method === 'session/set_model')?.params.modelId, expected);
+    assert.equal(runner.timeline(id).find((e) => e.type === 'session')?.model, expected);
+  }
+});
+
 test('acp adapter: explicit permissionMode deny denies permission requests', async () => {
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });

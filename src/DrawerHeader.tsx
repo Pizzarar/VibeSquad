@@ -1,7 +1,7 @@
 import { COORDINATOR_PROFILES, defaultClaudeCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { providerOfRouteName } from "../server/provider-registry.mjs";
+import { CODEX_LISTED_FALLBACK, providerOfRouteName } from "../server/provider-registry.mjs";
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
@@ -360,9 +360,8 @@ export const PROVIDER_MODEL_HINTS: Record<string, string[]> = {
   "antigravity-cli": [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL],
   antigravity: [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
   gemini: [GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
-  // codex-model-list-refresh: typed fallback = the census-listed gpt-6.x ids (server/codex-models.mjs CODEX_LISTED_FALLBACK); the live list is the account catalog.
-  codex: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"],
-  openai: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
+  codex: [...CODEX_LISTED_FALLBACK],
+  openai: [...CODEX_LISTED_FALLBACK],
   opencode: ["deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"],
   codewhale: ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.4"],
 };
