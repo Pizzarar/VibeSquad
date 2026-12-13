@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MAX_LINEUP, summarizeUsage, type Room, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoom";
+import { conference, MAX_LINEUP, summarizeUsage, type Room, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -318,7 +318,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
                 </article>}
               </section>
             ))}
-            <form className="conf-compose" onSubmit={e => { e.preventDefault(); void pitch(); }}>
+            <form onSubmit={e => { e.preventDefault(); void pitch(); }}>
               <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} maxLength={4000} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
               <button className="conf-primary" disabled={locked || !lineup.length || !message.trim()}>Pitch</button>
               {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}

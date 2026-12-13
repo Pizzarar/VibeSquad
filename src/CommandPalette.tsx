@@ -902,7 +902,7 @@ export function CommandPaletteHost(props: {
     const hasQuery = Boolean(q.trim());
     return [
       act("new", "New Agent"),
-      ...(props.actions.conference ? [act("conference", "Conference Room")] : []),
+      act("conference", "Conference Room"),
       act("quickOpen", "Quick Open File…"),
       act("findInFiles", "Find in Files…"),
       act("search", "Search All Transcripts…"),
@@ -921,13 +921,17 @@ export function CommandPaletteHost(props: {
       // Last so an empty query still lists agents first; typing "settings" or a setting name finds them.
       ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings" })),
     ];
-  }, [all, props.members, props.views, props.actions.conference, bindings, paletteOpen, q, storybookProbeRev]);
+  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev]);
 
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {
     if (mode !== "palette") setShowAll(false);
   }, [mode]);
-  const win = useMemo(() => paletteWindow(filterPalette(items, q), q, showAll), [items, q, showAll]);
+  const canOpenConference = Boolean(props.actions.conference);
+  const win = useMemo(() => {
+    const available = canOpenConference ? items : items.filter(item => item.id !== "action:conference");
+    return paletteWindow(filterPalette(available, q), q, showAll);
+  }, [items, q, showAll, canOpenConference]);
   const shown = win.rows;
   const expand = () => {
     setShowAll(true);

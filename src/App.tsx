@@ -1698,15 +1698,20 @@ export function App() {
   const openConference = useCallback(() => {
     if (parseUrlState(location.search).view === "conference") return;
     if (getStorybookTarget()) closeStorybook("replace");
-    const search = serializeUrlState({ team: activeTeamId, agent: null, view: "conference" }, location.search);
-    history.pushState({ conferenceFromHub: true }, "", `${location.pathname}${search}${location.hash}`);
     setConferenceTarget({ squad: activeTeamId });
   }, [activeTeamId]);
-  const selectConferenceSquad = (squad: string) => {
+  const selectConferenceSquad = (squad: string) => setConferenceTarget({ squad });
+  // Conference owns its URL while open. Entering from the hub pushes; switching squads replaces.
+  useEffect(() => {
+    if (!conferenceTarget) return;
+    const { squad } = conferenceTarget;
+    const url = parseUrlState(location.search);
+    if (url.view === "conference" && url.team === squad) return;
     const search = serializeUrlState({ team: squad, agent: null, view: "conference" }, location.search);
-    history.replaceState(history.state, "", `${location.pathname}${search}${location.hash}`);
-    setConferenceTarget({ squad });
-  };
+    const next = `${location.pathname}${search}${location.hash}`;
+    if (url.view === "conference") history.replaceState(history.state, "", next);
+    else history.pushState({ conferenceFromHub: true }, "", next);
+  }, [conferenceTarget]);
   const closeConference = () => {
     if (history.state?.conferenceFromHub) {
       history.back();
@@ -1930,7 +1935,8 @@ export function App() {
     // on). Nothing App derives can name a new screen then: BoringApp unmounting clears its published agent / screen keys, which is not a
     // navigation. Any real navigation closes Storybook first (sbNav above, or the palette/sidebar handler), so the live target is null here.
     // Esc / Close (history.back()) likewise: until its pop lands the URL is still the Storybook entry (storybookBackInFlight).
-    if (conferenceTarget || getStorybookTarget() || storybookBackInFlight()) return;
+    if (getStorybookTarget() || storybookBackInFlight()) return;
+    if (parseUrlState(location.search).view === "conference") return;
     // U2 (idea-983): a pop BoringApp has not landed yet. Its render still shows the screen before the pop, so writing now would put that
     // screen's URL into the popped entry; and if a second Back lands before the heal, the heal goes into the wrong entry. Write once it
     // has landed (boringLanded below re-runs this). Two pops before one render coalesce: BoringApp lands the latest URL, then this writes.
@@ -1950,10 +1956,11 @@ export function App() {
     const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, ...(decisionView ? { view: decisionView } : {}), squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeStorybookReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
-  }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded, conferenceTarget]);
+  }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
-    if (conferenceTarget || vibe !== "boring" || getStorybookTarget() || storybookBackInFlight()) return;
+    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight()) return;
+    if (parseUrlState(location.search).view === "conference") return;
     const landed = getBoringLandedGen();
     if (landed !== undefined && landed < popGen.current) return;
     const hold2 = deskLandingGate({ pending: deskLandingPending.current, decisionView: boringDecisionView, popActive: popActive.current, boring: true });
@@ -1963,7 +1970,7 @@ export function App() {
     const next = serializeUrlState({ team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys, ...(boringDecisionView ? { view: "decisions" } : {}) }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeStorybookReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
-  }, [vibe, boringDecisionView, conferenceTarget]);
+  }, [vibe, boringDecisionView]);
   useEffect(() => { views.forEach((v) => probeStorybook(v.team.id)); }, [views.map((v) => v.team.id).join("\n")]); // menu hides "Open Storybook" correctly on first open (R19 m6)
   // Esc on the squad page goes up to Squads Home (chat's own Esc handler runs first and marks the event handled).
   useEffect(() => {
