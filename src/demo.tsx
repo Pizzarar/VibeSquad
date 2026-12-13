@@ -47,6 +47,8 @@ function agent(s: Spec): PaseoAgent {
     labels: s.labels ?? {},
     updatedAt: new Date(Date.now() - (s.ago ?? 3) * 60_000).toISOString(),
     lastUsage: s.used ? { contextWindowUsedTokens: s.used, contextWindowMaxTokens: 1_000_000 } : undefined,
+    // Sample session options let the demo exercise both composer controls.
+    thinkingOptions: ["low", "medium", "high"].map(id => ({ id, label: id })),
     pendingPermissions: [],
     requiresAttention: false,
     // R5-3: every fixture carries the server field (null = no tool in flight), like the runner; `extra` overrides it.

@@ -38,8 +38,8 @@ async function loadCapabilityFixture(metadata) {
     ...metadata,
   };
   const registry = dataModule(registrySource.replace(
-    "export const PROVIDERS = deepFreeze({",
-    `export const PROVIDERS = deepFreeze({ acme: ${JSON.stringify(acme)},`,
+    "const providerEntries = {",
+    `$& acme: ${JSON.stringify(acme)},`,
   ));
   const loadSource = (path) => {
     const url = new URL(path, import.meta.url);

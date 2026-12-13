@@ -60,6 +60,7 @@ export type PaseoAgent = {
   model: string | null;
   features?: AgentFeature[];
   thinkingOptionId?: string | null;
+  thinkingOptions?: AgentSelectOption[];
   effectiveThinkingOptionId?: string | null;
   createdAt: string;
   updatedAt: string;
