@@ -106,6 +106,25 @@ test("ok: exactly one fenced, labelled chair message; guest text acts on nothing
   assert.equal(existsSync(path.join(ROOT, "inbox.json")), false);
 });
 
+test("the chair receives only the guest answer from the event stream", async () => {
+  const guest = council.guestSeats(capOpts).find(s => s.provider === "codex");
+  behave = child => {
+    for (const event of [
+      { type: "item.completed", item: { type: "reasoning", text: "internal" } },
+      { type: "item.completed", item: { type: "agent_message", text: INJECT } },
+      { type: "turn.completed", usage: { input_tokens: 12, output_tokens: 8 } },
+    ]) child.stdout.emit("data", JSON.stringify(event) + "\n");
+    child.emit("exit", 0);
+  };
+  const r = await call("POST", "/__vibesquad/council/ask", { agentId: "rn-riffbot", guest, packet: "Review" });
+  assert.equal(r.body.ask.text, INJECT);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].text.includes(INJECT));
+  assert.doesNotMatch(sent[0].text, /internal|item.completed|turn.completed/);
+  assert.equal(spawns.length, 1);
+  assert.deepEqual(sideEffectFiles(), []);
+});
+
 test("timeout: exactly one chair message saying no answer, no extra guest round", async () => {
   mount({ timeoutMs: 40 });
   behave = () => {};

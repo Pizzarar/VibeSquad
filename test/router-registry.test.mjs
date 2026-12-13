@@ -19,7 +19,9 @@ const fixture = registerHooks({
         acme: {
           family: "forge", label: "Acme", adapter: "acp", cli: "acme", turnCap: 7,
           modes: [["safe", "Safe", ""]],
-          oneShotToolsOff: true, preambleTokens: 12_000, leanTools: true,
+          oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "fixture/acme" },
+          oneShotGuest: { kind: "cli", args: ["--no-tools", "{model}"] },
+          preambleTokens: 12_000, leanTools: true,
           needsToolOutputBudget: false, quotaAlertWindows: ["weekly"],
           process: { aliases: ["acme-run"], requiredArgs: /--agent/ },
           usageTable: {
@@ -76,13 +78,12 @@ test("a new active registry family spawns, reviews, spills in both directions an
 });
 
 test("one-shot tools, lead context and quota alerts use Acme's registry capabilities", async () => {
-  const { B0_PASSED_PROVIDERS, guestSeats } = await import("../server/council-ask.mjs");
+  const { guestSeats } = await import("../server/council-ask.mjs");
   const { createDecisionAssistant } = await import("../server/decision-assistant.mjs");
   const { isNonClaudeProvider, providerPreambleTokens } = await import("../server/lead-handoff.mjs");
   const { leanApplies } = await import("../server/lean-tools.mjs");
   const { windowWatched } = await import("../server/quota-alert.mjs");
   const opts = { profilesPath, disabledProviders: ["claude"], ignoreDiskCaps: true };
-  assert.ok(B0_PASSED_PROVIDERS.includes("acme"));
   assert.equal(guestSeats(opts).find(seat => seat.provider === "acme").available, true);
 
   const calls = [];
@@ -329,7 +330,7 @@ test("P2 routing code uses registry provider names", () => {
     "server/role-route": ["Implement - Gemini (trial)", "Lead - Gemini"],
   };
   for (const file of ["server/role-route", "server/spawn-route", "server/stakes-ladder", "server/route-override",
-    "server/spawn-reason", "server/limits-read", "runner/measure", "runner/runner"]) {
+    "server/spawn-reason", "server/limits-read", "server/council-ask", "runner/measure", "runner/runner"]) {
     let code = readFileSync(new URL("../" + file + ".mjs", import.meta.url), "utf8");
     if (file === "runner/runner") {
       // P2 covers queue defaults and family accounting. Adapter setup and usage polling are separate.

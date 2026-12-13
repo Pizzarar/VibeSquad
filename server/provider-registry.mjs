@@ -72,6 +72,17 @@ const GO_CONTRIBUTOR = { training: true, zdr: false };
 const DRIFT_SEED = "drift-seed 12-12"; // live `agy models` / `opencode models` ids with no row, seeded as watch rows (pool/priceRef unknown, left unset)
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
+/** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary. */
+export function hasValidToolsOffProof(entry) {
+  const proof = entry?.oneShotToolsOff;
+  return !!proof && typeof proof === "object" && !Array.isArray(proof)
+    && ["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim().length > 0);
+}
+
+export const GUEST_PARSERS = Object.freeze({
+  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat",
+});
+
 /**
  * B6: local model routes: an OpenAI-compatible server the opencode runner reaches through its own provider config
  * (opencode.json `provider.<id>`: npm package, options.baseURL, models). A model id "<id>/<model>" ("ollama/qwen3-coder:30b")
@@ -85,6 +96,8 @@ export const LOCAL_MODEL_ROUTES = deepFreeze({
     npm: "@ai-sdk/openai-compatible",
     baseUrlEnv: "VS_OLLAMA_BASE_URL",
     defaultBaseUrl: "http://127.0.0.1:11434/v1",
+    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "conf-u0-probe/transcript-ollama-live.txt" },
+    oneShotGuest: { kind: "http", path: "/api/chat", parserKind: GUEST_PARSERS.chat },
   },
 });
 const LOCAL_ROUTE_RE = new RegExp(`^(?:${Object.keys(LOCAL_MODEL_ROUTES).join("|")})/`);
@@ -210,8 +223,8 @@ export const MODEL_FAMILIES = deepFreeze({
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
- * id is attached from the registry key. oneShotToolsOff means the CLI passed the B0 tools-off probe
- * with the shared one-shot flags. oneShotAuth describes its environment or login-file check.
+ * id is attached from the registry key. oneShotToolsOff records proof for the exact oneShotGuest
+ * transport. oneShotAuth describes the decision assistant's environment or login-file check.
  * preambleTokens is measured session overhead. leanTools enables the lean deny list.
  * needsToolOutputBudget opts providers out of successor prompt guidance when false.
  * quotaAlertWindows lists watched windows ("*" matches all).
@@ -227,7 +240,12 @@ const providerEntries = {
   claude: {
     badge: { match: /claude|anthropic/i, spec: { key: "claude", name: "Claude Code", color: "#ff6e59", dim: "#7a2620", symbol: "✶" } },
     turnCap: 12,
-    oneShotToolsOff: true,
+    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "docs/PLAN_CONFERENCE_ASK2_1213.md#b0" },
+    oneShotGuest: {
+      kind: "cli", parserKind: GUEST_PARSERS.result,
+      args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"],
+      authCopyFiles: [[".claude", ".credentials.json"]], envKeys: ["ANTHROPIC_API_KEY"],
+    },
     oneShotAuth: { envKey: "ANTHROPIC_API_KEY", loginFiles: [".claude/.credentials.json", ".claude.json"] },
     leanTools: true,
     needsToolOutputBudget: false,
@@ -282,6 +300,14 @@ const providerEntries = {
   },
   codex: {
     badge: { match: /codex|openai/i, spec: { key: "codex", name: "Codex", color: "#e2e8f0", dim: "#475569", symbol: "●" } },
+    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "conf-u0-probe/transcript-codex-final.txt" },
+    oneShotGuest: {
+      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
+      args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
+        "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-"],
+      authCopyFiles: [[".codex", "auth.json"]],
+    },
     quotaMatchers: ["chatgpt-plan-limit"],
     commandHook: "config",
     catalog: { probe: "acp-package", models: "account-cache" },
@@ -321,6 +347,7 @@ const providerEntries = {
   },
   [ANTIGRAVITY_PROVIDER_ID]: {
     badge: { match: /antigravity|gemini|agy/i, spec: { key: "gemini", name: "Gemini", color: "#00f0ff", dim: "#005f73", symbol: "◆" } },
+    oneShotGuestReason: "unavailable: agy has search_web tool enabled in --sandbox",
     quotaMatchers: ["third-party", "gemini-quota"],
     implementExperiment: {
       arms: {
@@ -401,6 +428,7 @@ const providerEntries = {
     ],
   },
   opencode: {
+    oneShotGuestReason: "unavailable: no isolated auth file (stores keys in opencode.db)",
     badge: { match: /opencode/i, spec: { key: "opencode", name: "OpenCode", color: "#b86bff", dim: "#4c1d95", symbol: "▲" } },
     commandHook: "shell",
     modelDrift: { lines: ["models"] },
@@ -998,10 +1026,10 @@ export function providerFeatureDefaults(provider) {
 }
 
 /** B6: the local route a model id runs on ("ollama/qwen3-coder:30b" -> { id: "ollama", ... }); null when none. */
-export function localRouteOf(model) {
+export function localRouteOf(model, routes = LOCAL_MODEL_ROUTES) {
   const m = String(model ?? "").trim().toLowerCase();
-  const id = LOCAL_ROUTE_RE.test(m) ? m.slice(0, m.indexOf("/")) : "";
-  return id ? { id, ...LOCAL_MODEL_ROUTES[id] } : null;
+  const id = m.includes("/") ? m.slice(0, m.indexOf("/")) : "";
+  return id && Object.hasOwn(routes, id) ? { id, ...routes[id] } : null;
 }
 
 /**
