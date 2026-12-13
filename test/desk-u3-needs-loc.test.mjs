@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import { REPO_ROOT, ensureDist, withStepTimeout, closeBrowser, closeServer, LOCK_WAIT_MS, VITE_BUILD_MS, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 
 let pw, exe, server, baseUrl, browser, unavailable;
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
@@ -26,7 +26,7 @@ before(async () => {
   exe = findBrowser();
   const why = browserSkipReason({ pw, exe });
   if (why) { unavailable = why; return; }
-  await ensureDist();
+  await withStepTimeout("ensureDist", () => ensureDist(), LOCK_WAIT_MS + VITE_BUILD_MS + 5_000);
   const dist = path.join(REPO_ROOT, "dist");
   server = createServer((req, res) => {
     const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
@@ -37,12 +37,16 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+  const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
+  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
+  let abandoned = false;
+  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
+  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
   if (WRITE_SHOTS) mkdirSync(SHOTS, { recursive: true });
 });
 after(async () => {
-  await browser?.close();
-  await new Promise((r) => (server ? server.close(r) : r()));
+  await closeBrowser(browser);
+  await closeServer(server);
 });
 
 const measuredSidebarWidths = new Map();
