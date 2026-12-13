@@ -163,7 +163,7 @@ test("laneOpenWork: a new parked card counts; explicitly parked (parkedAt) and a
 });
 
 for (const [name, cards, expectKick, expectText] of [
-  ["a new parked card nudges", [{ id: "n1", title: "new", teamId: "vs", laneId: "bug", status: "parked" }], true, /n1 new/],
+  ["a new parked card nudges", [{ id: "n1", title: "new", teamId: "vs", laneId: "bug", status: "parked" }], true, /n1 new.*untriaged.*vs inbox triage --park n1/],
   ["an explicitly parked card (parkedAt) does not", [{ id: "p1", title: "parked", teamId: "vs", laneId: "bug", status: "parked", parkedAt: "2026-11-21T08:00:00.000Z" }], false, null],
   ["an archived card does not", [{ id: "a1", title: "archived", teamId: "vs", laneId: "bug", status: "archived" }], false, null],
   ["an accepted card nudges", [{ id: "c1", title: "accepted", teamId: "vs", laneId: "bug", status: "accepted" }], true, /c1 accepted/],
@@ -189,12 +189,41 @@ for (const [name, cards, expectKick, expectText] of [
       assert.equal(r.length, 1, JSON.stringify(r));
       assert.equal(sent.length, 1);
       assert.match(sent[0].text, expectText);
+      if (cards[0].status === "accepted") assert.doesNotMatch(sent[0].text, /--park/);
     } else {
       assert.deepEqual(r, []);
       assert.equal(sent.length, 0);
     }
   });
 }
+
+test("idle-kick rechecks a hold set while an untriaged card is cached", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const inbox = path.join(home, "inbox.json");
+  const card = { id: "idea-1", title: "New", teamId: "vs", laneId: "bug", status: "parked" };
+  fs.writeFileSync(inbox, JSON.stringify([card]));
+  let t = 1_000_000;
+  let freshStatus = "running";
+  const sent = [];
+  const kick = createIdleLaneKick({
+    rootDir: home,
+    baseHome: home,
+    teams: () => TEAMS,
+    listAgents: async () => [ag("L", "lead", "bug")],
+    freshAgent: async () => ({ status: freshStatus }),
+    send: async (id, text) => sent.push({ id, text }),
+    log: () => {},
+    now: () => t,
+  });
+  await kick.tick();
+  t += 11 * MIN;
+  assert.deepEqual(await kick.tick(), []); // Work is cached, but the fresh agent is busy.
+  fs.writeFileSync(inbox, JSON.stringify([{ ...card, parkedAt: new Date(t).toISOString() }]));
+  freshStatus = "idle";
+  t += MIN;
+  assert.deepEqual(await kick.tick(), []);
+  assert.deepEqual(sent, []);
+});
 
 test("laneOpenWork (idea-2236): held/parkedAt skipped; a bounced/delivered never-triaged card still counts; accepted counts", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertInboxTriageCaller, readInboxCards, triageInboxCards } from "../server/inbox.mjs";
+import { assertInboxTriageCaller, readInboxCards, triageInboxCardsAsync } from "../server/inbox.mjs";
 
 const CLI = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
 
@@ -106,17 +106,44 @@ test("--delete is owner-only: the owner can delete (a verified lead is told to u
   assert.equal(statuses().a, undefined);
 });
 
-test("idea-481: triage --park stamps parkedAt (explicit park); --accept clears it; a new card stays unmarked", (t) => {
-  const { home } = setup(t);
+test("triage --park persists the hold through a bounce and edit; --accept clears it", async (t) => {
+  const { home, run } = setup(t);
   const byId = () => readInboxCards(home).find((c) => c.id === "a");
-  // A new card (seeded status "parked") has no parkedAt marker.
   assert.equal(byId().parkedAt, undefined);
-  // An explicit park (triage --park -> update status "parked") stamps the marker, keeping status "parked".
-  const parked = triageInboxCards({ action: "update", cardId: "a", patch: { status: "parked" }, baseHome: home });
-  assert.equal(parked.card.status, "parked");
-  assert.ok(parked.card.parkedAt, "explicitly parked card should carry a parkedAt marker");
-  // Re-triaging away from parked (accepted) clears the marker.
-  const accepted = triageInboxCards({ action: "update", cardId: "a", patch: { status: "accepted" }, baseHome: home });
-  assert.equal(accepted.card.status, "accepted");
-  assert.equal(accepted.card.parkedAt, undefined);
+
+  const parked = run(["--park", "a"]);
+  assert.equal(parked.status, 0, parked.stderr);
+  const { parkedAt } = byId();
+  assert.ok(Number.isFinite(Date.parse(parkedAt)));
+  assert.equal(byId().status, "parked");
+
+  const cli = (...args) => spawnSync(process.execPath, [CLI, "inbox", "list", ...args], {
+    encoding: "utf8",
+    env: { ...process.env, VIBESQUAD_HOME: home },
+  });
+  const human = cli();
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /\[b\].*\[untriaged\][\s\S]*-- held .*\n\[a\].*\[held\]/);
+  const json = cli("--json");
+  assert.equal(json.status, 0, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).map(({ id, status, held }) => [id, status, held]), [
+    ["a", "parked", true], ["b", "parked", false], ["c", "parked", false],
+  ]);
+
+  const bounced = run(["--bounce", "a", "--lane", "_unassigned"]);
+  assert.equal(bounced.status, 0, bounced.stderr);
+  assert.equal(byId().laneId, "_unassigned");
+  assert.equal(byId().parkedAt, parkedAt);
+
+  await triageInboxCardsAsync({
+    action: "update", cardId: "a", patch: { title: "Edited", status: null }, baseHome: home,
+  });
+  assert.equal(byId().title, "Edited");
+  assert.equal(byId().status, "parked");
+  assert.equal(byId().parkedAt, parkedAt);
+
+  const accepted = run(["--accept", "a"]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(byId().status, "accepted");
+  assert.equal(byId().parkedAt, undefined);
 });

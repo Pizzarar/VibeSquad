@@ -27,6 +27,7 @@ import {
   addInboxCards,
   INBOX_STATUSES,
   listInboxCards,
+  parkedByTriage,
   triageInboxCards,
 } from "../server/inbox.mjs";
 import { validatePlanPath } from "../server/plan-log.mjs";
@@ -597,9 +598,13 @@ Usage:
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
   vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>]  (--lane bug = your Squad's Bug Runner lane)
-  vs inbox list [--lane <lane>|bug]
+    Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
+  vs inbox list [--lane <lane>|bug] [--status <status>] [--json]
+    JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
-  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>  (--park = hold: marks the card held, listed apart, never idle-kicked; --accept/--set-status re-queues) (leads/Buddies of the card's Squad + owner)
+  vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
+    --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
+    Triage is available to the card's Squad leads/Buddies and the owner.
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
   vs pin hide|unhide|remove <lane> [--team <squad>] [--force] [--json]   owner or the same-Squad Overlord only (idea-632): hide sets hidden (unhide reverses), remove sets state removed (vs pin new "<name>" reopens it); refuses the hub lane, and a lane with live agents unless --force (agents are never archived)
@@ -1050,8 +1055,8 @@ async function commandHandoff(flags) {
 
 function formatInboxCardLine(card) {
   const related = card.relatedCardId ? ` (goes with ${card.relatedCardId})` : "";
-  const held = card.parkedAt && card.status === "parked" ? " [held]" : "";
-  return `[${card.id}] ${card.laneId} · ${card.scope} — ${card.title}${related}${held}`;
+  const status = card.status === "parked" ? (parkedByTriage(card) ? " [held]" : " [untriaged]") : "";
+  return `[${card.id}] ${card.laneId} · ${card.scope} — ${card.title}${related}${status}`;
 }
 
 /** `--lane bug` means the calling agent's own Squad bug lane (each Squad has its own); any other value is a lane id as typed. Returns { laneId, teamId }: a lane that resolves to a known Squad carries that Squad's id (never a conflicting --team). */
@@ -1085,7 +1090,7 @@ async function commandInbox(flags) {
       splitDump: Boolean(flags.splitDump),
       baseHome,
     });
-    process.stdout.write(`${res.summary}\n`);
+    process.stdout.write(`added ${res.added.length} untriaged ideas → Inbox\n`);
     for (const c of res.added) {
       process.stdout.write(`${formatInboxCardLine(c)}\n`);
     }
@@ -1103,7 +1108,7 @@ async function commandInbox(flags) {
       baseHome,
     });
     if (flags.json) {
-      process.stdout.write(JSON.stringify(cards, null, 2) + "\n");
+      process.stdout.write(JSON.stringify(cards.map((card) => ({ ...card, held: parkedByTriage(card) })), null, 2) + "\n");
       return 0;
     }
     if (!cards.length) {
@@ -1111,8 +1116,8 @@ async function commandInbox(flags) {
       return 0;
     }
     // Held cards (triage --park stamps parkedAt) are listed after the queued ones, under their own header.
-    const queued = cards.filter((c) => !(c.parkedAt && c.status === "parked"));
-    const held = cards.filter((c) => c.parkedAt && c.status === "parked");
+    const queued = cards.filter((c) => !parkedByTriage(c));
+    const held = cards.filter(parkedByTriage);
     for (const c of queued) process.stdout.write(`${formatInboxCardLine(c)}\n`);
     if (held.length) {
       process.stdout.write(`-- held (${held.length}): parked on purpose, never kicked --\n`);
