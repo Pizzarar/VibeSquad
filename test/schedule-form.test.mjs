@@ -4,7 +4,7 @@ import {
   EMPTY_FORM, cadenceLabel, formFromSchedule, intervalToMs, isHeartbeat, toLocalInput, toCreateRequest, toUpdateRequest, validateCron, validateForm,
 } from "../src/scheduleForm.ts";
 
-const f = (o = {}) => ({ ...EMPTY_FORM, prompt: "hi", cwd: "/tmp/x", ...o });
+const f = (o = {}) => ({ ...EMPTY_FORM, prompt: "hi", cwd: "/tmp/x", provider: "acme", ...o });
 
 test("cron validation", () => {
   assert.equal(validateCron("0 9 * * 1-5"), null);
@@ -25,6 +25,7 @@ test("interval parsing", () => {
 
 test("form validation", () => {
   assert.deepEqual(validateForm(f()), []);
+  assert.deepEqual(validateForm(f({ provider: EMPTY_FORM.provider })), ["Provider is required for a new agent"]);
   assert.ok(validateForm(f({ prompt: " " })).some((e) => /Prompt/.test(e)));
   assert.ok(validateForm(f({ cwd: "" })).some((e) => /Working directory/.test(e)));
   assert.ok(validateForm(f({ targetKind: "self" })).some((e) => /Pick an agent/.test(e)));
@@ -41,7 +42,7 @@ test("create request mapping", () => {
     prompt: "hi",
     name: "zz",
     cadence: { type: "cron", expression: "0 9 * * *", timezone: "UTC" },
-    target: { type: "new-agent", config: { provider: "claude", cwd: "/tmp/x", model: "m" } },
+    target: { type: "new-agent", config: { provider: "acme", cwd: "/tmp/x", model: "m" } },
     maxRuns: 3,
     runOnCreate: true,
   });
@@ -66,6 +67,8 @@ test("prefill + labels", () => {
   assert.equal(form.intervalValue, "2");
   assert.equal(form.intervalUnit, "h");
   assert.equal(form.agentId, "a1");
+  assert.equal(form.provider, "");
+  assert.equal(formFromSchedule({ target: { type: "new-agent", config: { provider: "acme" } } }).provider, "acme");
   assert.equal(isHeartbeat(s), true);
   assert.equal(cadenceLabel(s.cadence), "every 2h");
   assert.equal(cadenceLabel({ type: "cron", expression: "0 2 * * *" }), "0 2 * * *");

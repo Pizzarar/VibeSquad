@@ -4,7 +4,10 @@ import { spawnTeamAgent } from "./paseo";
 import { VsFilesError, vsDeleteEntry, vsReadFile, vsWriteFile } from "./vsFiles";
 import { DEMO } from "./demoFlag";
 import { openAgent } from "./panes";
-import { findProfile } from "./profiles";
+import { getProfilesState, type ProfilesState } from "./profiles";
+import { effectiveWalkOrder, roleLandingPick } from "./roleSpawn";
+// @ts-expect-error The shared JS module has no declarations.
+import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { usePref } from "./prefs";
 import { fenceFor } from "./attachments";
 import { undoHunk, undoDelta, hunkKey, ideUrl, firstChangedLine, clientOnDaemonHost, diffAsText } from "./hunkUndo";
@@ -228,7 +231,26 @@ function FileDiffView({ file, actions }: { file: DiffFile; actions?: HunkActions
 const keptHunks = new Map<string, Set<string>>();
 const keptFor = (cwd: string, path: string) => JSON.stringify([cwd, path]);
 const MAX_UNDO_BYTES = 900 * 1024; // the fs/write route rejects bodies over FS_WRITE_MAX (900 KiB)
-const REVIEW_PROFILE = "Review - Sonnet";
+const REVIEW_ROLE = "review";
+
+function reviewDiffRoute(state: ProfilesState) {
+  const role = state.roles?.[REVIEW_ROLE] ?? {
+    name: "Review",
+    tier: "mid",
+    providers: ROLE_PROVIDER_CHAINS[REVIEW_ROLE],
+  };
+  const ladder = state.ladder ?? DEFAULT_TIER_LADDER;
+  const disabled = [...(state.disabled ?? []), ...state.providers.filter(p => p.disabled).map(p => p.id)];
+  if (!effectiveWalkOrder(role, ladder, "normal", REVIEW_ROLE).some(provider => !disabled.includes(provider))) {
+    throw new Error("No Review provider is available");
+  }
+  const route = roleLandingPick(REVIEW_ROLE, role, ladder, "normal", null, { ...state, disabled });
+  return {
+    name: role.name,
+    provider: ROUTE_POOLS[route.provider]?.runner ?? route.provider,
+    ...(DEMO && route.model ? { model: route.model } : {}),
+  };
+}
 // Diff chars copied into the review prompt; the reviewer runs `git diff` itself for the rest.
 const REVIEW_DIFF_CAP = 40_000;
 
@@ -655,7 +677,6 @@ export function ChangesPanel({ agent }: { agent: PaseoAgent }) {
     const { text, truncated } = diffAsText(files, REVIEW_DIFF_CAP);
     const diffBody = text.trimEnd();
     const fence = fenceFor(diffBody);
-    const p = findProfile(REVIEW_PROFILE);
     const prompt = [
       `Code review (/code-review style) of the uncommitted changes in ${cwd}${currentBranch ? ` on branch ${currentBranch}` : ""}.`,
       "",
@@ -673,20 +694,16 @@ export function ChangesPanel({ agent }: { agent: PaseoAgent }) {
 
     setReviewBusy(true);
     try {
-      // The profile's exact provider/model/mode; the fallback mirrors the built-in Review - Sonnet.
+      const { name, ...route } = reviewDiffRoute(getProfilesState());
       const r = await spawnTeamAgent({
-        provider: p?.provider ?? "claude",
-        model: p?.model ?? "claude-sonnet-5-5",
-        modeId: p?.modeId ?? "auto",
-        thinkingOptionId: p?.thinkingOptionId,
-        featureValues: p?.featureValues,
-        notes: p?.notes,
-        title: `${REVIEW_PROFILE} · ${currentBranch || "diff"}`.slice(0, 60),
+        ...route,
+        title: `${name} · ${currentBranch || "diff"}`.slice(0, 60),
         labels: {
           ...(labels.team ? { team: labels.team } : {}),
           ...(labels.lane ? { lane: labels.lane } : {}),
           role: "worker",
-          profile: REVIEW_PROFILE,
+          profile: REVIEW_ROLE,
+          stakes: "normal",
           job: "diff-review",
           "vs.parent": agent.id,
         },
@@ -1044,7 +1061,7 @@ export function ChangesPanel({ agent }: { agent: PaseoAgent }) {
           data-testid="changes-review-diff-btn"
           onClick={handleReviewDiff}
           disabled={files.length === 0 || reviewBusy}
-          title={`Spawns a ${REVIEW_PROFILE} agent on this diff; it reports in its own tab`}
+          title="Spawns a Review agent on this diff. It reports in its own tab."
         >
           {reviewBusy ? "Spawning review…" : "🔍 Review this diff"}
         </button>

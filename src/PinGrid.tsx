@@ -640,7 +640,7 @@ const PinTile = memo(function PinTile({ pin, onPin, onOpenAgent }: { pin: Pin; o
         {bs ? (
           <Avatar id={bs.agent.id} provider={bs.agent.provider} agentType="brainstorm" size={40} />
         ) : (
-          <Avatar id={`bs-empty-${pin.squad.id}-${pin.lane.id}`} provider="claude" agentType="brainstorm" size={40} />
+          <Avatar id={`bs-empty-${pin.squad.id}-${pin.lane.id}`} provider="" agentType="brainstorm" size={40} />
         )}
         <div className="pin-tile-title">
           <span className="pin-tile-sub muted small">
@@ -873,7 +873,7 @@ function SquadTile({ v, compact, onSelectSquad, onOpenPin, onOpenAgent }: { v: T
           >
             <Avatar
               id={pin.brainstorm ? pin.brainstorm.agent.id : `bs-empty-${v.team.id}-${pin.lane.id}`}
-              provider={pin.brainstorm?.agent.provider ?? "claude"}
+              provider={pin.brainstorm?.agent.provider ?? ""}
               agentType="brainstorm"
               size={38}
             />

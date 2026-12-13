@@ -213,6 +213,7 @@ test("5. spawnEnvFor injects CLAUDE_CODE_ENTRYPOINT=Paseo for Claude provider wh
     spawnEnvFor({ role: "lead", profile: "Lead - Gemini" }, "antigravity-cli/gemini-4-neon"),
     { VS_ROLE: "lead", VS_PROFILE: "Lead - Gemini" },
   );
+  assert.deepEqual(spawnEnvFor({ role: "worker" }, "acme/acme-chat"), { VS_ROLE: "worker" });
 });
 
 test("6. drawer switches and Lead handoffs use the active provider choices", () => {

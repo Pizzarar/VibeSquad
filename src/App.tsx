@@ -210,9 +210,9 @@ export async function startLaneBrainstorm(opts: {
     ({
       id: newAgentId,
       title,
-      provider: "claude",
-      model: "claude-opus-5-5",
-      cwd: cwd || `/projects/${teamId}`,
+      provider: body.spawnConfig?.provider ?? "",
+      model: body.spawnConfig?.model ?? null,
+      cwd: body.spawnConfig?.cwd ?? (cwd || `/projects/${teamId}`),
       status: "idle",
       updatedAt: new Date().toISOString(),
       lastUsage: { contextWindowUsedTokens: 0, inputTokens: 0 },
@@ -732,7 +732,7 @@ function EmptyBrainstormCard({
   };
   return (
     <div className="card card-brainstorm-empty card-primary-talk" data-testid={`brainstorm-empty-card-${laneId}`}>
-      <Avatar id={`bs-empty-${teamId}-${laneId}`} provider="claude" agentType="brainstorm" size={56} />
+      <Avatar id={`bs-empty-${teamId}-${laneId}`} provider="" agentType="brainstorm" size={56} />
       <div className="card-body">
         <div className="card-top-row">
           <span className="card-label">{isHubLaneId(laneId) ? "RIFFBOT" : "BRAINSTORM"}</span>

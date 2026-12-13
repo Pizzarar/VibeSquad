@@ -1,3 +1,6 @@
+// @ts-expect-error The shared JS module has no declarations.
+import { PROVIDERS, providerOfRouteName } from "../server/provider-registry.mjs";
+
 /** The plugin's before("agent.create") sees only { config, env }, never labels: carry role and profile in env. */
 export function spawnEnvFor(
   labels: Record<string, string> | undefined,
@@ -14,7 +17,8 @@ export function spawnEnvFor(
   const override = (labels?.["vs.route-override"] ?? "").trim();
   if (override) env.VS_ROUTE_OVERRIDE = override;
   const rawProvider = (provider ?? labels?.provider ?? "").trim().toLowerCase();
-  if (rawProvider.startsWith("claude")) {
+  const providerId = providerOfRouteName(rawProvider.split("/")[0]);
+  if (PROVIDERS[providerId]?.commandHook === "drain") {
     env.CLAUDE_CODE_ENTRYPOINT = "Paseo";
   }
   return Object.keys(env).length ? env : undefined;
