@@ -8,9 +8,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { poolIds } from "../server/headroom-spill.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
+import { OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { writerFamiliesOfRun } from "../server/review-writer.mjs";
 import { SPAWN_REASON, SPAWN_REASONS, routeWhy, shownSpawnReason, spawnShownLine } from "../server/spawn-reason.mjs";
 import { digestLogRecord } from "../server/vibesquad-api.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
@@ -265,6 +268,53 @@ test(
     }
   }),
 );
+
+test("spawn hooks stamp canonical model and workflow labels for registered aliases", withEnv(async () => {
+  const before = new Map();
+  const on = new Map();
+  const stamped = new Map();
+  let now = 0;
+  const stop = createPlugin({
+    dispatchSlots: createDispatchSlots({ clock: () => now, ttlMs: 1 }),
+    startWatcher: false,
+    setLabels: async (id, labels) => stamped.set(id, labels),
+    archiveAgent: async () => {},
+    applyAgentSettings: async () => {},
+    refuseAgent: async () => {},
+  })({
+    before: (name, fn) => (before.set(name, fn), () => before.delete(name)),
+    on: (name, fn) => (on.set(name, fn), () => on.delete(name)),
+  });
+  try {
+    for (const [provider, model, canonical, wf] of [
+      [OPENCODE_GO_POOL, "opencode-go/minimax", "opencode-go/minimax-m3", "minimax"],
+      [OPENCODE_GO_POOL, "opencode-go/kimi", "opencode-go/kimi-k3.1-pro", "kimi"],
+      [OPENCODE_GO_POOL, "opencode-go/private-model", "opencode-go/private-model", OPENCODE_GO_POOL],
+      ["custom-runner", "local/private-model", "local/private-model", "custom-runner"],
+    ]) {
+      now++;
+      const config = { cwd: CWD, provider, model };
+      const request = { config, labels: {} };
+      const out = (await before.get("agent.create")({ request })) ?? request;
+      assert.equal(out.config.model, canonical, model);
+
+      // Simulate a label-less spawn whose refresh has only the original model spelling.
+      const agent = { ...config, id: `rn-route-${wf}`, labels: {} };
+      const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent }) }) }, whosHereOnWrite: true };
+      await on.get("agent.created")({ agent }, { paseo });
+
+      for (const labels of [out.labels, stamped.get(agent.id)]) {
+        assert.deepEqual([labels.model, labels["vs.model"], labels.wf], [canonical, canonical, wf], model);
+        if (wf === "minimax") {
+          const writer = { provider: ROUTE_POOLS[OPENCODE_GO_POOL].runner, labels };
+          assert.deepEqual(writerFamiliesOfRun(writer), { families: ["minimax"], unresolved: false });
+        }
+      }
+    }
+  } finally {
+    stop?.();
+  }
+}));
 
 test("hook: no final model drops a caller's stale vs.model; a respawn never inherits vs.model", async () => {
   const before = new Map();
