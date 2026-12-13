@@ -114,7 +114,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { extractVerdictLine, isReviewerAgent, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, extractVerdictLine, isReviewerAgent, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -486,8 +486,6 @@ const WAKE_TYPES = new Set(["done", "blocker", "decision", "needs-you", "you", L
 // - TLS handshake: Go/gRPC/HTTP client TLS handshake timeout or failure
 export const TRANSIENT_ERROR = /googleapis|EOF|no such host|ECONNRESET|stream idle timeout|context deadline exceeded|stream was interrupted|temporarily unavailable|certificate has expired|CERT_HAS_EXPIRED|SSL certificate (has )?expired|\bEPROTO\b|TLS handshake/i;
 const MAX_RETRIES = 2;
-/** How long a digest waiter gives a transient failure's A4 retry to be scheduled (its turn_ended hook may trail the wait). */
-const DIGEST_RETRY_GRACE_MS = 5000;
 const MAX_TEXT = 240;
 const REPO_ROOT = path.resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta?.dirname === "string" ? path.join(import.meta.dirname, "..", "..") : path.join(os.homedir(), "projects", "VibeSquad")));
 
@@ -989,6 +987,64 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
   return head + (isReviewerAgent(worker) ? `NO-VERDICT: ${first}` : first);
 }
 
+/** Max length for deterministic 1-line inline digest entries (SPAWN_LEAKS_1213 #5). */
+export const INLINE_DIGEST_MAX = 200;
+
+const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
+const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL)(?:\s*[:—\-]\s*|\s+|$)/;
+const INLINE_ZERO_ERRORS_RE = /\b(?:0|no|zero|without)\s+(?:errors?|failures?|failed|failing|issues?|regressions?)\b/gi;
+const INLINE_EXPLICIT_FAIL_RE = /\b(?:FAIL(?:ED|URE|ING)?|ERROR|BLOCKED|ABORTED|CRASHED|UNCAUGHT|EXCEPTION)\b/i;
+
+function capDigestLine(s: string, max = INLINE_DIGEST_MAX): string {
+  const clean = s.replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  return clean.slice(0, max - 1).trimEnd() + "…";
+}
+
+/**
+ * Deterministic 1-line inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
+ * - Reviewers: copies the exact `PASS|FAIL H/M/L <sha|docs:...>` line byte-for-byte at the front
+ *   (with a brief 1-line snippet if room remains, capped at 200 chars), or `NO-VERDICT: <snippet>`
+ *   when no verdict line exists (never `PASS`).
+ * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
+ *   otherwise returns a clean 1-line summary (<= 200 chars), preserving leading `PASS:` / `FAIL:`
+ *   or deriving `FAIL:` on explicit error/failure and `PASS:` otherwise.
+ */
+export function formatInlineDigest(last: string, worker?: { title?: string | null; labels?: Labels } | null): string | null {
+  const raw = String(last ?? "").trim();
+  if (!raw) return null;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return null;
+
+  if (isReviewerAgent(worker)) {
+    const verdictLine = extractVerdictLine(raw);
+    if (verdictLine) {
+      const verdictTrimmed = verdictLine.trim();
+      const extra = lines.find((l) => l !== verdictTrimmed && !/^[-=*_#]{3,}$/.test(l));
+      if (!extra || verdictLine.length + 12 >= INLINE_DIGEST_MAX) return verdictLine;
+      const room = INLINE_DIGEST_MAX - verdictLine.length - 3; // " — "
+      const snippet = capDigestLine(extra, room);
+      return snippet ? `${verdictLine} — ${snippet}` : verdictLine;
+    }
+    return capDigestLine(`NO-VERDICT: ${lines[0]}`);
+  }
+
+  // Non-reviewer: skip messages that look like mid-turn status with no final report or verdict.
+  if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(lines[0]) && lines.length === 1) return null;
+
+  // Prefer an explicit leading PASS/FAIL line if present.
+  const verdictHit = lines.find((l) => INLINE_LEADING_VERDICT_RE.test(l));
+  if (verdictHit) return capDigestLine(verdictHit);
+
+  const first = lines[0];
+  const scrubbed = raw.replace(INLINE_ZERO_ERRORS_RE, "");
+  const prefix = INLINE_EXPLICIT_FAIL_RE.test(scrubbed) ? "FAIL: " : "PASS: ";
+  return capDigestLine(`${prefix}${first}`);
+}
+
 /** Role label to stamp on a spawn: a digest is labelled `worker` (digestFor/profile mark it), never `digest`. */
 export function spawnRoleLabel(role: string): string {
   return role === "digest" ? "worker" : role;
@@ -1026,6 +1082,7 @@ export interface LogEntry {
   type: string;
   text: string;
   refs: string[];
+  verdict?: { reviewer: string; profile: string | null; line: string };
 }
 
 function logPath(team: string): string {
@@ -1070,8 +1127,8 @@ function persistDigestedTurn(workerId: string, turnId: string | null): void {
 const DIGEST_WAIT_MS = 10 * 60_000;
 const DIGEST_WAIT_ROUNDS = 3;
 
-/** A [done] entry naming `ref` written at or after `sinceMs` (1 s slack) in the last 200 lines of the team log. */
-function doneLoggedSince(team: string, ref: string, sinceMs: number): boolean {
+/** A [done] entry naming `ref` written at or after `sinceMs` (with optional slack) in the last 200 lines of the team log. */
+function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1000): boolean {
   try {
     // Tail from EOF (unit-loop-stall): never read and split the whole multi-MB team log on the event loop.
     const lines = tailLinesSync(logPath(team), 200);
@@ -1079,7 +1136,7 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number): boolean {
       if (!l.trim()) return false;
       try {
         const e = JSON.parse(l) as LogEntry;
-        return e.type === "done" && (e.refs ?? []).includes(ref) && Date.parse(e.ts) >= sinceMs - 1000;
+        return e.type === "done" && (e.refs ?? []).includes(ref) && Date.parse(e.ts) >= sinceMs - slackMs;
       } catch {
         return false;
       }
@@ -1917,9 +1974,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     const digested = new Map<string, string>(); // worker id -> last digested turn key (`${epoch}:${turnId}`)
     const turnEpoch = new Map<string, number>(); // worker id -> monotonically increasing turn counter (incremented on turn_started)
     const inflightDigests = new Map<string, number>(); // worker id -> turn epoch of the digest currently in flight
-    const liveDigestIds = new Set<string>(); // digest agents this process is actively waiting on (spawnDigest / spawnWatchDigest)
+    const liveDigestIds = new Set<string>(); // digest agents this process is actively waiting on (spawnWatchDigest)
     const inflightDigestIds = new Map<string, string>(); // worker id -> digest agent id currently in flight
-    const waitedDigestIds = new Set<string>(); // digest ids whose waiter already ended here: done, never adopted again
 
     const isWorkerBusy = (a: any): boolean => {
       if (!a) return false;
@@ -1963,10 +2019,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     };
     const retries = new Map<string, number>();
-    /** Agents with a scheduled A4 transient-retry resend not yet delivered (the digest waiter holds its UNVERIFIED fallback until then). */
+    /** Agents with a scheduled A4 transient-retry resend not yet delivered. */
     const digestRetryPending = new Map<string, Promise<void>>();
-    /** Per agent: how many A4 resends were ever scheduled (lets a waiter tell that a retry was scheduled during its wait). */
-    const digestRetryCount = new Map<string, number>();
     const offsets = new Map<string, number>();
     const misrouteCounts = new Map<string, number>();
     const relayCounts = new Map<string, number>();
@@ -2402,7 +2456,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         skipped.add(fam);
       }
     };
-    const alternateDigestProfile = (failedProviders: string[]): StoredProfile | null => alternateProfileFor(DIGEST_PROFILE, failedProviders);
     /**
      * idea-504: the profile a worker that died upstream on `failedProvider` is re-spawned on. A P5c role-name profile
      * ("Implement", "Work Order": R2 M2) routes through roleSpawnProfile with the failed family, capped and over-quota families
@@ -4227,31 +4280,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     }
 
     /**
-     * After a failed digest turn: did (or will) A4 schedule a resend? handleFailure runs from the digest's own failed turn_ended,
-     * which can land after this waiter saw the turn end, so a transient error gets a grace window for the schedule to show up.
-     * A known non-transient error, or a streak already at MAX_RETRIES, is final at once.
+     * SPAWN_LEAKS_1213 #5: inline/deterministic worker turn digest (zero digest agent boots).
+     * Skips digest agents, noise/probe workers, and Art Director duet turns (the Painter carries the final).
      */
-    async function a4RetryScheduled(digestId: string, before: number, res: any): Promise<boolean> {
-      const msg = String(res?.error?.message ?? res?.error ?? "");
-      if (res?.error?.quota === true) return false; // idea-1101 M1: handleFailure never resends a quota wall
-      if (msg && !TRANSIENT_ERROR.test(msg)) return false;
-      const end = Date.now() + (msg ? DIGEST_RETRY_GRACE_MS : 50); // no message (daemon handle): the old short settle
-      for (;;) {
-        if ((digestRetryCount.get(digestId) ?? 0) !== before) return true;
-        if ((retries.get(digestId) ?? 0) >= MAX_RETRIES) return false; // handleFailure will refuse: exhausted
-        if (Date.now() >= end) return false;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
-
     async function spawnDigest(paseo: Paseo, worker: any, turnId: string | null, labels: Labels, snapWorker?: AgentSnap | null) {
-      if (isDigestAgent(labels, worker.title) || isDigestNoise(labels, worker.title)) return;
+      if (isDigestAgent(labels, worker.title) || isDigestNoise(labels, worker.title) || isDuetDirector(labels)) return;
       const workerId = String(worker.id ?? "").trim();
       if (!workerId) return;
-      // An archived worker never spawns a new digest.
+      // An archived worker never gets a new digest.
       if (worker.archivedAt || snapWorker?.archivedAt || labels[AUTO_ARCHIVED_LABEL] === "1") return;
       // Never digest a worker that is still running or queued (e.g. a sub-step turn_ended or immediate resume before the hook ran).
-      // Clear `digested` so the next real idle turn_ended always spawns the digest, even if turn_started was missed or turnId is null.
+      // Clear `digested` so the next real idle turn_ended always digests, even if turn_started was missed or turnId is null.
       if (isWorkerBusy(worker) || isWorkerBusy(snapWorker)) {
         digested.delete(workerId);
         persistDigestedTurn(workerId, null);
@@ -4273,198 +4312,42 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       digested.set(workerId, key);
       inflightDigests.set(workerId, epoch);
       const { team, lane } = where;
-      // idea-123: the runner may already hold a digest for this turn (spawned before a server restart, replayed turn_ended).
-      // Adopt it instead of spawning a second; archive the worker's other open digests (older turns, or finished but not yet
-      // archived) so a worker never holds two (idea-62). Only a digest that has not finished its turn can be adopted. A null
-      // turnId can't be matched: the newest such digest is adopted (it reads the worker's latest report when it runs).
-      try {
-        const open = (await openDigests(paseo, workerId)).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
-        const pending = open.filter((a) => isWorkerBusy(a) && !waitedDigestIds.has(a.id));
-        const keep = tid ? pending.find((a) => a.labels?.[DIGEST_TURN_LABEL] === tid) : pending[0];
-        for (const a of open) {
-          if (a === keep) continue;
-          await archiveDigest(paseo, a.id);
-          waitedDigestIds.delete(a.id);
-        }
-        if (keep) {
-          if (inflightDigests.get(workerId) === epoch) inflightDigests.delete(workerId);
-          inflightDigestIds.set(workerId, keep.id);
-          log(`digest for ${workerId} turn ${tid || "-"} already on the backend (${keep.id}): adopted, not respawned`);
-          return;
-        }
-      } catch {
-        /* list failed: spawn as before */
-      }
-      const prompt = [
-        `You are a digest agent. Inspect the final result of worker agent ${worker.id} ("${worker.title ?? ""}"):`,
-        String(worker.id).startsWith("rn-")
-          ? `run \`vs status ${worker.id}\` (its last assistant message) and read any report it names. Do not modify files.`
-          : `run \`vs status ${worker.id}\` / read its last assistant message and any report it names. Do not modify files.`,
-        `Then run exactly once:`,
-        `vs log done "<PASS|FAIL>: <1-line summary, max 200 chars>" --digest --ref ${worker.id}`,
-        `Use FAIL if the worker reported errors, failing tests, or did not finish. If the worker is currently running or queued, or its report states neither PASS nor FAIL, log nothing. Then stop.`,
-        `Reviewer verdicts: if the report has a line \`PASS|FAIL H/M/L <hash>\` (e.g. "FAIL 1/0/1 3528a4c"), start your text with that line copied exactly, never a paraphrase or the opposite word. The <hash> slot may instead be a docs target for a docs-only review: \`docs:<repo-relative path>\` (e.g. "PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md") or a bare repo-relative path ending in \`.md\` (e.g. "PASS 0/0/0 EXP3.md"). The server copies the worker's own line to the front of your entry and marks any PASS/FAIL disagreement. A reviewer with no such line is logged as "NO-VERDICT: ...", never PASS.`,
-      ].join("\n");
-
+      const teamId = teamIdOf(team, currentTeams());
       const startedAt = Date.now();
-      /** A [done] entry for this worker written since the digest started (by the digest agent). */
-      const verdictLogged = () => doneLoggedSince(teamIdOf(team, currentTeams()), worker.id, startedAt);
-      const fallback = async (why: string) => {
+      /** A [done] entry for this worker written since this digest started. */
+      const verdictLogged = () => doneLoggedSince(teamId, workerId, startedAt, 0);
+
+      try {
         if ((turnEpoch.get(workerId) ?? 0) !== epoch) return;
         const fresh = await snap(paseo, workerId);
-        if (isWorkerBusy(fresh)) return;
-        const last = await lastAssistantText(paseo, worker.id);
-        const text = unverifiedDigestText(why, last, { title: worker.title, labels });
+        if (fresh?.archivedAt) return;
+        if (isWorkerBusy(fresh)) {
+          digested.delete(workerId);
+          persistDigestedTurn(workerId, null);
+          return;
+        }
+        const last = await lastAssistantText(paseo, workerId);
+        const text = formatInlineDigest(last, { title: worker.title, labels });
         if (!text) return;
-        // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay): a late UNVERIFIED
-        // would be a second [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
-        if (await laneLeadHasFinal(paseo, teamIdOf(team, currentTeams()), lane, workerId, last)) return;
-        // idea-207a/M1: re-check right before writing (the awaits above can outlast a digest that logged its verdict): a real
-        // verdict already logged for this turn always wins, so one turn never gets both a verdict and an UNVERIFIED entry.
-        if (verdictLogged()) return;
-        appendLog(teamIdOf(team, currentTeams()), {
-          agent: worker.id,
+        // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
+        // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
+        if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
+        // Re-check after awaits: a new turn or an already-logged verdict for this turn wins.
+        if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
+        const verdict = attestedVerdict({ worker: { ...worker, id: workerId, labels }, workerText: last });
+        appendLog(teamId, {
+          agent: workerId,
           lane,
           type: "done",
           text,
-          refs: [worker.id],
+          refs: [workerId],
+          ...(verdict ? { verdict } : {}),
         });
-        // No archive here: awaitWithRetries archives the digest exactly once, after its A4 retries are done (idea-207 H1).
-      };
-
-      // Backstop: if the digest agent errors out, write the entry directly.
-      const isFailedRes = (res: any) => !!(res && res.status && res.status !== "idle" && res.status !== "completed" && res.status !== "finished" && res.status !== "timeout");
-      type DigestRun = { id: string; handle: any; provider: string };
-      const createdIds: string[] = []; // every digest agent this turn's waiter owns (primary, then at most one alternate)
-
-      /** Create one digest agent on `cfg`. null when the worker's turn moved on meanwhile (a created agent is archived). Throws if create fails. */
-      const createDigest = async (cfg: DigestSpawnConfig): Promise<DigestRun | null> => {
-        // Re-check right before creating the digest: if the worker started a new turn while we resolved profiles, abort.
-        if ((turnEpoch.get(workerId) ?? 0) !== epoch) {
-          if (inflightDigests.get(workerId) === epoch) inflightDigests.delete(workerId);
-          return null;
-        }
-        const handle = await paseo.agents.create({
-          config: {
-            provider: cfg.provider,
-            modeId: cfg.modeId,
-            thinkingOptionId: cfg.thinkingOptionId,
-            ...(cfg.featureValues ? { featureValues: cfg.featureValues } : {}),
-          },
-          cwd: worker.cwd,
-          title: `${cfg.profile} digest`,
-          prompt,
-          labels: { team, lane, role: "worker", profile: cfg.profile, digestFor: worker.id, ...(tid ? { [DIGEST_TURN_LABEL]: tid } : {}), ...(cfg.routeOverride ? { [ROUTE_OVERRIDE_LABEL]: cfg.routeOverride } : {}) },
-          env: { VS_PROFILE: cfg.profile, ...(cfg.routeOverride ? { [ROUTE_OVERRIDE_ENV]: cfg.routeOverride } : {}) },
-          // No autoArchive (idea-207 H1): the host would archive on the first failed turn, before the A4 retry is delivered
-          // (the resend then throws "is not running"). awaitWithRetries owns the one archive, after the retry loop.
-        });
-        const id = String(handle?.id ?? handle?.agent?.id ?? "").trim();
-        if (id) {
-          if ((turnEpoch.get(workerId) ?? 0) !== epoch) {
-            if (inflightDigests.get(workerId) === epoch) inflightDigests.delete(workerId);
-            await archiveDigest(paseo, id); // never waited on: this is its one archive
-            return null;
-          }
-          createdIds.push(id);
-          inflightDigestIds.set(workerId, id);
-        }
-        return { id, handle, provider: String(handle?.agent?.provider ?? "").trim() || cfg.provider };
-      };
-
-      const awaitWithRetries = async ({ id, handle }: DigestRun) => {
-        if (id) liveDigestIds.add(id); // held across every retry wait: the stale sweep must not archive it
-        try {
-          let scheduled = digestRetryCount.get(id) ?? 0;
-          let res = await awaitDigestFinish(paseo, handle, id, { owned: true });
-          // M1: an EOF-style failure is retried by handleFailure (A4); the retry can still deliver the real verdict, so the
-          // fallback waits for it (up to MAX_RETRIES resends) instead of writing UNVERIFIED over a turn that is about to succeed.
-          for (let i = 0; i < MAX_RETRIES && isFailedRes(res) && id; i++) {
-            if (!(await a4RetryScheduled(id, scheduled, res))) break; // the failure is final
-            scheduled = digestRetryCount.get(id) ?? 0;
-            await digestRetryPending.get(id); // undefined once the resend already went out
-            res = await awaitDigestFinish(paseo, handle, id, { owned: true });
-          }
-          return res;
-        } finally {
-          if (id) {
-            liveDigestIds.delete(id);
-            // The one archive, after the retry loop (H1), before any fallback or respawn: a digest still queued after the last
-            // wait can't run later and log a second verdict next to the alternate's verdict or the UNVERIFIED entry.
-            await archiveDigest(paseo, id);
-            // Archived: cancelStaleDigests (worker busy again) must not archive it a second time.
-            if (inflightDigestIds.get(workerId) === id) inflightDigestIds.delete(workerId);
-          }
-        }
-      };
-      /** One digest agent's outcome: its final wait result, or `errored` when the wait itself rejected. */
-      const settle = (run: DigestRun) =>
-        awaitWithRetries(run).then(
-          (res: any) => ({ res, errored: false }),
-          () => ({ res: null as any, errored: true }),
-        );
-      const failedOutcome = (o: { res: any; errored: boolean }) => o.errored || isFailedRes(o.res) || o.res?.status === "timeout";
-      /**
-       * idea-218: where a failed digest respawns, once. null (UNVERIFIED as before) when the worker started a new turn, the
-       * failed digest is somehow still queued/running (its archive failed: it could still log), the worker is busy, or the
-       * failover chain has no uncapped provider other than the one(s) that just failed.
-       */
-      const respawnTarget = async (run: DigestRun, primary: DigestSpawnConfig): Promise<DigestSpawnConfig | null> => {
-        if ((turnEpoch.get(workerId) ?? 0) !== epoch || inflightDigests.get(workerId) !== epoch) return null;
-        if (run.id) {
-          const s = await snap(paseo, run.id);
-          if (s && !s.archivedAt && isWorkerBusy(s)) return null;
-        }
-        if (isWorkerBusy(await snap(paseo, workerId))) return null;
-        const alt = alternateDigestProfile([primary.provider, run.provider]);
-        return alt ? digestAlternateConfig(alt) : null;
-      };
-
-      try {
-        const primaryCfg = digestSpawnConfig(resolveStoredProfile(DIGEST_PROFILE, DIGEST_PROVIDER, DIGEST_PROFILE, "worker"), DIGEST_ROLE);
-        const first = await createDigest(primaryCfg);
-        if (!first) return;
-        void (async () => {
-          let out = await settle(first);
-          if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-          if (failedOutcome(out)) {
-            // idea-218: the primary ended with no verdict after its A4 retries: respawn ONCE on another provider before UNVERIFIED.
-            const altCfg = await respawnTarget(first, primaryCfg);
-            if (altCfg) {
-              log(`digest for ${workerId} turn ${tid || "-"} failed on ${primaryCfg.profile} (${first.provider}): respawning once on ${altCfg.profile} (${altCfg.provider})`);
-              let second: DigestRun | null | undefined;
-              try {
-                second = await createDigest(altCfg);
-              } catch (err) {
-                log(`digest respawn failed for ${workerId}: ${err}`); // the primary's outcome stands: UNVERIFIED below
-              }
-              if (second === null) return; // the worker's turn moved on: this turn needs no entry
-              if (second) out = await settle(second);
-              if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-            }
-          }
-          if (out.errored) return fallback("errored");
-          if (isFailedRes(out.res) || out.res?.status === "timeout") return fallback("failed");
-          // The digest ended its turn without logging a verdict (it errored in-turn or skipped the command).
-          if (!verdictLogged()) return fallback("logged nothing");
-        })()
-          .catch(() => fallback("errored"))
-          .finally(() => {
-            // idea-150: record the turn as delivered only once its digest finished (not at spawn: a spawned digest a restart
-            // re-adopts, idea-123, must still pass the replayed turn_ended). A newer turn (epoch moved) is not this turn's delivery.
-            // Only a logged verdict (digest agent or fallback) counts: a failed/rejected digest with nothing logged must retry after a restart.
-            if (tid && (turnEpoch.get(workerId) ?? 0) === epoch && verdictLogged()) persistDigestedTurn(workerId, tid);
-            if (inflightDigests.get(workerId) === epoch) inflightDigests.delete(workerId);
-            for (const id of createdIds) {
-              if (inflightDigestIds.get(workerId) === id) inflightDigestIds.delete(workerId);
-              waitedDigestIds.add(id);
-              if (waitedDigestIds.size > 500) waitedDigestIds.delete(waitedDigestIds.values().next().value as string);
-            }
-          });
+        if (tid && (turnEpoch.get(workerId) ?? 0) === epoch) persistDigestedTurn(workerId, tid);
       } catch (err) {
+        log(`inline digest failed for ${workerId}: ${err}`);
+      } finally {
         if (inflightDigests.get(workerId) === epoch) inflightDigests.delete(workerId);
-        log(`digest spawn failed for ${worker.id}: ${err}`);
-        await fallback("spawn failed");
       }
     }
 
@@ -4492,7 +4375,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       retries.set(agent.id, n + 1);
       const delay = deps.retryBaseMs * 2 ** n;
       log(`transient error on ${agent.id}; retry ${n + 1}/${MAX_RETRIES} in ${delay}ms`);
-      digestRetryCount.set(agent.id, (digestRetryCount.get(agent.id) ?? 0) + 1);
       let done!: () => void;
       digestRetryPending.set(agent.id, new Promise<void>((resolve) => (done = resolve)));
       later(() => {

@@ -12,6 +12,10 @@ export function digestVerdictText(args: { workerText: unknown; digestText: unkno
   mismatch: boolean;
   noVerdict: boolean;
 };
+export function attestedVerdict(args: {
+  worker: { id?: string; title?: string | null; profile?: string; labels?: Record<string, unknown> } | null | undefined;
+  workerText: unknown;
+}): { reviewer: string; profile: string | null; line: string } | null;
 export const GATE_EXIT: { pass: 0; fail: 1; noVerdict: 2; staleHash: 3; notReviewer: 4; noBranch: 5 };
 export function evaluateVerdictGate(args: {
   agent: { id?: string; title?: string | null; labels?: Record<string, unknown> } | null | undefined;
