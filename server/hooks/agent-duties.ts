@@ -4784,7 +4784,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       ? createWatchEngine({
           asleep: teamAsleep,
           ...watchOpts,
-          getAgent: (id: string) => (paseoApi ? snap(paseoApi, id) : Promise.resolve(null)),
+          getAgent: async (id: string) => {
+            if (!paseoApi) return undefined;
+            try {
+              return (await paseoApi.agents.ref(id).refresh())?.agent ?? undefined;
+            } catch (err) {
+              if ((err as { status?: number } | null)?.status === 404) return null;
+              throw err;
+            }
+          },
           lastMessage: (id: string, o?: { completedOnly?: boolean }) => (paseoApi ? lastAssistantText(paseoApi, id, true, o?.completedOnly === true) : Promise.resolve("")),
           deliver: (d: WatchDelivery) => deliverWatchPing(d),
           spawnDigest: (d: WatchDelivery) => spawnWatchDigest(paseoApi, d),

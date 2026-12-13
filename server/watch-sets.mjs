@@ -49,6 +49,7 @@ export const FINAL_CAP = 1200;
 export const FINAL_TOTAL_CAP = 4000;
 const REPORTS_PER_AGENT = 20;
 const SNAP_REFRESH_MS = 60_000; // re-read a watched agent this often, so a missed runner event cannot hang the set
+const LOSS_CONFIRM_MS = 10_000; // allow an in-place resume to get past the runner's transient lost state
 const BACKFILL_TAIL_BYTES = 4 * 1024 * 1024;
 /** A suite item with one of these refs (or none) matches any run; any other ref must equal the run's agentId. */
 const ANY_SUITE = new Set(["", "*", "any", "suite", "npm-test"]);
@@ -394,6 +395,10 @@ export function completedTurnText(entries) {
   return ended ? text : "";
 }
 
+function isLostAgent(o) {
+  return o?.status === "closed" && !o.archived && (o.lost || o.resumable);
+}
+
 /**
  * Classify one non-done item. ctx: { now, startedAt, agents: Map<id, obs>, reports: Map<id, [{type, ts, text}]> (counted
  * entries only), suite: {result, lock}, restarts: [{name, rec}], alive(pid) }.
@@ -436,7 +441,8 @@ export function classifyItem(item, set, ctx) {
     // re-prompt). `finalText` is read from the timeline for an idle agent and cleared when a new turn starts.
     if (!busy && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
     if (o.archived) return { phase: "archived", state: "stalled", reason: "archived" };
-    if (o.status === "closed") return { phase: "closed", state: "stalled", reason: o.lost || o.resumable ? "lost" : "exited" };
+    if (o.lossPendingAt !== undefined) return { phase: "recovering", state: "waiting" };
+    if (o.status === "closed") return { phase: "closed", state: "stalled", reason: isLostAgent(o) ? "lost" : "exited" };
     if (o.status === "error") return { phase: "error", state: "stalled", reason: "error" };
     if (o.attention) return { phase: o.status || "running", state: "stalled", reason: "blocked (permission)" };
     if (blocker) return { phase: o.status || "running", state: "stalled", reason: "blocked", report: blocker.text };
@@ -935,7 +941,8 @@ function escalateIdle(set, ctx, at) {
 // ---------------------------------------------------------------------------
 
 /**
- * opts: home, tmpdir (suite files), now(), alive(pid), getAgent(id) -> snapshot | null, deliver(ping) (the plugin's wake path),
+ * opts: home, tmpdir (suite files), now(), alive(pid), getAgent(id) -> snapshot | null (confirmed missing) | undefined
+ * (unavailable), deliver(ping) (the plugin's wake path),
  * spawnDigest(ping) (W4: spawn the merge worker for a too-long ping; truthy = spawned, the worker sends the merged digest),
  * log(msg), retryMs (re-offer of an undelivered ping). All injectable for tests.
  * deliver receives { key, setId, pingKey, text, owner, team, lane, set }; it must not throw synchronously.
@@ -1010,6 +1017,7 @@ export function createWatchEngine({
   function observe(a, t, activity = true) {
     if (!a?.id) return;
     const o = obsFor(String(a.id));
+    const wasLost = isLostAgent(o);
     const st = String(a.status ?? "");
     const wasBusy = o.status === "running" || o.status === "initializing";
     const isBusy = st === "running" || st === "initializing";
@@ -1035,6 +1043,8 @@ export function createWatchEngine({
     o.lost = a.lost === true;
     o.resumable = a.resumable === true;
     o.archived = Boolean(a.archivedAt || a.archived);
+    if (!isLostAgent(o)) delete o.lossPendingAt;
+    else if (getAgent && !wasLost) o.lossPendingAt = t;
     // Only a real pending permission reads "blocked (permission)" (idea-110). `requiresAttention` is a generic
     // finished/unread flag and must not count on its own.
     o.attention = (a.pendingPermissions?.length ?? 0) > 0;
@@ -1254,11 +1264,25 @@ export function createWatchEngine({
     const refs = new Set(sets.flatMap((s) => s.items.filter((i) => i.kind === "agent" && i.state !== "done").map((i) => i.ref)));
     if (getAgent) {
       for (const ref of refs) {
-        if (t - (lastSnap.get(ref) ?? -Infinity) < SNAP_REFRESH_MS) continue;
+        const previous = agents.get(ref);
+        const pendingAt = previous?.lossPendingAt;
+        const refreshMs = pendingAt === undefined ? SNAP_REFRESH_MS : LOSS_CONFIRM_MS;
+        if (t - (lastSnap.get(ref) ?? -Infinity) < refreshMs) continue;
         lastSnap.set(ref, t);
         try {
+          const lastEventAt = previous?.lastEventAt;
           const a = await getAgent(ref);
-          if (a) observe({ ...a, id: a.id ?? ref }, t, false);
+          const current = agents.get(ref);
+          if (current?.lastEventAt !== lastEventAt) continue; // a runner event arrived during the read
+          // Only an authoritative not-found counts as missing. Preserve archive events so completed archived turns
+          // still get their final-message read even if the runner has removed the record.
+          const snapshot = a === null && !current?.archived ? { id: ref, status: "closed", lost: true } : a;
+          if (!snapshot) continue;
+          observe({ ...snapshot, id: snapshot.id ?? ref }, now(), false);
+          const o = agents.get(ref);
+          // Roster seeds can see a lost process before a restart's resume starts. Require a successful direct read
+          // after the grace period before spending the watch item's one stall ping.
+          if (o?.lossPendingAt !== undefined && t - o.lossPendingAt >= LOSS_CONFIRM_MS) delete o.lossPendingAt;
         } catch {
           /* runner hiccup: the stall clock still runs */
         }
