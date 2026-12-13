@@ -14,7 +14,8 @@ function slice(from, to) {
   return src.slice(a, b);
 }
 async function load() {
-  const js = `import { CODEX_LISTED_FALLBACK, providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const js = `import { CODEX_LISTED_FALLBACK } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
 const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
 const GEMINI_CHEAP_MODEL = ${JSON.stringify(GEMINI_CHEAP_MODEL)};
 ${stripTypeScriptTypes(slice("export function thinkingLevelsFor", "export function nextModeInCycle"))}

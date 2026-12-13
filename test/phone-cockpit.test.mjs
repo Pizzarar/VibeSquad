@@ -107,7 +107,7 @@ test("drawer lane list: a no-agent pinned lane from `vs pin new` appears (state 
 test("PhoneCockpit drawer renders the lane list and wires tap to openBuddy / onSpinUp", () => {
   const s = src("PhoneCockpit.tsx");
   assert.ok(s.includes("phoneLaneRows(view)") && s.includes("phone-lane-"));
-  assert.ok(/state === "none"\) onSpinUp\(r\.pin(?:,\s*[^)]+)?\);\s*openBuddy\(r\.laneId\)/.test(s));
+  assert.ok(/state === "none" && profile\) onSpinUp\(r\.pin(?:,\s*[^)]+)?\);\s*openBuddy\(r\.laneId\)/.test(s));
 });
 
 test("idea-838: phone shell has a Storybook entry gated by the known-missing probe, opens via openStorybook, Back returns to cockpit", () => {
@@ -133,7 +133,7 @@ test("idea-838 m2: Storybook entry names the project like the desktop item, proj
   assert.match(css, /\.phone-storybook-name \{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
 });
 
-test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, Claude/Gemini switcher & corpo settings search", () => {
+test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, registry provider switcher & corpo settings search", () => {
   const app = src("App.tsx");
   const gate = app.indexOf("if (phoneShell)");
   const endGate = app.indexOf('if (vibe === "boring")', gate);
@@ -144,8 +144,6 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, Claude/Gemini switcher &
   const c = src("PhoneCockpit.tsx");
   for (const id of [
     "phone-provider-toggle",
-    "phone-provider-claude",
-    "phone-provider-gemini",
     "phone-settings-btn",
     "phone-provider-bar",
     "phone-active-provider",
@@ -155,11 +153,31 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, Claude/Gemini switcher &
   }
   assert.doesNotMatch(c, /phone-vibe|Corpo/); // B9: vibe toggle moved to Settings > About (Legacy: Psycho mode)
   assert.match(c, /⚙ Settings/);
-  assert.match(c, /oppositeProviderTarget/);
+  assert.match(c, /coordinatorProviderRows\(/);
+  assert.match(src("PhoneProviderList.tsx"), /data-testid=\{`phone-provider-\$\{provider\}`\}/);
   assert.match(c, /triggerBrainstormRestart/);
 
   const hits = searchSettings("corpo");
   assert.ok(hits.some((h) => h.id === "legacy-psycho"), "searchSettings('corpo') finds Legacy: Psycho mode");
+});
+
+test("phone provider rows only stage a choice and the dialog applies it once", () => {
+  const c = src("PhoneCockpit.tsx");
+  const rows = src("PhoneProviderList.tsx");
+  const handoff = src("HandoffModal.tsx");
+  assert.match(c, /onPick=\{provider => setProviderPicker\(\{ \.\.\.picker, provider \}\)\}/);
+  assert.match(c, /resolveProviderSwitchTarget\(switchOptions, activeProvider, picker.provider\)/);
+  assert.match(c, /footer=\{hasDestination && \(/);
+  assert.match(c, /data-testid="phone-apply-provider" disabled=\{switching \|\| !stagedTarget\?\.profile\} onClick=\{\(\) => void onSwitchActiveProvider\(\)\}/);
+  assert.match(c, /if \(activeMember\?\.kind !== "brainstorm" \|\| !stagedTarget\?\.profile \|\| switchInFlight.current\) return;/);
+  assert.match(c, /<HandoffModal[\s\S]*?pickProvider/);
+  assert.match(handoff, /onPick=\{setStagedProvider\}/);
+  assert.match(handoff, /onClick=\{go\}>\s*\{busy \? "Working…" : pickProvider \? "Apply"/);
+  assert.match(rows, /disabled=\{busy \|\| !!reason \|\| provider === current\}/);
+  assert.match(rows, /reason \?\? "Current"/);
+  assert.match(c, /switchOptions.length === 0 && \(/);
+  assert.match(rows, /No active providers — enable one in Settings/);
+  assert.match(src("styles.css"), /\.phone-provider-list \{ display: flex; flex-direction: column;/);
 });
 
 test("E1b: top safe-area inset applied once on the cockpit (App's .app padding is not mounted in the phone shell)", () => {

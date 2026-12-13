@@ -1,8 +1,9 @@
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 // C2b G1: sky zones. Zone→agent mapping, the no-Overlord state, and per-zone chat independence.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { NO_OVERLORD_TEXT, fetchHubCwd, hubOverlordError, hubSpinUpError, overlordProfileName, overlordStarting, overlordState, skyZoneIds, skyZonesFor, spinUpOverlord } from "../src/skyZonesLogic.ts";
+import { NO_OVERLORD_TEXT, fetchHubCwd, hubOverlordError, hubSpinUpError, overlordProfile, overlordStarting, overlordState, skyZoneIds, skyZonesFor, spinUpOverlord } from "../src/skyZonesLogic.ts";
 
 const src = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
 const member = (id, kind, { status = "idle", attention = null, laneId = "sq1" } = {}) => ({
@@ -230,6 +231,8 @@ test("G1-fix: face cell size + fps come from faces.json (48x48 @ 3fps), scaled b
 
 // ── O3: Spin Up / Resume Overlord ──
 const withCwd = (m, cwd) => ({ ...m, agent: { ...m.agent, cwd } });
+const profileState = { profiles: COORDINATOR_PROFILES, providers: COORDINATOR_PROVIDERS };
+const overlordProfileName = (view) => overlordProfile(view, profileState)?.name;
 const profile = { name: "Lead - Claude", provider: "claude", model: "claude-opus-5-5", modeId: "bypassPermissions" };
 
 test("O3: off state renders Spin Up Overlord (sky-start-overlord) wired to App's onSpinUpOverlord", () => {
@@ -246,7 +249,7 @@ test("O3: off state renders Spin Up Overlord (sky-start-overlord) wired to App's
 test("O3: spinUpOverlord spawns role=lead on the hub lane with the Squad's Lead profile, in the hub cwd", async () => {
   const v = view([withCwd(member("buddy", "brainstorm"), "C:/hub")]);
   let req;
-  const id = await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "new-lead" }), profile, profileName: "Lead - Claude" });
+  const id = await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "new-lead" }), profile });
   assert.equal(id, "new-lead");
   assert.equal(req.labels.role, "lead");
   assert.equal(req.labels.lane, "sq1"); // the hub lane of the Squad
@@ -260,13 +263,13 @@ test("O3: spinUpOverlord spawns role=lead on the hub lane with the Squad's Lead 
   assert.equal(req.title, "Overlord");
 });
 
-test("O3: spinUpOverlord falls back to the Gemini defaults, bumps ord, and refuses with no hub cwd", async () => {
+test("O3: spinUpOverlord uses the registry Lead profile, bumps ord, and refuses with no hub cwd", async () => {
   const v = view([withCwd(member("buddy", "brainstorm"), "C:/hub"), { ...member("old", "lead", { status: "closed" }), agent: { ...member("old", "lead").agent, status: "closed", labels: { lane: "sq1", ord: "3" } } }]);
   let req;
-  await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "x" }), profile: undefined, profileName: "Lead - Gemini" });
+  await spinUpOverlord(v, { spawn: async (r) => ((req = r), { id: "x" }), profile: overlordProfile(v, profileState, "Lead - Gemini") });
   assert.equal(req.provider, "antigravity-cli");
   assert.equal(req.labels.ord, "4");
-  await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm")]), { spawn: async () => ({ id: "x" }), profile, profileName: "Lead - Claude" }), /working directory/);
+  await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm")]), { spawn: async () => ({ id: "x" }), profile }), /working directory/);
 });
 
 test("O3: a closed Overlord keeps its zone read-only (dormant) with Resume Overlord; a live one wins", () => {
@@ -278,7 +281,7 @@ test("O3: a closed Overlord keeps its zone read-only (dormant) with Resume Overl
   assert.equal(overlordState(z), "none");
   assert.deepEqual(skyZoneIds(z), ["buddy", "old"]);
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), closed])), "Lead - Gemini");
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Sonnet");
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Gemini");
   const live = skyZonesFor(view([member("buddy", "brainstorm"), closed, member("boss", "lead")]));
   assert.equal(live.overlord.agentId, "boss");
   assert.equal(live.overlord.dormant, false);
@@ -300,7 +303,6 @@ test("O3-fix: closed predecessor lead is retired first and old-lead ords are nev
     retire: async (m) => void order.push(`retire:${m.agent.id}`),
     spawn: async (r) => (order.push("spawn"), (req = r), { id: "n" }),
     profile,
-    profileName: "Lead - Claude",
   });
   assert.deepEqual(order, ["spawn", "retire:old"]);
   assert.equal(req.labels.ord, "6");
@@ -311,7 +313,7 @@ test("O3-fix: double click spawns once; a live Overlord is returned as is", asyn
   let n = 0;
   let release;
   const gate = new Promise((r) => (release = r));
-  const deps = { spawn: async () => (n++, await gate, { id: "one" }), profile, profileName: "Lead - Claude" };
+  const deps = { spawn: async () => (n++, await gate, { id: "one" }), profile };
   const a = spinUpOverlord(v, deps);
   const b = spinUpOverlord(v, deps);
   assert.equal(overlordStarting("sq1"), true);
@@ -329,7 +331,7 @@ test("O3-fix: double click spawns once; a live Overlord is returned as is", asyn
 
 test("O3-fix: cwd comes only from the hub lane; never a feature-lane member", async () => {
   const feature = { ...withCwd(member("f", "worker", { laneId: "feat" }), "C:/feature-wt") };
-  const deps = { spawn: async () => ({ id: "x" }), profile, profileName: "Lead - Claude" };
+  const deps = { spawn: async () => ({ id: "x" }), profile };
   await assert.rejects(() => spinUpOverlord(view([member("buddy", "brainstorm"), feature]), deps), /No working directory known/);
   let req;
   const hubWorker = withCwd(member("hw", "worker"), "C:/hub-wt");
@@ -348,7 +350,7 @@ test("O3-fix2: a rejected spawn leaves the closed Overlord alone (no retire)", a
   const v = view([withCwd(member("buddy", "brainstorm"), "C:/hub"), closed]);
   let retired = 0;
   await assert.rejects(
-    () => spinUpOverlord(v, { retire: async () => void retired++, spawn: async () => Promise.reject(new Error("runner down")), profile, profileName: "Lead - Claude" }),
+    () => spinUpOverlord(v, { retire: async () => void retired++, spawn: async () => Promise.reject(new Error("runner down")), profile }),
     /runner down/,
   );
   assert.equal(retired, 0);
@@ -391,7 +393,6 @@ test("hub spin-up H2: with no hub member cwd the Overlord starts in the Squad/la
   const id = await spinUpOverlord(view([]), {
     spawn: async (r) => ((req = r), { id: "boss" }),
     profile,
-    profileName: "Lead - Claude",
     resolveCwd: async (hub) => ((asked = hub.lane.id), "C:/efi"),
   });
   assert.equal(id, "boss");
@@ -402,14 +403,13 @@ test("hub spin-up H2: with no hub member cwd the Overlord starts in the Squad/la
   await spinUpOverlord(view([withCwd(member("buddy", "brainstorm"), "C:/hub")]), {
     spawn: async (r) => ((req = r), { id: "boss2" }),
     profile,
-    profileName: "Lead - Claude",
     resolveCwd: async () => (calls++, "C:/efi"),
   });
   assert.equal(req.cwd, "C:/hub");
   assert.equal(calls, 0);
   // Resolver finds nothing (or throws): still a clear refusal, no spawn.
   for (const resolveCwd of [async () => null, async () => Promise.reject(new Error("offline"))]) {
-    await assert.rejects(() => spinUpOverlord(view([]), { spawn: async () => ({ id: "x" }), profile, profileName: "Lead - Claude", resolveCwd }), /No working directory known/);
+    await assert.rejects(() => spinUpOverlord(view([]), { spawn: async () => ({ id: "x" }), profile, resolveCwd }), /No working directory known/);
   }
 });
 

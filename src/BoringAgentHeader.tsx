@@ -40,7 +40,7 @@ export type BoringAgentHeaderProps = {
   restarting: boolean;
   planHandedOff: boolean;
   doRestart: (reason: string) => Promise<unknown>;
-  onSuccessor?: () => void;
+  onSuccessor?: (profileName?: string) => void;
   toggleSummary: () => void;
   summaryOpen: boolean;
   setInboxPopoverOpen: React.Dispatch<React.SetStateAction<boolean>>;

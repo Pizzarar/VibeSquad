@@ -6478,6 +6478,12 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   gap: 8px;
 }
 .phone-squad-menu { left: 8px; right: auto; }
+.phone-drawer {
+  max-height: calc(100dvh - 66px - var(--phone-safe-top, 0px) - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.phone-drawer > * { flex-shrink: 0; }
 .phone-squad-opt {
   display: flex;
   justify-content: space-between;
@@ -6501,20 +6507,26 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-health-line { display: flex; align-items: center; gap: 8px; font-weight: 700; }
 .phone-host-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; padding: 1px 6px; border-radius: 8px; border: 1px solid currentColor; opacity: 0.75; }
 .phone-host-block { display: flex; flex-direction: column; gap: 2px; padding: 0 0 4px 18px; }
-.phone-seg-group { display: flex; flex-direction: column; gap: 4px; }
-.phone-seg-row { display: flex; gap: 6px; }
-.phone-seg-btn {
-  flex: 1;
-  min-height: 40px;
-  padding: 0 10px;
+.phone-provider-list { display: flex; flex-direction: column; gap: 6px; }
+.phone-provider-row {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 10px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: transparent;
   color: var(--text);
   font: inherit;
   font-weight: 600;
+  text-align: left;
 }
-.phone-seg-btn.on { border-color: var(--violet); background: var(--violet-dim); font-weight: 700; }
+.phone-provider-row-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-provider-row[aria-pressed="true"] { border-color: var(--violet); background: var(--violet-dim); }
+.phone-provider-row:disabled { color: var(--muted); }
 .phone-settings-btn, .phone-restart .btn, .phone-pair-slot .btn, .phone-storybook-btn { min-height: 44px; width: 100%; }
 .phone-storybook-btn { display: flex; align-items: center; gap: 4px; }
 .phone-storybook-label { white-space: nowrap; }
@@ -6524,6 +6536,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-buddy-head { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
 .phone-provider-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -6532,12 +6545,15 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   background: var(--panel);
   font-size: 0.85rem;
 }
-.phone-active-provider { color: var(--muted); overflow: hidden; white-space: nowrap; display: inline-flex; min-width: 0; flex: 0 1 auto; }
+.phone-active-provider { color: var(--muted); overflow: hidden; white-space: nowrap; display: inline-flex; min-width: 0; flex: 1 1 0; }
 /* R2 (UX m4b): like .role-model-chip, the provider · model part ellipsizes first; the reason (why) never shrinks. */
 .phone-active-provider .pap-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .phone-active-provider .pap-why { flex: 0 0 auto; white-space: pre; }
 .phone-active-provider .pap-why[data-reason="all-capped"], .phone-active-provider .pap-why[data-reason="failover"] { color: var(--pink-t); }
 .phone-switch-provider-btn { min-height: 40px; padding: 0 12px; white-space: nowrap; flex: none; }
+.phone-provider-empty { flex: 1 0 100%; }
+.phone-provider-dialog .modal-body { min-height: 0; overscroll-behavior: contain; }
+.phone-provider-dialog .modal-foot { flex-wrap: wrap; flex-shrink: 0; }
 .phone-cockpit[data-vibe="boring"] .phone-bar { box-shadow: none; }
 .phone-cockpit[data-vibe="boring"] .phone-tab.on { border-top-color: var(--text); }
 .phone-back-pill {

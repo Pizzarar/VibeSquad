@@ -9,7 +9,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
+import { coordinatorChoices, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "../src/coordinatorChoices.ts";
+import { COORDINATOR_PROFILES, coordinatorProviders, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import { matchesFilter } from "../src/timelineFilter.ts";
+import { overlordProfile } from "../src/skyZonesLogic.ts";
 
 const drawerSrc = readFileSync(new URL("../src/DrawerHeader.tsx", import.meta.url), "utf8") + readFileSync(new URL("../src/useAgentConfig.tsx", import.meta.url), "utf8");
 const agentSrc = readFileSync(new URL("../src/AgentDrawer.tsx", import.meta.url), "utf8");
@@ -24,50 +28,131 @@ const strip = async (t) => {
   return stripTypeScriptTypes;
 };
 
-// ─── 1. resolveProviderSwitchTarget: profile resolution never inverts an already-target profile ───
+// ─── 1. Registry fixtures shared by the drawer, phone, and Lead handoff ───
 
-test("resolveProviderSwitchTarget pins the target profile and never inverts an already-Gemini/Claude profile", async (t) => {
-  const stripTypeScriptTypes = await strip(t);
-  if (!stripTypeScriptTypes) return;
-  const grab = (re, what) => {
-    const m = drawerSrc.match(re);
-    assert.ok(m, `could not locate ${what} in DrawerHeader.tsx`);
-    return m[0];
-  };
-  const counter = grab(/const COUNTERPART_PROFILE_MAP[\s\S]*?\r?\n};\r?\n/, "COUNTERPART_PROFILE_MAP");
-  const norm = grab(/export function normalizeProviderId[\s\S]*?\r?\n}\r?\n/, "normalizeProviderId");
-  const opposite = grab(/export type OppositeProviderTarget[\s\S]*?(?=export type DrawerHeaderProps)/, "oppositeProviderTarget");
-  const js = stripTypeScriptTypes(counter + norm + opposite, { mode: "strip" });
-  const dep = `import { providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
-import { GEMINI_TOP_MODEL } from ${JSON.stringify(new URL("../server/model-ids.mjs", import.meta.url).href)};
+const fixtureProviders = coordinatorProviders({
+  ...PROVIDERS,
+  acme: { family: "acme", label: "Acme", models: [{ id: "acme-one", family: "acme", status: "active" }] },
+  preview: { family: "preview", label: "Preview", models: [{ id: "preview-one", family: "preview", status: "trial" }] },
+});
+const fixtureProfiles = [
+  ...COORDINATOR_PROFILES,
+  ...["lead", "brainstorm"].map(role => ({
+    role, provider: "acme", name: `${role === "lead" ? "Lead" : "Brainstorm"} - Acme`, model: "acme-one", modeId: "build",
+  })),
+  { role: "worker", provider: "acme", name: "Review - Acme", model: "acme-review", modeId: "build" },
+];
+
+async function drawerSwitchHelpers() {
+  const norm = drawerSrc.match(/export function normalizeProviderId[\s\S]*?\n}\n/)[0];
+  const switchers = drawerSrc.slice(drawerSrc.indexOf("export type ProviderOption"), drawerSrc.indexOf("export type DrawerHeaderProps"));
+  const { stripTypeScriptTypes } = await import("node:module");
+  const moduleSource = `
+import { ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+import { COORDINATOR_PROFILES } from ${JSON.stringify(new URL("../server/coordinator-profiles.mjs", import.meta.url).href)};
+import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
+import { defaultSpawnConfigFor } from ${JSON.stringify(new URL("../src/antigravity.ts", import.meta.url).href)};
+const profileRoleName = name => name?.split(" - ")[0];
+${stripTypeScriptTypes(norm + switchers)}
 `;
-  const coordinatorDep = `import { COORDINATOR_PROFILES, defaultClaudeCoordinatorProfile } from ${JSON.stringify(new URL("../server/coordinator-profiles.mjs", import.meta.url).href)};`;
-  const modSrc = dep + coordinatorDep + js;
-  const mod = await import("data:text/javascript," + encodeURIComponent(modSrc));
+  return import(`data:text/javascript,${encodeURIComponent(moduleSource)}`);
+}
 
-  // Brainstorm role always lands on the target provider's Brainstorm profile (the original inversion bug).
-  assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Brainstorm - Gemini", "brainstorm").profile, "Brainstorm - Gemini");
-  assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Brainstorm - Claude", "brainstorm").profile, "Brainstorm - Gemini");
-  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Brainstorm - Gemini", "brainstorm").profile, "Brainstorm - Sonnet");
-  // Lead role always lands on the target provider's Lead profile.
-  assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Lead - Claude", "lead").profile, "Lead - Gemini");
-  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Lead - Gemini", "lead", "vibesquad").profile, "Lead - Claude");
-  // No role: an already-target profile stays as-is (never flipped back).
-  assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Review - Gemini").profile, "Review - Gemini");
-  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Review - Claude").profile, "Review - Claude");
-  // Current provider → null; non-Claude/Gemini targets → no profile.
-  assert.equal(mod.resolveProviderSwitchTarget("claude", "claude"), null);
-  const codex = mod.resolveProviderSwitchTarget("opencode", "codex");
-  assert.deepEqual([codex.provider, codex.model, codex.profile], ["codex", "", undefined]);
-  assert.deepEqual(mod.providerSwitchConfig(codex), { provider: "codex", modeId: "auto" });
-  assert.deepEqual(mod.providerSwitchConfig({ ...codex, model: "gpt-6.2-sol", thinkingOptionId: "high" }), {
-    provider: "codex", modeId: "auto", model: "gpt-6.2-sol", thinkingOptionId: "high",
-  });
+test("an active Acme registry provider appears as a drawer, handoff and phone destination", async () => {
+  const state = { providers: fixtureProviders, profiles: fixtureProfiles };
+  const { normalizeProviderId, providerSwitchOptions, nextProviderSwitchTarget, resolveProviderSwitchTarget, providerSwitchConfig } = await drawerSwitchHelpers();
+  for (const role of ["lead", "brainstorm"]) {
+    const choices = coordinatorSwitchChoices(state, role, "vibesquad");
+    const expected = orderedCoordinatorProviders(role, fixtureProviders).filter(p => p.status === "active").map(p => p.id);
+    assert.deepEqual(choices.map(choice => choice.profile.provider), expected);
+    const beforeAcme = expected[expected.indexOf("acme") - 1];
+    assert.equal(nextProviderChoice(choices, beforeAcme, choice => choice.profile.provider).label, "Acme");
+    const options = providerSwitchOptions(state, undefined, role, "vibesquad");
+    assert.equal(nextProviderSwitchTarget(options, beforeAcme).provider, "acme");
+    const target = resolveProviderSwitchTarget(options, beforeAcme, "acme");
+    assert.equal(target.profile, choices.find(choice => choice.label === "Acme").name);
+    assert.deepEqual(providerSwitchConfig(target), { provider: "acme", model: "acme-one", modeId: "build" });
+    assert.equal(nextProviderSwitchTarget(options, expected.at(-1)).provider, expected[0]);
+    // The phone can select Acme even when a different provider is next in the ring.
+    const current = expected.find(id => id !== beforeAcme && id !== "acme");
+    assert.notEqual(nextProviderSwitchTarget(options, current).provider, "acme");
+    assert.deepEqual(resolveProviderSwitchTarget(options, current, "acme"), target);
+  }
+  const workerOptions = providerSwitchOptions(state, "Review - Gemini");
+  assert.equal(resolveProviderSwitchTarget(workerOptions, "gemini", "acme").profile, "Review - Acme");
+  assert.equal(resolveProviderSwitchTarget(workerOptions, "agy", "antigravity-cli"), null);
+  assert.equal(normalizeProviderId("anthropic"), "claude");
+  assert.equal(normalizeProviderId("openai"), "codex");
+  const codex = resolveProviderSwitchTarget(workerOptions, "opencode", "codex");
+  assert.equal(codex.model, "");
+  assert.equal("model" in providerSwitchConfig(codex), false);
+  assert.equal(providerSwitchConfig({ ...codex, model: "gpt-6.2-sol", thinkingOptionId: "high" }).thinkingOptionId, "high");
   assert.match(agentSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(switchTarget\)/);
   assert.match(drawerSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(target\)/);
 });
 
-// ─── 2. stripBootPreamble: only the user's actual words survive ───
+test("phone provider list keeps disabled and unavailable rows visible with reasons", () => {
+  const providers = fixtureProviders.map(p => ({ ...p, disabled: p.id === "acme" }));
+  const profiles = [...fixtureProfiles, { name: "Lead - Preview", provider: "preview", role: "lead", model: "preview-one" }];
+  const state = { profiles, providers };
+  const rows = coordinatorProviderRows(state, "lead", "vibesquad");
+  assert.equal(rows.find(row => row.provider === "acme").reason, "Turned off in Settings");
+  assert.equal(rows.find(row => row.provider === "preview").reason, "Unavailable for switching");
+  assert.deepEqual(rows.filter(row => !row.reason).map(row => row.provider),
+    coordinatorSwitchChoices(state, "lead", "vibesquad").map(choice => choice.profile.provider));
+  const noProfiles = coordinatorProviderRows({ providers, profiles: [] }, "lead", "vibesquad");
+  assert.ok(noProfiles.some(row => row.reason === "No profile for this role"));
+  assert.ok(noProfiles.every(row => row.reason));
+});
+
+test("Overlord honors the Acme override and dormant lead, and falls back to active providers", () => {
+  const stateWithDisabled = (isDisabled) => ({
+    providers: fixtureProviders.map(p => ({ ...p, disabled: isDisabled(p.id) })),
+    profiles: fixtureProfiles,
+  });
+  const emptyHub = { team: { id: "sq1", lanes: [] }, lanes: [], members: [] };
+  const dormantHub = {
+    ...emptyHub,
+    members: [{ kind: "lead", laneId: "sq1", agent: { id: "old", status: "closed", provider: "acme" } }],
+  };
+  const state = stateWithDisabled(() => false);
+  const defaultProfile = overlordProfile(emptyHub, state);
+
+  assert.equal(overlordProfile(emptyHub, state, "Lead - Acme")?.name, "Lead - Acme");
+  assert.equal(overlordProfile(dormantHub, state)?.name, "Lead - Acme");
+  const acmeDisabled = stateWithDisabled(id => id === "acme");
+  assert.equal(overlordProfile(dormantHub, acmeDisabled), defaultProfile);
+  assert.equal(overlordProfile(emptyHub, acmeDisabled, "Lead - Acme"), defaultProfile);
+
+  assert.notEqual(defaultProfile.provider, "acme");
+  const defaultDisabled = stateWithDisabled(id => id === defaultProfile.provider);
+  const fallback = overlordProfile(emptyHub, defaultDisabled);
+  assert.ok(fallback);
+  assert.notEqual(fallback.provider, defaultProfile.provider);
+  assert.equal(overlordProfile(emptyHub, stateWithDisabled(id => id !== "acme"))?.name, "Lead - Acme");
+  assert.equal(overlordProfile(dormantHub, stateWithDisabled(() => true), "Lead - Acme"), undefined);
+});
+
+test("a disabled provider disappears from drawer, handoff and phone switchers even with a saved profile", async () => {
+  const { providerSwitchOptions, nextProviderSwitchTarget, resolveProviderSwitchTarget } = await drawerSwitchHelpers();
+  for (const disabled of fixtureProviders.filter(p => p.status === "active")) {
+    const state = {
+      providers: fixtureProviders.map(p => ({ ...p, disabled: p.id === disabled.id })),
+      profiles: fixtureProfiles,
+    };
+    for (const role of ["lead", "brainstorm"]) {
+      const preferred = coordinatorChoices({ ...state, providers: fixtureProviders }, role).choices.find(c => c.profile.provider === disabled.id).name;
+      const choices = coordinatorSwitchChoices(state, role, "vibesquad", preferred);
+      assert.ok(choices.every(choice => choice.profile.provider !== disabled.id));
+      assert.notEqual(selectCoordinator(choices, preferred, disabled.id)?.profile.provider, disabled.id);
+      const options = providerSwitchOptions(state, preferred, role, "vibesquad");
+      assert.ok(options.every(option => option.provider !== disabled.id));
+      assert.notEqual(nextProviderSwitchTarget(options, disabled.id)?.provider, disabled.id);
+      assert.equal(resolveProviderSwitchTarget(options, options[0].provider, disabled.id), null);
+    }
+    assert.ok(providerSwitchOptions(state).every(option => option.provider !== disabled.id));
+  }
+});
 
 test("stripBootPreamble strips provider-switch boot preambles down to the user message", async (t) => {
   const stripTypeScriptTypes = await strip(t);
@@ -186,7 +271,7 @@ test("provider dropdown stages the switch instead of restarting immediately", ()
 // ─── 5. seamless restart on sendWithBehavior ───
 
 test("sendWithBehavior switches and sends on the staged provider", () => {
-  assert.match(agentSrc, /const \[stagedSwitch, setStagedSwitchState\] = useState<ProviderSwitchTarget \| null>\(\(\) => stagedSwitchByAgent\.get\(agent\.id\) \?\? null\);/);
+  assert.match(agentSrc, /const \[pendingSwitch, setStagedSwitchState\] = useState<ProviderSwitchTarget \| null>\(\(\) => stagedSwitchByAgent\.get\(agent\.id\) \?\? null\);/);
   assert.match(agentSrc, /useEffect\(\(\) => \{\s*setStagedSwitchState\(stagedSwitchByAgent\.get\(agent\.id\) \?\? null\);\s*\}, \[agent\.id\]\);/);
   // The queue branch must skip when a switch is staged.
   assert.match(agentSrc, /shouldQueueOnSend\(agent\.status, forceImmediate\) &&\s*!stagedSwitch &&/);

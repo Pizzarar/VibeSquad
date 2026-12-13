@@ -7,9 +7,10 @@ import { runnerSpawn } from "./runnerBridge";
 import { providerSpec } from "./pixel";
 import { kindOf } from "./teams";
 import { openAgentInTab } from "./panes";
+import { useProfiles } from "./profiles";
 import { setLastBrainstormProfile } from "./pinActions";
 import {
-  PROVIDER_OPTIONS,
+  providerSwitchOptions,
   buildProviderModelOptions,
   effectiveStagedSwitch,
   showProviderSwitchBtn,
@@ -17,7 +18,7 @@ import {
   modesFor,
   nextModeInCycle,
   normalizeProviderId,
-  oppositeProviderTarget,
+  nextProviderSwitchTarget,
   providerModelsCache,
   providerSwitchConfig,
   resolveProviderSwitchTarget,
@@ -37,7 +38,7 @@ export type UseAgentConfigArgs = {
   agent: PaseoAgent;
   active: boolean;
   isBs: boolean;
-  onSuccessor?: () => void;
+  onSuccessor?: (profileName?: string) => void;
   doRestart: (reason: string, pendingPrompt?: string, profileName?: string, model?: string, modeId?: string, thinkingOptionId?: string | null) => Promise<unknown>;
   stagedSwitch?: ProviderSwitchTarget | null;
   onStageSwitch?: (target: ProviderSwitchTarget | null) => void;
@@ -46,6 +47,12 @@ export type UseAgentConfigArgs = {
 };
 
 export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch, enabled = true }: UseAgentConfigArgs) {
+  const profilesState = useProfiles();
+  const agentLabels = (agent.labels ?? {}) as Record<string, string>;
+  const laneId = agentLabels.lane || agentLabels.lead;
+  const kind = kindOf(agent);
+  const role = kind === "lead" ? "lead" : isBs ? "brainstorm" : undefined;
+  const providerOptions = providerSwitchOptions(profilesState, agentLabels.profile, role, laneId);
   const [modeBusy, setModeBusy] = useState(false);
   const [modelValue, setModelValue] = useState(agent.model ?? "");
   const [customModelMode, setCustomModelMode] = useState(false);
@@ -57,7 +64,8 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const [reloadError, setReloadError] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [internalStagedSwitch, setInternalStagedSwitch] = useState<ProviderSwitchTarget | null>(null);
-  const staged = effectiveStagedSwitch(stagedSwitch !== undefined ? stagedSwitch : internalStagedSwitch, agent.provider);
+  const pendingSwitch = effectiveStagedSwitch(stagedSwitch !== undefined ? stagedSwitch : internalStagedSwitch, agent.provider);
+  const staged = providerOptions.some(option => option.provider === pendingSwitch?.provider) ? pendingSwitch : null;
   const stageSwitch = (target: ProviderSwitchTarget | null) => {
     if (onStageSwitch) onStageSwitch(target);
     else setInternalStagedSwitch(target);
@@ -131,13 +139,9 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   );
   const modelListId = `drawer-model-list-${agent.id}`;
 
-  const agentLabels = (agent.labels ?? {}) as Record<string, string>;
-  const laneId = agentLabels.lane || agentLabels.lead;
-  const switchTarget = oppositeProviderTarget(agent.provider, agentLabels.profile);
-  // Provider switch: one handler shared by the dropdown and the legacy ⇄ button (compact bar + full drawer).
+  const switchTarget = nextProviderSwitchTarget(providerOptions, agent.provider);
   const switchToProvider = async (targetProviderId: string) => {
-    const role = kindOf(agent);
-    const target = resolveProviderSwitchTarget(agent.provider, targetProviderId, agentLabels.profile, role === "lead" || isBs ? (role === "lead" ? "lead" : "brainstorm") : undefined, laneId);
+    const target = resolveProviderSwitchTarget(providerOptions, agent.provider, targetProviderId);
     if (!target) return;
     const nextProfile = target.profile;
     setSwitchBusy(true);
@@ -152,7 +156,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
           ...agent,
           provider: target.provider,
           model: target.model,
-          currentModeId: target.modeId,
+          currentModeId: target.modeId ?? null,
           labels: nextLabels,
         });
         return;
@@ -161,7 +165,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
       // A Lead's live labels.profile must stay intact: the successor is spawned, this agent isn't flipped in place.
       if (kindOf(agent) !== "lead") await updateAgent(agent.id, { labels: nextLabels });
       if (kindOf(agent) === "lead" && onSuccessor) {
-        onSuccessor();
+        onSuccessor(nextProfile);
       } else if (isBs) {
         await doRestart("provider-switch", undefined, nextProfile);
       } else {
@@ -171,7 +175,8 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
             cwd: agent.cwd,
             title: agent.title ?? agent.id,
           },
-          labels: nextLabels,
+          labels: { ...nextLabels, "profile-override": "1" },
+          env: { VS_PROFILE_OVERRIDE: "1" },
         });
         const newId = spawned?.id;
         if (spawned) upsertLocalAgent(spawned);
@@ -187,53 +192,46 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
     <button
       data-testid="drawer-switch-provider-btn"
       className="btn ghost small"
-      title={`Switch this ${kindOf(agent) || "agent"} from ${agent.provider} to ${switchTarget.label.replace("⇄ Switch to ", "")}`}
+      title={`Switch this ${kindOf(agent) || "agent"} from ${effectiveProv.name} to ${switchTarget.label}`}
+      aria-label={`Switch to ${switchTarget.label}`}
       disabled={switchBusy}
       onClick={() => void switchToProvider(switchTarget.provider)}
     >
-      {switchBusy ? "…" : switchTarget.label}
+      {switchBusy ? "…" : <>⇄ <span className="drawer-switch-verb">Switch to </span>{switchTarget.label}</>}
     </button>
   ) : null;
-  const currentProviderId = normalizeProviderId(agent.provider);
-  const providerKnown = PROVIDER_OPTIONS.some((o) => o.id === currentProviderId);
-  // A Buddy/Lead picks its provider through its profile, which only exists for Claude/Gemini.
-  const profileBound = isBs || kindOf(agent) === "lead";
+  const effectiveProviderId = normalizeProviderId(effectiveProvider);
+  const providerKnown = providerOptions.some(option => option.provider === effectiveProviderId);
+  const currentProviderKnown = providerOptions.some(option => option.provider === normalizeProviderId(agent.provider));
   const providerSelect = (
     <select
       data-testid="drawer-provider-select"
       className="drawer-provider-select"
       style={{ "--prov-color": effectiveProv.color } as React.CSSProperties}
-      value={providerKnown ? normalizeProviderId(effectiveProvider) : effectiveProvider}
-      disabled={switchBusy || !!agent.archivedAt}
+      value={providerKnown ? effectiveProviderId : ""}
+      disabled={switchBusy || !!agent.archivedAt || (providerOptions.length === 0 && !staged)}
       aria-label="Provider"
-      title={`Provider: ${effectiveProvider}`}
+      title={`Provider: ${effectiveProv.name}`}
       onChange={(e) => {
         const val = e.target.value;
         // Choosing the current provider again just clears any pending staged switch.
-        if (normalizeProviderId(val) === normalizeProviderId(agent.provider)) {
+        if (!val || normalizeProviderId(val) === normalizeProviderId(agent.provider)) {
           stageSwitch(null);
           setModelValue(agent.model ?? "");
           return;
         }
         // Stage the switch in the top bar only; the actual restart/creation happens on the next send.
-        const role = kindOf(agent);
-        const target = resolveProviderSwitchTarget(
-          agent.provider,
-          val,
-          agentLabels.profile,
-          role === "lead" || isBs ? (role === "lead" ? "lead" : "brainstorm") : undefined,
-          laneId,
-        );
+        const target = resolveProviderSwitchTarget(providerOptions, agent.provider, val);
         if (!target) return;
         stageSwitch(target);
         setModelValue(target.model);
         if (isBs && target.profile) setLastBrainstormProfile(target.profile);
       }}
     >
-      {!providerKnown && <option value={effectiveProvider}>{effectiveProvider}</option>}
-      {PROVIDER_OPTIONS.map((o) => (
-        <option key={o.id} value={o.id} disabled={profileBound && o.id !== "claude" && o.id !== "antigravity-cli" && o.id !== normalizeProviderId(effectiveProvider)}>
-          {o.label}
+      {!currentProviderKnown && <option value="" disabled={!staged}>{staged ? "Cancel staged switch" : `${effectiveProv.symbol} ${effectiveProv.name} (off)`}</option>}
+      {providerOptions.map(({ provider, label }) => (
+        <option key={provider} value={provider}>
+          {providerSpec(provider, label).symbol} {label}
         </option>
       ))}
     </select>
@@ -328,7 +326,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               data-testid="drawer-model-input"
               className="drawer-model-input drawer-cfg-ctl drawer-cfg-w120 drawer-cfg-h18"
               aria-label="Model"
-              title={`Custom model (${effectiveProvider})`}
+              title={`Custom model (${effectiveProv.name})`}
               list={modelListId}
               value={modelValue}
               autoFocus
@@ -366,7 +364,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
               data-testid="drawer-model-select"
               className="drawer-model-input drawer-cfg-ctl drawer-cfg-w120"
               aria-label="Model"
-              title={`Model (${effectiveProvider})`}
+              title={`Model (${effectiveProv.name})`}
               value={staged?.model ?? (modelValue || modelOptions[0] || "")}
               onChange={(e) => {
                 const val = e.target.value;
@@ -381,7 +379,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
                 }
               }}
             >
-              {staged?.provider === "codex" && <option value="">Session default</option>}
+              {staged && !staged.model && <option value="">Session default</option>}
               {modelOptions.map((m) => (
                 <option key={m} value={m}>
                   {m}

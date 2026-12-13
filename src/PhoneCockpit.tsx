@@ -1,8 +1,9 @@
-import { defaultClaudeCoordinatorProfile } from "../server/coordinator-profiles.mjs";
+import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
+import { useProfiles } from "./profiles";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
-import { oppositeProviderTarget } from "./DrawerHeader";
+import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
 import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions";
 import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
@@ -34,6 +35,9 @@ import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
 import { brainstormUsedTokens, type Member, type TeamView } from "./teams";
 import { cleanTitle } from "./ui";
+import { Modal } from "./TeamActions";
+import { HandoffModal } from "./HandoffModal";
+import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 
 // E1 (docs/PLAN_ANDROID_END_STATE.md): the whole phone UI. The Trinity (Overlord, RiffBot, Bugs; idea-463) plus an opened Buddy, one chat each, no desktop chrome and no way back to it.
 // Chats are the existing AgentDrawer in chatOnly mode, so Timeline, composer and needs-you handling are reused, not forked.
@@ -48,7 +52,8 @@ type Props = {
   bugSlot?: ReactNode;
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
-  onSuccessor: (id: string) => void;
+  onSuccessor: (id: string, profileName?: string) => void;
+  onHandoffCreated: (id: string) => void;
   onSpinUp: (pin: Pin, profile?: string) => void;
   onSpinUpOverlord: (view: TeamView, profileName?: string) => void;
   overlordBusy?: boolean;
@@ -195,24 +200,32 @@ function useHostStatus(open: boolean): HostStatus | null {
   return st;
 }
 
-export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSlot, onSuccessor, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   const [vibe] = usePref("app.vibe");
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
   const [squadMenu, setSquadMenu] = useState(false);
-  const [defaultProv, setDefaultProv] = useState<"claude" | "gemini">(() =>
-    /gemini/i.test(getLastBrainstormProfile()) ? "gemini" : "claude",
-  );
+  const profilesState = useProfiles();
+  const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
+  const [stagedDefault, setStagedDefault] = useState<string | null>(null);
+  const [providerPicker, setProviderPicker] = useState<{ agentId: string; provider: string } | null>(null);
+  const [switchError, setSwitchError] = useState("");
   const [switching, setSwitching] = useState(false);
+  const switchInFlight = useRef(false);
   const host = useHostStatus(menu);
 
-  const chooseDefaultProv = (next: "claude" | "gemini") => {
-    setDefaultProv(next);
-    setLastBrainstormProfile(next === "gemini" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm"));
+  const providerChoices = coordinatorSwitchChoices(profilesState, "brainstorm", "", preferredProfile);
+  const stagedDefaultChoice = providerChoices.find(choice => choice.profile.provider === stagedDefault);
+  const defaultProv = selectCoordinator(providerChoices, preferredProfile)?.profile.provider;
+  const chooseDefaultProfile = (name: string) => {
+    setPreferredProfile(name);
+    setStagedDefault(null);
+    setLastBrainstormProfile(name);
   };
-  const brainstormProfile = (lane: string) => defaultProv === "gemini" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", lane);
+  const brainstormProfile = (lane: string) =>
+    selectCoordinator(coordinatorSwitchChoices(profilesState, "brainstorm", lane), undefined, defaultProv)?.name;
 
   // E2's contract: openBuddy(laneId) (phoneCockpitLogic.ts) lands here.
   const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);
@@ -233,7 +246,9 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
 
   const shown = effectiveSurface(surface, buddyLane);
   const zones = skyZonesFor(view);
-  const overlordProfile = defaultProv === "gemini" ? "Lead - Gemini" : defaultClaudeCoordinatorProfile("lead", zones.hub?.lane.id);
+  const overlordProfile = selectCoordinator(
+    coordinatorSwitchChoices(profilesState, "lead", zones.hub?.lane.id ?? ""), undefined, defaultProv,
+  )?.name;
   const restartState = host?.restartRequest?.state ?? null;
   const health = hostHealthLine(runnerConn, host?.hostLabel, restartState);
   const buddy = buddyOf(view, buddyLane);
@@ -243,34 +258,44 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
     shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : buddy;
   const activeProv = activeMember ? providerSpec(activeMember.agent.provider) : null;
   const phoneWhy = activeMember ? drawerSpawnWhy((activeMember.agent.labels ?? {}) as Record<string, string>, activeMember.agent.model, false) : "";
-  const switchTarget = activeMember
-    ? oppositeProviderTarget(activeMember.agent.provider, (activeMember.agent.labels as Record<string, string> | undefined)?.profile)
-    : null;
+  const activeRole = activeMember?.kind;
+  const activeLabels = activeMember?.agent.labels as Record<string, string> | undefined;
+  const laneId = activeMember?.laneId || activeLabels?.lane || "";
+  const activeProvider = activeMember?.agent.provider ?? "";
+  const switchOptions = activeRole === "lead" || activeRole === "brainstorm"
+    ? providerSwitchOptions(profilesState, activeLabels?.profile, activeRole, laneId)
+    : [];
+  const switchRows = activeRole === "lead" || activeRole === "brainstorm"
+    ? coordinatorProviderRows(profilesState, activeRole, laneId, activeLabels?.profile)
+    : [];
+  const picker = providerPicker?.agentId === activeMember?.agent.id ? providerPicker : null;
+  const currentProvider = normalizeProviderId(activeProvider);
+  const hasDestination = switchOptions.some(option => option.provider !== currentProvider);
+  const stagedTarget = picker?.provider ? resolveProviderSwitchTarget(switchOptions, activeProvider, picker.provider) : null;
 
   const onSwitchActiveProvider = async () => {
-    if (!activeMember || !switchTarget || switching) return;
-    const nextDefault = switchTarget.provider === "antigravity-cli" ? "gemini" : "claude";
-    chooseDefaultProv(nextDefault);
-    if (activeMember.kind === "brainstorm") {
-      const laneId = activeMember.laneId || (activeMember.agent.labels as Record<string, string> | undefined)?.lane || "";
-      const nextProfile = switchTarget.provider === "antigravity-cli" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", laneId);
-      setLastBrainstormProfile(nextProfile);
-      setSwitching(true);
-      try {
-        await triggerBrainstormRestart({
-          agent: activeMember.agent,
-          teamId: view?.team.id ?? ((activeMember.agent.labels as any)?.team ?? ""),
-          laneId,
-          reason: "provider-switch",
-          usedTokens: brainstormUsedTokens(activeMember.agent),
-          profileName: nextProfile,
-        });
-      } finally {
-        setSwitching(false);
-      }
-      return;
+    if (activeMember?.kind !== "brainstorm" || !stagedTarget?.profile || switchInFlight.current) return;
+    const nextProfile = stagedTarget.profile;
+    switchInFlight.current = true;
+    setSwitching(true);
+    setSwitchError("");
+    try {
+      await triggerBrainstormRestart({
+        agent: activeMember.agent,
+        teamId: view?.team.id ?? activeLabels?.team ?? "",
+        laneId,
+        reason: "provider-switch",
+        usedTokens: brainstormUsedTokens(activeMember.agent),
+        profileName: nextProfile,
+      });
+      chooseDefaultProfile(nextProfile);
+      setProviderPicker(null);
+    } catch (error) {
+      setSwitchError(error instanceof Error ? error.message : String(error));
+    } finally {
+      switchInFlight.current = false;
+      setSwitching(false);
     }
-    onSuccessor(activeMember.agent.id);
   };
 
   const pick = (s: PhoneSurface) => {
@@ -283,29 +308,29 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
   if (shown === "overlord") {
     const m = zones.overlord.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={() => onSuccessor(m.agent.id)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
     ) : (
-      <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view ? () => onSpinUpOverlord(view, overlordProfile) : undefined} />
+      <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && overlordProfile ? () => onSpinUpOverlord(view, overlordProfile) : undefined} />
     );
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={() => onSuccessor(m.agent.id)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
     ) : (
-      <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
+      <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
   } else if (shown === "bugs") {
     const m = bugs.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={() => onSuccessor(m.agent.id)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
     ) : bugs.pin ? (
-      <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={() => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id))} />
+      <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={defaultProv ? () => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id)) : undefined} />
     ) : (
       <Empty what="No Bugs lane in this Squad yet." action="" />
     );
   } else {
     body = buddy ? (
-      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={() => onSuccessor(buddy.agent.id)} />
+      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(buddy.agent.id, profile)} />
     ) : (
       <Empty what={`@${buddyLane} Buddy isn't running.`} action="" />
     );
@@ -407,28 +432,20 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
           >
             Usage · quota &amp; stats
           </button>
-          <div className="phone-seg-group" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
-            <span className="phone-lanes-head">PROVIDER</span>
-            <div className="phone-seg-row">
-              <button
-                type="button"
-                className={`phone-seg-btn ${defaultProv === "claude" ? "on" : ""}`}
-                data-testid="phone-provider-claude"
-                aria-pressed={defaultProv === "claude"}
-                onClick={() => chooseDefaultProv("claude")}
-              >
-                ✶ Claude
+          <div className="phone-provider-list" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
+            <span className="phone-lanes-head">DEFAULT PROVIDER</span>
+            {providerChoices.length === 0 && <p className="muted small">{NO_ACTIVE_PROVIDERS}</p>}
+            <PhoneProviderList
+              rows={coordinatorProviderRows(profilesState, "brainstorm", "", preferredProfile)}
+              current={defaultProv}
+              staged={stagedDefaultChoice?.profile.provider}
+              onPick={provider => setStagedDefault(provider === stagedDefault ? null : provider)}
+            />
+            {stagedDefaultChoice && (
+              <button type="button" className="btn hot" onClick={() => chooseDefaultProfile(stagedDefaultChoice.name)}>
+                Apply default
               </button>
-              <button
-                type="button"
-                className={`phone-seg-btn ${defaultProv === "gemini" ? "on" : ""}`}
-                data-testid="phone-provider-gemini"
-                aria-pressed={defaultProv === "gemini"}
-                onClick={() => chooseDefaultProv("gemini")}
-              >
-                ◆ Gemini
-              </button>
-            </div>
+            )}
           </div>
           <div className="phone-lanes" data-testid="phone-lanes">
             <div className="phone-lanes-head">TEAMS</div>
@@ -442,7 +459,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
                 data-state={r.state}
                 onClick={() => {
                   const profile = brainstormProfile(r.laneId);
-                  if (r.state === "none") onSpinUp(r.pin, profile);
+                  if (r.state === "none" && profile) onSpinUp(r.pin, profile);
                   openBuddy(r.laneId);
                   setMenu(false);
                 }}
@@ -488,18 +505,59 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
                 </span>
               )}
             </span>
-            {switchTarget && (
+            {switchRows.length > 0 && (
               <button
                 type="button"
                 className="btn ghost small phone-switch-provider-btn"
                 data-testid="phone-switch-provider-btn"
                 disabled={switching}
-                onClick={() => void onSwitchActiveProvider()}
+                onClick={() => {
+                  setSwitchError("");
+                  setProviderPicker({ agentId: activeMember.agent.id, provider: "" });
+                }}
               >
-                {switching ? "Switching…" : switchTarget.label}
+                {hasDestination ? "Switch provider" : "View providers"}
               </button>
             )}
+            {(activeRole === "lead" || activeRole === "brainstorm") && switchOptions.length === 0 && (
+              <span className="phone-provider-empty muted small">{NO_ACTIVE_PROVIDERS}</span>
+            )}
           </div>
+        )}
+        {picker && activeMember?.kind === "lead" && view && (
+          <HandoffModal
+            view={view}
+            lead={activeMember}
+            pickProvider
+            onClose={() => setProviderPicker(null)}
+            onCreated={(id, provider) => {
+              const buddyDefault = providerChoices.find(choice => choice.profile.provider === provider);
+              if (buddyDefault) chooseDefaultProfile(buddyDefault.name);
+              onHandoffCreated(id);
+            }}
+          />
+        )}
+        {picker && activeMember?.kind === "brainstorm" && (
+          <Modal
+            title="Switch provider"
+            className="phone-provider-dialog"
+            onClose={() => { if (!switchInFlight.current) setProviderPicker(null); }}
+            footer={hasDestination && (
+              <button type="button" className="btn hot" data-testid="phone-apply-provider" disabled={switching || !stagedTarget?.profile} onClick={() => void onSwitchActiveProvider()}>
+                {switching ? "Restarting…" : "Restart"}
+              </button>
+            )}
+          >
+            {!hasDestination && <p className="muted small">{switchOptions.length ? "No other active providers" : NO_ACTIVE_PROVIDERS}</p>}
+            <PhoneProviderList
+              rows={switchRows}
+              current={currentProvider}
+              staged={stagedTarget?.provider}
+              busy={switching}
+              onPick={provider => setProviderPicker({ ...picker, provider })}
+            />
+            {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
+          </Modal>
         )}
         <div className="phone-chat">{body}</div>
       </div>

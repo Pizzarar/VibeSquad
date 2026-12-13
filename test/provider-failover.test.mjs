@@ -3,7 +3,6 @@ import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -27,7 +26,6 @@ import {
   toPaseoSpawnConfig,
 } from "../server/profiles.mjs";
 import { spawnEnvFor } from "../src/spawn-env.ts";
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -217,55 +215,17 @@ test("5. spawnEnvFor injects CLAUDE_CODE_ENTRYPOINT=Paseo for Claude provider wh
   );
 });
 
-test("6. oppositeProviderTarget and switch buttons in DrawerHeader.tsx and HandoffModal.tsx", async () => {
-  const drawerSrc = readFileSync(resolve(ROOT, "src", "DrawerHeader.tsx"), "utf8") + readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8");
+test("6. drawer switches and Lead handoffs use the active provider choices", () => {
+  const drawerSrc = readFileSync(resolve(ROOT, "src", "useAgentConfig.tsx"), "utf8");
   const handoffSrc = readFileSync(resolve(ROOT, "src", "HandoffModal.tsx"), "utf8");
-
+  const appSrc = readFileSync(resolve(ROOT, "src", "App.tsx"), "utf8");
   assert.match(drawerSrc, /data-testid="drawer-switch-provider-btn"/);
-  assert.match(drawerSrc, /⇄ Switch to Gemini/);
-  assert.match(drawerSrc, /⇄ Switch to Claude/);
-  assert.match(drawerSrc, /export function oppositeProviderTarget/);
-
+  assert.match(drawerSrc, /nextProviderSwitchTarget\(providerOptions, agent\.provider\)/);
+  assert.match(drawerSrc, /onSuccessor\(nextProfile\)/);
+  assert.match(appSrc, /initialProfileName=\{successor\?\.profileName\}/);
   assert.match(handoffSrc, /data-testid="handoff-switch-provider-btn"/);
-  assert.match(handoffSrc, /findProfile\(inherited, profiles, laneId\)/);
-  assert.match(handoffSrc, /findProfile\(targetProfileName, profiles, laneId\)/);
-  assert.match(handoffSrc, /Switch Provider \(Claude ↔ Gemini\)/);
-
-  // Extract and execute oppositeProviderTarget directly from DrawerHeader.tsx
-  const startIdx = drawerSrc.indexOf("const COUNTERPART_PROFILE_MAP");
-  const endMarker = "export type DrawerHeaderProps";
-  const endIdx = drawerSrc.indexOf(endMarker);
-  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate oppositeProviderTarget block in DrawerHeader.tsx");
-  const normalize = drawerSrc.match(/export function normalizeProviderId[\s\S]*?\r?\n}\r?\n/)?.[0];
-  assert.ok(normalize);
-  const tsSnippet = normalize + drawerSrc.slice(startIdx, endIdx);
-  // src imports GEMINI_TOP_MODEL from server/model-ids.mjs; the extracted snippet gets the same value inline.
-  const jsSnippet = `import { providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
-const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
-${stripTypeScriptTypes(tsSnippet)}`;
-  const mod = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(jsSnippet)}`);
-
-  const toGemini = mod.oppositeProviderTarget("claude", "Lead - Claude");
-  assert.deepEqual(toGemini, {
-    provider: "antigravity-cli",
-    model: "gemini-4-neon",
-    providerSpec: "antigravity-cli/gemini-4-neon",
-    modeId: "accept-edits",
-    label: "⇄ Switch to Gemini",
-    profile: "Lead - Gemini",
-  });
-
-  const toClaude = mod.oppositeProviderTarget("antigravity-cli", "Brainstorm - Gemini");
-  assert.deepEqual(toClaude, {
-    provider: "claude",
-    model: "claude-opus-5-5",
-    providerSpec: "claude/claude-opus-5-5",
-    modeId: "auto",
-    label: "⇄ Switch to Claude",
-    profile: "Brainstorm - Claude",
-  });
-
-  assert.equal(mod.oppositeProviderTarget("opencode", "Mechanical - DSF"), null);
+  assert.match(handoffSrc, /coordinatorSwitchChoices\(profilesState, "lead", laneId, preferred\)/);
+  assert.match(handoffSrc, /setPreferred\(nextChoice\.name\)/);
 });
 
 test("7. canonical role/tier names resolve to their primary profiles", () => {

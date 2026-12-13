@@ -7,7 +7,7 @@ import type { ProviderQuotaView } from "./antigravity";
 import { dismissStaleBuild, dismissUpdateBanner, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
 import { archiveAgent, detachAgent, getPaseoState, loadArchived, retireAgent, spawnTeamAgent, updateAgent, upsertLocalAgent, usePaseo } from "./paseo";
 import { defaultSpawnConfigFor } from "./antigravity";
-import { findProfile, getProfiles } from "./profiles";
+import { getProfilesState } from "./profiles";
 import { DEMO } from "./demoFlag";
 import {
   AGENT_TYPE_LABEL,
@@ -99,7 +99,7 @@ import { SquadQueue } from "./SquadQueue";
 import { SquadFloor } from "./SquadFloor";
 import { SkyZones } from "./SkyZones";
 import { HubPages } from "./HubPages";
-import { fetchHubCwd, hubOverlordError, hubSpinUpError, overlordProfileName, skyZoneIds, skyZonesFor, spinUpOverlord } from "./skyZonesLogic";
+import { fetchHubCwd, hubOverlordError, hubSpinUpError, overlordProfile, skyZoneIds, skyZonesFor, spinUpOverlord } from "./skyZonesLogic";
 import { FullToggle, PinGrid, QuickBugsChip, QuickWorkflowsChip, SidebarPins, SquadsHome, setFullView, useFullView, type PinHandler } from "./PinGrid";
 import { hubPinForSquad, pinsForSquad, type Pin } from "./pins";
 import { popAction, urlAgentFor } from "./pinFocusLogic";
@@ -1520,7 +1520,7 @@ export function App() {
     const id = setInterval(() => void loadUpdaterStatus(), 60_000);
     return () => clearInterval(id);
   }, []);
-  const [successorId, setSuccessorId] = useState<string | null>(null);
+  const [successor, setSuccessor] = useState<{ id: string; profileName?: string } | null>(null);
   const [teamId, setTeamId] = useState(() => parseUrlState(location.search).team ?? (getRestoreLastView() ? localStorage.getItem("vs.team") : null) ?? views[0]?.team.id ?? "efi");
   const { needsSetup: profilesNeedSetup, setupDismissed: profilesSetupDismissed } = useProfiles();
   const [collapsedTeams, setCollapsedTeams] = useState<Set<string>>(() => readCollapsedTeams());
@@ -1818,7 +1818,7 @@ export function App() {
   const openAddBuddy = useCallback(() => setModal("add-buddy"), []);
   const openNewAgent = useCallback(() => setModal("new-agent"), []);
   const openNewSquad = useCallback(() => setModal("new-squad"), []);
-  const onSuccessor = useCallback((m: Member) => setSuccessorId(m.agent.id), []);
+  const onSuccessor = useCallback((m: Member) => setSuccessor({ id: m.agent.id }), []);
   // Pin click (grid tile, sidebar pin, rail tile): focus that Team's Brainstorm in the middle with the
   // other pins in the right rail; a pin with no live Brainstorm quick-starts one from its brief.
   const onQuickStart = useCallback<PinHandler>((pin) => {
@@ -1841,14 +1841,12 @@ export function App() {
   const onSpinUpOverlord = useCallback((view: TeamView, profileOverride?: string): Promise<string | undefined> => {
     setOverlordBusy(true);
     setOverlordErr(null);
-    const profileName = profileOverride || overlordProfileName(view);
-    const profile = findProfile(profileName, getProfiles());
+    const profile = overlordProfile(view, getProfilesState(), profileOverride);
     return spinUpOverlord(view, {
       spawn: spawnTeamAgent,
       retire: (m) => retireAgent(m.agent),
       profile,
-      profileName,
-      defaults: defaultSpawnConfigFor(profile?.provider ?? (profileName === "Lead - Gemini" ? "antigravity-cli" : "claude")),
+      defaults: profile && defaultSpawnConfigFor(profile.provider),
       resolveCwd: (hub) => fetchHubCwd(hub),
     })
       .catch((e): undefined => { setOverlordErr({ squadId: view.team.id, message: e?.message ?? String(e) }); return undefined; })
@@ -2010,7 +2008,7 @@ export function App() {
     [openNewAgent, openSettings],
   );
   const onPaletteAgent = useCallback((m: Member) => onAgent(m.team.id, m.agent.id), [onAgent]);
-  const paneSuccessor = useCallback((id: string) => setSuccessorId(id), []);
+  const paneSuccessor = useCallback((id: string, profileName?: string) => setSuccessor({ id, profileName }), []);
 
   // Entering focus with nothing open shows the team's brainstorm or lead (opens it; never spawns).
   const defaultFocusAgentId =
@@ -2019,7 +2017,7 @@ export function App() {
   useEffect(() => {
     if (focus && defaultFocusAgentId && !getPanes().leftTabs.length) openAgent(defaultFocusAgentId);
   }, [focus, defaultFocusAgentId]);
-  const successorLead = successorId ? members.find((m) => m.agent.id === successorId && m.kind === "lead") : undefined;
+  const successorLead = successor ? members.find((m) => m.agent.id === successor.id && m.kind === "lead") : undefined;
   const unassignedMembers = useMemo(
     () =>
       members.filter(
@@ -2090,7 +2088,8 @@ export function App() {
         <HandoffModal
           view={views.find((v) => v.team.id === successorLead.team.id) ?? view!}
           lead={successorLead}
-          onClose={() => setSuccessorId(null)}
+          initialProfileName={successor?.profileName}
+          onClose={() => setSuccessor(null)}
           onCreated={selectAgent}
         />
       )}
@@ -2116,6 +2115,7 @@ export function App() {
         onSquad={onTeam}
         runnerConn={runnerConn}
         onSuccessor={paneSuccessor}
+        onHandoffCreated={selectAgent}
         onSpinUp={onSpinUpPin}
         onSpinUpOverlord={onSpinUpOverlord}
         overlordBusy={overlordBusy}
