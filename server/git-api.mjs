@@ -6,7 +6,7 @@
 // validated folder directly inside it.
 import { execFile } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { handleGitWatch } from "./git-watch.mjs";
 
 export const GIT_PREFIX = "/__vibesquad/git/";
@@ -388,7 +388,7 @@ async function ghRepos(runGh, projectsDir) {
   const repos = (Array.isArray(list) ? list : [])
     .map((x) => ({ nameWithOwner: str(x?.full_name, 201), name: str(x?.name, 100), description: str(x?.description, 300), isPrivate: x?.private === true, updatedAt: str(x?.updated_at, 40) }))
     .filter((x) => parseGithubRepoSpec(x.nameWithOwner) === x.nameWithOwner);
-  return { repos, projectsDir };
+  return { repos, projectsDir, pathSeparator: sep };
 }
 
 /** Clone `body.repo` into projectsDir/<folderName || repo name>; an existing checkout of the same repo is reused. */

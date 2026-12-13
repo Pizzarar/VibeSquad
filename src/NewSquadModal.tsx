@@ -9,7 +9,7 @@ import {
 import { slugLaneId, type Pin, type PinLane } from "./pins";
 import { useProfiles } from "./profiles";
 import { Modal } from "./TeamActions";
-import { buildNewSquadTeamDef } from "./newSquadDef";
+import { buildNewSquadTeamDef, githubCloneHintPath } from "./newSquadDef";
 import { isRemote } from "./remoteSession";
 import { DEMO } from "./demoFlag";
 
@@ -68,7 +68,9 @@ async function ghJson<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(ghHttpError(res.status, j));
   return j as T;
 }
-const fetchGhRepos = () => fetch("/__vibesquad/git/gh-repos").then((r) => ghJson<{ repos: GhRepo[]; projectsDir: string }>(r));
+const fetchGhRepos = () => fetch("/__vibesquad/git/gh-repos").then((r) =>
+  ghJson<{ repos: GhRepo[]; projectsDir: string; pathSeparator?: "/" | "\\" }>(r),
+);
 const cloneGhRepo = (repo: string) =>
   fetch("/__vibesquad/git/gh-clone", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ repo }) }).then((r) =>
     ghJson<{ ok: true; path: string; reused: boolean }>(r),
@@ -141,6 +143,7 @@ export function NewSquadModal({
   const [ghPicked, setGhPicked] = useState<string | null>(null);
   const [ghRepos, setGhRepos] = useState<GhRepo[] | null>(null);
   const [ghDir, setGhDir] = useState("");
+  const [ghPathSeparator, setGhPathSeparator] = useState<"/" | "\\">();
   const [ghErr, setGhErr] = useState("");
 
   const [preferred, setSelectedProfile] = useState("");
@@ -165,7 +168,7 @@ export function NewSquadModal({
     if (!github || ghRepos !== null) return;
     if (DEMO) {
       setGhRepos(DEMO_GH_REPOS);
-      setGhDir("C:\\Users\\you\\projects");
+      setGhDir("projects");
       return;
     }
     let live = true;
@@ -175,6 +178,7 @@ export function NewSquadModal({
         if (!live) return;
         setGhRepos(Array.isArray(r.repos) ? r.repos : []);
         setGhDir(r.projectsDir ?? "");
+        setGhPathSeparator(r.pathSeparator);
       },
       (e) => {
         if (!live) return;
@@ -361,8 +365,7 @@ export function NewSquadModal({
           </div>
           {ghDir && (
             <div className="muted small" style={{ marginTop: 4 }} data-testid="new-squad-github-dest">
-              Clones into {ghDir}
-              {ghSpec ? `\\${ghSpec.split("/")[1]}` : ""} (an existing checkout of the same repo is reused)
+              Clones into {githubCloneHintPath(ghDir, ghSpec, ghPathSeparator)} (an existing checkout of the same repo is reused)
             </div>
           )}
         </div>
