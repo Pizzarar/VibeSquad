@@ -165,6 +165,13 @@ export async function vsServerHeaders(ctx) {
   return {}; // the owner header is minted only inside fetchWithLocalToken, after the listener proved it holds the token
 }
 
+function requestAsAgent(ctx, route, { method, body, headers, port, timeoutMs }) {
+  return (ctx.fetch ?? fetch)(`http://127.0.0.1:${port}${route}`, {
+    method, body, headers, redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 /**
  * Request as this caller. Agents send their own credentials. Owners use the local-token proof before
  * sending that token. A failed proof or incomplete agent credentials must never trigger a disk fallback.
@@ -176,9 +183,8 @@ async function requestAsCaller(ctx, route, { method, body, timeoutMs }) {
   const headers = body === undefined ? {} : { "content-type": "application/json" };
   try {
     return agentAuth
-      ? await (ctx.fetch ?? fetch)(`http://127.0.0.1:${port}${route}`, {
-        method, body, headers: { ...headers, ...agentAuth }, redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+      ? await requestAsAgent(ctx, route, {
+        method, body, headers: { ...headers, ...agentAuth }, port, timeoutMs,
       })
       : await fetchWithLocalToken(route, {
         method, body, headers, port, ...localTokenFile(ctx), fetchImpl: ctx.fetch, timeoutMs, tokenOptional: true,
