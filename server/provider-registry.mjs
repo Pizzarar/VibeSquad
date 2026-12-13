@@ -11,6 +11,7 @@
 // model-ids.mjs re-exports these under the names every caller already uses.
 /** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
 export const AGY_CLAUDE_FAMILY = "agy-claude";
+export const ANTIGRAVITY_PROVIDER_ID = "antigravity-cli";
 const AGY_SHARED_USAGE_KEY = "antigravity-cli/claude-gpt";
 /** Route pool for Qwen on opencode: its own ladder slots and cap key. */
 export const OPENCODE_QWEN_POOL = "opencode-qwen";
@@ -88,7 +89,10 @@ const LOCAL_ROUTE_RE = new RegExp(`^(?:${Object.keys(LOCAL_MODEL_ROUTES).join("|
 export const MODEL_FAMILIES = deepFreeze({
   claude: {
     label: "Claude",
-    workflow: { arms: [["opus", /opus/], ["sonnet", /sonnet/], ["haiku", /haiku/], ["fable", /fable/]] },
+    workflow: {
+      arms: [["opus", /opus/], ["sonnet", /sonnet/], ["haiku", /haiku/], ["fable", /fable/]],
+      failoverHead: AGY_CLAUDE_FAMILY,
+    },
     match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/,
     routes: ["claude", AGY_CLAUDE_FAMILY],
     // B3 cross-line (idea-1798/2217): model lines told apart; reviewLines = the lines a self-review needs all of (Fable never
@@ -103,7 +107,11 @@ export const MODEL_FAMILIES = deepFreeze({
   },
   gemini: {
     label: "Gemini",
-    workflow: { arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" } },
+    workflow: {
+      arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" },
+      usageProviderAlias: /antigravity|gemini/,
+      usageDirectProvider: ANTIGRAVITY_PROVIDER_ID,
+    },
     match: /^gemini(?:$|-)/,
     routes: ["antigravity-cli"],
     aliases: ["google"],
@@ -116,7 +124,10 @@ export const MODEL_FAMILIES = deepFreeze({
   // The old review-family string `opencode` (records and writer labels before B1) reads as deepseek.
   deepseek: {
     label: "DeepSeek",
-    workflow: { arms: [["dsf", /flash|\bdsf\b/]], defaultArm: "dsp", providerAlias: /deepseek|^dsp$/ },
+    workflow: {
+      arms: [["dsf", /flash|\bdsf\b/]], defaultArm: "dsp", providerAlias: /deepseek|^dsp$/,
+      usageProviderAlias: /deepseek|dsp/, usageFamily: "dsp", usageDirectProvider: "opencode",
+    },
     match: /^deepseek/,
     routes: ["opencode"],
     aliases: ["opencode"],
@@ -219,9 +230,9 @@ const providerEntries = {
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
     routePrefixes: ["claude-"],
     models: [
-      { id: "claude-opus-5-5", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
-      { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
-      { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
+      { id: "claude-opus-5-5", key: "NATIVE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
+      { id: "claude-sonnet-5-5", key: "NATIVE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
+      { id: "claude-haiku-5-5", key: "NATIVE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
       { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, replacedBy: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
       { id: "claude-fable-5-2", label: "Fable 5.2", family: "claude", pool: "claude", priceRef: "claude-fable-5-2", status: "trial", retireDate: null, bestRoles: [], source: "astra-a0 12-12: role-fit trial (PLAN_ASTRA_TRIAL_1212 A5); explicit pick only, no ladder slot" },
     ],
@@ -235,6 +246,7 @@ const providerEntries = {
   },
   codex: {
     commandHook: "config",
+    catalog: { probe: "acp-package", models: "account-cache" },
     coordinator: { negotiateModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
@@ -269,7 +281,7 @@ const providerEntries = {
     ],
     modes: [["default", "Default", ""]],
   },
-  "antigravity-cli": {
+  [ANTIGRAVITY_PROVIDER_ID]: {
     commandHook: "add-dir",
     // G2 (idea-358): 35,339 tokens on Art33's first call and 35,089 on Art32's.
     preambleTokens: 35_000,
@@ -301,7 +313,11 @@ const providerEntries = {
       requiredArgs: /\bacp\b/i,
       wrapped: /(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i,
     },
+    usageReview: { promptFile: true, recordKey: "gemini" },
+    // Legacy usage records group these model IDs separately on the provider and its old alias.
+    usageWorkflow: { aliases: ["agy"], modelFamily: ["claude", /^claude-(?:opus|sonnet)-/i] },
     usageTable: {
+      sharedPool: { id: AGY_SHARED_USAGE_KEY, models: /^(claude|gpt)/i },
       default: true,
       args: ["-p", "/usage"],
       stateDirectory: [".gemini", "antigravity-cli"],
@@ -359,6 +375,10 @@ const providerEntries = {
       deepseekBalance: { integrationId: "deepseek", envVar: "DEEPSEEK_API_KEY", url: "https://api.deepseek.com/user/balance" },
       goUsage: { integrationId: OPENCODE_GO_POOL, envVar: "OPENCODE_GO_API_KEY" },
     },
+    subAccounts: [
+      { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", credit: "deepseek", rowCap: true },
+      { id: OPENCODE_GO_POOL, prefix: OPENCODE_GO_PREFIX, label: "OpenCode Go", billing: "plan", pool: OPENCODE_GO_POOL, limitProvider: OPENCODE_GO_POOL },
+    ],
     label: "OpenCode",
     family: "deepseek",
     // B6: opencode now serves three families; a model id of no known lineage still reads as DeepSeek, as before B6.
@@ -368,7 +388,7 @@ const providerEntries = {
       // Direct DeepSeek API rows: OFF (owner: the direct API stays off).
       { id: "deepseek/deepseek-v4-pro", key: "DEEPSEEK_TOP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-pro", status: "off", retireDate: null, bestRoles: [], source: "Work Order - DSP / Senior Reasoning - DSP; direct API off (owner)" },
       { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: [], source: "R7 2026-11-25 cheap rung; direct API off (owner)" },
-      { id: "deepseek/deepseek-v4-flash", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
+      { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
       // OpenCode Go subscription (opencode-go pool, live `opencode models | grep opencode-go/` 12-12): Flash for cheap text, Pro by pin only.
       { id: "opencode-go/deepseek-v4-pro", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
       { id: "opencode-go/deepseek-v4.1-flash", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },

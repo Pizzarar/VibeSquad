@@ -29,17 +29,17 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { ROUTE_POOLS } from "./provider-registry.mjs";
+import { ANTIGRAVITY_PROVIDER_ID, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
 export const PROFILES_BACKUP_SUFFIX = ".bak-p5";
 
-// Historical snapshots, independent of today's registry and pack ordering.
+// Historical snapshots, independent of current routing and pack ordering.
 const coordinatorDefaults = [
-  ["claude", "antigravity-cli", "opencode"],
-  ["claude", "antigravity-cli", "codex", "opencode"],
-  ["claude", "antigravity-cli"],
+  [PROVIDERS.claude.id, ANTIGRAVITY_PROVIDER_ID, PROVIDERS.opencode.id],
+  [PROVIDERS.claude.id, ANTIGRAVITY_PROVIDER_ID, PROVIDERS.codex.id, PROVIDERS.opencode.id],
+  [PROVIDERS.claude.id, ANTIGRAVITY_PROVIDER_ID],
 ];
 
 /**
@@ -54,27 +54,27 @@ export const ROLE_MODE_SOURCES = deepFreeze({
     }
     return [role, sources];
   })),
-  planner: { claude: ["Planner - Sonnet"], "antigravity-cli": ["Lead - Gemini"], opencode: ["Senior Reasoning - DSP"] },
+  planner: { [PROVIDERS.claude.id]: ["Planner - Sonnet"], [ANTIGRAVITY_PROVIDER_ID]: ["Lead - Gemini"], [PROVIDERS.opencode.id]: ["Senior Reasoning - DSP"] },
   implement: {
-    claude: ["Implement - Sonnet"],
-    "antigravity-cli": ["Implement - Gemini (trial)", "Lead - Gemini"],
-    opencode: ["Work Order - DSP"],
+    [PROVIDERS.claude.id]: ["Implement - Sonnet"],
+    [ANTIGRAVITY_PROVIDER_ID]: ["Implement - Gemini (trial)", "Lead - Gemini"],
+    [PROVIDERS.opencode.id]: ["Work Order - DSP"],
   },
-  "work-order": { opencode: ["Work Order - DSP"], claude: ["Implement - Sonnet"], "antigravity-cli": ["Lead - Gemini"] },
-  review: { "antigravity-cli": ["Review - Gemini"], claude: ["Review - Sonnet"], opencode: ["Work Order - DSP"] },
+  "work-order": { [PROVIDERS.opencode.id]: ["Work Order - DSP"], [PROVIDERS.claude.id]: ["Implement - Sonnet"], [ANTIGRAVITY_PROVIDER_ID]: ["Lead - Gemini"] },
+  review: { [ANTIGRAVITY_PROVIDER_ID]: ["Review - Gemini"], [PROVIDERS.claude.id]: ["Review - Sonnet"], [PROVIDERS.opencode.id]: ["Work Order - DSP"] },
   // R1 fu: no Gemini UX profile ships; the Gemini mode is the visual-judging Art Director's (a cross-role hop, so the
   // prompt stays the role's own UX brief).
-  "ux-review": { claude: ["UX Reviewer - Opus"], "antigravity-cli": ["Art Director - Gemini"] },
-  "pre-check": { "antigravity-cli": ["Pre-check - Flash"], claude: ["Check - Haiku"], opencode: ["Audit - DSF"] },
+  "ux-review": { [PROVIDERS.claude.id]: ["UX Reviewer - Opus"], [ANTIGRAVITY_PROVIDER_ID]: ["Art Director - Gemini"] },
+  "pre-check": { [ANTIGRAVITY_PROVIDER_ID]: ["Pre-check - Flash"], [PROVIDERS.claude.id]: ["Check - Haiku"], [PROVIDERS.opencode.id]: ["Audit - DSF"] },
   "art-director": {
-    "antigravity-cli": ["Art Director - Gemini"],
-    claude: ["Art Painter - Opus"],
-    opencode: ["Work Order - DSP"],
+    [ANTIGRAVITY_PROVIDER_ID]: ["Art Director - Gemini"],
+    [PROVIDERS.claude.id]: ["Art Painter - Opus"],
+    [PROVIDERS.opencode.id]: ["Work Order - DSP"],
   },
   "art-painter": {
-    claude: ["Art Painter - Opus"],
-    "antigravity-cli": ["Art Director - Gemini"],
-    opencode: ["Work Order - DSP"],
+    [PROVIDERS.claude.id]: ["Art Painter - Opus"],
+    [ANTIGRAVITY_PROVIDER_ID]: ["Art Director - Gemini"],
+    [PROVIDERS.opencode.id]: ["Work Order - DSP"],
   },
 });
 

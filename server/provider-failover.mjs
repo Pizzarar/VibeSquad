@@ -7,8 +7,8 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
-import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
+import { ANTIGRAVITY_PROVIDER_ID, PROVIDERS, modelIdByKey, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -125,25 +125,25 @@ const manualOnly = new Set(COORDINATOR_PROFILES.filter(p =>
 
 const BUILTIN_FALLBACK_PROFILES = [
   ...COORDINATOR_PROFILES,
-  { name: "Spec - Opus", role: "worker", provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Planner - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Implement - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Implement - Opus", role: "worker", provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Review - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
+  { name: "Spec - Opus", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_OPUS_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
+  { name: "Planner - Sonnet", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_SONNET_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
+  { name: "Implement - Sonnet", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_SONNET_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
+  { name: "Implement - Opus", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_OPUS_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
+  { name: "Review - Sonnet", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_SONNET_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
   {
     name: "Review - Gemini",
     role: "worker",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_TOP_MODEL,
     modeId: "default",
     thinkingOptionId: "medium",
     featureValues: { approvalPolicy: "skip" },
   },
-  { name: "Check - Haiku", role: "worker", provider: "claude", model: "claude-haiku-5-5", modeId: "auto", thinkingOptionId: "low" },
+  { name: "Check - Haiku", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_HAIKU_MODEL"), modeId: "auto", thinkingOptionId: "low" },
   {
     name: "Pre-check - Flash",
     role: "worker",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_CHEAP_MODEL,
     modeId: "default",
     thinkingOptionId: "low",
@@ -152,17 +152,17 @@ const BUILTIN_FALLBACK_PROFILES = [
   {
     name: "Art Director - Gemini",
     role: "worker",
-    provider: "antigravity-cli",
+    provider: ANTIGRAVITY_PROVIDER_ID,
     model: GEMINI_TOP_MODEL,
     modeId: "accept-edits",
     thinkingOptionId: "medium",
     featureValues: { approvalPolicy: "skip", sandbox: "off", shareMcp: "off" },
   },
-  { name: "Art Painter - Opus", role: "worker", provider: "claude", model: "claude-opus-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Work Order - DSP", role: "worker", provider: "opencode", model: "deepseek/deepseek-v4-pro", modeId: "build", thinkingOptionId: "high" },
-  { name: "Mechanical - DSF", role: "worker", provider: "opencode", model: "deepseek/deepseek-v4-flash", modeId: "build", thinkingOptionId: "medium" },
-  { name: "Audit - DSF", role: "worker", provider: "opencode", model: "deepseek/deepseek-v4-flash", modeId: "plan", thinkingOptionId: "medium" },
-  { name: "Senior Reasoning - DSP", role: "worker", provider: "opencode", model: "deepseek/deepseek-v4-pro", modeId: "build", thinkingOptionId: "high" },
+  { name: "Art Painter - Opus", role: "worker", provider: PROVIDERS.claude.id, model: modelIdByKey("NATIVE_OPUS_MODEL"), modeId: "auto", thinkingOptionId: "medium" },
+  { name: "Work Order - DSP", role: "worker", provider: PROVIDERS.opencode.id, model: DEEPSEEK_TOP_MODEL, modeId: "build", thinkingOptionId: "high" },
+  { name: "Mechanical - DSF", role: "worker", provider: PROVIDERS.opencode.id, model: modelIdByKey("DEEPSEEK_V4_FLASH_MODEL"), modeId: "build", thinkingOptionId: "medium" },
+  { name: "Audit - DSF", role: "worker", provider: PROVIDERS.opencode.id, model: modelIdByKey("DEEPSEEK_V4_FLASH_MODEL"), modeId: "plan", thinkingOptionId: "medium" },
+  { name: "Senior Reasoning - DSP", role: "worker", provider: PROVIDERS.opencode.id, model: DEEPSEEK_TOP_MODEL, modeId: "build", thinkingOptionId: "high" },
 ];
 
 export const ROLE_FAILOVER_CHAINS = {
