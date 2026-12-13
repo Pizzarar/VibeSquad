@@ -26,6 +26,10 @@ test("providerFamily maps Paseo provider ids", () => {
   assert.equal(C.providerFamily("claude"), "claude");
   assert.equal(C.providerFamily("antigravity-cli"), "gemini");
   assert.equal(C.providerFamily("codex"), "codex");
+  assert.equal(C.providerFamily("codex-acp"), "codex");
+  assert.equal(C.providerFamily("gpt-6.3-astra"), "codex");
+  assert.equal(C.providerFamily("opencode"), "opencode");
+  assert.equal(C.providerFamily("opencode-qwen"), "opencode");
   assert.equal(C.providerFamily(undefined), "other");
 });
 

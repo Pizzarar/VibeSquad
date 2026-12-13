@@ -3,8 +3,10 @@ import { setPref, usePref } from "./prefs";
 import { Modal } from "./TeamActions";
 
 export type FirstRunStatus = {
-  claude: { installed: boolean; loggedIn: boolean; version: string | null; installUrl: string };
-  gemini: { installed: boolean; loggedIn: boolean; version: string | null; installUrl: string };
+  providers: {
+    id: string; label: string; cli: string; status?: "active" | "trial"; installed: boolean;
+    loggedIn: boolean; version: string | null; installUrl?: string; loginHint?: string;
+  }[];
   git: { installed: boolean; version: string | null; installUrl: string };
   ready: boolean;
 };
@@ -168,7 +170,7 @@ const Row = ({ id, name, children }: { id: string; name: string; children: React
 );
 
 const Ext = ({ href, children }: { href: string; children: React.ReactNode }) => (
-  <a href={href} target="_blank" rel="noreferrer noopener">
+  <a href={href} target="_blank" rel="noreferrer noopener" style={{ color: "var(--accent)" }}>
     {children}
   </a>
 );
@@ -186,7 +188,8 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
     void refresh();
   }, [refresh]);
 
-  const canContinue = Boolean(status && (status.claude.installed || status.gemini.installed));
+  const canContinue = Boolean(status?.ready);
+  const activeLabels = status?.providers?.filter((p) => p.status === "active").map((p) => p.label) ?? [];
   const done = () => {
     localStorage.setItem(FIRST_RUN_DONE_KEY, "1");
     localStorage.setItem(VIBE_PICKED_KEY, "1");
@@ -214,24 +217,16 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
           <p>Checking your machine…</p>
         ) : (
           <>
-            <Row id="claude" name="Claude Code">
-              {status.claude.installed ? (
-                <span>✓ Installed {status.claude.loggedIn ? "· Logged in" : "· Run 'claude' once to log in"}</span>
-              ) : (
-                <span>
-                  Not detected · <Ext href={status.claude.installUrl}>Install Claude Code ↗</Ext>
-                </span>
-              )}
-            </Row>
-            <Row id="gemini" name="Gemini / Antigravity">
-              {status.gemini.installed ? (
-                <span>✓ Installed {status.gemini.loggedIn ? "· Logged in" : ""}</span>
-              ) : (
-                <span>
-                  Not detected · <Ext href={status.gemini.installUrl}>Install Gemini CLI ↗</Ext>
-                </span>
-              )}
-            </Row>
+            {status.providers?.filter((p) => p.status === "active" || p.status === "trial").map((p) => (
+              <Row key={p.id} id={p.id} name={p.label}>
+                {p.status === "trial" && <small>trial · </small>}
+                {p.installed ? (
+                  <span>✓ Installed{p.version ? ` (${p.version})` : ""}{p.loggedIn ? " · Logged in" : p.loginHint ? ` · ${p.loginHint}` : ""}</span>
+                ) : (
+                  <span>Not detected{p.installUrl && <> · <Ext href={p.installUrl}>Install {p.label} ↗</Ext></>}</span>
+                )}
+              </Row>
+            ))}
             <Row id="git" name="Git (optional)">
               {status.git.installed ? (
                 <span>✓ Installed{status.git.version ? ` (${status.git.version})` : ""}</span>
@@ -241,7 +236,11 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
                 </span>
               )}
             </Row>
-            <p style={{ fontSize: 11, opacity: 0.7 }}>You need at least one of Claude Code or Gemini to continue.</p>
+            {!canContinue && activeLabels.length > 0 && (
+              <p style={{ fontSize: 11, opacity: 0.7 }}>
+                Install {new Intl.ListFormat("en", { type: "disjunction", style: "short" }).format(activeLabels)} to continue.
+              </p>
+            )}
           </>
         )}
       </div>

@@ -71,6 +71,17 @@ test("usa-87: Gemini 5h and weekly land in one box, 5h first; the 3rd-party pool
   assert.equal(boxes[0].status, "near cap", "the pool at 87% never counts toward the box; the own weekly 99% does");
 });
 
+test("U5: Go and Qwen limits use registry pool names and have their own bars", () => {
+  const [box] = providerBoxes([row("opencode", {
+    limits: [lim("opencode-go", "weekly", 40), lim("opencode-qwen", "weekly", 75)],
+  })], NOW);
+  assert.equal(box.bars.length, 0);
+  assert.deepEqual(box.subs.map(({ label, title }) => [label, title]), [
+    ["OpenCode Go", "OpenCode Go has its own quota on OpenCode."],
+    ["Qwen", "Qwen has its own quota on OpenCode."],
+  ]);
+});
+
 test("usa-87: the DeepSeek credit sits under OpenCode with its own bar, capped, negative balance kept", () => {
   const r = row("opencode", { label: "OpenCode", status: "capped", statusDetail: "cli cap · DeepSeek credit −$0.06", credits: [{ provider: "deepseek", balance: -0.06, currency: "USD", checkedAt: iso(NOW - 60_000), status: "ok", capped: true }] });
   const [b] = providerBoxes([r], NOW, 10);

@@ -355,6 +355,12 @@ const Sidebar = memo(function Sidebar(props: {
   lanExposed?: boolean;
   lanIps?: string[];
 }) {
+  const { providers } = useProfiles();
+  const signals = providers.filter((p) => !p.disabled && (p.status === "active" || p.status === "trial"))
+    .map((p) => {
+      const { color, symbol } = providerSpec(p.id, p.label);
+      return { ...p, color, symbol };
+    });
   const uiScale = useUiScale();
   const uiScalePct = Math.round(uiScale * 100);
   const views = props.views;
@@ -458,20 +464,18 @@ const Sidebar = memo(function Sidebar(props: {
         >
           <span>PROVIDER SIGNALS {signalsOpen ? "▾" : "▸"}</span>
           <span className="sidebar-signals-dots">
-            <span style={{ color: "#ff8573" }}>✶</span>
-            <span style={{ color: "#38f6ff" }}>◆</span>
-            <span style={{ color: "#c28cff" }}>▲</span>
-            <span style={{ color: "#e2e8f0" }}>●</span>
+            {signals.map(({ id, color, symbol }) => <span key={id} data-provider={id} style={{ color }}>{symbol}</span>)}
           </span>
         </button>
         {signalsOpen && (
           <div className="sidebar-legend">
             <div className="legend-title">PROVIDER SIGNALS</div>
             <div className="legend-row">
-              <span style={{ color: "#ff8573" }}>✶ Claude</span>
-              <span style={{ color: "#38f6ff" }}>◆ Gemini</span>
-              <span style={{ color: "#c28cff" }}>▲ DeepSeek</span>
-              <span style={{ color: "#e2e8f0" }}>● Codex</span>
+              {signals.map(({ id, color, symbol, label, status }) => (
+                <span key={id} data-provider={id} data-testid={`provider-signal-${id}`} style={{ color }}>
+                  {symbol} {label}{status === "trial" && <small> trial</small>}
+                </span>
+              ))}
             </div>
             {props.usage.map((u) => {
               const prov = providerSpec(u.provider);

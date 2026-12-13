@@ -20,7 +20,7 @@ import { ROLE_TABLE, isHiddenRole } from "./role-route.mjs";
 import { DEFAULT_TIER_LADDER, TIERS, cleanRung, loadTierLadder, routeProviderFamily, stakesLadderPath } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
-/** Provider families a role or ladder row may name. Anything else is refused (400). */
+/** Provider families the tier ladder editor exposes. */
 export const ROLE_PROVIDERS = Object.freeze(["claude", "antigravity-cli", "opencode"]);
 /** Thinking / effort values a role mode or ladder rung may carry (blank = none). */
 export const EFFORT_VALUES = Object.freeze(["default", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -42,10 +42,16 @@ function readJson(path) {
   return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 }
 
-/** Known family for a provider id ("gemini" -> antigravity-cli), "" when it is not one we route to. */
-function knownFamily(raw) {
+/** Editable ladder family for a provider id ("gemini" -> antigravity-cli). */
+function ladderFamily(raw) {
   const fam = routeProviderFamily(raw);
   return ROLE_PROVIDERS.includes(fam) ? fam : "";
+}
+
+function isRoleProvider(raw) {
+  // Disabled providers stay saveable so a role can retain its configured order when they are re-enabled.
+  const family = routeProviderFamily(raw);
+  return COORDINATOR_PROVIDERS.some(({ id, status }) => id === family && (status === "active" || status === "trial"));
 }
 
 function checkEffort(value, where) {
@@ -121,13 +127,13 @@ function validateRole(label, raw, fallback) {
   if (own(raw, "providers") || !fallback) {
     if (!Array.isArray(raw.providers) || !raw.providers.length) throw bad(`Role "${label}" needs at least one provider`);
     for (const p of raw.providers) {
-      if (!knownFamily(p)) throw bad(`Role "${label}": unknown provider "${p}" (${ROLE_PROVIDERS.join(", ")})`);
+      if (!isRoleProvider(p)) throw bad(`Role "${label}": unknown provider "${p}"`);
     }
   }
   if (own(raw, "modes")) {
     if (!isObj(raw.modes)) throw bad(`Role "${label}": modes must be an object`);
     for (const [prov, mode] of Object.entries(raw.modes)) {
-      if (!knownFamily(prov) && !COORDINATOR_PROVIDERS.some(p => p.id === prov)) throw bad(`Role "${label}": unknown provider "${prov}" in modes`);
+      if (!isRoleProvider(prov)) throw bad(`Role "${label}": unknown provider "${prov}" in modes`);
       if (!isObj(mode)) throw bad(`Role "${label}": mode for ${prov} must be an object`);
       checkEffort(mode.effort, `Role "${label}" ${prov}`);
     }
@@ -188,7 +194,7 @@ export function planLadderPatch(patch) {
   if (!isObj(patch) || !Object.keys(patch).length) throw bad("Expected { ladder: { <provider>: { <tier>: {model, effort} } } }");
   const plan = [];
   for (const [prov, rungs] of Object.entries(patch)) {
-    const fam = knownFamily(prov);
+    const fam = ladderFamily(prov);
     if (!fam) throw bad(`Unknown provider "${prov}" (${ROLE_PROVIDERS.join(", ")})`);
     if (!isObj(rungs)) throw bad(`Ladder row "${prov}" must be an object`);
     for (const [tier, rung] of Object.entries(rungs)) {

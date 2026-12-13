@@ -6191,10 +6191,10 @@ body, :root[data-theme="light"] body { background-color: var(--bg); background-i
 /* provider-signals footer: P0 tokens (it used --well with inline #38f6ff / #e2e8f0 glyph colours, <1.5:1 on light) */
 .sidebar-signals-toggle { background: var(--panel-hi); color: var(--text); border: 1px solid var(--u4-edge); box-shadow: var(--bevel); }
 .sidebar-signals-toggle:hover { background: color-mix(in srgb, var(--violet) 26%, var(--panel-hi)); border-color: var(--u4-edge); color: var(--text); }
-:is(.sidebar-signals-dots, .legend-row) > span:nth-child(1) { color: var(--coral-t) !important; }
-:is(.sidebar-signals-dots, .legend-row) > span:nth-child(2) { color: var(--cyan-t) !important; }
-:is(.sidebar-signals-dots, .legend-row) > span:nth-child(3) { color: var(--violet-t) !important; }
-:is(.sidebar-signals-dots, .legend-row) > span:nth-child(4) { color: var(--text) !important; }
+:root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="claude"] { color: var(--coral-t) !important; }
+:root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="codex"] { color: var(--text) !important; }
+:root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="antigravity-cli"] { color: var(--cyan-t) !important; }
+:root[data-theme="light"] :is(.sidebar-signals-dots, .legend-row) > [data-provider="opencode"] { color: var(--violet-t) !important; }
 /* assistant rows hover transparent so the wash keeps showing */
 .timeline .tl-assistant:hover { background-color: transparent; }
 /* chat top bar: keep the controls solid on the bar even where U3e once painted them (also hub: no sky-zone pane) */
@@ -7020,6 +7020,8 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .re-table th { text-align: left; font-weight: 600; padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: bottom; }
 .re-table td { padding: 5px 8px; border-bottom: 1px dotted var(--line); vertical-align: top; }
 .re-table input { width: 100%; box-sizing: border-box; }
+.re-table tr[data-provider-disabled] { filter: grayscale(1); color: var(--muted); }
+.re-provider-off { border: 1px dashed var(--muted); border-radius: 4px; padding: 0 4px; font-weight: 600; }
 .re-num { width: 2ch; color: var(--muted, inherit); }
 .re-actions { white-space: nowrap; width: 1%; }
 .re-actions .btn { padding: 1px 6px; }

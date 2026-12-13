@@ -5,6 +5,9 @@
 //   - an override sends provider (+ model) AND the `vs.route-override` label (same shape spawn_worker stamps).
 
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
+import { registryLabel } from "../server/coordinator-profiles.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { modelRows } from "../server/provider-registry.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -33,7 +36,7 @@ export function armSoftReason(labels: Record<string, string>): string {
   return /(?:pool \d+(?:\.\d+)?% >= soft|soft quota: interruptible only)/.test(r) ? r : "";
 }
 
-/** One shared UI text for the soft reason ("Claude pool at 78%, soft line 70%"); see server/spawn-reason.mjs. */
+/** Shared formatter for the skipped pool in the soft-quota reason. */
 export { formatSoftReason };
 
 /** One word per reason in the UI: the server's SPAWN_REASONS words (server/spawn-reason.mjs); an old label value still on a
@@ -43,7 +46,7 @@ export const spawnReasonLabel = (reason: string) => (Object.hasOwn(LEGACY_SPAWN_
 /** Plain-words gloss per reason (tooltip). test/r2-ui-badge.test.mjs pins that every SPAWN_REASONS member has one. */
 export const SPAWN_REASON_GLOSS: Record<string, string> = {
   [SPAWN_REASON.LADDER]: "Ladder: picked by this role and its stakes.",
-  [SPAWN_REASON.ARM]: "Arm: an alternating Sonnet/Gemini trial picked this model.",
+  [SPAWN_REASON.ARM]: "Arm: a routing trial picked this model.",
   [SPAWN_REASON.OVERRIDE]: "Override: you or the caller picked the provider or model.",
   [SPAWN_REASON.FAILOVER]: "Failover: the preferred provider was capped, so a fallback ran instead.",
   [SPAWN_REASON.SOFT]: "Soft line: the preferred provider passed the quota line, so a fallback ran.",
@@ -61,7 +64,12 @@ export function spawnChipTitle(opts: { role?: string; model?: string; reason: st
   const softInline = softText
     .replace(/, soft line (\d+(?:\.\d+)?%)/i, " (line $1)")
     .replace(/\bpast its soft line\b/i, "past the line");
-  const gloss = softInline
+  const armLabel = reason === SPAWN_REASON.ARM && opts.model
+    ? modelRows().find((row: { id: string }) => row.id === opts.model)?.label
+    : undefined;
+  const gloss = armLabel
+    ? `Arm: a routing trial picked ${armLabel}.`
+    : softInline
     ? `Soft line: ${softInline}, so a fallback ran.`
     : reason
       ? (SPAWN_REASON_GLOSS[reason] ?? "")
@@ -72,7 +80,7 @@ export function spawnChipTitle(opts: { role?: string; model?: string; reason: st
 
 /** Provider id -> the name the role editor shows. */
 export const PROVIDER_NAME: Record<string, string> = PROVIDER_DISPLAY_NAME;
-export const providerName = (id: string) => PROVIDER_NAME[id] ?? id;
+export const providerName = (id: string) => PROVIDER_NAME[id] ?? registryLabel(id) ?? id;
 
 const AGY_CLAUDE_FAMILY = "agy-claude";
 const AGY_CLAUDE_EXCLUDED_ROLES = new Set(["lead", "brainstorm"]);

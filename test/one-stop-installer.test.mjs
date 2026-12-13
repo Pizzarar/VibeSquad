@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import * as firstRun from "../server/first-run.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
@@ -34,16 +35,43 @@ test("GET /__vibesquad/first-run/status has the agent-CLI shape and no Paseo blo
     const r = await fetch(`${base}/__vibesquad/first-run/status`);
     assert.equal(r.status, 200);
     const s = await r.json();
-    for (const k of ["claude", "gemini", "git", "ready"]) assert.ok(k in s, `missing ${k}`);
+    for (const k of ["providers", "claude", "gemini", "git", "ready"]) assert.ok(k in s, `missing ${k}`);
     for (const k of ["paseo", "pinnedPaseoVersion"]) assert.ok(!(k in s), `${k} is gone`);
+    assert.deepEqual(s.providers.map(({ id, cli }) => [id, cli]), Object.entries(PROVIDERS).map(([id, { cli }]) => [id, cli]));
     assert.match(s.claude.installUrl, /anthropic/);
     assert.match(s.git.installUrl, /git-scm/);
   });
 });
 
-test("first run is ready with one agent CLI: Paseo is never part of the check", async () => {
-  const st = await firstRun.inspectFirstRunStatus({ env: cleanEnv, probeVersions: false });
-  assert.equal(st.ready, Boolean(st.claude.installed || st.gemini.installed));
+test("first run requires the Codex ACP adapter to count Codex as installed", async () => {
+  for (const bin of ["codex", PROVIDERS.codex.cli]) {
+    const hasAdapter = bin === PROVIDERS.codex.cli;
+    const st = await firstRun.inspectFirstRunStatus({
+      env: { PATH: "/agent-bin" },
+      platform: "linux",
+      augmentPath: async () => [],
+      exists: (file) => file === `/agent-bin/${bin}`,
+      probeVersions: false,
+    });
+    assert.deepEqual(st.providers.filter((p) => p.installed).map((p) => p.id), hasAdapter ? ["codex"] : []);
+    assert.equal(st.git.installed, false);
+    assert.equal(st.ready, hasAdapter);
+  }
+});
+
+test("first run checks Codex and OpenCode credential locations", async () => {
+  for (const dataHome of ["", "/agent-data"]) {
+    const env = { PATH: "/agent-bin", HOME: "/agent-home", XDG_DATA_HOME: dataHome };
+    const files = new Set(["/agent-home/.codex/auth.json", `${dataHome || "/agent-home/.local/share"}/opencode/auth.json`]);
+    const status = await firstRun.inspectFirstRunStatus({
+      env, platform: "linux", augmentPath: async () => [], exists: (file) => files.has(file), probeVersions: false,
+    });
+    for (const [id, hint] of [["codex", "Run 'codex login'"], ["opencode", "Run 'opencode auth login'"]]) {
+      const provider = status.providers.find((p) => p.id === id);
+      assert.equal(provider.loggedIn, true);
+      assert.equal(provider.loginHint, hint);
+    }
+  }
 });
 
 test("the Paseo installer / daemon starter exports and the install-paseo route are gone", async () => {

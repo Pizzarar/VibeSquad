@@ -7,9 +7,9 @@ import { Field } from "./TeamActions";
 import { EFFORTS, TIERS, fetchRoles, isHiddenRoleKey, visibleRoleKeys, saveLadderRungs, saveRole, useProfiles } from "./profiles";
 import type { Ladder, LadderRung, RoleDef, RoleMode, Tier } from "./profiles";
 
-const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", "antigravity-cli": "Gemini", opencode: "OpenCode" };
-const provLabel = (p: string) => PROVIDER_LABEL[p] ?? p;
-const KNOWN_PROVIDERS = ["claude", "antigravity-cli", "opencode"];
+import { registryLabel } from "../server/coordinator-profiles.mjs";
+
+const provLabel = (p: string) => registryLabel(p, true) ?? p;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const splitTools = (v: string) => [...new Set(v.split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
@@ -110,7 +110,9 @@ function useStoredDraft<K extends keyof typeof draftStore>(k: K) {
 }
 
 export function RoleEditorSection() {
-  const { roles, rolesSource } = useProfiles();
+  const { roles, rolesSource, providers } = useProfiles();
+  const providerById = new Map(providers.map((p) => [p.id, p]));
+  const roleProviderLabel = (id: string) => providerById.get(id)?.label ?? provLabel(id);
   const keys = useMemo(() => visibleRoleKeys(roles), [roles]);
   const [picked, setKey] = useState("");
   // One unsaved draft per role: switching tabs keeps it (dot on the tab); Save or Discard drops it so the saved role shows.
@@ -182,7 +184,7 @@ export function RoleEditorSection() {
     focusAfter(`#role-tab-${CSS.escape(to)}`);
   };
   const unsavedNames = keys.filter((k) => draftDirty(roles[k], drafts[k])).map((k) => roles[k].name);
-  const addable = KNOWN_PROVIDERS.filter((p) => !draft.providers.includes(p));
+  const addable = providers.filter((p) => !p.disabled && (p.status === "active" || p.status === "trial") && !draft.providers.includes(p.id));
   const onDiscard = () => {
     setDrafts((all) => {
       const { [key]: _drop, ...rest } = all;
@@ -287,14 +289,22 @@ export function RoleEditorSection() {
           <tbody>
             {draft.providers.map((fam, i) => {
               const effort = draft.modes[fam]?.effort ?? "";
+              const provider = providerById.get(fam);
+              const disabledHint = provider?.disabled
+                ? `${provider.label} is disabled in Settings → Runner & Providers and skipped on spawn.`
+                : undefined;
               return (
-                <tr key={fam} data-testid={`role-mode-row-${fam}`}>
+                <tr key={fam} data-testid={`role-mode-row-${fam}`} data-provider-disabled={provider?.disabled || undefined} title={disabledHint}>
                   <td className="re-num">{i + 1}</td>
-                  <td><b>{provLabel(fam)}</b> <span className="muted small">{fam}</span></td>
+                  <td>
+                    <b>{roleProviderLabel(fam)}</b> <span className="muted small">{fam}</span>
+                    {provider?.status === "trial" && <small> trial</small>}
+                    {provider?.disabled && <> <small className="re-provider-off">off</small></>}
+                  </td>
                   <td>
                     <input
                       value={draft.modes[fam]?.modeId ?? ""}
-                      aria-label={`${provLabel(fam)} mode ID`}
+                      aria-label={`${roleProviderLabel(fam)} mode ID`}
                       placeholder="auto / accept-edits / build"
                       data-testid={`role-mode-id-${fam}`}
                       onChange={(e) => updMode(fam, { modeId: e.target.value })}
@@ -303,7 +313,7 @@ export function RoleEditorSection() {
                   <td>
                     <select
                       value={effort}
-                      aria-label={`${provLabel(fam)} effort`}
+                      aria-label={`${roleProviderLabel(fam)} effort`}
                       data-testid={`role-mode-effort-${fam}`}
                       // Blank = explicitly cleared (null), so a shipped role's effort does not snap back on save.
                       onChange={(e) => updMode(fam, { effort: e.target.value || null })}
@@ -312,13 +322,13 @@ export function RoleEditorSection() {
                     </select>
                   </td>
                   <td className="re-actions">
-                    <button type="button" className="btn ghost small" data-move={fam} data-dir={-1} aria-label={`Move ${provLabel(fam)} up`} disabled={i === 0} onClick={() => moveProvider(i, -1)}>↑</button>
-                    <button type="button" className="btn ghost small" data-move={fam} data-dir={1} aria-label={`Move ${provLabel(fam)} down`} disabled={i === draft.providers.length - 1} onClick={() => moveProvider(i, 1)}>↓</button>
+                    <button type="button" className="btn ghost small" data-move={fam} data-dir={-1} aria-label={`Move ${roleProviderLabel(fam)} up`} disabled={i === 0} onClick={() => moveProvider(i, -1)}>↑</button>
+                    <button type="button" className="btn ghost small" data-move={fam} data-dir={1} aria-label={`Move ${roleProviderLabel(fam)} down`} disabled={i === draft.providers.length - 1} onClick={() => moveProvider(i, 1)}>↓</button>
                     <button
                       type="button"
                       className="btn ghost small"
                       data-remove={fam}
-                      aria-label={`Remove ${provLabel(fam)}`}
+                      aria-label={`Remove ${roleProviderLabel(fam)}`}
                       disabled={draft.providers.length <= 1}
                       onClick={() => removeProvider(fam)}
                     >
@@ -333,19 +343,19 @@ export function RoleEditorSection() {
         {addable.length > 0 && (
           <div className="re-add">
             <span className="muted small">Add provider:</span>
-            {addable.map((p) => (
+            {addable.map(({ id, label, status }) => (
               <button
-                key={p}
+                key={id}
                 type="button"
                 className="btn ghost small"
-                data-testid={`role-add-provider-${p}`}
-                data-add-provider={p}
+                data-testid={`role-add-provider-${id}`}
+                data-add-provider={id}
                 onClick={() => {
-                  upd({ providers: [...draft.providers, p], modes: { ...draft.modes, [p]: draft.modes[p] ?? { modeId: "auto" } } });
-                  focusAfter(`[data-remove="${p}"]`);
+                  upd({ providers: [...draft.providers, id], modes: { ...draft.modes, [id]: draft.modes[id] ?? { modeId: "auto" } } });
+                  focusAfter(`[data-remove="${id}"]`);
                 }}
               >
-                + {provLabel(p)}
+                + {label}{status === "trial" && <small> trial</small>}
               </button>
             ))}
           </div>

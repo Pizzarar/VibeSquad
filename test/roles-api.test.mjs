@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import {
   assertLegacyProfilesWritable,
   getRolesState,
@@ -150,6 +151,36 @@ const put = async (t, body, extra = {}) => {
   await handleRolesApi({ method: "PUT" }, {}, { sendJson, readBody: async () => body, profilesPath: t.profiles, ladderPath: t.ladder, ...extra });
   return sent[0];
 };
+
+test("role saves accept active and trial providers and refuse unknown, off and watch providers", async () => {
+  const t = setup();
+  const catalogSize = COORDINATOR_PROVIDERS.length;
+  // The shipped catalog has no off or watch providers. Supply those statuses at the catalog boundary.
+  COORDINATOR_PROVIDERS.push({ id: "off-provider", status: "off" }, { id: "watch-provider", status: "watch" });
+  try {
+    for (const provider of ["codex", "opencode"]) {
+      const modes = { [provider]: { modeId: "auto" } };
+      const result = await put(t, { roles: { implement: { providers: [provider], modes } } });
+      assert.equal(result.status, 200, JSON.stringify(result.data));
+      const saved = loadRoles(t.profiles).roles.implement;
+      assert.deepEqual(saved.providers, [provider]);
+      assert.equal(saved.modes[provider].modeId, modes[provider].modeId);
+    }
+
+    const before = readFileSync(t.profiles, "utf8");
+    for (const provider of ["unknown-provider", "off-provider", "watch-provider"]) {
+      for (const role of [{ providers: [provider] }, { modes: { [provider]: { modeId: "auto" } } }]) {
+        const result = await put(t, { roles: { implement: role } });
+        assert.equal(result.status, 400, JSON.stringify(result.data));
+        assert.ok(result.data.error.includes(`"${provider}"`), result.data.error);
+      }
+    }
+    assert.equal(readFileSync(t.profiles, "utf8"), before);
+  } finally {
+    COORDINATOR_PROVIDERS.splice(catalogSize);
+    t.done();
+  }
+});
 
 test("saveRoles migration is idempotent: one backup, profiles list byte-stable, second save changes only the role", () => {
   const t = setup();
