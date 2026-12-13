@@ -2877,7 +2877,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/council/seats":
       case "/__vibesquad/council/asks":
       case "/__vibesquad/council/ask": {
-        const cctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, ...(opts.councilAsk ? { service: opts.councilAsk } : {}) };
+        const cctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, ...(opts.councilAsk ? { service: opts.councilAsk } : {}), ...(opts.councilCapOpts ? { capOpts: opts.councilCapOpts } : {}) };
         return path === "/__vibesquad/council/seats" ? handleCouncilSeats(req, res, cctx) : path === "/__vibesquad/council/asks" ? handleCouncilAsks(req, res, cctx) : handleCouncilAsk(req, res, cctx);
       }
       // idea-1395 B4 (tierA-security): `vs remote --gui` approval cards. Agent callers only (re-checked in the handler).
