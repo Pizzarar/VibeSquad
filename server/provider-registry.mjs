@@ -719,14 +719,17 @@ export function automaticRung(pool, tier, role, model, requestedTier = tier, row
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
 }
 
-// Explicit pins on shared rungs cannot substitute a different role's model
-// for a reviewer, coordinator or Tier A worker. Single-model routes retain
-// their existing explicit-only policies (including cross-line Review pins).
+// Shared pools enforce the requested role and tier even for explicit pins.
+// A profileless worker with no requested tier has no role fit to check.
 export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_LADDER) {
-  if (tier !== "top" && !["review", "ux-review", "lead", "brainstorm"].includes(role)) return true;
-  const levels = DEFAULT_TIER_LADDER[pool] ?? ladder[pool];
-  if (!Object.values(levels ?? {}).some(r => r.alternatives)) return true;
-  return !!routingRow(pool, model) && automaticRung(pool, tier, role, model);
+  if (!tier && role === "worker") return true;
+  const levels = ladder[pool];
+  const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r => r.alternatives || r.customRows);
+  if (!shared) return true;
+  const rung = levels?.[tier];
+  const row = routingRow(pool, model) ?? rung?.customRows?.find(r => r.id === model)
+    ?? rungModels(rung).find(r => r.model === model)?.customRow;
+  return !!row && automaticRung(pool, tier, role, model, tier, row);
 }
 
 const FAMILY_BY_NAME = (() => {

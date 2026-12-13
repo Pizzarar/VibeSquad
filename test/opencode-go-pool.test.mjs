@@ -51,6 +51,16 @@ test("Go mid uses effective cost for Implement and Pre-check, then independent l
   assert.ok(roleSpawnProfile("review", { caps, writerFamilies: [kimi, mini] }).reviewWaits);
 });
 
+test("mechanical Planner cannot pin an Implement model from either shared tier", () => {
+  for (const model of [glm, glmFlash]) {
+    const explicit = { provider: GO, model };
+    const stakes = "mechanical";
+    assert.equal(resolveRoute({ role: "planner", stakes, explicit }).reason, "inactive-or-role-tier");
+    assert.ok(roleSpawnProfile("Planner", { stakes, override: explicit }).refusal);
+  }
+  assert.ok(roleSpawnProfile("Implement", { stakes: "mechanical", override: { provider: GO, model: glm } }).refusal);
+});
+
 test("GLM is never eligible for review, even via pins, all-capped diagnostics or a stored rung", () => {
   for (const role of ["review", "ux-review"]) for (const model of [glm, glmFlash]) {
     assert.equal(modelRowOf(model).status, "active");
@@ -125,7 +135,7 @@ test("a Go cap and a direct deepseek / opencode cap never stop each other (disk 
     assert.equal(isProviderOverQuota(free, [], 95, disk).overQuota, false, `${capKey} cap leaves ${free} free`);
     const caps = cappedFamilies([exhausted(capKey)], ["opencode"], { ignoreDiskCaps: true });
     assert.ok(caps.includes(stops) && !caps.includes(free), `cappedFamilies(${capKey}) = ${caps}`);
-    const goPin = resolveRoute({ role: "implement", explicit: { provider: "opencode", model: FLASH }, caps });
+    const goPin = resolveRoute({ role: "implement", stakes: "mechanical", explicit: { provider: "opencode", model: FLASH }, caps });
     const dPin = resolveRoute({ role: "implement", explicit: { provider: "opencode", model: "deepseek/deepseek-v4-flash" }, caps });
     assert.equal(goPin.provider, GO);
     assert.equal(dPin.provider, "opencode");

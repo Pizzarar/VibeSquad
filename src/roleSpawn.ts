@@ -181,10 +181,11 @@ export function landingPick(
       && inheritedCoordinatorProfile(roleKey, opts.lane, profile.name) !== profile.name)
     : [];
   const tierOf = (provider: string) => coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
-  const modelOf = (provider: string) => {
+  const candidateOf = (provider: string) => {
     const modelTier = tierOf(provider);
-    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier])[0]?.model ?? "";
+    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier])[0];
   };
+  const modelOf = (provider: string) => candidateOf(provider)?.model ?? "";
   let overrideModel = "";
   if (ov) {
     const overrideTier = tierOf(ov.provider);
@@ -212,10 +213,11 @@ export function landingPick(
 
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
   const walk = providers;
-  const pick: string | undefined = rankSpill(walk.map(pool => ({
-    pool, model: modelOf(pool), margin: opts.margins?.[pool],
+  const { pick: candidate } = rankSpill(walk.map(pool => ({
+    pool, ...candidateOf(pool), margin: opts.margins?.[pool],
     quota: { softOverQuota: softMap.has(pool) }, exclude: capped.includes(pool) && "capped",
-  })), { unknownSet }).pick?.pool;
+  })), { unknownSet });
+  const pick: string | undefined = candidate?.pool;
   if (pick) {
     const skipped = ov ? [`${providerName(ov.provider)} capped`] : [];
     const detail: string[] = ov ? [`${providerName(ov.provider)} capped`] : [];
@@ -238,7 +240,7 @@ export function landingPick(
     // The hook keeps the caller's model only when it belongs to the hop target's family; this badge has no family table, so it shows the ladder model.
     // C fu2 m2: the badge is the short label ("soft" / failover (...)); the soft detail rides the tooltip (`detail`).
     const via = skipped.length ? (soft ? "soft" : `failover (${skipped.join(", ")} → ${providerName(pick)})`) : "ladder";
-    return { provider: pick, model: modelOf(pick), via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
+    return { provider: pick, model: candidate.model ?? "", via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
   }
 
   // Keep the diagnostic provider for the all-capped badge. Admission refuses this route.

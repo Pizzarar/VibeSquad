@@ -341,8 +341,8 @@ test("a local model prefix is pinned to the canonical model reserved for its lin
 test("a role pin to a text-only model refuses an image request", () => {
   const row = modelRows().find(row => row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
   const override = { provider: row.pool, model: row.id };
-  assert.equal(roleSpawnProfile(role, { override, modality: "text" }).profile.model, row.id);
-  const hit = roleSpawnProfile(role, { override, modality: "image" });
+  assert.equal(roleSpawnProfile(role, { stakes: "mechanical", override, modality: "text" }).profile.model, row.id);
+  const hit = roleSpawnProfile(role, { stakes: "mechanical", override, modality: "image" });
   assert.equal(hit.profile, null);
   assert.equal(hit.refusal.code, "NO_ELIGIBLE_POOL");
   assert.deepEqual(hit.refusal.exclusions, { [row.pool]: "modality" });
@@ -373,6 +373,17 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
     on() { return () => {}; },
   });
   t.after(stop);
+  const scalar = modelRows().find(r => r.status === "active" && !r.goMonthlyCap &&
+    r.bestRoles.some(b => b.stakes === "mid" && b.role === "implement") && !r.bestRoles.some(b => b.role === "*"));
+  for (const role of ["lead", "brainstorm"]) for (const worker of [row, scalar]) {
+    const request = {
+      config: { cwd: dir, provider: worker.provider, model: worker.id, title: "Coordinator" },
+      labels: { role, profile: "Implement", "profile-override": "1" },
+    };
+    await assert.rejects(create({ request }), {
+      code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [worker.pool]: "inactive-or-role-tier" },
+    });
+  }
   for (const profile of ["Review", "UX Review", "Implement"]) {
     const request = {
       config: { cwd: dir, provider: row.provider, model, title: "Caller model" },
@@ -398,7 +409,7 @@ test("every caller model form uses the canonical model for final admission and m
 
   for (const profile of ["profileless", "profile-override"]) {
     const labels = profile === "profileless" ? { role: "worker" }
-      : { role: "worker", profile: "Implement", "profile-override": "1" };
+      : { role: "worker", profile: "Implement", stakes: "mechanical", "profile-override": "1" };
     for (const [form, model, expectedModel] of forms) {
       await t.test(`${profile} / ${form}`, async () => {
         const slots = createDispatchSlots();
@@ -422,11 +433,19 @@ test("every caller model form uses the canonical model for final admission and m
 
           usage.usedPct = 10;
           for (const id of [model, `${modelPrefix}unknown-model`]) {
+            const ineligible = profile !== "profileless" && (id !== model || expectedModel !== canonical.id);
             await assert.rejects(create({ request: request("image", id) }), {
-              code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [pool]: "modality" },
+              code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [pool]: ineligible ? "inactive-or-role-tier" : "modality" },
             });
           }
 
+          if (profile !== "profileless" && expectedModel !== canonical.id) {
+            // The bare prefix resolves to an inactive model, even for a text request.
+            await assert.rejects(create({ request: request("text") }), {
+              code: "NO_ELIGIBLE_POOL", exclusions: { [pool]: "inactive-or-role-tier" },
+            });
+            return;
+          }
           let settle;
           const textRequest = request("text");
           const output = await create({ request: textRequest, onDispatch: callback => { settle = callback; } });

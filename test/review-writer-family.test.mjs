@@ -43,7 +43,7 @@ import {
   writerFamiliesOfRun,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
-import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
@@ -372,7 +372,7 @@ function withEnv(fn) {
   };
 }
 
-function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
+function harness({ usage = [], cappedProviders = {}, queueInboxCard, capGo = true } = {}) {
   const before = new Map();
   const on = new Map();
   const server = {
@@ -387,8 +387,8 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
   };
   // These hook cases exercise the original writer families and their cross-line fallback.
   const stop = createPlugin({
-    usageProviders: () => [...usage, { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }],
-    cappedProviders: { [OPENCODE_GO_POOL]: { capped: true }, ...cappedProviders },
+    usageProviders: () => capGo ? [...usage, { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }] : usage,
+    cappedProviders: capGo ? { [OPENCODE_GO_POOL]: { capped: true }, ...cappedProviders } : cappedProviders,
     log: () => {},
     ...(queueInboxCard ? { queueInboxCard } : {}),
   })(server);
@@ -572,6 +572,20 @@ test("L5: bare Claude names (fable, opus-5-5, sonnet-5-5-medium) are the claude 
   assert.deepEqual(explicitWriterFamilies({ writer: "fable" }), ["claude"]);
   for (const id of ["opusx", "fabled", "gemini-4-neon"]) assert.notEqual(reviewFamilyOf(id), "claude", id);
 });
+
+test("final Review admission resolves abbreviated models before checking the writer lineage", withEnv(async () => {
+  const h = harness({ capGo: false });
+  try {
+    const { runner, modelPrefix } = ROUTE_POOLS[OPENCODE_GO_POOL];
+    const families = reviewFamiliesOfRoute(OPENCODE_GO_POOL);
+    assert.equal(families.length, 2);
+    for (const family of families) {
+      const config = { provider: runner, model: modelPrefix + family };
+      const labels = LABELS("Review", { "profile-override": "1", [WRITER_FAMILY_LABEL]: family });
+      await assert.rejects(h.spawn(config, { labels }), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true });
+    }
+  } finally { h.stop(); }
+}));
 
 const REFUSED = (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=claude/.test(e.message);
 

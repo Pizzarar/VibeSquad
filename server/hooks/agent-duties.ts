@@ -116,6 +116,7 @@ import {
   MODEL_FAMILIES as registryModelFamilies,
   PROVIDERS as registryProviders,
   ROUTE_POOLS,
+  automaticRung,
   crossLineProviderOf,
   poolOfRun,
   registryRow,
@@ -3747,18 +3748,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           delete nextReqLabels[CLAUDE_CROSS_LABEL];
           changed = true;
         }
-        if (reviewSpawn) {
-          const finalModel = splitProviderModel(String(next.provider ?? provider), String(next.model ?? "")).model;
-          if (reviewModelRequiresTierA(finalModel, stakesRaw)) refuseTierAReviewModel(finalModel);
-        }
+        // Resolve caller overrides once. Lineage, tier checks and reservation must all
+        // see the same model that will be launched, including abbreviated IDs.
+        const final = splitProviderModel(next.provider ?? provider, next.model);
+        const resolved = resolveRegisteredModel(final.provider, final.model, next.thinkingOptionId);
+        const finalModel = resolved.model;
+        if (reviewSpawn && reviewModelRequiresTierA(finalModel, stakesRaw)) refuseTierAReviewModel(finalModel);
         if (reviewWriter?.families.length) {
-          const finalPm = splitProviderModel(String(next.provider ?? provider ?? ""), String(next.model ?? ""));
-          const finalFam = reviewFamilyOf(finalPm.provider || String(next.provider ?? provider ?? ""), finalPm.model || String(next.model ?? ""));
-          const finalModel = finalPm.model || String(next.model ?? "");
+          const finalFam = reviewFamilyOf(final.provider, finalModel);
           // B3: a reviewer of an unresolved family (a model of a lineage its provider has no row for, an unknown model or
           // provider) may be any family it could be (writerFamiliesOfRun's fail-closed set); it never reviews a scope one of
           // those families wrote.
-          const finalMaybe = finalFam ? [] : writerFamiliesOfRun({ provider: finalPm.provider || String(next.provider ?? provider ?? ""), model: finalModel }).families;
+          const finalMaybe = finalFam ? [] : writerFamiliesOfRun({ provider: final.provider, model: finalModel }).families;
           const finalMaybeWriter = finalMaybe.filter((f: string) => reviewWriter!.families.includes(f));
           if (finalFam && reviewWriter.families.includes(finalFam) && crossOk(finalFam, finalModel)) {
             // idea-1798 claude-cross (B3: cross-line, any family): allowed. Metric line now; the spot-check is queued once the
@@ -3806,15 +3807,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        // Check and reserve against the finalized config, including caller overrides.
-        const final = splitProviderModel(next.provider ?? provider, next.model);
-        const resolved = resolveRegisteredModel(final.provider, final.model, next.thinkingOptionId);
         const pool = spawnFamily(final.provider, resolved.model);
         const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
         const modality = config.modality ?? reqLabels.modality;
-        // Profile overrides and abbreviated caller IDs are only authoritative here.
+        // A worker profile cannot remove the coordinator identity's own restrictions.
+        const coordinator = role === "lead" || role === "brainstorm" ? role : titleRole;
         const finalRole = reviewSpawn && !isReviewRole(key) ? "review" : key;
-        if (!sharedPoolAllows(pool, stampTier, finalRole, resolved.model, loadTierLadder())) {
+        if ((coordinator && coordinator !== finalRole && !automaticRung(pool, stampTier, coordinator, finalModel)) ||
+            !sharedPoolAllows(pool, stampTier, finalRole, finalModel, loadTierLadder())) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
         }
         if (!supportsRequestModality(resolved.row, modality)) {

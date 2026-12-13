@@ -4,6 +4,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { clearCustomProviders, modelRows, OPENCODE_GO_POOL, registerCustomProvider } from "../server/provider-registry.mjs";
+import { loadTierLadder } from "../server/stakes-ladder.mjs";
+import { roleSpawnProfile } from "../server/spawn-route.mjs";
+import { ROLE_TABLE } from "../server/role-route.mjs";
 import { getRolesState } from "../server/roles-api.mjs";
 import { routeWhy } from "../server/spawn-reason.mjs";
 import { SPAWN_REASONS } from "../server/spawn-reason.mjs";
@@ -101,9 +105,59 @@ test("drawerSpawnWhy: reason from route, hidden while staged, override after a l
   assert.equal(drawerSpawnWhy({}, "m2", false), "");
 });
 
+test("landingPick keeps late Review candidates behind independent spill choices and refuses missing top rungs", t => {
+  const dir = mkdtempSync(join(tmpdir(), "badge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stakes-ladder.json");
+  const pool = OPENCODE_GO_POOL;
+  const late = modelRows().find(r => r.pool === pool && r.lateFor?.includes("review"));
+  writeFileSync(file, JSON.stringify({ [pool]: { mid: { model: late.id } } }));
+  const ladder = loadTierLadder(file);
+  const [first, , independent] = ROLE_TABLE.review.providers;
+  const review = { ...ROLE_TABLE.review, providers: [first, pool, independent] };
+  const capped = [first];
+  const srv = roleSpawnProfile("Review", { roles: { review }, ladder, caps: capped });
+  const ui = landingPick(review, ladder, "normal", { capped });
+  assert.equal(srv.route.provider, independent);
+  assert.deepEqual([ui.provider, ui.model], [srv.route.provider, srv.profile.model]);
+  const override = { provider: pool };
+  const stakes = "tierA-invariant";
+  assert.ok(roleSpawnProfile("Implement", { stakes, ladder, override }).refusal);
+  assert.equal(landingPick(ROLE_TABLE.implement, ladder, stakes, { override }).refused, true);
+});
+
+test("serialized custom ladder validates a judge and keeps role restrictions after a builder pin", t => {
+  const dir = mkdtempSync(join(tmpdir(), "badge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stakes-ladder.json");
+  const pool = "acme";
+  const fit = role => ({ role, stakes: "mid" });
+  t.after(clearCustomProviders);
+  registerCustomProvider({ id: pool, models: [
+    { id: "builder", status: "active", bestRoles: [fit("implement")] },
+    { id: "judge", status: "active", bestRoles: [fit("review"), fit("ux-review")] },
+  ] });
+  const override = { provider: pool, model: "judge" };
+  const ladder = loadTierLadder(file);
+  const srv = roleSpawnProfile("Review", { ladder, override });
+  assert.equal(srv.profile.model, "judge");
+  writeFileSync(file, JSON.stringify({ [pool]: { mid: { model: "builder" } } }));
+  const pinned = loadTierLadder(file);
+  for (const key of ["review", "ux-review"]) {
+    assert.ok(roleSpawnProfile(key, { ladder: pinned, override: { provider: pool } }).refusal);
+  }
+  assert.equal(roleSpawnProfile("Review", { ladder: pinned, override }).profile.model, "judge");
+  clearCustomProviders(); // The browser has only the /roles response.
+  const wire = value => JSON.parse(JSON.stringify(value));
+  for (const data of [ladder, pinned]) {
+    const ui = landingPick(ROLE_TABLE.review, wire(data), "normal", { override });
+    assert.ok(!ui.refused);
+    assert.deepEqual([ui.provider, ui.model], [srv.route.provider, srv.profile.model]);
+  }
+  assert.equal(landingPick(ROLE_TABLE.review, wire(pinned), "normal", { override: { provider: pool } }).refused, true);
+});
+
 test("seam: landingPick lands on the same provider (and model) as the hook's roleSpawnProfile, capped overrides included", async () => {
-  const { roleSpawnProfile } = await import("../server/spawn-route.mjs");
-  const { ROLE_TABLE } = await import("../server/role-route.mjs");
   const { DEFAULT_TIER_LADDER } = await import("../server/stakes-ladder.mjs");
   const fams = ["claude", "agy-claude", "antigravity-cli", "opencode"];
   const capSets = [[], ["agy-claude"], ["claude"], ["antigravity-cli"], ["agy-claude", "claude"], ["claude", "antigravity-cli"], fams];

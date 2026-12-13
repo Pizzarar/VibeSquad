@@ -166,8 +166,12 @@ export function loadTierLadder(file = stakesLadderPath()) {
       // A stored model pins this rung. Preserve that candidate's own effort
       // and metadata. Effort-only edits apply to every candidate.
       if (rung.model) {
-        const selected = rungModels(head).find(r => r.model === rung.model);
+        const candidates = rungModels(head);
+        const selected = candidates.find(r => r.model === rung.model);
         const slot = { ...(selected ?? (head?.effort ? { effort: head.effort } : {})), ...rung };
+        // Keep the custom catalog for explicit-pin validation in the browser.
+        // Only the pinned model remains available for automatic selection.
+        if (head?.customRow && head.alternatives) slot.customRows = candidates.map(r => r.customRow);
         delete slot.alternatives;
         out[fam][tier] = slot;
       } else {
