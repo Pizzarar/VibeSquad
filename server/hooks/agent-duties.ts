@@ -3111,16 +3111,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerFamily =
             modelFamily === AGY_CLAUDE_FAMILY || poolOfRun(normalizeProviderFamily(provider), rawModel) ? spawnFamily(provider, rawModel) : normalizeProviderFamily(provider);
           const sameProvider = finalFamily === callerFamily;
-          // A model id of another provider's family (e.g. a claude model inherited by a Gemini partner) is not usable here, so not explicit.
-          // An override route also drops any other ladder family's model (deepseek on claude, r2 rn-a5cd265243b5 L1): the
-          // route already did, and the config's copy must not bring it back as an explicit caller model.
-          const callerModel =
-            (modelFamily &&
-              (modelFamily === "claude" || modelFamily === "antigravity-cli" || modelFamily === "agy-claude") &&
-              modelFamily !== finalFamily) ||
-            (roleRoute?.override && isForeignModel(finalFamily, rawModel))
-              ? ""
-              : rawModel;
+          // R10: the resolved profile distinguishes Gemini, agy-claude, and direct Claude even where their model IDs overlap.
+          const crossesClaudeRoute =
+            (finalFamily === "antigravity-cli" && modelFamily === "claude") ||
+            (finalFamily === "claude" && modelFamily === AGY_CLAUDE_FAMILY);
+          const callerModel = isForeignModel(finalFamily, rawModel) || crossesClaudeRoute ? "" : rawModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value

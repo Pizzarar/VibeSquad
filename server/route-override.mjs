@@ -2,7 +2,7 @@
 // spawn from spawn_worker (server/mcp/tools.mjs) to the spawn hook (server/hooks/agent-duties.ts). Kept light: tools.mjs
 // loads it eagerly and must stay instant on `initialize` / `tools/list`. Routing itself: spawn-route.mjs roleSpawnProfile.
 import { routeProviderFamily } from "./stakes-ladder.mjs";
-import { lineageOfModel } from "./provider-registry.mjs";
+import { lineageOfModel, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
 
 /**
@@ -28,24 +28,21 @@ export const ROUTE_OVERRIDE_ENV = "VS_ROUTE_OVERRIDE";
 export const PROVIDER_PIN_LABEL = "vs.provider-pin";
 export const PROVIDER_PIN_ENV = "VS_PROVIDER_PIN";
 
-const LADDER_FAMILIES = new Set(["claude", "antigravity-cli", "opencode", AGY_CLAUDE_FAMILY]);
-
 /**
- * R1 fix r2 (rn-a5cd265243b5 L1): is `model` another provider family's model, so `provider` can't run it? True when the
- * model names a ladder family (claude-*, gemini-*, deepseek*) that is not the provider's: provider=claude +
- * model=gemini-4-neon, provider=opencode + model=claude-opus-5-5. opencode's own `vendor/model` ids
- * (anthropic/claude-…) stay its own. Unknown ids (no family) are never foreign. Mirrors the hook's caller-model rule.
+ * Compare the model's lineage with the provider or pool's registry family.
+ * Unknown model ids and OpenCode's vendor/model ids are allowed.
  */
 export function isForeignModel(provider, model) {
   const m = String(model ?? "").trim();
   const prov = routeProviderFamily(provider);
-  // R10: agy runs Claude (agy-claude family): a claude-opus/sonnet id on antigravity-cli or agy-claude is its own.
-  if ((prov === "antigravity-cli" || prov === AGY_CLAUDE_FAMILY) && isAgyClaudeModel(m)) return false;
-  // GPT lineage can appear in Antigravity telemetry, but it is foreign to the Gemini spawn route.
-  if (prov === "antigravity-cli" && lineageOfModel(m) === "codex") return true;
-  const fam = routeProviderFamily(m);
-  if (!m || !prov || !LADDER_FAMILIES.has(fam) || fam === prov) return false;
-  return !(prov === "opencode" && m.includes("/"));
+  const lineage = lineageOfModel(m);
+  const family = PROVIDERS[prov]?.family || ROUTE_POOLS[prov]?.family;
+  if (!lineage || !family) return false;
+  // R10: Antigravity serves Claude Opus and Sonnet through its Claude pool.
+  if (prov === AGY_CLAUDE_FAMILY) return !isAgyClaudeModel(m);
+  if (prov === "antigravity-cli" && isAgyClaudeModel(m)) return false;
+  if (prov === "opencode" && m.includes("/")) return false;
+  return lineage !== family;
 }
 
 /** `{provider, model}` -> the ROUTE_OVERRIDE_LABEL value ("" when neither is given). Values never hold spaces. */
