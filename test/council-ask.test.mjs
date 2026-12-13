@@ -23,6 +23,7 @@ writeFileSync(path.join(ROOT, "teams.json"), JSON.stringify({ teams: TEAMS }), "
 
 const { getLocalToken } = await import("../server/auth.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+const { PROVIDERS } = await import("../server/provider-registry.mjs");
 const council = await import("../server/council-ask.mjs");
 const { getUsage, clearUsageCache } = await import("../server/providers-catalog.mjs");
 
@@ -107,7 +108,8 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
   assert.equal(r.body.ask.text, "Looks fine.");
   assert.deepEqual(r.body.ask.guest, { provider: "claude", model: "claude-opus-5-5", family: "claude", label: "Opus 5.5" });
   assert.equal(spawns.length, 1);
-  const { args, stdin } = spawns[0];
+  const { file, args, stdin } = spawns[0];
+  assert.equal(file, PROVIDERS[r.body.ask.guest.provider].cli);
   assert.deepEqual(args.slice(0, 8), ["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format"]);
   assert.deepEqual(args.slice(3, 7), ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
   assert.ok(!args.some((a) => /dangerously|sandbox|allowedTools|mcp-config/.test(a) && a !== "--strict-mcp-config"), "no extra flags");
@@ -172,7 +174,7 @@ test("capped and disabled guests are refused; a capped Opus does not hide Sonnet
   assert.equal(r.status, 403);
   assert.match(r.body.error, /capped/);
   assert.equal(spawns.length, 0);
-  mount({ disabledProviders: ["claude"] });
+  mount({ disabledProviders: council.B0_PASSED_PROVIDERS });
   r = await post();
   assert.equal(r.status, 403);
   assert.match(r.body.error, /disabled/);

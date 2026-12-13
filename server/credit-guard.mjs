@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { capKin, normalizeProviderFamily, readLiveCapDoc, resolveCappedProvidersPath } from "./provider-failover.mjs";
+import { PROVIDERS, customProviders, familyLabel } from "./provider-registry.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { CREDIT_POLL_INTERVAL_MS, CreditStore, createCreditPoller } from "../runner/limits.mjs";
@@ -66,13 +67,11 @@ export function isProviderDeliberatelyCapped(provider, caps) {
   return false;
 }
 
-const PROVIDER_DISPLAY = Object.freeze({
-  deepseek: "DeepSeek",
-});
-
 function providerDisplayName(provider) {
   const key = String(provider ?? "").trim().toLowerCase();
-  return PROVIDER_DISPLAY[key] ?? (key ? key.charAt(0).toUpperCase() + key.slice(1) : "Provider");
+  const label = PROVIDERS[key]?.label ?? customProviders().get(key)?.label ?? familyLabel(key);
+  if (label !== key) return label;
+  return key ? key.charAt(0).toUpperCase() + key.slice(1) : "Provider";
 }
 
 function formatMoney(amount, currency = "USD") {

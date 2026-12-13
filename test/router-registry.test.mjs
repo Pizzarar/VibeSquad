@@ -15,12 +15,16 @@ const fixture = registerHooks({
     const source = String(result.source)
       .replace("export const MODEL_FAMILIES = deepFreeze({", `$&
         forge: { label: "Forge", lines: ["one", "two"], tierAOnlyReviewLines: ["two"], routes: ["acme"], match: /^forge-/ },`)
-      .replace("export const PROVIDERS = deepFreeze({", `$&
+      .replace("const providerEntries = {", `$&
         acme: {
           family: "forge", label: "Acme", adapter: "acp", cli: "acme", turnCap: 7,
           modes: [["safe", "Safe", ""]],
+          oneShotToolsOff: true, preambleTokens: 12_000, leanTools: true,
+          needsToolOutputBudget: false, quotaAlertWindows: ["weekly"],
           models: [{ id: "forge-one", family: "forge", pool: "acme", priceRef: "plan",
-            retireDate: null, status: "active", source: "fixture", bestRoles: roles(["*", "mid", "medium"]) }],
+            retireDate: null, status: "active", source: "fixture", bestRoles: roles(["*", "mid", "medium"]) },
+            { id: "forge-cheap", family: "forge", pool: "acme", priceRef: "plan",
+              retireDate: null, status: "active", source: "fixture", bestRoles: roles(["*", "cheap", "low"]) }],
         },`)
       .replace("export const ROUTE_POOLS = deepFreeze({", `$&
         "acme-extra": { runner: "acme", family: "forge", keys: ["acme/extra"] },`);
@@ -63,6 +67,56 @@ test("a new active registry family spawns, reviews, spills in both directions an
   assert.equal(PROVIDER_DISPLAY_NAME.acme, "Acme");
   assert.equal(PROVIDER_DISPLAY_NAME.codex, "Codex");
   assert.equal(usageFromLimits([{ provider: "acme/extra", usedPct: 51, at: new Date().toISOString() }])[0].id, "acme-extra");
+});
+
+test("one-shot tools, lead context and quota alerts use Acme's registry capabilities", async () => {
+  const { B0_PASSED_PROVIDERS, guestSeats } = await import("../server/council-ask.mjs");
+  const { createDecisionAssistant } = await import("../server/decision-assistant.mjs");
+  const { isNonClaudeProvider, providerPreambleTokens } = await import("../server/lead-handoff.mjs");
+  const { leanApplies } = await import("../server/lean-tools.mjs");
+  const { windowWatched } = await import("../server/quota-alert.mjs");
+  const opts = { profilesPath, disabledProviders: ["claude"], ignoreDiskCaps: true };
+  assert.ok(B0_PASSED_PROVIDERS.includes("acme"));
+  assert.equal(guestSeats(opts).find(seat => seat.provider === "acme").available, true);
+
+  const calls = [];
+  const assistant = createDecisionAssistant({
+    providerOptions: opts,
+    hasKey: provider => provider === "acme",
+    runModel: async ({ provider, model }) => {
+      calls.push({ provider, model });
+      return { ok: true, text: JSON.stringify({ items: [{ id: "ny-1" }] }) };
+    },
+  });
+  await assistant.enrich([{ id: "ny-1", rawText: "Ask", ask: "Ask", structured: true }]);
+  assert.deepEqual(calls, [{ provider: "acme", model: "forge-cheap" }]);
+  assert.equal(providerPreambleTokens({ provider: "acme" }), 12_000);
+  assert.equal(isNonClaudeProvider("acme"), false);
+  assert.equal(leanApplies("acme", {}), true);
+  assert.equal(leanApplies("acme", { VS_LEAN: "off" }), false);
+  assert.equal(windowWatched("acme", "weekly"), true);
+  assert.equal(windowWatched("acme", "daily"), false);
+});
+
+test("an Acme-only Squad can seed and run daily audits", async () => {
+  const { createSchedulesStore } = await import("../server/schedules.mjs");
+  const configs = [];
+  const backend = {
+    async createAgent({ config }) {
+      configs.push(config);
+      return { id: "rn-audit" };
+    },
+  };
+  const disabledProviders = PROVIDER_IDS.filter(id => id !== "acme");
+  const store = createSchedulesStore({ home: dir, backend, providerOptions: { profilesPath, disabledProviders } });
+  const teams = [{ id: "forge", paths: [dir], lanes: [{ id: "audit", kind: "audit" }] }];
+  const [id] = store.seedAuditSchedules(teams, dir);
+  assert.ok(id);
+  assert.equal(store.get(id).target.config.model, "forge-one");
+  await store.runOnce(id);
+  assert.equal(configs[0].provider, "acme");
+  assert.equal(configs[0].model, "forge-one");
+  assert.equal(configs[0].modeId, "safe");
 });
 
 test("disabling each runner excludes it and its hosted pools even from all-capped walks", () => {

@@ -3,11 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
 import { LEAN_ARGS, LEAN_DENY, leanApplies, leanProviderOptions } from "../server/lean-tools.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 
-test("leanApplies: claude only, VS_LEAN=off opts out, provider/model string handled", () => {
-  assert.equal(leanApplies("claude", {}), true);
+test("leanApplies: native CLI only, VS_LEAN=off opts out, provider/model string handled", (t) => {
+  registerCustomProvider({ id: "acme", family: ROUTE_POOLS[AGY_CLAUDE_FAMILY].family });
+  t.after(clearCustomProviders);
+  assert.equal(leanApplies(ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct, {}), true);
+  assert.equal(leanApplies("acme", {}), false);
   assert.equal(leanApplies("claude/claude-opus-5-5", undefined), true);
   assert.equal(leanApplies("codex", {}), false);
   assert.equal(leanApplies("antigravity-cli", {}), false);

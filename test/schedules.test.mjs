@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_TIER_LADDER, PROVIDER_IDS } from "../server/provider-registry.mjs";
 import { createSchedulesStore, nextCronRun, handleSchedulesApi } from "../server/schedules.mjs";
 
 const tmpDirs = [];
@@ -364,10 +365,44 @@ test("seedAuditSchedules: one daily new-agent entry in the audit lane, resolved 
   assert.equal(s.prompt, "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.");
   assert.equal(s.target.type, "new-agent");
   assert.equal(path.resolve(s.target.config.cwd), path.resolve(repoDir));
-  assert.equal(s.target.config.provider, "claude");
+  const { provider } = s.target.config;
+  assert.equal(s.target.config.model, DEFAULT_TIER_LADDER[provider].mid.model);
   assert.equal(s.cadence.type, "cron");
   assert.equal(s.lane, "perfection");
   assert.equal(s.team, "vs");
+});
+
+test("audits seed with Claude disabled and re-resolve the mid-tier route on each run", async () => {
+  const { home, backend } = mk();
+  const disabledProviders = ["claude"];
+  const store = createSchedulesStore({ home, backend, providerOptions: { disabledProviders } });
+  const [id] = store.seedAuditSchedules(auditTeams, rootDir);
+  const seeded = store.get(id).target.config;
+  assert.equal(seeded.provider, "codex");
+  assert.equal(seeded.model, DEFAULT_TIER_LADDER.codex.mid.model);
+
+  await store.runOnce(id);
+  assert.equal(backend.calls[0][1].config.provider, "codex");
+  disabledProviders.push("codex");
+  await store.runOnce(id);
+  const fallback = backend.calls[1][1].config;
+  assert.equal(fallback.provider, "antigravity-cli");
+  assert.equal(fallback.model, DEFAULT_TIER_LADDER[fallback.provider].mid.model);
+  assert.equal(path.resolve(fallback.cwd), path.resolve(repoDir));
+});
+
+test("no audit seeds or spawns when all mid-tier providers are disabled", async () => {
+  const { home, backend } = mk();
+  const disabledProviders = [...PROVIDER_IDS];
+  const store = createSchedulesStore({ home, backend, providerOptions: { disabledProviders } });
+  assert.deepEqual(store.seedAuditSchedules(auditTeams, rootDir), []);
+  disabledProviders.length = 0;
+  const [id] = store.seedAuditSchedules(auditTeams, rootDir);
+  assert.ok(id);
+  disabledProviders.push(...PROVIDER_IDS);
+  const run = await store.runOnce(id);
+  assert.equal(run.result.error, "No enabled mid-tier Implement provider for audit");
+  assert.deepEqual(backend.calls, []);
 });
 
 test("seedAuditSchedules is idempotent across calls and store restarts", async () => {
@@ -379,7 +414,7 @@ test("seedAuditSchedules is idempotent across calls and store restarts", async (
   assert.equal(again.list().length, 1);
   await again.runOnce(again.list()[0].id);
   assert.deepEqual(backend.calls[0][1].labels.lane, "perfection");
-  assert.equal(backend.calls[0][1].labels.profile, "Implement - Sonnet");
+  assert.equal(backend.calls[0][1].labels.profile, "Implement");
 });
 
 test("seedAuditSchedules: a user-deleted seeded schedule stays deleted after restart", () => {

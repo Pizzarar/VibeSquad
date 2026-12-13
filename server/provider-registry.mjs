@@ -166,11 +166,21 @@ export const MODEL_FAMILIES = deepFreeze({
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
+ * id is attached from the registry key. oneShotToolsOff means the CLI passed the B0 tools-off probe
+ * with the shared one-shot flags. oneShotAuth describes its environment or login-file check.
+ * preambleTokens is measured session overhead. leanTools enables the lean deny list.
+ * needsToolOutputBudget opts providers out of successor prompt guidance when false.
+ * quotaAlertWindows lists watched windows ("*" matches all).
  * Order = probe order in the catalog.
  */
-export const PROVIDERS = deepFreeze({
+const providerEntries = {
   claude: {
     turnCap: 12,
+    oneShotToolsOff: true,
+    oneShotAuth: { envKey: "ANTHROPIC_API_KEY", loginFiles: [".claude/.credentials.json", ".claude.json"] },
+    leanTools: true,
+    needsToolOutputBudget: false,
+    quotaAlertWindows: ["*"],
     roleMode: "auto",
     cli: "claude",
     adapter: "claude",
@@ -220,6 +230,8 @@ export const PROVIDERS = deepFreeze({
   },
   "antigravity-cli": {
     commandHook: "add-dir",
+    // G2 (idea-358): 35,339 tokens on Art33's first call and 35,089 on Art32's.
+    preambleTokens: 35_000,
     turnCap: 3,
     legacyTurnCap: "antigravity",
     routeLabel: "Gemini",
@@ -302,7 +314,10 @@ export const PROVIDERS = deepFreeze({
     ],
     modes: [["default", "Default", ""]],
   },
-});
+};
+export const PROVIDERS = deepFreeze(Object.fromEntries(
+  Object.entries(providerEntries).map(([id, provider]) => [id, { ...provider, id }]),
+));
 
 /**
  * Route families that are a pool, not a provider id (R10): a runner provider serving another family's models under its

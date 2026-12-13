@@ -8,8 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import { findAuditLane, isTeamAsleep, readTeamsConfig } from "./identity.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
-import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL } from "./role-route.mjs";
+import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, ROLE_TABLE } from "./role-route.mjs";
 import crypto from "node:crypto";
+import { automaticRung, DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
+import { isProfileDisabled } from "./provider-failover.mjs";
+import { runnerProviderOf } from "./spawn-route.mjs";
 
 export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
 
@@ -144,11 +147,27 @@ const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
-/** Sonnet medium: the audit makes judgment calls (checklist 1-3) but only reports, so Opus is overkill and Flash too thin. Same config as the "Implement - Sonnet" profile. */
-export const AUDIT_PROFILE = { name: "Implement - Sonnet", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" };
+/** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
+function auditSpawnConfig(providerOptions) {
+  for (const pool of ROLE_PROVIDER_CHAINS.implement) {
+    const rung = DEFAULT_TIER_LADDER[pool]?.mid;
+    if (!rung || !automaticRung(pool, "mid", "implement", rung.model)) continue;
+    const provider = runnerProviderOf(pool);
+    if (isProfileDisabled({ provider, model: rung.model }, providerOptions)) continue;
+    const mode = ROLE_TABLE.implement.modes[provider];
+    return {
+      provider,
+      model: rung.model,
+      modeId: mode?.modeId,
+      thinkingOptionId: rung.effort ?? mode?.effort,
+      featureValues: PROVIDERS[provider]?.featureValues,
+    };
+  }
+  return null;
+}
 export const AUDIT_CADENCE = { type: "cron", expression: "17 4 * * *" };
 
-export function createSchedulesStore({ home = vsHome(), backend = null, now = () => Date.now(), tickMs = 15_000, resolveIdentity = null, pruneEveryMs = 60_000, teamsConfig = () => readTeamsConfig() } = {}) {
+export function createSchedulesStore({ home = vsHome(), backend = null, now = () => Date.now(), tickMs = 15_000, resolveIdentity = null, pruneEveryMs = 60_000, teamsConfig = () => readTeamsConfig(), providerOptions = {} } = {}) {
   const file = path.join(home, "schedules.json");
   const logDir = path.join(home, "schedule-logs");
   let timer = null;
@@ -213,15 +232,17 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       let where = null;
       try { where = (await resolveIdentity?.(tg.config.cwd)) ?? null; } catch {}
       const isSeededAudit = String(s.seed ?? "").startsWith("audit:");
+      const auditConfig = isSeededAudit ? auditSpawnConfig(providerOptions) : null;
+      if (isSeededAudit && !auditConfig) throw new Error("No enabled mid-tier Implement provider for audit");
       const agent = await backend.createAgent({
-        config: { ...tg.config },
+        config: { ...tg.config, ...auditConfig },
         initialPrompt: s.prompt,
         ...(isSeededAudit ? { env: { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } } : {}),
         labels: {
           schedule: s.id,
           ...(s.name ? { scheduleName: s.name } : {}),
           role: "worker",
-          ...(s.profile ? { profile: s.profile } : {}),
+          ...(isSeededAudit ? { profile: "Implement" } : s.profile ? { profile: s.profile } : {}),
           ...(isSeededAudit ? { [ALLOW_MAIN_CHECKOUT_LABEL]: "1" } : {}),
           ...((s.team ?? where?.team) ? { team: s.team ?? where.team } : {}),
           ...((s.lane ?? where?.lane) ? { lane: s.lane ?? where.lane } : {}),
@@ -353,6 +374,8 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
     /** Idempotent: one daily new-agent entry (created paused) per Squad's audit lane, keyed by `seed`. Squads without an audit lane or an existing repo folder are skipped; user-deleted seeds stay deleted. Returns the created ids. */
     seedAuditSchedules(teams = [], rootDir = process.cwd()) {
       const created = [];
+      const cfg = auditSpawnConfig(providerOptions);
+      if (!cfg) return created;
       for (const team of Array.isArray(teams) ? teams : []) {
         const lane = findAuditLane(team);
         if (!lane) continue;
@@ -360,12 +383,11 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
         if (!cwd) continue; // registry paths are folder names: skip until one resolves to a real folder
         const seed = `audit:${team.id}:${lane.id}`;
         if (load().some((s) => s.seed === seed) || loadDeletedSeeds().includes(seed)) continue;
-        const { name, ...cfg } = AUDIT_PROFILE;
         const v = store.create({ name: `Daily audit: ${team.name ?? team.id}`, prompt: AUDIT_PROMPT, cadence: AUDIT_CADENCE, target: { type: "new-agent", config: { ...cfg, cwd } } });
         const list = load();
         const raw = list.find((x) => x.id === v.id);
         // Audits are off by default (paid, daily): a new seed starts paused. The seed key makes this once-only, so a schedule the user resumes is never re-paused.
-        Object.assign(raw, { seed, team: team.id, lane: lane.id, profile: name, status: "paused", nextRunAt: null });
+        Object.assign(raw, { seed, team: team.id, lane: lane.id, profile: "Implement", status: "paused", nextRunAt: null });
         save(list);
         created.push(v.id);
       }
