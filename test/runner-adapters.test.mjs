@@ -983,8 +983,15 @@ test('pricing: gpt-5.x ids price (exact, variant suffix, provider prefix); unkno
 test('pricing: effort suffixes preserve the base model rate', () => {
   const tokens = { inputTokens: 1_000_000, outputTokens: 1_000_000 };
   for (const [base, variants] of [
-    ['gpt-6.2-sol', ['gpt-6.2-sol/medium', 'openai/gpt-6.2-sol/low', 'gpt-6.2-sol[medium]']],
-    ['gpt-6.3-astra', ['gpt-6.3-astra/high', 'gpt-6.3-astra/xhigh', 'gpt-6.3-astra/max']],
+    ['gpt-6.2-sol', [
+      'gpt-6.2-sol/medium', 'openai/gpt-6.2-sol/low', 'gpt-6.2-sol[medium]',
+      'openai/gpt-6.2-sol/ultra', 'openai/gpt-6.2-sol/persistent',
+    ]],
+    ['gpt-6.3-astra', [
+      'gpt-6.3-astra/high', 'gpt-6.3-astra/xhigh', 'gpt-6.3-astra/max',
+      'gpt-6.3-astra/ultra', 'gpt-6.3-astra[ultra]',
+      'gpt-6.3-astra/persistent', 'gpt-6.3-astra[persistent]',
+    ]],
     ['gemini-4-neon', ['gemini-4-neon/medium', 'openrouter/google/gemini-4-neon-thinking', 'gemini-4-neon-high']],
   ]) {
     const expected = estimateCostUsd(base, tokens);

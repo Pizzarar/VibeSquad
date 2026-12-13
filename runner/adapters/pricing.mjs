@@ -68,7 +68,7 @@ validateModelPrices(MODEL_PRICES);
 export function normalizeModelId(model) {
   // Strip effort first so "openai/gpt-6.2-sol/medium" keeps the model when the vendor path is removed.
   return String(model ?? '').toLowerCase()
-    .replace(/(?:[-/](?:minimal|low|medium|high|max|xhigh|thinking)|\[(?:minimal|low|medium|high|max|xhigh|thinking)\])$/, '')
+    .replace(/(?:[-/](?:minimal|low|medium|high|max|xhigh|ultra|persistent|thinking)|\[(?:minimal|low|medium|high|max|xhigh|ultra|persistent|thinking)\])$/, '')
     .replace(/^.*\//, '');
 }
 
