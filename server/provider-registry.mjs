@@ -192,7 +192,7 @@ export const PROVIDERS = deepFreeze({
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
       { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]), source: "Routing conference 12-13: ROLE_FIT_MAP 3/3 clean, normal Implement and Phase 1 Review" },
-      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; $8/$40 vendor list unverified 12-12; live-proofed on codex 12-12" },
+      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, bestRoles: roles(["implement", "top", "high"], ["review", "top", "high"], ["implement", "tierA-security", "high"], ["review", "tierA-security", "high"], ["implement", "tierA-invariant", "high"], ["review", "tierA-invariant", "high"]), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement and Review" },
       { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
       { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
@@ -303,9 +303,12 @@ const fits = (b, role) => b.role === "*" || b.role === role;
 export const TIERS = Object.freeze(["top", "mid", "cheap"]);
 const routeId = row => row.routeId ?? row.id;
 
+// Top specialists require a top-tier request, including on cross-line fallbacks.
+const topSpecialist = (fit) => fit.role !== "*" && fit.stakes === "top";
 // A normal fit can share an existing mid rung on the same model. A standalone
 // normal fit (experiment arm) never creates a rung or enters an automatic chain.
-const fitsTier = (row, fit, tier, requestedTier = tier) => fit.stakes === tier ||
+const fitsTier = (row, fit, tier, requestedTier = tier) =>
+  (fit.stakes === tier && (!topSpecialist(fit) || requestedTier === tier)) ||
   (tier === "mid" && requestedTier === tier && fit.stakes === "normal" && row.bestRoles.some(b => b?.stakes === tier));
 
 function routingTables(rows) {
@@ -331,7 +334,8 @@ function routingTables(rows) {
   }
   function chain(role, tier) {
     const rank = ({ row, fit }) => {
-      if (fit.stakes === "normal") return 3; // additional normal-stakes fallback
+      // The role chain is shared across tiers. A top specialist must not promote its pool's mid fallback.
+      if (fit.stakes === "normal" || (!tier && topSpecialist(fit))) return 3;
       if (fit.role !== "*") return 0;
       return row.preferredFor?.includes(tier ?? role) ? 1 : 2;
     };

@@ -1125,9 +1125,11 @@ test("2217 roleSpawnProfile: any non-Claude family uncapped -> today's routing (
     assert.equal(r.route.provider, "antigravity-cli", why);
     assert.equal(r.route.claudeCross, undefined, why);
   }
-  const ds = route(["opus", "sonnet", "haiku"], ["antigravity-cli"]);
-  assert.equal(ds.route.provider, "claude");
-  assert.equal(ds.route.claudeCross.mode, "self");
+  const codex = route(["opus", "sonnet", "haiku"], ["antigravity-cli"]);
+  assert.deepEqual([codex.route.provider, codex.profile.model, codex.route.claudeCross], ["codex", "gpt-6.3-astra", undefined]);
+  const self = route(["opus", "sonnet", "haiku"], BOTH);
+  assert.equal(self.route.provider, "claude");
+  assert.equal(self.route.claudeCross.mode, "self");
   // The verdict agrees: uncapped:<family>, never a self grant.
   assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps: ["codex"] }).reason, "uncapped:antigravity-cli");
   assert.equal(crossV([], "claude-sonnet-5-5", { caps: ["antigravity-cli"], known: false }).reason, "uncapped:codex");

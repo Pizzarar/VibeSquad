@@ -52,7 +52,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
         rows++;
         const why = `writer=${writer} capped=${capped.join("+") || "none"} stakes=${stakes || "normal"}`;
         const r = route(writer, capped, stakes);
-        const eligible = stakes ? CHAIN_FAMS.filter(f => f !== "codex") : CHAIN_FAMS;
+        const eligible = stakes === "mechanical" ? CHAIN_FAMS.filter(f => f !== "codex") : CHAIN_FAMS;
         const up = eligible.filter((f) => f !== writer && !capped.includes(f));
         if (up.length) {
           // (1) a reviewer is found whenever >= 1 other family is up, and it is one of the up families (never the writer's).
@@ -453,17 +453,23 @@ test("Claude-written work uses only eligible review lines after cross-family quo
   }
 });
 
-test("normal Review crosses Gemini and Codex with Claude disabled in profiles.json", t => {
+test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude disabled", t => {
   const dir = mkdtempSync(join(tmpdir(), "review-cutover-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profilesPath = join(dir, "profiles.json");
   writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: ["claude"] } }));
-  for (const [writer, provider, model] of [
-    ["gemini", "codex", "gpt-6.2-sol"],
-    ["codex", "antigravity-cli", "gemini-4-neon"],
+  for (const [stakes, codexModel, effort, tier] of [
+    ["normal", "gpt-6.2-sol", "medium", "mid"],
+    ["tierA-security", "gpt-6.3-astra", "high", "top"],
+    ["tierA-invariant", "gpt-6.3-astra", "high", "top"],
   ]) {
-    const { spawnCfg } = roleSpawnConfig("Review", { profilesPath, stakes: "normal", writerFamilies: [writer] });
-    assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.modeId, spawnCfg.thinkingOptionId],
-      [provider, model, "default", "medium"], writer);
+    for (const [writer, provider, model] of [
+      ["gemini", "codex", codexModel],
+      ["codex", "antigravity-cli", "gemini-4-neon"],
+    ]) {
+      const { route, spawnCfg } = roleSpawnConfig("Review", { profilesPath, stakes, writerFamilies: [writer] });
+      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.modeId, spawnCfg.thinkingOptionId, route.tier],
+        [provider, model, "default", effort, tier], `${stakes}: ${writer}`);
+    }
   }
 });
