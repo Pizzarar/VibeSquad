@@ -9,7 +9,7 @@ import { after, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
-import { resolvePlaywright, findBrowser, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import { resolvePlaywright, findBrowser, browserSkipReason, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
@@ -280,20 +280,38 @@ test("CSS: fluid measure vars, B17 section scoped/single-line, Psycho + styles.c
 const chromium = resolvePlaywright({ npx: false })?.chromium ?? null;
 const exe = findBrowser();
 const skip = browserSkipReason({ pw: chromium, exe });
+const STEP_MS = 30_000;
 const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
 const lum = (c) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
 const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
 
 const init = (theme, vibe = "boring") => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"${vibe}","app.theme":"${theme}"}));}catch{}`;
-async function app(b, E, baseUrl, w, hh, dpr, theme, qs = "?demo=1") {
-  const ctx = await b.newContext({ viewport: { width: w, height: hh }, deviceScaleFactor: dpr, colorScheme: theme });
-  await ctx.addInitScript(init(theme));
-  await E.installRoutes(ctx);
-  const page = await ctx.newPage();
-  await page.goto(`${baseUrl}/${qs}`, { waitUntil: "domcontentloaded" });
-  await page.locator('[data-testid="boring-worker-demo-aud"]').click({ timeout: 15000 });
-  await page.locator('[data-testid="boring-chat-column"]').waitFor();
-  await page.waitForTimeout(600);
+async function app({ openPage, step }, baseUrl, w, hh, dpr, theme, qs = "?demo=1", label = `b17-${w}x${hh}-${theme}`) {
+  const { context: ctx, page } = await openPage({
+    label,
+    contextOptions: { viewport: { width: w, height: hh }, deviceScaleFactor: dpr, colorScheme: theme },
+    initScript: init(theme),
+    url: `${baseUrl}/${qs}`,
+    defaultTimeout: STEP_MS,
+  });
+  await step(`${label}: open demo-aud chat`, async () => {
+    await page.locator('[data-testid="boring-worker-demo-aud"]').click({ timeout: 15000 });
+    await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
+    await page.waitForFunction(
+      () => {
+        const hdr = document.querySelector('[data-testid="boring-agent-header"]');
+        const splitBtn = document.querySelector('[data-testid="boring-split-toggle"]');
+        const comp = document.querySelector(".composer > *");
+        return hdr?.getAttribute("data-agent-id") === "demo-aud" && !!splitBtn && !!comp;
+      },
+      null,
+      { timeout: STEP_MS },
+    );
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    });
+  });
   return { ctx, page };
 }
 const edges = (page) => page.evaluate(() => {
@@ -301,163 +319,206 @@ const edges = (page) => page.evaluate(() => {
   return { convo: e(".boring-convo-col"), composer: e(".composer > *"), perm: e(".perm-card"), pinned: e('[data-testid="tl-pinned-todo"]') };
 });
 
-test("browser: left/right edges of composer, perm card and pinned todo line up at 1600x900 (and every size), column cap 1680", { skip, timeout: 300000 }, async () => {
-  const E = await import(pathToFileURL(join(root, "scripts", "ui-overlap", "env.mjs")).href);
-  await E.ensureDist();
-  const { server, baseUrl } = await E.serveDist();
-  const b = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try {
-    for (const [w, hh, dpr] of [[1280, 720, 1], [1600, 900, 1], [2560, 1440, 1], [3200, 1800, 1.2]]) {
-      const { ctx, page } = await app(b, E, baseUrl, w, hh, dpr, "dark");
-      const ed = await edges(page);
-      assert.ok(ed.composer && ed.perm && ed.pinned, `all three present at ${w}: ${JSON.stringify(ed)}`);
-      for (const k of ["perm", "pinned"]) for (let i = 0; i < 2; i++) assert.ok(Math.abs(ed[k][i] - ed.composer[i]) <= 1, `${k} edge ${i} at ${w}: ${JSON.stringify(ed)}`);
-      assert.ok(ed.composer[0] >= ed.convo[0] && ed.composer[1] <= ed.convo[1], `inside the conversation column at ${w}`);
-      if (w >= 2560) assert.ok(ed.composer[1] - ed.composer[0] <= 1681, "never wider than the 1680 cap");
-      if (w === 3200) assert.ok(ed.composer[1] - ed.composer[0] >= 1500, `4K@120% uses the width: ${ed.composer[1] - ed.composer[0]}`);
-      // UX N8: user bubble right edge aligns with assistant prose right edge (within 1px) at wide widths
-      if (w >= 2560) {
-        const align = await page.evaluate(() => {
-          const u = [...document.querySelectorAll(".boring-drawer .tl-user")].find((x) => x.getBoundingClientRect().width > 0);
-          const p = [...document.querySelectorAll(".boring-drawer .tl-assistant .tl-body, .boring-drawer .tl-assistant p")].find((x) => x.getBoundingClientRect().width > 0);
-          return u && p ? { u: Math.round(u.getBoundingClientRect().right), p: Math.round(p.getBoundingClientRect().right) } : null;
+test("browser: left/right edges of composer, perm card and pinned todo line up at 1600x900 (and every size), column cap 1680", { skip, timeout: 300000 }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    async ({ baseUrl, step, openPage }) => {
+      for (const [w, hh, dpr] of [[1280, 720, 1], [1600, 900, 1], [2560, 1440, 1], [3200, 1800, 1.2]]) {
+        const label = `edges-${w}x${hh}`;
+        const { ctx, page } = await app({ openPage, step }, baseUrl, w, hh, dpr, "dark", "?demo=1", label);
+        const ed = await step(`${label}: measure edges`, async () => {
+          await page.locator(".perm-card").first().waitFor({ state: "visible", timeout: STEP_MS });
+          await page.locator('[data-testid="tl-pinned-todo"]').first().waitFor({ state: "visible", timeout: STEP_MS });
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+          return edges(page);
         });
-        assert.ok(align && Math.abs(align.u - align.p) <= 1, `N8 user/prose right edge at ${w}: ${JSON.stringify(align)}`);
+        assert.ok(ed.composer && ed.perm && ed.pinned, `all three present at ${w}: ${JSON.stringify(ed)}`);
+        for (const k of ["perm", "pinned"]) for (let i = 0; i < 2; i++) assert.ok(Math.abs(ed[k][i] - ed.composer[i]) <= 1, `${k} edge ${i} at ${w}: ${JSON.stringify(ed)}`);
+        assert.ok(ed.composer[0] >= ed.convo[0] && ed.composer[1] <= ed.convo[1], `inside the conversation column at ${w}`);
+        if (w >= 2560) assert.ok(ed.composer[1] - ed.composer[0] <= 1681, "never wider than the 1680 cap");
+        if (w === 3200) assert.ok(ed.composer[1] - ed.composer[0] >= 1500, `4K@120% uses the width: ${ed.composer[1] - ed.composer[0]}`);
+        // UX N8: user bubble right edge aligns with assistant prose right edge (within 1px) at wide widths
+        if (w >= 2560) {
+          const align = await step(`${label}: measure user/prose alignment`, () =>
+            page.evaluate(() => {
+              const u = [...document.querySelectorAll(".boring-drawer .tl-user")].find((x) => x.getBoundingClientRect().width > 0);
+              const p = [...document.querySelectorAll(".boring-drawer .tl-assistant .tl-body, .boring-drawer .tl-assistant p")].find((x) => x.getBoundingClientRect().width > 0);
+              return u && p ? { u: Math.round(u.getBoundingClientRect().right), p: Math.round(p.getBoundingClientRect().right) } : null;
+            }),
+          );
+          assert.ok(align && Math.abs(align.u - align.p) <= 1, `N8 user/prose right edge at ${w}: ${JSON.stringify(align)}`);
+        }
+        await step(`${label}: context.close`, () => ctx.close());
       }
-      await ctx.close();
-    }
-  } finally { await b.close(); server.close(); }
+    },
+  );
 });
 
-test("browser: split picker in the real app: strip = sidebar Needs-you, names readable, dormant pills show the lane's empty card, keyboard, contrast, Psycho untouched", { skip, timeout: 400000 }, async () => {
-  const E = await import(pathToFileURL(join(root, "scripts", "ui-overlap", "env.mjs")).href);
-  await E.ensureDist();
-  const { server, baseUrl } = await E.serveDist();
-  const b = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try {
-    for (const [w, hh, dpr, theme] of [[1280, 720, 1, "dark"], [2560, 1440, 1, "dark"], [2560, 1440, 1, "light"], [3200, 1800, 1.2, "dark"], [3200, 1800, 1.2, "light"]]) {
-      const { ctx, page } = await app(b, E, baseUrl, w, hh, dpr, theme);
-      const sidebarNeeds = await page.locator(".sidebar .boring-needs-item, .boring-sidebar .boring-needs-item").count();
-      await page.locator('[data-testid="boring-split-toggle"]').click();
-      const empty = page.locator('[data-testid="boring-split-empty"]');
-      await empty.waitFor();
-      // UX L2: the filter takes focus when the picker opens
-      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-pp-filter", "filter focused on open");
-      // UX M1 / Gemini L2: every sidebar Needs-you row has a needs-you card in the strip
-      const attn = await page.locator('[data-testid^="boring-pp-agent-"].attn').count();
-      assert.ok(sidebarNeeds > 0 && attn >= Math.min(sidebarNeeds, 4), `strip needs-you cards ${attn} vs sidebar rows ${sidebarNeeds}`);
-      const noOverflow = await page.evaluate(() => { const e = document.querySelector('[data-testid="boring-split-empty"]'); return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, pane: e.scrollWidth - e.clientWidth }; });
-      assert.ok(noOverflow.doc <= 0 && noOverflow.pane <= 0, `no horizontal overflow ${w}: ${JSON.stringify(noOverflow)}`);
-      // UX M2: lane names keep at least 8 visible characters of room (never "R." / "B…")
-      const names = await page.evaluate(() => [...document.querySelectorAll(".boring-pp-lane .boring-pp-name")].map((n) => ({ t: n.textContent, trunc: n.scrollWidth > n.clientWidth + 1, w: n.clientWidth })));
-      for (const n of names) assert.ok(n.w >= 70 && (!n.trunc || n.t.length > 12), `lane name readable at ${w}: ${JSON.stringify(n)}`);
-      // UX L3 + contrast of every new text element
-      const pairs = await page.evaluate(() => {
-        const cv = document.createElement("canvas"); cv.width = cv.height = 1; const x = cv.getContext("2d", { willReadFrequently: true });
-        const rgb = (c) => { x.clearRect(0, 0, 1, 1); x.fillStyle = "#000"; x.fillStyle = c; x.fillRect(0, 0, 1, 1); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
-        const bgOf = (e) => { for (let n = e; n; n = n.parentElement) { const v = getComputedStyle(n).backgroundColor; if (!/rgba\(.*, 0\)|transparent/.test(v)) return rgb(v); } return [255, 255, 255]; };
-        const out = ["boring-pp-title", "boring-pp-sub", "boring-pp-h", "boring-pp-name", "boring-pp-pill", "boring-split-hint"].map((c) => { const e = document.querySelector("." + c); return { c, fg: rgb(getComputedStyle(e).color), bg: bgOf(e) }; });
-        const f = document.querySelector(".boring-pp-filter"); out.push({ c: "placeholder", fg: rgb(getComputedStyle(f, "::placeholder").color), bg: bgOf(f) });
-        return out;
+test("browser: split picker in the real app: strip = sidebar Needs-you, names readable, dormant pills show the lane's empty card, keyboard, contrast, Psycho untouched", { skip, timeout: 400000 }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    async ({ baseUrl, step, openPage }) => {
+      for (const [w, hh, dpr, theme] of [[1280, 720, 1, "dark"], [2560, 1440, 1, "dark"], [2560, 1440, 1, "light"], [3200, 1800, 1.2, "dark"], [3200, 1800, 1.2, "light"]]) {
+        const label = `picker-${w}x${hh}-${theme}`;
+        const { ctx, page } = await app({ openPage, step }, baseUrl, w, hh, dpr, theme, "?demo=1", label);
+        await step(`${label}: open split picker and check layout/contrast`, async () => {
+          await page.locator(".sidebar .boring-needs-item, .boring-sidebar .boring-needs-item").first().waitFor({ state: "visible", timeout: STEP_MS });
+          const sidebarNeeds = await page.locator(".sidebar .boring-needs-item, .boring-sidebar .boring-needs-item").count();
+          await page.locator('[data-testid="boring-split-toggle"]').click();
+          const empty = page.locator('[data-testid="boring-split-empty"]');
+          await empty.waitFor();
+          // UX L2: the filter takes focus when the picker opens
+          assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-pp-filter", "filter focused on open");
+          // UX M1 / Gemini L2: every sidebar Needs-you row has a needs-you card in the strip
+          const attn = await page.locator('[data-testid^="boring-pp-agent-"].attn').count();
+          assert.ok(sidebarNeeds > 0 && attn >= Math.min(sidebarNeeds, 4), `strip needs-you cards ${attn} vs sidebar rows ${sidebarNeeds}`);
+          const noOverflow = await page.evaluate(() => { const e = document.querySelector('[data-testid="boring-split-empty"]'); return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, pane: e.scrollWidth - e.clientWidth }; });
+          assert.ok(noOverflow.doc <= 0 && noOverflow.pane <= 0, `no horizontal overflow ${w}: ${JSON.stringify(noOverflow)}`);
+          // UX M2: lane names keep at least 8 visible characters of room (never "R." / "B…")
+          const names = await page.evaluate(() => [...document.querySelectorAll(".boring-pp-lane .boring-pp-name")].map((n) => ({ t: n.textContent, trunc: n.scrollWidth > n.clientWidth + 1, w: n.clientWidth })));
+          for (const n of names) assert.ok(n.w >= 70 && (!n.trunc || n.t.length > 12), `lane name readable at ${w}: ${JSON.stringify(n)}`);
+          // UX L3 + contrast of every new text element
+          const pairs = await page.evaluate(() => {
+            const cv = document.createElement("canvas"); cv.width = cv.height = 1; const x = cv.getContext("2d", { willReadFrequently: true });
+            const rgb = (c) => { x.clearRect(0, 0, 1, 1); x.fillStyle = "#000"; x.fillStyle = c; x.fillRect(0, 0, 1, 1); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+            const bgOf = (e) => { for (let n = e; n; n = n.parentElement) { const v = getComputedStyle(n).backgroundColor; if (!/rgba\(.*, 0\)|transparent/.test(v)) return rgb(v); } return [255, 255, 255]; };
+            const out = ["boring-pp-title", "boring-pp-sub", "boring-pp-h", "boring-pp-name", "boring-pp-pill", "boring-split-hint"].map((c) => { const e = document.querySelector("." + c); return { c, fg: rgb(getComputedStyle(e).color), bg: bgOf(e) }; });
+            const f = document.querySelector(".boring-pp-filter"); out.push({ c: "placeholder", fg: rgb(getComputedStyle(f, "::placeholder").color), bg: bgOf(f) });
+            return out;
+          });
+          for (const p of pairs) assert.ok(ratio(p.fg, p.bg) >= 4.5, `${p.c} contrast ${ratio(p.fg, p.bg).toFixed(2)} (${theme})`);
+        });
+
+        await step(`${label}: filter, dormant pills, Esc and Enter`, async () => {
+          // filter: lane name, @code also narrows the strip, no-match line
+          const f = page.locator('[data-testid="boring-pp-filter"]');
+          await f.fill("wiki");
+          assert.equal(await page.locator('[data-testid^="boring-pp-lane-"]').count(), 1);
+          await f.fill("zzzz");
+          assert.ok(await page.locator('[data-testid="boring-pp-none"]').count());
+          await f.fill("");
+          // M3: a dormant pill (wiki Buddy has no agent) shows that lane's empty card in the right pane, Back returns
+          await page.locator('[data-testid="boring-pp-open-wiki-brainstorm"]').click();
+          await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]').waitFor({ timeout: 3000 });
+          assert.match(await page.locator('[data-testid="boring-pp-empty"]').innerText(), /Brainstorm/);
+          await page.locator('[data-testid="boring-pp-back"]').click();
+          assert.ok(await page.locator('[data-testid="boring-pp-lanes"]').count(), "Back returns to the lane grid");
+          // a dormant Desk pill (Bugs has no agent) does the same
+          await page.locator('[data-testid="boring-pp-open-_bugs-open"]').click();
+          await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]').waitFor({ timeout: 3000 });
+          // Esc: backs out of the empty card first, then clears the filter, then closes the split
+          await page.keyboard.press("Escape");
+          assert.ok(await page.locator('[data-testid="boring-pp-lanes"]').count(), "Esc backs out of the empty card");
+          await f.fill("ui");
+          await page.keyboard.press("Escape");
+          assert.equal(await f.inputValue(), "", "Esc clears the filter");
+          assert.ok(await page.locator('[data-testid="boring-split-empty"]').count());
+          // Enter opens the first match (a live target replaces the picker)
+          await f.fill("ui bois");
+          await f.press("Enter");
+          await page.locator('[data-testid="boring-split-empty"]').waitFor({ state: "detached", timeout: STEP_MS });
+          assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "Enter on a live match opens it in the pane");
+        });
+        await step(`${label}: context.close`, () => ctx.close());
+      }
+
+      // Esc closes the split when nothing else is open
+      {
+        const { ctx, page } = await app({ openPage, step }, baseUrl, 1280, 720, 1, "dark", "?demo=1", "esc-close-split");
+        await step("esc-close-split: Escape closes empty picker split", async () => {
+          await page.locator('[data-testid="boring-split-toggle"]').click();
+          await page.locator('[data-testid="boring-split-empty"]').waitFor();
+          await page.keyboard.press("Escape");
+          await page.locator('[data-testid="boring-split-empty"]').waitFor({ state: "detached", timeout: STEP_MS });
+          assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "Esc closes the split");
+        });
+        await step("esc-close-split: context.close", () => ctx.close());
+      }
+
+      // r3/r4: pane-local right card, UX N2, N7, Gemini L2 (non-vacuous Switch to Brainstorm), UX M4 (live Start Brainstorm + Start Bugs keep split)
+      {
+        const { ctx, page } = await app({ openPage, step }, baseUrl, 1600, 900, 1, "dark", "?demo=1&riff=1", "pane-local-right-card");
+        await step("pane-local-right-card: strip labels, pane-local card and Switch to Brainstorm", async () => {
+          await page.locator('[data-testid="boring-split-toggle"]').click();
+          await page.locator('[data-testid="boring-split-empty"]').waitFor();
+          // UX N7: no strip chip ever renders the placeholder "Lead · Lane" or "Buddy · Lane"
+          const stripTexts = await page.locator('[data-testid^="boring-pp-agent-"]').allInnerTexts();
+          assert.ok(stripTexts.length > 0, "strip has items");
+          for (const t of stripTexts) assert.doesNotMatch(t, /\b(Lead|Buddy) · Lane\b/, `N7 placeholder label in strip: ${t}`);
+          await page.locator('[data-testid="boring-pp-open-wiki-brainstorm"]').click();
+          const card = page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]');
+          await card.waitFor({ timeout: 3000 });
+          const before = await card.innerText();
+          assert.match(await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-lane"]').innerText(), /wiki/i);
+          assert.match(await page.locator('[data-testid="boring-breadcrumb"], .boring-breadcrumb').first().innerText(), /wiki/i, "breadcrumb names the right card's lane");
+          await page.locator('[data-testid="boring-pane-left"]').click({ position: { x: 20, y: 20 } });
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="boring-pane-left"]')?.classList.contains("boring-pane-active"),
+            null,
+            { timeout: STEP_MS },
+          );
+          assert.equal(await card.innerText(), before, "left-pane click does not rewrite the right card");
+          assert.doesNotMatch(await card.innerText(), /RiffBot is sleeping/);
+          // Gemini L2: non-vacuous "Switch to Brainstorm" on bug-chaser (live Brainstorm, dormant Lead in ?demo=1&riff=1)
+          await page.locator('[data-testid="boring-pp-back"]').click();
+          const bugLeadPill = page.locator('[data-testid="boring-pp-open-bug-chaser-lead"]:not(.live)');
+          assert.equal(await bugLeadPill.count(), 1, "bug-chaser has a dormant Lead pill in ?demo=1&riff=1");
+          await bugLeadPill.click();
+          const cta = page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-cta"]');
+          assert.match(await cta.innerText(), /Switch to Brainstorm/);
+          await cta.click();
+          await page.locator('[data-testid="boring-pane-right"] .drawer').waitFor({ timeout: 3000 });
+          assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, "split stays on after Switch to Brainstorm");
+          assert.equal(await page.locator('[data-testid="boring-pp-empty"]').count(), 0, "empty card replaced by Brainstorm drawer");
+          assert.equal(await page.locator('[data-testid="boring-pane-right"] .drawer').count(), 1, "Brainstorm drawer opened in right pane");
+          assert.equal(await page.locator('[data-testid="boring-pane-left"] .drawer').count(), 1, "left pane drawer kept");
+          assert.match(await page.locator('[data-testid="boring-breadcrumb"], .boring-breadcrumb').first().innerText(), /Bug Chaser/i);
+        });
+        await step("pane-local-right-card: context.close", () => ctx.close());
+      }
+
+      // r4 UX M4 live: Start Brainstorm on wiki card AND Start Brainstorm on Bugs card keep split and land in right pane
+      for (const [label, pillId] of [["wiki", "boring-pp-open-wiki-brainstorm"], ["bugs", "boring-pp-open-_bugs-open"]]) {
+        const { ctx, page } = await app({ openPage, step }, baseUrl, 1600, 900, 1, "dark", "?demo=1&riff=1", `m4-start-${label}`);
+        await step(`m4-start-${label}: Start Brainstorm keeps split`, async () => {
+          const leftBefore = await page.locator('[data-testid="boring-agent-header"]').first().getAttribute("data-agent-id");
+          await page.locator('[data-testid="boring-split-toggle"]').click();
+          await page.locator('[data-testid="boring-split-empty"]').waitFor();
+          await page.locator(`[data-testid="${pillId}"]`).click();
+          await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]').waitFor({ timeout: 3000 });
+          await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-cta"]').click();
+          await page.locator('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]').waitFor({ timeout: 5000 });
+          await page.waitForFunction(
+            () => !!document.querySelector('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]')?.getAttribute("data-agent-id"),
+            null,
+            { timeout: 5000 },
+          );
+          assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, `M4 (${label}): split stays on after Start Brainstorm`);
+          assert.equal(await page.locator('[data-testid="boring-pane-left"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id"), leftBefore, `M4 (${label}): left pane agent untouched`);
+          const rightId = await page.locator('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id");
+          assert.ok(rightId && rightId !== leftBefore, `M4 (${label}): new Brainstorm opened in right pane (${rightId})`);
+        });
+        await step(`m4-start-${label}: context.close`, () => ctx.close());
+      }
+
+      // Psycho: no boring app
+      const { context: ctx, page } = await openPage({
+        label: "b17-psycho",
+        contextOptions: { viewport: { width: 1280, height: 720 } },
+        initScript: init("dark", "fun"),
+        url: `${baseUrl}/?demo=1`,
+        defaultTimeout: STEP_MS,
       });
-      for (const p of pairs) assert.ok(ratio(p.fg, p.bg) >= 4.5, `${p.c} contrast ${ratio(p.fg, p.bg).toFixed(2)} (${theme})`);
-      // filter: lane name, @code also narrows the strip, no-match line
-      const f = page.locator('[data-testid="boring-pp-filter"]');
-      await f.fill("wiki");
-      assert.equal(await page.locator('[data-testid^="boring-pp-lane-"]').count(), 1);
-      await f.fill("zzzz");
-      assert.ok(await page.locator('[data-testid="boring-pp-none"]').count());
-      await f.fill("");
-      // M3: a dormant pill (wiki Buddy has no agent) shows that lane's empty card in the right pane, Back returns
-      await page.locator('[data-testid="boring-pp-open-wiki-brainstorm"]').click();
-      await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]').waitFor({ timeout: 3000 });
-      assert.match(await page.locator('[data-testid="boring-pp-empty"]').innerText(), /Brainstorm/);
-      await page.locator('[data-testid="boring-pp-back"]').click();
-      assert.ok(await page.locator('[data-testid="boring-pp-lanes"]').count(), "Back returns to the lane grid");
-      // a dormant Desk pill (Bugs has no agent) does the same
-      await page.locator('[data-testid="boring-pp-open-_bugs-open"]').click();
-      await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]').waitFor({ timeout: 3000 });
-      // Esc: backs out of the empty card first, then clears the filter, then closes the split
-      await page.keyboard.press("Escape");
-      assert.ok(await page.locator('[data-testid="boring-pp-lanes"]').count(), "Esc backs out of the empty card");
-      await f.fill("ui");
-      await page.keyboard.press("Escape");
-      assert.equal(await f.inputValue(), "", "Esc clears the filter");
-      assert.ok(await page.locator('[data-testid="boring-split-empty"]').count());
-      // Enter opens the first match (a live target replaces the picker)
-      await f.fill("ui bois");
-      await f.press("Enter");
-      await page.waitForTimeout(400);
-      assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "Enter on a live match opens it in the pane");
-      await ctx.close();
-    }
-    // Esc closes the split when nothing else is open
-    { const { ctx, page } = await app(b, E, baseUrl, 1280, 720, 1, "dark");
-      await page.locator('[data-testid="boring-split-toggle"]').click();
-      await page.locator('[data-testid="boring-split-empty"]').waitFor();
-      await page.keyboard.press("Escape");
-      await page.waitForTimeout(300);
-      assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "Esc closes the split");
-      await ctx.close(); }
-    // r3/r4: pane-local right card, UX N2, N7, Gemini L2 (non-vacuous Switch to Brainstorm), UX M4 (live Start Brainstorm + Start Bugs keep split)
-    { const { ctx, page } = await app(b, E, baseUrl, 1600, 900, 1, "dark", "?demo=1&riff=1");
-      await page.locator('[data-testid="boring-split-toggle"]').click();
-      await page.locator('[data-testid="boring-split-empty"]').waitFor();
-      // UX N7: no strip chip ever renders the placeholder "Lead · Lane" or "Buddy · Lane"
-      const stripTexts = await page.locator('[data-testid^="boring-pp-agent-"]').allInnerTexts();
-      assert.ok(stripTexts.length > 0, "strip has items");
-      for (const t of stripTexts) assert.doesNotMatch(t, /\b(Lead|Buddy) · Lane\b/, `N7 placeholder label in strip: ${t}`);
-      await page.locator('[data-testid="boring-pp-open-wiki-brainstorm"]').click();
-      const card = page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]');
-      await card.waitFor({ timeout: 3000 });
-      const before = await card.innerText();
-      assert.match(await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-lane"]').innerText(), /wiki/i);
-      assert.match(await page.locator('[data-testid="boring-breadcrumb"], .boring-breadcrumb').first().innerText(), /wiki/i, "breadcrumb names the right card's lane");
-      await page.locator('[data-testid="boring-pane-left"]').click({ position: { x: 20, y: 20 } });
-      await page.waitForTimeout(300);
-      assert.equal(await card.innerText(), before, "left-pane click does not rewrite the right card");
-      assert.doesNotMatch(await card.innerText(), /RiffBot is sleeping/);
-      // Gemini L2: non-vacuous "Switch to Brainstorm" on bug-chaser (live Brainstorm, dormant Lead in ?demo=1&riff=1)
-      await page.locator('[data-testid="boring-pp-back"]').click();
-      const bugLeadPill = page.locator('[data-testid="boring-pp-open-bug-chaser-lead"]:not(.live)');
-      assert.equal(await bugLeadPill.count(), 1, "bug-chaser has a dormant Lead pill in ?demo=1&riff=1");
-      await bugLeadPill.click();
-      const cta = page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-cta"]');
-      assert.match(await cta.innerText(), /Switch to Brainstorm/);
-      await cta.click();
-      await page.locator('[data-testid="boring-pane-right"] .drawer').waitFor({ timeout: 3000 });
-      assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, "split stays on after Switch to Brainstorm");
-      assert.equal(await page.locator('[data-testid="boring-pp-empty"]').count(), 0, "empty card replaced by Brainstorm drawer");
-      assert.equal(await page.locator('[data-testid="boring-pane-right"] .drawer').count(), 1, "Brainstorm drawer opened in right pane");
-      assert.equal(await page.locator('[data-testid="boring-pane-left"] .drawer').count(), 1, "left pane drawer kept");
-      assert.match(await page.locator('[data-testid="boring-breadcrumb"], .boring-breadcrumb').first().innerText(), /Bug Chaser/i);
-      await ctx.close(); }
-    // r4 UX M4 live: Start Brainstorm on wiki card AND Start Brainstorm on Bugs card keep split and land in right pane
-    for (const [label, pillId] of [["wiki", "boring-pp-open-wiki-brainstorm"], ["bugs", "boring-pp-open-_bugs-open"]]) {
-      const { ctx, page } = await app(b, E, baseUrl, 1600, 900, 1, "dark", "?demo=1&riff=1");
-      const leftBefore = await page.locator('[data-testid="boring-agent-header"]').first().getAttribute("data-agent-id");
-      await page.locator('[data-testid="boring-split-toggle"]').click();
-      await page.locator('[data-testid="boring-split-empty"]').waitFor();
-      await page.locator(`[data-testid="${pillId}"]`).click();
-      await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-card"]').waitFor({ timeout: 3000 });
-      await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-cta"]').click();
-      await page.locator('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]').waitFor({ timeout: 5000 });
-      await page.waitForTimeout(300);
-      assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, `M4 (${label}): split stays on after Start Brainstorm`);
-      assert.equal(await page.locator('[data-testid="boring-pane-left"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id"), leftBefore, `M4 (${label}): left pane agent untouched`);
-      const rightId = await page.locator('[data-testid="boring-pane-right"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id");
-      assert.ok(rightId && rightId !== leftBefore, `M4 (${label}): new Brainstorm opened in right pane (${rightId})`);
-      await ctx.close();
-    }
-    // Psycho: no boring app
-    const ctx = await b.newContext({ viewport: { width: 1280, height: 720 } });
-    await ctx.addInitScript(init("dark", "fun"));
-    await E.installRoutes(ctx);
-    const page = await ctx.newPage();
-    await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "domcontentloaded" });
-    await page.waitForTimeout(1500);
-    assert.equal(await page.locator('[data-testid="boring-app"]').count(), 0);
-    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-vibe")), "fun");
-    await ctx.close();
-  } finally { await b.close(); server.close(); }
+      await step("b17-psycho: verify Psycho mounts without boring-app", async () => {
+        await page.waitForFunction(
+          () => document.documentElement.getAttribute("data-vibe") === "fun" && (document.getElementById("root")?.childElementCount ?? 0) > 0,
+          null,
+          { timeout: STEP_MS },
+        );
+        assert.equal(await page.locator('[data-testid="boring-app"]').count(), 0);
+        assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-vibe")), "fun");
+      });
+      await step("b17-psycho: context.close", () => ctx.close());
+    },
+  );
 });

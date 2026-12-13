@@ -28,40 +28,111 @@ for (const line of fs.readFileSync(path.join(E.REPO_ROOT, "src", "demo.tsx"), "u
   if (team) DEMO_TEAM[title] = PROJECT_NAME[team] ?? team;
 }
 
-let unavailable = null, server = null, browser = null, ctx = null, page = null, baseUrl = "";
+const STEP_MS = E.DEFAULT_STEP_TIMEOUT_MS;
+const LAUNCH_MS = E.DEFAULT_LAUNCH_TIMEOUT_MS;
+const CLOSE_MS = E.DEFAULT_CLOSE_TIMEOUT_MS;
+const CASE_MS = 90_000;
+const TEST_MS = 120_000;
+const BEFORE_MS = E.LOCK_WAIT_MS + E.VITE_BUILD_MS + 90_000;
+const AFTER_MS = 30_000;
 
-before(async () => {
+const activeChildHandles = () =>
+  typeof process._getActiveHandles === "function"
+    ? new Set(process._getActiveHandles().filter((h) => h && Number.isInteger(h.pid) && typeof h.kill === "function"))
+    : new Set();
+
+let unavailable = null, server = null, browser = null, ctx = null, page = null, baseUrl = "", forceClose = false;
+let preLaunchKids = null;
+const spawnedKids = new Set();
+const captureNewKids = () => {
+  if (!preLaunchKids) return [];
+  for (const h of activeChildHandles()) {
+    if (!preLaunchKids.has(h)) spawnedKids.add(h);
+  }
+  return [...spawnedKids];
+};
+let cleanupPromise = null;
+const teardown = (force = false) => {
+  cleanupPromise ??= (async () => {
+    if (!force && ctx) {
+      await E.withStepTimeout("context.close", () => ctx.close(), CLOSE_MS).catch(() => {});
+    }
+    await Promise.all([
+      E.closeServer(server, CLOSE_MS),
+      E.closeBrowser(browser, { timeoutMs: CLOSE_MS, force, extraProcs: captureNewKids() }),
+    ]);
+  })();
+  return cleanupPromise;
+};
+
+before(async (t) => {
+  const signal = t?.signal;
+  const step = (label, work, ms = STEP_MS) => E.withStepTimeout(label, work, ms, { signal });
   const pw = E.resolvePlaywright({ npx: false });
   if (!pw) { unavailable = E.PLAYWRIGHT_MISSING; return; }
   const exe = E.findBrowser();
   if (!exe) { unavailable = "No Edge/Chrome executable found (set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH)."; return; }
-  await E.ensureDist();
-  ({ server, baseUrl } = await E.serveDist());
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true });
-  ctx = await browser.newContext({ viewport: { width: 3200, height: 1800 } });
-  await ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.vibePicked", "1"); } catch {}`);
-  await E.installRoutes(ctx);
-  await ctx.route("**/api/teams", (r) => (r.request().method() === "GET" ? r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(REGISTRY) }) : r.fallback()));
-  page = await ctx.newPage();
-  fs.mkdirSync(OUT, { recursive: true });
-});
+  try {
+    await step("ensureDist", () => E.ensureDist(), E.LOCK_WAIT_MS + E.VITE_BUILD_MS + 5_000);
+    ({ server, baseUrl } = await step("serveDist", () => E.serveDist()));
+    preLaunchKids = activeChildHandles();
+    const launchPromise = Promise.resolve().then(() =>
+      pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: LAUNCH_MS }),
+    );
+    launchPromise.then(
+      (b) => { if (forceClose || signal?.aborted) void E.closeBrowser(b, { timeoutMs: CLOSE_MS, force: true, extraProcs: captureNewKids() }); },
+      () => {},
+    );
+    browser = await step("chromium.launch", () => launchPromise, LAUNCH_MS + 2_000);
+    captureNewKids();
+    ctx = await step("browser.newContext", () => browser.newContext({ viewport: { width: 3200, height: 1800 } }));
+    ctx.setDefaultTimeout?.(STEP_MS);
+    ctx.setDefaultNavigationTimeout?.(STEP_MS);
+    await step("ctx.addInitScript", () => ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.vibePicked", "1"); } catch {}`));
+    await step("installRoutes", () => E.installRoutes(ctx));
+    await step("ctx.route(api/teams)", () => ctx.route("**/api/teams", (r) => (r.request().method() === "GET" ? r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(REGISTRY) }) : r.fallback())));
+    page = await step("ctx.newPage", () => ctx.newPage());
+    page.setDefaultTimeout?.(STEP_MS);
+    page.setDefaultNavigationTimeout?.(STEP_MS);
+    fs.mkdirSync(OUT, { recursive: true });
+  } catch (err) {
+    forceClose = true;
+    await teardown(true);
+    throw err;
+  }
+}, { timeout: BEFORE_MS });
 
 after(async () => {
-  await browser?.close().catch(() => {});
-  await new Promise((r) => (server ? server.close(r) : r()));
-});
+  await teardown(forceClose);
+}, { timeout: AFTER_MS });
 
 const load = async (query = "") => {
   await page.goto(`${baseUrl}/?demo=1${query}`, { waitUntil: "domcontentloaded", timeout: 30000 });
   await page.locator(tid("boring-app")).waitFor({ timeout: 15000 });
   await page.locator(tid("boring-needs-you")).waitFor({ timeout: 15000 });
-  await page.locator(tid("boring-sidebar-footer")).waitFor();
+  await page.locator(tid("boring-sidebar-footer")).waitFor({ timeout: STEP_MS });
   await sleep(1200);
 };
-const shot = async (name) => { const f = path.join(OUT, `${name}.png`); await page.screenshot({ path: f }); return path.relative(E.REPO_ROOT, f); };
+const shot = async (name) => {
+  const f = path.join(OUT, `${name}.png`);
+  await E.withStepTimeout(`${name}: screenshot`, () => page.screenshot({ path: f, timeout: 5_000 }), 5_000);
+  return path.relative(E.REPO_ROOT, f);
+};
 const guard = (name, fn) => async (t) => {
   if (unavailable) return t.skip(unavailable);
-  try { await fn(t); } catch (e) { e.message += `\n(screenshot: ${await shot(name).catch(() => "n/a")})`; throw e; }
+  const onAbort = () => { forceClose = true; };
+  t.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await E.withStepTimeout(name, () => fn(t), CASE_MS, { signal: t.signal });
+  } catch (e) {
+    const timedOut = /timed out after \d+ms|aborted/.test(String(e?.message ?? ""));
+    if (timedOut) forceClose = true;
+    const shotPath = timedOut ? "skipped-after-timeout" : await shot(name).catch(() => "n/a");
+    e.message += `\n(screenshot: ${shotPath})`;
+    throw e;
+  } finally {
+    t.signal?.removeEventListener("abort", onAbort);
+  }
 };
 
 // ── probes ──────────────────────────────────────────────────────────────────
@@ -87,7 +158,7 @@ const STATES = [
   { id: "deep-link-agent", go: () => load("&agent=demo-art-o") },
 ];
 
-test("1. Needs-you header count = items shown + 'N more'", guard("inv1", async () => {
+test("1. Needs-you header count = items shown + 'N more'", { timeout: TEST_MS }, guard("inv1", async () => {
   await load();
   const count = Number(await page.locator(tid("boring-needs-you-count")).innerText());
   const shown = await page.locator(tid("boring-needs-you-item")).count();
@@ -108,7 +179,7 @@ const loadClocked = async () => {
   await load();
 };
 
-test("1b. Tab title count == Needs-you count, also after the clock passes the stall threshold", guard("inv1b", async () => {
+test("1b. Tab title count == Needs-you count, also after the clock passes the stall threshold", { timeout: TEST_MS }, guard("inv1b", async () => {
   await loadClocked();
   const read = () => page.evaluate(() => ({
     count: Number(document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? 0),
@@ -123,7 +194,7 @@ test("1b. Tab title count == Needs-you count, also after the clock passes the st
   assert.equal(t1.title, t1.count, `+66m: ${JSON.stringify(t1)}`);
 }));
 
-test("1c. Title count == Needs-you count at off-tick offsets across the stall line (one shared now tick)", guard("inv1c", async () => {
+test("1c. Title count == Needs-you count at off-tick offsets across the stall line (one shared now tick)", { timeout: TEST_MS }, guard("inv1c", async () => {
   await loadClocked();
   const read = () => page.evaluate(() => ({
     count: Number(document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? 0),
@@ -137,7 +208,7 @@ test("1c. Title count == Needs-you count at off-tick offsets across the stall li
   }
 }));
 
-test("2. All projects collapsed: project badges sum to the Needs-you count", guard("inv2", async () => {
+test("2. All projects collapsed: project badges sum to the Needs-you count", { timeout: TEST_MS }, guard("inv2", async () => {
   await load();
   const count = Number(await page.locator(tid("boring-needs-you-count")).innerText());
   for (const t of REGISTRY.teams) {
@@ -149,7 +220,7 @@ test("2. All projects collapsed: project badges sum to the Needs-you count", gua
   assert.equal(badges.reduce((s, b) => s + b.n, 0), count, `badges ${JSON.stringify(badges)} vs Needs-you ${count}`);
 }));
 
-test("2b. Expanding a project keeps its Needs-you total: Desk header + Bugs + lane badges equal the collapsed project badge", guard("inv2b", async () => {
+test("2b. Expanding a project keeps its Needs-you total: Desk header + Bugs + lane badges equal the collapsed project badge", { timeout: TEST_MS }, guard("inv2b", async () => {
   await load();
   const bad = [];
   for (const t of REGISTRY.teams) {
@@ -166,7 +237,7 @@ test("2b. Expanding a project keeps its Needs-you total: Desk header + Bugs + la
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("2c. Expanded-vs-collapsed project badge sum also holds after the clock passes the stall threshold (stalled Overlord, R8-6)", guard("inv2c", async () => {
+test("2c. Expanded-vs-collapsed project badge sum also holds after the clock passes the stall threshold (stalled Overlord, R8-6)", { timeout: TEST_MS }, guard("inv2c", async () => {
   await loadClocked();
   await page.clock.fastForward(66 * 60_000);
   await sleep(600);
@@ -185,7 +256,7 @@ test("2c. Expanded-vs-collapsed project badge sum also holds after the clock pas
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("3. Exactly one selected sidebar row in every state", guard("inv3", async () => {
+test("3. Exactly one selected sidebar row in every state", { timeout: TEST_MS }, guard("inv3", async () => {
   const bad = [];
   for (const s of STATES) {
     await s.go();
@@ -195,7 +266,7 @@ test("3. Exactly one selected sidebar row in every state", guard("inv3", async (
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("4. Breadcrumb project = selected row project = open agent project", guard("inv4", async () => {
+test("4. Breadcrumb project = selected row project = open agent project", { timeout: TEST_MS }, guard("inv4", async () => {
   const bad = [];
   await load();
   let prev = await openAgent();
@@ -215,7 +286,7 @@ test("4. Breadcrumb project = selected row project = open agent project", guard(
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("5. Two expanded projects have the same child structure", guard("inv5", async () => {
+test("5. Two expanded projects have the same child structure", { timeout: TEST_MS }, guard("inv5", async () => {
   await load();
   for (const t of REGISTRY.teams) {
     const hdr = page.locator(tid(`boring-project-header-${t.id}`));
@@ -235,7 +306,7 @@ test("5. Two expanded projects have the same child structure", guard("inv5", asy
   for (const s of shapes.slice(1)) assert.deepEqual(nonLane(s), nonLane(shapes[0]), `non-lane children differ: ${JSON.stringify(shapes)}`);
 }));
 
-test("6. No agent title appears more than twice in the visible viewport", guard("inv6", async () => {
+test("6. No agent title appears more than twice in the visible viewport", { timeout: TEST_MS }, guard("inv6", async () => {
   const bad = [];
   for (const s of STATES) {
     await s.go();
@@ -261,13 +332,13 @@ test("6. No agent title appears more than twice in the visible viewport", guard(
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("7. Sidebar footer y is the same in every state", guard("inv7", async () => {
+test("7. Sidebar footer y is the same in every state", { timeout: TEST_MS }, guard("inv7", async () => {
   const ys = {};
   for (const s of STATES) { await s.go(); ys[s.id] = await footerY(); }
   assert.equal(new Set(Object.values(ys)).size, 1, `footer top by state: ${JSON.stringify(ys)}`);
 }));
 
-test("8. A Needs-you reason shows at least 40 characters before truncating", guard("inv8", async () => {
+test("8. A Needs-you reason shows at least 40 characters before truncating", { timeout: TEST_MS }, guard("inv8", async () => {
   await load();
   const rows = await page.evaluate(() => [...document.querySelectorAll(".boring-needs-reason")].map((e) => {
     const len = e.textContent.length;
@@ -279,7 +350,7 @@ test("8. A Needs-you reason shows at least 40 characters before truncating", gua
   assert.deepEqual(bad, [], `truncated below 40 chars: ${JSON.stringify(bad)}`);
 }));
 
-test("9. The Needs-you count and badges don't change when you open and close an agent (also after the clock passes 66m)", guard("inv9", async () => {
+test("9. The Needs-you count and badges don't change when you open and close an agent (also after the clock passes 66m)", { timeout: TEST_MS }, guard("inv9", async () => {
   await loadClocked();
   const snap = () => page.evaluate(() => ({
     count: document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? null,
@@ -319,7 +390,7 @@ test("9. The Needs-you count and badges don't change when you open and close an 
   await pass("+66m");
 }));
 
-test("10. (R6-2) Ctrl+J opens Needs-you row 0, the same list the count renders", guard("inv10", async () => {
+test("10. (R6-2) Ctrl+J opens Needs-you row 0, the same list the count renders", { timeout: TEST_MS }, guard("inv10", async () => {
   await load();
   const row0 = await page.locator(tid("boring-needs-you-item")).first().locator('[data-testid^="boring-needs-open-"]').getAttribute("data-testid");
   await page.keyboard.press("Control+J");

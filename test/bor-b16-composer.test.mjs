@@ -10,7 +10,7 @@ import { after, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
-import { resolvePlaywright, findBrowser, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import { resolvePlaywright, findBrowser, browserSkipReason, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
@@ -116,14 +116,29 @@ test("bar renders the switch button, visible Think/Mode hints and the staged hin
 const chromium = resolvePlaywright({ npx: false })?.chromium ?? null;
 const exe = findBrowser();
 const skip = browserSkipReason({ pw: chromium, exe });
+const STEP_MS = 30_000;
+const DOM_TEST_MS = 60_000;
 const page = (theme, vibe, width, over = {}) => `<!doctype html><html data-vibe="${vibe}" data-theme="${theme}"><head><meta charset="utf-8"><style>${read("src", "styles.css")}\n${read("src", "boring.css")}</style></head><body style="margin:0;width:${width}px"><footer class="composer"><div class="composer-row boring-composer-row"><textarea placeholder="Message Worker…"></textarea>${renderToStaticMarkup(React.createElement(BoringComposerBar, base({ running: true, isBs: true, ...over })))}</div></footer></body></html>`;
-const launch = async (html, fn) => {
-  const b = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try { const p = await b.newPage({ viewport: { width: 1280, height: 720 } }); await p.setContent(html); return await fn(p); } finally { await b.close(); }
-};
+const launch = (signal, html, fn) =>
+  withBrowserSession(
+    { signal, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    async ({ step, openPage }) => {
+      const { context, page: p } = await openPage({
+        label: "b16-dom",
+        contextOptions: { viewport: { width: 1280, height: 720 } },
+        routes: false,
+        url: null,
+        defaultTimeout: STEP_MS,
+      });
+      await step("setContent", () => p.setContent(html));
+      const res = await step("evaluate composer DOM", () => fn(p));
+      await step("context.close", () => context.close());
+      return res;
+    },
+  );
 
-test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clips, Send stays inside the card", { skip }, async () => {
-  const r = await launch(page("dark", "boring", 560), (p) => p.evaluate(() => {
+test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clips, Send stays inside the card", { skip, timeout: DOM_TEST_MS }, async (t) => {
+  const r = await launch(t.signal, page("dark", "boring", 560), (p) => p.evaluate(() => {
     const card = document.querySelector(".boring-composer-row").getBoundingClientRect();
     const kids = [...document.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select")].map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }));
     const overlaps = [];
@@ -139,8 +154,8 @@ test("DOM: at 560px (context panel open) the bar wraps, nothing overlaps or clip
 const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
 const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
 for (const theme of ["dark", "light"]) {
-  test(`DOM: ${theme} theme, enabled Send / Interrupt / selects / icons meet WCAG 4.5:1`, { skip }, async () => {
-    const m = await launch(page(theme, "boring", 900), (p) => p.evaluate(() => {
+  test(`DOM: ${theme} theme, enabled Send / Interrupt / selects / icons meet WCAG 4.5:1`, { skip, timeout: DOM_TEST_MS }, async (t) => {
+    const m = await launch(t.signal, page(theme, "boring", 900), (p) => p.evaluate(() => {
       // Resolve any CSS colour (incl. color-mix / color(srgb)) to 0-255 rgb through a 1px canvas.
       const cv = document.createElement("canvas"); cv.width = cv.height = 1; const x = cv.getContext("2d", { willReadFrequently: true });
       const rgb = (c) => { x.clearRect(0, 0, 1, 1); x.fillStyle = "#000"; x.fillStyle = c; x.fillRect(0, 0, 1, 1); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
@@ -153,8 +168,8 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
-test("DOM: Psycho (data-vibe=fun) does not pick up the bar layout rules", { skip }, async () => {
-  const d = await launch(page("dark", "fun", 900), (p) => p.evaluate(() => getComputedStyle(document.querySelector(".boring-composer-cfg")).flexWrap));
+test("DOM: Psycho (data-vibe=fun) does not pick up the bar layout rules", { skip, timeout: DOM_TEST_MS }, async (t) => {
+  const d = await launch(t.signal, page("dark", "fun", 900), (p) => p.evaluate(() => getComputedStyle(document.querySelector(".boring-composer-cfg")).flexWrap));
   assert.notEqual(d, "wrap");
 });
 
@@ -182,10 +197,10 @@ const measureBar = () => {
   return { rowCount: rowLists.length, rows: rowLists, overlaps, outside, thinkRow, modeRow, modeOrphan: modeRow >= 0 && rowLists[modeRow].length === 1 };
 };
 
-test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane width, <= 2 rows and Mode never orphans alone", { skip }, async () => {
+test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane width, <= 2 rows and Mode never orphans alone", { skip, timeout: 90_000 }, async (t) => {
   const sw = React.createElement("button", { type: "button", className: "btn small", "data-testid": "drawer-switch-provider-btn" }, "⇄ Switch to Claude");
   for (const width of [530, 550]) {
-    const r = await launch(page("dark", "boring", width, { isBs: false, running: true, providerSwitchBtn: sw }), (p) => p.evaluate(measureBar));
+    const r = await launch(t.signal, page("dark", "boring", width, { isBs: false, running: true, providerSwitchBtn: sw }), (p) => p.evaluate(measureBar));
     assert.deepEqual(r.overlaps, [], `no overlaps at ${width}px`);
     assert.deepEqual(r.outside, [], `no clipping at ${width}px`);
     assert.ok(r.rowCount <= 2, `at most 2 rows at ${width}px, got ${r.rowCount}: ${JSON.stringify(r.rows)}`);
@@ -194,60 +209,75 @@ test("B18b DOM: at 530px (1280x720 ctx open, 482px card) and 550px split-pane wi
   }
 });
 
-test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px split keeps <= 2 composer rows and no orphaned Mode", { skip, timeout: 120000 }, async () => {
-  const E = await import(pathToFileURL(join(root, "scripts", "ui-overlap", "env.mjs")).href);
-  await E.ensureDist();
-  const { server, baseUrl } = await E.serveDist();
-  const b = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try {
-    for (const [label, w, h, ctxOpen, split] of [["1280x720 ctx open", 1280, 720, true, false], ["narrow split (~550px pane)", 1400, 800, false, true]]) {
-      const ctx = await b.newContext({ viewport: { width: w, height: h }, colorScheme: "dark" });
-      await ctx.addInitScript(`try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.context-panel.open","${ctxOpen ? "1" : "0"}");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"dark"}));}catch{}`);
-      await E.installRoutes(ctx);
-      const p = await ctx.newPage();
-      await p.goto(`${baseUrl}/?demo=1`, { waitUntil: "domcontentloaded" });
-      await p.locator('[data-testid="boring-worker-demo-aud"]').click({ timeout: 15000 });
-      await p.locator('[data-testid="boring-composer-bar"]').first().waitFor({ timeout: 10000 });
-      await p.waitForTimeout(300);
-      if (split) {
-        await p.locator('[data-testid="boring-split-toggle"]').click();
-        await p.locator('[data-testid="boring-pp-active"] [data-testid^="boring-pp-agent-"]').nth(1).click({ timeout: 5000 });
-        await p.waitForTimeout(300);
-      }
-      const bars = await p.evaluate(() => [...document.querySelectorAll(".boring-composer-row")].map((row) => {
-        const card = row.getBoundingClientRect();
-        const kids = [...row.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select, .boring-composer-bar input")]
-          .map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }))
-          .sort((a, b) => a.r.top - b.r.top || a.r.left - b.r.left);
-        const rows = [];
-        for (const k of kids) {
-          const cy = (k.r.top + k.r.bottom) / 2;
-          const hit = rows.find((rw) => Math.abs(rw.cy - cy) < 16);
-          if (hit) hit.ids.push(k.id);
-          else rows.push({ cy, ids: [k.id] });
+test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px split keeps <= 2 composer rows and no orphaned Mode", { skip, timeout: 120000 }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    async ({ baseUrl, step, openPage }) => {
+      for (const [label, w, h, ctxOpen, split] of [["1280x720 ctx open", 1280, 720, true, false], ["narrow split (~550px pane)", 1400, 800, false, true]]) {
+        const { context: ctx, page: p } = await openPage({
+          label,
+          contextOptions: { viewport: { width: w, height: h }, colorScheme: "dark" },
+          initScript: `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.context-panel.open","${ctxOpen ? "1" : "0"}");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"dark"}));}catch{}`,
+          url: `${baseUrl}/?demo=1`,
+          defaultTimeout: STEP_MS,
+        });
+        await step(`${label}: open demo-aud composer`, async () => {
+          await p.locator('[data-testid="boring-worker-demo-aud"]').click({ timeout: 15000 });
+          await p.locator('[data-testid="boring-composer-bar"]').first().waitFor({ state: "visible", timeout: 10000 });
+          await p.waitForFunction(
+            () => document.querySelector('[data-testid="boring-agent-header"]')?.getAttribute("data-agent-id") === "demo-aud",
+            null,
+            { timeout: 10000 },
+          );
+        });
+        if (split) {
+          await step(`${label}: open split right-pane composer`, async () => {
+            await p.locator('[data-testid="boring-split-toggle"]').click();
+            await p.locator('[data-testid="boring-pp-active"] [data-testid^="boring-pp-agent-"]').nth(1).click({ timeout: 5000 });
+            await p.locator('[data-testid="boring-pane-right"] [data-testid="boring-composer-bar"]').waitFor({ state: "visible", timeout: 10000 });
+          });
         }
-        const rowLists = rows.map((rw) => rw.ids);
-        const overlaps = [];
-        for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
-          const a = kids[i].r, bb = kids[j].r;
-          if (a.left < bb.right - 1 && bb.left < a.right - 1 && a.top < bb.bottom - 1 && bb.top < a.bottom - 1) overlaps.push([kids[i].id, kids[j].id]);
+        const bars = await step(`${label}: measure composer bars`, () =>
+          p.evaluate(async () => {
+            await document.fonts.ready;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return [...document.querySelectorAll(".boring-composer-row")].map((row) => {
+              const card = row.getBoundingClientRect();
+              const kids = [...row.querySelectorAll(".boring-composer-bar button, .boring-composer-bar select, .boring-composer-bar input")]
+                .map((e) => ({ id: e.getAttribute("data-testid") || e.getAttribute("aria-label"), r: e.getBoundingClientRect() }))
+                .sort((a, b) => a.r.top - b.r.top || a.r.left - b.r.left);
+              const rows = [];
+              for (const k of kids) {
+                const cy = (k.r.top + k.r.bottom) / 2;
+                const hit = rows.find((rw) => Math.abs(rw.cy - cy) < 16);
+                if (hit) hit.ids.push(k.id);
+                else rows.push({ cy, ids: [k.id] });
+              }
+              const rowLists = rows.map((rw) => rw.ids);
+              const overlaps = [];
+              for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
+                const a = kids[i].r, bb = kids[j].r;
+                if (a.left < bb.right - 1 && bb.left < a.right - 1 && a.top < bb.bottom - 1 && bb.top < a.bottom - 1) overlaps.push([kids[i].id, kids[j].id]);
+              }
+              const outside = kids.filter((k) => k.r.right > card.right + 0.5 || k.r.left < card.left - 0.5).map((k) => k.id);
+              const thinkRow = rowLists.findIndex((rw) => rw.includes("drawer-thinking-select") || rw.includes("Thinking"));
+              const modeRow = rowLists.findIndex((rw) => rw.includes("drawer-mode-select") || rw.includes("Mode"));
+              return { cardW: Math.round(card.width), rowCount: rowLists.length, rows: rowLists, overlaps, outside, thinkRow, modeRow, modeOrphan: modeRow >= 0 && rowLists[modeRow].length === 1 };
+            });
+          }),
+        );
+        assert.ok(bars.length >= (split ? 2 : 1), `${label}: expected composer bar(s)`);
+        for (const r of bars) {
+          assert.deepEqual(r.overlaps, [], `${label}: overlaps`);
+          assert.deepEqual(r.outside, [], `${label}: clipped`);
+          assert.ok(r.rowCount <= 2, `${label} (${r.cardW}px): <= 2 rows, got ${r.rowCount}: ${JSON.stringify(r.rows)}`);
+          assert.equal(r.modeOrphan, false, `${label} (${r.cardW}px): Mode orphaned: ${JSON.stringify(r.rows)}`);
+          assert.equal(r.thinkRow, r.modeRow, `${label} (${r.cardW}px): Think+Mode paired: ${JSON.stringify(r.rows)}`);
         }
-        const outside = kids.filter((k) => k.r.right > card.right + 0.5 || k.r.left < card.left - 0.5).map((k) => k.id);
-        const thinkRow = rowLists.findIndex((rw) => rw.includes("drawer-thinking-select") || rw.includes("Thinking"));
-        const modeRow = rowLists.findIndex((rw) => rw.includes("drawer-mode-select") || rw.includes("Mode"));
-        return { cardW: Math.round(card.width), rowCount: rowLists.length, rows: rowLists, overlaps, outside, thinkRow, modeRow, modeOrphan: modeRow >= 0 && rowLists[modeRow].length === 1 };
-      }));
-      assert.ok(bars.length >= (split ? 2 : 1), `${label}: expected composer bar(s)`);
-      for (const r of bars) {
-        assert.deepEqual(r.overlaps, [], `${label}: overlaps`);
-        assert.deepEqual(r.outside, [], `${label}: clipped`);
-        assert.ok(r.rowCount <= 2, `${label} (${r.cardW}px): <= 2 rows, got ${r.rowCount}: ${JSON.stringify(r.rows)}`);
-        assert.equal(r.modeOrphan, false, `${label} (${r.cardW}px): Mode orphaned: ${JSON.stringify(r.rows)}`);
-        assert.equal(r.thinkRow, r.modeRow, `${label} (${r.cardW}px): Think+Mode paired: ${JSON.stringify(r.rows)}`);
+        await step(`${label}: context.close`, () => ctx.close());
       }
-      await ctx.close();
-    }
-  } finally { await b.close(); server.close(); }
+    },
+  );
 });
 
 // Measure only once layout is settled (fonts ready + rects unchanged across two frames), so a late font/@import/container reflow under
@@ -272,15 +302,15 @@ const probeComposer = async (extra) => {
   return { visual, orders: Object.fromEntries(present.map(([k, e]) => [k, getComputedStyle(e).order])), smFont: getComputedStyle(sm).fontSize, modelGrow: getComputedStyle(q('.boring-composer-cfg select[aria-label="Model"], .boring-composer-cfg input[aria-label="Model"]')).flexGrow, cfgBasis: getComputedStyle(q(".boring-composer-cfg")).flexBasis };
 };
 
-test("B18b merge fix 2: wide composer keeps DOM order (actions, cfg, staged, send) with 12px btn.small; narrow (~456px) gets the 2-row order/11px", { skip }, async () => {
+test("B18b merge fix 2: wide composer keeps DOM order (actions, cfg, staged, send) with 12px btn.small; narrow (~456px) gets the 2-row order/11px", { skip, timeout: 90_000 }, async (t) => {
   const sw = React.createElement("button", { type: "button", className: "btn small", "data-testid": "drawer-switch-provider-btn" }, "⇄ Switch to Claude");
   const props = { isBs: false, running: true, providerSwitchBtn: sw, stagedHint: "Switching on your next message" };
-  const wide = await launch(page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer));
+  const wide = await launch(t.signal, page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer));
   assert.deepEqual(wide.visual, ["actions", "cfg", "staged", "send"], `wide visual order ${JSON.stringify(wide)}`);
   assert.ok(Object.values(wide.orders).every((o) => o === "0"), `wide order values all 0: ${JSON.stringify(wide.orders)}`);
   assert.equal(wide.smFont, "12px");
   assert.equal(wide.modelGrow, "0");
-  const narrow = await launch(page("dark", "boring", 456, props), (p) => p.evaluate(probeComposer));
+  const narrow = await launch(t.signal, page("dark", "boring", 456, props), (p) => p.evaluate(probeComposer));
   assert.equal(narrow.orders.cfg, "1");
   assert.equal(narrow.orders.actions, "2");
   assert.equal(narrow.orders.send, "4");
@@ -289,8 +319,8 @@ test("B18b merge fix 2: wide composer keeps DOM order (actions, cfg, staged, sen
   assert.equal(narrow.visual[0], "cfg", `narrow: cfg takes the first row: ${JSON.stringify(narrow.visual)}`);
 });
 
-test("B18b merge fix 2b: rows are clustered by overlap, so a few px of vertical offset inside one row can't reorder it (idea-1201)", { skip }, async () => {
+test("B18b merge fix 2b: rows are clustered by overlap, so a few px of vertical offset inside one row can't reorder it (idea-1201)", { skip, timeout: DOM_TEST_MS }, async (t) => {
   const props = { isBs: false, running: true, providerSwitchBtn: React.createElement("button", { type: "button", className: "btn small" }, "⇄ Switch to Claude"), stagedHint: "Switching on your next message" };
-  const r = await launch(page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer, ".boring-composer-actions{margin-top:6px}"));
+  const r = await launch(t.signal, page("dark", "boring", 1100, props), (p) => p.evaluate(probeComposer, ".boring-composer-actions{margin-top:6px}"));
   assert.deepEqual(r.visual, ["actions", "cfg", "staged", "send"], `offset row order ${JSON.stringify(r)}`);
 });
