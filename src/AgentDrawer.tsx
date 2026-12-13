@@ -35,6 +35,9 @@ import { setLastBrainstormProfile } from "./pinActions";
 import { useTimeline, Timeline, TimelineErrorBoundary, stripBootPreamble } from "./Timeline";
 import { PermissionCard } from "./PermissionCard";
 import { Composer, formatBtwPrompt, shouldQueueOnSend } from "./Composer";
+import { CouncilAskModal } from "./CouncilAskModal";
+import { contextMessages, useCouncilAsks } from "./councilAsk";
+import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
 import { BoringAgentHeader } from "./BoringAgentHeader";
 import { useAgentConfig } from "./useAgentConfig";
@@ -180,6 +183,10 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const [lastSteered, setLastSteered] = useState<string | null>(null);
   const queuedItems = useQueued(agent.id);
   const [permInputs, setPermInputs] = useState<Record<string, string>>({});
+  // Conference B2: only the Squad's RiffBot (hub lane brainstorm) can ask a guest model; the server re-checks.
+  const isRiffBot = bustRoleForAgent(agent) === "riffbot";
+  const [councilOpen, setCouncilOpen] = useState(false);
+  const guestAsks = useCouncilAsks(agent.id, isRiffBot);
   const [dockOpen, setDockOpen] = useState(() => !chatOnly && localStorage.getItem("vs.right-dock.open") === "true");
 
   const imgs = useImageDraft(`${agent.id}:images`);
@@ -545,6 +552,7 @@ ${draft}`);
         loaded={loaded}
         loadMore={loadMore}
         onParkText={(txt) => void parkToInbox(txt, false)}
+        guestAsks={guestAsks}
       />
     </TimelineErrorBoundary>
   );
@@ -742,7 +750,9 @@ ${draft}`);
         onSendQueuedNow={() => void sendQueuedNow()}
         onCancelQueued={cancelQueued}
         boringConfig={boringChat ? boringCfg : undefined}
+        onAskSecondModel={isRiffBot ? () => setCouncilOpen(true) : undefined}
       />
+      {isRiffBot && councilOpen && <CouncilAskModal agentId={agent.id} laneLabel="RiffBot" messages={contextMessages(entries, stripBootPreamble)} onClose={() => setCouncilOpen(false)} />}
     </aside>
   );
 });
