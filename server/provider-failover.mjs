@@ -1,4 +1,4 @@
-import { automaticCoordinator, COORDINATOR_PROFILES, coordinatorProfileAlias, defaultClaudeCoordinatorProfile, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { automaticCoordinator, COORDINATOR_PROFILES, coordinatorProfileAlias, defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,7 +8,7 @@ import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, AGY_CLAUDE_FAMILY, AGY_CLAUDE_SUFFIXED_RE, isAgyClaudeModel } from "./model-ids.mjs";
-import { registryRow, lineageOfModel, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, poolOfKey, poolOfRun, providerOfRouteName, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { statSync } from "node:fs";
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
@@ -401,6 +401,55 @@ export function isProviderDisabled(providerId, opts = {}) {
   if (!fam) return false;
   const set = disabledFamilies(opts);
   return set.size > 0 && capKin(fam).some((f) => set.has(f));
+}
+
+function coordinatorCustomProviders(opts) {
+  const entries = new Map(customProviders());
+  if (opts.profilesPath) {
+    for (const raw of readCustomProviderList(opts)) {
+      const provider = normalizeCustomEntry(raw);
+      if (provider && !entries.has(provider.id)) entries.set(provider.id, provider);
+    }
+  }
+  return entries;
+}
+
+export function activeCoordinatorProviderIds(opts = {}) {
+  return [
+    ...COORDINATOR_PROVIDERS.filter(p => p.status === "active").map(p => p.id),
+    ...coordinatorCustomProviders(opts).keys(),
+  ].filter(id => !isProviderDisabled(id, opts));
+}
+
+export function customCoordinatorProfiles(role, opts = {}) {
+  const roleName = role === "lead" ? "Lead" : "Brainstorm";
+  return [...coordinatorCustomProviders(opts).values()].map(p => ({
+    id: `agent_profile_${role}_${p.id}`,
+    name: `${roleName} - ${p.label}`,
+    role,
+    provider: p.id,
+    model: p.models[0]?.id ?? "",
+    custom: true,
+  }));
+}
+
+export function coordinatorProfileForProvider(role, provider, opts = {}) {
+  const id = normalizeProviderFamily(provider);
+  if (!id || isProviderDisabled(id, opts)) return null;
+  const known = COORDINATOR_PROVIDERS.find(p => p.id === id);
+  if (!known) return customCoordinatorProfiles(role, opts).find(p => p.provider === id) ?? null;
+  if (known.status !== "active") return null;
+  const profile = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === id);
+  const name = opts.lane === undefined ? profile.name : inheritedCoordinatorProfile(role, opts.lane, profile.name);
+  return COORDINATOR_PROFILES.find(p => p.name === name) ?? profile;
+}
+
+export function defaultCoordinatorProfile(role, preferred, opts) {
+  for (const id of [preferred, ...ROLE_PROVIDER_CHAINS[role]]) {
+    const profile = coordinatorProfileForProvider(role, id, opts);
+    if (profile && !isProfileDisabled(profile, opts)) return profile;
+  }
+  return null;
 }
 
 /** L1: a profile is disabled by its provider OR its model family (antigravity-cli + a Claude model is Claude). */
@@ -942,33 +991,36 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     };
   }
 
-  // Build the failover candidate list: counterpart first, then the role failover
-  // chain, then any same-role profiles from other provider families.
   const seen = new Set([profile.name]);
   const candidates = [];
-  const push = (name) => {
-    const raw = String(name ?? "").trim();
-    if (!raw || seen.has(raw)) return;
-    seen.add(raw);
-    candidates.push(raw);
+  const lookup = name => lookupProfileInList(name, effectiveProfiles) || lookupProfileInList(name, defaultPool);
+  const push = candidate => {
+    if (!candidate?.name || seen.has(candidate.name)) return;
+    seen.add(candidate.name);
+    candidates.push(candidate);
   };
-
-  const counterpart = counterpartProfileName(profile.name);
-  const coordinator = profile.role === "lead" || profile.role === "brainstorm";
-  if (coordinator && opts.lane !== undefined && counterpart?.endsWith(" - Claude")) {
-    push(defaultClaudeCoordinatorProfile(profile.role, opts.lane));
-  }
-  push(counterpart);
-  const chain = ROLE_FAILOVER_CHAINS[profile.name] || [];
-  for (const name of chain) push(name);
 
   const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const curFamily = normalizeProviderFamily(profile.provider);
-  for (const p of effectiveProfiles) {
-    if (!p || !p.name) continue;
-    // L1: a same-runner profile of another model family (antigravity-cli Gemini beside an antigravity-cli Claude one) is a candidate when this one is disabled.
-    if (p.role === profile.role && (normalizeProviderFamily(p.provider) !== curFamily || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
-      push(p.name);
+  const coordinator = profile.role === "lead" || profile.role === "brainstorm";
+  if (coordinator) {
+    const chain = ROLE_PROVIDER_CHAINS[profile.role];
+    const next = chain.indexOf(curFamily) + 1;
+    for (const provider of [...chain.slice(next), ...chain.slice(0, next)]) {
+      // A disabled model family can leave the coordinator's route available to another family.
+      if (provider === curFamily && !check.disabled) continue;
+      const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
+      if (!candidate) continue;
+      const stored = lookup(candidate.name);
+      push(stored?.provider === candidate.provider && stored.role === candidate.role ? stored : candidate);
+    }
+  } else {
+    push(lookup(counterpartProfileName(profile.name)));
+    for (const name of ROLE_FAILOVER_CHAINS[profile.name] || []) push(lookup(name));
+    for (const p of effectiveProfiles) {
+      if (p?.role === profile.role && (normalizeProviderFamily(p.provider) !== curFamily || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
+        push(lookup(p.name));
+      }
     }
   }
 
@@ -981,11 +1033,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   let firstUnknownUnderSoft = null;
   let firstAnyUnderSoft = null;
   let softInPlay = !check.overQuota && check.softOverQuota;
-  for (const name of candidates) {
-    const cand =
-      lookupProfileInList(name, effectiveProfiles) ||
-      lookupProfileInList(name, defaultPool);
-    if (!cand || !cand.provider) continue;
+  for (const cand of candidates) {
+    if (!cand.provider) continue;
     if (cand.name === profile.name || manualOnly.has(cand.name)) continue;
     const row = registryRow(cand.model);
     if (row && (row.status !== "active" || !row.bestRoles.some(b => b.role === "*" || b.role === legacyProfileRoleKey))) continue;

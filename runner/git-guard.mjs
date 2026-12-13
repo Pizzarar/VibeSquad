@@ -1,7 +1,7 @@
 // Worker main-checkout git guard (idea-767, R12 from EFI lesson 9011cb76: a worker's `git reset` in EFI's shared main
 // checkout wiped 3 Buddies' uncommitted edits). Runs inside the claude PreToolUse hook (runner/drain-hook.mjs
 // --git-guard), which adapters/claude.mjs installs for every role=worker agent on this runner, so it covers every Squad
-// on the machine. Leads and Buddies get no --git-guard flag and are never blocked.
+// on the machine. Leads and Buddies use the separate source guard (R17).
 //
 // A worker's Bash/PowerShell call is refused when it would run a destructive git command (reset --hard, checkout of
 // paths / `checkout .` / checkout -f, switch -f, clean (not -n), stash push/pop/apply/drop/clear/branch, restore) in a
@@ -102,7 +102,7 @@ function readBalanced(s, i, open, close) {
  * unresolvable variable). Each word's `subs` holds its $(...) / `...` bodies, checked as commands in the dir the shell is
  * in when that word is expanded; the top-level `subs` lists them all.
  */
-export function tokenize(src, { env = process.env, vars = {}, powershell = false } = {}) {
+export function tokenize(src, { env = process.env, vars = {}, powershell = false, redirects = false } = {}) {
   const s = String(src ?? '');
   const out = [];
   const subs = [];
@@ -199,6 +199,15 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       continue;
     }
     if (c === ' ' || c === '\t' || c === '\r') { flush(); i++; continue; }
+    // Keep quoted > literal. Only the source guard needs output operators as separate tokens.
+    if (redirects && (c === '>' || (c === '&' && s[i + 1] === '>'))) {
+      if (c === '&') i++;
+      else if (word && !word.quoted && /^\d+$/.test(word.text)) word = null; // fd prefix
+      flush();
+      out.push({ type: 'output' });
+      i += ['>', '|', '&'].includes(s[i + 1]) ? 2 : 1;
+      continue;
+    }
     const op = OPS.find((o) => s.startsWith(o, i));
     if (op) {
       // redirections like 2>&1 / &> are not separators
@@ -258,7 +267,7 @@ const hasLongExact = (opts, ...names) => opts.some((a) => names.some((n) => a ==
  * operands before `--`, after = the words after it, or null). Only the allowing tests use it; destructive flags are matched
  * on every word (over-matching only refuses).
  */
-function scanArgs(args, { short = '', long = [] } = {}) {
+export function scanArgs(args, { short = '', long = [] } = {}) {
   const opts = [];
   const pos = [];
   let after = null;
@@ -268,7 +277,11 @@ function scanArgs(args, { short = '', long = [] } = {}) {
     if (a.startsWith('--')) { opts.push(a); if (!a.includes('=') && long.some((n) => longIs(a, n))) k++; continue; }
     if (a.startsWith('-') && a.length > 1) {
       opts.push(a);
-      for (let j = 1; j < a.length; j++) if (short.includes(a[j])) { if (j === a.length - 1) k++; break; }
+      for (let j = 1; j < a.length; j++) if (short.includes(a[j])) {
+        opts[opts.length - 1] = a.slice(0, j + 1); // -en excludes "n", it isn't a dry run
+        if (j === a.length - 1) k++;
+        break;
+      }
       continue;
     }
     pos.push(a);
@@ -419,7 +432,7 @@ export const GIT_SAFE_BUILTINS = [
   'version', 'init', 'clone', 'add', 'rm', 'mv', 'notes', 'show-branch', 'cherry', 'archive', 'bundle', 'verify-commit',
   'verify-tag', 'submodule', 'bisect', 'difftool', 'mergetool',
 ];
-const BUILTIN = new Set([...GIT_SAFE_BUILTINS, ...GIT_WRITE_VERBS]);
+const BUILTIN = new Set([...GIT_SAFE_BUILTINS, ...GIT_WRITE_VERBS, 'apply', 'checkout-index']);
 const ALIAS_DEPTH = 8;
 
 /** git's split_cmdline for an alias value: whitespace-separated words, '...' / "..." quoting, backslash escapes; null on an open quote. */
@@ -479,10 +492,10 @@ export function classifyGit(words, cwd, gitEnv, { appended = false, lookup = () 
     const globals = g.globalWords.map((w) => (w.dynamic ? UNKNOWN : w.text));
     const value = depth >= ALIAS_DEPTH ? UNKNOWN : lookup(globals, g.sub);
     if (value === null) return { label: null, g };
-    if (value === UNKNOWN) return { label: `git ${g.sub} (an alias that could not be resolved)`, g };
-    if (value.trimStart().startsWith('!')) return { label: `git ${g.sub} (a !shell alias)`, g };
+    if (value === UNKNOWN) return { unsafeAlias: true, label: `git ${g.sub} (an alias that could not be resolved)`, g };
+    if (value.trimStart().startsWith('!')) return { unsafeAlias: true, label: `git ${g.sub} (a !shell alias)`, g };
     const expanded = splitAlias(value);
-    if (!expanded || !expanded.length) return { label: `git ${g.sub} (an alias that could not be resolved)`, g };
+    if (!expanded || !expanded.length) return { unsafeAlias: true, label: `git ${g.sub} (an alias that could not be resolved)`, g };
     ws = [...g.globalWords, ...expanded.map((text) => ({ text, dynamic: false, quoted: true })), ...g.restWords];
   }
 }
@@ -506,6 +519,93 @@ const GIT_ENV = ['GIT_DIR', 'GIT_WORK_TREE'];
 
 /** GIT_DIR / GIT_WORK_TREE of an env-like object (values: string or UNKNOWN). */
 const gitEnvOf = (e) => Object.fromEntries(GIT_ENV.filter((k) => e && Object.hasOwn(e, k) && e[k] !== undefined && e[k] !== '').map((k) => [k, e[k]]));
+
+const resolveDir = (base, w) => {
+  if (!w || w === UNKNOWN || w.dynamic) return UNKNOWN;
+  if (path.isAbsolute(w.text)) return resolveHost(w.text);
+  return base === UNKNOWN ? UNKNOWN : resolveHost(base, w.text);
+};
+
+// Common parsing for the worker git guard and lead source guard.
+export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars = {}, powershell, onEsac } = {}) {
+  let ws = words;
+  let appended = false;
+  let segDir = dir; // env -C / sudo -D move only the wrapped command
+  const segEnv = { ...exported };
+  // Strip leading NAME=value prefixes, compound-command keywords and wrappers (with their option values), in any order.
+  for (let guard = 0; ws.length && guard < 64; guard++) {
+    const w0 = ws[0];
+    if (ASSIGN.test(w0.text)) {
+      const eq = w0.text.indexOf('=');
+      segEnv[w0.text.slice(0, eq)] = w0.dynamic ? UNKNOWN : w0.text.slice(eq + 1);
+      ws = ws.slice(1);
+      continue;
+    }
+    if (!w0.quoted && w0.text === 'function') { ws = ws.slice(2); continue; } // `function f { ...; }`: name, then the body
+    if (!w0.quoted && w0.text === 'esac') { onEsac?.(); ws = ws.slice(1); continue; }
+    if (!w0.quoted && KEYWORDS.has(w0.text)) { ws = ws.slice(1); continue; }
+    const wname = path.basename(w0.text).toLowerCase().replace(/\.exe$/, '');
+    const spec = Object.hasOwn(WRAPPERS, wname) ? WRAPPERS[wname] : null;
+    if (!spec) break;
+    ws = ws.slice(1);
+    if (spec.appends) appended = true;
+    const apply = (flag, value) => {
+      if (spec.chdir?.includes(flag)) segDir = resolveDir(segDir, value);
+      else if (spec.unset?.includes(flag) && value && value !== UNKNOWN) delete segEnv[value.text];
+      else if (spec.split?.includes(flag) && value && value !== UNKNOWN) {
+        ws = [...tokenize(value.text, { env, vars, powershell }).tokens.filter((t) => t.type === 'word'), ...ws];
+      }
+    };
+    while (ws.length) {
+      const a = ws[0].text;
+      if (a === '--') { ws = ws.slice(1); break; }
+      if (!a.startsWith('-') || a === '-') break;
+      const flagWord = ws[0];
+      ws = ws.slice(1);
+      const iAt = /^-[A-Za-z]+$/.test(a) ? a.indexOf('i') : -1; // `-i` or a cluster with i before any value flag (`-iC dir`)
+      if (spec.clear?.includes(a) || (spec.clear && iAt > 0 && !/[uCS]/.test(a.slice(1, iAt)))) {
+        for (const k of GIT_ENV) delete segEnv[k]; // env -i: the command starts with an empty environment
+      }
+      if (a.startsWith('--')) {
+        const eq = a.indexOf('=');
+        const name = eq < 0 ? a.slice(2) : a.slice(2, eq);
+        if (!(spec.long ?? []).includes(name)) continue;
+        let value;
+        if (eq >= 0) value = { text: a.slice(eq + 1), dynamic: flagWord.dynamic };
+        else { value = ws[0] ?? UNKNOWN; ws = ws.slice(1); }
+        apply(`--${name}`, value);
+        continue;
+      }
+      for (let j = 1; j < a.length; j++) {
+        if (!(spec.short ?? '').includes(a[j])) continue;
+        const rest = a.slice(j + 1);
+        let value;
+        if (rest) value = { text: rest, dynamic: flagWord.dynamic };
+        else { value = ws[0] ?? UNKNOWN; ws = ws.slice(1); }
+        apply(`-${a[j]}`, value);
+        break;
+      }
+    }
+    ws = ws.slice(spec.positional ?? 0);
+  }
+  return { ws, appended, segDir, segEnv };
+}
+
+export function shellScript(ws) {
+  // bash parses every option first (`-c -- 'x'`, `-o pipefail -c 'x'`, `-ec 'x'`); with -c the first operand is the script
+  let sawC = false;
+  let script = null;
+  for (let i = 1; i < ws.length; i++) {
+    const t = ws[i].text;
+    if (t === '--') { if (sawC) script = ws[i + 1] ?? null; break; }
+    if (/^[-+][oO]$/.test(t)) { i++; continue; }
+    if (/^[-+][A-Za-z]+$/.test(t)) { if (t[0] === '-' && t.includes('c')) sawC = true; continue; }
+    if (t.startsWith('--')) continue;
+    if (sawC) script = ws[i];
+    break;
+  }
+  return script;
+}
 
 export function findViolation(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, gitEnv = null } = {}) {
   const src = String(command ?? '');
@@ -534,11 +634,6 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
   segs.push({ words: cur, op: null });
 
   let dir = cwd ? resolveHost(cwd) : UNKNOWN;
-  const resolveDir = (base, w) => {
-    if (!w || w === UNKNOWN || w.dynamic) return UNKNOWN;
-    if (path.isAbsolute(w.text)) return resolveHost(w.text);
-    return base === UNKNOWN ? UNKNOWN : resolveHost(base, w.text);
-  };
   // GIT_DIR / GIT_WORK_TREE every git here sees: inherited from the agent's env (the hook's own env), or handed down by the
   // caller (bash -c / eval / xargs / $(...) bodies get the env their shell had), then `export`/`unset` along the line.
   const exported = gitEnv ? { ...gitEnv } : gitEnvOf(env);
@@ -560,66 +655,9 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
       if (op === '(') stack.push({ kind: 'sub', dir });
       else if (op === ')' && stack.at(-1)?.kind === 'sub') dir = stack.pop().dir;
     };
-    let ws = words;
-    let appended = false;
-    let segDir = dir; // env -C / sudo -D move only the wrapped command
-    const segEnv = { ...exported };
-    // Strip leading NAME=value prefixes, compound-command keywords and wrappers (with their option values), in any order.
-    for (let guard = 0; ws.length && guard < 64; guard++) {
-      const w0 = ws[0];
-      if (ASSIGN.test(w0.text)) {
-        const eq = w0.text.indexOf('=');
-        segEnv[w0.text.slice(0, eq)] = w0.dynamic ? UNKNOWN : w0.text.slice(eq + 1);
-        ws = ws.slice(1);
-        continue;
-      }
-      if (!w0.quoted && w0.text === 'function') { ws = ws.slice(2); continue; } // `function f { ...; }`: name, then the body
-      if (!w0.quoted && w0.text === 'esac') { if (stack.at(-1)?.kind === 'case') stack.pop(); ws = ws.slice(1); continue; }
-      if (!w0.quoted && KEYWORDS.has(w0.text)) { ws = ws.slice(1); continue; }
-      const wname = path.basename(w0.text).toLowerCase().replace(/\.exe$/, '');
-      const spec = Object.hasOwn(WRAPPERS, wname) ? WRAPPERS[wname] : null;
-      if (!spec) break;
-      ws = ws.slice(1);
-      if (spec.appends) appended = true;
-      const apply = (flag, value) => {
-        if (spec.chdir?.includes(flag)) segDir = resolveDir(segDir, value);
-        else if (spec.unset?.includes(flag) && value && value !== UNKNOWN) delete segEnv[value.text];
-        else if (spec.split?.includes(flag) && value && value !== UNKNOWN) {
-          ws = [...tokenize(value.text, { env, vars, powershell }).tokens.filter((t) => t.type === 'word'), ...ws];
-        }
-      };
-      while (ws.length) {
-        const a = ws[0].text;
-        if (a === '--') { ws = ws.slice(1); break; }
-        if (!a.startsWith('-') || a === '-') break;
-        const flagWord = ws[0];
-        ws = ws.slice(1);
-        const iAt = /^-[A-Za-z]+$/.test(a) ? a.indexOf('i') : -1; // `-i` or a cluster with i before any value flag (`-iC dir`)
-        if (spec.clear?.includes(a) || (spec.clear && iAt > 0 && !/[uCS]/.test(a.slice(1, iAt)))) {
-          for (const k of GIT_ENV) delete segEnv[k]; // env -i: the command starts with an empty environment
-        }
-        if (a.startsWith('--')) {
-          const eq = a.indexOf('=');
-          const name = eq < 0 ? a.slice(2) : a.slice(2, eq);
-          if (!(spec.long ?? []).includes(name)) continue;
-          let value;
-          if (eq >= 0) value = { text: a.slice(eq + 1), dynamic: flagWord.dynamic };
-          else { value = ws[0] ?? UNKNOWN; ws = ws.slice(1); }
-          apply(`--${name}`, value);
-          continue;
-        }
-        for (let j = 1; j < a.length; j++) {
-          if (!(spec.short ?? '').includes(a[j])) continue;
-          const rest = a.slice(j + 1);
-          let value;
-          if (rest) value = { text: rest, dynamic: flagWord.dynamic };
-          else { value = ws[0] ?? UNKNOWN; ws = ws.slice(1); }
-          apply(`-${a[j]}`, value);
-          break;
-        }
-      }
-      ws = ws.slice(spec.positional ?? 0);
-    }
+    const { ws, appended, segDir, segEnv } = unwrapCommand(words, dir, {
+      exported, env, vars, powershell, onEsac() { if (stack.at(-1)?.kind === 'case') stack.pop(); },
+    });
     if (!ws.length) { endSeg(); continue; }
     const cmd = ws[0].text;
     const base = path.basename(cmd).toLowerCase().replace(/\.exe$/, '');
@@ -651,18 +689,7 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
         if (!piped) exported[w.text.slice(0, eq)] = w.dynamic ? UNKNOWN : w.text.slice(eq + 1);
       }
     } else if (SHELLS.has(base)) {
-      // bash parses every option first (`-c -- 'x'`, `-o pipefail -c 'x'`, `-ec 'x'`); with -c the first operand is the script
-      let sawC = false;
-      let script = null;
-      for (let i = 1; i < ws.length; i++) {
-        const t = ws[i].text;
-        if (t === '--') { if (sawC) script = ws[i + 1] ?? null; break; }
-        if (/^[-+][oO]$/.test(t)) { i++; continue; }
-        if (/^[-+][A-Za-z]+$/.test(t)) { if (t[0] === '-' && t.includes('c')) sawC = true; continue; }
-        if (t.startsWith('--')) continue;
-        if (sawC) script = ws[i];
-        break;
-      }
+      const script = shellScript(ws);
       if (script) {
         const v = nested(script.text, segDir, segEnv);
         if (v) return v;
@@ -721,7 +748,10 @@ export function gitGuardDecision(input, { env = process.env } = {}) {
 // ---- provider-neutral PATH gate (idea-888) ----
 
 /** The runner role that gets the guard (hook and PATH gate): the agent env (runner agentEnv's VS_ROLE) wins, then meta. */
-export const isWorkerAgent = (meta = {}, env = {}) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase() === 'worker';
+const agentRole = (meta, env) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase();
+export const isWorkerAgent = (meta, env) => agentRole(meta, env) === 'worker';
+export const isLeadAgent = (meta, env) => ['lead', 'brainstorm'].includes(agentRole(meta, env));
+export const SOURCE_SHIM_DIR = fileURLToPath(new URL('./source-shim', import.meta.url));
 
 /** The dir whose shims go first on a worker's PATH: `git` (idea-888) plus the B4 rule gate `mkdir` (R19). No `sleep` shim: it ran for a worker's whole process tree and broke test child processes (R6 is hook-only). */
 export const GIT_SHIM_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'git-shim');
@@ -764,7 +794,7 @@ export function isGitShimDir(dir) {
 }
 
 /**
- * Put the git shim first on PATH for a worker, in place on `env` (runner.mjs agentEnv's copy). Every role first loses EVERY
+ * Install the worker git shim or the lead/Buddy source shim first on PATH, in place on `env` (runner.mjs agentEnv's copy). Every role first loses EVERY
  * inherited git-shim entry, whichever copy it is (isGitShimDir; idea-1167): a runner or a test suite started from a worker's
  * shell carries the runtime copy (~/.vibesquad/runtime/runner/git-shim), not this module's, and must not gate its leads.
  * Workers then carry exactly one shim, their own `shimDir`, first. win32: no-op (the shim is a POSIX sh script; cmd/PowerShell
@@ -772,13 +802,18 @@ export function isGitShimDir(dir) {
  */
 export function applyGitShim(env, { worker = false, platform = process.platform, execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
   if (platform === 'win32' || !env) return env;
-  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d));
+  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== shimDir && !isGitShimDir(d) && !(path.basename(d) === 'source-shim' && exists(path.join(d, 'source-write'))));
   delete env[GIT_SHIM_NODE_ENV];
+  delete env.VS_SOURCE_NODE;
   if (worker) {
     for (const cmd of SHIM_COMMANDS) ensureExecutable(path.join(shimDir, cmd));
     env.PATH = [shimDir, ...rest].join(':');
     // Only a real node binary: a runner hosted in another executable (electron etc.) leaves the shim on PATH's node.
     if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env[GIT_SHIM_NODE_ENV] = execPath;
+  } else if (isLeadAgent({}, env)) {
+    ensureExecutable(path.join(SOURCE_SHIM_DIR, 'source-write'));
+    env.PATH = [SOURCE_SHIM_DIR, ...rest].join(':');
+    if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env.VS_SOURCE_NODE = execPath;
   } else if (env.PATH !== undefined) {
     env.PATH = rest.join(':');
   }

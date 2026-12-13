@@ -157,3 +157,53 @@ Screenshot path "~/projects\Rekit" comes from:
 
 Cause: the join uses a fixed Windows separator at src/NewSquadModal.tsx:368. Fix: take the separator from the host path (contains "\\" ? "\\" : "/"), or let the server return the full clone destination. Same family as the placeholder at src/SettingsHome.tsx:302 and the fallback at src/NewSquadModal.tsx:172 (`C:\\Users\\you\\projects`), which is only a placeholder.
 
+
+## P0 re-census 2026-12-13 (origin 876dd5ac)
+
+Base: origin/master 876dd5ac (surveyed at 3286bd19, a later docs-only commit). Read-only grep/read on this worktree; no tests run. FIXED = the cited literal/branch is gone and the code reads the registry or a generated rule; OPEN = the hardcode is still present at the cited line.
+
+| row | status | file:line | note |
+| --- | --- | --- | --- |
+| 1 | FIXED | server/coordinator-profiles.mjs:68; src/profiles.ts:236 | COORDINATOR_PROFILES is a flatMap over registry-ordered providers; DEFAULT_PROFILES spreads it. |
+| 2 | FIXED | src/NewSquadModal.tsx:147 | `coordinatorChoices(useProfiles(), "brainstorm", preferred)`; the two-name fallback array is gone. |
+| 3 | FIXED | src/PinIdeas.tsx:341 | Same `coordinatorChoices` hook. |
+| 4 | FIXED | src/PinRail.tsx:300 | Same `coordinatorChoices` hook. |
+| 5 | FIXED | src/pins.ts:260 | DEFAULT_PIN_PROFILE = `COORDINATOR_PROFILES.find(...)`, not "Brainstorm - Claude". |
+| 6 | FIXED | src/TeamActions.tsx:708 | `buddyProfileOptions({ profiles, providers }, profileName)`; no useState("Brainstorm - Claude"). |
+| 7 | FIXED | src/TeamSettingsModal.tsx:219 | `coordinatorChoices(..., "lead").selectedProfile`. |
+| 8 | OPEN | src/DrawerHeader.tsx:420-437 | COUNTERPART_PROFILE_MAP still literal Lead/Brainstorm/Review Claude↔Gemini pairs. |
+| 9 | OPEN | src/DrawerHeader.tsx:487-492 | PROVIDER_OPTIONS still a hand-written 4-provider list with literal models. |
+| 10 | OPEN | src/DrawerHeader.tsx:513-540 | resolveProviderSwitchTarget still builds profiles only for claude / antigravity-cli. |
+| 11 | OPEN | src/DrawerHeader.tsx:441-481 | oppositeProviderTarget is claude↔antigravity-cli with literal "Switch to Gemini/Claude" labels. |
+| 12 | OPEN | src/HandoffModal.tsx:191-193 | Two-way toggle `prev === "Lead - Gemini" ? claudeProfile : "Lead - Gemini"`, label "(Claude ↔ Gemini)". |
+| 13 | OPEN | src/HandoffModal.tsx:63 | `provider.startsWith("antigravity-cli") ? "Lead - Gemini" : claudeProfile`. |
+| 14 | OPEN | src/skyZonesLogic.ts:81 | `OVERLORD_PROFILES = ["Lead - Claude","Lead - Gemini","Lead - Sonnet"]` still a literal list. |
+| 15 | OPEN | src/PhoneCockpit.tsx:205-215 | `useState<"claude"\|"gemini">` plus profile ternaries. |
+| 16 | OPEN | src/PhoneCockpit.tsx:252-256 | `switchTarget.provider === "antigravity-cli" ? "gemini" : "claude"`. |
+| 17 | OPEN | src/PhoneCockpit.tsx:415-427 | Two hardcoded buttons phone-provider-claude / phone-provider-gemini. |
+| 18 | FIXED | src/App.tsx:471-477 | Legend renders `signals.map(...)` (status/symbol/label from registry). |
+| 19 | OPEN | src/App.tsx:1851 | `profileName === "Lead - Gemini" ? "antigravity-cli" : "claude"` ternary remains. |
+| 20 | FIXED | src/FirstRunModal.tsx:191 | `canContinue = Boolean(status?.ready)`; server first-run.mjs:116 sets ready from any active installed registry provider. |
+| 21 | FIXED | src/FirstRunModal.tsx:220-244 | Rows render `status.providers`; copy uses `activeLabels`, no Claude/Gemini literals. |
+| 22 | FIXED | src/RoleEditors.tsx:14 | `provLabel = registryLabel(p, true)`, no PROVIDER_LABEL/KNOWN_PROVIDERS map. |
+| 45 | OPEN | server/brainstorm.mjs:887-889 | `antigravity ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile(...)` still a two-way ternary. |
+| 46 | OPEN | server/brainstorm.mjs:968-971 | `modeId` still `antigravity-cli ? "accept-edits" : "auto"`. |
+| 47 | OPEN | server/lead-handoff.mjs:572-573 | `isAgy ? "Lead - Gemini" : defaultClaudeCoordinatorProfile(...)`. |
+| 48 | OPEN | server/mcp/tools.mjs:1238-1241 | `claude*`→Claude profile, `gemini*/antigravity*`→Gemini, throw "(use claude or gemini ...)". |
+| 49 | FIXED | server/first-run.mjs:93-107 | `Object.entries(PROVIDERS).map(...)` probes every registry CLI (claude/agy/codex/opencode rows in CLI_SETUP). |
+| 67 | OPEN | cli/vs.mjs:611 | Help text still `--provider claude\|gemini`. |
+| 68 | OPEN | cli/vs.mjs:2482 | Usage error still `--provider claude\|gemini` (mirrored at server/mcp/tools.mjs:1241). |
+| 69 | OK | cli/vs.mjs:3432 | agy-claude is a real registry pool; no hardcode to remove (unchanged from the original OK). |
+| 70 | FIXED | server/profiles.mjs:79 | LEAD_NOTE_BODY uses `renderReviewRule()` (registry MODEL_FAMILIES via review-rule.mjs:162). |
+| 71 | FIXED | src/profiles.ts:187 | Client LEAD_NOTE_BODY uses the same `renderReviewRule()`. |
+| 72 | FIXED | src/profiles.ts:362 | Brief now `reviewerDutyText("claude")` (generated, review-rule.mjs:202); Gemini/DeepSeek-only prose gone. |
+| 73 | FIXED | src/profiles.ts:378 | Brief now `reviewerDutyText("gemini")`. |
+| 74 | OPEN | src/profiles.ts:391; server/profiles.mjs:171 | Check - Haiku brief still "used only when Gemini is capped or down ... The claude hop of Pre-check". |
+| 75 | FIXED | server/coordinator-profiles.mjs:98 | Lead note appends `planningDocsReviewText(family)` built from the registry. |
+| 76 | FIXED | server/coordinator-profiles.mjs:104-110 | Failover wording generated from `ROLE_PROVIDER_CHAINS.brainstorm` + coordinatorLabel. |
+| 77 | OPEN | src/profiles.ts:331 | Work Order - DSP brief still "mechanical ... Gemini Flash, then Claude Haiku". |
+| 78 | OPEN | src/profiles.ts:463 | Senior Reasoning brief still "cheap-tier (Gemini Flash / Claude Haiku)". |
+| 79 | OPEN | src/profiles.ts:485-493 | Legacy alias map still literal (Lead - Opus → Claude, Builder/Reviewer - Gemini ...); by design for old names only. |
+| 80 | FIXED | src/profiles.ts:184; server/profiles.mjs:76 | Routing text now "stakes picks the model and effort from the tier ladder"; no Gemini Flash. |
+
+FIXED 19 · OPEN 21 · OK 1 (41 rows: #1-22, #45-49, #67-80).

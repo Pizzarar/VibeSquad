@@ -1,4 +1,4 @@
-// N1 (2026-11-21): gemini-4-argon -> gemini-4-neon. One constant (server/model-ids.mjs) + the profiles.json load-time
+// Saved Argon routes migrate to Neon. Registry replacements drive profiles.json load-time
 // migration, run on a temp copy of the real 2026-11-17 user file (5 Argon profiles).
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,10 +11,10 @@ import { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, loadStakesLadder, loadTierL
 
 const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.url);
 
-test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from agy), Argon is retired to Neon", () => {
+test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from agy), saved Argon routes migrate to Neon", () => {
   assert.equal(GEMINI_TOP_MODEL, "gemini-4-neon");
   assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-hydrogen-low");
-  assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
+  assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "claude-fable-5-1": "claude-fable-5-2", "gemini-4-argon": "gemini-4-neon" });
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].top.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].mid.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model, GEMINI_CHEAP_MODEL);
@@ -33,6 +33,9 @@ test("migrateModelId: bare id, effort variants, provider prefix; everything else
     ["gemini-4-argon-high", "gemini-4-neon-high"],
     ["Gemini-4-Argon", "gemini-4-neon"],
     ["antigravity-cli/gemini-4-argon", "antigravity-cli/gemini-4-neon"],
+    ["opencode-go/gemini-4-argon", "opencode-go/gemini-4-argon"],
+    ["opencode-go/gemini-4-argon-low", "opencode-go/gemini-4-argon-low"],
+    ["claude-fable-5-1", "claude-fable-5-2"],
     ["gemini-4-neon", "gemini-4-neon"],
     ["gemini-4-neon-xhigh", "gemini-4-neon-xhigh"],
     // flash-gone r2: exact retired-flash ids (bare or effort-suffixed, optional provider prefix) -> the cheap-tier constant, never "<cheap>-low"

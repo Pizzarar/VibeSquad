@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
+import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import test, { after } from "node:test";
 
 const BASE = tmpdir();
@@ -65,7 +66,7 @@ test("M1: an implicit profiles.json with providers.disabled is never read under 
 test("L1: a profile on antigravity-cli with a Claude model is disabled when claude is; a Gemini one is not", () => {
   const opts = { disabledProviders: ["claude"] };
   const agyClaude = { name: "Lead - AgyClaude", role: "lead", provider: "antigravity-cli", model: "claude-opus-5-5" };
-  const agyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-3.8-pro" };
+  const agyGemini = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: GEMINI_TOP_MODEL };
   assert.equal(isProfileDisabled(agyClaude, opts), true);
   assert.equal(isProfileDisabled(agyGemini, opts), false);
   assert.equal(pickRoleProfile([agyClaude, agyGemini], "lead", "", opts)?.name, "Lead - Gemini");

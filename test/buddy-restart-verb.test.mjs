@@ -2,13 +2,16 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { ROLE_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { seedDefaultPack } from "../server/profiles.mjs";
-import { performBrainstormRestart } from "../server/brainstorm.mjs";
+import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { callTool, createContext, VS_TOOLS } from "../server/mcp/tools.mjs";
-import { commandAgentVerb } from "../cli/vs.mjs";
+import { commandAgentVerb, parseArgs } from "../cli/vs.mjs";
 import { tokenFor, verifiedIdentity } from "./helpers/agent-token.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
@@ -412,5 +415,58 @@ test("vs buddy restart: CLI passes --profile / --provider through", async () => 
     await commandAgentVerb("buddy", { _: ["restart"], lane: "fresh", provider: "gemini" }, () => t.ctx, () => {});
     assert.equal(t.sent[0].profileName, "Brainstorm - Gemini");
     assert.equal(t.sent[0].agentId, "start-brainstorm");
+  } finally { t.cleanup(); }
+});
+
+test("a configured provider can restart a Buddy and inherit a lead handoff", async () => {
+  resetBrainstormRestartState();
+  const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+  t.ctx.profilesPath = t.profilesPath;
+  wireRoute(t);
+  try {
+    const doc = JSON.parse(readFileSync(t.profilesPath, "utf8"));
+    doc.providers = { custom: [{ id: "acme", label: "Acme", models: ["acme-large"] }] };
+    writeFileSync(t.profilesPath, JSON.stringify(doc));
+    const flags = parseArgs(["restart", "--lane", "site-polish", "--provider", "acme"]);
+    await commandAgentVerb("buddy", flags, () => t.ctx, () => {});
+    assert.equal(t.sent[0].agentId, "rn-buddy");
+    assert.equal(t.calls.createAgent[0].config.provider, "acme");
+    assert.equal(t.calls.createAgent[0].config.model, "acme-large");
+    const handoff = resolveLeadProfile({ provider: "acme", labels: { lane: "site-polish" } }, t.profilesPath, { cappedProviders: [] });
+    assert.equal(handoff.spawnCfg.provider, "acme");
+    assert.equal(handoff.spawnCfg.model, "acme-large");
+  } finally { t.cleanup(); }
+});
+
+test("a disabled provider is omitted from Buddy restart help and accepted IDs", async () => {
+  const t = setup({ callerRole: "lead", callerId: "rn-lead" });
+  t.ctx.profilesPath = t.profilesPath;
+  const helpProviders = () => {
+    const help = execFileSync(process.execPath, ["cli/vs.mjs", "--help"], {
+      encoding: "utf8",
+      env: { ...process.env, VIBESQUAD_PROFILES_PATH: t.profilesPath },
+    });
+    return help.match(/vs buddy restart[^\n]+active providers: ([^)]+)/)[1].split(", ");
+  };
+  try {
+    const doc = JSON.parse(readFileSync(t.profilesPath, "utf8"));
+    doc.providers = { custom: [{ id: "acme", models: ["acme-large"] }] };
+    writeFileSync(t.profilesPath, JSON.stringify(doc));
+    assert.ok(helpProviders().includes("acme"));
+    doc.providers.disabled = ["acme"];
+    writeFileSync(t.profilesPath, JSON.stringify(doc));
+    assert.ok(!helpProviders().includes("acme"));
+    await assert.rejects(callTool(t.ctx, "restart_buddy", { provider: "acme" }), error => {
+      const ids = error.message.match(/active providers: ([^)]+)/)[1].split(", ");
+      assert.deepEqual(ids, helpProviders());
+      return true;
+    });
+    const handoff = resolveLeadProfile(
+      { provider: "acme", labels: { profile: "Lead - acme", lane: "site-polish" } },
+      t.profilesPath,
+      { cappedProviders: [] },
+    );
+    assert.equal(handoff.spawnCfg.provider, ROLE_PROVIDER_CHAINS.lead[0]);
+    assert.equal(t.sent.length, 0);
   } finally { t.cleanup(); }
 });

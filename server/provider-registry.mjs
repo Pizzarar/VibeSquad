@@ -48,8 +48,10 @@ function deepFreeze(o) {
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
  *   source     one-line evidence / origin note.
  * Optional: preferredFor (roles or tiers where this wildcard fit takes precedence over other generalists),
- * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (a row key an off/retired row
- * migrates to), alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
+ * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (the replacement row id or key),
+ * storedReplacement (alternate replacement row key for saved profiles and ladders),
+ * fallbackId (ACP model to use on the same provider when the requested route id is missing from its catalog),
+ * alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
  */
 export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool", "priceRef", "bestRoles", "retireDate", "status", "source"]);
 export const MODEL_STATUSES = Object.freeze(["active", "trial", "off", "watch"]);
@@ -164,6 +166,7 @@ export const PROVIDERS = deepFreeze({
   claude: {
     cli: "claude",
     adapter: "claude",
+    commandHook: "drain",
     label: "Claude",
     family: "claude",
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
@@ -172,7 +175,7 @@ export const PROVIDERS = deepFreeze({
       { id: "claude-opus-5-5", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
       { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
-      { id: "claude-fable-5-1", label: "Fable 5.1", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: [], source: "never on a ladder rung (B3 tierAArms); explicit pick only" },
+      { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, replacedBy: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
       { id: "claude-fable-5-2", label: "Fable 5.2", family: "claude", pool: "claude", priceRef: "claude-fable-5-2", status: "trial", retireDate: null, bestRoles: [], source: "astra-a0 12-12: role-fit trial (PLAN_ASTRA_TRIAL_1212 A5); explicit pick only, no ladder slot" },
     ],
     modes: [
@@ -184,6 +187,7 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   codex: {
+    commandHook: "config",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
     label: "Codex",
@@ -193,17 +197,18 @@ export const PROVIDERS = deepFreeze({
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
       { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]), source: "Routing conference 12-13: ROLE_FIT_MAP 3/3 clean, normal Implement and Phase 1 Review" },
       { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, bestRoles: roles(["implement", "top", "high"], ["review", "top", "high"], ["implement", "tierA-security", "high"], ["review", "tierA-security", "high"], ["implement", "tierA-invariant", "high"], ["review", "tierA-invariant", "high"]), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement and Review" },
-      { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
-      { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
+      { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "off", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by GPT-6.3 Astra" },
+      { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "gpt-6.1-terra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
       { id: "gpt-6-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6-sol", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
-      { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
-      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: "2026-12-23", bestRoles: [], source: "MODEL_CENSUS_1212 listed; GPT-5.6 retires 2026-12-23 (plan PLAN_MODEL_REGISTRY_1212)" },
+      { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "gpt-6-luna", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
+      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: "2026-12-23", bestRoles: [], source: "MODEL_RESEARCH_1213: single secondary source reports GPT-5.6 Sol and Terra retire in ChatGPT Work and Codex on 2026-12-23; Luna is excluded, re-check before 2026-12-23" },
     ],
     modes: [["default", "Default", ""]],
   },
   "antigravity-cli": {
+    commandHook: "add-dir",
     cli: "agy",
     adapter: "acp",
     label: "Antigravity (Gemini)",
@@ -219,10 +224,10 @@ export const PROVIDERS = deepFreeze({
     models: [
       { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", preferredFor: ["lead", "brainstorm", "review", "art-director"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null, bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
-      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap", "pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
+      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap", "pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
       { id: "claude-opus-5-5-high", key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
       { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
-      { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-01", replacedBy: "GEMINI_TOP_MODEL", bestRoles: [], source: "N1: Argon deprecated, price doubles 2026-12-01; old records migrate to Neon" },
+      { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", storedReplacement: "GEMINI_TOP_MODEL", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
       { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
       ...watchRows(DRIFT_SEED, ["gemini", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon"]),
     ],
@@ -232,6 +237,8 @@ export const PROVIDERS = deepFreeze({
     ],
   },
   opencode: {
+    commandHook: "shell",
+    editPermissionConfig: "OPENCODE_CONFIG_CONTENT",
     cli: "opencode",
     adapter: "acp",
     label: "OpenCode",
@@ -252,9 +259,9 @@ export const PROVIDERS = deepFreeze({
       { id: "ollama/qwen3-coder:30b", key: "QWEN_LOCAL_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "ollama/qwen3-coder:30b", status: "trial", retireDate: null, bestRoles: [], source: "local Ollama, 30 tok/s all-GPU (rn-f48c3f78d47e); trial per plan" },
       { id: "meta-llama/llama-4-maverick", key: "LLAMA_MID_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "llama-4-maverick", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-llama pool; no live spend yet" },
       { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: [], source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off" },
+      { id: "opencode-go/gemini-4-argon", family: "gemini", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", listed: true, bestRoles: [], source: "MODEL_RESEARCH_1213: upstream Gemini API routes Argon to Carbon from 2026-12-15" },
       ...watchRows(DRIFT_SEED,
         ["claude", "opencode-go/claude-haiku-5-5"],
-        ["gemini", "opencode-go/gemini-4-argon"],
         ["codex", "opencode-go/gpt-5.6-luna", "opencode-go/gpt-6-luna"],
         ["glm", "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash", "opencode-go/glm-5.4"],
         ["grok", "opencode-go/grok-4.7"],
@@ -346,6 +353,12 @@ function routingTables(rows) {
 }
 
 const registry = deepFreeze(modelRows());
+
+/** The listed, usable Codex fallback models in account catalog order. */
+export const CODEX_LISTED_FALLBACK = Object.freeze(
+  PROVIDERS.codex.models.filter((r) => ["active", "trial"].includes(r.status) && r.listed !== false).map((r) => r.id),
+);
+
 const routing = routingTables(registry);
 export const DEFAULT_TIER_LADDER = routing.ladder;
 export const DEFAULT_STAKES_LADDER = routing.stakes;
@@ -432,7 +445,7 @@ function customLaunchOf(raw) {
   return { command, args: Array.isArray(raw.args) ? [...raw.args] : [] };
 }
 
-function normalizeCustomEntry(raw) {
+export function normalizeCustomEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const id = String(raw.id ?? "").trim().toLowerCase();
   if (!SLUG_RE.test(id) || builtinNameUse(id)) return null;
@@ -453,7 +466,7 @@ function normalizeCustomEntry(raw) {
   const claims = [...new Set([claim, ...models.map((r) => r.claim ?? "")].filter(Boolean))];
   const label = String(raw.label ?? "").trim() || id;
   const launch = customLaunchOf(raw);
-  return { id, family, label, models, claim, claims, custom: true, ...(launch ? { launch } : {}) };
+  return { id, family, label, models, claim, claims, custom: true, commandHook: "shell", ...(launch ? { launch } : {}) };
 }
 
 /** Register (or replace) a custom provider entry in this process: { id, family?, label?, models? }. Returns it normalized, or null. */
@@ -553,7 +566,7 @@ export function servedFamilies(providerOrPool) {
   const p = PROVIDERS[providerOrPool] ?? customProviders().get(String(providerOrPool ?? "").trim().toLowerCase());
   if (!p) return [];
   // r1: a custom provider's claims (built-in families it named) are families it may serve (fail-closed set).
-  return [...new Set([p.family, ...p.models.filter((r) => r.status !== "watch").map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
+  return [...new Set([p.family, ...p.models.filter((r) => r.status !== "watch" && !ROUTE_POOLS[r.pool]?.modelPrefix).map((r) => r.family), ...(p.lineages ?? []), ...(p.claims ?? [])])];
 }
 
 /**

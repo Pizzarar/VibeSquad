@@ -2,14 +2,16 @@
 // command + args (ACP_PROVIDERS) and in how its model ids are spelled (pickModel).
 import path from 'node:path';
 import os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOf, localRouteOpencodeConfig, registryRow } from '../../server/provider-registry.mjs';
-import { isWorkerAgent } from '../git-guard.mjs';
+import { localRouteOf, localRouteOpencodeConfig, registryRow, PROVIDERS, customProviders } from '../../server/provider-registry.mjs';
+import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
+import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { codexGateEnv } from '../codex-hook.mjs';
@@ -104,6 +106,10 @@ export function parseAcpUsage(u) {
 const COMPACT_PROMPT_RE = /^\s*\/compact\b/i;
 const BARE_COMPACT_RE = /^\s*\/compact\s*$/i;
 const SYNTH_COMPACT_PROVIDERS = new Set(['antigravity-cli']);
+const ACTIVE_WRITER_RE = /\bthread \S+ already has an active writer\b/i;
+const RESUME_RETRY_DELAYS_MS = [150, 350, 750, 1750];
+// Leave room for codex-acp's own app-server shutdown timers before forcing the process tree down.
+const STDIO_SHUTDOWN_GRACE_MS = 10000;
 export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 
 // Provider ids are the ones profiles use (server/profiles.mjs). Codex has no ACP mode of its own: codex-acp wraps it
@@ -117,7 +123,7 @@ export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-s
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
-  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch },
+  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch, gracefulStdioShutdown: true },
 };
 
 // npx is a .cmd shim that cannot be spawned without a shell; run npm's own npx-cli.js with the current node instead.
@@ -238,8 +244,33 @@ export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = rea
   return files.some((f) => key.test(readText(f)));
 }
 
+// Native edits need not invoke a shell or ask the ACP client. Append only
+// main-checkout deny patterns to the provider's existing inline permission rules.
+function guardEditPermissions(env, key, cwd) {
+  // A symlink to a subdirectory can hide the .git ancestor from a lexical walk.
+  const dirPath = path.resolve(msysToWin(cwd));
+  const roots = new Set([dirPath, physical(dirPath)].map(dir => repoKind(dir))
+    .filter(repo => repo.kind === 'main').map(repo => repo.root));
+  if (!roots.size) return;
+  roots.add(''); // edit requests can also carry repo-relative paths
+  let config;
+  try { config = JSON.parse(env[key] || '{}'); } catch { return; }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return;
+  const rules = value => typeof value === 'string' ? { '*': value } : { ...value };
+  const permission = rules(config.permission);
+  const edit = rules(permission.edit);
+  for (const root of roots) for (const dir of SOURCE_DIRS) {
+    const pattern = path.join(root, dir, '*').replaceAll('\\', '/');
+    delete edit[pattern]; // last matching rule wins
+    edit[pattern] = 'deny';
+  }
+  env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
+}
+
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
-  const def = ACP_PROVIDERS[PROVIDER_ALIASES[provider] ?? provider];
+  const id = PROVIDER_ALIASES[provider] ?? provider;
+  const def = ACP_PROVIDERS[id];
+  const { commandHook, editPermissionConfig } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
   command ??= launch?.command ?? def.command;
@@ -253,26 +284,33 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
-      const gate = Boolean(env) && (Boolean(drainFile) || isWorkerAgent(meta, env));
+      const sourceGuard = isLeadAgent(meta, env);
+      if (sourceGuard && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
+      const gate = Boolean(env) && (Boolean(drainFile) || isWorkerAgent(meta, env) || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
+      if (env && editPermissionConfig && sourceGuard) guardEditPermissions(env, editPermissionConfig, cwd);
       // acp-shell-gate-codex: codex runs a literal `/bin/bash -lc` and ignores $SHELL, so the same checks reach it through its native
-      // PreToolUse hook instead, injected via codex-acp's CODEX_CONFIG (runner/codex-hook.mjs; workers also lose TTY exec sessions).
-      if (env && def === ACP_PROVIDERS.codex) env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env) });
+      // PreToolUse hook instead, injected via codex-acp's CODEX_CONFIG (runner/codex-hook.mjs; guarded roles also lose TTY exec sessions).
+      if (env && commandHook === 'config') env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env) });
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
-      const spawnArgs = def === ACP_PROVIDERS['antigravity-cli'] ? agyGateArgs(args, { gate }) : args;
+      const spawnArgs = commandHook === 'add-dir' ? agyGateArgs(args, { gate }) : args;
       const child = spawnNoShell(command, spawnArgs, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
+      const lifetime = new AbortController();
+      let shutdownTimer;
       const stderrTail = []; // last agent stderr lines: codex-acp reports the real failure there and answers the RPC with a bare "Internal error"
       child.stdin.on('error', () => {}); // EPIPE from a write racing child exit: the 'exit' handler already reports it
       const write = (o) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
       const request = (method, params) => new Promise((resolve, reject) => {
+        lifetime.signal.throwIfAborted();
         const id = nextId++;
         pending.set(id, { resolve, reject });
         write({ id, method, params });
       });
       let sessionId = null;
+      let sessionReady = false;
       let promptInFlight = false;
       let imageCapable = false;
       let cancelling = false; // cancel() sent: the aborted prompt's rejection and a following exit are ours, never an upstream failure
@@ -299,7 +337,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (m.id !== undefined && m.id !== null && !m.method) {
           const p = pending.get(m.id);
           pending.delete(m.id);
-          if (p) { if (m.error) p.reject(new Error(rpcErrorText(m.error, stderrTail))); else p.resolve(m.result); }
+          if (p && m.error) {
+            const error = new Error(rpcErrorText(m.error, stderrTail));
+            // Match this response only. Stderr can still contain an error from an earlier attempt.
+            error.activeWriter = m.error.data?.reason === 'thread_active_writer' || ACTIVE_WRITER_RE.test(rpcErrorText(m.error));
+            p.reject(error);
+          } else if (p) p.resolve(m.result);
         } else if (m.method === 'session/update') {
           if (replaying) return;
           const u = m.params?.update ?? {};
@@ -338,16 +381,27 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            result = permissionOutcome(m.params, meta.permissionMode);
+            const why = sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
+            if (why) emit('warning', { message: why });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
           }
           write({ id: m.id, result });
         }
       });
       lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
-      child.on('error', (err) => onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }));
+      const endRequests = (error) => {
+        clearTimeout(shutdownTimer);
+        lifetime.abort(error);
+        for (const p of pending.values()) p.reject(error);
+        pending.clear();
+      };
+      child.on('error', (err) => {
+        endRequests(err);
+        onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) });
+      });
       child.on('exit', (code, signal) => {
-        for (const p of pending.values()) p.reject(new Error('process exited'));
+        endRequests(new Error('process exited'));
         // idea-442: opencode answers a prompt with "Internal error: Internal service failure" (upstream model API) and exits 1 with
         // empty stderr. Say why on the exit so the status is loud and the server can cap the provider briefly.
         // modelUnavailable: our own killTree of a session that could not start ends with code null, so it counts without a non-zero code.
@@ -368,9 +422,27 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           let reason = via ? null : 'agent advertises neither session/resume nor session/load';
           if (via) {
             replaying = via === 'session/load';
-            try { s = (await request(via, { sessionId: resume, ...sessionParams })) ?? {}; sessionId = resume; }
-            catch (e) { reason = `${via} failed: ${e.message}`; }
-            replaying = false;
+            try {
+              const params = { sessionId: resume, ...sessionParams };
+              for (let attempt = 0; ; attempt++) {
+                try {
+                  s = (await request(via, params)) ?? {};
+                  sessionId = resume;
+                  break;
+                } catch (e) {
+                  lifetime.signal.throwIfAborted();
+                  if (!e.activeWriter || attempt === RESUME_RETRY_DELAYS_MS.length) {
+                    const attempts = attempt ? ` after ${attempt + 1} attempts` : '';
+                    reason = `${via} failed${attempts}: ${e.message}`;
+                    break;
+                  }
+                  // Park frees the runner slot while the previous process is still shutting down.
+                  await delay(RESUME_RETRY_DELAYS_MS[attempt], undefined, { signal: lifetime.signal });
+                }
+              }
+            } finally {
+              replaying = false;
+            }
           }
           if (s) pendingSystem = ''; // the restored session already has its system prompt
           else {
@@ -393,11 +465,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
           }
+          const modelRow = registryRow(model);
+          const fallbackId = modelRow?.routeId === model && modelRow.provider === (PROVIDER_ALIASES[provider] ?? provider)
+            ? modelRow.fallbackId : undefined;
+          if (!id && fallbackId && advertised.some((m) => (m?.modelId ?? m?.id) === fallbackId)) {
+            id = fallbackId;
+            emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
+          }
           if (!id && viaConfig) {
             const isCodex = (PROVIDER_ALIASES[provider] ?? provider) === 'codex';
             if (!advertised.length) id = model; // no list to check against: trust the profile
             // A missing registry rung must fail through model-unavailable, never substitute a trial or higher tier.
-            else if (isCodex && !registryRow(model)?.bestRoles.length) {
+            else if (isCodex && !modelRow?.bestRoles.length) {
               // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
               // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
@@ -405,8 +484,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
             }
           }
-          // Never fall back silently (flash-gone): the session advertises models, the profile's is not among them, and this is not codex's
-          // catalog fallback. Name it, then fail the session start as a model-unavailable exit: the server respawns this one spawn on another route, with no provider cap.
+          // Report a missing model after trying catalog fallbacks. The server retries the spawn on another route without capping the provider.
           if (!id && advertised.length) {
             const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
             modelUnavailable = modelUnavailableMessage(provider, model, ids);
@@ -444,10 +522,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
+        sessionReady = true;
         emit('session', { sessionId, model: current, mode: s.modes?.currentModeId, modes: (s.modes?.availableModes ?? []).map((m) => m.id), models: (s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }))).map((m) => m.modelId ?? m.id).filter(Boolean) });
       })();
       let failed = null;
       ready.catch((e) => {
+        if (lifetime.signal.aborted) return; // kill or process exit already owns teardown
         // A session that never came up is dead: surface it and end the process so the agent reads as exited, not "starting".
         failed = e;
         lastError = e.message;
@@ -579,9 +659,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         cancel() {
           for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
           if (promptInFlight) cancelling = true;
-          if (sessionId) write({ method: 'session/cancel', params: { sessionId } });
+          if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
         },
-        kill() { stopped = true; killTree(child); },
+        kill() {
+          if (lifetime.signal.aborted) return;
+          stopped = true;
+          lifetime.abort(new Error('process stopped'));
+          if (def?.gracefulStdioShutdown && sessionReady && !promptInFlight) {
+            // codex-acp handles EOF by shutting down app-server, which releases the thread writer.
+            shutdownTimer = setTimeout(() => killTree(child), STDIO_SHUTDOWN_GRACE_MS);
+            shutdownTimer.unref();
+            child.stdin.end();
+          } else killTree(child);
+        },
       };
     },
   };

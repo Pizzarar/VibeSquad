@@ -14,7 +14,7 @@
 //      "", "  " or null is such a token (r2, rn-919b2d98d937 H1), as is an empty piece of a list ("claude+").
 //   4. No writer at all (omitted / undefined or []: nothing recorded, no label) = the whole chain and no self grant
 //      (nobody is "the same family"). Nothing else means "absent".
-import { DEFAULT_TIER_LADDER, automaticRung, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, registryRow, automaticRung, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
 
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
@@ -231,3 +231,16 @@ export function planningDocsReviewText(family) {
   const route = reviewRuleFor([fam]).order[0];
   return route ? `Your planning docs are ${label(fam)}-written, so Review with provider=${route} reviews them.` : "";
 }
+
+function cheapModelOrder(role, chain) {
+  return chain.flatMap(pool => {
+    const model = DEFAULT_TIER_LADDER[pool]?.cheap?.model;
+    if (!model || !automaticRung(pool, "cheap", role, model)) return [];
+    const row = registryRow(model);
+    return [row?.label ? `${familyLabel(row.family)} ${row.label}` : model];
+  }).join(", then ");
+}
+
+export const MECHANICAL_MODEL_ORDER = cheapModelOrder("implement", TIER_PROVIDER_CHAINS.cheap);
+export const PRE_CHECK_ROUTING_TEXT = `Cheap cross-family checker. The Pre-check model order is ${cheapModelOrder("pre-check", ROLE_PROVIDER_CHAINS["pre-check"])}. Use a checker from a different model family than the writer.`;
+export const CHEAP_REASONING_TEXT = `Escalation only. Use when cheap-tier output (${MECHANICAL_MODEL_ORDER}) passes procedural checks but fails on reasoning, trade-off judgment or long-horizon synthesis. Also for architectural "which variant ships and why" calls, genuine plan → act → verify loops, and second opinions on an audit the lead doubts. Use after a cheap-tier pass. Route routine inventory, summaries, and high-frequency steps to the cheap tier. Never a merge gate.`;

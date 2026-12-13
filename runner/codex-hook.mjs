@@ -16,9 +16,9 @@
 // untrusted (the gate is off, fail open): test/codex-hook.test.mjs asks the installed codex binary (hooks/list) and fails then.
 // The owner's ~/.codex/config.toml (where persisted trust lives) is never written.
 // Typed input: codex's write_stdin (text sent to a running exec_command session) fires NO PreToolUse (live 12-12: 2 write_stdin
-// calls, 1 hook run), so `bash` started with a TTY could be fed `sleep 60` past the hook. For workers (R6's scope) the adapter also
+// calls, 1 hook run), so `bash` started with a TTY could be fed `sleep 60` past the hook. For workers and lead/Buddy source checks the adapter also
 // sets features.unified_exec_tty=false: exec_command then has no tty option and a running session's stdin is closed ("write_stdin
-// failed: stdin is closed for this session", live 12-12). Leads keep TTY sessions; their typed input is the gap the SPEC lists.
+// failed: stdin is closed for this session", live 12-12).
 // Contract: deny = stdout {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
 // "permissionDecisionReason":...}} (codex: "Command blocked by PreToolUse hook: <reason>"); pass = no output, exit 0.
 // Failure (r2 M1, live 12-12 codex 0.177.3): a hook that exits non-zero (127: node missing) or outlives its timeout is reported
@@ -30,6 +30,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isLeadAgent } from './git-guard.mjs';
+import { sourceToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
 
 export const CODEX_HOOK = fileURLToPath(import.meta.url);
@@ -51,10 +53,12 @@ export function codexCommandText(input, warn = (m) => process.stderr.write(`${m}
 
 /** Pure: codex's PreToolUse output for one hook payload: a deny with the gate's reason, or null (pass: print nothing). */
 export function codexHookDecision(input, { env = process.env, now = Date.now(), warn } = {}) {
-  if (input?.tool_name !== CODEX_SHELL_TOOL) return null;
-  const command = codexCommandText(input, warn);
-  if (command === null || !command.trim()) return null;
-  const why = acpGateRefusal(command, { env, now });
+  let why;
+  if (input?.tool_name === CODEX_SHELL_TOOL) {
+    const command = codexCommandText(input, warn);
+    if (!command?.trim()) return null;
+    why = acpGateRefusal(command, { env, now, cwd: input.tool_input?.workdir || input.cwd });
+  } else if (isLeadAgent({}, env)) why = sourceToolRefusal(input, input.cwd, env);
   if (!why) return null;
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
 }
@@ -88,7 +92,7 @@ function readMark(env) {
 
 /**
  * Install (gate=true) or remove our hook in env.CODEX_CONFIG in place; returns `env`. Merges into an existing CODEX_CONFIG (other
- * hooks, their trust state, gateway settings stay). `worker` also turns TTY exec sessions off (typed input skips PreToolUse, see the
+ * hooks, their trust state, gateway settings stay). Workers, leads and Buddies turn TTY exec sessions off (typed input skips PreToolUse, see the
  * header). Every call first drops exactly what an earlier call added (recorded in VS_CODEX_GATE: an env inherited from a gated codex
  * agent). An unparseable CODEX_CONFIG is left as is (codex-acp fails on it at startup anyway). win32: unchanged (no shell gate there,
  * as for agy).
@@ -111,10 +115,11 @@ export function codexGateEnv(env, { gate = false, worker = false, platform = pro
   const added = {};
   if (gate) {
     const group = codexHookGroup(hook);
+    if (isLeadAgent({}, env)) group.matcher = '*'; // include native edit payloads in the trusted group
     added.stateKey = codexHookKey(hooks.PreToolUse.length);
     hooks.PreToolUse.push(group);
     state[added.stateKey] = { trusted_hash: codexHookHash(group) };
-    if (worker && features.unified_exec_tty !== false) { features.unified_exec_tty = false; added.ttyOff = true; }
+    if ((worker || isLeadAgent({}, env)) && features.unified_exec_tty !== false) { features.unified_exec_tty = false; added.ttyOff = true; }
   }
   if (!hooks.PreToolUse.length) delete hooks.PreToolUse;
   if (Object.keys(state).length) hooks.state = state; else delete hooks.state;

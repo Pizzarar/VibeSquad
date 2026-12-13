@@ -21,11 +21,14 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isLeadAgent } from './git-guard.mjs';
+import { sourceToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
 
 /** The dir passed to `agy acp --add-dir`: its `.agents/hooks.json` names this file (relative: agy runs a hook in the hooks.json dir). */
 export const AGY_GATE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'agy-gate');
 /** agy tools whose args carry agent-written shell text: one PreToolUse group each in agy-gate/.agents/hooks.json. */
+export const AGY_EDIT_TOOLS = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);
 export const AGY_COMMAND_TOOLS = new Set(['run_command', 'manage_task', 'send_command_input', 'shell_exec']);
 
 /** The pass output for run_command: agy's normal permission request. Never `{}`: agy reads a missing decision as deny. */
@@ -46,10 +49,14 @@ export function agyCommandText(call) {
 /** Pure: agy's PreToolUse output for one hook payload: a deny with the gate's reason, or null (pass: agyPassOutput). */
 export function agyHookDecision(input, { env = process.env, now = Date.now() } = {}) {
   const call = input?.toolCall;
+  if (AGY_EDIT_TOOLS.has(call?.name) && isLeadAgent({}, env)) {
+    const reason = sourceToolRefusal(call, input.cwd, env);
+    return reason ? { decision: 'deny', reason } : null;
+  }
   if (!AGY_COMMAND_TOOLS.has(call?.name)) return null;
   const command = agyCommandText(call);
   if (typeof command !== 'string' || !command.trim()) return null;
-  const why = acpGateRefusal(command, { env, now });
+  const why = acpGateRefusal(command, { env, now, cwd: call.args?.Cwd || input.cwd });
   if (!why) return null;
   return { decision: 'deny', reason: call.name === 'run_command' ? why : `input sent to a running command (${call.name}): ${why}` };
 }

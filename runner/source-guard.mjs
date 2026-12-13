@@ -1,0 +1,247 @@
+// B1 / R17. Check the destination's checkout, including a missing file below a symlink.
+// Like R19 this judges visible paths, not arbitrary program effects. Unknown paths pass.
+// Hook entry points fail open on a broken checker. The PATH shim fails closed.
+import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { classifyGit, gitAliasLookup, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+
+export const SOURCE_DIRS = ['src', 'server', 'runner'];
+
+export function physical(file) {
+  const seen = new Set();
+  const tail = [];
+  for (;;) {
+    try { return path.join(realpathSync(file), ...tail.reverse()); } catch (error) {
+      // realpath cannot follow a link whose destination has yet to be created.
+      if (error.code === 'ENOENT' && !seen.has(file) && seen.size < 40) {
+        try {
+          if (lstatSync(file).isSymbolicLink()) {
+            seen.add(file);
+            file = path.resolve(path.dirname(file), readlinkSync(file));
+            continue;
+          }
+        } catch { /* missing component, try its parent */ }
+      }
+      const parent = path.dirname(file);
+      if (parent === file) return path.join(file, ...tail.reverse());
+      tail.push(path.basename(file));
+      file = parent;
+    }
+  }
+}
+
+function check(cwd, targets) {
+  for (const target of targets) {
+    if (typeof target !== 'string' || !target) continue;
+    const file = path.resolve(msysToWin(cwd), msysToWin(target));
+    for (const dest of new Set([file, physical(file)])) {
+      const { kind, root } = repoKind(dest);
+      if (kind !== 'main') continue;
+      const top = path.relative(root, dest).split(path.sep)[0];
+      if (SOURCE_DIRS.includes(process.platform === 'win32' ? top.toLowerCase() : top)) {
+        return `vs source-guard R17: refused write to ${dest} in the main checkout. Use a linked worktree for source edits.`;
+      }
+    }
+  }
+  return null;
+}
+
+// Literal file writes in common inline scripts. Never evaluate agent code.
+function scriptTargets(text) {
+  const paths = [];
+  for (const pattern of [
+    /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync)\s*\(\s*['"\x60]([^'"\x60]+)['"\x60]/g,
+    /\bopen\s*\(\s*['"]([^'"]+)['"]\s*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]/g,
+    /\bPath\s*\(\s*['"]([^'"]+)['"]\s*\)\.(?:write_text|write_bytes|touch|unlink)\s*\(/g,
+  ]) {
+    for (const m of text.matchAll(pattern)) paths.push(m[1]);
+  }
+  return paths;
+}
+
+function patchPaths(text) {
+  return Array.from(String(text ?? '').matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm), m => m[1].trim());
+}
+
+// Only allow a file-backed git apply in main when its standard patch headers
+// identify the destinations. Stdin and custom path rewriting need a worktree.
+function applyRefusal(root, dir, args, files) {
+  const unknown = 'vs source-guard R17: apply patches with unknown destinations in a linked worktree.';
+  const checks = ['--check', '--stat', '--numstat', '--summary', '--cached'];
+  const known = [...checks, '--apply', '--index', '--3way', '-3', '-R', '--reverse', '--verbose', '-v'];
+  if (args.some(a => !known.includes(a))) return unknown;
+  if (!args.includes('--apply') && args.some(a => checks.includes(a))) return null;
+  if (!files.length || files.includes('-')) return unknown;
+  for (const name of files) {
+    const file = path.resolve(dir, name);
+    try {
+      const st = statSync(file);
+      if (!st.isFile() || st.size > 4 * 1024 * 1024) return unknown;
+      const lines = readFileSync(file, 'utf8').split('\n');
+      const paths = [];
+      for (const line of lines) {
+        if (!/^(?:--- |\+\+\+ |rename (?:from|to) |copy (?:from|to) |diff --git )/.test(line)) continue;
+        if (line.includes('"')) return unknown;
+        if (line.startsWith('diff --git ')) {
+          const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+          if (!match) return unknown;
+          paths.push(match[1], match[2]);
+        } else if (/^(---|\+\+\+) /.test(line)) {
+          const target = line.slice(4).split('\t')[0];
+          if (target !== '/dev/null') paths.push(target.slice(target.indexOf('/') + 1));
+        } else paths.push(line.replace(/^(rename|copy) (from|to) /, ''));
+      }
+      if (!paths.length) return unknown;
+      const why = check(root, paths);
+      if (why) return why;
+    } catch { return unknown; }
+  }
+  return null;
+}
+
+function gitRefusal(args, cwd, env) {
+  const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
+    { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
+    { lookup: (globals, sub) => gitAliasLookup(globals, sub, { cwd, env }) });
+  // A lead can merge in a clean main checkout they own. Check the rest of
+  // the shell command (including redirects) independently of this exemption.
+  if (typeof g.dir !== 'string' || g.sub === 'merge') return null;
+  const dir = physical(g.dir);
+  const { root, kind } = repoKind(dir);
+  if (kind !== 'main') return null;
+  const rewrite = 'vs source-guard R17: use a linked worktree for operations that rewrite the main checkout.';
+  if (unsafeAlias || ['cherry-pick', 'revert', 'rebase', 'am'].includes(g.sub) ||
+      (g.sub === 'stash' && label) || (g.sub === 'switch' && label) ||
+      (g.sub === 'reset' && /^git reset --(hard|merge|keep)/.test(label))) return rewrite;
+
+  const { opts, pos, after } = scanArgs(g.args, g.sub === 'clean'
+    ? { short: 'e', long: ['exclude'] }
+    : { long: ['pathspec-from-file'] });
+  const files = [...pos, ...(after ?? [])];
+  if (g.sub === 'apply') return applyRefusal(root, dir, opts, files);
+  if (!['rm', 'mv', 'restore', 'checkout', 'checkout-index', 'clean'].includes(g.sub)) return null;
+  if (label === 'git checkout -f' || opts.some(o => o.startsWith('--p') &&
+      '--pathspec-from-file'.startsWith(o.split('=')[0]))) return rewrite;
+  if (g.sub === 'rm' && opts.includes('--cached') && !opts.includes('--no-cached')) return null;
+  if (['clean', 'rm', 'mv'].includes(g.sub) && !opts.includes('--no-dry-run') &&
+      opts.some(o => o === '--dry-run' || /^-[A-Za-z]*n/.test(o))) return null;
+  if (g.sub === 'checkout-index' && opts.some(o => /^-[A-Za-z]*a/.test(o) || o === '--all' || o === '--stdin')) return rewrite;
+  if (g.sub === 'clean' && !files.length) return rewrite;
+
+  // Magic and globs in the first component can reach any tree. A literal
+  // prefix such as docs/ still scopes a wildcard to that directory.
+  const targets = files.map(a => a.startsWith(':/') ? path.join(root, a.slice(2)) : a);
+  for (const target of targets) {
+    const top = path.relative(root, path.resolve(dir, target)).split(path.sep)[0];
+    if (!top || target.startsWith(':') || /[*?\[]/.test(top)) return rewrite;
+  }
+  return check(dir, targets);
+}
+
+export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env } = {}) {
+  const operands = args.filter(a => !a.startsWith('-'));
+  switch (cmd) {
+    case 'git': return gitRefusal(args, msysToWin(cwd), env);
+    case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
+      let target;
+      let directories = false;
+      for (const [i, arg] of args.entries()) {
+        if (arg === '--') break;
+        if (arg === '--directory' || /^-[a-zA-Z]*d/.test(arg)) directories = true;
+        if (arg === '--target-directory') target = args[i + 1];
+        else if (arg.startsWith('--target-directory=')) target = arg.slice('--target-directory='.length);
+        else {
+          const match = /^-[a-zA-Z]*?t(.*)$/.exec(arg);
+          if (match) target = match[1] || args[i + 1];
+        }
+      }
+      // mv removes its inputs too. install -d creates every operand.
+      if (cmd === 'mv' || (cmd === 'install' && directories)) return check(cwd, [...operands, target]);
+      return check(cwd, [target ?? operands.at(-1)]);
+    }
+    case 'set-content': case 'add-content': case 'out-file': case 'new-item':
+      return check(cwd, [operands[0]]);
+    case 'sed': case 'perl':
+      if (!args.some(a => /^-[a-zA-Z]*i|^--in-place/.test(a))) return null;
+      break;
+    case 'touch': case 'tee': case 'rm': case 'mkdir': case 'rmdir':
+    case 'truncate': case 'unlink': case 'vim': case 'vi': case 'nano':
+    case 'remove-item': case 'move-item': case 'clear-content': case 'tee-object':
+      break;
+    default: return null;
+  }
+  return check(cwd, operands);
+}
+
+export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0 } = {}) {
+  if (depth > 8 || typeof command !== 'string') return null;
+  cwd = msysToWin(cwd);
+  const { tokens } = tokenize(command, { env, powershell, redirects: true });
+  const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1 });
+  const stack = [];
+  const subshells = [];
+  let words = [];
+  let redirect = false;
+  for (const token of [...tokens, { type: 'op' }]) {
+    if (token.type === 'output') { redirect = true; continue; }
+    if (token.type === 'word') {
+      for (const sub of token.subs) {
+        const why = nested(sub);
+        if (why) return why;
+      }
+      if (redirect) {
+        const why = check(cwd, [token.text]);
+        if (why) return why;
+        redirect = false;
+      } else words.push(token);
+      continue;
+    }
+    if (token.op === '(') subshells.push(cwd);
+    const { ws, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
+    const at = typeof segDir === 'string' ? segDir : cwd;
+    const args = ws.map(w => w.text);
+    words = [];
+    redirect = false;
+    const cmd = path.basename(args.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
+    if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
+      if (cmd === 'pushd') stack.push(cwd);
+      cwd = path.resolve(cwd, msysToWin(args.at(-1) || env.HOME || cwd));
+    } else if (cmd === 'popd') cwd = stack.pop() ?? cwd;
+    else if (cmd === 'eval' || ['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd)) {
+      const script = cmd === 'eval' ? args.slice(args[0] === '--' ? 1 : 0).join(' ') : shellScript(ws)?.text;
+      const why = script && nested(script, at);
+      if (why) return why;
+    } else if (/^(node|python(?:\d+(?:\.\d+)?)?)$/.test(cmd)) {
+      const i = args.findIndex(a => ['-c', '-e', '--eval'].includes(a));
+      const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
+      if (why) return why;
+    } else if (cmd === 'git') {
+      const gitEnv = { ...env };
+      for (const key of ['GIT_WORK_TREE', 'GIT_DIR']) {
+        if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
+        else delete gitEnv[key];
+      }
+      const why = gitRefusal(args, at, gitEnv);
+      if (why) return why;
+    } else {
+      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env });
+      if (why) return why;
+    }
+    if (token.op === ')') cwd = subshells.pop() ?? cwd;
+  }
+  return null;
+}
+
+// Callers scope this to lead/Buddy. Normalize native edit tools and ACP permission requests.
+export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env) {
+  const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
+  const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
+  if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
+    return sourceCommandRefusal(input.command, { cwd, env, powershell: name === 'PowerShell' });
+  }
+  if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
+  return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
+    ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
+    ...(Array.isArray(tool.locations) ? tool.locations.map(l => l?.path) : []),
+    ...(Array.isArray(tool.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])]);
+}

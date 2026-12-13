@@ -1,0 +1,254 @@
+import './helpers/clean-env.mjs';
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PROVIDERS, customProviders, registerCustomProvider, clearCustomProviders } from '../server/provider-registry.mjs';
+import { createAcpAdapter } from '../runner/adapters/acp.mjs';
+import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
+import { agentEnv } from '../runner/runner.mjs';
+import { agyHookDecision } from '../runner/agy-hook.mjs';
+import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
+
+const root = mkdtempSync(join(tmpdir(), 'vs-source-'));
+const main = join(root, 'main repo');
+const linked = join(root, 'worktree');
+const posix = process.platform !== 'win32';
+after(() => { clearCustomProviders(); rmSync(root, { recursive: true, force: true }); });
+for (const dir of [main, linked]) {
+  for (const part of ['src', 'server', 'runner', 'docs', 'briefs']) mkdirSync(join(dir, part), { recursive: true });
+}
+mkdirSync(join(main, '.git'));
+writeFileSync(join(linked, '.git'), 'gitdir: ../main repo/.git/worktrees/unit\n');
+if (posix) symlinkSync(join(main, 'src'), join(main, 'docs', 'alias'));
+const base = { ...process.env, SHELL: '/bin/bash' };
+delete base.CODEX_CONFIG;
+
+// Capture the actual adapter launch, then run its installed hook without a provider login.
+function launch(provider, commandHook, role, cwd = main) {
+  let call;
+  const spawnImpl = (file, args, opts) => {
+    call = { args, env: opts.env };
+    const child = new EventEmitter();
+    for (const key of ['stdin', 'stdout', 'stderr']) child[key] = new PassThrough();
+    child.kill = () => child.emit('exit', null, 'SIGTERM');
+    return child;
+  };
+  const options = { provider, spawnImpl, command: process.execPath, args: [], mcp: false, promptsDir: root, resolved: { file: process.execPath, args: [] } };
+  const adapter = commandHook === 'drain' ? createClaudeAdapter(options) : createAcpAdapter(options);
+  const env = agentEnv('fixture', { role }, base);
+  const handle = adapter.start({ id: 'fixture', cwd, env, meta: { role }, emit() {}, onExit() {} });
+  handle.kill?.();
+  return call;
+}
+
+function run({ args, env }, hook, cwd, command) {
+  const opts = { env, cwd, encoding: 'utf8', timeout: 10000 };
+  if (hook === 'shell') {
+    const r = spawnSync(env.SHELL, ['-c', command], opts);
+    assert.ok([0, 2].includes(r.status), r.stderr);
+    return r.status === 2 ? r.stderr : null;
+  }
+  let group;
+  let payload = { tool_name: 'Bash', cwd, tool_input: { command } };
+  if (hook === 'drain') group = JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse[0];
+  else if (hook === 'config') group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse[0];
+  else if (hook === 'add-dir') {
+    opts.cwd = join(args[args.indexOf('--add-dir') + 1], '.agents');
+    group = JSON.parse(readFileSync(join(opts.cwd, 'hooks.json')))['vibesquad-gate'].PreToolUse.find(g => g.matcher === 'run_command');
+    payload = { toolCall: { name: group.matcher, args: { CommandLine: command, Cwd: cwd } } };
+  } else assert.fail('missing fixture for commandHook ' + hook);
+  const r = spawnSync('/bin/sh', ['-c', group.hooks[0].command], { ...opts, input: JSON.stringify(payload) });
+  if (hook === 'drain' && r.status === 2) return r.stderr;
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout || '{}');
+  return out.reason ?? out.hookSpecificOutput?.permissionDecisionReason ?? null;
+}
+
+registerCustomProvider({ id: 'acme', family: 'acme', command: 'acme', models: [{ id: 'acme-one' }] });
+assert.ok(customProviders().has('acme'));
+for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PROVIDERS), ...customProviders()]) {
+  test(`B1 ${id} via ${commandHook} without a drain`, { skip: !posix }, () => {
+    for (const role of ['lead', 'brainstorm', 'worker']) {
+      const call = launch(id, commandHook, role);
+      if (editPermissionConfig && role !== 'worker') {
+        const rules = JSON.parse(call.env[editPermissionConfig]).permission.edit;
+        assert.equal(rules[join(main, 'src', '*')], 'deny');
+        assert.equal(rules[join(main, 'docs', '*')], undefined);
+      }
+      const check = (file, cwd = main) => run(call, commandHook, cwd, 'echo data >' + file);
+      if (role === 'worker') assert.equal(check('src/worker'), null);
+      else {
+        assert.match(check('src/blocked'), /source-guard R17/);
+        assert.equal(existsSync(join(main, 'src/blocked')), false);
+        assert.equal(check('docs/plan'), null);
+        assert.equal(check('runner/change', linked), null);
+      }
+    }
+  });
+}
+
+test('B1 PATH handles expanded argv, fails closed and drops the shim across roles', { skip: !posix }, () => {
+  const env = agentEnv('fixture', { labels: { role: 'brainstorm' } }, base);
+  const touch = (file, e = env) => spawnSync('touch', [file], { cwd: main, env: e, encoding: 'utf8' });
+  assert.match(touch('server/new').stderr, /source-guard R17/);
+  assert.equal(existsSync(join(main, 'server/new')), false);
+  assert.equal(touch('docs/plan').status, 0);
+  assert.equal(touch(join(linked, 'src/new')).status, 0);
+  assert.equal(touch('docs/no', { ...env, VS_SOURCE_NODE: join(root, 'missing') }).status, 77);
+  assert.equal(touch('server/new', agentEnv('next', { role: 'worker' }, env)).status, 0);
+});
+
+test('B1 file-backed git apply preserves docs-only changes and checks both sides of a rename', () => {
+  writeFileSync(join(main, 'review.patch'), 'diff --git a/docs/a b/docs/a\n--- a/docs/a\n+++ b/docs/a\n');
+  const apply = () => sourceCommandRefusal('git apply review.patch', { cwd: main });
+  assert.equal(apply(), null);
+  writeFileSync(join(main, 'review.patch'), 'diff --git a/docs/a b/src/a\nrename from docs/a\nrename to src/a\n');
+  assert.match(apply(), /R17/);
+});
+
+test('B1 direct edits, patches, shell composition, destination checkout and merge boundary', () => {
+  for (const cmd of [`node -e 'fs.writeFileSync("src/x", data)'`,
+    "python3 - <<'PY'\nPath('server/y').write_text('hello')\nPY", 'git reset --hard', 'git checkout -- .', `(cd "${linked}" && true); echo x >src/y`, 'cd src && echo x >>new', 'tee server/a', 'sed -i s/a/b/ runner/x', 'git restore src/a',
+    'git merge --ff-only topic && touch src/x', 'git merge topic >src/log', 'cp docs/a src/a',
+    'apply_patch <<\'PATCH\'\n*** Update File: src/x\nPATCH', "sh -c 'echo x > src/a'",
+    ...(posix ? ['touch docs/alias/new'] : [])]) assert.match(sourceCommandRefusal(cmd, { cwd: main }), /R17/, cmd);
+  for (const cmd of ['git merge --ff-only topic', 'git diff -- src/file', 'cat src/x >docs/log',
+    'cp src/a briefs/a', 'echo "write > src/a" > docs/plan', `cd "${linked}" && touch src/a`]) {
+    assert.equal(sourceCommandRefusal(cmd, { cwd: main }), null, cmd);
+  }
+  assert.match(sourceCommandRefusal(`echo x > "${main}/server/x"`, { cwd: linked }), /R17/);
+  for (const tool of [{ tool_name: 'Edit', tool_input: { file_path: 'src/x' } },
+    { name: 'write_to_file', args: { TargetFile: 'server/x' } },
+    { kind: 'edit', locations: [{ path: 'runner/x' }] },
+    { tool_name: 'apply_patch', tool_input: { input: '*** Move to: src/x' } }]) {
+    assert.match(sourceToolRefusal(tool, main), /R17/);
+    assert.equal(sourceToolRefusal(tool, linked), null);
+  }
+});
+
+for (const name of ['write_file', 'edit_file']) test('H1 agy ' + name, () => {
+  const toolCall = { name, args: { Path: 'src/new.js' } };
+  const env = { VS_ROLE: 'brainstorm' };
+  assert.match(sourceToolRefusal(toolCall, main), /R17/);
+  assert.equal(agyHookDecision({ cwd: main, toolCall }, { env })?.decision, 'deny');
+  assert.equal(agyHookDecision({ cwd: linked, toolCall }, { env }), null);
+  assert.equal(agyHookDecision({ cwd: main, toolCall }, { env: { VS_ROLE: 'worker' } }), null);
+});
+
+test('M2 dangling symlinks', { skip: !posix }, () => {
+  symlinkSync('../src/new.js', join(main, 'docs/dangling'));
+  symlinkSync('dangling', join(main, 'docs/chain'));
+  for (const name of ['dangling', 'chain']) assert.match(sourceCommandRefusal('echo > docs/' + name, { cwd: main }), /R17/);
+});
+
+test('L1 Git Bash cwd', { skip: posix }, () => {
+  const cwd = main.replaceAll('\\', '/').replace(/^([a-z]):/i, '/$1');
+  assert.match(sourceToolRefusal({ name: 'edit', args: { path: 'server/x' } }, cwd), /R17/);
+});
+
+for (const [id, { commandHook, editPermissionConfig: key }] of Object.entries(PROVIDERS)) {
+  if (!key) continue;
+  test('M3 ' + id + ' relative and physical edit rules', { skip: !posix }, () => {
+    const alias = join(root, id + '-alias');
+    const sub = join(root, id + '-sub');
+    symlinkSync(main, alias);
+    symlinkSync(join(main, 'docs'), sub);
+    const rules = cwd => JSON.parse(launch(id, commandHook, 'lead', cwd).env[key] || '{}').permission?.edit ?? {};
+    for (const cwd of [main, alias, sub]) {
+      const edit = rules(cwd);
+      for (const dir of ['runner', 'server', 'src']) {
+        assert.equal(edit[dir + '/*'], 'deny');
+        assert.equal(edit[join(main, dir, '*')], 'deny');
+        if (cwd === alias) assert.equal(edit[join(alias, dir, '*')], 'deny');
+      }
+    }
+    assert.equal(rules(linked)['src/*'], undefined);
+  });
+}
+
+for (const command of [
+  'env -u VS_ROLE touch src/x', 'env -i command -p touch src/x', 'env -C src touch x',
+  'sudo -u guest touch src/x', 'exec -a label touch src/x',
+]) test('H2 ' + command, () => assert.match(sourceCommandRefusal(command, { cwd: main }), /R17/));
+
+test('H2 shim without VS_ROLE', { skip: !posix }, () => {
+  const env = agentEnv('fixture', { role: 'lead' }, base);
+  const result = spawnSync('env', ['-u', 'VS_ROLE', 'touch', 'src/env'], { cwd: main, env, encoding: 'utf8' });
+  assert.match(result.stderr, /R17/);
+  assert.equal(existsSync(join(main, 'src/env')), false);
+});
+
+test('H2 drain without VS_ROLE', { skip: !posix }, () => {
+  const [id] = Object.entries(PROVIDERS).find(([, p]) => p.commandHook === 'drain');
+  const call = launch(id, 'drain', 'lead');
+  delete call.env.VS_ROLE;
+  assert.match(run(call, 'drain', main, 'touch src/x'), /R17/);
+});
+
+for (const command of [
+  "eval 'echo hi > src/x'", "sh -c -- 'touch runner/x'", "bash -ec -o pipefail -- 'touch server/x'",
+  "zsh -c -- 'touch src/x'", 'echo hi >& src/x', 'echo hi &>src/x',
+]) test('H3 ' + command, () => assert.match(sourceCommandRefusal(command, { cwd: main }), /R17/));
+
+test('H3 preserve descriptor duplication, literal text and scoped cwd', () => {
+  for (const command of ['echo hi >&2', 'cat src/x 2>&1', 'echo ">& src/x"', 'env -C src true && touch docs/x']) {
+    assert.equal(sourceCommandRefusal(command, { cwd: main }), null);
+  }
+});
+
+for (const command of [
+  'cp -tsrc docs/a', 'mv -tsrc docs/a', 'mv --target-directory=src docs/a', 'cp --target-directory=src docs/a',
+  'install -d src/a docs/b', 'install -Dtsrc docs/a', 'install -D docs/a server/a',
+]) test('M1 ' + command, () => {
+  const [cmd, ...args] = command.split(' ');
+  assert.match(sourceArgvRefusal(cmd, args, { cwd: main }), /R17/);
+  assert.equal(sourceArgvRefusal(cmd, args, { cwd: linked }), null);
+});
+
+for (const command of [
+  "git -c alias.w='!echo x > src/x' w", "git -c alias.w='checkout -f' w",
+  'git checkout -f', 'git checkout -f HEAD', 'git checkout-index -a', 'git checkout-index -af',
+  'git checkout --pathspec-from-file=docs/paths', 'git restore --pathspec-from-file docs/list',
+  'git rm -f --ignore-unmatch -- --cached src/x', 'git clean -fd -e -n', 'git clean -fd -en',
+  'git rm --pathspec-from-file --cached', 'git apply --exclude --cached docs/missing.patch',
+  'git checkout-index --all', 'git checkout-index --stdin',
+  'git stash pop', 'git stash apply', 'git cherry-pick topic', 'git revert HEAD', 'git rebase main', 'git am docs/patch',
+  'git apply -- --cached src/patch', 'git restore -- :/server/x', 'git restore -- ":(top)src/x"',
+  'git restore -- src/x', 'git restore -- .', 'git restore -- "*"',
+]) test('H4 ' + command, () => {
+  assert.match(sourceCommandRefusal(command, { cwd: main }), /R17/);
+  assert.equal(sourceCommandRefusal(command, { cwd: linked }), null);
+});
+
+test('H4 main merge, docs and read-only Git operations', () => {
+  for (const command of ['git merge --ff-only topic', 'git clean -fdn', 'git rm --cached src/x',
+    'git clean -fd docs', 'git restore -- "docs/*"', 'git checkout -- docs/a', 'git restore docs/a', 'git stash list', 'git stash show']) {
+    assert.equal(sourceCommandRefusal(command, { cwd: main }), null, command);
+  }
+});
+
+test('H4 Git work tree set by a command wrapper', () => {
+  assert.match(sourceCommandRefusal(`env GIT_WORK_TREE="${main}" git checkout -f`, { cwd: linked }), /R17/);
+  assert.equal(sourceCommandRefusal(`env GIT_WORK_TREE="${linked}" git checkout -f`, { cwd: main }), null);
+});
+
+test('H4 git shim checks inline aliases', { skip: !posix }, () => {
+  const env = agentEnv('fixture', { role: 'lead' }, base);
+  const result = spawnSync('git', ['-c', 'alias.w=checkout -f', 'w'], { cwd: main, env, encoding: 'utf8' });
+  assert.match(result.stderr, /R17/);
+});
+
+for (const [cmd, ...args] of [['git', 'status', '--short'], ['git', 'diff', '--stat'], ['git', 'log', '-1'], ['sed', 's/a/b/']]) {
+  test('L2 no Node for ' + [cmd, ...args].join(' '), { skip: !posix }, () => {
+    const env = agentEnv('fixture', { role: 'lead' }, { ...base });
+    env.VS_SOURCE_NODE = join(root, 'missing');
+    const run = argv => spawnSync(cmd, argv, { env, encoding: 'utf8', input: 'a\n' });
+    assert.equal(run(args).status, 0);
+    assert.equal(run(cmd === 'git' ? ['restore', '--help'] : ['-i', 's/a/b/']).status, 77);
+  });
+}

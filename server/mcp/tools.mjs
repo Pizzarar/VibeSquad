@@ -1,4 +1,4 @@
-import { defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../provider-failover.mjs";
 // VS agent tools, shared by the VS MCP server (server/mcp/server.mjs) and the vs CLI (spawn/send/status/wait).
 // Every tool takes plain args and a context, and returns a plain object. Every agent is a runner agent (rn- id); the
 // runner is the only backend (server/backend/index.mjs).
@@ -1215,7 +1215,7 @@ async function restartBuddy(ctx, args = {}) {
     if (out?.ok === false || out?.error) throw new Error(`buddy restart failed: ${out.error ?? out.reason ?? "unknown"}`);
     return out;
   };
-  const profileName = buddyProfileArg(args, laneId);
+  const profileName = buddyProfileArg(args, { lane: laneId, profilesPath: ctx.profilesPath });
   const extra = { ...(callerId ? { callerId } : {}), ...(profileName ? { profileName } : {}) };
   if (!buddy) {
     // idea-95: no Buddy yet. The route's start path dedupes concurrent starts per lane and reuses (or reopens) any Buddy that appeared
@@ -1230,15 +1230,16 @@ async function restartBuddy(ctx, args = {}) {
   return { id: out.newAgentId ?? out.id ?? "", oldBuddyId: buddy.id, lane: laneId, team: teamId, title: out.title ?? "", ...(out.skipped ? { skipped: true, reason: out.reason } : {}), trigger };
 }
 
-/** idea-95: `--profile <Brainstorm profile>` wins; `--provider claude|gemini` picks the stock Brainstorm profile. The route only accepts brainstorm-role profiles. */
-function buddyProfileArg(args, lane) {
+/** A named brainstorm profile takes precedence over a provider override. */
+function buddyProfileArg(args, opts) {
   const profile = clean(args.profile).slice(0, 120);
   if (profile) return profile;
   const provider = clean(args.provider).toLowerCase();
   if (!provider) return "";
-  if (provider.startsWith("claude")) return defaultClaudeCoordinatorProfile("brainstorm", lane);
-  if (provider.startsWith("gemini") || provider.startsWith("antigravity")) return "Brainstorm - Gemini";
-  throw new Error(`cannot restart a Buddy: unknown provider "${provider}" (use claude or gemini, or --profile "<Brainstorm profile>")`);
+  const match = coordinatorProfileForProvider("brainstorm", provider, opts);
+  if (match) return match.custom ? match.id : match.name;
+  const ids = activeCoordinatorProviderIds(opts).join(", ") || "none";
+  throw new Error(`cannot restart a Buddy: unavailable provider "${provider}" (active providers: ${ids})`);
 }
 
 /** The watch-set registry (server/watch-sets.mjs, W1). Injected via ctx.watchSets for tests; lazy-imported at runtime. */
@@ -1403,7 +1404,7 @@ export const VS_TOOLS = {
     run: handoffLead,
   },
   restart_buddy: {
-    description: "Restart a lane's Buddy (archives the old Buddy, keeps its children, spawns a fresh one from the brief), or start the lane's first Buddy when it has none (a new pinned lane). A lead restarts its own lane's Buddy; the Squad's Overlord (hub lead) any lane in its Squad; the Squad's hub Buddy (RiffBot) may only start the first Buddy of a lane in its Squad that has none (never restart one). Optional reason; optional profile (the role name \"brainstorm\"; the tier ladder picks the model) or provider (claude|gemini) to override. Returns {id, oldBuddyId, lane, team, title, started?}.",
+    description: "Restart a lane's Buddy (archives the old Buddy, keeps its children, spawns a fresh one from the brief), or start the lane's first Buddy when it has none (a new pinned lane). A lead restarts its own lane's Buddy; the Squad's Overlord (hub lead) any lane in its Squad; the Squad's hub Buddy (RiffBot) may only start the first Buddy of a lane in its Squad that has none (never restart one). Optional reason; optional profile (the role name \"brainstorm\"; the tier ladder picks the model) or an active registry provider id to override. Returns {id, oldBuddyId, lane, team, title, started?}.",
     inputSchema: obj({ lane: S, reason: S, profile: S, provider: S }),
     run: restartBuddy,
   },
