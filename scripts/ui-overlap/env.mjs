@@ -255,7 +255,7 @@ function viteConfigPaths(repoRoot) {
 // ── dist build coordination ──────────────────────────────────────────────────
 const PROCESS_START = Date.now();
 const LOCK_POLL_MS = 250;
-const LOCK_WAIT_MS = 5 * 60 * 1000;   // cap on waiting for a build to finish
+export const LOCK_WAIT_MS = 5 * 60 * 1000;   // cap on waiting for a build to finish
 const LOCK_STALE_MS = 10 * 60 * 1000; // a lock older than this (or a dead holder) is reclaimed
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -346,7 +346,7 @@ export function distNeedsBuild({ repoRoot = REPO_ROOT, override = process.env.UI
   return sourceMtime(repoRoot) > (stamp.srcMtime ?? 0);
 }
 
-const VITE_BUILD_MS = 150 * 1000; // under the click tests' 180s timeout, so the build and its lock die before the test gives up; // a hung build would hold .dist-build.lock and its own caller forever
+export const VITE_BUILD_MS = 150 * 1000; // under the click tests' 180s timeout, so the build and its lock die before the test gives up; // a hung build would hold .dist-build.lock and its own caller forever
 async function runViteBuild(repoRoot) {
   const viteBin = path.join(repoRoot, "node_modules", "vite", "bin", "vite.js");
   await new Promise((res, rej) => {
@@ -405,7 +405,6 @@ export async function serveDist() {
   return { server, baseUrl: `http://127.0.0.1:${server.address().port}`, close: () => closeServer(server) };
 }
 
-export const DEFAULT_LOCK_WAIT_MS = 60_000;
 export const DEFAULT_LAUNCH_TIMEOUT_MS = 45_000;
 export const DEFAULT_STEP_TIMEOUT_MS = 30_000;
 export const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
@@ -525,7 +524,7 @@ export async function withBrowserSession({
   args = ["--no-sandbox"],
   ensure = ensureDist,
   serve = serveDist,
-  lockWaitMs = DEFAULT_LOCK_WAIT_MS,
+  lockWaitMs = LOCK_WAIT_MS,
   ensureTimeoutMs,
   launchTimeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
   stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,

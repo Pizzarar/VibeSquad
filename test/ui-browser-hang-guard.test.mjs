@@ -11,7 +11,9 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  LOCK_WAIT_MS,
   REPO_ROOT,
+  VITE_BUILD_MS,
   browserSkipReason,
   closeBrowser,
   closeServer,
@@ -187,6 +189,47 @@ test("openPage bounds kNoTimeout Playwright setup calls (newContext / addInitScr
     /u11-boot: context\.newPage timed out after 60ms/,
   );
   assert.equal(closed, true, "browser closed after setup step timeout");
+});
+
+test("withBrowserSession defaults lockWaitMs to LOCK_WAIT_MS (>= VITE_BUILD_MS) and bounds ensureDist with an outer step deadline", async () => {
+  assert.ok(LOCK_WAIT_MS >= VITE_BUILD_MS, `LOCK_WAIT_MS (${LOCK_WAIT_MS}) must be >= VITE_BUILD_MS (${VITE_BUILD_MS})`);
+  assert.ok(LOCK_WAIT_MS + VITE_BUILD_MS + 5_000 < 900_000, "default ensureDist outer deadline stays under the 900s suite file watchdog");
+
+  let observedLockWaitMs = null;
+  const fakeChromium = {
+    async launch() {
+      return { close: async () => {}, newContext: async () => ({}) };
+    },
+  };
+
+  await withBrowserSession(
+    {
+      chromium: fakeChromium,
+      exe: process.execPath,
+      ensure: async ({ lockWaitMs }) => {
+        observedLockWaitMs = lockWaitMs;
+      },
+      serve: false,
+    },
+    async () => {},
+  );
+  assert.equal(observedLockWaitMs, LOCK_WAIT_MS, "withBrowserSession passes LOCK_WAIT_MS to ensure by default");
+  assert.ok(observedLockWaitMs >= VITE_BUILD_MS, "default lockWaitMs waits at least a full VITE_BUILD_MS build");
+
+  await assert.rejects(
+    () =>
+      withBrowserSession(
+        {
+          chromium: fakeChromium,
+          exe: process.execPath,
+          ensure: () => new Promise(() => {}),
+          ensureTimeoutMs: 50,
+          serve: false,
+        },
+        async () => {},
+      ),
+    /ensureDist timed out after 50ms/,
+  );
 });
 
 test("closeBrowser falls back to killing browser.process() when graceful browser.close() hangs", async () => {
