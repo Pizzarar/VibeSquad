@@ -9,7 +9,7 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOf, localRouteOpencodeConfig, isModelVariant, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
+import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -172,18 +172,7 @@ export function modelUnavailableMessage(provider, model, ids) {
 export const PROVIDER_ALIASES = { agy: 'antigravity-cli', antigravity: 'antigravity-cli' };
 export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
 
-// Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
-// ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
-// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
-// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
-// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
-export function pickModel(want, available = [], effort = '') {
-  const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-  if (ids.includes(want)) return want;
-  const variants = ids.filter((i) => isModelVariant(want, i));
-  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
-  return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
-}
+export { resolveModelRequest as pickModel };
 
 const effortOption = (options) => options.find((o) => o.id === 'reasoning_effort' || o.category === 'thought_level');
 const optionValues = (option) => (option?.options ?? []).flatMap((o) => o.options ?? [o]).map((o) => o.value);
@@ -518,7 +507,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         availableModelIds = (s.models?.availableModels ?? []).map((m) => m.modelId ?? m.id).filter(Boolean);
         if (model) {
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
-          let id = advertised.length ? pickModel(model, advertised, meta.thinkingOptionId) : null;
+          let id = advertised.length ? resolveModelRequest(model, advertised, meta.thinkingOptionId) : null;
           if (id && meta.thinkingOptionId && !viaConfig && id.startsWith(`${model}[`) && id !== `${model}[${meta.thinkingOptionId}]`) {
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
@@ -537,7 +526,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
               // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
-              const pick = (current && ids.includes(current) ? current : null) ?? CODEX_FALLBACK_MODELS.map((c) => pickModel(c, advertised)).find(Boolean) ?? ids[0];
+              const pick = (current && ids.includes(current) ? current : null) ?? CODEX_FALLBACK_MODELS.map((c) => resolveModelRequest(c, advertised)).find(Boolean) ?? ids[0];
               if (pick) { id = pick; emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${pick}` }); }
             }
           }

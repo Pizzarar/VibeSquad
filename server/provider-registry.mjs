@@ -601,23 +601,29 @@ export function registryRow(model) {
   return rowsById.get(id) ?? rowsById.get(id.replace(/\[[a-z]+\]$/, "")) ?? rowsById.get(id.replace(/-(?:low|medium|high|xhigh)$/, ""));
 }
 
-/** An ACP catalog id that extends a request with a variant suffix. */
-export function isModelVariant(request, id) {
-  return id.startsWith(`${request}-`) || id.startsWith(`${request}/`) || id.startsWith(`${request}[`);
+// Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
+// ("gemini-4-neon-medium"). Exact id wins, else the first advertised id that extends it with a variant suffix.
+// `effort` (astra-a0): codex-acp lists one id per effort level ("gpt-6.3-astra[max]") and session/set_model honours the bracket
+// (unstable_setSessionModel parses it, rejects an unsupported level), so a requested level is picked as `${want}[${effort}]` when listed;
+// otherwise (no effort, or not listed) the old medium-first pick. Unbracketed families (gemini -medium, opencode) ignore it.
+export function resolveModelRequest(want, available = [], effort = '') {
+  const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
+  if (ids.includes(want)) return want;
+  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
+  return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }
 
-/** Resolve a request against its runner's registry. The live catalog decides ambiguous prefixes. */
-export function registryRowForRequest(provider, model) {
-  const request = String(model ?? "").trim().toLowerCase();
-  if (!request) return undefined;
+/** Resolve before launch using the runner's registered catalog and keep the selected row with the id. */
+export function resolveRegisteredModel(provider, model, effort) {
+  const request = String(model ?? "").trim();
   const route = normalizeProviderFamily(provider);
   const runner = ROUTE_POOLS[route]?.runner ?? route;
-  const exact = registryRow(request);
-  if (exact?.provider === runner) return exact;
-
-  const variants = registry.filter(row => row.provider === runner
-    && [row.id, routeId(row)].some(id => isModelVariant(request, id.toLowerCase())));
-  return variants.length === 1 ? variants[0] : undefined;
+  const catalog = registry.filter(row => row.provider === runner);
+  const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
+  const resolved = id || request;
+  const row = registryRow(resolved);
+  return { model: resolved, row: row?.provider === runner ? row : undefined };
 }
 
 export function supportsRequestModality(row, modality) {

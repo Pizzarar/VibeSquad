@@ -296,50 +296,61 @@ test("an unread spill puts spill-last models last and excludes invalid measured 
   }
 });
 
-test("a profileless worker requesting a model pool prefix uses that pool's quota and lease", async () => {
+test("every caller model form uses the canonical model for final admission and modality", async t => {
   const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([, pool]) => pool.modelPrefix);
-  const slots = createDispatchSlots();
-  const usage = sample(pool, 100);
-  let create;
-  const stop = createPlugin({ startWatcher: false, usageProviders: [sample(runner, 10), usage], dispatchSlots: slots, cappedProviders: {} })({
-    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
-    on() { return () => {}; },
-  });
-  const request = () => ({
-    config: { cwd: dir, provider: runner, model: modelPrefix.replace(/\/$/, ""), title: "Profileless worker" },
-    labels: { role: "worker" },
-  });
-  try {
-    await assert.rejects(create({ request: request() }), { code: "NO_ELIGIBLE_POOL", spawnRefused: true });
-    usage.usedPct = 10;
-    let token, settle;
-    await create({ request: request(), onDispatch: (callback, id) => { settle = callback; token = id; } });
-    assert.ok(token);
-    await settle("profileless-worker");
-    assert.equal(slots.state(pool, "worker", true).count, 1);
-    await slots.finish("profileless-worker");
-    assert.equal(slots.state(pool, "worker", true).count, 0);
-  } finally { stop(); }
-});
+  const rows = modelRows().filter(row => row.pool === pool);
+  const canonical = rows.find(row => row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
+  const bare = modelPrefix.replace(/\/$/, "");
+  const abbreviated = canonical.id.slice(0, canonical.id.lastIndexOf("-"));
+  const forms = [
+    ["pool prefix", bare, rows[0].id],
+    ["abbreviated prefix", abbreviated, canonical.id],
+    ["canonical ID", canonical.id, canonical.id],
+  ];
 
-test("profile-override refuses images for exact, abbreviated and unknown text model requests", async () => {
-  const row = modelRows().find(row => row.status === "active" && ROUTE_POOLS[row.pool]?.modelPrefix && row.modalities?.length === 1 && row.modalities.includes("text"));
-  const modelPrefix = row.id.slice(0, row.id.lastIndexOf("-"));
-  const unknownModel = `${ROUTE_POOLS[row.pool].modelPrefix}unknown-model`;
-  let create;
-  const stop = createPlugin({ startWatcher: false, usageProviders: poolIds().map(id => sample(id, 10)), cappedProviders: {} })({
-    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
-    on() { return () => {}; },
-  });
-  try {
-    for (const model of [row.id, modelPrefix, unknownModel]) {
-      const request = {
-        config: { cwd: dir, provider: row.provider, model, modality: "image" },
-        labels: { role: "worker", profile: "Implement", "profile-override": "1" },
-      };
-      await assert.rejects(create({ request }), {
-        code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [row.pool]: "modality" },
-      }, model);
+  for (const profile of ["profileless", "profile-override"]) {
+    const labels = profile === "profileless" ? { role: "worker" }
+      : { role: "worker", profile: "Implement", "profile-override": "1" };
+    for (const [form, model, expectedModel] of forms) {
+      await t.test(`${profile} / ${form}`, async () => {
+        const slots = createDispatchSlots();
+        const usage = sample(pool, 100);
+        let create;
+        const stop = createPlugin({ startWatcher: false, usageProviders: [sample(runner, 10), usage], dispatchSlots: slots, cappedProviders: {} })({
+          before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+          on() { return () => {}; },
+        });
+        const request = (modality, id = model) => ({
+          config: { cwd: dir, provider: runner, model: id, title: "Caller model", modality },
+          labels,
+        });
+        try {
+          await assert.rejects(create({ request: request("text") }), error => {
+            assert.equal(error.code, "NO_ELIGIBLE_POOL");
+            assert.equal(error.spawnRefused, true);
+            assert.deepEqual(Object.keys(error.exclusions), [pool]);
+            return true;
+          });
+
+          usage.usedPct = 10;
+          for (const id of [model, `${modelPrefix}unknown-model`]) {
+            await assert.rejects(create({ request: request("image", id) }), {
+              code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [pool]: "modality" },
+            });
+          }
+
+          let settle;
+          const textRequest = request("text");
+          const output = await create({ request: textRequest, onDispatch: callback => { settle = callback; } });
+          assert.equal((output ?? textRequest).config.model, expectedModel);
+          assert.ok(settle);
+          await settle("caller-model");
+          const key = profile === "profileless" ? "worker" : role;
+          assert.equal(slots.state(pool, key, true).count, 1);
+          await slots.finish("caller-model");
+          assert.equal(slots.state(pool, key, true).count, 0);
+        } finally { stop(); }
+      });
     }
-  } finally { stop(); }
+  }
 });

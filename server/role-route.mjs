@@ -10,7 +10,7 @@ import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinator
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, poolOfRun, automaticRung, registryRow, registryRowForRequest, supportsRequestModality } from "./provider-registry.mjs";
+import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, poolOfRun, automaticRung, registryRow, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -416,7 +416,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
   }
 
   if (!disabledOverride && (exProvider || exModel) && modality
-    && !supportsRequestModality(registryRowForRequest(provider, model), modality)) {
+    && !supportsRequestModality(resolveRegisteredModel(provider, model, effort).row, modality)) {
     reasons.push("modality");
   }
 

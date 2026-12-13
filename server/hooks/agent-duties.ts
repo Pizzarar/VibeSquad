@@ -110,7 +110,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, registryRowForRequest, supportsRequestModality } from "../provider-registry.mjs";
+import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, resolveRegisteredModel, supportsRequestModality } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -3785,17 +3785,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // Check and reserve against the finalized config, including caller overrides.
         const final = splitProviderModel(next.provider ?? provider, next.model);
-        const row = registryRowForRequest(final.provider, final.model);
-        const pool = spawnFamily(final.provider, row?.routeId ?? row?.id ?? final.model);
+        const resolved = resolveRegisteredModel(final.provider, final.model, next.thinkingOptionId);
+        const pool = spawnFamily(final.provider, resolved.model);
         const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
         const modality = config.modality ?? reqLabels.modality;
-        if (!supportsRequestModality(row, modality)) {
+        if (!supportsRequestModality(resolved.row, modality)) {
           throw spillRefusal(key, { [pool]: "modality" });
         }
         if (pool && (role === "worker" || (matchedProfile && (wasExplicit || legacySpill)))) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
+        }
+        // Keep the checked id for model-scoped constraints. Runner-native effort aliases
+        // can still select their advertised variant when quota and modality are unchanged.
+        if (resolved.model !== final.model && (ROUTE_POOLS[pool]?.modelPrefix || resolved.row?.modalities)) {
+          next.model = resolved.model;
+          changed = true;
         }
 
         return changed
