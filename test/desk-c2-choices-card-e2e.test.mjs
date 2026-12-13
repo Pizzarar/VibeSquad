@@ -12,6 +12,7 @@ import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReaso
 import { buildAnswerPrompt, choiceLabel, validateAnswerBatch } from "../server/decisions.mjs";
 
 let pw, exe, server, baseUrl, browser, unavailable;
+let tornDown = false;
 const SHOTS_DIR = shotsDir("desk-c2");
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 
@@ -189,23 +190,41 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 });
-  launching.then((b) => { browser ??= b; }, () => {});
+  launching.then((b) => { browser ??= b; if (tornDown) void closeBrowser(b, { force: true }); }, () => {});
   browser = await withStepTimeout("chromium.launch", () => launching, 47_000);
 });
 
 after(async () => {
+  tornDown = true;
   cleanupShotsDir(SHOTS_DIR);
   // Bounded teardown: a pending Playwright await must never keep Chromium/server (and the suite slot) alive.
   await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]);
 });
 
-async function openDesk({ theme, width, height, dpr = 1 }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-  const page = await context.newPage();
+const STEP_MS = 30_000;
+// Bounded browser steps: abort-aware (t.signal) so a hung Playwright await never outlives its test.
+const bstep = (label, work, t, ms = STEP_MS) => withStepTimeout(label, work, ms, { signal: t?.signal });
+const closeContext = (context) => withStepTimeout("context.close", () => context.close(), 5000).catch(() => {});
+async function newDeskContext(t, opts) {
+  const context = await bstep("openDesk: browser.newContext", () => browser.newContext(opts), t);
+  context.setDefaultTimeout?.(STEP_MS);
+  context.setDefaultNavigationTimeout?.(STEP_MS);
+  return context;
+}
+async function newDeskPage(t, context) {
+  const page = await bstep("openDesk: context.newPage", () => context.newPage(), t);
+  page.setDefaultTimeout?.(STEP_MS);
+  page.setDefaultNavigationTimeout?.(STEP_MS);
+  return page;
+}
+
+async function openDesk({ theme, width, height, dpr = 1 }, t) {
+  const context = await newDeskContext(t, { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
+  await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
+  const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
-  await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }), t);
   await page.waitForSelector('[data-testid="boring-decision-card-ny-00000000000000000001"]', { timeout: 20000 });
   await page.waitForTimeout(400);
   return { context, page, errs };
@@ -217,10 +236,10 @@ for (const cfg of [
   { name: "dark-3200", theme: "dark", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
   { name: "light-3200", theme: "light", width: 3200, height: 1800, dpr: 1.2, fullDrive: false },
 ]) {
-  test(`C2 e2e (${cfg.name}): option definitions wrap, Show source plain text, mixed ask sends one prompt`, async (t) => {
+  test(`C2 e2e (${cfg.name}): option definitions wrap, Show source plain text, mixed ask sends one prompt`, { timeout: 240_000 }, async (t) => {
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
-    const { context, page, errs } = await openDesk(cfg);
+    const { context, page, errs } = await openDesk(cfg, t);
     try {
       const pfId = "ny-00000000000000000001";
       const svId = "ny-00000000000000000002";
@@ -355,12 +374,12 @@ for (const cfg of [
 
       assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   });
 }
 
-test("L3 e2e: Use all leans skips bare-letter leans ('need a look'); Sent list shows full text and survives typing", async (t) => {
+test("L3 e2e: Use all leans skips bare-letter leans ('need a look'); Sent list shows full text and survives typing", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   const longOpt = "Alpha: " + "ship the whole universe including delisted names and report coverage per sector ".repeat(3).trim();
   const seed = () => {
@@ -374,7 +393,7 @@ test("L3 e2e: Use all leans skips bare-letter leans ('need a look'); Sent list s
   };
   for (const cfg of [{ theme: "dark", width: 1920, height: 1080, dpr: 1 }, { theme: "light", width: 3200, height: 1800, dpr: 1.2 }]) {
     seed();
-    const { context, page, errs } = await openDesk(cfg);
+    const { context, page, errs } = await openDesk(cfg, t);
     try {
       const id5 = "ny-00000000000000000005";
       await page.waitForSelector(`[data-testid="boring-decision-card-${id5}"]`);
@@ -418,15 +437,15 @@ test("L3 e2e: Use all leans skips bare-letter leans ('need a look'); Sent list s
       assert.ok(((await page.locator(`[data-testid="boring-decision-banner-item-${id5}"]`).textContent()) ?? "").includes("THE-END"), "details survive a keystroke");
       assert.deepEqual(errs, []);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   }
 });
 
-test("L3 fix e2e: a failed second batch never shows the previous batch's details", async (t) => {
+test("L3 fix e2e: a failed second batch never shows the previous batch's details", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
-  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 });
+  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 }, t);
   try {
     const sendNow = async () => {
       await page.locator('[data-testid="boring-decision-send-btn"]').click();
@@ -448,11 +467,11 @@ test("L3 fix e2e: a failed second batch never shows the previous batch's details
     assert.equal(await page.locator('[data-testid="boring-decision-banner-details"]').count(), 0);
     assert.deepEqual(errs.filter((e) => !/500/.test(e)), []);
   } finally {
-    await context.close();
+    await closeContext(context);
   }
 });
 
-test("S2 e2e (idea-1081, idea-1164, idea-1165): rail 8-char code fit, need-a-look button jumps/focuses/flashes/cycles, Sent rows wrap inline at 1600", async (t) => {
+test("S2 e2e (idea-1081, idea-1164, idea-1165): rail 8-char code fit, need-a-look button jumps/focuses/flashes/cycles, Sent rows wrap inline at 1600", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   const longOpt = "Alpha: " + "ship the full dataset with coverage metrics per sector ".repeat(3).trim();
   const seedS2 = () => {
@@ -484,7 +503,7 @@ test("S2 e2e (idea-1081, idea-1164, idea-1165): rail 8-char code fit, need-a-loo
   // 1. idea-1081 (1920 wide rail) + idea-1164 (need a look button cycles)
   seedS2();
   {
-    const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 });
+    const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 }, t);
     try {
       const id5 = "ny-00000000000000000005";
       const id6 = "ny-00000000000000000006";
@@ -552,14 +571,14 @@ test("S2 e2e (idea-1081, idea-1164, idea-1165): rail 8-char code fit, need-a-loo
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), `boring-decision-card-${id5}`, "third click wraps back to first card");
       assert.deepEqual(errs, []);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   }
 
   // 2. idea-1165: long Sent-list row wraps inline at 1600 so @desk is not alone on line 1, with zero horizontal overflow
   seedS2();
   {
-    const { context, page, errs } = await openDesk({ theme: "dark", width: 1600, height: 900, dpr: 1 });
+    const { context, page, errs } = await openDesk({ theme: "dark", width: 1600, height: 900, dpr: 1 }, t);
     try {
       const id5 = "ny-00000000000000000005";
       await page.waitForSelector(`[data-testid="boring-decision-card-${id5}"]`);
@@ -591,7 +610,7 @@ test("S2 e2e (idea-1081, idea-1164, idea-1165): rail 8-char code fit, need-a-loo
       assert.ok(wrap.docSw <= wrap.docCw + 1, `Page has no horizontal overflow at 1600: ${JSON.stringify(wrap)}`);
       assert.deepEqual(errs, []);
     } finally {
-      await context.close();
+      await closeContext(context);
     }
   }
 });
