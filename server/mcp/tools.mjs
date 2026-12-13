@@ -26,6 +26,7 @@ import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainChecko
 import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
+import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
 import { NEEDS_YOU_KINDS, needsYouWarnings, validateNeedsYouFields } from "../needs-you-fields.mjs";
 
 export const MAX_LAST_MESSAGE = 2000;
@@ -600,6 +601,14 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   } else if (!given.provider) {
     throw new Error("profile is required (or provider + model)");
   }
+  const isPainter = !asLead && lookupRole(profile?.roleKey || profile?.name || profileName)?.key === "art-painter";
+  const startsPainter = !asLead && !args._duetPartner && ART_PAINTERS.has(ART_DUET[profile?.name]);
+  if (isPainter || startsPainter) {
+    validatePainterBatch(args.sprites, prompt);
+  }
+  const initialPrompt = isPainter && args.sprites?.length
+    ? `${prompt}\n\nSprites in this batch:\n${args.sprites.map((sprite) => `- ${sprite}`).join("\n")}`
+    : prompt;
   const provider = given.provider || spawn.provider;
   const model = given.model || (given.provider && given.provider !== spawn.provider ? "" : spawn.model);
   const modeId = given.modeId || spawn.modeId;
@@ -723,7 +732,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       // G2: a non-Claude lead cannot cap its own tool output; first boot gets the rule line the successor prompt carries.
       initialPrompt: asLead && isNonClaudeProvider(provider) ? `${prompt}
 
-${NON_CLAUDE_LEAD_CAP_RULES}` : prompt,
+${NON_CLAUDE_LEAD_CAP_RULES}` : initialPrompt,
       labels,
       env,
     }),
@@ -796,6 +805,18 @@ ${NON_CLAUDE_LEAD_CAP_RULES}` : prompt,
     }
   }
   return result;
+}
+
+function validatePainterBatch(sprites, prompt) {
+  if (sprites !== undefined && (!Array.isArray(sprites) || sprites.some((sprite) => typeof sprite !== "string" || !sprite.trim()))) {
+    throw new Error("Art Painter sprites must be an array of non-empty target paths.");
+  }
+  // Legacy callers name their PNG targets in the brief. An explicit list identifies the batch when the brief also names references.
+  const paths = /["'`]([^"'`\r\n]+?\.png)["'`]|([^\s"'`<>()\[\]{};,]+?\.png)(?=$|[\s"'`<>()\[\]{}:;,.!?])/gi;
+  const count = sprites?.length || new Set(Array.from(prompt.matchAll(paths), (match) => match[1] ?? match[2])).size;
+  if (count > MAX_ART_SPRITES) {
+    throw new Error(`Art Painter accepts at most ${MAX_ART_SPRITES} sprites per spawn. Split the work into batches of ≤${MAX_ART_SPRITES} sprites.`);
+  }
 }
 
 // Art duet: spawning one half of Painter + Director starts the other (same job) unless that job already has a live partner.
@@ -1380,6 +1401,8 @@ const obj = (properties, required = []) => ({ type: "object", properties, requir
 const S = { type: "string" };
 const KIND_PARAM = { type: "string", description: "Work kind; sets labels.kind (an explicit labels.kind wins). docs | audit | spike | pre-check are interruptible: they may still run on a pool past its soft quota line." };
 const STAKES_PARAM = { type: "string", enum: STAKES_VALUES, description: "Routes the spawn's model + effort by stakes; sets labels.stakes (an explicit labels.stakes wins)." };
+const SPRITE_PATHS = { type: "array", items: { type: "string" } };
+const PAINTER_SPRITES = { ...SPRITE_PATHS, description: "Art Painter batch targets (at most 3). Include this list when the brief names other PNGs as references." };
 const STAKES_REASON_PARAM = { type: "string", description: "Required when stakes is tierA-security or tierA-invariant: short reason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant; sets labels.stakesReason." };
 const REWORK_PARAM = { type: "boolean", description: "True for fixer/rework respawns; defaults stakes to normal unless an explicit tierA stakesReason is supplied." };
 
@@ -1387,8 +1410,16 @@ const REWORK_PARAM = { type: "boolean", description: "True for fixer/rework resp
 export const VS_TOOLS = {
   spawn_worker: {
     description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Returns {id, title}.",
-    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, labels: { type: "object" }, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
+    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: { type: "object" }, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
+  },
+  art_gallery: {
+    description: "Render 1–3 sprite PNGs into one crisp 2x gallery (max 1024px wide). Overwrites gallery-<unit>.png each round. Paths are relative to the MCP working directory.",
+    inputSchema: obj({ unit: S, sprites: SPRITE_PATHS, out: S, outDir: S }, ["unit", "sprites"]),
+    run: async (ctx, args) => {
+      await verifyCaller(ctx);
+      return renderArtGallery({ unit: args.unit, sprites: args.sprites, out: args.out, outDir: args.outDir, cwd: ctx.cwd });
+    },
   },
   send: { description: "Send a follow-up message to an agent.", inputSchema: obj({ id: S, text: S }, ["id", "text"]), run: sendTool },
   wait: {
@@ -1440,7 +1471,7 @@ const aliasResult = (name, r) => {
 // Paseo-shaped inputs per alias (agentId, prompt/initialPrompt, mode/modeId); the canonical schemas stay VS-shaped.
 const AGENT_ID = { agentId: S, id: S };
 const ALIAS_SCHEMAS = {
-  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: { type: "object" }, profile: S, thinkingOptionId: S, thinking: S, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
+  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: { type: "object" }, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
   send_agent_prompt: obj({ ...AGENT_ID, prompt: S, text: S }),
   get_agent_status: obj({ ...AGENT_ID, full: { type: "boolean" } }),
   list_agents: obj({}),

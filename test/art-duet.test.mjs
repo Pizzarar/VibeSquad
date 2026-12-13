@@ -163,3 +163,32 @@ test('an explicit Painter id falls back to the matching live Director', async ()
   assert.equal(out.partner, 'rn-director');
   assert.equal(ctx.calls.filter((c) => c[0] === 'create').length, 1);
 });
+
+test('Painter duet refuses four supplied sprites before creating either agent', async () => {
+  for (const profile of ['Art Painter', 'Art Painter - Opus', 'Art Director']) {
+    const ctx = ctxWith();
+    const args = { title: 'batch', profile, prompt: 'repaint', sprites: ['a.png', 'b.png', 'c.png', 'd.png'] };
+    await assert.rejects(callTool(ctx, 'spawn_worker', args), /at most 3 sprites per spawn.*batches of ≤3/);
+    assert.deepEqual(ctx.calls, []);
+  }
+});
+
+test('Painter duet passes three structured targets to the Painter', async () => {
+  const ctx = ctxWith();
+  const out = await callTool(ctx, 'spawn_worker', {
+    title: 'batch', profile: 'Art Director', prompt: 'repaint', sprites: ['a.png', 'b.png', 'c face.png'],
+  });
+  const created = ctx.calls.find(([verb, id]) => verb === 'create' && id === out.partner);
+  assert.equal(created[2].labels.profile, 'Art Painter');
+  assert.match(created[2].initialPrompt, /Sprites in this batch:\n- a\.png\n- b\.png\n- c face\.png/);
+});
+
+test('Painter duet counts distinct PNG targets in briefs without a sprites array', async () => {
+  const ctx = ctxWith();
+  const args = { title: 'batch', profile: 'Art Painter', prompt: 'Repaint a.png, b.png, `c face.png`, and [d](d.PNG).' };
+  await assert.rejects(callTool(ctx, 'spawn_worker', args), /at most 3 sprites/);
+  assert.deepEqual(ctx.calls, []);
+  const result = await callTool(ctx, 'spawn_worker', { ...args, prompt: 'Repaint a.png, b.png, and `c face.png`. Start with a.png.' });
+  assert.equal(result.id, 'rn-1');
+  assert.equal(result.partner, 'rn-2');
+});

@@ -937,11 +937,12 @@ test("findProfileOrFallback resolves a coordinator fallback in the target lane",
   assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Gemini"']);
 });
 
-test("Art Painter profile note bounds batch size (2-3 sprites) and gallery PNG context (downscale + prune)", async () => {
+test("Art Painter profile note bounds batches and directs painters to reuse one 2x gallery", async () => {
   const { ART_PAINTER_NOTE_BODY } = await import("../server/profiles.mjs");
-  assert.match(ART_PAINTER_NOTE_BODY, /at most 2-3 sprites per batch/i);
-  assert.match(ART_PAINTER_NOTE_BODY, /downscale/i);
-  assert.match(ART_PAINTER_NOTE_BODY, /overwrite\/prune previous round gallery PNGs/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /at most 3 sprites per spawn/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /render a 2x gallery of this batch only \(max 1024px wide\) via `vs art gallery <unit> <sprite\.\.\.>`/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /overwrite `gallery-<unit>\.png`/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /never re-open old round PNGs/i);
   const painter = DEFAULT_PACK_PROFILES.find((p) => p.name === "Art Painter - Opus");
   assert.ok(painter, "Art Painter - Opus profile missing");
   assert.ok(painter.notes.includes(ART_PAINTER_NOTE_BODY), "Art Painter - Opus note missing ART_PAINTER_NOTE_BODY");
