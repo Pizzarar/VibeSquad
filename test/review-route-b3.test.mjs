@@ -39,9 +39,12 @@ const route = (writer, capped, stakes, data = oneLine(writer), extra = {}) =>
     ...extra,
   });
 
-test("B3 table: CHAIN_FAMS are the active Review-chain families; qwen/llama write but never run a Review", () => {
+test("B3 table: CHAIN_FAMS are the active Review-chain families; Go trial families have no Review-chain route", () => {
   assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "codex", "gemini"]);
-  assert.deepEqual(REVIEW_FAMILY_IDS.length, 6);
+  for (const family of ["kimi", "glm", "minimax"]) {
+    assert.ok(REVIEW_FAMILY_IDS.includes(family));
+    assert.deepEqual(routesOfFamily(family), []);
+  }
 });
 
 test("B3 table: writer family x capped set x stakes -> another family when one is up, else own-family cross-line, else wait", () => {
@@ -88,7 +91,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
       }
     }
   }
-  assert.equal(rows, 6 * 8 * STAKES.length);
+  assert.equal(rows, REVIEW_FAMILY_IDS.length * 8 * STAKES.length);
 });
 
 test("B3 table: Claude writer under the generic path matches the idea-1798 claudeCross route byte for byte", () => {

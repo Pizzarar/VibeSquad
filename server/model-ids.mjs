@@ -29,9 +29,9 @@ export const DEEPSEEK_CHEAP_MODEL = modelIdByKey("DEEPSEEK_CHEAP_MODEL");
 /** Replacements for stored model IDs. A model-only migration must stay on the profile's provider. */
 export const RETIRED_MODEL_IDS = Object.freeze(
   Object.fromEntries(modelRows().flatMap((row) => {
-    if (row.status !== "off" || !row.replacedBy || row.alsoIds) return [];
-    // A provider replacement can have a different routing role from the retired model.
+    // A stored replacement can have a different routing role from the retired model.
     const target = row.storedReplacement ?? row.replacedBy;
+    if (row.status !== "off" || !target || row.alsoIds) return [];
     const replacement = modelRowOf(target) ?? modelRowByKey(target);
     if (replacement.provider !== row.provider) return [];
     return [[row.id, replacement.routeId ?? replacement.id]];
