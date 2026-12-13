@@ -806,15 +806,21 @@ async function spawnArtPartner(ctx, args, { partnerName, self, selfProfile, job,
   const roster = entriesOf(live).map((e) => e?.agent ?? e).filter((a) => isLiveDuetMember(a) && a.id !== self.id);
   const laneKey = clean(lane).toLowerCase();
   const explicitId = clean(args.partnerId ?? args.labels?.partnerId);
+  const isPainter = ART_PAINTERS.has(selfProfile);
+  const painterId = isPainter ? self.id : null;
+  const explicitPartner = explicitId && roster.find((a) => {
+    const profile = clean(a.labels?.profile);
+    const agentLane = clean(a.labels?.lane).toLowerCase();
+    return a.id === explicitId
+      && (!laneKey || !agentLane || agentLane === laneKey)
+      && Object.hasOwn(ART_DUET, profile)
+      && ART_PAINTERS.has(profile) !== isPainter;
+  });
   const normJob = normalizeDuetJob(job);
-  const existing =
-    (explicitId
-      ? roster.find((a) => a.id === explicitId && (!laneKey || !clean(a.labels?.lane) || clean(a.labels?.lane).toLowerCase() === laneKey) && (!clean(a.labels?.profile) || Boolean(ART_DUET[clean(a.labels?.profile)])))
-      : null) ||
-    (normJob
-      ? roster.find((a) => clean(a.labels?.profile) === partnerName && clean(a.labels?.lane).toLowerCase() === laneKey && normalizeDuetJob(a.labels?.job) === normJob)
-      : null);
-  const painterId = ART_PAINTERS.has(selfProfile) ? self.id : null;
+  const existing = explicitPartner || (normJob && roster.find((a) =>
+    clean(a.labels?.profile) === partnerName
+    && clean(a.labels?.lane).toLowerCase() === laneKey
+    && normalizeDuetJob(a.labels?.job) === normJob));
   const sendOpts = callerAgentId(ctx) ? { senderId: callerAgentId(ctx) } : undefined;
   if (existing) {
     const msg = painterId
