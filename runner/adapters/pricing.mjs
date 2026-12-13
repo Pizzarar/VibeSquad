@@ -67,7 +67,7 @@ validateModelPrices(MODEL_PRICES);
 
 export function normalizeModelId(model) {
   // B6: the whole vendor path goes ("openrouter/qwen/qwen3-coder-plus" -> "qwen3-coder-plus"); no price key has a "/".
-  return String(model ?? '').toLowerCase().replace(/^.*\//, '').replace(/(?:-(?:minimal|low|medium|high|max|xhigh)|\[(?:minimal|low|medium|high|max|xhigh)\])$/, '');
+  return String(model ?? '').toLowerCase().replace(/^.*\//, '').replace(/(?:-(?:minimal|low|medium|high|max|xhigh|ultra|persistent)|\[(?:minimal|low|medium|high|max|xhigh|ultra|persistent)\])$/, '');
 }
 
 export function pickTier(entry, atMs) {
