@@ -73,15 +73,15 @@ test("golden failover: 24 rows (each name with its own provider capped, then two
   }
 });
 
-test("golden aliases: bare Lead / Brainstorm stay today's Lead - Claude / Brainstorm - Claude (opus/medium)", () => {
-  for (const [alias, target] of [["Lead", "Lead - Claude"], ["Brainstorm", "Brainstorm - Claude"]]) {
-    const r = resolveRoute({ role: alias, stakes: "normal" });
-    assert.deepEqual(pick(r), OPUS_MED, alias);
-    assert.deepEqual([r.reason, r.legacy, r.alias], ["legacy-name", target, alias]);
+test("bare coordinator aliases follow the lane while RiffBot keeps the hub profile", () => {
+  for (const [alias, role] of [["Lead", "Lead"], ["Brainstorm", "Brainstorm"], ["Buddy", "Brainstorm"]]) {
+    for (const [lane, suffix, model] of [["usage", "Sonnet", "claude-sonnet-5-5"], ["vibesquad", "Claude", "claude-opus-5-5"]]) {
+      const r = resolveRoute({ role: alias, lane, stakes: "normal" });
+      assert.deepEqual(pick(r), row(C, model, "medium", "auto"), alias);
+      assert.deepEqual([r.reason, r.legacy, r.alias], ["legacy-name", `${role} - ${suffix}`, alias]);
+    }
   }
-  // other spellings reach the new role and follow the ladder
-  const lr = resolveRoute({ role: "lead" });
-  assert.deepEqual([lr.model, lr.effort, lr.reason, lr.legacy], ["claude-opus-5-5", "high", "default", null]);
+  assert.deepEqual(pick(resolveRoute({ role: "RiffBot" })), OPUS_MED);
 });
 
 test("pinned today() fixture (b634cc9a, Sonnet L3) covers every old name + alias x cap set x stakes value, nothing else", () => {
@@ -107,7 +107,7 @@ test("exhaustive: every legacy name and alias x every cap set x every stakes val
   for (const name of names) {
     for (const caps of CAP_SETS) {
       for (const s of [...STAKES_VALUES, undefined, "bogus"]) {
-        const r = resolveRoute({ role: name, stakes: s, caps });
+        const r = resolveRoute({ role: name, lane: "vibesquad", stakes: s, caps });
         assert.deepEqual(pick(r), today(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
         assert.equal(r.capped, caps.length === 3, `${name} caps=[${caps}]`);
         n++;
@@ -202,8 +202,8 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
   for (const s of ["normal", undefined, "", "bogus"]) assert.equal(stakesTier(s), null);
   const tiers = Object.fromEntries(Object.keys(ROLE_TABLE).map((k) => [k, resolveRoute({ role: k }).tier]));
   assert.deepEqual(tiers, {
-    lead: "top",
-    brainstorm: "top",
+    lead: "mid",
+    brainstorm: "mid",
     planner: "mid",
     implement: "mid",
     "work-order": "mid",
@@ -263,7 +263,7 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
   for (const n of ["Work Order", "work-order", "WORK_ORDER", " work order "]) assert.equal(lookupRole(n)?.key, "work-order", n);
   assert.equal(lookupRole("review - gemini")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("Art Painter")?.key, "art-painter");
-  assert.equal(lookupRole("Lead")?.legacy?.name, "Lead - Claude");
+  assert.equal(lookupRole("Lead")?.legacy?.name, "Lead - Sonnet");
   assert.equal(lookupRole("Reviewer")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("lead")?.legacy, null);
 });

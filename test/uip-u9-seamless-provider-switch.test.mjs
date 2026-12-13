@@ -40,16 +40,17 @@ test("resolveProviderSwitchTarget pins the target profile and never inverts an a
   const js = stripTypeScriptTypes(counter + norm + opposite, { mode: "strip" });
   const dep = `import { GEMINI_TOP_MODEL } from ${JSON.stringify(new URL("../server/model-ids.mjs", import.meta.url).href)};
 `;
-  const modSrc = dep + js;
+  const coordinatorDep = `import { COORDINATOR_PROFILES, defaultClaudeCoordinatorProfile } from ${JSON.stringify(new URL("../server/coordinator-profiles.mjs", import.meta.url).href)};`;
+  const modSrc = dep + coordinatorDep + js;
   const mod = await import("data:text/javascript," + encodeURIComponent(modSrc));
 
   // Brainstorm role always lands on the target provider's Brainstorm profile (the original inversion bug).
   assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Brainstorm - Gemini", "brainstorm").profile, "Brainstorm - Gemini");
   assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Brainstorm - Claude", "brainstorm").profile, "Brainstorm - Gemini");
-  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Brainstorm - Gemini", "brainstorm").profile, "Brainstorm - Claude");
+  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Brainstorm - Gemini", "brainstorm").profile, "Brainstorm - Sonnet");
   // Lead role always lands on the target provider's Lead profile.
   assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Lead - Claude", "lead").profile, "Lead - Gemini");
-  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Lead - Gemini", "lead").profile, "Lead - Claude");
+  assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Lead - Gemini", "lead", "vibesquad").profile, "Lead - Claude");
   // No role: an already-target profile stays as-is (never flipped back).
   assert.equal(mod.resolveProviderSwitchTarget("claude", "antigravity-cli", "Review - Gemini").profile, "Review - Gemini");
   assert.equal(mod.resolveProviderSwitchTarget("antigravity-cli", "claude", "Review - Claude").profile, "Review - Claude");

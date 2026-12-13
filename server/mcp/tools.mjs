@@ -1,3 +1,4 @@
+import { defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 // VS agent tools, shared by the VS MCP server (server/mcp/server.mjs) and the vs CLI (spawn/send/status/wait).
 // Every tool takes plain args and a context, and returns a plain object. Every agent is a runner agent (rn- id); the
 // runner is the only backend (server/backend/index.mjs).
@@ -231,11 +232,11 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
       const { loadProfiles } = await import("../profiles.mjs");
       return loadProfiles(undefined, { autoSeed: false }).profiles;
     },
-    async resolveProfile(name, profiles, { stakes, kind, prefer, tier, armModel, override } = {}) {
+    async resolveProfile(name, profiles, { lane, stakes, kind, prefer, tier, armModel, override } = {}) {
       const { findProfile, toPaseoSpawnConfig } = await import("../profiles.mjs");
       // P5c (idea-77): a ROLE name ("Implement", "Review", lowercase "lead") with no stored profile of that name spawns
       // as the role (labels.profile = the role, which the spawn hook routes through resolveRoute). Checked before
-      // findProfile, whose alias lookup maps "lead" to "Lead - Claude" (same order as lead-handoff resolveLeadProfile).
+      // findProfile, whose alias lookup can pick a named Claude coordinator profile (same order as lead-handoff resolveLeadProfile).
       // Old names + aliases ("Lead", "Implement - Sonnet") are never role hits: they keep today's findProfile path.
       const key = clean(name).toLowerCase();
       const stored = (Array.isArray(profiles) ? profiles : []).some((p) => clean(p?.name).toLowerCase() === key || (p?.id && p.id === clean(name)));
@@ -243,10 +244,10 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
         const { roleSpawnConfig } = await import("../spawn-route.mjs");
         // prefer: R1 arm provider for a role spawn; tier: R8 opt-in arm tier; armModel: X2 arm model (carbon).
         // override: the caller's own provider/model (H1), which win.
-        const roleCfg = roleSpawnConfig(name, { profiles, stakes, kind, prefer, tier, armModel, override });
+        const roleCfg = roleSpawnConfig(name, { profiles, lane, stakes, kind, prefer, tier, armModel, override });
         if (roleCfg) return { profile: roleCfg.profile, spawn: toPaseoSpawnConfig(roleCfg.profile, {}, profiles) };
       }
-      const profile = findProfile(name, profiles);
+      const profile = findProfile(name, profiles, lane);
       if (!profile) return null;
       return { profile, spawn: toPaseoSpawnConfig(profile, {}, profiles) };
     },
@@ -479,6 +480,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   if (profileName) {
     const profiles = await ctx.loadProfiles();
     const stk = {
+      lane: clean(ctx.identity.lane) || clean(args.labels?.lane),
       stakes: clean(args.labels?.stakes) || clean(args.stakes),
       ...(kindNow ? { kind: kindNow } : {}),
       ...(ab?.role && ab.provider ? { prefer: ab.provider } : {}),
@@ -1096,7 +1098,6 @@ async function restartBuddy(ctx, args = {}) {
   await verifyCaller(ctx); // X1b: a wrong/missing token is a 403 here; the owner path below needs owner proof
   const callerId = clean(ctx.identity.agentId);
   const askedLane = clean(pick(args, "lane", "laneId"));
-  const profileName = buddyProfileArg(args);
   const teams = ctx.teams ?? loadTeamsRegistry();
   const fetchAgent = async (id) => agentOf(await ctx.withBackend({ id }, (b) => b.fetchAgent(id)).catch(() => null));
   let teamId;
@@ -1147,6 +1148,7 @@ async function restartBuddy(ctx, args = {}) {
     if (out?.ok === false || out?.error) throw new Error(`buddy restart failed: ${out.error ?? out.reason ?? "unknown"}`);
     return out;
   };
+  const profileName = buddyProfileArg(args, laneId);
   const extra = { ...(callerId ? { callerId } : {}), ...(profileName ? { profileName } : {}) };
   if (!buddy) {
     // idea-95: no Buddy yet. The route's start path dedupes concurrent starts per lane and reuses (or reopens) any Buddy that appeared
@@ -1162,12 +1164,12 @@ async function restartBuddy(ctx, args = {}) {
 }
 
 /** idea-95: `--profile <Brainstorm profile>` wins; `--provider claude|gemini` picks the stock Brainstorm profile. The route only accepts brainstorm-role profiles. */
-function buddyProfileArg(args) {
+function buddyProfileArg(args, lane) {
   const profile = clean(args.profile).slice(0, 120);
   if (profile) return profile;
   const provider = clean(args.provider).toLowerCase();
   if (!provider) return "";
-  if (provider.startsWith("claude")) return "Brainstorm - Claude";
+  if (provider.startsWith("claude")) return defaultClaudeCoordinatorProfile("brainstorm", lane);
   if (provider.startsWith("gemini") || provider.startsWith("antigravity")) return "Brainstorm - Gemini";
   throw new Error(`cannot restart a Buddy: unknown provider "${provider}" (use claude or gemini, or --profile "<Brainstorm profile>")`);
 }

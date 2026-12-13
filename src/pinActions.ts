@@ -1,3 +1,4 @@
+import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 // Pinned teams step 3 (docs/PLAN_PINNED_FEATURES.md §3): the side-effecting half of the pin resolver.
 // src/pins.ts stays pure; this file talks to the dev-server middleware and the teams store.
 import type { PaseoAgent } from "./agentTypes";
@@ -71,7 +72,7 @@ export function openPin(pin: Pin, depsOrProfile: OpenPinDeps | string = {}): Pro
   const key = laneKey(r.squadId, r.laneId);
   const pending = inFlight.get(key);
   if (pending) return pending;
-  const chosenProfile = deps.profile?.trim() || r.profile || pin.lane?.lastProfile || DEFAULT_PIN_PROFILE;
+  const chosenProfile = deps.profile?.trim() || inheritedCoordinatorProfile("brainstorm", r.laneId, r.profile || pin.lane?.lastProfile || DEFAULT_PIN_PROFILE);
   const run = quickStart(pin, chosenProfile, deps)
     .catch((err) => {
       void logPinStartFailure(pin, err, deps.logFetch); // idea-816: a refused/capped first start is reported (best-effort, not awaited), not just thrown

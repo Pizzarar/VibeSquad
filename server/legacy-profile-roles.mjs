@@ -12,8 +12,10 @@ import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
  */
 export const LEGACY_PROFILE_ROLES = Object.freeze({
   "Lead - Claude": "lead",
+  "Lead - Sonnet": "lead",
   "Lead - Gemini": "lead",
   "Brainstorm - Claude": "brainstorm",
+  "Brainstorm - Sonnet": "brainstorm",
   "Brainstorm - Gemini": "brainstorm",
   "Implement - Sonnet": "implement",
   "Implement - Opus": "implement",
@@ -39,7 +41,7 @@ export const LEGACY_PROFILE_ROLES = Object.freeze({
  * (null for a direct name). Order: exact name, exact alias (case-sensitive), then the name case-insensitively.
  * role-route.mjs lookupRole tries role keys/names between the alias and the case-insensitive step; no role name equals
  * an old name, so the two agree. Lowercase "lead" is neither an old name nor an alias here (it is the new role); bare
- * "Lead" is the alias for "Lead - Claude". null = not an old name.
+ * "Lead" is an alias for the default Claude lead profile. null = not an old name.
  */
 export function legacyProfileRole(nameInput) {
   const raw = String(nameInput ?? "").trim();

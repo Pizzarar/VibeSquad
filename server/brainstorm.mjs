@@ -1,3 +1,4 @@
+import { defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -7,8 +8,8 @@ import { PLAN_HANDOFF_DEDUPE_MS, planLogFields } from "./plan-log.mjs";
 import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
-import { findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
-import { isProviderDisabled } from "./provider-failover.mjs";
+import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
+import { FAILOVER_FROM_LABEL, isProviderDisabled } from "./provider-failover.mjs";
 import { liveRoles, roleNameHit, roleSpawnConfig } from "./spawn-route.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
@@ -883,7 +884,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     const newTitle = buddyTitle(laneId, resolved.laneName, topic, rootDir);
 
     const rawOldProvider = String(body.provider || oldAgent?.provider || "claude");
-    const literalFallback = rawOldProvider.startsWith("antigravity") ? "Brainstorm - Gemini" : "Brainstorm - Claude";
+    const literalFallback = rawOldProvider.startsWith("antigravity") ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", laneId);
     // B2: the literal default is only used while its provider is enabled; otherwise the bare role takes the role chain.
     const fallbackProfileName = isProviderDisabled(rawOldProvider.startsWith("antigravity") ? "antigravity-cli" : "claude", { profilesPath: body.profilesPath }) ? "brainstorm" : literalFallback;
     // Remote callers can't send `profile` (REMOTE_FORBIDDEN_BODY_KEYS): the lane's lastProfile in teams.json decides.
@@ -895,26 +896,16 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
     const { profiles } = loadProfiles(body.profilesPath, { autoSeed: false });
     const rawProfileName = typeof body.profileName === "string" ? body.profileName.trim() : "";
     const validProfileName = rawProfileName
-      ? profiles.find((p) => p?.role === "brainstorm" && String(p.name).toLowerCase() === rawProfileName.toLowerCase())?.name ||
-        (rawProfileName.toLowerCase() === "brainstorm - claude"
-          ? "Brainstorm - Claude"
-          : rawProfileName.toLowerCase() === "brainstorm - gemini"
-            ? "Brainstorm - Gemini"
-            : // P5c: the brainstorm ROLE ("brainstorm", any case but the old alias "Brainstorm") respawns as the role.
-              roleNameHit(rawProfileName, liveRoles(profiles, body.profilesPath))?.key === "brainstorm"
-              ? "brainstorm"
-              : undefined)
+      ? [...profiles, ...DEFAULT_PACK_PROFILES].find(
+          (p) => p?.role === "brainstorm" && String(p.name).toLowerCase() === rawProfileName.toLowerCase(),
+        )?.name || (roleNameHit(rawProfileName, liveRoles(profiles, body.profilesPath))?.key === "brainstorm" ? "brainstorm" : undefined)
       : undefined;
     const requestedProfile =
       typeof body.profile === "string" && body.profile.trim()
         ? body.profile.trim()
         : validProfileName;
-    // On a provider switch an explicit requested profile is authoritative: never fall back to the old
-    // labels.profile, which may still point at the opposite provider from an earlier (inverted) switch attempt.
-    const desiredProfileKey =
-      reason === "provider-switch" && requestedProfile
-        ? requestedProfile
-        : String(requestedProfile || oldLabels.profile || laneLastProfile || fallbackProfileName).trim();
+    const inherited = String(oldLabels[FAILOVER_FROM_LABEL] || oldLabels.profile || laneLastProfile || fallbackProfileName).trim();
+    const desiredProfileKey = requestedProfile || inheritedCoordinatorProfile("brainstorm", laneId, inherited);
     // P5c (idea-77): a role-name label ("brainstorm", from a role-name spawn) with no stored profile of that name respawns
     // from the role route (provider list skipping caps, tier rung model + effort), as the spawn hook routes it.
     // Only the brainstorm role: a worker/lead role name here ("Implement") falls back like any unknown profile.
@@ -923,6 +914,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       : roleSpawnConfig(desiredProfileKey, {
           profiles,
           profilesPath: body.profilesPath,
+          lane: laneId,
           usageList: body.forceProvider
             ? []
             : [
@@ -937,7 +929,8 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
               ],
         });
     const roleCfg = roleHit?.profile?.role === "brainstorm" ? roleHit : null;
-    let profile = roleCfg ? roleCfg.profile : findProfileOrFallback(desiredProfileKey, fallbackProfileName, profiles);
+    let profile = roleCfg ? roleCfg.profile : findProfileOrFallback(desiredProfileKey, fallbackProfileName, profiles, undefined, laneId);
+    let failoverFrom;
     if (profile && !roleCfg && !body.forceProvider) {
       const cappedMap = readCappedProviders({
         useDiskCaps: true,
@@ -952,9 +945,11 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         const fo = resolveProfileWithFailover(profile, profiles, usageList, {
           useDiskCaps: true,
           profilesPath: body.profilesPath,
+          lane: laneId,
           ...(body.cappedProviders !== undefined ? { cappedProviders: body.cappedProviders } : {}),
         });
         if (fo.failedOver && fo.profile) {
+          failoverFrom = fo.fromProfile;
           profile = fo.profile;
         }
       }
@@ -1002,6 +997,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       ...(topic ? { topic } : {}),
       ...(oldLabels["vs.inbox-card-id"] ? { "vs.inbox-card-id": oldLabels["vs.inbox-card-id"] } : {}),
       profile: profile?.name || oldLabels.profile || fallbackProfileName,
+      ...(failoverFrom ? { [FAILOVER_FROM_LABEL]: failoverFrom } : {}),
       ...(hasCallerOverride ? { "profile-override": "1" } : {}),
       "vs.restarted-from": agentId,
       "vs.restart-tokens": String(tokens),

@@ -1,3 +1,4 @@
+import { COORDINATOR_PROFILES, defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): the pure zone→agent mapping. RiffBot is the hub Buddy (left),
 // the Overlord is the hub lead (right). No React here so it is unit-testable under node.
 import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
@@ -77,15 +78,16 @@ export type OverlordSpawnReq = {
   prompt: string;
   cwd: string;
 };
-export const OVERLORD_PROFILES = ["Lead - Claude", "Lead - Gemini"] as const;
+export const OVERLORD_PROFILES = ["Lead - Claude", "Lead - Gemini", "Lead - Sonnet"] as const;
 export const OVERLORD_TITLE = "Overlord";
 
 /** The Lead profile name for the Squad's Overlord: the previous Overlord's own Lead profile, else by provider like HandoffModal (antigravity-cli → Gemini, else Claude). */
 export function overlordProfileName(view: TeamView | null | undefined): string {
   const prev = dormantOverlordMember(view, hubPinForSquad(view));
   const p = (prev?.agent.labels as Record<string, string> | undefined)?.profile;
-  if (p === "Lead - Gemini" || p === "Lead - Claude") return p;
-  return prev?.agent.provider?.startsWith("antigravity-cli") ? "Lead - Gemini" : "Lead - Claude";
+  const lane = hubPinForSquad(view)?.lane.id;
+  if (p && OVERLORD_PROFILES.some(name => name === p)) return inheritedCoordinatorProfile("lead", lane, p);
+  return prev?.agent.provider?.startsWith("antigravity-cli") ? "Lead - Gemini" : defaultClaudeCoordinatorProfile("lead", lane);
 }
 
 const spinning = new Map<string, Promise<string>>();
@@ -130,6 +132,7 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   if (!cwd) throw new Error(`No working directory known for the ${view.team.name ?? view.team.id} hub: add a project folder to the Squad`);
   const ord = Math.max(0, ...inHub.filter((m) => m.kind === "lead" || m.kind === "old-lead").map((m) => ordOf(m.agent))) + 1;
   const p = deps.profile;
+  const stockModel = COORDINATOR_PROFILES.find(profile => profile.name === deps.profileName)?.model;
   const gemini = deps.profileName === "Lead - Gemini";
   const profileName = p?.name ?? deps.profileName;
   const squad = view.team.id;
@@ -137,7 +140,7 @@ async function doSpinUp(view: TeamView, hub: Pin, deps: Parameters<typeof spinUp
   const prompt = `You are the Overlord (hub lead) of the ${view.team.name ?? squad} Squad. If the repo has AGENTS.md, read it. Read your role pack, then run \`vs log --since-me\` and \`vs who all\` to catch up on every lane.`;
   const r = await deps.spawn({
     provider: p?.provider ?? (gemini ? "antigravity-cli" : "claude"),
-    model: p?.model ?? (gemini ? GEMINI_TOP_MODEL : "claude-opus-5-5"),
+    model: p?.model ?? stockModel ?? (gemini ? GEMINI_TOP_MODEL : "claude-opus-5-5"),
     modeId: p?.modeId ?? deps.defaults?.modeId,
     thinkingOptionId: p?.thinkingOptionId,
     featureValues: p?.featureValues,
