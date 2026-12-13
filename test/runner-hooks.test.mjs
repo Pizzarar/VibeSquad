@@ -134,32 +134,28 @@ test('created: layered prompt applies before start; team/ord labels and parent a
   }
 });
 
-test('turn_ended: a worker with a job gets a digest agent (autoArchive), never digested itself', async () => {
+test('turn_ended: a worker with a job gets an inline [done] entry with zero digest agents spawned', async () => {
   const b = await boot({ agy: true });
   try {
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    const digest = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id), 8000, 'digest agent');
-    assert.equal(digest.labels.role, 'worker');
-    assert.equal(digest.labels.profile, 'Pre-check');
-    assert.equal(digest.provider, 'antigravity-cli');
-    assert.ok((await inputs(b, digest.id)).some((t) => t.includes(`--ref ${w.id}`)), 'digest prompt names the worker');
-    // the digest's own turn end must not spawn another digest
-    await settle(500);
+    const done = await until(() => teamLog().find((e) => e.type === 'done' && e.agent === w.id), 8000, 'inline done entry');
+    assert.match(done.text, /^PASS: echo:PASS: built/);
+    await settle(300);
     const all = (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor);
-    assert.equal(all.length, 1);
-    // autoArchive after the backstop wait finishes
-    await until(async () => (await b.backend.getAgent(digest.id)).archivedAt, 8000, 'digest archived');
+    assert.equal(all.length, 0, 'zero digest agents spawned');
   } finally {
     await b.close();
   }
 });
 
-test('turn_ended: when the digest agent cannot start, the verdict is written directly (UNVERIFIED fallback)', async () => {
-  const b = await boot(); // no antigravity adapter: the digest create throws
+test('turn_ended: inline digest works without an antigravity adapter (zero digest agents spawned)', async () => {
+  const b = await boot(); // no antigravity adapter: inline digest needs no provider spawn
   try {
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    const done = await until(() => teamLog().find((e) => e.type === 'done' && e.agent === w.id), 8000, 'fallback done entry');
-    assert.match(done.text, /^UNVERIFIED \(digest spawn failed\): echo:PASS: built/);
+    const done = await until(() => teamLog().find((e) => e.type === 'done' && e.agent === w.id), 8000, 'inline done entry');
+    assert.match(done.text, /^PASS: echo:PASS: built/);
+    const all = (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor);
+    assert.equal(all.length, 0, 'zero digest agents spawned');
   } finally {
     await b.close();
   }
@@ -326,17 +322,14 @@ test('profile ids and names both resolve explicitly; spawn_worker labels carry t
   }
 });
 
-test('digest: an idle digest that logged nothing triggers the direct-write fallback; rn- prompt uses vs status', async () => {
+test('digest: Art Director duet worker is skipped by inline digest (0 digest agents, 0 [done])', async () => {
   const b = await boot({ agy: true });
   try {
-    const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    const digest = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id), 8000, 'digest agent');
-    const prompt = (await inputs(b, digest.id)).find((t) => t.includes('digest agent'));
-    assert.match(prompt, new RegExp('vs status ' + w.id));
-    assert.doesNotMatch(prompt, /paseo inspect/);
-    // the fake digest never runs `vs log done`; once it is idle the plugin writes the verdict itself
-    const done = await until(() => teamLog().find((e) => e.type === 'done' && e.agent === w.id), 15000, 'fallback after idle');
-    assert.match(done.text, /^UNVERIFIED \(digest logged nothing\)/);
+    const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', profile: 'Art Director', job: 'sprite duet' }, { initialPrompt: 'PASS: feedback' }));
+    await settle(500);
+    assert.equal(teamLog().filter((e) => e.type === 'done' && e.agent === w.id).length, 0, 'no [done] for Art Director');
+    const all = (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor);
+    assert.equal(all.length, 0, 'zero digest agents spawned');
   } finally {
     await b.close();
   }
@@ -675,27 +668,24 @@ test('catch-up: a worker that finished and was archived while the stream was dow
   } finally { await b.close(); }
 });
 
-test('turn_ended: rapid or concurrent duplicate turn_ended triggers for the same worker turn dispatch one digest, and a later new turn gets one', async () => {
+test('turn_ended: rapid or concurrent duplicate turn_ended triggers for the same worker turn log one inline [done], and a later new turn gets one', async () => {
   const b = await boot({ agy: true });
+  const doneOf = (id) => teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(id));
   try {
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    const first = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id), 8000, 'first digest agent');
-    await until(async () => (await b.backend.getAgent(first.id)).archivedAt, 8000, 'first digest finished');
+    await until(() => doneOf(w.id).length === 1, 8000, 'first inline done');
     const agent = await b.backend.getAgent(w.id);
 
-    // Late duplicate turn_ended triggers with null turnId after digest finished do not spawn extra digests
+    // Late duplicate turn_ended triggers with null turnId after digest finished do not log extra entries
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: null, outcome: { kind: 'completed' } });
-    await settle(200);
-    const afterDups = (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id);
-    assert.equal(afterDups.length, 1, 'duplicate turn_ended triggers without a new turn do not spawn extra digests');
-    assert.equal(afterDups[0].id, first.id);
+    await settle(150);
+    assert.equal(doneOf(w.id).length, 1, 'duplicate turn_ended triggers without a new turn do not log extra [done]');
 
-    // A genuinely new turn (with turn_started) dispatches its own digest
+    // A genuinely new turn (with turn_started) logs its own [done]
     await b.backend.sendAgentPrompt(w.id, 'PASS: second turn');
-    const second = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id && a.id !== first.id), 8000, 'second turn gets its own digest');
-    await until(async () => (await b.backend.getAgent(second.id)).archivedAt, 8000, 'second digest finished');
+    await until(() => doneOf(w.id).length === 2, 8000, 'second turn gets its own inline done');
 
-    // Missed turn_started (e.g. reconnect/catch-up replaying only turn_ended) still gets one digest, while concurrent
+    // Missed turn_started (e.g. reconnect/catch-up replaying only turn_ended) still logs one [done], while concurrent
     // duplicate turn_ended events in the same epoch (same, reassigned, or null turnId) are suppressed by inflight/key guards
     b.runner.store.append(w.id, 'output', { text: 'PASS: third turn without turn_started' });
     await Promise.all([
@@ -704,49 +694,44 @@ test('turn_ended: rapid or concurrent duplicate turn_ended triggers for the same
       b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: '201', outcome: { kind: 'completed' } }),
       b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: null, outcome: { kind: 'completed' } }),
     ]);
-    const third = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id && a.id !== first.id && a.id !== second.id), 8000, 'third turn (missed turn_started) gets its own digest');
-    await until(async () => (await b.backend.getAgent(third.id)).archivedAt, 8000, 'third digest finished');
+    await until(() => doneOf(w.id).length === 3, 8000, 'third turn (missed turn_started) gets its own inline done');
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: '200', outcome: { kind: 'completed' } });
-    await settle(200);
+    await settle(150);
     assert.equal(
-      (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id).length,
+      doneOf(w.id).length,
       3,
-      'concurrent and repeated same-turnId turn_ended events spawn only one digest for the third turn',
+      'concurrent and repeated same-turnId turn_ended events log only one [done] for the third turn',
     );
 
-    // A new turn (turn_started bumped epoch) ending with turnId: null still gets a digest once, and a duplicate null-turnId does not
+    // A new turn (turn_started bumped epoch) ending with turnId: null still logs once, and a duplicate null-turnId does not
     await b.lifecycle.host.emit('agent.turn_started', { agent });
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: null, outcome: { kind: 'completed' } });
-    const fourth = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id && a.id !== first.id && a.id !== second.id && a.id !== third.id), 8000, 'fourth turn (null turnId after turn_started) gets its own digest');
+    await until(() => doneOf(w.id).length === 4, 8000, 'fourth turn (null turnId after turn_started) gets its own inline done');
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: null, outcome: { kind: 'completed' } });
-    await until(async () => (await b.backend.getAgent(fourth.id)).archivedAt, 8000, 'fourth digest finished');
+    await settle(150);
+    assert.equal(doneOf(w.id).length, 4, 'duplicate null-turnId after fourth turn skipped');
 
     // Archive path (including closeFinishedWorker on turnEnded: true): after a done report marks and auto-archives the worker,
-    // late/duplicate turn_ended events do not spawn another digest
-    mkdirSync(path.join(VS_HOME, 'teams', 'vibesquad'), { recursive: true });
-    appendFileSync(
-      path.join(VS_HOME, 'teams', 'vibesquad', 'log.jsonl'),
-      JSON.stringify({ ts: new Date().toISOString(), agent: fourth.id, lane: 'bug-chaser', type: 'done', text: 'PASS: done', refs: [w.id] }) + '\n',
-    );
+    // late/duplicate turn_ended events do not log another [done]
     b.lifecycle.host.scanLogs(false);
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: null, outcome: { kind: 'completed' } });
     assert.ok((await b.backend.getAgent(w.id)).archivedAt, 'worker auto-archived on turn_ended');
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: null, outcome: { kind: 'completed' } });
     await b.lifecycle.host.emit('agent.turn_ended', { agent, turnId: '201', outcome: { kind: 'completed' } });
-    await settle(400);
-    const afterArchive = (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id);
-    assert.equal(afterArchive.length, 4, 'no extra digest spawned after worker archive');
+    await settle(200);
+    assert.equal(doneOf(w.id).length, 4, 'no extra [done] logged after worker archive');
+    assert.equal((await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id).length, 0, 'zero digest agents spawned');
   } finally {
     await b.close();
   }
 });
 
-test('turn_ended: does not digest a worker that is still running or queued, and cancels an in-flight digest when the worker restarts', async () => {
+test('turn_ended: does not digest a worker that is still running or queued, and aborts inline digest if worker restarts mid-read', async () => {
   const b = await boot({ agy: true });
+  const doneOf = (id) => teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(id));
   try {
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    const first = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id), 8000, 'first digest agent');
-    await until(async () => (await b.backend.getAgent(first.id)).archivedAt, 8000, 'first digest finished');
+    await until(() => doneOf(w.id).length === 1, 8000, 'first inline done');
     const agent = await b.backend.getAgent(w.id);
 
     // 1. Worker restarts (turn_started), then a stale/sub-step turn_ended fires while the worker is still running
@@ -762,109 +747,88 @@ test('turn_ended: does not digest a worker that is still running or queued, and 
     await b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'running' }, turnId: '301', outcome: { kind: 'completed' } });
     overrideStatus = 'initializing';
     await b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'initializing', queued: { ahead: 0 } }, turnId: '302', outcome: { kind: 'completed' } });
-    await settle(250);
-    const digestsWhileBusy = (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id);
-    assert.equal(digestsWhileBusy.length, 1, 'no digest spawned while target worker is running or queued');
+    await settle(150);
+    assert.equal(doneOf(w.id).length, 1, 'no [done] logged while target worker is running or queued');
 
-    // 2. When the worker actually goes idle on the next turn_ended, the digest spawns (not poisoned by the skipped turn_ended)
+    // 2. When the worker actually goes idle on the next turn_ended, inline digest logs (not poisoned by the skipped turn_ended)
     overrideStatus = null;
     b.backend.getAgent = origGetAgent;
     await b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'idle' }, turnId: '303', outcome: { kind: 'completed' } });
-    const second = await until(async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id && a.id !== first.id), 8000, 'digest spawns on real idle');
-    await until(async () => (await b.backend.getAgent(second.id)).archivedAt, 8000, 'second digest finished');
+    await until(() => doneOf(w.id).length === 2, 8000, 'inline done on real idle');
 
     // 2b. Even without a new turn_started (same epoch, null turnId), if a busy turn_ended is skipped, the next real idle still digests
     await b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'running' }, turnId: null, outcome: { kind: 'completed' } });
-    await settle(150);
-    assert.equal(
-      (await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id).length,
-      2,
-      'busy turn_ended skipped without spawning a digest',
-    );
+    await settle(100);
+    assert.equal(doneOf(w.id).length, 2, 'busy turn_ended skipped without logging [done]');
     await b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'idle' }, turnId: null, outcome: { kind: 'completed' } });
-    const third = await until(
-      async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id && a.id !== first.id && a.id !== second.id),
-      8000,
-      'next real idle after busy skip still digests even in same epoch with null turnId',
-    );
-    await until(async () => (await b.backend.getAgent(third.id)).archivedAt, 8000, 'third digest finished');
+    await until(() => doneOf(w.id).length === 3, 8000, 'next real idle after busy skip still digests even in same epoch with null turnId');
 
-    // 3. If a tracked digest is in-flight when the worker starts a new turn (turn_started), the stale digest is archived via fast path
-    const origCreateAgent = b.backend.createAgent.bind(b.backend);
-    b.backend.createAgent = async (payload) => {
-      if (payload?.labels?.digestFor === w.id) {
-        return origCreateAgent({ ...payload, prompt: 'HOLD: stale digest', initialPrompt: 'HOLD: stale digest' });
+    // 3. If worker starts a new turn (turn_started) while inline digest is awaiting timeline read, turnEpoch moves and no [done] is written
+    const origFetchTl = b.backend.fetchAgentTimeline.bind(b.backend);
+    let releaseTl = null;
+    b.backend.fetchAgentTimeline = async (id, opts) => {
+      if (id === w.id && !releaseTl) {
+        await new Promise((r) => { releaseTl = r; });
       }
-      return origCreateAgent(payload);
+      return origFetchTl(id, opts);
     };
     await b.lifecycle.host.emit('agent.turn_started', { agent });
-    await b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'idle' }, turnId: '304', outcome: { kind: 'completed' } });
-    const staleDigest = await until(
-      async () => (await b.backend.listAgents({ filter: { includeArchived: true } })).find((a) => a.labels.digestFor === w.id && ![first.id, second.id, third.id].includes(a.id)),
-      8000,
-      'tracked in-flight digest spawned',
-    );
-    assert.equal((await b.backend.getAgent(staleDigest.id)).archivedAt, null, 'stale digest is initially active');
+    const pending = b.lifecycle.host.emit('agent.turn_ended', { agent: { ...agent, status: 'idle' }, turnId: '304', outcome: { kind: 'completed' } });
+    await until(() => releaseTl, 4000, 'inline digest reading timeline');
     await b.lifecycle.host.emit('agent.turn_started', { agent });
-    await until(async () => (await b.backend.getAgent(staleDigest.id)).archivedAt, 8000, 'stale digest archived on worker turn_started');
+    releaseTl();
+    b.backend.fetchAgentTimeline = origFetchTl;
+    await pending;
+    await settle(100);
+    assert.equal(doneOf(w.id).length, 3, 'moved turnEpoch aborts stale inline digest');
+    assert.equal((await b.backend.listAgents({ filter: { includeArchived: true } })).filter((a) => a.labels.digestFor === w.id).length, 0, 'zero digest agents spawned');
   } finally {
     await b.close();
   }
 });
 
 
-// idea-62 / idea-123: digests are tracked in server memory only, so a VS server restart orphaned every digest still queued
-// behind the antigravity turn cap (no waiter left to archive it) and a replayed turn_ended spawned a second one for the same turn.
+// idea-62 / idea-150: inline digesting persists digested turn ids across server restarts (no duplicate [done] on replayed turn_ended),
+// and sweepStaleDigests still archives any orphaned pre-existing digest agents left on the backend.
 const { createRunnerHookHost } = await import('../server/backend/runner-hooks.mjs');
 const lastIdleSeq = (b, id) => String(b.runner.store.read(id).filter((e) => e.type === 'status' && e.status === 'idle').at(-1).seq);
 const digestsOf = async (b, workerId, { archived = true } = {}) =>
   (await b.backend.listAgents({ filter: { includeArchived: archived } })).filter((a) => a.labels.digestFor === workerId);
-/** Every digest for `workerId` is created but never finishes its turn (stuck behind a turn cap, as far as the plugin can tell). */
-const holdDigests = (b, workerId) => {
-  const orig = b.backend.createAgent.bind(b.backend);
-  b.backend.createAgent = async (payload) =>
-    orig(payload?.labels?.digestFor === workerId ? { ...payload, prompt: 'HOLD: digest', initialPrompt: 'HOLD: digest' } : payload);
-};
 
-test('idea-123: after a server restart, a replayed turn_ended for a turn whose digest is still on the runner spawns no second digest, and the new server adopts it', async () => {
+test('idea-150: after a server restart, a replayed turn_ended for an already-digested turn logs no duplicate [done] and spawns zero digest agents', async () => {
   const b = await boot({ agy: true });
   let host2 = null;
+  const doneOf = (id) => teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(id));
   try {
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    holdDigests(b, w.id);
-    const d1 = await until(async () => (await digestsOf(b, w.id))[0], 8000, 'first digest');
+    await until(() => doneOf(w.id).length === 1, 8000, 'first inline done');
     const tid = lastIdleSeq(b, w.id);
-    // A fresh plugin closure over the same runner = a restarted VS server (empty digested / inflight maps).
+    // A fresh plugin closure over the same runner = a restarted VS server (empty in-memory digested map).
     host2 = await createRunnerHookHost(b.backend, { startWatcher: false });
     const agent = await b.backend.getAgent(w.id);
     await host2.emit('agent.turn_ended', { agent, turnId: tid, outcome: { kind: 'completed' } });
-    await settle(300);
-    const after = await digestsOf(b, w.id);
-    assert.deepEqual(after.map((a) => a.id), [d1.id], 'the replayed turn reuses the digest already on the runner');
-    assert.equal((await b.backend.getAgent(d1.id)).archivedAt, null, 'the live digest is kept');
-    // Adopted: the worker's next turn cancels it on the new server too (it used to stay queued forever).
-    await host2.emit('agent.turn_started', { agent });
-    await until(async () => (await b.backend.getAgent(d1.id)).archivedAt, 8000, 'adopted digest archived on turn_started');
+    await settle(200);
+    assert.equal(doneOf(w.id).length, 1, 'persisted digested-turns.json skips replayed turn_ended after restart');
+    assert.equal((await digestsOf(b, w.id)).length, 0, 'zero digest agents spawned');
   } finally {
     host2?.dispose?.();
     await b.close();
   }
 });
 
-test('idea-62: a digest left open for an older turn is archived when the worker\'s next turn ends, so one worker never holds two', async () => {
+test('idea-150: after a server restart, a newer turn_ended (different turnId) still gets an inline [done] with zero digest agents', async () => {
   const b = await boot({ agy: true });
   let host2 = null;
+  const doneOf = (id) => teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(id));
   try {
     const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'build thing' }, { initialPrompt: 'PASS: built' }));
-    holdDigests(b, w.id);
-    const d1 = await until(async () => (await digestsOf(b, w.id))[0], 8000, 'first digest');
+    await until(() => doneOf(w.id).length === 1, 8000, 'first inline done');
     host2 = await createRunnerHookHost(b.backend, { startWatcher: false });
     const agent = await b.backend.getAgent(w.id);
     // The worker ran another turn while the server was down (turn_started was history, only the turn end replays).
     await host2.emit('agent.turn_ended', { agent, turnId: '9999', outcome: { kind: 'completed' } });
-    const d2 = await until(async () => (await digestsOf(b, w.id)).find((a) => a.id !== d1.id), 8000, 'digest for the newer turn');
-    await until(async () => (await b.backend.getAgent(d1.id)).archivedAt, 8000, 'older open digest archived');
-    assert.deepEqual((await digestsOf(b, w.id, { archived: false })).map((a) => a.id), [d2.id], 'one open digest per worker');
+    await until(() => doneOf(w.id).length === 2, 8000, 'inline done for newer turn');
+    assert.equal((await digestsOf(b, w.id)).length, 0, 'zero digest agents spawned');
   } finally {
     host2?.dispose?.();
     await b.close();
@@ -875,9 +839,10 @@ test('idea-62: the stale-digest sweep archives an orphaned digest (no waiter lef
   const b = await boot({ agy: true });
   let host2 = null;
   try {
-    const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'sweep thing' }, { initialPrompt: 'PASS: swept' }));
-    holdDigests(b, w.id);
-    const d1 = await until(async () => (await digestsOf(b, w.id))[0], 8000, 'digest');
+    // Seed a worker with no job (so inline digest skips it) and a pre-existing orphaned digest agent on the backend.
+    const w = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker' }, { initialPrompt: 'PASS: swept' }));
+    await until(async () => (await b.backend.getAgent(w.id)).status === 'idle', 8000, 'worker idle');
+    const d1 = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', profile: 'Pre-check - Flash', digestFor: w.id }, { initialPrompt: 'HOLD: digest' }));
     host2 = await createRunnerHookHost(b.backend, { startWatcher: false });
     assert.deepEqual(await host2.dispose.sweepStaleDigests(Date.now()), [], 'a digest younger than the stale age is kept');
     assert.equal((await b.backend.getAgent(d1.id)).archivedAt, null);
@@ -887,9 +852,9 @@ test('idea-62: the stale-digest sweep archives an orphaned digest (no waiter lef
     const done = await until(() => teamLog().find((e) => e.type === 'done' && (e.refs ?? []).includes(w.id) && /^UNVERIFIED \(digest orphaned\)/.test(e.text)), 4000, 'UNVERIFIED verdict');
     assert.match(done.text, /echo:PASS: swept/);
     // A days-old orphan (the live backlog on first deploy) is archived without a late verdict.
-    const w2 = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', job: 'old thing' }, { initialPrompt: 'PASS: old' }));
-    holdDigests(b, w2.id);
-    const d2 = await until(async () => (await digestsOf(b, w2.id))[0], 8000, 'second digest');
+    const w2 = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker' }, { initialPrompt: 'PASS: old' }));
+    await until(async () => (await b.backend.getAgent(w2.id)).status === 'idle', 8000, 'worker 2 idle');
+    const d2 = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker', profile: 'Pre-check - Flash', digestFor: w2.id }, { initialPrompt: 'HOLD: digest' }));
     assert.deepEqual(await host2.dispose.sweepStaleDigests(Date.now() + 3 * 24 * 60 * 60_000), [d2.id]);
     await settle(200);
     assert.ok(!teamLog().some((e) => e.type === 'done' && (e.refs ?? []).includes(w2.id) && /digest orphaned/.test(e.text)), 'no late verdict for a days-old orphan');

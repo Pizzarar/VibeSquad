@@ -1,6 +1,5 @@
-// idea-207 H1/H2/M1: a digest whose turn dies on a transient EOF gets the A4 retry and logs ONE real verdict; UNVERIFIED only once
-// retries are exhausted; the digest is archived exactly once, after the retry loop. Drives the REAL runner-hooks facade
-// (waitForFinish over a fake runner timeline) and the real plugin hooks, so neither the wait nor the archive is mocked away.
+// SPAWN_LEAKS_1213 #5: inline/deterministic worker turn digesting (zero digest agent boots) + Art Director duet skip,
+// plus idea-524 (laneLeadHasFinal dedupe), idea-218 L1 (executing digest profile helpers), and M1 (waitForFinish turn floor).
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,6 +23,7 @@ writeFileSync(
 
 const { createRunnerHookHost } = await import('../server/backend/runner-hooks.mjs');
 const { addWatch } = await import('../server/watch-sets.mjs');
+const { formatInlineDigest, INLINE_DIGEST_MAX } = await import('../server/hooks/agent-duties.ts');
 
 const LOG = path.join(VS_HOME, 'teams', 'vibesquad', 'log.jsonl');
 const teamLog = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -39,18 +39,14 @@ const until = async (fn, ms, what) => {
 };
 
 /**
- * A fake runner backend. Each digest turn plays the next entry of `turns`:
- *  'claude-eof': the claude adapter's result error (error item, then idle)
- *  'acp-eof':    an ACP turn that streamed some text, then the prompt rejected on EOF (runner/adapters/acp.mjs: error, then idle)
- *  'verdict':    the digest runs `vs log done` (a team-log entry) and replies
- * Like the runner, a turn shows `running` a couple of polls after its prompt, the status goes idle BEFORE the lifecycle
- * turn_ended reaches the hooks (the A4 retry is scheduled late), and a send to an archived agent throws "is not running".
+ * A fake runner backend for driving agent-duties hooks (inline digesting + watch pings + waitForFinish tests).
  */
-function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
+function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · thing', workerProfile = undefined, workerRole = undefined, workerModel = undefined, workerLabels = {}, workerFinal = 'PASS: built thing', workerStatus = 'idle' } = {}) {
   const agents = new Map();
   const timelines = new Map();
   const archived = [];
   const sends = [];
+  const created = [];
   let seq = 0;
   let host = null;
   let n = 0;
@@ -60,7 +56,7 @@ function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
   };
   const playTurn = async (id) => {
     const kind = turns[n++] ?? 'verdict';
-    await sleep(40); // queued/starting: still idle on the first polls after the prompt (M1 window)
+    await sleep(40);
     agents.get(id).status = 'running';
     await sleep(30);
     let outcome = { kind: 'completed' };
@@ -77,7 +73,7 @@ function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
       push(id, { type: 'assistant_message', text: 'Logged.' });
     }
     agents.get(id).status = 'idle';
-    await sleep(60); // the lifecycle stream trails the status the waiter polls
+    await sleep(60);
     await host.emit('agent.turn_ended', { agent: { ...agents.get(id) }, turnId: String(seq), outcome });
   };
   const backend = {
@@ -95,6 +91,7 @@ function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
     },
     async createAgent({ config, prompt, labels }) {
       const id = `rn-dig-${agents.size}`;
+      created.push({ id, config, prompt, labels });
       agents.set(id, { id, title: config.title, cwd: config.cwd, provider: config.provider, modeId: config.modeId, status: 'idle', labels: { ...labels }, archivedAt: null, createdAt: new Date().toISOString() });
       timelines.set(id, []);
       push(id, { type: 'user_message', text: prompt });
@@ -103,10 +100,10 @@ function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
     },
     async sendAgentPrompt(id, text) {
       const a = agents.get(id);
-      if (!a || a.archivedAt) throw new Error(`agent ${id} is not running`); // runner/runner.mjs send()
+      if (!a || a.archivedAt) throw new Error(`agent ${id} is not running`);
       sends.push({ id, text });
       push(id, { type: 'user_message', text });
-      if (a.labels?.digestFor) void playTurn(id); // a lead woken by a watch ping plays no digest turn
+      if (a.labels?.digestFor) void playTurn(id);
       return { queued: false };
     },
     async archiveAgent(id) {
@@ -118,17 +115,27 @@ function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
     async cancelAgent() {},
     async deleteHeartbeat() {},
   };
-  agents.set(workerId, { id: workerId, title: 'Bug1 · thing', cwd: CWD, provider: 'claude', status: 'idle', labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'worker', job: 'j' }, archivedAt: null });
+  agents.set(workerId, {
+    id: workerId,
+    title: workerTitle,
+    cwd: CWD,
+    provider: 'claude',
+    ...(workerModel !== undefined ? { model: workerModel } : {}),
+    ...(workerProfile !== undefined ? { profile: workerProfile } : {}),
+    ...(workerRole !== undefined ? { role: workerRole } : {}),
+    status: workerStatus,
+    labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'worker', job: 'j', ...workerLabels },
+    archivedAt: null,
+  });
   timelines.set(workerId, []);
   push(workerId, { type: 'user_message', text: 'build thing' });
-  push(workerId, { type: 'assistant_message', text: 'PASS: built thing' });
+  if (workerFinal !== null) push(workerId, { type: 'assistant_message', text: workerFinal });
   for (const a of extraAgents) {
     agents.set(a.id, { ...a, labels: { ...a.labels } });
     timelines.set(a.id, []);
   }
   return {
-    backend, agents, archived, sends,
-    /** The worker runs another turn that ends with `text` (a later round: a different final). */
+    backend, agents, archived, sends, created,
     workerTurn: (text) => {
       push(workerId, { type: 'user_message', text: 'fix round' });
       push(workerId, { type: 'assistant_message', text });
@@ -138,89 +145,282 @@ function fakeRunner(turns, workerId, { extraAgents = [] } = {}) {
   };
 }
 
-async function run(turns, workerId, { cappedProviders = [] } = {}) {
-  const f = fakeRunner(turns, workerId);
-  // retryBaseMs 1200: the A4 resend goes out well after the waiter's next poll (also the old 1s poll), so a waiter that
-  // archives or gives up on the failed turn (H1/H2) is caught instead of being masked by a retry that already finished.
-  const host = await createRunnerHookHost(f.backend, { startWatcher: false, deps: { retryBaseMs: 1200, cappedProviders }, pollMs: 20 });
+// --- Pure unit tests for formatInlineDigest ---
+
+test('formatInlineDigest: normal non-reviewer worker messages (M2 heuristic & markdown heading skip)', () => {
+  const impl = { labels: { profile: 'Implement' } };
+  assert.equal(formatInlineDigest('PASS: built thing', impl), 'PASS: built thing');
+  assert.equal(formatInlineDigest('FAIL: 2 tests red', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('Summary:\nPASS: 12/12 green', impl), 'PASS: 12/12 green');
+  assert.equal(formatInlineDigest('Updated config.ts, 0 errors, 14 tests passing.', impl), 'PASS: Updated config.ts, 0 errors, 14 tests passing.');
+  // M2: success reports mentioning "error handling" or "Previously-failing" / "0 failures" must never get FAIL:
+  assert.equal(
+    formatInlineDigest('Fixed the error handling in foo.ts; all 12 tests pass.', impl),
+    'PASS: Fixed the error handling in foo.ts; all 12 tests pass.',
+  );
+  assert.equal(
+    formatInlineDigest('Previously-failing test now passes; 0 failures.', impl),
+    'PASS: Previously-failing test now passes; 0 failures.',
+  );
+  // M2: skip pure markdown headings (## Summary, # Report) to pick the first substantive line
+  assert.equal(
+    formatInlineDigest('## Summary\nFixed the error handling in foo.ts; all 12 tests pass.', impl),
+    'PASS: Fixed the error handling in foo.ts; all 12 tests pass.',
+  );
+  assert.equal(
+    formatInlineDigest('# Report\n## Summary\nPreviously-failing test now passes; 0 failures.', impl),
+    'PASS: Previously-failing test now passes; 0 failures.',
+  );
+  // M2: explicit FAIL / BLOCKED start or explicit non-zero failure counts (1 failed / 3 failing / fail 2) -> FAIL:
+  assert.equal(formatInlineDigest('BLOCKED: missing staging credentials', impl), 'FAIL: BLOCKED: missing staging credentials');
+  assert.equal(formatInlineDigest('## Summary\nBLOCKED: waiting on schema migration', impl), 'FAIL: BLOCKED: waiting on schema migration');
+  assert.equal(formatInlineDigest('Failed to compile server/hooks/agent-duties.ts', impl), 'FAIL: Failed to compile server/hooks/agent-duties.ts');
+  assert.equal(formatInlineDigest('TypeError: cannot read property x\n1 failed, 11 passed.', impl), 'FAIL: TypeError: cannot read property x');
+  assert.equal(formatInlineDigest('Mocha suite finished: 3 failing', impl), 'FAIL: Mocha suite finished: 3 failing');
+  assert.equal(formatInlineDigest('node --test output:\nℹ pass 10\nℹ fail 2', impl), 'FAIL: node --test output:');
+  assert.equal(formatInlineDigest('node --test output:\nℹ pass 12\nℹ fail 0', impl), 'PASS: node --test output:');
+  assert.equal(formatInlineDigest('', impl), null);
+  assert.equal(formatInlineDigest('   \n  ', impl), null);
+  assert.equal(formatInlineDigest('still running tests...', impl), null);
+  assert.equal(formatInlineDigest('working on it', impl), null);
+  const longLine = 'PASS: ' + 'a'.repeat(300);
+  const capped = formatInlineDigest(longLine, impl);
+  assert.ok(capped && capped.length <= INLINE_DIGEST_MAX, `capped to <= ${INLINE_DIGEST_MAX} chars (got ${capped?.length})`);
+});
+
+test('formatInlineDigest: reviewer verdicts preserved byte-for-byte with R2 reviewer= stamp, NO-VERDICT when missing', () => {
+  const rev = { title: 'Review - Gemini', labels: { profile: 'Review - Gemini' } };
+  assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', rev), 'PASS 0/0/1 abc1234 reviewer=Review - Gemini');
+  assert.equal(
+    formatInlineDigest('Summary first\nPASS 0/0/1 abc1234\nLooks good', rev),
+    'PASS 0/0/1 abc1234 reviewer=Review - Gemini — Summary first',
+  );
+  assert.equal(
+    formatInlineDigest('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md', rev),
+    'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md reviewer=Review - Gemini',
+  );
+  assert.equal(
+    formatInlineDigest('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md\nMissing cost table', rev),
+    'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md reviewer=Review - Gemini — Missing cost table',
+  );
+  // M1: R2 role-name reviewer stamp includes actual model (`reviewer=<profile> · <model>`), with live worker.model winning over vs.model
+  const r2Rev = { title: 'Review', model: 'gemini-4-pro', labels: { profile: 'Review', 'vs.model': 'gemini-4-pro' } };
+  assert.equal(
+    formatInlineDigest('PASS 0/0/1 abc1234\nClean.', r2Rev),
+    'PASS 0/0/1 abc1234 reviewer=Review · gemini-4-pro — Clean.',
+  );
+  const switchedRev = { title: 'Review', model: 'claude-opus-5-5', labels: { profile: 'Review', 'vs.model': 'gemini-4-pro' } };
+  assert.equal(
+    formatInlineDigest('PASS 0/0/0 abc1234', switchedRev),
+    'PASS 0/0/0 abc1234 reviewer=Review · claude-opus-5-5',
+  );
+  const labelModelRev = { profile: 'Review', labels: { 'vs.model': 'gemini-4-pro' } };
+  assert.equal(
+    formatInlineDigest('PASS 0/0/0 abc1234', labelModelRev),
+    'PASS 0/0/0 abc1234 reviewer=Review · gemini-4-pro',
+  );
+  // Title-only reviewer with no profile gets no reviewer= stamp; 200-char cap respected cleanly with stamp + long extra line
+  assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', { title: 'Review' }), 'PASS 0/0/1 abc1234');
+  const longRev = formatInlineDigest('PASS 0/0/1 abc1234\n' + 'x'.repeat(250), r2Rev);
+  assert.ok(longRev && longRev.length <= INLINE_DIGEST_MAX, `reviewer line capped to <= ${INLINE_DIGEST_MAX} (got ${longRev?.length})`);
+  assert.match(longRev, /^PASS 0\/0\/1 abc1234 reviewer=Review · gemini-4-pro — x+…$/);
+  const noV = formatInlineDigest('PASS looks fine to me', rev);
+  assert.equal(noV, 'NO-VERDICT: PASS looks fine to me');
+  assert.ok(!noV.startsWith('PASS'), 'reviewer without verdict line never logs PASS');
+});
+
+// --- Integration tests via createRunnerHookHost (zero agents.create calls) ---
+
+test('(a) normal worker completion -> inline [done] logged, 0 agents.create calls', async () => {
+  const workerId = 'rn-w-inline-normal';
+  const f = fakeRunner([], workerId, { workerFinal: 'PASS: built thing' });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
   f.setHost(host);
   try {
     await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
-    const [dig] = await until(() => (f.digestIds().length ? f.digestIds() : null), 2000, 'digest spawned');
-    const doneEntries = () => teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
-    // Settled: an entry for the turn is in, and every digest (the primary and any idea-218 alternate) is archived.
-    await until(() => doneEntries().length && f.digestIds().every((id) => f.archived.includes(id)), 30000, 'digest(s) settled');
-    await sleep(400); // anything late (a second verdict, a fallback, a second archive, a third digest) lands here
-    const entries = doneEntries();
-    return { ...f, dig, entries };
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    assert.equal(f.created.length, 0, 'zero digest agents created');
+    assert.deepEqual(entries.map((e) => e.text), ['PASS: built thing']);
+    assert.equal(entries[0].verdict, undefined, 'non-reviewer has no attested verdict');
   } finally {
     host.dispose();
   }
-}
-
-test('H1/M1: a Claude digest whose turn 1 dies on EOF gets the A4 retry; one real verdict, no UNVERIFIED, archived once', async () => {
-  const r = await run(['claude-eof', 'verdict'], 'rn-w-claude');
-  assert.equal(r.digestIds().length, 1, 'one digest');
-  assert.equal(r.sends.filter((s) => s.id === r.dig && /transient network error/.test(s.text)).length, 1, 'the retry reached the (unarchived) digest');
-  assert.deepEqual(r.entries.map((e) => e.text), ['PASS: real verdict for rn-w-claude'], 'exactly one verdict, the real one');
-  assert.deepEqual(r.archived, [r.dig], 'archived exactly once, after the retry');
 });
 
-test('H2: an ACP turn that errors then goes idle is a failed turn: retried, then one real verdict', async () => {
-  const r = await run(['acp-eof', 'verdict'], 'rn-w-acp');
-  assert.equal(r.sends.filter((s) => s.id === r.dig).length, 1, 'one A4 resend');
-  assert.deepEqual(r.entries.map((e) => e.text), ['PASS: real verdict for rn-w-acp']);
-  assert.deepEqual(r.archived, [r.dig]);
+test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= stamp + attested verdict, 0 agents.create calls', async () => {
+  const workerId = 'rn-w-rev-pass';
+  const f = fakeRunner([], workerId, {
+    workerTitle: 'Review',
+    workerModel: 'gemini-4-pro',
+    workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro' },
+    workerFinal: 'PASS 0/0/1 abc1234\nMinor nit on docs.',
+  });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    assert.equal(f.created.length, 0, 'zero digest agents created');
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, 'PASS 0/0/1 abc1234 reviewer=Review · gemini-4-pro — Minor nit on docs.');
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line: 'PASS 0/0/1 abc1234' });
+  } finally {
+    host.dispose();
+  }
 });
 
-test('retries exhausted, no alternate (claude + opencode capped): two resends, then exactly one UNVERIFIED, archived once', async () => {
-  const r = await run(['claude-eof', 'acp-eof', 'claude-eof'], 'rn-w-dead', { cappedProviders: ['claude', 'opencode'] });
-  assert.equal(r.digestIds().length, 1, 'no alternate: never respawned');
-  assert.equal(r.sends.filter((s) => s.id === r.dig).length, 2, 'MAX_RETRIES resends');
-  assert.equal(r.entries.length, 1, 'one entry for the turn');
-  assert.match(r.entries[0].text, /^UNVERIFIED \(digest failed\): PASS: built thing/);
-  assert.deepEqual(r.archived, [r.dig]);
+test('(b2) L1: formatInlineDigest and attestedVerdict share the full worker descriptor (top-level profile/role never disagree)', async () => {
+  // Top-level profile='Implement' overrides reviewer-shaped title for BOTH formatInlineDigest and attestedVerdict
+  const implId = 'rn-w-l1-impl';
+  const fImpl = fakeRunner([], implId, {
+    workerTitle: 'Review - Gemini',
+    workerProfile: 'Implement',
+    workerFinal: 'Fixed the error handling in foo.ts; all 12 tests pass.',
+  });
+  const host1 = await createRunnerHookHost(fImpl.backend, { startWatcher: false, pollMs: 20 });
+  fImpl.setHost(host1);
+  try {
+    await host1.emit('agent.turn_ended', { agent: await fImpl.backend.getAgent(implId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(implId));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, 'PASS: Fixed the error handling in foo.ts; all 12 tests pass.');
+    assert.equal(entries[0].verdict, undefined);
+  } finally {
+    host1.dispose();
+  }
+
+  // Top-level profile='Review' with non-reviewer title is detected as a reviewer by BOTH formatInlineDigest and attestedVerdict
+  const revId = 'rn-w-l1-rev';
+  const fRev = fakeRunner([], revId, {
+    workerTitle: 'check unit',
+    workerProfile: 'Review',
+    workerModel: 'claude-opus-5-5',
+    workerFinal: 'PASS 0/0/0 abc1234\nAll clean.',
+  });
+  const host2 = await createRunnerHookHost(fRev.backend, { startWatcher: false, pollMs: 20 });
+  fRev.setHost(host2);
+  try {
+    await host2.emit('agent.turn_ended', { agent: await fRev.backend.getAgent(revId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(revId));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, 'PASS 0/0/0 abc1234 reviewer=Review · claude-opus-5-5 — All clean.');
+    assert.deepEqual(entries[0].verdict, { reviewer: revId, profile: 'Review', line: 'PASS 0/0/0 abc1234' });
+  } finally {
+    host2.dispose();
+  }
 });
 
-const EXHAUST = ['claude-eof', 'acp-eof', 'claude-eof']; // turn 1 + MAX_RETRIES resends, all EOF
-
-test('idea-218: primary EOF through its retries -> respawned ONCE on the failover alternate (Check - Haiku); one real verdict, each archived once', async () => {
-  const r = await run([...EXHAUST, 'verdict'], 'rn-w-alt');
-  const ids = r.digestIds();
-  assert.equal(ids.length, 2, 'primary + one alternate');
-  const [primary, alt] = ids.map((id) => r.agents.get(id));
-  assert.equal(primary.labels.profile, 'pre-check', 'idea-1707: spawned by role');
-  assert.equal(primary.provider, 'antigravity-cli');
-  assert.equal(alt.labels.profile, 'pre-check', 'idea-1707: the role + a claude/haiku route override, not the old Check - Haiku name');
-  assert.equal(alt.labels['vs.route-override'], 'provider=claude model=claude-haiku-5-5');
-  assert.equal(alt.provider, 'claude', 'a different provider');
-  assert.equal(alt.labels.digestFor, 'rn-w-alt');
-  assert.equal(r.sends.filter((s) => s.id === primary.id).length, 2, 'the primary got its MAX_RETRIES resends first');
-  assert.deepEqual(r.entries.map((e) => e.text), ['PASS: real verdict for rn-w-alt'], 'exactly one entry: the alternate verdict, no UNVERIFIED');
-  assert.deepEqual(r.archived, [primary.id, alt.id], 'each archived exactly once, the primary before the alternate spawned');
+test('(c) reviewer with FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md -> exact verdict line preserved, 0 agents.create calls', async () => {
+  const workerId = 'rn-w-rev-docs';
+  const f = fakeRunner([], workerId, {
+    workerTitle: 'Review - Gemini',
+    workerLabels: { profile: 'Review - Gemini' },
+    workerFinal: 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md\nMissing baseline metric.',
+  });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    assert.equal(f.created.length, 0, 'zero digest agents created');
+    assert.equal(entries.length, 1);
+    assert.ok(entries[0].text.startsWith('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md'), `got: ${entries[0].text}`);
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review - Gemini', line: 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md' });
+  } finally {
+    host.dispose();
+  }
 });
 
-test('idea-218: the alternate skips capped providers; claude capped -> Mechanical - DSF (build), never plan-mode Audit - DSF', async () => {
-  const r = await run([...EXHAUST, 'verdict'], 'rn-w-skip', { cappedProviders: ['claude'] });
-  const ids = r.digestIds();
-  assert.equal(ids.length, 2);
-  const alt = r.agents.get(ids[1]);
-  // L1: the failover chain's opencode pick is Audit - DSF (plan mode: no tool execution, so no `vs log done --digest`).
-  assert.equal(alt.labels.profile, 'Mechanical - DSF', 'the executing same-model opencode profile');
-  assert.equal(alt.modeId, 'build', 'a mode that can run the vs command');
-  assert.equal(alt.provider, 'opencode');
-  assert.deepEqual(r.entries.map((e) => e.text), ['PASS: real verdict for rn-w-skip']);
-  assert.deepEqual(r.archived, ids);
+test('(d) reviewer with no verdict line -> NO-VERDICT: ..., never PASS, 0 agents.create calls', async () => {
+  const workerId = 'rn-w-rev-noverdict';
+  const f = fakeRunner([], workerId, {
+    workerTitle: 'Review - Gemini',
+    workerLabels: { profile: 'Review - Gemini' },
+    workerFinal: 'PASS everything looks great',
+  });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    assert.equal(f.created.length, 0, 'zero digest agents created');
+    assert.equal(entries.length, 1);
+    assert.match(entries[0].text, /^NO-VERDICT: /);
+    assert.ok(!entries[0].text.startsWith('PASS'));
+    assert.equal(entries[0].verdict, undefined, 'no attested verdict when verdict line is missing');
+  } finally {
+    host.dispose();
+  }
 });
 
-test('idea-218: the alternate also fails through its retries -> no third digest, exactly one UNVERIFIED, both archived once', async () => {
-  const r = await run([...EXHAUST, ...EXHAUST], 'rn-w-both');
-  const ids = r.digestIds();
-  assert.equal(ids.length, 2, 'respawned once, never twice');
-  assert.equal(r.sends.filter((s) => s.id === ids[1]).length, 2, 'the alternate gets its own A4 retries');
-  assert.equal(r.entries.length, 1, 'one entry for the turn');
-  assert.match(r.entries[0].text, /^UNVERIFIED \(digest failed\): PASS: built thing/);
-  assert.deepEqual(r.archived, ids, 'each archived exactly once');
+test('(e) Art Director duet (isDuetDirector) -> skipped, 0 agents.create calls, 0 [done] entries; Art Painter still digests', async () => {
+  const dirId = 'rn-w-art-dir';
+  const fDir = fakeRunner([], dirId, {
+    workerTitle: 'Art Director · sprites',
+    workerLabels: { profile: 'Art Director', job: 'sprite-sheet' },
+    workerFinal: 'PASS: feedback sent to painter',
+  });
+  const host1 = await createRunnerHookHost(fDir.backend, { startWatcher: false, pollMs: 20 });
+  fDir.setHost(host1);
+  try {
+    await host1.emit('agent.turn_ended', { agent: await fDir.backend.getAgent(dirId), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(fDir.created.length, 0, 'zero digest agents created for Art Director');
+    assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(dirId)).length, 0, 'zero [done] entries for Art Director');
+  } finally {
+    host1.dispose();
+  }
+
+  const paintId = 'rn-w-art-painter';
+  const fPaint = fakeRunner([], paintId, {
+    workerTitle: 'Art Painter · sprites',
+    workerLabels: { profile: 'Art Painter', job: 'sprite-sheet' },
+    workerFinal: 'PASS: final sprite sheet exported',
+  });
+  const host2 = await createRunnerHookHost(fPaint.backend, { startWatcher: false, pollMs: 20 });
+  fPaint.setHost(host2);
+  try {
+    await host2.emit('agent.turn_ended', { agent: await fPaint.backend.getAgent(paintId), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(fPaint.created.length, 0, 'zero digest agents created for Art Painter');
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(paintId));
+    assert.deepEqual(entries.map((e) => e.text), ['PASS: final sprite sheet exported']);
+  } finally {
+    host2.dispose();
+  }
+});
+
+test('(f) replay (persisted turnId), busy worker, and moved turnEpoch are skipped properly', async () => {
+  const workerId = 'rn-w-guards';
+  const f = fakeRunner([], workerId, { workerFinal: 'PASS: guard check' });
+  const host1 = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host1);
+  try {
+    // Busy worker: skipped
+    f.agents.get(workerId).status = 'running';
+    await host1.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't-busy', outcome: { kind: 'completed' } });
+    assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId)).length, 0, 'busy worker skipped');
+
+    // Now idle: logs once and persists turnId 't-persist'
+    f.agents.get(workerId).status = 'idle';
+    await host1.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't-persist', outcome: { kind: 'completed' } });
+    assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId)).length, 1, 'idle worker logged once');
+
+    // Duplicate same turnId in same host: skipped
+    await host1.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't-persist', outcome: { kind: 'completed' } });
+    assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId)).length, 1, 'duplicate turnId skipped');
+  } finally {
+    host1.dispose();
+  }
+
+  // Fresh host (simulating server restart): replayed turnId 't-persist' is skipped via digested-turns.json
+  const host2 = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host2);
+  try {
+    await host2.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't-persist', outcome: { kind: 'completed' } });
+    assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId)).length, 1, 'replayed turnId after restart skipped');
+    assert.equal(f.created.length, 0, 'zero digest agents created');
+  } finally {
+    host2.dispose();
+  }
 });
 
 // idea-524: the lane lead (lead-1) and the Squad Overlord (ovl, hub lane), both live, for the watch-ping cases below.
@@ -230,10 +430,10 @@ const OVERLORD = { id: 'ovl', title: 'Overlord', cwd: CWD, provider: 'claude', s
 /**
  * idea-524: `owner`'s watch on the worker fires on its final through the REAL watch engine and wake path (the ping is sent to
  * the owner, which marks the final forwarded on delivery); then (optionally after a later turn with a different final) the
- * worker's digest fails through every retry and the alternate, so the UNVERIFIED fallback runs. Returns the worker's [done] entries.
+ * worker's turn_ended runs inline digesting. Returns { entries, created }.
  */
-async function watchPingThenFailedDigest(workerId, owner, { laterFinal = '' } = {}) {
-  const f = fakeRunner([...EXHAUST, ...EXHAUST], workerId, { extraAgents: [LEAD, OVERLORD] });
+async function watchPingThenInlineDigest(workerId, owner, { laterFinal = '' } = {}) {
+  const f = fakeRunner([], workerId, { extraAgents: [LEAD, OVERLORD] });
   const clock = { t: Date.now() };
   const { id: setId } = addWatch({ owner, team: 'vibesquad', lane: 'bug-chaser', items: [{ kind: 'agent', ref: workerId }] }, { home: VS_HOME, now: clock.t });
   const host = await createRunnerHookHost(f.backend, {
@@ -256,30 +456,34 @@ async function watchPingThenFailedDigest(workerId, owner, { laterFinal = '' } = 
     assert.match(ping.text, /PASS: built thing/, 'the ping carried the worker final');
     if (laterFinal) f.workerTurn(laterFinal);
     await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: laterFinal ? 't2' : 't1', outcome: { kind: 'completed' } });
-    // Both digests (primary + idea-218 alternate) are archived after their failed retries; the fallback ran (or skipped) by then.
-    await until(() => f.digestIds().length && f.digestIds().every((id) => f.archived.includes(id)), 30000, 'digest(s) settled');
-    await sleep(400); // anything late (a UNVERIFIED fallback) lands here
-    return teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    await sleep(100);
+    return {
+      entries: teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId)),
+      created: f.created,
+    };
   } finally {
     host.dispose();
   }
 }
 
-test('idea-524: the lane lead\'s own watch ping already delivered the final -> a failed digest logs no duplicate UNVERIFIED [done]', async () => {
-  const entries = await watchPingThenFailedDigest('rn-w-dup', 'lead-1');
-  assert.equal(entries.length, 0, 'no duplicate UNVERIFIED [done] for a verdict the lead already received: ' + JSON.stringify(entries));
+test('idea-524: the lane lead\'s own watch ping already delivered the final -> inline digest logs no duplicate [done]', async () => {
+  const { entries, created } = await watchPingThenInlineDigest('rn-w-dup', 'lead-1');
+  assert.equal(created.length, 0, 'zero digest agents created');
+  assert.equal(entries.length, 0, 'no duplicate [done] for a verdict the lead already received: ' + JSON.stringify(entries));
 });
 
-test('idea-524 H1: an Overlord\'s watch ping does not suppress the lane lead\'s UNVERIFIED [done] (recipient-scoped)', async () => {
-  const entries = await watchPingThenFailedDigest('rn-w-ovl', 'ovl');
+test('idea-524 H1: an Overlord\'s watch ping does not suppress the lane lead\'s inline [done] (recipient-scoped)', async () => {
+  const { entries, created } = await watchPingThenInlineDigest('rn-w-ovl', 'ovl');
+  assert.equal(created.length, 0, 'zero digest agents created');
   assert.equal(entries.length, 1, JSON.stringify(entries));
-  assert.match(entries[0].text, /^UNVERIFIED \(digest failed\): PASS: built thing/);
+  assert.equal(entries[0].text, 'PASS: built thing');
 });
 
 test('idea-524: a later turn with a different final is not suppressed by the earlier forwarded final', async () => {
-  const entries = await watchPingThenFailedDigest('rn-w-later', 'lead-1', { laterFinal: 'FAIL: second round broke' });
+  const { entries, created } = await watchPingThenInlineDigest('rn-w-later', 'lead-1', { laterFinal: 'FAIL: second round broke' });
+  assert.equal(created.length, 0, 'zero digest agents created');
   assert.equal(entries.length, 1, JSON.stringify(entries));
-  assert.match(entries[0].text, /^UNVERIFIED \(digest failed\): FAIL: second round broke/);
+  assert.equal(entries[0].text, 'FAIL: second round broke');
 });
 
 test('idea-218 L1: a plan/read-only pick is swapped for an executing worker profile on its provider, or skipped when it has none', async () => {
