@@ -23,15 +23,14 @@
 // auto-drained leads that are alive after the restart, and deadline laggards — gets a wake (idempotent, never double-waking).
 // Dead/archived leads (gone before the restart and still archived, or archived after) are not resurrected; they are reported
 // in restart-done's woken/skipped counts with reasons.
-// idea-674 (restart windows): a NON-urgent request is recorded `queued` for the next fixed UTC window (DEFAULT_WINDOWS_UTC,
-// VS_RESTART_WINDOWS) and asks nobody, holds no runner drain and has no running deadline until then:
-//
-//   queued    --(another non-urgent request: tip/needs/scope folded in, tips[] kept)--> queued
-//   queued    --(now >= windowAt: deadline = now + deadlineMin)--> requested (then the drain above, same tick)
-//   queued    --(--urgent request: folded in, deadline = now + deadlineMin)--> requested
-//   queued    --(vs restart abort)--> aborted (no lead was ever asked: no lead message)
-//
-// `--urgent [--reason]` keeps the immediate `requested` path. Any request while one is requested..firing is refused as before.
+// idea-2525 / idea-1591: requests drain immediately by default (--urgent is a compatibility alias).
+//   idle/terminal + --window -> queued, no asks, hold or running deadline until windowAt (idea-674)
+//   queued + --window -> fold, keep the window and longest duration. Abort sends no lead message.
+//   queued + immediate or window opens -> requested with a fresh deadline
+//   requested/draining + immediate -> fold in place, keep acknowledgments and never extend the deadline
+//   ready/firing + immediate -> create or fold current.next (chained, no drain or deadline yet)
+//   done -> atomically archive and activate next. Aborted -> cancel next too, never retry a failed fire.
+//   --window during an active drain/fire -> conflict. Never restart deferred work early or delay an active drain.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,7 +50,7 @@ import { toAgent } from "./backend/runner-backend.mjs";
 import { listWatches } from "./watch-sets.mjs";
 
 export const REQUEST_FILE = "restart-request.json";
-export const STATES = Object.freeze(["queued", "requested", "draining", "ready", "firing", "done", "aborted"]);
+export const STATES = Object.freeze(["chained", "queued", "requested", "draining", "ready", "firing", "done", "aborted"]);
 export const TERMINAL = new Set(["done", "aborted"]);
 export const DEFAULT_DEADLINE_MIN = 30;
 export const MAX_DEADLINE_MIN = 240;
@@ -63,7 +62,7 @@ export const TICK_MS = 15_000;
  */
 export const REQUEST_DRAIN_TTL_MS = 5 * 60_000;
 
-/** idea-674: the fixed daily UTC restart windows a non-urgent request waits for (override: VS_RESTART_WINDOWS="HH:MM,HH:MM"). */
+/** idea-674: the fixed daily UTC restart windows a --window request waits for (override: VS_RESTART_WINDOWS="HH:MM,HH:MM"). */
 export const DEFAULT_WINDOWS_UTC = Object.freeze(["13:00", "21:00"]);
 const WINDOW_RE = /^(\d{1,2}):(\d{2})$/;
 const DAY_MS = 86_400_000;
@@ -126,7 +125,7 @@ export const FIRING_DRAIN_MAX_MS = 15 * 60_000;
  */
 export function requestHoldsDrain(req, now = Date.now()) {
   if (!req || TERMINAL.has(req.state)) return false;
-  if (req.state === "queued") return false; // idea-674: nothing is held (no drain, no asks) before the window opens
+  if (req.state === "queued" || req.state === "chained") return false; // idea-674: nothing is held (no drain, no asks) before the window opens
   if (req.state !== "firing") return true;
   if (req.launch) return false;
   const fired = Date.parse(req.firedAt ?? "");
@@ -211,11 +210,9 @@ export function readRestartRequest(home) {
 /**
  * Record a request (the CLI's `vs restart request`; the caller gate is the CLI's). `requestedBy` is the Overlord's agent id
  * or "owner"; team/lane are where restart-feedback lines are logged.
- * idea-674: non-urgent (the default) -> `queued` for nextRestartWindow(now, windows); a second non-urgent request while one
- * is queued is folded into it (never refused). `urgent` -> `requested` at once (today's path), promoting an open queued
- * request with the new tip folded in. While a request is requested/draining/ready/firing any new one is refused, as before.
+ * Returns the affected request, including a chained successor when the current tip is frozen.
  */
-export function createRestartRequest(home, { tip, requestedBy, team = "", lane = "", needs = "", deadlineMin = DEFAULT_DEADLINE_MIN, scope = "all", urgent = false, reason = "", windows = restartWindows(), now = Date.now(), env = process.env, stamp = undefined } = {}) {
+export function createRestartRequest(home, { tip, requestedBy, team = "", lane = "", needs = "", deadlineMin = DEFAULT_DEADLINE_MIN, scope = "all", window = false, reason = "", windows, now = Date.now(), env = process.env, stamp = undefined } = {}) {
   if (scope !== "all" && scope !== "team") throw new Error("vs restart request: scope must be all or team");
   const t = String(tip ?? "").trim();
   if (!TIP_RE.test(t)) throw new Error(`vs restart request: <tip> must be a commit or branch name (letters, digits, . _ / -), got ${JSON.stringify(String(tip ?? ""))}`);
@@ -233,75 +230,82 @@ export function createRestartRequest(home, { tip, requestedBy, team = "", lane =
     autoBuildNote = `auto-added build to needs (runtime build-stamp ${stampCheck.stampCommit.slice(0, 7)} != tip ${t})`;
   }
   const why = clean(reason, 200);
-  if (why && !urgent) throw new Error("vs restart request: --reason is only for --urgent (a non-urgent request waits for the next restart window)");
   const by = String(requestedBy || "owner");
   return mutateSync(home, (doc) => {
-    const cur = doc.current;
     const at = iso(now);
-    if (cur && cur.state === "queued") {
-      // idea-674: fold into the open queued request (tip = latest, tips[] kept, needs merged, scope only widens).
-      foldInto(cur, { tip: t, by, team: String(team ?? ""), needs: need, scope, at });
-      if (autoBuildNote) event(cur, at, autoBuildNote);
-      if (urgent) {
-        cur.state = "requested";
-        cur.urgent = true;
-        cur.urgentReason = why;
-        cur.promotedAt = at;
-        cur.requestedAt = at;
-        cur.deadlineMin = min;
-        cur.deadline = iso(now + min * 60_000);
-        event(cur, at, `URGENT by ${by}${why ? ` (${why})` : ""}: promoted from queued (window ${cur.windowAt}), draining now (deadline ${min} min)`);
+    const current = doc.current;
+    const active = current && !TERMINAL.has(current.state);
+    const chain = active && (current.state === "ready" || current.state === "firing");
+    if (active && window && current.state !== "queued") {
+      throw Object.assign(new Error(`vs restart request: cannot schedule --window while ${current.id} is ${current.state}. Retry after it closes.`), { status: 409 });
+    }
+    let req = chain ? current.next : active ? current : null;
+    if (req) {
+      foldInto(req, { tip: t, by, team: String(team ?? ""), needs: need, scope, at });
+      if (req.state === "queued" && !window) {
+        req.promotedAt = at;
+        req.deadlineMin = min;
+        startDrain(req, now);
+        event(req, at, `promoted from queued (window ${req.windowAt}), draining now (deadline ${min} min)`);
+      } else if (req.state === "queued") {
+        req.deadlineMin = Math.max(Number(req.deadlineMin) || DEFAULT_DEADLINE_MIN, min);
+        req.deadline = iso(Date.parse(req.windowAt) + req.deadlineMin * 60_000);
+      } else if (req.state === "chained") {
+        req.deadlineMin = Math.min(req.deadlineMin, min);
+      } else if (req.state === "requested" || req.state === "draining") {
+        req.deadline = iso(Math.min(Date.parse(req.deadline), now + min * 60_000));
       } else {
-        cur.deadlineMin = Math.max(Number(cur.deadlineMin) || DEFAULT_DEADLINE_MIN, min);
-        cur.deadline = iso(Date.parse(cur.windowAt) + cur.deadlineMin * 60_000);
+        throw new Error(`vs restart request: unexpected request state ${req.state}`);
       }
-      return cur;
-    }
-    if (cur && !TERMINAL.has(cur.state)) throw new Error(`vs restart request: ${cur.id} (tip ${cur.tip}) is still ${cur.state}; see vs restart status, or vs restart abort first.`);
-    if (cur) doc.history = [cur, ...doc.history].slice(0, HISTORY_MAX);
-    const base = {
-      id: `rr-${at.replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(2).toString("hex")}`,
-      tip: t,
-      tips: [t],
-      requestedBy: by,
-      team: String(team ?? ""),
-      lane: String(lane ?? ""),
-      needs: need,
-      // idea-371 L1: the runtime restart is machine-wide, so every Squad's leads are asked by default ("all"); "team" asks only the requester's Squad.
-      scope,
-      createdAt: at,
-      deadlineMin: min,
-    };
-    const extraEvents = autoBuildNote ? [{ at, text: autoBuildNote }] : [];
-    if (urgent) {
-      doc.current = {
-        ...base,
-        urgent: true,
-        urgentReason: why,
-        requestedAt: at,
-        deadline: iso(now + min * 60_000),
-        state: "requested",
-        asked: {}, drained: {}, gone: {}, held: null,
-        events: [{ at, text: `URGENT request by ${by}${why ? ` (${why})` : ""} (deadline ${min} min)` }, ...extraEvents],
-      };
     } else {
-      const win = nextRestartWindow(now, windows);
-      doc.current = {
-        ...base,
-        urgent: false,
-        windowAt: iso(win),
-        // Projected only: the real deadline is set when the window opens (now + deadlineMin), so leads get the full drain.
-        deadline: iso(win + min * 60_000),
-        state: "queued",
+      req = {
+        id: `rr-${at.replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(2).toString("hex")}`,
+        tip: t, tips: [t], requestedBy: by, team: String(team ?? ""), lane: String(lane ?? ""),
+        needs: need, scope, createdAt: at, deadlineMin: min,
         asked: {}, drained: {}, gone: {}, held: null,
-        events: [{ at, text: `queued by ${by} for the restart window ${iso(win)} (drain deadline ${min} min after it)` }, ...extraEvents],
+        urgent: !window, // legacy JSON field for immediate requests
       };
+      if (chain) {
+        req.state = "chained";
+        req.afterId = current.id;
+        current.next = req;
+        event(req, at, `chained by ${by} after ${current.id}`);
+      } else {
+        if (current) archive(doc);
+        doc.current = req;
+        if (window) {
+          const win = nextRestartWindow(now, windows ?? restartWindows(env));
+          req.state = "queued";
+          req.windowAt = iso(win);
+          req.deadline = iso(win + min * 60_000);
+          event(req, at, `queued by ${by} for the restart window ${iso(win)} (drain deadline ${min} min after it)`);
+        } else {
+          startDrain(req, now);
+          event(req, at, `requested by ${by} (deadline ${min} min)`);
+        }
+      }
     }
-    return doc.current;
+    if (why) {
+      req.reason = why;
+      if (!window) req.urgentReason = why;
+      event(req, at, `reason from ${by} for ${t}: ${why}`);
+    }
+    if (autoBuildNote) event(req, at, autoBuildNote);
+    return req;
   });
 }
 
-/** idea-674: fold a request into the open queued `cur` (mutated). */
+function archive(doc) {
+  doc.history = [doc.current, ...doc.history].slice(0, HISTORY_MAX);
+}
+
+function startDrain(req, now) {
+  req.state = "requested";
+  req.urgent = true;
+  req.requestedAt = iso(now);
+  req.deadline = iso(now + req.deadlineMin * 60_000);
+}
+
 function foldInto(cur, { tip, by, team, needs, scope, at }) {
   const before = cur.tip;
   cur.tips = Array.isArray(cur.tips) && cur.tips.length ? cur.tips : [cur.tip];
@@ -526,11 +530,12 @@ export function tipMatches(token, tip) {
  * log is read from its end and stops at a line stamped before stopMs (append-only; DRAIN_LOG_SLACK_MS covers writers that
  * land out of order), so a loop tick reads only what is new since its last scan.
  */
-export function drainedSince(home, { sinceMs, stopMs = sinceMs, tip }) {
+export function drainedSince(home, { sinceMs, stopMs = sinceMs, tip, tips }) {
   const out = new Map();
   const root = path.join(vsHomeOf(home), "teams");
   let teams = [];
   try { teams = fs.readdirSync(root); } catch { return out; }
+  const accepted = Array.isArray(tips) && tips.length ? tips : [tip];
   const stop = Math.min(stopMs, sinceMs) - DRAIN_LOG_SLACK_MS;
   for (const team of teams) {
     try {
@@ -541,13 +546,19 @@ export function drainedSince(home, { sinceMs, stopMs = sinceMs, tip }) {
         if (ts < stop) break;
         if (e?.type !== "metric" || !(ts >= sinceMs)) continue;
         const m = DRAINED_RE.exec(String(e.text ?? ""));
-        if (!m || !tipMatches(m[1], tip)) continue;
+        if (!m || !accepted.some((t) => tipMatches(m[1], t))) continue;
         const id = String(e.agent ?? "").trim();
         if (id && (!out.has(id) || out.get(id) > e.ts)) out.set(id, e.ts);
       }
     } catch { continue; }
   }
   return out;
+}
+
+// The parent can finish in the very millisecond its successor is activated.
+function matchesResult(result, req, floor) {
+  return result && !result.dryRun && (!req.previousResult || result.file !== req.previousResult)
+    && (Date.parse(result.startedAt ?? "") || 0) >= floor;
 }
 
 /** restart-<ts>.json records in `home`, newest first (the newest `max`). */
@@ -573,7 +584,8 @@ export function readRestartProgress(home, req, { alive = pidAlive } = {}) {
   const p = readScriptProgress(home, { alive });
   if (!p) return null;
   const fired = Date.parse(req.firedAt);
-  return (Date.parse(p.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS ? p : null;
+  const floor = req.afterId ? fired : fired - RESULT_SLACK_MS;
+  return (Date.parse(p.startedAt ?? "") || 0) >= floor ? p : null;
 }
 
 /** idea-653: one status line for a firing request's script progress. */
@@ -596,6 +608,10 @@ function event(req, at, text) {
   req.events = [...(req.events ?? []), { at, text }].slice(-EVENTS_MAX);
 }
 function abort(req, at, reason) {
+  if (req.next) {
+    abort(req.next, at, `cancelled because ${req.id} aborted`);
+    event(req, at, `cancelled chained restart ${req.next.id} (tip ${req.next.tip})`);
+  }
   req.state = "aborted";
   req.abortedAt = at;
   req.abortReason = reason;
@@ -780,7 +796,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       // H1 M2 (PLAN_INBOX_1212H): the slack covers clock granularity around the fire, never a restart that started before
       // this request existed (a direct `vs restart` running when it was created is not its restart).
       const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(req.createdAt ?? "") || 0);
-      const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= floor);
+      const r = (results ?? []).find((x) => matchesResult(x, req, floor));
       if (r?.ok) {
         // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
         // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
@@ -990,16 +1006,18 @@ export function windowCountdown(at, now = Date.now()) {
 }
 
 export function formatRequestStatus(req, now = Date.now(), { progress = null } = {}) {
-  if (!req) return "no restart request (vs restart request <tip> [--deadline <min>] [--urgent --reason <why>])";
+  if (!req) return "no restart request (vs restart request <tip> [--deadline <min>] [--window] [--reason <why>])";
   const mins = (t) => Math.round((Date.parse(t) - now) / 60000);
   const queued = req.state === "queued";
-  const when = queued
+  const when = req.state === "chained" ? `drains after ${req.afterId} succeeds, deadline ${req.deadlineMin} min after that` : queued
     ? `window ${req.windowAt} (${windowCountdown(req.windowAt, now)}), drain deadline ${req.deadlineMin} min after the window opens`
     : `deadline ${req.deadline}${TERMINAL.has(req.state) ? "" : ` (${mins(req.deadline) >= 0 ? `in ${mins(req.deadline)} min` : `${-mins(req.deadline)} min ago`})`}`;
-  const lines = [`restart request ${req.id}: ${req.state}${req.urgent ? " URGENT" : ""} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, by ${req.requestedBy}${req.scope === "team" ? `, ${req.team} Squad only` : ", all Squads"}, created ${req.createdAt}, ${when})`];
-  if (queued) lines.push("  queued: no lead is asked and the runner holds nothing until the window opens (vs restart abort cancels it; --urgent drains now)");
+  const lines = [`restart request ${req.id}: ${req.state} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, by ${req.requestedBy}${req.scope === "team" ? `, ${req.team} Squad only` : ", all Squads"}, created ${req.createdAt}, ${when})`];
+  if (queued) lines.push("  queued: no lead is asked and the runner holds nothing until the window opens (vs restart abort cancels it; request again without --window to drain now)");
   if (Array.isArray(req.tips) && req.tips.length > 1) lines.push(`  batched tips: ${req.tips.join(", ")} (restarting to ${req.tip})`);
-  if (req.urgent) lines.push(`  urgent${req.urgentReason ? `: ${req.urgentReason}` : " (no reason given)"}${req.promotedAt ? `; promoted from the ${req.windowAt} window at ${req.promotedAt}` : ""}`);
+  if (req.reason || req.urgentReason) lines.push(`  reason: ${req.reason || req.urgentReason}`);
+  if (req.next) lines.push(`  next: ${req.next.id} (${req.next.state}, tip ${req.next.tip}, needs ${req.next.needs || "none"})`);
+  if (req.promotedAt) lines.push(`  promoted from the ${req.windowAt} window at ${req.promotedAt}`);
   else if (req.windowAt && !queued) lines.push(`  window ${req.windowAt}; drain started ${req.requestedAt ?? "?"}`);
   const asked = Object.entries(req.asked ?? {});
   const settled = asked.filter(([id]) => req.drained?.[id] || req.gone?.[id]).length;
@@ -1014,7 +1032,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.held?.gone?.length) lines.push(`  held by a gone owner (counted drainable): ${req.held.gone.map((u) => `${heldLine([u])} (${u.reason})`).join("; ")}`);
   if (req.held?.unresolved?.length) lines.push(`  held with no lead resolved: ${req.held.unresolved.map((u) => `${heldLine([u])} (${u.reason})`).join("; ")}`);
   // idea-674 review L1: a queued request reads no held list by design (held stays null until the window opens).
-  if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued") lines.push("  runner held list: unknown (runner unreachable or older)");
+  if (req.held === null && !TERMINAL.has(req.state) && req.state !== "queued" && req.state !== "chained") lines.push("  runner held list: unknown (runner unreachable or older)");
   if (req.laggards?.length) lines.push(`  fired at the deadline without: ${req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ")}`);
   if (req.sync) lines.push(req.sync.ok ? `  synced ${req.sync.at}: runtime at ${String(req.sync.commit ?? "?").slice(0, 7)}${req.sync.built ? " (dist rebuilt)" : ""}` : `  sync-skipped reason=${req.sync.reason} (${req.sync.at})${req.sync.note ? `; ${req.sync.note}` : ""}`);
   else if (needsBuild(req.needs) && !TERMINAL.has(req.state)) lines.push("  needs build: sync-runtime (build if stale) runs right before the fire");
@@ -1344,7 +1362,7 @@ export function createRestartRequestLoop({
       // idea-674: drains count from when the drain started (requestedAt; a queued request about to open: this scan), never
       // from a queued request's creation, when no lead had been asked. Older files carry no requestedAt: createdAt.
       const sinceMs = cur.state === "queued" ? scanAt : Date.parse(cur.requestedAt ?? cur.createdAt);
-      drained = drainedSince(home, { sinceMs, stopMs: scanned?.id === cur.id ? scanned.at : sinceMs, tip: cur.tip });
+      drained = drainedSince(home, { sinceMs, stopMs: scanned?.id === cur.id ? scanned.at : sinceMs, tip: cur.tip, tips: cur.tips });
     }
     let progress = null;
     let stamp = null;
@@ -1358,7 +1376,7 @@ export function createRestartRequestLoop({
         try { stamp = stampOf(); } catch { stamp = null; }
         const fired = Date.parse(cur.firedAt ?? "") || now();
         const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(cur.createdAt ?? "") || 0); // H1c L1: stepRequest's floor
-        const hasResult = results.some((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= floor);
+        const hasResult = results.some((x) => matchesResult(x, cur, floor));
         willClose = Boolean((cur.launch && cur.launch.ok === false) || hasResult || (progress && progress.alive === false) || (now() - fired > FIRING_TIMEOUT_MS));
       }
       if (willClose) {
@@ -1374,14 +1392,32 @@ export function createRestartRequestLoop({
         }
       }
     }
-    const { req, actions } = await mutateAsync(home, (doc) => {
+    const { req, actions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
-      return { req: doc.current, actions: stepRequest(doc.current, { now: now(), leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched }) };
+      const req = doc.current;
+      const ms = now();
+      const actions = stepRequest(req, { now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched });
+      // Commit both sides of the handoff under the same lock. A crash leaves either the firing
+      // parent with its successor or the new drain, never a done parent with stranded work.
+      if (req.state === "done" && req.next) {
+        const successor = req.next;
+        delete req.next;
+        archive(doc);
+        doc.current = successor;
+        // The predecessor may have started AFTER this tip arrived. Bound result matching to activation.
+        successor.previousResult = req.result.file;
+        successor.chainedAt = successor.createdAt;
+        successor.createdAt = iso(ms);
+        startDrain(successor, ms);
+        event(successor, iso(ms), `draining after ${req.id} completed`);
+        return { req, actions, successor };
+      }
+      return { req, actions };
     });
     if (open && due) scanned = { id: cur.id, at: scanAt };
     // The drain follows the stepped state (requestHoldsDrain): held while the request is open and until its vs restart
     // launch is recorded, released once it launched, finished or was aborted.
-    if (requestHoldsDrain(req, now())) await holdDrain(req);
+    if (requestHoldsDrain(successor ?? req, now())) await holdDrain(successor ?? req);
     else await releaseDrain();
     // Effects, after the state that caused them is on disk (an ask is never re-sent, a fire never repeated).
     const outcomes = {};
@@ -1500,7 +1536,7 @@ export function createRestartRequestLoop({
         }
       });
     }
-    return { state: req?.state ?? null, actions };
+    return { state: successor?.state ?? req?.state ?? null, actions };
   }
 
   const loop = {
