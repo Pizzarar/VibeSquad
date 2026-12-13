@@ -165,3 +165,53 @@ test("watcher: wow runs at most once per wowIntervalMs, not every tick", async (
   assert.equal(reads, 2);
   w.stop();
 });
+
+// ---- usa-98 r1 fixes
+test("r1 M2: wow ignores unit rows marked excluded", () => {
+  const ledger = [];
+  fill(ledger, 3, 3, 900, 6); fill(ledger, 10, 6, 360, 6);
+  for (let i = 0; i < 5; i++) ledger.push({ kind: "unit", sha: `x${i}`, excluded: "back-merge", ts: new Date((Math.floor(T / DAY) - 3) * DAY + 1000 * (i + 1)).toISOString() });
+  assert.deepEqual(wowCrossings(ledger, { now: T }), [], "3 real units < 5 minimum even with 5 excluded rows");
+});
+
+test("r1 M3: runsPerUnit is skipped when any day row lacks byPool", () => {
+  const ledger = [];
+  fill(ledger, 3, 6, 360, 30); fill(ledger, 10, 6, 360, 6);
+  ledger.push({ kind: "day", day: new Date((Math.floor(T / DAY) - 9) * DAY).toISOString().slice(0, 10), totalTokens: 0, byPool: { claude: { runs: 6 } } });
+  assert.ok(wowCrossings(ledger, { now: T }).some((h) => h.metric === "runsPerUnit"), "sanity: full byPool fires");
+  const today = Math.floor(T / DAY);
+  const old = ledger.find((r) => r.kind === "day" && r.day === new Date((today - 10) * DAY).toISOString().slice(0, 10));
+  delete old.byPool;
+  assert.deepEqual(wowCrossings(ledger, { now: T }).filter((h) => h.metric === "runsPerUnit"), []);
+});
+
+test("r1 L4: a >14d window alert is not pruned by firedAt; burn path prunes dead keys", async () => {
+  const r = rig();
+  const monthly = inDays(20);
+  const live = `gemini|monthly|${monthly}|burn`;
+  const dead = `claude|weekly|${inDays(-30)}`;
+  fs.writeFileSync(path.join(r.home, "quota-alerts.json"), JSON.stringify({ fired: {
+    [live]: { firedAt: new Date(T - 16 * DAY).toISOString(), kind: "burn", text: "x", resetsAt: monthly },
+    [dead]: { firedAt: new Date(T - 30 * DAY).toISOString() },
+  } }));
+  r.limits = [wk(30, 6, inDays(5))];
+  await r.burn();
+  const fired = JSON.parse(fs.readFileSync(path.join(r.home, "quota-alerts.json"), "utf8")).fired;
+  assert.ok(fired[live], "live long-window alert kept");
+  assert.equal(fired[dead], undefined, "dead key pruned from the burn path");
+});
+
+test("r1 L5: rollover derives from the window length; negative sinceRoll never fires early", () => {
+  const l = { provider: "gemini", window: "weekly", usedPct: 20, burnPctPerHour: 1 };
+  assert.deepEqual(burnCrossings([{ ...l, resetsAt: new Date(T + 7 * DAY + 3600_000).toISOString() }], { now: T }), [], "resetsAt beyond a full window");
+  const hit = burnCrossings([{ ...l, resetsAt: new Date(T - 2 * 3600_000 + 3 * DAY).toISOString() }], { now: T, windowMs: { weekly: 3 * DAY } });
+  assert.equal(hit.length, 1, "3d window rolled 2h ago fires early");
+});
+
+test("r1 L6: resolveOverlord passes --team vibesquad", async () => {
+  const r = rig();
+  r.limits = [wk(21, 6, new Date(T - 3 * 3600_000 + 7 * DAY).toISOString())];
+  await r.burn();
+  const who = r.calls.find((c) => c[0] === "who");
+  assert.deepEqual(who, ["who", "lead", "--lane", "vibesquad", "--team", "vibesquad"]);
+});
