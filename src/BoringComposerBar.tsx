@@ -24,6 +24,8 @@ export type BoringComposerBarProps = {
   onAttach: () => void;
   onSecret: () => void;
   onPark: () => void;
+  /** Conference B2: only on the RiffBot. */
+  onAskSecondModel?: () => void;
   onStop: () => void;
   onInterrupt: () => void;
   onSend: () => void;
@@ -39,6 +41,11 @@ export function BoringComposerBar(p: BoringComposerBarProps) {
         <button type="button" className="boring-composer-icon" data-testid="boring-composer-secret-btn" title="Insert sealed secret (written to 0600 temp file, never shown in chat)" aria-label="Secure Input" onClick={p.onSecret}>
           <span aria-hidden="true">🔒</span>
         </button>
+        {p.onAskSecondModel && (
+          <button type="button" className="boring-composer-icon boring-composer-ask-guest" data-testid="boring-composer-ask-guest-btn" title="Ask a second model: one read-only guest answer in this thread" aria-label="Ask a second model" onClick={p.onAskSecondModel}>
+            <span aria-hidden="true">🧑‍⚖️</span>
+          </button>
+        )}
         {p.isBs && (
           <button type="button" className="boring-composer-icon" data-testid="boring-composer-park-btn" title="Park draft into Idea Inbox (0 tokens)" aria-label="Park in Inbox" disabled={p.inboxParking} onClick={p.onPark}>
             <span aria-hidden="true">📥</span>

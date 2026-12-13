@@ -268,10 +268,16 @@ local function canon(src, role)
   return img
 end
 
-overlord()
-riffbot()
-bugs()
-canon("buddy", "buddy")
-canon("lead", "lead")
-local wk = canon("mechanical", "worker")
-export(wk, "mech")
+local only = app.params.only
+if only ~= "guest" then
+  overlord()
+  riffbot()
+  bugs()
+  canon("buddy", "buddy")
+  canon("lead", "lead")
+  local wk = canon("mechanical", "worker")
+  export(wk, "mech")
+end
+if not only or only == "guest" then
+  dofile(dir.."guest.lua").build(L, dir, out, pal)
+end

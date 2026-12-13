@@ -3,6 +3,10 @@ import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const out = fileURLToPath(new URL('../../../public/ui/busts/busts.json', import.meta.url));
 const role = (id, label, source, note) => ({ id, label, src: `/ui/busts/${id}.png`, light: `/ui/busts/${id}-light.png`, source, note });
+const guest = (family, label) => {
+  const id = `guest-${family}`;
+  return { id, label, src: `/ui/busts/${id}.png`, light: `/ui/busts/${id}-light.png`, source: `art/ui/busts/${id}.aseprite`, guest: true, family };
+};
 const manifest = {
   version: 1,
   cell: '64x64',
@@ -18,6 +22,8 @@ const manifest = {
     role('buddy', 'Buddy', 'art/cast/hypno/buddy-bust.aseprite', 'H0 bust, fx layer hidden'),
     role('lead', 'Lead', 'art/cast/hypno/lead-bust.aseprite', 'H0 bust, fx layer hidden'),
     role('worker', 'Worker', 'art/cast/hypno/mechanical-bust.aseprite', 'S2 mechanical bust, fx layer hidden'),
+    guest('claude', 'Claude guest'),
+    guest('other', 'Other guest'),
   ],
   aliases: { mech: 'worker' },
 };
