@@ -1,5 +1,7 @@
-import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
-import type { ProfilesState } from "./profiles";
+import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS, inheritedCoordinatorProfile, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { providerOfRouteName } from "../server/provider-registry.mjs";
+import type { ProfilesState } from "./profiles.ts";
 
 // Keep one choice per provider, preferring an explicitly saved custom profile on that provider.
 // Reconcile on every render so a late profiles response can invalidate a saved or initial choice.
@@ -7,13 +9,15 @@ export function coordinatorChoices(
   { profiles, providers = COORDINATOR_PROVIDERS }: Pick<ProfilesState, "profiles" | "providers">,
   role: "lead" | "brainstorm",
   preferred = "",
+  lane?: string,
 ) {
   const choices = orderedCoordinatorProviders(role, providers).flatMap(provider => {
     const { id, disabled, label, status } = provider;
     if (status !== "active" && status !== "trial") return [];
     const matches = profiles.filter(p => p.role === role && p.provider === id);
     const builtin = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === id);
-    const profile = matches.find(p => p.name === preferred) ?? matches.find(p => p.name === builtin?.name) ?? matches[0];
+    const defaultName = lane !== undefined && builtin ? inheritedCoordinatorProfile(role, lane, builtin.name) : builtin?.name;
+    const profile = matches.find(p => p.name === preferred) ?? matches.find(p => p.name === defaultName) ?? matches.find(p => p.name === builtin?.name) ?? matches[0];
     const title = disabled ? `${label} is turned off. Turn it back on in Settings.` : undefined;
     return profile ? [{ name: profile.name, label, status, disabled, title, profile, automatic: automaticCoordinator(role, provider) }] : [];
   });
@@ -32,4 +36,37 @@ export function buddyProfileOptions(state: Pick<ProfilesState, "profiles" | "pro
   const viaRole = !!selected && selected === fallback && COORDINATOR_PROFILES.some(p =>
     p.role === "brainstorm" && p.name === selected.name && p.provider === selected.provider);
   return { options, disabled, selected, viaRole };
+}
+
+/** Switchers offer active destinations, in the registry's role order. */
+export function coordinatorSwitchChoices(
+  state: Pick<ProfilesState, "profiles" | "providers">,
+  role: "lead" | "brainstorm",
+  lane: string,
+  preferred = "",
+) {
+  return coordinatorChoices(state, role, preferred, lane).choices
+    .filter(choice => choice.status === "active" && !choice.disabled);
+}
+
+export function selectCoordinator(
+  choices: ReturnType<typeof coordinatorSwitchChoices>,
+  preferred?: string,
+  provider?: string,
+) {
+  return choices.find(choice => choice.name === preferred)
+    ?? choices.find(choice => choice.profile.provider === provider)
+    ?? choices.find(choice => choice.automatic)
+    ?? choices[0];
+}
+
+export function nextProviderChoice<T>(choices: readonly T[], currentProvider: string, providerId: (choice: T) => string): T | undefined {
+  const index = choices.findIndex(choice => providerId(choice) === currentProvider);
+  const next = choices[(index + 1) % choices.length];
+  return next && providerId(next) !== currentProvider ? next : undefined;
+}
+
+export function coordinatorProviderId(provider = ""): string {
+  const id = provider.trim().toLowerCase().split("/")[0];
+  return providerOfRouteName(id) || id;
 }
