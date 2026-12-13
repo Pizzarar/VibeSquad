@@ -1,0 +1,135 @@
+// idea-2466: FirstRunModal focus management. Real-browser e2e (same harness as usage-providers.test.mjs):
+// focus must move into the dialog on open, Tab/Shift+Tab must stay trapped inside it (never walk the
+// sidebar behind the backdrop), and closing must restore focus to the element focused before it opened.
+// Skips with the shared reason when no Chromium is available.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { REPO_ROOT, ensureDist, withStepTimeout, closeBrowser, closeServer, LOCK_WAIT_MS, VITE_BUILD_MS, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+const T = { timeout: 120_000 };
+
+// All set up: Continue is enabled, so the only dialog focusables are ✕, Check again and Continue.
+const READY = {
+  ready: true,
+  providers: [{ id: "codex", label: "Codex", cli: "codex", status: "active", installed: true, loggedIn: true, version: "1.2.3" }],
+  git: { installed: true, version: "2.47.0", installUrl: "" },
+};
+
+let pw, exe, server, baseUrl, browser, unavailable;
+let launched, tearingDown = false;
+const inDialog = (page) =>
+  page.evaluate(() => {
+    const dialog = document.querySelector(".modal-back .modal");
+    return dialog?.contains(document.activeElement) ?? false;
+  });
+const activeText = (page) => page.evaluate(() => document.activeElement?.textContent ?? "");
+
+/** App boot needs plausible shapes (test first-run/status is gated below; `{}` there crashes the checklist). */
+const MOCK_JSON = new Map(Object.entries({
+  "runner/agents": [], "runner/status": {}, "profiles": { providers: [] }, "roles": { roles: {} },
+  "decisions": [], "inbox": [], "providers/quota-alerts": [], "settings": {}, "health": {}, "log": [],
+}));
+
+before(async () => {
+  pw = resolvePlaywright({ npx: false });
+  exe = findBrowser();
+  const why = browserSkipReason({ pw, exe });
+  if (why) { unavailable = why; return; }
+  await withStepTimeout("ensureDist", () => ensureDist(), LOCK_WAIT_MS + VITE_BUILD_MS + 5_000);
+  const dist = path.join(REPO_ROOT, "dist");
+  server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    const fp = path.join(dist, pathname === "/" ? "index.html" : pathname);
+    if (!existsSync(fp) || statSync(fp).isDirectory()) { res.statusCode = 404; res.end("nf"); return; }
+    res.setHeader("content-type", MIME[path.extname(fp).toLowerCase()] ?? "application/octet-stream");
+    createReadStream(fp).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
+});
+after(async () => {
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
+  await closeServer(server);
+});
+
+test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restored on close", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const context = await withStepTimeout("browser.newContext", () => browser.newContext({ viewport: { width: 1920, height: 1080 } }), 15_000);
+  context.setDefaultTimeout(30_000);
+  await context.addInitScript(() => {
+    localStorage.setItem("vs.vibeMigratedNormal", "1");
+    localStorage.setItem("vs.vibePicked", "1");
+    localStorage.setItem("vs.sidebarSignalsOpen", "1");
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun", "app.theme": "light" }));
+  });
+  await context.route("**/__vibesquad/**", (r) => {
+    const u = r.request().url();
+    for (const [k, v] of MOCK_JSON) {
+      if (u.includes(`__vibesquad/${k}`)) return r.fulfill({ contentType: "application/json", body: JSON.stringify(v) });
+    }
+    return r.fulfill({ contentType: "application/json", body: "{}" });
+  });
+  // Gate first-run/status: the app opens the Setup Checklist when it lands, so we get a real opener
+  // (a focused sidebar control) to check the restore-against against.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  await context.route("**/__vibesquad/first-run/status", async (route) => {
+    await gate;
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify(READY) });
+  });
+  const page = await withStepTimeout("context.newPage", () => context.newPage(), 15_000);
+  try {
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const opener = page.getByTestId("sidebar-settings-btn");
+    await opener.waitFor();
+    await opener.focus();
+    release();
+
+    const modal = page.getByTestId("first-run-checklist-modal");
+    await modal.waitFor();
+
+    await t.test("focus moves into the dialog on open", async () => {
+      assert.equal(await inDialog(page), true, "activeElement is inside the dialog");
+      // No autoFocus child here: focus lands on the dialog container (tabIndex={-1}), not on ✕,
+      // so an accidental Enter cannot immediately close the checklist.
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "first-run-checklist-modal");
+    });
+
+    await t.test("Tab walks the dialog's focusables and wraps at the ends", async () => {
+      // Focus starts on the dialog container; the next Tab target is the footer, DOM order.
+      await page.keyboard.press("Tab");
+      assert.match(await activeText(page), /Check again/);
+      await page.keyboard.press("Tab");
+      assert.match(await activeText(page), /Continue/);
+      await page.keyboard.press("Tab"); // at the last: wraps to the first (✕)
+      assert.match(await activeText(page), /✕/);
+      await page.keyboard.press("Shift+Tab"); // at the first: wraps to the last
+      assert.match(await activeText(page), /Continue/);
+    });
+
+    await t.test("Tab cannot walk the sidebar behind the backdrop", async () => {
+      await page.evaluate(() => document.querySelector('[data-testid="sidebar-settings-btn"]').focus());
+      assert.equal(await inDialog(page), false);
+      await page.keyboard.press("Tab");
+      assert.equal(await inDialog(page), true, "focus pulled back into the dialog");
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(await inDialog(page), true, "Shift+Tab pulled back into the dialog too");
+    });
+
+    await t.test("closing restores focus to the opener", async () => {
+      await page.keyboard.press("Escape");
+      await modal.waitFor({ state: "detached" });
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "sidebar-settings-btn");
+    });
+  } finally {
+    await withStepTimeout("context.close", () => context.close(), 5_000).catch(() => {});
+  }
+});

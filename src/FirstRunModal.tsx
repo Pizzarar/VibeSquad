@@ -1,6 +1,71 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { setPref, usePref } from "./prefs";
 import { Modal } from "./TeamActions";
+
+/** Visible, enabled focusable controls in dialog order (tabIndex={-1} containers excluded). */
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const isShown = (el: Element): boolean =>
+  typeof el.checkVisibility === "function" ? el.checkVisibility() : el.getClientRects().length > 0;
+
+const focusablesIn = (root: HTMLElement): HTMLElement[] =>
+  Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isShown);
+
+/**
+ * idea-2466: accessible focus management for the first-run dialogs.
+ * On open focus moves into the dialog (a child with autoFocus wins; otherwise the dialog container
+ * itself via its tabIndex={-1}, so Enter cannot immediately hit ✕ or Continue). While open, Tab and
+ * Shift+Tab are trapped among the dialog's visible focusable elements — they never walk the sidebar
+ * behind the backdrop. On close, focus returns to the element that had it before the dialog opened
+ * (only when focus is still stranded inside the dialog, so an explicit jump is never overridden).
+ */
+function useDialogFocus(rootRef: React.RefObject<HTMLElement | null>) {
+  // Render-time capture: autoFocus children move focus during commit, before any effect runs.
+  const openerRef = useRef(document.activeElement as HTMLElement | null);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const dialog = root.closest<HTMLElement>(".modal") ?? root;
+    if (!dialog.contains(document.activeElement)) root.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const rootNow = rootRef.current;
+      const dialogNow = rootNow ? (rootNow.closest<HTMLElement>(".modal") ?? rootNow) : null;
+      if (!dialogNow || !dialogNow.isConnected) return;
+      const items = focusablesIn(dialogNow);
+      if (items.length === 0) {
+        e.preventDefault();
+        rootNow!.focus();
+        return;
+      }
+      const first = items[0]!;
+      const last = items[items.length - 1]!;
+      const active = document.activeElement;
+      if (!dialogNow.contains(active)) {
+        // Focus sits behind the backdrop (sidebar/body): Tab must come back into the dialog.
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      const opener = openerRef.current;
+      const cur = document.activeElement as HTMLElement | null;
+      const stranded = !cur || cur === document.body || !!cur.closest?.(".modal-back"); // don't steal focus a jump/action already moved
+      if (stranded && opener && opener.isConnected && opener !== document.body) opener.focus();
+    };
+  }, [rootRef]);
+}
 
 export type FirstRunStatus = {
   providers: {
@@ -111,6 +176,8 @@ export function VibePickerCards({ onPicked }: { onPicked?: () => void }) {
 /** Standalone first-launch picker for desktop, web and phone; stays open after a pick (so the selection is visible) until Continue or Escape. */
 export function FirstLaunchVibePicker() {
   const [open, setOpen] = useState(() => shouldShowFirstLaunchVibePicker());
+  const pickerDialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(pickerDialogRef); // autoFocus on the Normal card moves focus first; the trap still applies
   const close = useCallback(() => {
     try {
       localStorage.setItem(VIBE_PICKED_KEY, "1");
@@ -129,7 +196,7 @@ export function FirstLaunchVibePicker() {
   const sans = "var(--sans, system-ui, sans-serif)";
   return (
     <div className="modal-back" onMouseDown={close}>
-      <div className="modal wide" role="dialog" aria-modal="true" aria-label="Choose your layout" data-testid="first-run-vibe-modal" style={{ width: "min(860px, 92vw)", maxWidth: "92vw" }} onMouseDown={(e) => e.stopPropagation()}>
+      <div ref={pickerDialogRef} tabIndex={-1} className="modal wide" role="dialog" aria-modal="true" aria-label="Choose your layout" data-testid="first-run-vibe-modal" style={{ width: "min(860px, 92vw)", maxWidth: "92vw" }} onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-head" style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: 4, height: "auto", minHeight: 0, padding: "14px 16px", lineHeight: 1.3, background: "var(--titlebar)", backgroundImage: "none" }}>
           <span data-testid="first-run-vibe-title" style={{ fontSize: 22, fontWeight: 700, fontFamily: sans, letterSpacing: "normal", textTransform: "none" }}>Choose your layout</span>
           <span style={{ fontSize: 15, fontWeight: 400, fontFamily: sans, letterSpacing: "normal", textTransform: "none", opacity: 0.85 }}>Pick your workspace style. You can switch anytime in Settings or the sidebar.</span>
@@ -177,6 +244,8 @@ const Ext = ({ href, children }: { href: string; children: React.ReactNode }) =>
 
 export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus | null; onClose: () => void }) {
   const [status, setStatus] = useState<FirstRunStatus | null>(initial ?? null);
+  const checklistRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(checklistRef);
 
   const refresh = useCallback(async () => {
     const s = await fetchFirstRunStatus();
@@ -212,7 +281,7 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
         </>
       }
     >
-      <div data-testid="first-run-checklist-modal">
+      <div ref={checklistRef} tabIndex={-1} data-testid="first-run-checklist-modal">
         {!status ? (
           <p>Checking your machine…</p>
         ) : (
