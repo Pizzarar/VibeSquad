@@ -230,6 +230,8 @@ test("6. oppositeProviderTarget and switch buttons in DrawerHeader.tsx and Hando
   assert.match(drawerSrc, /export function oppositeProviderTarget/);
 
   assert.match(handoffSrc, /data-testid="handoff-switch-provider-btn"/);
+  assert.match(handoffSrc, /findProfile\(inherited, profiles, laneId\)/);
+  assert.match(handoffSrc, /findProfile\(targetProfileName, profiles, laneId\)/);
   assert.match(handoffSrc, /Switch Provider \(Claude ↔ Gemini\)/);
 
   // Extract and execute oppositeProviderTarget directly from DrawerHeader.tsx
@@ -270,17 +272,17 @@ ${stripTypeScriptTypes(tsSnippet)}`;
 });
 
 test("7. canonical role/tier names resolve to their primary profiles", () => {
-  assert.equal(resolveProfileWithFailover("Lead", DEFAULT_PACK_PROFILES, []).profile.name, "Lead - Claude");
-  assert.equal(resolveProfileWithFailover("Brainstorm", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Claude");
+  assert.equal(resolveProfileWithFailover("Lead", DEFAULT_PACK_PROFILES, []).profile.name, "Lead - Sonnet");
+  assert.equal(resolveProfileWithFailover("Brainstorm", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Sonnet");
   assert.equal(resolveProfileWithFailover("Worker", DEFAULT_PACK_PROFILES, []).profile.name, "Implement - Sonnet");
-  assert.equal(resolveProfileWithFailover("Buddy", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Claude");
+  assert.equal(resolveProfileWithFailover("Buddy", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Sonnet");
   assert.equal(resolveProfileWithFailover("RiffBot", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Claude");
   assert.equal(resolveProfileWithFailover("Reviewer", DEFAULT_PACK_PROFILES, []).profile.name, "Review - Gemini");
   assert.equal(resolveProfileWithFailover("Fast", DEFAULT_PACK_PROFILES, []).profile.name, "Pre-check - Flash");
   assert.equal(resolveProfileWithFailover("Coder", DEFAULT_PACK_PROFILES, []).profile.name, "Work Order - DSP");
 
   // Also via findProfile in server/profiles.mjs and when stored profiles list is trimmed
-  assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Claude");
+  assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Sonnet");
   assert.equal(findProfile("Worker", DEFAULT_PACK_PROFILES)?.name, "Implement - Sonnet");
   assert.equal(findProfile("Reviewer", DEFAULT_PACK_PROFILES)?.name, "Review - Gemini");
   const trimmedList = DEFAULT_PACK_PROFILES.filter((p) => p.name === "Lead - Claude");
@@ -424,4 +426,14 @@ test("review Bug3 (idea-705): usageProviders entries keyed deepseek stop opencod
   assert.equal(normalizeProviderFamily("deepseek"), "deepseek", "stored keys are not rewritten");
   assert.equal(isProviderOverQuota("constructor", []).overQuota, false, "prototype keys are not families");
   assert.equal(isProviderOverQuota("toString", [], 90, { cappedProviders: ["x"] }).overQuota, false);
+});
+
+test("Sonnet coordinator profiles fail over to their Gemini counterparts", () => {
+  for (const role of ["Lead", "Brainstorm"]) {
+    const result = resolveProfileWithFailover(`${role} - Sonnet`, DEFAULT_PACK_PROFILES, [
+      { id: "claude", status: "exhausted", usedPct: 100 },
+    ], { ignoreDiskCaps: true });
+    assert.equal(result.failedOver, true);
+    assert.equal(result.profile.name, `${role} - Gemini`);
+  }
 });

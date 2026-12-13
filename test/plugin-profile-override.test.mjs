@@ -186,7 +186,7 @@ test(
       );
       assert.equal(byRole.config.model, "claude-haiku-5-5");
       assert.equal(byRole.config.modeId, "plan");
-      assert.equal(byRole.config.thinkingOptionId, "high", "role default still fills a blank");
+      assert.equal(byRole.config.thinkingOptionId, "medium", "the Sonnet role default fills a blank");
       assert.deepEqual(metrics(vsHome), []);
     } finally {
       h.stop?.();

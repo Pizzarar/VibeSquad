@@ -132,11 +132,12 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
   const modelListId = `drawer-model-list-${agent.id}`;
 
   const agentLabels = (agent.labels ?? {}) as Record<string, string>;
+  const laneId = agentLabels.lane || agentLabels.lead;
   const switchTarget = oppositeProviderTarget(agent.provider, agentLabels.profile);
   // Provider switch: one handler shared by the dropdown and the legacy ⇄ button (compact bar + full drawer).
   const switchToProvider = async (targetProviderId: string) => {
     const role = kindOf(agent);
-    const target = resolveProviderSwitchTarget(agent.provider, targetProviderId, agentLabels.profile, role === "lead" || isBs ? (role === "lead" ? "lead" : "brainstorm") : undefined);
+    const target = resolveProviderSwitchTarget(agent.provider, targetProviderId, agentLabels.profile, role === "lead" || isBs ? (role === "lead" ? "lead" : "brainstorm") : undefined, laneId);
     if (!target) return;
     const nextProfile = target.profile;
     setSwitchBusy(true);
@@ -221,6 +222,7 @@ export function useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, st
           val,
           agentLabels.profile,
           role === "lead" || isBs ? (role === "lead" ? "lead" : "brainstorm") : undefined,
+          laneId,
         );
         if (!target) return;
         stageSwitch(target);

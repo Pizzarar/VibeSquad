@@ -5,6 +5,7 @@
 // v2, P5b) come in as opts.roles from server/profiles-v2.mjs loadRoles(); ROLE_TABLE is the default.
 // Legacy profile names (Workaround, removed in P5f) do NOT use the tier ladder: they replay today's routing exactly
 // (failover hop profiles + the old per-stakes ladder), so existing callers see no change during the window.
+import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork } from "./provider-failover.mjs";
@@ -145,8 +146,10 @@ export const ROLE_TABLE = deepFreeze({
  * each spawns with at normal stakes (DEFAULT_PACK_PROFILES + the user-file-only "Implement - Gemini (trial)"). Legacy pins.
  */
 export const LEGACY_HOP_PROFILES = deepFreeze({
+  "Lead - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
   "Lead - Claude": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
   "Lead - Gemini": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" },
+  "Brainstorm - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
   "Brainstorm - Claude": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
   "Brainstorm - Gemini": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" },
   "Implement - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
@@ -175,8 +178,10 @@ export const LEGACY_HOP_PROFILES = deepFreeze({
  * old per-stakes ladder applies on top, so an old name routes exactly as today under any caps and stakes.
  */
 const LEGACY_VIA = {
+  "Lead - Sonnet": ["Lead - Sonnet", "Lead - Gemini", "Senior Reasoning - DSP"],
   "Lead - Claude": ["Lead - Claude", "Lead - Gemini", "Senior Reasoning - DSP"],
   "Lead - Gemini": ["Lead - Gemini", "Lead - Claude", "Senior Reasoning - DSP"],
+  "Brainstorm - Sonnet": ["Brainstorm - Sonnet", "Brainstorm - Gemini", "Senior Reasoning - DSP"],
   "Brainstorm - Claude": ["Brainstorm - Claude", "Brainstorm - Gemini", "Senior Reasoning - DSP"],
   "Brainstorm - Gemini": ["Brainstorm - Gemini", "Brainstorm - Claude", "Senior Reasoning - DSP"],
   "Implement - Sonnet": ["Implement - Sonnet", "Lead - Gemini", "Work Order - DSP"],
@@ -238,11 +243,11 @@ function roleKey(raw) {
 
 /**
  * Role or legacy profile name -> {key, role, legacy}. Order: exact legacy name, exact legacy alias (today's
- * LEGACY_PROFILE_ALIASES, e.g. bare "Lead" -> "Lead - Claude"), role key/name case-insensitively ("work order",
+ * LEGACY_PROFILE_ALIASES, e.g. bare "Lead" -> "Lead - Sonnet"), role key/name case-insensitively ("work order",
  * "review"), then legacy name case-insensitively. So until P5f the capitalised "Lead"/"Brainstorm" stay the legacy
  * aliases; lowercase or other spellings reach the role. null when nothing matches.
  */
-export function lookupRole(name, { roles = ROLE_TABLE, legacy = LEGACY_ROUTES, aliases = LEGACY_PROFILE_ALIASES } = {}) {
+export function lookupRole(name, { roles = ROLE_TABLE, legacy = LEGACY_ROUTES, aliases = LEGACY_PROFILE_ALIASES, lane } = {}) {
   const raw = String(name ?? "").trim();
   if (!raw) return null;
   const legacyHit = (legacyName, alias) => {
@@ -251,7 +256,8 @@ export function lookupRole(name, { roles = ROLE_TABLE, legacy = LEGACY_ROUTES, a
     return { key: entry.role, role: roles[entry.role], legacy: { name: legacyName, alias: alias ?? null, ...entry } };
   };
   if (legacy[raw]) return legacyHit(raw);
-  if (aliases?.[raw] && legacy[aliases[raw]]) return legacyHit(aliases[raw], raw);
+  const alias = (aliases === LEGACY_PROFILE_ALIASES ? coordinatorProfileAlias(raw, lane) : undefined) ?? aliases?.[raw];
+  if (alias && legacy[alias]) return legacyHit(alias, raw);
   const k = roleKey(raw);
   if (roles[k]) return { key: k, role: roles[k], legacy: null };
   const byName = Object.entries(roles).find(([, r]) => roleKey(r.name) === k);
@@ -370,14 +376,14 @@ const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped"
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unknown, ladder, stakesLadder, directClaude = false } = {}, opts = {}) {
+export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCaps, unknown, ladder, stakesLadder, directClaude = false } = {}, opts = {}) {
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
   const exModel = nonEmpty(ex.model);
   const exEffort = nonEmpty(ex.effort) ?? nonEmpty(ex.thinkingOptionId);
   const exMode = nonEmpty(ex.modeId);
   const s = normalizeStakes(stakes);
-  const found = lookupRole(role, opts);
+  const found = lookupRole(role, { ...opts, lane });
   if (!found && !exProvider) return null;
   const roleDef = found?.role ?? null;
   const legacy = found?.legacy ?? null;
@@ -387,11 +393,17 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
 
   const forced = stakesTier(s);
   const tierRaw = forced ?? roleDef?.tier ?? "mid";
-  const tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
+  let tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
   if (forced) reasons.push("stakes");
 
   // Walk order: a legacy name's hop profiles (first hop per provider), else the role's provider list.
-  const hops = legacy ? legacy.via.map((n) => hopProfiles[n] && { ...hopProfiles[n], name: n }).filter((h) => h?.provider) : [];
+  const coordinator = found?.key === "lead" || found?.key === "brainstorm";
+  const hopNames = legacy?.via.map((name, index) =>
+    index > 0 && coordinator && lane !== undefined
+      ? inheritedCoordinatorProfile(found.key, lane, name)
+      : name,
+  ) ?? [];
+  const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name }).filter((h) => h?.provider);
   const order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
     if (p && !order.includes(p)) order.push(p);
@@ -469,6 +481,11 @@ export function resolveRoute({ role, stakes, kind, explicit, caps, softCaps, unk
   }
   if (legacy) reasons.push("legacy-name");
   if (exProvider || exModel || exEffort || exMode) reasons.push("explicit");
+
+  if (!legacy && !forced && provider === "claude" && tier === "top"
+      && coordinator && !isOpusCoordinatorLane(lane)) {
+    tier = "mid";
+  }
 
   let model;
   let effort;

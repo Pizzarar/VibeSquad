@@ -39,9 +39,13 @@ export const PROFILES_BACKUP_SUFFIX = ".bak-p5";
  * pack). The same profiles ROLE_TABLE's modes were taken from, i.e. where today's failover lands for that role.
  */
 export const ROLE_MODE_SOURCES = deepFreeze({
-  ...Object.fromEntries(["lead", "brainstorm"].map(role => [role, Object.fromEntries(
-    DEFAULT_PACK_PROFILES.filter(p => p.role === role).map(p => [p.provider, [p.name]]),
-  )])),
+  ...Object.fromEntries(["lead", "brainstorm"].map(role => {
+    const sources = {};
+    for (const profile of DEFAULT_PACK_PROFILES.filter(p => p.role === role)) {
+      (sources[profile.provider] ??= []).push(profile.name);
+    }
+    return [role, sources];
+  })),
   planner: { claude: ["Planner - Sonnet"], "antigravity-cli": ["Lead - Gemini"], opencode: ["Senior Reasoning - DSP"] },
   implement: {
     claude: ["Implement - Sonnet"],

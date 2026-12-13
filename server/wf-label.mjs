@@ -56,6 +56,7 @@ export function deriveWfArm({ provider, model, profile } = {}) {
   // workaround: final cheap-tier pick lands in routing study S4/S5 (task cheap-tier-final-pick)
   if (fam === "gemini") return /flash/.test(hay) || hay === GEMINI_CHEAP_MODEL ? "flash" : /carbon/.test(hay) ? "carbon" : "gemini";
   if (fam === "deepseek") return /flash|\bdsf\b/.test(hay) ? "dsf" : "dsp";
+  if (!fam && /^(lead|brainstorm) - sonnet$/.test(profName)) return "sonnet";
   return normalizeWfLabel(fam) || "unknown";
 }
 

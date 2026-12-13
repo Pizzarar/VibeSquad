@@ -1,4 +1,4 @@
-import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
@@ -59,15 +59,15 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
   const lane = view.lanes.find((l) => l.lane.id === laneId)?.lane;
   const laneName = lane?.name ?? laneId;
   const ord = ordOf(lead.agent);
-  const fallbackLeadProfile = lead.agent.provider.startsWith("antigravity-cli") ? "Lead - Gemini" : "Lead - Claude";
-  const initialLeadProfile =
-    labelsOf(lead).profile === "Lead - Gemini" || labelsOf(lead).profile === "Lead - Claude"
-      ? labelsOf(lead).profile
-      : fallbackLeadProfile;
+  const claudeProfile = defaultClaudeCoordinatorProfile("lead", laneId);
+  const fallbackLeadProfile = lead.agent.provider.startsWith("antigravity-cli") ? "Lead - Gemini" : claudeProfile;
+  const oldLabels = labelsOf(lead);
+  const inherited = inheritedCoordinatorProfile("lead", laneId, oldLabels["vs.failover-from"] || oldLabels.profile || "");
+  const initialLeadProfile = findProfile(inherited, profiles, laneId)?.role === "lead" ? inherited : fallbackLeadProfile;
   const [targetProfileName, setTargetProfileName] = useState<string>(initialLeadProfile);
-  const profile = findProfile(targetProfileName, profiles) ?? findProfile(fallbackLeadProfile, profiles);
-  const targetProvider = profile?.provider ?? (targetProfileName === "Lead - Gemini" ? "antigravity-cli" : "claude");
-  const targetModel = profile?.model ?? (targetProfileName === "Lead - Gemini" ? GEMINI_TOP_MODEL : "claude-opus-5-5");
+  const profile = findProfile(targetProfileName, profiles, laneId);
+  const targetProvider = profile?.provider ?? "claude";
+  const targetModel = profile?.model ?? "";
   const defaults = defaultSpawnConfigFor(targetProvider);
   const next = buildName({
     team: team.id,
@@ -188,7 +188,7 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
           type="button"
           className="btn ghost small"
           data-testid="handoff-switch-provider-btn"
-          onClick={() => setTargetProfileName((prev) => (prev === "Lead - Gemini" ? "Lead - Claude" : "Lead - Gemini"))}
+          onClick={() => setTargetProfileName((prev) => (prev === "Lead - Gemini" ? claudeProfile : "Lead - Gemini"))}
         >
           ⇄ Switch Provider (Claude ↔ Gemini)
         </button>

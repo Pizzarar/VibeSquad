@@ -1,3 +1,4 @@
+import { defaultClaudeCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -209,10 +210,9 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
 
   const chooseDefaultProv = (next: "claude" | "gemini") => {
     setDefaultProv(next);
-    setLastBrainstormProfile(next === "gemini" ? "Brainstorm - Gemini" : "Brainstorm - Claude");
+    setLastBrainstormProfile(next === "gemini" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm"));
   };
-  const brainstormProfile = defaultProv === "gemini" ? "Brainstorm - Gemini" : "Brainstorm - Claude";
-  const overlordProfile = defaultProv === "gemini" ? "Lead - Gemini" : "Lead - Claude";
+  const brainstormProfile = (lane: string) => defaultProv === "gemini" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", lane);
 
   // E2's contract: openBuddy(laneId) (phoneCockpitLogic.ts) lands here.
   const req = useSyncExternalStore(subscribeBuddyRequest, getBuddyRequest);
@@ -233,6 +233,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
 
   const shown = effectiveSurface(surface, buddyLane);
   const zones = skyZonesFor(view);
+  const overlordProfile = defaultProv === "gemini" ? "Lead - Gemini" : defaultClaudeCoordinatorProfile("lead", zones.hub?.lane.id);
   const restartState = host?.restartRequest?.state ?? null;
   const health = hostHealthLine(runnerConn, host?.hostLabel, restartState);
   const buddy = buddyOf(view, buddyLane);
@@ -251,14 +252,15 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
     const nextDefault = switchTarget.provider === "antigravity-cli" ? "gemini" : "claude";
     chooseDefaultProv(nextDefault);
     if (activeMember.kind === "brainstorm") {
-      const nextProfile = switchTarget.profile ?? (switchTarget.provider === "antigravity-cli" ? "Brainstorm - Gemini" : "Brainstorm - Claude");
+      const laneId = activeMember.laneId || (activeMember.agent.labels as Record<string, string> | undefined)?.lane || "";
+      const nextProfile = switchTarget.provider === "antigravity-cli" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", laneId);
       setLastBrainstormProfile(nextProfile);
       setSwitching(true);
       try {
         await triggerBrainstormRestart({
           agent: activeMember.agent,
           teamId: view?.team.id ?? ((activeMember.agent.labels as any)?.team ?? ""),
-          laneId: activeMember.laneId || ((activeMember.agent.labels as any)?.lane ?? ""),
+          laneId,
           reason: "provider-switch",
           usedTokens: brainstormUsedTokens(activeMember.agent),
           profileName: nextProfile,
@@ -290,14 +292,14 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={() => onSuccessor(m.agent.id)} />
     ) : (
-      <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub ? () => onSpinUp(zones.hub!, brainstormProfile) : undefined} />
+      <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
   } else if (shown === "bugs") {
     const m = bugs.member;
     body = m ? (
       <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={() => onSuccessor(m.agent.id)} />
     ) : bugs.pin ? (
-      <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={() => onSpinUp(bugs.pin!, brainstormProfile)} />
+      <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={() => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id))} />
     ) : (
       <Empty what="No Bugs lane in this Squad yet." action="" />
     );
@@ -439,7 +441,8 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
                 data-testid={`phone-lane-${r.laneId}`}
                 data-state={r.state}
                 onClick={() => {
-                  if (r.state === "none") onSpinUp(r.pin, brainstormProfile);
+                  const profile = brainstormProfile(r.laneId);
+                  if (r.state === "none") onSpinUp(r.pin, profile);
                   openBuddy(r.laneId);
                   setMenu(false);
                 }}

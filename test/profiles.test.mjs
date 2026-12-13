@@ -1,4 +1,5 @@
-import { COORDINATOR_PROFILES, coordinatorBody } from "../server/coordinator-profiles.mjs";
+import { findProfileOrFallback } from "../server/profiles.mjs";
+import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -543,7 +544,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     .replace(/^export\s+/gm, "");
   // src/profiles.ts imports GEMINI_TOP_MODEL / GEMINI_CHEAP_MODEL from server/model-ids.mjs: pass the same value into the evaluated slice.
   // U4: it also imports the Review rule renderers from server/review-rule.mjs.
-  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", "renderReviewRule", "reviewLineFor", "reviewerDutyText", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, renderReviewRule, reviewLineFor, reviewerDutyText);
+  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "coordinatorProfileAlias", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", "renderReviewRule", "reviewLineFor", "reviewerDutyText", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, renderReviewRule, reviewLineFor, reviewerDutyText);
 
   assert.equal(evaluated.DEFAULT_PROFILES.length, DEFAULT_PACK_PROFILES.length);
   assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);
@@ -895,4 +896,11 @@ test("Add Buddy keeps custom profiles on a shared provider and requires an expli
     assert.equal(pick.viaRole, false);
   }
   assert.equal(buddyProfileOptions({ ...state, providers: COORDINATOR_PROVIDERS }, "").viaRole, true);
+});
+
+test("findProfileOrFallback resolves a coordinator fallback in the target lane", () => {
+  const warnings = [];
+  const profile = findProfileOrFallback("Unknown", "Lead", DEFAULT_PACK_PROFILES, (warning) => warnings.push(warning), "bug-chaser");
+  assert.equal(profile?.name, "Lead - Claude");
+  assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Claude"']);
 });

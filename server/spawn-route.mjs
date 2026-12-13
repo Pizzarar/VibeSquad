@@ -82,7 +82,7 @@ export function roleNameHit(hint, roles = ROLE_TABLE) {
 
 /**
  * The `profile` label a role-name spawn carries: the role's name ("Implement", "Work Order"), unless that name is itself
- * an old alias (bare "Lead" / "Brainstorm" = "Lead - Claude" / "Brainstorm - Claude" until P5f): then the role key
+ * an old alias (bare "Lead" / "Brainstorm" = the named Claude defaults until P5f): then the role key
  * ("lead"), so enforceProfileAfterSpawn, respawns and digests read the label back as the same role, never the old name.
  */
 export function roleProfileLabel(key, roles = ROLE_TABLE) {
@@ -187,9 +187,9 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
+export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -242,7 +242,7 @@ export function roleSpawnProfile(hint, { stakes, kind, caps = [], softCaps = {},
   }
   const found = roleNameHit(hint, table);
   const rungs = ladder ?? loadTierLadder();
-  const base = { role: found.key, stakes, kind, caps, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude) };
+  const base = { role: found.key, lane, stakes, kind, caps, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude) };
   const ovModelRaw = String(override?.model ?? "").trim();
   // R10: an override of antigravity-cli + a Claude id is the agy-claude family (own cap/pool), so the cap check and
   // failover hop judge agy-claude, never Gemini.
@@ -439,16 +439,16 @@ export function roleMcpExtras(name, profiles, provider, profilesPath) {
  * resolveRoute for an old profile name/alias (or null when it is not one): the tier/role stamp + `legacy-name`, and
  * whether a caller model on a capped family was dropped. Never decides the old name's routing (today's walk does).
  * @param {string} name
- * @param {{stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], explicitModel?: string, stakesLadder?: Record<string, any>}} [opts]
+ * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], explicitModel?: string, stakesLadder?: Record<string, any>}} [opts]
  */
-export function legacyRouteMeta(name, { stakes, kind, caps = [], softCaps = {}, unknown = [], explicitModel, stakesLadder } = {}) {
+export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], explicitModel, stakesLadder } = {}) {
   if (!legacyProfileRole(name)) return null;
   // The hook applies the user's stakes-ladder.json override on top of the landed profile: the replay must too.
   const sl = stakesLadder ?? loadStakesLadder();
-  const route = resolveRoute({ role: name, stakes, kind, caps, softCaps, unknown, stakesLadder: sl });
+  const route = resolveRoute({ role: name, lane, stakes, kind, caps, softCaps, unknown, stakesLadder: sl });
   if (!route) return null;
   const exModel = String(explicitModel ?? "").trim();
-  const probe = exModel ? resolveRoute({ role: name, stakes, kind, caps, softCaps, unknown, stakesLadder: sl, explicit: { model: exModel } }) : null;
+  const probe = exModel ? resolveRoute({ role: name, lane, stakes, kind, caps, softCaps, unknown, stakesLadder: sl, explicit: { model: exModel } }) : null;
   return { route, explicitCapped: Boolean(probe?.reasons?.includes("explicit-capped")) };
 }
 
@@ -548,13 +548,14 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { profiles, profilesPath, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
+export function roleSpawnConfig(name, { profiles, profilesPath, lane, stakes, kind, usageList = [], prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   if (!roleNameHit(name, roles)) return null;
-  const caps = cappedFamilies(usageList, [], { ignoreDiskCaps: true, ...(profilesPath ? { profilesPath } : {}) }); // B2: profilesPath finds providers.disabled
-  const softCaps = softCappedFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name, softThreshold, softThresholds, env });
-  const unknown = unknownQuotaFamilies(usageList, [], { ignoreDiskCaps: true, stakes, kind, role: name });
-  const hit = roleSpawnProfile(name, { stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
+  const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
+  const caps = cappedFamilies(usageList, [], quotaOpts);
+  const softCaps = softCappedFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
+  const unknown = unknownQuotaFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name });
+  const hit = roleSpawnProfile(name, { lane, stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
   if (!hit?.profile) return null;
   const p = hit.profile;
   return {

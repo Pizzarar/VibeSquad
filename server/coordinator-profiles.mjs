@@ -2,6 +2,29 @@
 import { PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
 import { andList, planningDocsReviewText } from "./review-rule.mjs";
 
+export const OPUS_COORDINATOR_LANES = Object.freeze(["vibesquad", "bug-chaser", "release-desk"]);
+
+export function isOpusCoordinatorLane(lane) {
+  return OPUS_COORDINATOR_LANES.includes(String(lane ?? "").trim().toLowerCase());
+}
+
+export function defaultClaudeCoordinatorProfile(role, lane) {
+  const name = role === "lead" ? "Lead" : "Brainstorm";
+  return `${name} - ${isOpusCoordinatorLane(lane) ? "Claude" : "Sonnet"}`;
+}
+
+export function coordinatorProfileAlias(name, lane) {
+  if (name === "Lead") return defaultClaudeCoordinatorProfile("lead", lane);
+  if (name === "Brainstorm" || name === "Buddy") return defaultClaudeCoordinatorProfile("brainstorm", lane);
+  if (name === "RiffBot") return defaultClaudeCoordinatorProfile("brainstorm", "vibesquad");
+}
+
+export function inheritedCoordinatorProfile(role, lane, name) {
+  return name.toLowerCase() === defaultClaudeCoordinatorProfile(role, "vibesquad").toLowerCase()
+    ? defaultClaudeCoordinatorProfile(role, lane)
+    : name;
+}
+
 // Preserve stored profile identities and adapter settings across registry updates.
 const legacyIds = {
   claude: { lead: "agent_profile_mut29zs5_43hj7ob2leq", brainstorm: "agent_profile_mvtxojgu_d9xphn5qczt" },
@@ -40,7 +63,7 @@ export function orderedCoordinatorProviders(role, providers = COORDINATOR_PROVID
 }
 
 export const COORDINATOR_PROFILES = ["lead", "brainstorm"].flatMap(role => {
-  return orderedCoordinatorProviders(role).map(({ id: provider, label, model }) => ({
+  const profiles = orderedCoordinatorProviders(role).map(({ id: provider, label, model }) => ({
     id: legacyIds[provider]?.[role] ?? `agent_profile_${role}_${provider}`,
     name: `${role === "lead" ? "Lead" : "Brainstorm"} - ${label}`,
     role, provider, model,
@@ -54,6 +77,13 @@ export const COORDINATOR_PROFILES = ["lead", "brainstorm"].flatMap(role => {
       featureValues: { ...PROVIDERS[provider].featureValues, shareMcp: "on" },
     }),
   }));
+  const opus = profiles.find(p => p.provider === "claude");
+  return [...profiles, {
+    ...opus,
+    id: `agent_profile_${role}_claude_sonnet`,
+    name: defaultClaudeCoordinatorProfile(role),
+    model: "claude-sonnet-5-5",
+  }];
 });
 
 // U4 (@mod PLAN_AGNOSTIC_FIX_1212): the per-provider tail is derived from the registry for every provider, no per-family case.

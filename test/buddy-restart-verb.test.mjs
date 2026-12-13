@@ -15,7 +15,7 @@ process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 
-const TEAMS = [{ id: "site", name: "example.dev", paths: ["example.dev"], lanes: [{ id: "site-polish", name: "Site Polish" }, { id: "other", name: "Other" }, { id: "fresh", name: "Fresh" }, { id: "site-hub", name: "Hub", hub: true }] },
+const TEAMS = [{ id: "site", name: "example.dev", paths: ["example.dev"], lanes: [{ id: "site-polish", name: "Site Polish" }, { id: "other", name: "Other" }, { id: "fresh", name: "Fresh" }, { id: "bug-chaser", name: "Bug Chaser" }, { id: "site-hub", name: "Hub", hub: true }] },
   { id: "oth", name: "oth.dev", paths: ["oth.dev"], lanes: [{ id: "oth-main", name: "Oth Main" }, { id: "oth-hub", name: "Oth Hub", hub: true }] }];
 
 function setup({ callerRole, callerId, lane = "site-polish", team = "site" }) {
@@ -385,13 +385,18 @@ test("first Buddy: two concurrent restart_buddy calls start exactly one Buddy", 
 });
 
 test("first Buddy: --profile / --provider pick the Buddy's brainstorm profile", async () => {
-  for (const [args, want] of [[{ profile: "Brainstorm - Gemini" }, "Brainstorm - Gemini"], [{ provider: "gemini" }, "Brainstorm - Gemini"], [{ provider: "claude" }, "Brainstorm - Claude"]]) {
-    const t = setup({ callerRole: "lead", callerId: "rn-lead-fresh", lane: "fresh" });
+  for (const [lane, args, want] of [
+    ["fresh", { profile: "Brainstorm - Gemini" }, "Brainstorm - Gemini"],
+    ["fresh", { provider: "gemini" }, "Brainstorm - Gemini"],
+    ["fresh", { provider: "claude" }, "Brainstorm - Sonnet"],
+    ["bug-chaser", { provider: "claude" }, "Brainstorm - Claude"],
+  ]) {
+    const t = setup({ callerRole: "lead", callerId: "rn-hub-lead", lane: "site-hub" });
     wireRoute(t);
     try {
-      await callTool(t.ctx, "restart_buddy", args);
-      assert.equal(t.sent[0].profileName, want, JSON.stringify(args));
-      assert.equal(t.calls.createAgent[0].labels.profile, want, JSON.stringify(args));
+      await callTool(t.ctx, "restart_buddy", { ...args, lane });
+      assert.deepEqual([t.sent[0].laneId, t.sent[0].profileName], [lane, want]);
+      assert.deepEqual([t.calls.createAgent[0].labels.lane, t.calls.createAgent[0].labels.profile], [lane, want]);
     } finally { t.cleanup(); }
   }
   const t = setup({ callerRole: "lead", callerId: "rn-lead-fresh", lane: "fresh" });

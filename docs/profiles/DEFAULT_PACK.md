@@ -19,17 +19,18 @@ VibeSquad owns its portable 20-profile store in `~/.vibesquad/profiles.json` (`s
 - **Squad (`team`)**: One Squad per product card. A Squad can run multiple **Feature Lanes** (`lane`) in parallel, each with a standardized `@<code>` handle.
 - **Durable Lane Specs & Task Lists**: Each lane keeps `docs/lanes/<lane>/SPEC.md` and `TASKS.json` (`vs spec @<lane>`, `vs task @<lane> list|add|done`), plus recurring lessons in `docs/LESSONS.md` (`vs lesson add|search|digest`).
 - **Role-Tier Failover (`vs cap`)**: Automatic multi-hop failover (`Claude → Gemini → DeepSeek`) when a provider is over quota (`>=95%`) or marked capped (`vs cap set <provider>`).
-- **Buddy (`role=brainstorm`)**: Friendly mascot name for the brainstorm role (`Brainstorm - Claude`, `Brainstorm - Gemini`). Each Feature Lane has 1 live Buddy (`TALK HERE`) and 1 live Lead (`RUNS THE WORK`).
+- **Claude coordinators**: `Lead - Sonnet` and `Brainstorm - Sonnet` are the defaults. The `vibesquad`, `bug-chaser`, and `release-desk` lanes use the Opus profiles `Lead - Claude` and `Brainstorm - Claude`. Bare `Lead`, `Brainstorm`, and `Buddy` follow the lane default. `RiffBot` resolves to `Brainstorm - Claude`.
+- **Buddy (`role=brainstorm`)**: Friendly mascot name for the brainstorm role (`Brainstorm - Sonnet`, `Brainstorm - Claude`, `Brainstorm - Gemini`). Each Feature Lane has 1 live Buddy (`TALK HERE`) and 1 live Lead (`RUNS THE WORK`).
 - **Shared Squad Log**: All Feature Lanes in a Squad share `~/.vibesquad/teams/<team>/log.jsonl` via `vs log --since-me`.
 - **Prior-Art Check Rule** (included in both Brainstorm and Lead profile notes):
   - Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section.
-- **Lead Context Management (`Lead - Claude`, `Lead - Gemini`)**:
+- **Lead Context Management (`Lead - Sonnet`, `Lead - Claude`, `Lead - Gemini`)**:
   - Context management: at ~150k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k.
 - **`"Spin up a buddy (for X)"` Trigger Rule** (included in both Brainstorm and Lead profile notes):
   - When the user says `"spin up a buddy"`, `"spin up another buddy"`, or `"get me a buddy for X"`, spawn a new Buddy (`role=brainstorm`, title `BRAINSTORM · <LANE> · <topic X>`) in a new feature lane (`lane=<slug from X>`) under the same Squad (`team=<product>`).
   - First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if `X` overlaps an existing Buddy, flag the overlap and suggest using that Buddy instead.
   - Otherwise spawn the new Buddy with a 2–3 line context brief (its Lead is spawned later at plan handoff).
-- **JSON Writing Rule (`Lead - Claude`, `Lead - Gemini`)**:
+- **JSON Writing Rule (`Lead - Sonnet`, `Lead - Claude`, `Lead - Gemini`)**:
   - Write JSON files with `node` (e.g. `fs.writeFileSync(..., 'utf8')`), never PowerShell `Set-Content` (which writes a UTF-8 BOM that breaks JSON parsers).
 - **Art Painter + Art Director Loop (`Art Painter - Opus`, `Art Director - Gemini`)**:
   - Standard for all artwork (sprites, icons, emblems, and UI screens). `Art Painter - Opus` (`agent_profile_mvwjrb2k_enr1rgj8hg5`) edits code/assets using curated palettes, renders a 4x gallery PNG (or UI screenshot), and sends the image path to `Art Director - Gemini` (`agent_profile_mvso6xcl_hk9afi1fz2r`). The Director never opens the source code, judges only the image and brief against standing visual gates, and returns numbered PASS/FAIL fixes (max 4 rounds).

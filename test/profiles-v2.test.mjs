@@ -69,7 +69,7 @@ const P5B_ROLES = {
   "Audit - DSF": "pre-check",
   "Scout - Flash": "pre-check",
 };
-const ALL_ROLES = { ...P5A_ROLES, ...P5B_ROLES };
+const ALL_ROLES = { ...P5A_ROLES, ...P5B_ROLES, "Lead - Sonnet": "lead", "Brainstorm - Sonnet": "brainstorm" };
 
 function tmp(t) {
   const dir = mkdtempSync(join(tmpdir(), "vs-p5b-"));
@@ -249,7 +249,7 @@ test("migrated real-pack roles: sources, prompts, tools, and routing identical t
       }
     }
   }
-  assert.equal(n, (10 + 21) * 8 * (STAKES_VALUES.length + 1));
+  assert.equal(n, (10 + 23) * 8 * (STAKES_VALUES.length + 1));
 });
 
 test("user edits flow into the role: a changed mode, custom profiles kept but unmapped, renamed alias profile found", () => {

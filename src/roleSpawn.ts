@@ -5,7 +5,7 @@
 //   - an override sends provider (+ model) AND the `vs.route-override` label (same shape spawn_worker stamps).
 
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
-import { registryLabel } from "../server/coordinator-profiles.mjs";
+import { isOpusCoordinatorLane, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { modelRows } from "../server/provider-registry.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
@@ -175,12 +175,15 @@ export function landingPick(
   role: RoleLike,
   ladder: LadderLike | undefined,
   stakes: string,
-  opts: { capped?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string } = {},
+  opts: { capped?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
 ): { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string } {
   const ov = opts.override ?? null;
   const capped = opts.capped ?? [];
   const tier = tierFor(role, stakes);
-  const modelOf = (provider: string) => ladder?.[provider]?.[tier]?.model ?? "";
+  const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase();
+  const sonnetDefault = stakes !== "tierA-security" && stakes !== "tierA-invariant" && tier === "top"
+    && (roleKey === "lead" || roleKey === "brainstorm") && !isOpusCoordinatorLane(opts.lane);
+  const modelOf = (provider: string) => ladder?.[provider]?.[provider === "claude" && sonnetDefault ? "mid" : tier]?.model ?? "";
   if (ov && !capped.includes(ov.provider)) {
     return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
   }
@@ -255,8 +258,8 @@ export type QuotaCaps = { capped?: readonly string[]; softCapped?: Record<string
 
 /** C fu1 L2: where a role row lands, fed from the roles GET's capped + soft-capped + no-row families (server/roles-api.mjs
  *  quotaRouteState, the spawn hook's list), so the badge names the provider the server routes to at the soft line too. */
-export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderLike | undefined, stakes: string, override: Override | null, quota: QuotaCaps = {}, kind?: string) {
-  return landingPick(role, ladder, stakes, { capped: quota.capped ?? [], softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey });
+export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderLike | undefined, stakes: string, override: Override | null, quota: QuotaCaps = {}, kind?: string, lane?: string) {
+  return landingPick(role, ladder, stakes, { capped: quota.capped ?? [], softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
 }
 
 /** What an all-capped landing will do, in plain words (shown under the badges; Spawn stays enabled). */

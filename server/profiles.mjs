@@ -1,4 +1,4 @@
-import { COORDINATOR_PROFILES, coordinatorBody } from "./coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
 import { renderReviewRule, reviewLineFor, reviewerDutyText } from "./review-rule.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -1065,24 +1065,24 @@ export function diffProfiles(vsProfiles = [], paseoProfiles = []) {
   return entries;
 }
 
-export function findProfile(nameOrRole, profilesInput) {
-  const found = findStoredProfile(nameOrRole, profilesInput);
+export function findProfile(nameOrRole, profilesInput, lane) {
+  const found = findStoredProfile(nameOrRole, profilesInput, lane);
   if (found) return found;
   // An existing ~/.vibesquad/profiles.json predates newly shipped built-ins: resolve those from the default pack
   // (read-only, so a profile the owner deleted is not resurrected on disk).
   const rawKey = String(nameOrRole ?? "").trim();
-  const resolved = LEGACY_PROFILE_ALIASES[rawKey] || rawKey;
+  const resolved = coordinatorProfileAlias(rawKey, lane) ?? LEGACY_PROFILE_ALIASES[rawKey] ?? rawKey;
   const def = DEFAULT_PACK_PROFILES.find((d) => d.name.toLowerCase() === resolved.toLowerCase() || (d.id && d.id === rawKey));
   return def ? normalizeProfile(def) : null;
 }
 
-function findStoredProfile(nameOrRole, profilesInput) {
+function findStoredProfile(nameOrRole, profilesInput, lane) {
   const profiles = Array.isArray(profilesInput) && profilesInput.length
     ? profilesInput
     : loadProfiles(undefined, { autoSeed: false }).profiles;
   const rawKey = String(nameOrRole ?? "").trim();
   if (!rawKey) return null;
-  const resolvedName = LEGACY_PROFILE_ALIASES[rawKey] || rawKey;
+  const resolvedName = coordinatorProfileAlias(rawKey, lane) ?? LEGACY_PROFILE_ALIASES[rawKey] ?? rawKey;
 
   const exact = profiles.find((p) => p.name === resolvedName);
   if (exact) return exact;
@@ -1096,7 +1096,7 @@ function findStoredProfile(nameOrRole, profilesInput) {
   if (ci) return ci;
 
   // B1: a bare role picks by role, then the first provider in that role's chain (no provider-named first pick).
-  if (lower === "lead" || lower === "brainstorm") return pickRoleProfile(profiles, lower);
+  if (lower === "lead" || lower === "brainstorm") return pickRoleProfile(profiles, lower, "", { lane });
   if (lower === "worker") {
     return (
       profiles.find((p) => p.name === "Implement - Sonnet") ||
@@ -1111,10 +1111,10 @@ function findStoredProfile(nameOrRole, profilesInput) {
  * Resolve the requested profile, or the fallback when it is unknown. An unknown request logs a warning
  * (so a silent downgrade is visible); callers return the used profile's name so the UI self-corrects.
  */
-export function findProfileOrFallback(requested, fallbackName, profiles, warn = console.warn) {
-  const found = findProfile(requested, profiles);
+export function findProfileOrFallback(requested, fallbackName, profiles, warn = console.warn, lane) {
+  const found = findProfile(requested, profiles, lane);
   if (found) return found;
-  const fallback = findProfile(fallbackName, profiles);
+  const fallback = findProfile(fallbackName, profiles, lane);
   if (String(requested ?? "").trim()) {
     warn(`[vibesquad] profile "${requested}" not found; falling back to "${fallback?.name ?? fallbackName}"`);
   }

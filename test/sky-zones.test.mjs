@@ -278,7 +278,7 @@ test("O3: a closed Overlord keeps its zone read-only (dormant) with Resume Overl
   assert.equal(overlordState(z), "none");
   assert.deepEqual(skyZoneIds(z), ["buddy", "old"]);
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), closed])), "Lead - Gemini");
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Claude");
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm")])), "Lead - Sonnet");
   const live = skyZonesFor(view([member("buddy", "brainstorm"), closed, member("boss", "lead")]));
   assert.equal(live.overlord.agentId, "boss");
   assert.equal(live.overlord.dormant, false);
@@ -340,7 +340,7 @@ test("O3-fix: cwd comes only from the hub lane; never a feature-lane member", as
 test("O3-fix: profile falls back on the previous lead's provider like HandoffModal", () => {
   const prev = (provider) => ({ ...member("old", "lead"), agent: { ...member("old", "lead").agent, status: "closed", provider, labels: { lane: "sq1" } } });
   assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("antigravity-cli")])), "Lead - Gemini");
-  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Claude");
+  assert.equal(overlordProfileName(view([member("buddy", "brainstorm"), prev("claude")])), "Lead - Sonnet");
 });
 
 test("O3-fix2: a rejected spawn leaves the closed Overlord alone (no retire)", async () => {

@@ -593,7 +593,7 @@ test(
 );
 
 test("spawn-route units: roleNameHit, roleProfileLabel, cappedFamilies", () => {
-  assert.equal(roleNameHit("Lead"), null, "bare Lead is the alias for Lead - Claude");
+  assert.equal(roleNameHit("Lead"), null, "bare Lead is the named Claude default");
   assert.equal(roleNameHit("Lead - Claude"), null);
   assert.equal(roleNameHit("lead")?.key, "lead");
   assert.equal(roleNameHit("work order")?.key, "work-order");
@@ -644,7 +644,7 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(roleSpawnConfig("Lead", { profiles: USER_PROFILES }), null, "bare Lead stays the old alias");
   const lead = roleSpawnConfig("lead", { profiles: USER_PROFILES });
   assert.equal(lead.profileName, "lead");
-  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [C, "claude-opus-5-5", "high"]);
+  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [C, "claude-sonnet-5-5", "medium"]);
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
   assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
@@ -661,7 +661,7 @@ test(
     const noDisk = { cappedProvidersPath: join(vsHome, "none.json") };
     const fresh = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: [] });
     assert.equal(fresh.profileName, "lead");
-    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [C, "claude-opus-5-5", "high"]);
+    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [C, "claude-sonnet-5-5", "medium"]);
 
     const capped = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     assert.equal(capped.profileName, "lead");
@@ -671,7 +671,7 @@ test(
     // @per G2 L1: a stored name with its provider capped fails over here (same walk as the hook), so prompt + labels match.
     assert.equal(old.profileName, "Lead - Gemini");
     assert.equal(old.spawnCfg.provider, A, "stored names: a `vs cap` fails over on the successor path, not only in the hook");
-    assert.equal(old.failover?.from, "Lead - Claude");
+    assert.equal(old.failover?.from, "Lead - Sonnet");
   }),
 );
 
@@ -1104,3 +1104,37 @@ test(
     }
   }),
 );
+
+test("Claude coordinator spawns use the lane tier and honor named Opus profiles", withEnv(async () => {
+  const h = harness();
+  try {
+    for (const role of ["lead", "brainstorm"]) {
+      for (const [lane, model, tier] of [
+        ["usage", "claude-sonnet-5-5", "mid"],
+        ["release-desk", "claude-opus-5-5", "top"],
+      ]) {
+        const out = await h.spawn({ provider: C }, { labels: LABELS(role, { role, lane }) });
+        assert.equal(out.config.model, model, `${role}/${lane}`);
+        assert.equal(out.labels.tier, tier);
+        assert.equal(roleSpawnConfig(role, { profiles: USER_PROFILES, lane }).spawnCfg.model, model);
+      }
+      const opusProfile = role === "lead" ? "Lead - Claude" : "Brainstorm - Claude";
+      const pinned = await h.spawn({ provider: C }, { labels: LABELS(opusProfile, { role, lane: "usage" }) });
+      assert.equal(pinned.config.model, "claude-opus-5-5");
+    }
+  } finally {
+    h.stop?.();
+  }
+}));
+
+test("lead handoff migrates inherited Claude labels and honors named Opus overrides", withEnv(async ({ profilesPath }) => {
+  for (const lane of ["usage", "bug-chaser"]) {
+    const opts = { cappedProviders: [] };
+    const expected = lane === "usage" ? "Lead - Sonnet" : "Lead - Claude";
+    const old = { provider: "claude", labels: { lane, profile: "Lead - Claude" } };
+    const failedOver = { provider: A, labels: { lane, profile: "Lead - Gemini", "vs.failover-from": "Lead - Claude" } };
+    assert.equal(resolveLeadProfile(old, profilesPath, opts).profileName, expected);
+    assert.equal(resolveLeadProfile(failedOver, profilesPath, opts).profileName, expected);
+    assert.equal(resolveLeadProfile(old, profilesPath, { ...opts, requestedProfile: "Lead - Claude" }).profileName, "Lead - Claude");
+  }
+}));

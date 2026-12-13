@@ -1,3 +1,4 @@
+import { defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -35,7 +36,7 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { isProviderDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, isProviderDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
@@ -558,23 +559,24 @@ export function validateLeadProfile(requested, profilesPath) {
  * profile; a role name ("lead") takes the P5c role route.
  */
 export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
-  const { requestedProfile = "", ...capOpts } = typeof opts === "string" ? { requestedProfile: opts } : (opts ?? {});
+  const { requestedProfile = "", lane = oldLead?.labels?.lane || oldLead?.labels?.lead || "", ...capOpts } = typeof opts === "string" ? { requestedProfile: opts } : (opts ?? {});
   const requested = String(requestedProfile ?? "").trim();
   if (requested) validateLeadProfile(requested, profilesPath);
   const oldLabels = oldLead?.labels ?? {};
   const rawProvider = String(oldLead?.provider || "claude");
   const isAgy = rawProvider.startsWith("antigravity");
   // B2: the literal default is only used while its provider is enabled; otherwise the bare role takes the role chain.
-  const literalFallback = isAgy ? "Lead - Gemini" : "Lead - Claude";
+  const literalFallback = isAgy ? "Lead - Gemini" : defaultClaudeCoordinatorProfile("lead", lane);
   const fallbackProfileName = isProviderDisabled(isAgy ? "antigravity-cli" : "claude", { profilesPath }) ? "lead" : literalFallback;
   // G2 r1 (L2): a failed-over lead carries the profile it was meant to run (FAILOVER_FROM_LABEL); the next handoff asks
   // for that one again, so the lane returns to it once its quota is back instead of staying on the counterpart.
-  const desiredKey = (requested || String(oldLabels[FAILOVER_FROM_LABEL] || oldLabels.profile || fallbackProfileName)).trim();
+  const inherited = String(oldLabels[FAILOVER_FROM_LABEL] || oldLabels.profile || fallbackProfileName).trim();
+  const desiredKey = requested || inheritedCoordinatorProfile("lead", lane, inherited);
 
   const { profiles } = loadProfiles(profilesPath, { autoSeed: false });
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
-  // Checked before findProfile: its alias lookup would map "lead" to "Lead - Claude". No stakes: the role's default tier.
+  // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
   const storedHit = profiles.some((p) => String(p?.name ?? "").toLowerCase() === desiredKey.toLowerCase());
   // Over-quota providers (usageProviders, >=95%) are skipped like capped ones, as the spawn hook does. Capped families
   // FIRST: isProviderOverQuota reads the first entry per family, so a live quota row must not shadow a `vs cap` (G2).
@@ -589,7 +591,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     ).map((id) => ({ id, status: "exhausted", usedPct: 100 })),
     ...quota,
   ];
-  const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, usageList });
+  const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList });
   // Only the lead role: a worker/Buddy role name here ("Implement") falls back like any unknown profile.
   const roleCfg = roleHit?.profile?.role === "lead" ? roleHit : null;
   if (roleCfg) {
@@ -609,7 +611,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
     return { profileName: roleCfg.profileName, profile: roleCfg.profile, spawnCfg: roleCfg.spawnCfg, failover };
   }
   let profile =
-    findProfile(desiredKey, profiles) || findProfile(fallbackProfileName, profiles);
+    findProfile(desiredKey, profiles, lane) || findProfile(fallbackProfileName, profiles, lane);
   // G2 (idea-1012) + L1 + soft quota (@per PLAN_PER_QUOTA_FIT_1126 C): a stored lead profile whose provider is capped (`vs cap`),
   // >=95% on live quota, or >=soft line (leads are not interruptible) starts on its counterpart, the same resolveProfileWithFailover
   // walk the spawn hook runs (caps first, so a capped counterpart is skipped), so the successor's profile, prompt
@@ -618,7 +620,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   let failover = null;
   const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
   if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota)) {
-    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath });
+    const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane });
     if (fo.failedOver && fo.profile) {
       failover = { from: profile.name, to: fo.profile.name, reason: fo.reason };
       profile = fo.profile;
@@ -651,7 +653,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
 }
 
 /** Successor label naming the profile a failed-over lead was meant to run; the next handoff resolves that one first. */
-export const FAILOVER_FROM_LABEL = "vs.failover-from";
+export { FAILOVER_FROM_LABEL };
 
 /** The `vs.failover` label / VS_FAILOVER env text for a failed-over successor: `<from> -> <to> (<reason>)`. */
 export function failoverLabelText(failover) {
@@ -918,6 +920,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     })();
     const { profileName, spawnCfg, failover } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
+      lane: laneId,
       ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
       ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
       ...(liveQuota ? { usageProviders: liveQuota } : {}),

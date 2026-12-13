@@ -1,4 +1,4 @@
-import { automaticCoordinator, COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { automaticCoordinator, COORDINATOR_PROFILES, coordinatorProfileAlias, defaultClaudeCoordinatorProfile, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -87,12 +87,16 @@ export { isInterruptibleWork };
 // server/provider-registry.mjs), re-exported here for their existing readers (role-route.mjs, tests).
 export { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS };
 
-// Legacy failover tables (COUNTERPART_PROFILES, ROLE_FAILOVER_CHAINS): read-only for old profile names until P5f
-// (now R5); they route exactly as before. Role names fail over along ROLE_PROVIDER_CHAINS above instead (P5c, R1).
+/** Profile a failed-over coordinator was meant to run. */
+export const FAILOVER_FROM_LABEL = "vs.failover-from";
+
+// Named profile failover chains. Bare role keys use ROLE_PROVIDER_CHAINS.
 export const COUNTERPART_PROFILES = {
   "Lead - Claude": "Lead - Gemini",
+  "Lead - Sonnet": "Lead - Gemini",
   "Lead - Gemini": "Lead - Claude",
   "Brainstorm - Claude": "Brainstorm - Gemini",
+  "Brainstorm - Sonnet": "Brainstorm - Gemini",
   "Brainstorm - Gemini": "Brainstorm - Claude",
   "Review - Sonnet": "Review - Gemini",
   "Review - Gemini": "Review - Sonnet",
@@ -162,8 +166,10 @@ const BUILTIN_FALLBACK_PROFILES = [
 
 export const ROLE_FAILOVER_CHAINS = {
   "Lead - Claude": ["Lead - Gemini", "Senior Reasoning - DSP"],
+  "Lead - Sonnet": ["Lead - Gemini", "Senior Reasoning - DSP"],
   "Lead - Gemini": ["Lead - Claude", "Senior Reasoning - DSP"],
   "Brainstorm - Claude": ["Brainstorm - Gemini", "Senior Reasoning - DSP"],
+  "Brainstorm - Sonnet": ["Brainstorm - Gemini", "Senior Reasoning - DSP"],
   "Brainstorm - Gemini": ["Brainstorm - Claude", "Senior Reasoning - DSP"],
   "Implement - Sonnet": ["Lead - Gemini", "Work Order - DSP"],
   "Implement - Opus": ["Lead - Gemini", "Work Order - DSP"],
@@ -222,7 +228,7 @@ export function spawnFamily(provider, model) {
  * @param {any[]} profiles
  * @param {string} role
  * @param {string} [provider] the caller's provider ("antigravity-cli", "claude/opus", "agy-claude")
- * @param {{ profilesPath?: string, disabledProviders?: string[] }} [opts] where providers.disabled is read (B2)
+ * @param {{ profilesPath?: string, disabledProviders?: string[], lane?: string }} [opts] where providers.disabled is read (B2)
  */
 export function pickRoleProfile(profiles, role, provider = "", opts = {}) {
   const chain = ROLE_PROVIDER_CHAINS[role];
@@ -238,12 +244,20 @@ export function pickRoleProfile(profiles, role, provider = "", opts = {}) {
   const fam = normalizeProviderFamily(String(provider ?? "").split("/")[0]);
   const caller = ROUTE_POOLS[fam]?.runner ?? fam;
   const famOf = (p) => normalizeProviderFamily(p.provider);
+  const coordinator = role === "lead" || role === "brainstorm";
+  const preferredClaude = coordinator ? defaultClaudeCoordinatorProfile(role, opts.lane) : "";
+  const claudeDefault = ofRole.find(p => p.name === preferredClaude)
+    ?? BUILTIN_FALLBACK_PROFILES.find(p => p.name === preferredClaude && !isProfileDisabled(p, opts));
+  const stockClaudeNames = coordinator ? [defaultClaudeCoordinatorProfile(role), defaultClaudeCoordinatorProfile(role, "vibesquad")] : [];
+  const preferred = claudeDefault && ofRole.some(p => stockClaudeNames.includes(p.name))
+    ? [claudeDefault, ...ofRole]
+    : ofRole;
   if (caller) {
-    const own = ofRole.find((p) => famOf(p) === caller);
+    const own = preferred.find((p) => famOf(p) === caller);
     if (own) return own;
   }
   const rank = (p) => (chain.includes(famOf(p)) ? chain.indexOf(famOf(p)) : chain.length);
-  const automatic = ofRole.filter(p => !manualOnly.has(p.name));
+  const automatic = preferred.filter(p => !manualOnly.has(p.name));
   return automatic.length ? automatic.reduce((best, p) => (rank(p) < rank(best) ? p : best)) : null;
 }
 
@@ -867,12 +881,12 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   };
 }
 
-function lookupProfileInList(nameOrProfile, list) {
+function lookupProfileInList(nameOrProfile, list, lane) {
   if (!nameOrProfile) return null;
   if (typeof nameOrProfile === "object") return nameOrProfile;
   const raw = String(nameOrProfile).trim();
   if (!raw) return null;
-  const resolved = BUILTIN_ALIASES[raw] || raw;
+  const resolved = coordinatorProfileAlias(raw, lane) ?? BUILTIN_ALIASES[raw] ?? raw;
   const exact = list.find((p) => p && p.name === resolved);
   if (exact) return exact;
   const byId = list.find((p) => p && p.id && p.id === raw);
@@ -895,8 +909,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       : defaultPool;
 
   const profile =
-    lookupProfileInList(requestedNameOrProfile, effectiveProfiles) ||
-    lookupProfileInList(requestedNameOrProfile, defaultPool);
+    lookupProfileInList(requestedNameOrProfile, effectiveProfiles, opts.lane) ||
+    lookupProfileInList(requestedNameOrProfile, defaultPool, opts.lane);
   if (!profile) {
     return {
       profile: null,
@@ -935,7 +949,12 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     candidates.push(raw);
   };
 
-  push(counterpartProfileName(profile.name));
+  const counterpart = counterpartProfileName(profile.name);
+  const coordinator = profile.role === "lead" || profile.role === "brainstorm";
+  if (coordinator && opts.lane !== undefined && counterpart?.endsWith(" - Claude")) {
+    push(defaultClaudeCoordinatorProfile(profile.role, opts.lane));
+  }
+  push(counterpart);
   const chain = ROLE_FAILOVER_CHAINS[profile.name] || [];
   for (const name of chain) push(name);
 

@@ -10,13 +10,13 @@ import { seedDefaultPack } from "../server/profiles.mjs";
 process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
 
-function makeTestEnv() {
+function makeTestEnv(laneId = "bug-chaser") {
   const dir = mkdtempSync(join(tmpdir(), "vs-brainstorm-test-"));
   const vsHome = join(dir, ".vibesquad");
   const profilesPath = join(vsHome, "profiles.json");
   mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
   mkdirSync(vsHome, { recursive: true });
-  writeFileSync(join(dir, "docs", "brainstorm", "bug-chaser.md"), "# Brief\n\n## Open\n- Fix ghost agent\n", "utf8");
+  writeFileSync(join(dir, "docs", "brainstorm", `${laneId}.md`), "# Brief\n\n## Open\n- Fix ghost agent\n", "utf8");
   writeFileSync(
     join(dir, "teams.json"),
     JSON.stringify({
@@ -25,7 +25,7 @@ function makeTestEnv() {
           id: "vibesquad",
           name: "VibeSquad",
           paths: ["vibesquad"],
-          lanes: [{ id: "bug-chaser", name: "Bug Chaser", lastProfile: "Brainstorm - Claude" }],
+          lanes: [{ id: laneId, name: laneId, lastProfile: "Brainstorm - Claude" }],
         },
       ],
     }),
@@ -224,5 +224,62 @@ test("performBrainstormRestart accepts profileName for known brainstorm profiles
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;
     env.cleanup();
+  }
+});
+
+test("Buddy restart migrates inherited Claude profiles by lane and keeps explicit Opus picks", async () => {
+  const cases = [
+    { lane: "usage", expected: "Sonnet" },
+    { lane: "usage", profile: "Brainstorm - Claude", expected: "Claude" },
+    { lane: "usage", profileName: "Brainstorm - Claude", expected: "Claude" },
+    { lane: "usage", failover: true, expected: "Sonnet" },
+    { lane: "release-desk", expected: "Claude" },
+    { lane: "model-agnostic-ops", firstStart: true, expected: "Sonnet" },
+  ];
+  for (const { lane, expected, profile, profileName, failover, firstStart } of cases) {
+    const env = makeTestEnv(lane);
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = env.vsHome;
+    resetBrainstormRestartState();
+    try {
+      const oldAgent = {
+        id: "old-buddy",
+        title: "Buddy",
+        provider: failover ? "antigravity-cli" : "claude",
+        cwd: env.dir,
+        labels: {
+          team: "vibesquad", lane, role: "brainstorm",
+          profile: failover ? "Brainstorm - Gemini" : "Brainstorm - Claude",
+          ...(failover ? { "vs.failover-from": "Brainstorm - Claude" } : {}),
+        },
+      };
+      const created = [];
+      const agentClient = {
+        async fetchAgents() { return []; },
+        async createAgent(req) {
+          created.push(req);
+          return { id: "new-buddy", labels: req.labels };
+        },
+        async archiveAgent() {},
+        async updateAgent() {},
+      };
+      await performBrainstormRestart({
+        ...(firstStart ? { reason: "start-brainstorm" } : { agentId: oldAgent.id, oldAgent, reason: "manual" }),
+        laneId: lane,
+        teamId: "vibesquad",
+        profilesPath: env.profilesPath,
+        cappedProviders: {},
+        agents: [],
+        agentClient,
+        profile,
+        profileName,
+      }, env.dir);
+      assert.equal(created[0]?.labels.profile, `Brainstorm - ${expected}`);
+      assert.equal(created[0].config.model, expected === "Sonnet" ? "claude-sonnet-5-5" : "claude-opus-5-5");
+    } finally {
+      if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prevHome;
+      env.cleanup();
+    }
   }
 });

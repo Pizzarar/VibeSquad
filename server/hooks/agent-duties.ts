@@ -1,3 +1,4 @@
+import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
 //   1. before("agent.create")  fixed-order, cache-stable prompt layering + A1 spawn guard
@@ -660,7 +661,7 @@ export function loadStoredProfiles(): StoredProfile[] {
 }
 
 /** Old/short profile names -> canonical old name: the one table (server/profile-aliases.mjs via profiles.mjs, P5c dedupe). */
-const LEGACY_ALIASES: Readonly<Record<string, string>> = LEGACY_PROFILE_ALIASES;
+const LEGACY_ALIASES: Readonly<Record<string, string | undefined>> = LEGACY_PROFILE_ALIASES;
 
 export interface ProfileMatch {
   profile: StoredProfile;
@@ -674,16 +675,19 @@ export function matchStoredProfile(
   title?: string | null,
   role?: string,
   profiles?: StoredProfile[],
+  lane?: string,
 ): ProfileMatch | null {
   const customProfilesPassed = profiles !== undefined;
   const list = profiles ?? loadStoredProfiles();
   if (!list.length && customProfilesPassed) return null;
   const rawHint = (profileHint ?? "").trim();
-  const mappedHint = LEGACY_ALIASES[rawHint] || rawHint;
+  const mappedHint = coordinatorProfileAlias(rawHint, lane) ?? LEGACY_ALIASES[rawHint] ?? rawHint;
   if (mappedHint) {
     const exact = list.find((p) => p.name === mappedHint || p.name.toLowerCase() === mappedHint.toLowerCase() || (p.id && p.id === mappedHint));
     if (exact) return { profile: exact, explicit: true };
-    if (!customProfilesPassed && !process.env.VIBESQUAD_PROFILES_PATH) {
+    const sonnetCoordinator = (["lead", "brainstorm"] as const).some((role) =>
+      defaultClaudeCoordinatorProfile(role).toLowerCase() === mappedHint.toLowerCase());
+    if (!customProfilesPassed && (!process.env.VIBESQUAD_PROFILES_PATH || sonnetCoordinator)) {
       const fallback = (DEFAULT_PACK_PROFILES as any[]).find(
         (p) => p.name === mappedHint || p.name.toLowerCase() === mappedHint.toLowerCase() || (p.id && p.id === mappedHint),
       );
@@ -698,7 +702,7 @@ export function matchStoredProfile(
     if (byTitle) return fuzzy(byTitle);
   }
   // B1: a bare lead/brainstorm role picks by role: the caller's own provider, else the role chain's first provider.
-  if (role === "lead" || role === "brainstorm") return fuzzy(pickRoleProfile(list, role, provider ?? "") ?? undefined);
+  if (role === "lead" || role === "brainstorm") return fuzzy(pickRoleProfile(list, role, provider ?? "", { lane }) ?? undefined);
   return null;
 }
 
@@ -2158,7 +2162,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       const hint = String(labels.profile ?? "").trim();
       if (!hint) return;
-      let match = matchStoredProfile(hint);
+      let match = matchStoredProfile(hint, undefined, undefined, undefined, undefined, labels.lane || labels.lead);
       // P5c: a label-only role-name spawn (profile=review, no stored profile of that name) that before(agent.create) never
       // routed (no `tier` stamp, not runner-configured) is held to the role route, as a named profile is. A spawn that
       // before() configured (beforeConfiguredSpawns: env/config-only role spawns carry no `tier` label) is never re-routed
@@ -2189,6 +2193,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const usageNow = currentUsageList();
           const softOpts = { stakes: labels.stakes, kind: labels.kind, role: hint };
           const hit = roleSpawnProfile(hint, {
+            lane: labels.lane || labels.lead,
             stakes: labels.stakes,
             kind: labels.kind,
             caps: cappedFamilies(usageNow),
@@ -2489,7 +2494,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // VibeSquad's own spawn paths also pass env VS_PROFILE. Label-only spawns are
         // corrected in agent.created instead.
         const profileHint = config.profile || reqLabels.profile || env?.VS_PROFILE;
-        let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker");
+        const routeLane = callerLane || env?.VS_LANE || "";
+        let profileMatch = matchStoredProfile(profileHint, provider, title, explicitRole || titleRole || "worker", undefined, routeLane);
         let matchedProfile = profileMatch?.profile ?? null;
 
         st.mark("match-profile");
@@ -2654,6 +2660,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const roles = liveRoles(loadStoredProfiles());
           if (roleNameHit(requestedProfileName, roles)) {
             const args = {
+              lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
               crossLines: crossLinesArg(),
               writersUnresolved: reviewWriter?.unresolved === true,
@@ -2793,6 +2800,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             // line it stays on its own non-writer family (soft line = no wait); hard-capped with no other family = waits below.
             const writerFams = reviewSpawn && isReviewRole(matchedProfile.name) ? (reviewWriter?.families ?? []) : [];
             const fo = resolveProfileWithFailover(matchedProfile, loadStoredProfiles(), usageList, {
+              lane: routeLane,
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
@@ -3206,6 +3214,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             explicitCapped = roleRoute.explicitCapped && !keepModel && !keepCaller;
           } else if (legacyName) {
             const meta = legacyRouteMeta(requestedProfileName, {
+              lane: routeLane,
               stakes: stakesRaw,
               kind: kindRaw,
               caps: cappedFamilies(usageList, [provider]),

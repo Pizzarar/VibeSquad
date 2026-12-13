@@ -238,10 +238,10 @@ test(
     const over = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: [], usageProviders: freshClaude(96) });
     assert.equal(over.profileName, "Lead - Gemini");
     assert.equal(over.spawnCfg.provider, "antigravity-cli");
-    assert.deepEqual(over.failover, { from: "Lead - Claude", to: "Lead - Gemini", reason: "claude usage 96% >= 95%" });
+    assert.deepEqual(over.failover, { from: "Lead - Sonnet", to: "Lead - Gemini", reason: "claude usage 96% >= 95%" });
 
     const under = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: [], usageProviders: freshClaude(69) });
-    assert.equal(under.profileName, "Lead - Claude");
+    assert.equal(under.profileName, "Lead - Sonnet");
     assert.equal(under.failover, null);
 
     // 94% is >= soft 70% and < hard 95%: leads are not interruptible, so handoff prefers Gemini (under soft).
@@ -316,7 +316,7 @@ test(
     const { res, payload } = await run(() => freshClaude(97));
     assert.equal(payload.config.provider, "antigravity-cli");
     assert.equal(payload.labels.profile, "Lead - Gemini");
-    assert.equal(payload.labels["vs.failover"], "Lead - Claude -> Lead - Gemini (claude usage 97% >= 95%)");
+    assert.equal(payload.labels["vs.failover"], "Lead - Sonnet -> Lead - Gemini (claude usage 97% >= 95%)");
     assert.equal(payload.env.VS_PROFILE, "Lead - Gemini");
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
     assert.equal(res.failover?.to, "Lead - Gemini");
@@ -327,7 +327,7 @@ test(
       throw new Error("limits read failed");
     });
     assert.equal(thrown.payload.config.provider, "claude");
-    assert.equal(thrown.payload.labels.profile, "Lead - Claude");
+    assert.equal(thrown.payload.labels.profile, "Lead - Sonnet");
     assert.equal(thrown.payload.labels["vs.failover"], undefined);
     assert.equal(thrown.res.failover, undefined);
   }),
@@ -343,7 +343,7 @@ test(
     const { res, payload } = await runHandoff(env, {});
     assert.equal(payload.config.provider, "antigravity-cli");
     assert.equal(payload.labels.profile, "Lead - Gemini");
-    assert.equal(payload.labels["vs.failover"], "Lead - Claude -> Lead - Gemini (claude usage 96% >= 95%)");
+    assert.equal(payload.labels["vs.failover"], "Lead - Sonnet -> Lead - Gemini (claude usage 96% >= 95%)");
     assert.equal(payload.env.VS_FAILOVER, payload.labels["vs.failover"]);
     assert.equal(res.failover?.to, "Lead - Gemini");
     // An explicit (empty) usageProviders still overrides the live default.
@@ -387,19 +387,19 @@ test(
   leadEnv(async (env) => {
     const hop1 = await runHandoff(env, { usageProviders: () => freshClaude(97) });
     assert.equal(hop1.payload.labels.profile, "Lead - Gemini");
-    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Claude");
+    assert.equal(hop1.payload.labels["vs.failover-from"], "Lead - Sonnet");
     const fromGemini = { provider: "antigravity-cli", labels: { profile: hop1.payload.labels.profile, "vs.failover-from": hop1.payload.labels["vs.failover-from"] } };
 
     // Hop 2, Claude still >=95%: stays on Gemini, still remembers Claude.
     const still = await runHandoff(env, { ...fromGemini, usageProviders: () => freshClaude(98) });
     assert.equal(still.payload.labels.profile, "Lead - Gemini");
-    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Claude");
-    assert.match(still.payload.labels["vs.failover"], /^Lead - Claude -> Lead - Gemini/);
+    assert.equal(still.payload.labels["vs.failover-from"], "Lead - Sonnet");
+    assert.match(still.payload.labels["vs.failover"], /^Lead - Sonnet -> Lead - Gemini/);
 
-    // Hop 2, Claude back under: returns to Lead - Claude, no failover labels left.
+    // Hop 2, Claude back under: returns to Lead - Sonnet, no failover labels left.
     const back = await runHandoff(env, { ...fromGemini, usageProviders: () => freshClaude(20) });
     assert.equal(back.payload.config.provider, "claude");
-    assert.equal(back.payload.labels.profile, "Lead - Claude");
+    assert.equal(back.payload.labels.profile, "Lead - Sonnet");
     assert.equal(back.payload.labels["vs.failover-from"], undefined);
     assert.equal(back.payload.labels["vs.failover"], undefined);
 

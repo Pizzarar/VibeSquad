@@ -1,3 +1,4 @@
+import { COORDINATOR_PROFILES, defaultClaudeCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { providerOfRouteName } from "../server/provider-registry.mjs";
@@ -418,8 +419,10 @@ export const providerModelsCache = new Map<string, Array<{ id: string }>>();
 
 const COUNTERPART_PROFILE_MAP: Record<string, string> = {
   "Lead - Claude": "Lead - Gemini",
+  "Lead - Sonnet": "Lead - Gemini",
   "Lead - Gemini": "Lead - Claude",
   "Brainstorm - Claude": "Brainstorm - Gemini",
+  "Brainstorm - Sonnet": "Brainstorm - Gemini",
   "Brainstorm - Gemini": "Brainstorm - Claude",
   "Review - Sonnet": "Review - Gemini",
   "Review - Gemini": "Review - Sonnet",
@@ -507,7 +510,7 @@ export function providerSwitchConfig({ provider, model, modeId, thinkingOptionId
 }
 
 /** Where choosing `targetProviderId` in the provider dropdown lands; null when it is the current provider or unknown. */
-export function resolveProviderSwitchTarget(currentProvider: string, targetProviderId: string, profileName?: string, role?: string): ProviderSwitchTarget | null {
+export function resolveProviderSwitchTarget(currentProvider: string, targetProviderId: string, profileName?: string, role?: string, lane?: string): ProviderSwitchTarget | null {
   const targetId = normalizeProviderId(targetProviderId);
   if (targetId === normalizeProviderId(currentProvider)) return null;
   const opt = PROVIDER_OPTIONS.find((o) => o.id === targetId);
@@ -515,9 +518,9 @@ export function resolveProviderSwitchTarget(currentProvider: string, targetProvi
   let profile: string | undefined;
   if (targetId === "claude" || targetId === "antigravity-cli") {
     if (role === "brainstorm") {
-      profile = targetId === "claude" ? "Brainstorm - Claude" : "Brainstorm - Gemini";
+      profile = targetId === "claude" ? defaultClaudeCoordinatorProfile(role, lane) : "Brainstorm - Gemini";
     } else if (role === "lead") {
-      profile = targetId === "claude" ? "Lead - Claude" : "Lead - Gemini";
+      profile = targetId === "claude" ? defaultClaudeCoordinatorProfile(role, lane) : "Lead - Gemini";
     } else {
       const rawProf = String(profileName ?? "").trim();
       if (rawProf) {
@@ -531,7 +534,10 @@ export function resolveProviderSwitchTarget(currentProvider: string, targetProvi
       }
     }
   }
-  return { provider: opt.id, model: opt.model, modeId: opt.modeId, profile };
+  const coordinator = targetId === "claude" && (role === "lead" || role === "brainstorm")
+    ? COORDINATOR_PROFILES.find(p => p.name === profile)
+    : undefined;
+  return { provider: opt.id, model: coordinator?.model ?? opt.model, modeId: opt.modeId, profile };
 }
 
 export type DrawerHeaderProps = {

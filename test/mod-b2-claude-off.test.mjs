@@ -152,13 +152,13 @@ test("B2: lead handoff picks a non-Claude provider, keeps the brief/handoff pack
   e.setDisabled(null);
   const back = await runHandoff(e);
   assert.equal(back.config.provider, "claude");
-  assert.equal(back.labels.profile, "Lead - Claude");
+  assert.equal(back.labels.profile, "Lead - Sonnet");
 }));
 
 test("B2: buddy restart picks a non-Claude provider; cleared = today's Claude", env(async (e) => {
   const created = [];
   const base = await restartBuddy(e, created);
-  assert.equal(base.profile, "Brainstorm - Claude");
+  assert.equal(base.profile, "Brainstorm - Sonnet");
   assert.equal(created[0].config.provider, "claude");
   e.setDisabled(["claude"]);
   await restartBuddy(e, created);
