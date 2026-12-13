@@ -1,0 +1,149 @@
+{
+  "runner/runner.mjs": {
+    "reason": "Recognizes stored digest profiles in older run metadata.",
+    "counts": {
+      "Pre-check - Flash": 1
+    }
+  },
+  "server/art-duet.mjs": {
+    "reason": "Resolves partner profiles and painter identity for older saved art profiles.",
+    "counts": {
+      "Art Painter - Opus": 3,
+      "Art Director - Gemini": 2
+    }
+  },
+  "server/exp6-arm.mjs": {
+    "reason": "Recognizes the stored legacy profile names of both trial arms.",
+    "counts": {
+      "implement - sonnet": 1,
+      "implement - gemini": 1
+    }
+  },
+  "server/hooks/agent-duties.ts": {
+    "reason": "Looks up the saved legacy digest profile.",
+    "counts": {
+      "Pre-check - Flash": 1
+    }
+  },
+  "server/identity.mjs": {
+    "reason": "Recognizes the legacy digest identity in persisted agent records.",
+    "counts": {
+      "Pre-check - Flash": 1
+    }
+  },
+  "server/legacy-profile-roles.mjs": {
+    "reason": "Maps saved profile names to role keys.",
+    "counts": {
+      "Lead - Claude": 1,
+      "Lead - Sonnet": 1,
+      "Lead - Gemini": 1,
+      "Brainstorm - Claude": 1,
+      "Brainstorm - Sonnet": 1,
+      "Brainstorm - Gemini": 1,
+      "Implement - Sonnet": 1,
+      "Implement - Opus": 1,
+      "Implement - Gemini": 1,
+      "Mechanical - DSF": 1,
+      "Review - Gemini": 1,
+      "Review - Sonnet": 1,
+      "Pre-check - Flash": 1,
+      "Check - Haiku": 1,
+      "Art Director - Gemini": 1,
+      "Art Painter - Opus": 1
+    }
+  },
+  "server/profile-aliases.mjs": {
+    "reason": "Resolves legacy aliases and default profile names.",
+    "counts": {
+      "Lead - Opus": 1,
+      "Lead - Claude": 1,
+      "Brainstorm - Opus": 1,
+      "Brainstorm - Claude": 1,
+      "Art Director - Gemini": 1,
+      "Art Painter - Opus": 1,
+      "Lead - Gemini": 1,
+      "Review - Gemini": 2,
+      "Implement - Sonnet": 1,
+      "Pre-check - Flash": 1
+    }
+  },
+  "server/profiles.mjs": {
+    "reason": "Provides briefs and fallback lookup for the v1 profile pack.",
+    "counts": {
+      "Implement - Sonnet": 2,
+      "Implement - Opus": 1,
+      "Mechanical - DSF": 1,
+      "Review - Sonnet": 1,
+      "Review - Gemini": 1,
+      "Check - Haiku": 1,
+      "Pre-check - Flash": 1,
+      "Art Director - Gemini": 1,
+      "Art Painter - Opus": 1
+    }
+  },
+  "server/provider-failover.mjs": {
+    "reason": "Replays the v1 profile-name failover chains.",
+    "counts": {
+      "Lead - Claude": 4,
+      "Lead - Gemini": 16,
+      "Lead - Sonnet": 2,
+      "Brainstorm - Claude": 4,
+      "Brainstorm - Gemini": 6,
+      "Brainstorm - Sonnet": 2,
+      "Review - Sonnet": 4,
+      "Review - Gemini": 4,
+      "Check - Haiku": 6,
+      "Pre-check - Flash": 6,
+      "Art Painter - Opus": 2,
+      "Art Director - Gemini": 2,
+      "Implement - Sonnet": 4,
+      "Implement - Opus": 2,
+      "Mechanical - DSF": 2
+    }
+  },
+  "server/role-route.mjs": {
+    "reason": "Migrates stored profile pins and the legacy mechanical name.",
+    "counts": {
+      "Implement - Gemini": 1,
+      "Lead - Gemini": 1,
+      "Mechanical - DSF": 1
+    }
+  },
+  "server/spawn-route.mjs": {
+    "reason": "Routes the legacy mechanical profile name to the current role and stakes.",
+    "counts": {
+      "Mechanical - DSF": 1
+    }
+  },
+  "src/identity.ts": {
+    "reason": "Recognizes the legacy digest identity in the browser.",
+    "counts": {
+      "Pre-check - Flash": 1
+    }
+  },
+  "src/prefs.ts": {
+    "reason": "Resolves the built-in preference against the legacy profile pack.",
+    "counts": {
+      "Implement - Sonnet": 1
+    }
+  },
+  "src/profiles.ts": {
+    "reason": "Loads the v1 profile pack and resolves its aliases and saved selections.",
+    "counts": {
+      "Implement - Sonnet": 4,
+      "Implement - Opus": 2,
+      "Mechanical - DSF": 2,
+      "Review - Sonnet": 1,
+      "Review - Gemini": 3,
+      "Check - Haiku": 1,
+      "Pre-check - Flash": 3,
+      "Art Director - Gemini": 2,
+      "Art Painter - Opus": 2,
+      "Lead - Opus": 1,
+      "Lead - Claude": 1,
+      "Brainstorm - Opus": 1,
+      "Brainstorm - Claude": 1,
+      "Lead - Gemini": 1
+    }
+  }
+}

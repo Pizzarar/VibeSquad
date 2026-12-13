@@ -74,7 +74,7 @@ export const AGY_CLAUDE_TOP_MODEL = modelIdByKey("AGY_CLAUDE_TOP_MODEL");
 /** Mid-rung Claude on agy (exact advertised id; effort is the suffix). */
 export const AGY_CLAUDE_MID_MODEL = modelIdByKey("AGY_CLAUDE_MID_MODEL");
 /** A suffixed agy Claude id ("claude-sonnet-5-5-medium"). Direct-claude ids never carry an effort suffix. */
-export const AGY_CLAUDE_SUFFIXED_RE = /^claude-(?:opus|sonnet)-.+-(?:low|medium|high)$/i;
+export { AGY_CLAUDE_SUFFIXED_RE } from "./provider-registry.mjs";
 
 /** True for a Claude id agy can serve (opus/sonnet; agy has no Haiku). Pair it with the provider before deciding a family. */
 export function isAgyClaudeModel(model) {

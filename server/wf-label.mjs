@@ -4,7 +4,7 @@
 // gemini / flash / carbon (Antigravity), dsp / dsf (DeepSeek pro / flash via opencode).
 
 import { canonicalFamily, familyOfProviderModel, lineageOfModel, MODEL_FAMILIES, modelLineOf,
-  poolOfKey, providerOfRouteName } from "./provider-registry.mjs";
+  normalizeProviderFamily } from "./provider-registry.mjs";
 
 /** Label key carrying the workflow arm. Not protected or stripped by the runner, so a caller may set it (override wins). */
 export const WF_LABEL = "wf";
@@ -25,11 +25,11 @@ export function normalizeWfLabel(raw) {
   return s.slice(0, MAX_LEN);
 }
 
-function familyOf(provider, model) {
+function workflowFamily(provider, model) {
   const key = String(provider ?? "").trim().toLowerCase();
   if (!key) return "";
   const name = key.split("/")[0];
-  const route = poolOfKey(key) || providerOfRouteName(name) || name;
+  const route = normalizeProviderFamily(key);
   return familyOfProviderModel(route, model) || familyOfProviderModel(route) || canonicalFamily(name)
     || Object.entries(MODEL_FAMILIES).find(([, f]) => f.workflow?.providerAlias?.test(name))?.[0]
     || name;
@@ -39,7 +39,7 @@ function familyOf(provider, model) {
 export function deriveWfArm({ provider, model, profile } = {}) {
   const profName = String(profile?.name ?? "").trim().toLowerCase();
   const m = (String(model ?? "").trim() || String(profile?.model ?? "").trim()).toLowerCase();
-  const family = familyOf(provider, m) || familyOf(profile?.provider, m) || lineageOfModel(m);
+  const family = workflowFamily(provider, m) || workflowFamily(profile?.provider, m) || lineageOfModel(m);
   if (!family && /^(lead|brainstorm) - sonnet$/.test(profName)) return "sonnet";
   const workflow = MODEL_FAMILIES[family]?.workflow;
   const line = modelLineOf(family, m);

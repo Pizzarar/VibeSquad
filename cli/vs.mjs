@@ -50,6 +50,7 @@ import {
   isHiddenLane,
   isLiveAgent,
   isDigestAgent,
+  DIGEST_PROFILE,
   freezeLaneCodes,
   isRetiredRole,
   normalizeRoleLabel,
@@ -643,7 +644,7 @@ Identity: VS_AGENT_ID + VS_AGENT_TOKEN (the runner verifies the pair; --team/--l
 Storage:  VIBESQUAD_HOME (default ~/.vibesquad)
 
 Team log: the Owner writes "you"; leads and Buddies write every other type; a worker writes
-metric, or done/blocker as a self-report (refs = itself); the Pre-check - Flash digest (per its
+metric, or done/blocker as a self-report (refs = itself); the ${DIGEST_PROFILE} digest (per its
 record, never --digest) writes done/metric for the worker it digests; a schedule-spawned worker
 (runner-verified schedule label) may also write needs-you.`;
 
@@ -736,7 +737,7 @@ export function clientLogFields(identity, { type, refs, digestFlag = false, clos
   if (!id) return { agent: identity.agent, type, refs: list };
   if (type === "you" || type === LEGACY_USER_TYPE) throw new Error(`log type "${type}" is the owner's; an agent cannot write it`);
   if (digestFlag && !identity.digest) {
-    throw new Error(`--digest / VS_DIGEST is ignored: digest identity comes from your agent record (Pre-check - Flash with digestFor), and ${id} is a ${identity.role || "worker"}`);
+    throw new Error(`--digest / VS_DIGEST is ignored: digest identity comes from your agent record (${DIGEST_PROFILE} with digestFor), and ${id} is a ${identity.role || "worker"}`);
   }
   if (identity.role === "lead" || identity.role === "brainstorm") return { agent: id, type, refs: list };
   if (identity.digest) {

@@ -12,6 +12,7 @@
 export const ANTIGRAVITY_PROVIDER_ID = "antigravity-cli";
 /** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
 export const AGY_CLAUDE_FAMILY = "agy-claude";
+export const AGY_CLAUDE_SUFFIXED_RE = /^claude-(?:opus|sonnet)-.+-(?:low|medium|high)$/i;
 const AGY_SHARED_USAGE_KEY = "antigravity-cli/claude-gpt";
 /** Route pool for Qwen on opencode: its own ladder slots and cap key. */
 export const OPENCODE_QWEN_POOL = "opencode-qwen";
@@ -889,6 +890,42 @@ export function providerOfRouteName(raw) {
 export function poolOfKey(raw) {
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (raw === id || pool.keys.includes(raw)) return id;
   return "";
+}
+
+export function normalizeProviderFamily(providerId) {
+  let raw = String(providerId ?? "")
+    .trim()
+    .toLowerCase();
+  // R10: the agy Claude/GPT pool row and suffixed agy Claude ids are agy-claude, never claude or antigravity-cli.
+  if (poolOfKey(raw) === AGY_CLAUDE_FAMILY || AGY_CLAUDE_SUFFIXED_RE.test(raw)) return AGY_CLAUDE_FAMILY;
+  raw = raw.split("/")[0].trim();
+  if (!raw) return "";
+  // B1: other spellings of a provider (anthropic, sonnet, claude-*, gemini, gemini-*, antigravity) come from the registry.
+  return providerOfRouteName(raw) || raw;
+}
+
+const usageWorkflowFamilies = Object.entries(MODEL_FAMILIES).filter(([, family]) => family.workflow?.usageProviderAlias);
+const usageWorkflowProviders = new Map(PROVIDER_IDS.flatMap(id => {
+  const provider = PROVIDERS[id];
+  return provider.usageWorkflow ? [id, ...provider.usageWorkflow.aliases].map(alias => [alias, provider]) : [];
+}));
+
+/** Workflow family for historical usage records, including their legacy aliases and bucket names. */
+export function usageWorkflowFamily(provider, model) {
+  const id = String(provider ?? "").toLowerCase();
+  const configured = usageWorkflowProviders.get(id);
+  const override = configured?.usageWorkflow.modelFamily;
+  if (override?.[1].test(String(model ?? "").trim())) return override[0];
+  const family = (configured ?? PROVIDERS[id])?.family;
+  if (family) return MODEL_FAMILIES[family]?.workflow?.usageFamily ?? family;
+  const alias = usageWorkflowFamilies.find(([, row]) => row.workflow.usageProviderAlias.test(id));
+  return (alias?.[1].workflow.usageFamily ?? alias?.[0] ?? id) || null;
+}
+
+/** The direct provider row that receives usage for a historical workflow bucket. */
+export function usageWorkflowDirectProvider(family) {
+  const match = usageWorkflowFamilies.find(([id, row]) => (row.workflow.usageFamily ?? id) === family);
+  return match?.[1].workflow.usageDirectProvider;
 }
 
 /** idea-705 cap kin: a cap key that is the same cap as a provider ("deepseek", "deepseek/x" -> "opencode"); "" otherwise. */

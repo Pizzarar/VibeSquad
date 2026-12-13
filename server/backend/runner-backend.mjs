@@ -665,7 +665,7 @@ export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api
 // a bare HTTP 429. Only ever read for a run in the opencode-go pool (quotaFault family), so it never touches another family.
 const OPENCODE_GO_QUOTA_CORE = /(?:usage limit reached\b|subscription_sharing_usage_limit_exceeded|\brate-limited\b|\b429\b|opencode go usage is unavailable)/i;
 /** The families an opencode-go limit notice may cap (the pool only: never claude, opencode or deepseek). */
-export const OPENCODE_GO_QUOTA_FAMILIES = quotaMatcherFamilies("opencode-go");
+export const OPENCODE_GO_QUOTA_FAMILIES = quotaMatcherFamilies(OPENCODE_GO_POOL);
 /** Workaround: opencode-go limit notice in `text`, or null: { msg, resetInMs }. Pure. */
 export function opencodeGoQuotaOf(text) {
   const msg = String(text ?? "").trim();
