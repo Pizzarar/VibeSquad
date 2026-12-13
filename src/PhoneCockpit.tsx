@@ -1,9 +1,9 @@
-import { coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
+import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
-import { nextProviderSwitchTarget, normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget, type ProviderSwitchTarget } from "./DrawerHeader";
+import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
 import { getLastBrainstormProfile, setLastBrainstormProfile } from "./pinActions";
 import { providerSpec } from "./pixel";
 import { drawerSpawnWhy, spawnReasonLabel } from "./roleSpawn";
@@ -35,6 +35,9 @@ import { PhoneUsageView } from "./PhoneUsageView";
 import { orderViews } from "./projectOrder";
 import { brainstormUsedTokens, type Member, type TeamView } from "./teams";
 import { cleanTitle } from "./ui";
+import { Modal } from "./TeamActions";
+import { HandoffModal } from "./HandoffModal";
+import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 
 // E1 (docs/PLAN_ANDROID_END_STATE.md): the whole phone UI. The Trinity (Overlord, RiffBot, Bugs; idea-463) plus an opened Buddy, one chat each, no desktop chrome and no way back to it.
 // Chats are the existing AgentDrawer in chatOnly mode, so Timeline, composer and needs-you handling are reused, not forked.
@@ -50,6 +53,7 @@ type Props = {
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
   onSuccessor: (id: string, profileName?: string) => void;
+  onHandoffCreated: (id: string) => void;
   onSpinUp: (pin: Pin, profile?: string) => void;
   onSpinUpOverlord: (view: TeamView, profileName?: string) => void;
   overlordBusy?: boolean;
@@ -196,7 +200,7 @@ function useHostStatus(open: boolean): HostStatus | null {
   return st;
 }
 
-export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSlot, onSuccessor, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   const [vibe] = usePref("app.vibe");
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
@@ -205,13 +209,19 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
   const [squadMenu, setSquadMenu] = useState(false);
   const profilesState = useProfiles();
   const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
+  const [stagedDefault, setStagedDefault] = useState<string | null>(null);
+  const [providerPicker, setProviderPicker] = useState<{ agentId: string; provider: string } | null>(null);
+  const [switchError, setSwitchError] = useState("");
   const [switching, setSwitching] = useState(false);
+  const switchInFlight = useRef(false);
   const host = useHostStatus(menu);
 
   const providerChoices = coordinatorSwitchChoices(profilesState, "brainstorm", "", preferredProfile);
+  const stagedDefaultChoice = providerChoices.find(choice => choice.profile.provider === stagedDefault);
   const defaultProv = selectCoordinator(providerChoices, preferredProfile)?.profile.provider;
   const chooseDefaultProfile = (name: string) => {
     setPreferredProfile(name);
+    setStagedDefault(null);
     setLastBrainstormProfile(name);
   };
   const brainstormProfile = (lane: string) =>
@@ -255,31 +265,37 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
   const switchOptions = activeRole === "lead" || activeRole === "brainstorm"
     ? providerSwitchOptions(profilesState, activeLabels?.profile, activeRole, laneId)
     : [];
-  const switchTarget = switchOptions.length === 2 ? nextProviderSwitchTarget(switchOptions, activeProvider) : null;
+  const switchRows = activeRole === "lead" || activeRole === "brainstorm"
+    ? coordinatorProviderRows(profilesState, activeRole, laneId, activeLabels?.profile)
+    : [];
+  const picker = providerPicker?.agentId === activeMember?.agent.id ? providerPicker : null;
+  const currentProvider = normalizeProviderId(activeProvider);
+  const hasDestination = switchOptions.some(option => option.provider !== currentProvider);
+  const stagedTarget = picker?.provider ? resolveProviderSwitchTarget(switchOptions, activeProvider, picker.provider) : null;
 
-  const onSwitchActiveProvider = async (target: ProviderSwitchTarget | null) => {
-    if (!activeMember || !target?.profile || switching) return;
-    const nextProfile = target.profile;
-    if (activeMember.kind === "brainstorm") {
+  const onSwitchActiveProvider = async () => {
+    if (activeMember?.kind !== "brainstorm" || !stagedTarget?.profile || switchInFlight.current) return;
+    const nextProfile = stagedTarget.profile;
+    switchInFlight.current = true;
+    setSwitching(true);
+    setSwitchError("");
+    try {
+      await triggerBrainstormRestart({
+        agent: activeMember.agent,
+        teamId: view?.team.id ?? activeLabels?.team ?? "",
+        laneId,
+        reason: "provider-switch",
+        usedTokens: brainstormUsedTokens(activeMember.agent),
+        profileName: nextProfile,
+      });
       chooseDefaultProfile(nextProfile);
-      setSwitching(true);
-      try {
-        await triggerBrainstormRestart({
-          agent: activeMember.agent,
-          teamId: view?.team.id ?? ((activeMember.agent.labels as any)?.team ?? ""),
-          laneId,
-          reason: "provider-switch",
-          usedTokens: brainstormUsedTokens(activeMember.agent),
-          profileName: nextProfile,
-        });
-      } finally {
-        setSwitching(false);
-      }
-      return;
+      setProviderPicker(null);
+    } catch (error) {
+      setSwitchError(error instanceof Error ? error.message : String(error));
+    } finally {
+      switchInFlight.current = false;
+      setSwitching(false);
     }
-    const buddyDefault = providerChoices.find(choice => choice.profile.provider === target.provider);
-    if (buddyDefault) chooseDefaultProfile(buddyDefault.name);
-    onSuccessor(activeMember.agent.id, nextProfile);
   };
 
   const pick = (s: PhoneSurface) => {
@@ -416,26 +432,19 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
           >
             Usage · quota &amp; stats
           </button>
-          <div className="phone-seg-group" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
-            <span className="phone-lanes-head">PROVIDER</span>
-            {providerChoices.length === 0 ? (
-              <p className="muted small">No active providers — enable one in Settings</p>
-            ) : (
-              <div className={`phone-seg-row${providerChoices.length > 2 ? " phone-seg-grid" : ""}`}>
-                {providerChoices.map(({ label, name, profile }) => (
-                  <button
-                    key={profile.provider}
-                    type="button"
-                    className={`phone-seg-btn ${defaultProv === profile.provider ? "on" : ""}`}
-                    data-testid={`phone-provider-${profile.provider}`}
-                    aria-pressed={defaultProv === profile.provider}
-                    title={label}
-                    onClick={() => chooseDefaultProfile(name)}
-                  >
-                    {providerSpec(profile.provider, label).symbol} {label}
-                  </button>
-                ))}
-              </div>
+          <div className="phone-provider-list" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
+            <span className="phone-lanes-head">DEFAULT PROVIDER</span>
+            {providerChoices.length === 0 && <p className="muted small">{NO_ACTIVE_PROVIDERS}</p>}
+            <PhoneProviderList
+              rows={coordinatorProviderRows(profilesState, "brainstorm", "", preferredProfile)}
+              current={defaultProv}
+              staged={stagedDefaultChoice?.profile.provider}
+              onPick={provider => setStagedDefault(provider === stagedDefault ? null : provider)}
+            />
+            {stagedDefaultChoice && (
+              <button type="button" className="btn hot" onClick={() => chooseDefaultProfile(stagedDefaultChoice.name)}>
+                Apply default
+              </button>
             )}
           </div>
           <div className="phone-lanes" data-testid="phone-lanes">
@@ -496,33 +505,59 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
                 </span>
               )}
             </span>
-            {switchOptions.length > 2 ? (
-              <select
-                className="drawer-provider-select phone-switch-provider-select"
-                style={{ "--prov-color": activeProv.color } as React.CSSProperties}
-                data-testid="phone-switch-provider-select"
-                aria-label="Switch provider"
-                value=""
-                disabled={switching}
-                onChange={(e) => void onSwitchActiveProvider(resolveProviderSwitchTarget(switchOptions, activeProvider, e.target.value))}
-              >
-                <option value="" disabled>{switching ? "Switching…" : "Switch provider"}</option>
-                {switchOptions.filter(({ provider }) => provider !== normalizeProviderId(activeProvider)).map(({ provider, label }) => (
-                  <option key={provider} value={provider}>{providerSpec(provider, label).symbol} {label}</option>
-                ))}
-              </select>
-            ) : switchTarget && (
+            {switchRows.length > 0 && (
               <button
                 type="button"
                 className="btn ghost small phone-switch-provider-btn"
                 data-testid="phone-switch-provider-btn"
                 disabled={switching}
-                onClick={() => void onSwitchActiveProvider(switchTarget)}
+                onClick={() => {
+                  setSwitchError("");
+                  setProviderPicker({ agentId: activeMember.agent.id, provider: "" });
+                }}
               >
-                {switching ? "Switching…" : `⇄ Switch to ${switchTarget.label}`}
+                {hasDestination ? "Switch provider" : "View providers"}
               </button>
             )}
+            {(activeRole === "lead" || activeRole === "brainstorm") && switchOptions.length === 0 && (
+              <span className="phone-provider-empty muted small">{NO_ACTIVE_PROVIDERS}</span>
+            )}
           </div>
+        )}
+        {picker && activeMember?.kind === "lead" && view && (
+          <HandoffModal
+            view={view}
+            lead={activeMember}
+            pickProvider
+            onClose={() => setProviderPicker(null)}
+            onCreated={(id, provider) => {
+              const buddyDefault = providerChoices.find(choice => choice.profile.provider === provider);
+              if (buddyDefault) chooseDefaultProfile(buddyDefault.name);
+              onHandoffCreated(id);
+            }}
+          />
+        )}
+        {picker && activeMember?.kind === "brainstorm" && (
+          <Modal
+            title="Switch provider"
+            className="phone-provider-dialog"
+            onClose={() => { if (!switchInFlight.current) setProviderPicker(null); }}
+            footer={hasDestination && (
+              <button type="button" className="btn hot" data-testid="phone-apply-provider" disabled={switching || !stagedTarget?.profile} onClick={() => void onSwitchActiveProvider()}>
+                {switching ? "Restarting…" : "Restart"}
+              </button>
+            )}
+          >
+            {!hasDestination && <p className="muted small">{switchOptions.length ? "No other active providers" : NO_ACTIVE_PROVIDERS}</p>}
+            <PhoneProviderList
+              rows={switchRows}
+              current={currentProvider}
+              staged={stagedTarget?.provider}
+              busy={switching}
+              onPick={provider => setProviderPicker({ ...picker, provider })}
+            />
+            {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
+          </Modal>
         )}
         <div className="phone-chat">{body}</div>
       </div>

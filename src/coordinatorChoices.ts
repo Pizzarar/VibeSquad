@@ -49,6 +49,24 @@ export function coordinatorSwitchChoices(
     .filter(choice => choice.status === "active" && !choice.disabled);
 }
 
+/** Include unavailable rows so the picker can explain why they cannot be selected. */
+export function coordinatorProviderRows(
+  state: Pick<ProfilesState, "profiles" | "providers">,
+  role: "lead" | "brainstorm",
+  lane: string,
+  preferred = "",
+) {
+  const { choices } = coordinatorChoices(state, role, preferred, lane);
+  return orderedCoordinatorProviders(role, state.providers).map(({ id, label, disabled, status }) => ({
+    provider: id,
+    label,
+    reason: disabled ? "Turned off in Settings"
+      : status !== "active" ? "Unavailable for switching"
+      : !choices.some(choice => choice.profile.provider === id) ? "No profile for this role"
+      : undefined,
+  }));
+}
+
 export function selectCoordinator(
   choices: ReturnType<typeof coordinatorSwitchChoices>,
   preferred?: string,

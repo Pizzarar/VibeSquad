@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
-import { coordinatorChoices, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "../src/coordinatorChoices.ts";
+import { coordinatorChoices, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "../src/coordinatorChoices.ts";
 import { COORDINATOR_PROFILES, coordinatorProviders, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
 import { PROVIDERS } from "../server/provider-registry.mjs";
 import { matchesFilter } from "../src/timelineFilter.ts";
@@ -89,6 +89,20 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
   assert.equal(providerSwitchConfig({ ...codex, model: "gpt-6.2-sol", thinkingOptionId: "high" }).thinkingOptionId, "high");
   assert.match(agentSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(switchTarget\)/);
   assert.match(drawerSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(target\)/);
+});
+
+test("phone provider list keeps disabled and unavailable rows visible with reasons", () => {
+  const providers = fixtureProviders.map(p => ({ ...p, disabled: p.id === "acme" }));
+  const profiles = [...fixtureProfiles, { name: "Lead - Preview", provider: "preview", role: "lead", model: "preview-one" }];
+  const state = { profiles, providers };
+  const rows = coordinatorProviderRows(state, "lead", "vibesquad");
+  assert.equal(rows.find(row => row.provider === "acme").reason, "Turned off in Settings");
+  assert.equal(rows.find(row => row.provider === "preview").reason, "Unavailable for switching");
+  assert.deepEqual(rows.filter(row => !row.reason).map(row => row.provider),
+    coordinatorSwitchChoices(state, "lead", "vibesquad").map(choice => choice.profile.provider));
+  const noProfiles = coordinatorProviderRows({ providers, profiles: [] }, "lead", "vibesquad");
+  assert.ok(noProfiles.some(row => row.reason === "No profile for this role"));
+  assert.ok(noProfiles.every(row => row.reason));
 });
 
 test("Overlord honors the Acme override and dormant lead, and falls back to active providers", () => {

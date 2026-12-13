@@ -153,24 +153,31 @@ test("E1c: Phone Cockpit Settings, Psycho/Corpo toggle, registry provider switch
   }
   assert.doesNotMatch(c, /phone-vibe|Corpo/); // B9: vibe toggle moved to Settings > About (Legacy: Psycho mode)
   assert.match(c, /⚙ Settings/);
-  assert.match(c, /nextProviderSwitchTarget/);
-  assert.match(c, /providerChoices\.map\(/);
-  assert.match(c, /data-testid=\{`phone-provider-\$\{profile\.provider\}`\}/);
+  assert.match(c, /coordinatorProviderRows\(/);
+  assert.match(src("PhoneProviderList.tsx"), /data-testid=\{`phone-provider-\$\{provider\}`\}/);
   assert.match(c, /triggerBrainstormRestart/);
 
   const hits = searchSettings("corpo");
   assert.ok(hits.some((h) => h.id === "legacy-psycho"), "searchSettings('corpo') finds Legacy: Psycho mode");
 });
 
-test("phone switches directly with three or more destinations and uses a button with two", () => {
+test("phone provider rows only stage a choice and the dialog applies it once", () => {
   const c = src("PhoneCockpit.tsx");
-  assert.match(c, /switchOptions\.length === 2 \? nextProviderSwitchTarget/);
-  assert.match(c, /switchOptions\.length > 2 \? \(\s*<select/);
-  assert.match(c, /onSwitchActiveProvider\(resolveProviderSwitchTarget\(switchOptions, activeProvider, e\.target\.value\)\)/);
-  assert.match(c, /\) : switchTarget && \(\s*<button/);
-  assert.match(c, /onSwitchActiveProvider\(switchTarget\)/);
-  assert.match(c, /providerChoices\.length === 0 \? \(\s*<p[^>]*>No active providers — enable one in Settings/);
-  assert.match(c, /providerChoices\.length > 2 \? " phone-seg-grid"/);
+  const rows = src("PhoneProviderList.tsx");
+  const handoff = src("HandoffModal.tsx");
+  assert.match(c, /onPick=\{provider => setProviderPicker\(\{ \.\.\.picker, provider \}\)\}/);
+  assert.match(c, /resolveProviderSwitchTarget\(switchOptions, activeProvider, picker.provider\)/);
+  assert.match(c, /footer=\{hasDestination && \(/);
+  assert.match(c, /data-testid="phone-apply-provider" disabled=\{switching \|\| !stagedTarget\?\.profile\} onClick=\{\(\) => void onSwitchActiveProvider\(\)\}/);
+  assert.match(c, /if \(activeMember\?\.kind !== "brainstorm" \|\| !stagedTarget\?\.profile \|\| switchInFlight.current\) return;/);
+  assert.match(c, /<HandoffModal[\s\S]*?pickProvider/);
+  assert.match(handoff, /onPick=\{setStagedProvider\}/);
+  assert.match(handoff, /onClick=\{go\}>\s*\{busy \? "Working…" : pickProvider \? "Apply"/);
+  assert.match(rows, /disabled=\{busy \|\| !!reason \|\| provider === current\}/);
+  assert.match(rows, /reason \?\? "Current"/);
+  assert.match(c, /switchOptions.length === 0 && \(/);
+  assert.match(rows, /No active providers — enable one in Settings/);
+  assert.match(src("styles.css"), /\.phone-provider-list \{ display: flex; flex-direction: column;/);
 });
 
 test("E1b: top safe-area inset applied once on the cockpit (App's .app padding is not mounted in the phone shell)", () => {

@@ -2115,6 +2115,7 @@ export function App() {
         onSquad={onTeam}
         runnerConn={runnerConn}
         onSuccessor={paneSuccessor}
+        onHandoffCreated={selectAgent}
         onSpinUp={onSpinUpPin}
         onSpinUpOverlord={onSpinUpOverlord}
         overlordBusy={overlordBusy}

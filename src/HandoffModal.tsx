@@ -1,6 +1,6 @@
-import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
+import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
 import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { useDraft } from "./drafts";
 import { sendMessage, spawnTeamAgent, updateAgent } from "./paseo";
@@ -10,6 +10,8 @@ import { buildName, Field, Modal, TITLE_LIMIT } from "./TeamActions";
 import { postLog } from "./TeamFeed";
 import { fmtTok, isHubLaneId, ordOf, retiredLeadTitle, usedTokens, type Member, type TeamView } from "./teams";
 import { agentDisplayName } from "./identity";
+import { providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
+import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
 
 const PARENT = "vs.parent"; // the runner's one parent key (server/identity.mjs, lead-handoff repoint)
 const labelsOf = (m: Member) => (m.agent.labels ?? {}) as Record<string, string>;
@@ -54,7 +56,14 @@ async function runHandoff(team: string, lane: string, agentId: string): Promise<
 }
 
 /** Spawn the ord+1 lead, retitle the old lead, re-parent its live lane workers, and log the handoff. */
-export function HandoffModal({ view, lead, initialProfileName, onClose, onCreated }: { view: TeamView; lead: Member; initialProfileName?: string; onClose: () => void; onCreated: (id: string) => void }) {
+export function HandoffModal({ view, lead, initialProfileName, pickProvider = false, onClose, onCreated }: {
+  view: TeamView;
+  lead: Member;
+  initialProfileName?: string;
+  pickProvider?: boolean;
+  onClose: () => void;
+  onCreated: (id: string, provider: string) => void;
+}) {
   const profilesState = useProfiles();
   const team = view.team;
   const laneId = lead.laneId ?? "";
@@ -64,8 +73,16 @@ export function HandoffModal({ view, lead, initialProfileName, onClose, onCreate
   const oldLabels = labelsOf(lead);
   const inherited = inheritedCoordinatorProfile("lead", laneId, oldLabels["vs.failover-from"] || oldLabels.profile || "");
   const [preferred, setPreferred] = useState(initialProfileName ?? inherited);
+  const [stagedProvider, setStagedProvider] = useState("");
   const choices = coordinatorSwitchChoices(profilesState, "lead", laneId, preferred);
-  const profile = selectCoordinator(choices, preferred, coordinatorProviderId(lead.agent.provider))?.profile;
+  const currentProvider = coordinatorProviderId(lead.agent.provider);
+  const stagedTarget = pickProvider && stagedProvider
+    ? resolveProviderSwitchTarget(providerSwitchOptions(profilesState, preferred, "lead", laneId), lead.agent.provider, stagedProvider)
+    : null;
+  const profile = pickProvider
+    ? choices.find(choice => choice.name === stagedTarget?.profile)?.profile
+    : selectCoordinator(choices, preferred, currentProvider)?.profile;
+  const hasDestination = choices.some(choice => choice.profile.provider !== currentProvider);
   const nextChoice = nextProviderChoice(choices, profile?.provider ?? "", choice => choice.profile.provider);
   const defaults = profile && defaultSpawnConfigFor(profile.provider);
   const next = buildName({
@@ -93,6 +110,7 @@ export function HandoffModal({ view, lead, initialProfileName, onClose, onCreate
   const [packet, setPacket] = useState<Packet | null>(null);
   const [promptDraft, setPrompt, clearPrompt] = useDraft(`handoff:${lead.agent.id}:prompt`);
   const [busy, setBusy] = useState(false);
+  const handoffInFlight = useRef(false);
   const [step, setStep] = useState("");
   const [err, setErr] = useState("");
 
@@ -107,7 +125,8 @@ export function HandoffModal({ view, lead, initialProfileName, onClose, onCreate
   const prompt = promptDraft || defaultPrompt;
 
   const go = async () => {
-    if (!profile || !defaults) return;
+    if (!profile || !defaults || handoffInFlight.current) return;
+    handoffInFlight.current = true;
     setBusy(true);
     setErr("");
     try {
@@ -152,11 +171,12 @@ export function HandoffModal({ view, lead, initialProfileName, onClose, onCreate
         refs: [packetPath],
       }).catch(() => {});
       clearPrompt();
-      onCreated(r.id);
+      onCreated(r.id, profile.provider);
       onClose();
     } catch (e) {
       setErr(String(e));
     } finally {
+      handoffInFlight.current = false;
       setBusy(false);
       setStep("");
     }
@@ -164,52 +184,71 @@ export function HandoffModal({ view, lead, initialProfileName, onClose, onCreate
 
   return (
     <Modal
-      title={`SPAWN SUCCESSOR · ${laneName}`}
-      onClose={onClose}
+      title={pickProvider ? "Switch provider" : `SPAWN SUCCESSOR · ${laneName}`}
+      className={pickProvider ? "phone-provider-dialog" : undefined}
+      onClose={() => { if (!pickProvider || !handoffInFlight.current) onClose(); }}
       footer={
         <>
           {err ? <span className="stat-alert small">{err}</span> : step ? <span className="muted small">{step}</span> : null}
-          <button className="btn ghost" onClick={onClose}>
+          <button className="btn ghost" disabled={pickProvider && busy} onClick={onClose}>
             Cancel
           </button>
-          <button className="btn hot" disabled={busy || !profile || !title.trim() || title.length > TITLE_LIMIT || !prompt.trim()} onClick={go}>
-            {busy ? "Working…" : `Spawn ord${ord + 1}`}
-          </button>
+          {(!pickProvider || hasDestination) && (
+            <button className="btn hot" disabled={busy || !profile || !title.trim() || title.length > TITLE_LIMIT || !prompt.trim()} onClick={go}>
+              {busy ? "Working…" : pickProvider ? "Apply" : `Spawn ord${ord + 1}`}
+            </button>
+          )}
         </>
       }
     >
       <div className="muted small" style={{ marginBottom: 8 }}>
         Current lead {agentDisplayName(lead.agent, { isHubLaneId })} · {fmtTok(usedTokens(lead))} context
       </div>
-      <Field label="New title">
-        <input value={title} onChange={(e) => setTitle(e.target.value)} />
-      </Field>
-      <div className="pills" style={{ margin: "8px 0", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-        <span className="chip">
-          {profile ? `${profile.model ? `${profile.provider}/${profile.model}` : profile.provider} (${profile.name})` : "No active Lead provider"}
-        </span>
-        {profile && nextChoice && (
-          <button
-            type="button"
-            className="btn ghost small"
-            data-testid="handoff-switch-provider-btn"
-            disabled={busy}
-            onClick={() => setPreferred(nextChoice.name)}
-          >
-            ⇄ Switch to {nextChoice.label}
-          </button>
-        )}
-        <span className="chip">role=lead ord={ord + 1}</span>
-        <span className="chip">old → {oldTitle} (role=former-lead)</span>
-        <span className="chip">{workers.length} worker(s) re-parented</span>
-      </div>
-      <div className={`handoff-packet ${packet?.exists ? "ok" : "warn"}`}>
-        {packet?.exists ? "Packet ready" : "No packet yet · confirming runs `vs handoff`"}
-        <code>{packetPath}</code>
-      </div>
-      <Field label="Initial prompt">
-        <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-      </Field>
+      {pickProvider && (
+        <>
+          {!hasDestination && <p className="muted small">{choices.length ? "No other active providers" : NO_ACTIVE_PROVIDERS}</p>}
+          <PhoneProviderList
+            rows={coordinatorProviderRows(profilesState, "lead", laneId, preferred)}
+            current={currentProvider}
+            staged={stagedTarget?.provider}
+            busy={busy}
+            onPick={setStagedProvider}
+          />
+        </>
+      )}
+      {(!pickProvider || hasDestination) && (
+        <>
+          <Field label="New title">
+            <input value={title} onChange={(e) => setTitle(e.target.value)} />
+          </Field>
+          <div className="pills" style={{ margin: "8px 0", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            {(!pickProvider || profile) && <span className="chip">
+              {profile ? `${profile.model ? `${profile.provider}/${profile.model}` : profile.provider} (${profile.name})` : "No active Lead provider"}
+            </span>}
+            {!pickProvider && profile && nextChoice && (
+              <button
+                type="button"
+                className="btn ghost small"
+                data-testid="handoff-switch-provider-btn"
+                disabled={busy}
+                onClick={() => setPreferred(nextChoice.name)}
+              >
+                ⇄ Switch to {nextChoice.label}
+              </button>
+            )}
+            <span className="chip">role=lead ord={ord + 1}</span>
+            <span className="chip">old → {oldTitle} (role=former-lead)</span>
+            <span className="chip">{workers.length} worker(s) re-parented</span>
+          </div>
+          <div className={`handoff-packet ${packet?.exists ? "ok" : "warn"}`}>
+            {packet?.exists ? "Packet ready" : "No packet yet · confirming runs `vs handoff`"}
+            <code>{packetPath}</code>
+          </div>
+          <Field label="Initial prompt">
+            <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          </Field>
+        </>
+      )}
     </Modal>
   );
 }
