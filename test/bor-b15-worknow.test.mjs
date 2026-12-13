@@ -10,7 +10,7 @@ import { after, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
-import { resolvePlaywright, findBrowser, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import { resolvePlaywright, findBrowser, browserSkipReason, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
@@ -57,26 +57,40 @@ test("markup: more than six others collapse to a +N badge; needs-you suppresses 
 const chromium = resolvePlaywright({ npx: false })?.chromium ?? null;
 const exe = findBrowser();
 const skip = browserSkipReason({ pw: chromium, exe });
+const STEP_MS = 30_000;
+const TEST_MS = 60_000;
 
 const page = (strip, perm = false) => `<!doctype html><html data-vibe="boring" data-theme="dark"><head><meta charset="utf-8"><style>${read("src", "boring.css")}</style></head><body style="margin:0;width:1280px;height:720px;display:flex">
 <div class="boring-drawer drawer" id="d"><div id="hdr" style="height:56px;flex:none">header</div>${strip}
 <div class="drawer-shell"><div class="boring-convo-col"><div class="boring-perm-stack" style="height:${perm ? 120 : 0}px"></div><div class="timeline-col" style="flex:1">chat</div></div><aside id="panel" style="width:340px;flex:none">panel</aside></div></div></body></html>`;
 
-async function measure(strip, perm = false) {
-  const browser = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try {
-    const p = await browser.newPage({ viewport: { width: 1280, height: 720 } });
-    await p.setContent(page(strip, perm));
-    return await p.evaluate(() => {
-      const r = (s) => { const e = document.querySelector(s); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height, display: getComputedStyle(e).display }; };
-      const cs = getComputedStyle(document.querySelector(".boring-now") ?? document.body);
-      return { drawer: r("#d"), hdr: r("#hdr"), strip: r(".boring-now"), big: r(".boring-now-big"), chip: r(".boring-now-chip"), col: r(".boring-convo-col"), panel: r("#panel"), radius: cs.borderTopLeftRadius, bottom: cs.borderBottomWidth, scrollW: document.querySelector(".boring-now")?.scrollWidth, clientW: document.querySelector(".boring-now")?.clientWidth };
-    });
-  } finally { await browser.close(); }
+async function measure(signal, strip, perm = false) {
+  return withBrowserSession(
+    { signal, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    async ({ step, openPage }) => {
+      const { context, page: p } = await openPage({
+        label: "b15-measure",
+        contextOptions: { viewport: { width: 1280, height: 720 } },
+        routes: false,
+        url: null,
+        defaultTimeout: STEP_MS,
+      });
+      await step("setContent", () => p.setContent(page(strip, perm)));
+      const metrics = await step("evaluate strip geometry", () =>
+        p.evaluate(() => {
+          const r = (s) => { const e = document.querySelector(s); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height, display: getComputedStyle(e).display }; };
+          const cs = getComputedStyle(document.querySelector(".boring-now") ?? document.body);
+          return { drawer: r("#d"), hdr: r("#hdr"), strip: r(".boring-now"), big: r(".boring-now-big"), chip: r(".boring-now-chip"), col: r(".boring-convo-col"), panel: r("#panel"), radius: cs.borderTopLeftRadius, bottom: cs.borderBottomWidth, scrollW: document.querySelector(".boring-now")?.scrollWidth, clientW: document.querySelector(".boring-now")?.clientWidth };
+        }),
+      );
+      await step("context.close", () => context.close());
+      return metrics;
+    },
+  );
 }
 
-test("DOM: single-agent strip is one compact line (<=48px), full drawer width, directly under the header, above chat + panel", { skip }, async () => {
-  const m = await measure(render(me, [run("w1")], 1));
+test("DOM: single-agent strip is one compact line (<=48px), full drawer width, directly under the header, above chat + panel", { skip, timeout: TEST_MS }, async (t) => {
+  const m = await measure(t.signal, render(me, [run("w1")], 1));
   assert.ok(m.strip.h <= 48 && m.strip.h >= 44, `strip height ${m.strip.h}`);
   assert.equal(m.strip.w, m.drawer.w);
   assert.equal(m.strip.x, m.drawer.x);
@@ -87,8 +101,8 @@ test("DOM: single-agent strip is one compact line (<=48px), full drawer width, d
   assert.equal(m.bottom, "1px");
 });
 
-test("DOM: multi-agent strip grows the focal bust to 48px and shows a row of 30px busts, still full width", { skip }, async () => {
-  const m = await measure(render(me, [run("w1"), run("w2"), run("w3"), run("w4")], 0));
+test("DOM: multi-agent strip grows the focal bust to 48px and shows a row of 30px busts, still full width", { skip, timeout: TEST_MS }, async (t) => {
+  const m = await measure(t.signal, render(me, [run("w1"), run("w2"), run("w3"), run("w4")], 0));
   assert.equal(m.strip.w, m.drawer.w);
   assert.equal(Math.round(m.big.w), 48);
   assert.equal(Math.round(m.chip.w), 30);
@@ -96,18 +110,30 @@ test("DOM: multi-agent strip grows the focal bust to 48px and shows a row of 30p
   assert.ok(m.scrollW <= m.clientW + 1, "no horizontal overflow");
 });
 
-test("DOM: strip with a pending permission is collapsed (n8) and the perm stack stays in the chat column", { skip }, async () => {
+test("DOM: strip with a pending permission is collapsed (n8) and the perm stack stays in the chat column", { skip, timeout: TEST_MS }, async (t) => {
   const perm = { ...me, pendingPermissions: [{}] };
-  const m = await measure(render(perm, [], 0), true);
+  const m = await measure(t.signal, render(perm, [], 0), true);
   assert.equal(m.strip.display, "none");
   assert.ok(m.col.w < m.drawer.w, "perm stack lives inside the chat column, not full width");
 });
 
-test("DOM: Normal-only — without data-vibe=boring the strip rules do not apply (Psycho untouched)", { skip }, async () => {
-  const browser = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try {
-    const p = await browser.newPage({ viewport: { width: 1280, height: 720 } });
-    await p.setContent(page(render(me, [run("w1")], 1)).replace('data-vibe="boring"', 'data-vibe="fun"'));
-    assert.notEqual(await p.evaluate(() => getComputedStyle(document.querySelector(".boring-now")).borderBottomWidth === "1px" && getComputedStyle(document.querySelector(".boring-now")).minHeight === "46px"), true);
-  } finally { await browser.close(); }
+test("DOM: Normal-only — without data-vibe=boring the strip rules do not apply (Psycho untouched)", { skip, timeout: TEST_MS }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, chromium, exe, ensure: false, serve: false, stepTimeoutMs: STEP_MS },
+    async ({ step, openPage }) => {
+      const { context, page: p } = await openPage({
+        label: "b15-fun",
+        contextOptions: { viewport: { width: 1280, height: 720 } },
+        routes: false,
+        url: null,
+        defaultTimeout: STEP_MS,
+      });
+      await step("setContent", () => p.setContent(page(render(me, [run("w1")], 1)).replace('data-vibe="boring"', 'data-vibe="fun"')));
+      const boringRulesApplied = await step("evaluate fun strip styles", () =>
+        p.evaluate(() => getComputedStyle(document.querySelector(".boring-now")).borderBottomWidth === "1px" && getComputedStyle(document.querySelector(".boring-now")).minHeight === "46px"),
+      );
+      assert.notEqual(boringRulesApplied, true);
+      await step("context.close", () => context.close());
+    },
+  );
 });
