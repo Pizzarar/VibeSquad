@@ -50,6 +50,7 @@ type Props = {
   runnerConn: RunnerConn;
   /** Top-right 🐞 Log Bug pill. E3 passes PhoneBugSheet's trigger here. */
   bugSlot?: ReactNode;
+  onConference?: () => void;
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
   onSuccessor: (id: string, profileName?: string) => void;
@@ -200,7 +201,7 @@ function useHostStatus(open: boolean): HostStatus | null {
   return st;
 }
 
-export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
+export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   const [vibe] = usePref("app.vibe");
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
@@ -432,6 +433,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
           >
             Usage · quota &amp; stats
           </button>
+          {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
           <div className="phone-provider-list" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
             <span className="phone-lanes-head">DEFAULT PROVIDER</span>
             {providerChoices.length === 0 && <p className="muted small">{NO_ACTIVE_PROVIDERS}</p>}

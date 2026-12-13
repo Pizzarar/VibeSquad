@@ -6,6 +6,7 @@ import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, r
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { setProviderOverrides } from "./pixel";
+export { providerSpec as providerIcons } from "./pixel";
 import { isRemote } from "./remoteSession";
 
 export type Role = "lead" | "brainstorm" | "worker";
