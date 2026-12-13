@@ -49,6 +49,7 @@ function deepFreeze(o) {
  *   source     one-line evidence / origin note.
  * Optional: preferredFor (roles or tiers where this wildcard fit takes precedence over other generalists),
  * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (the replacement row id or key),
+ * storedReplacement (alternate replacement row key for saved profiles and ladders),
  * fallbackId (ACP model to use on the same provider when the requested route id is missing from its catalog),
  * alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
  */
@@ -200,7 +201,7 @@ export const PROVIDERS = deepFreeze({
       { id: "gpt-6-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6-sol", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "gpt-6-luna", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
-      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: single secondary source reports GPT-5.6 Sol and Terra retire in ChatGPT Work and Codex on 2026-12-23; Luna is excluded" },
+      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: "2026-12-23", bestRoles: [], source: "MODEL_RESEARCH_1213: single secondary source reports GPT-5.6 Sol and Terra retire in ChatGPT Work and Codex on 2026-12-23; Luna is excluded, re-check before 2026-12-23" },
     ],
     modes: [["default", "Default", ""]],
   },
@@ -223,7 +224,7 @@ export const PROVIDERS = deepFreeze({
       { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap", "pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
       { id: "claude-opus-5-5-high", key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
       { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
-      { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
+      { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", storedReplacement: "GEMINI_TOP_MODEL", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
       { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
       ...watchRows(DRIFT_SEED, ["gemini", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon"]),
     ],

@@ -80,7 +80,7 @@ test('catalog codex models come from the cache file; hidden gpt-5.6 not listed; 
 
 test('pricing: sourced rows use list prices and unknown GPT-6 models stay unpriced', () => {
   assert.deepEqual([priceFor('gpt-6.2-sol').input, priceFor('gpt-6.2-sol').output], [2, 10]);
-  assert.equal(priceFor('gpt-6.2-astra').input, 8);
+  assert.deepEqual(priceFor('gpt-6.2-astra'), { input: 8, output: 40, cachedRead: 0.40 });
   assert.deepEqual(priceFor('gpt-6.3-astra'), { input: 8, output: 40, cachedRead: 0.40 });
   assert.deepEqual(priceFor('gpt-6.1-terra'), { input: 1, output: 5, cachedRead: 0.05 });
   assert.deepEqual(priceFor('gpt-6-luna'), { input: 0.1, output: 0.5, cachedRead: 0.01 });

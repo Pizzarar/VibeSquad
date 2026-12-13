@@ -29,7 +29,9 @@ export const DEEPSEEK_CHEAP_MODEL = modelIdByKey("DEEPSEEK_CHEAP_MODEL");
 export const RETIRED_MODEL_IDS = Object.freeze(
   Object.fromEntries(modelRows().flatMap((row) => {
     if (row.status !== "off" || !row.replacedBy || row.alsoIds) return [];
-    const replacement = modelRowOf(row.replacedBy) ?? modelRowByKey(row.replacedBy);
+    // A provider replacement can have a different routing role from the retired model.
+    const target = row.storedReplacement ?? row.replacedBy;
+    const replacement = modelRowOf(target) ?? modelRowByKey(target);
     if (replacement.provider !== row.provider) return [];
     return [[row.id, replacement.routeId ?? replacement.id]];
   })),

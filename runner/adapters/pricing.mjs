@@ -26,7 +26,7 @@ export const MODEL_PRICES = {
   'gpt-6.1-terra': { input: 1, output: 5, cachedRead: 0.05 },
   'gpt-6-luna': { input: 0.1, output: 0.5, cachedRead: 0.01 },
   'gpt-5.6-luna': { input: 0.2, output: 1.2, cachedRead: 0.02 },
-  'gpt-6.2-astra': { input: 8, output: 40 },
+  'gpt-6.2-astra': { input: 8, output: 40, cachedRead: 0.40 },
   'gpt-6.3-astra': { input: 8, output: 40, cachedRead: 0.40 },
   // Claude turns report their own cost. These list prices also cover comparisons and ACP estimates.
   'claude-fable-5-1': { input: 10, output: 50, cachedRead: 0.25 }, // MODEL_RESEARCH_1213: Anthropic API pricing
