@@ -120,8 +120,9 @@ test("idea-1856 (a): requesterHasRestartWatch: armed or fired-since-request rest
   writeWatches(home, [restartSet("rn-ove")]);
   assert.equal(requesterHasRestartWatch(req, { home }), true, "armed restart watch");
 
-  writeWatches(home, [restartSet("rn-ove", { firedAt: new Date(T0 + 5 * MIN).toISOString() })]);
-  assert.equal(requesterHasRestartWatch(req, { home }), true, "fired after the request was created");
+  // A fired set is frozen: its restart item finished done on this request's record (H1c: a fired set's item carries its verdict).
+  writeWatches(home, [restartSet("rn-ove", { firedAt: new Date(T0 + 5 * MIN).toISOString(), items: [{ kind: "restart", ref: "", state: "done", since: new Date(T0 + 5 * MIN).toISOString() }] })]);
+  assert.equal(requesterHasRestartWatch(req, { home }), true, "fired after the request's restart finished");
 
   writeWatches(home, [restartSet("rn-ove", { firedAt: new Date(T0 - 5 * MIN).toISOString() })]);
   assert.equal(requesterHasRestartWatch(req, { home }), false, "fired for an earlier restart");

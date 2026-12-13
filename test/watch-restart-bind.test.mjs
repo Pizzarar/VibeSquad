@@ -110,6 +110,12 @@ test("idea-2430: a watch armed right after urgent rr-dd6c binds to it; rr-45a3's
     writeRec(sb, REC_DD6C, recDd6c);
     clock.t = at("20:43:10");
     await engine.tick();
+    // H1c: dd6c's record is ok:true but dd6c is still firing (build-stamp unchecked): the item waits for the server's verdict.
+    assert.equal(delivered.length, 1);
+    assert.equal(engine.get(fresh.id).items[0].phase, "verifying");
+    writeReqs(sb, reqDd6cDone(), [req45a3Done()]);
+    clock.t = at("20:43:22");
+    await engine.tick();
     assert.equal(delivered.length, 2);
     assert.equal(delivered[1].setId, fresh.id);
     assert.match(delivered[1].text, /restart ok: cut 7, resumed 6, now 44212b4e88f5 \(rr-20261212203224-dd6c, finished 20:43:07Z\)/);
@@ -134,6 +140,10 @@ test("idea-2437: a watch armed while rr-d7f6 is queued for 21:00Z stays waiting 
     assert.equal(delivered.length, 0, "no ping before d7f6 restarted (idea-996: the stall clock starts at the 21:00Z window)");
     writeReqs(sb, reqD7f6({ state: "firing", requestedAt: "2026-12-12T21:00:03.000Z", firedAt: "2026-12-12T21:00:10.000Z" }), [reqDd6cDone(), req45a3Done()]);
     writeRec(sb, "restart-2026-12-12T21-00-17-000Z.json", { startedAt: "2026-12-12T21:00:17.000Z", finishedAt: "2026-12-12T21:10:30.000Z", ok: true, cutAgents: ["a"], resumedAgents: ["a"], newHash: "89039738aaaabbbbcccc" });
+    clock.t = at("21:10:35");
+    await engine.tick();
+    assert.equal(delivered.length, 0, "H1c: verifying until the server confirms d7f6");
+    writeReqs(sb, reqD7f6({ state: "done", requestedAt: "2026-12-12T21:00:03.000Z", firedAt: "2026-12-12T21:00:10.000Z", result: { file: "/h/restart-2026-12-12T21-00-17-000Z.json", ok: true } }), [reqDd6cDone(), req45a3Done()]);
     clock.t = at("21:10:40");
     await engine.tick();
     assert.equal(delivered.length, 1);
@@ -143,7 +153,7 @@ test("idea-2437: a watch armed while rr-d7f6 is queued for 21:00Z stays waiting 
   }
 });
 
-test("idea-2430: a watch armed after the request's restart finished but before the server marked it done still finishes (old rule missed it and stalled)", async () => {
+test("idea-2430: a watch armed after the request's restart finished but before the server marked it done still finishes once the server confirms (old rule missed it and stalled)", async () => {
   const sb = sandbox();
   try {
     writeRec(sb, REC_45A3, rec45a3); // finished 20:31:54.945
@@ -151,6 +161,10 @@ test("idea-2430: a watch armed after the request's restart finished but before t
     const w = addWatch({ owner: "rn-ove", stallMin: 15, items: [{ kind: "restart" }] }, { home: sb.home, now: at("20:32:00") });
     const { engine, delivered, clock } = engineFor(sb, at("20:32:01"));
     clock.t = at("20:32:05");
+    await engine.tick();
+    assert.equal(delivered.length, 0, "H1c: verifying while 45a3 is firing");
+    writeReqs(sb, req45a3Done());
+    clock.t = at("20:32:10");
     await engine.tick();
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].setId, w.id);
@@ -404,11 +418,11 @@ test("H1 M2: while the bound request is firing, a direct restart that started be
     const s1 = t0 + 50_000;
     writeRec(sb, restartName(s1), { startedAt: new Date(s1).toISOString(), finishedAt: new Date(t0 + 5 * MIN).toISOString(), ok: true, dryRun: false, errors: [], cutAgents: ["a", "b", "c"], resumedAgents: ["a", "b", "c"], newHash: TIP });
     clock.t = t0 + 5 * MIN + 5000;
+    await loop.tick(); // the server confirms (build-stamp matches) before the watch reads it as done (H1c)
+    assert.equal(readRestartRequest(sb.home)?.state ?? "done", "done");
     await engine.tick();
     assert.equal(delivered.length, 1);
     assert.match(delivered[0].text, new RegExp(`restart ok: cut 3, resumed 3, now 10351c071111 \\(${req.id}, finished 20:45:00Z\\)`));
-    await loop.tick();
-    assert.equal(readRestartRequest(sb.home)?.state ?? "done", "done");
   } finally {
     sb.cleanup();
   }
@@ -446,7 +460,8 @@ test("H1c H1(b): the watch ticks after an ok:true record lands but before the se
     assert.equal(engine.get(w.id).items[0].phase, "verifying");
     clock.t += 5000;
     await loop.tick();
-    assert.equal(JSON.parse(readFileSync(join(sb.home, "restart-request.json"), "utf8")).history[0].state, "aborted");
+    const doc = JSON.parse(readFileSync(join(sb.home, "restart-request.json"), "utf8"));
+    assert.equal([doc.current, ...(doc.history ?? [])].find((x) => x?.id === r.id)?.state, "aborted");
     await engine.tick();
     assert.equal(delivered.length, 1);
     assert.match(delivered[0].text, new RegExp(`restart stalled \\(request-aborted\\)[\\s\\S]*restart request ${r.id} aborted: restart-done FAILED \\(build-stamp mismatch`));
@@ -481,7 +496,7 @@ test("H1c M1: bound request aborted, then the replacement request also aborts on
     const texts = delivered.map((d) => d.text).join("\n---\n");
     assert.doesNotMatch(texts, /restart ok/, texts);
     assert.equal(delivered.length, 2, texts);
-    assert.match(delivered[1].text, new RegExp(`restart request ${second.id} aborted: restart-done FAILED \\(build-stamp mismatch[^\\n]*\\(after ${first.id} aborted, finished`));
+    assert.match(delivered[1].text, new RegExp(`restart request ${second.id} aborted: restart-done FAILED \\(build-stamp mismatch[^\\n]*\\(${second.id}, after ${first.id} aborted, finished`));
   } finally {
     sb.cleanup();
   }

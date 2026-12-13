@@ -1190,33 +1190,39 @@ export function runVsAsync(args, { env = process.env, timeoutMs = 60_000, exec =
  * idea-1856: true when `req.requestedBy` (an agent) owns a watch that reports THIS request's outcome: the watch pings it,
  * so the request's close notice would be a second prompt for the same news (Bug13, 12-11 21:10Z). `req` is the request as
  * it closes (state, result). false for the owner, no requester, or an unreadable registry (the notice goes out).
- * H1b (idea-2268, Gemini rn-c5c368a94b2a): a non-cancelled set, armed or fired at/after the request fired (its createdAt
- * when it never fired: a queued request's createdAt is before an unrelated restart that set may have reported), with a
- * restart item that reports this request (server/watch-sets.mjs classifyItem, idea-2430 binding):
- * - bound to this request (item.request === req.id): reports every outcome (restart ok, restart-failed, request-aborted);
- * - unbound (no ref, no request): takes any restart record finished after it was armed and reads that record's ok flag,
- *   so only when the request has a record whose verdict is the request's: never a no-record abort (the item waits on)
- *   nor a build-stamp abort of an ok:true record (result.degraded: the item would read `restart ok`); and not an item of an
- *   armed set that already finished on an earlier restart;
- * - an item bound to another request, or with an explicit ref (a named restart record), never.
+ * H1b / H1c (idea-2268, Gemini rn-c5c368a94b2a, rn-4a097b6c4d27): a non-cancelled set with a restart item that reports this
+ * request (server/watch-sets.mjs classifyItem, idea-2430 binding):
+ * - which items: bound to this request (item.request === req.id), every outcome; unbound (no ref, no request) only when the
+ *   request has a restart record whose verdict is the request's (not a no-record abort, which the unbound item never sees;
+ *   not a build-stamp abort, result.degraded) that finished after the set was armed; bound to another request or a ref: never.
+ * - a fired set is frozen: it reported this request only if it fired at/after the request fired and its restart record
+ *   finished (createdAt when it never fired) and the item's verdict there is this outcome: done for a done request, a
+ *   request-aborted / restart-failed stall for an aborted one.
+ * - an armed set still pings: not an item already done when the request aborted (it will say done), not an unbound item
+ *   that finished on an earlier restart. A stalled item whose stall ping is spent counts: stepSet re-pings it when its
+ *   stall reason or report changes (H1c).
  */
+const ABORT_REPORT_REASONS = new Set(["request-aborted", "restart-failed"]);
 export function requesterHasRestartWatch(req, { home } = {}) {
   const by = String(req?.requestedBy ?? "");
   if (!by || by === "owner") return false;
-  const since = Date.parse(req?.firedAt ?? "") || Date.parse(req?.createdAt ?? "") || 0;
   const res = req?.result && typeof req.result === "object" ? req.result : null;
-  const unboundReports = typeof res?.file === "string" && res.file !== "" && res.degraded !== true;
   const recFin = Date.parse(res?.finishedAt ?? "") || 0;
+  const since = Math.max(Date.parse(req?.firedAt ?? "") || Date.parse(req?.createdAt ?? "") || 0, recFin);
+  const aborted = req?.state === "aborted";
+  const unboundReports = typeof res?.file === "string" && res.file !== "" && res.degraded !== true;
   const reports = (w, i) => {
     if (i?.kind !== "restart" || i.ref) return false;
-    if (i.request) return typeof req?.id === "string" && i.request === req.id;
-    if (!unboundReports) return false;
-    if (!w.firedAt && (i.state === "done" || i.state === "fail")) return false;
-    return !recFin || recFin >= (Date.parse(w.createdAt ?? "") || 0);
+    if (i.request ? !(typeof req?.id === "string" && i.request === req.id) : !(unboundReports && recFin >= (Date.parse(w.createdAt ?? "") || 0))) return false;
+    if (w.firedAt) {
+      if ((Date.parse(w.firedAt) || 0) < since) return false;
+      return aborted ? i.state === "stalled" && ABORT_REPORT_REASONS.has(i.reason) : i.state === "done";
+    }
+    if (i.state === "done") return !aborted && Boolean(i.request);
+    return true;
   };
   try {
-    return listWatches({ owner: by, all: true }, { home }).some((w) => !w.cancelledAt &&
-      (!w.firedAt || (Date.parse(w.firedAt) || 0) >= since) && (w.items ?? []).some((i) => reports(w, i)));
+    return listWatches({ owner: by, all: true }, { home }).some((w) => !w.cancelledAt && (w.items ?? []).some((i) => reports(w, i)));
   } catch {
     return false;
   }
@@ -1351,7 +1357,8 @@ export function createRestartRequestLoop({
         results = restartResults(home);
         try { stamp = stampOf(); } catch { stamp = null; }
         const fired = Date.parse(cur.firedAt ?? "") || now();
-        const hasResult = results.some((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
+        const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(cur.createdAt ?? "") || 0); // H1c L1: stepRequest's floor
+        const hasResult = results.some((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= floor);
         willClose = Boolean((cur.launch && cur.launch.ok === false) || hasResult || (progress && progress.alive === false) || (now() - fired > FIRING_TIMEOUT_MS));
       }
       if (willClose) {

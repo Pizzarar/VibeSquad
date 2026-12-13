@@ -778,16 +778,19 @@ test("restart item: a restart fired after a skipped sync pings 'runtime NOT upda
   const sb = sandbox();
   try {
     const note = "runtime NOT updated: still 1111111, 3 behind abc1234def, reason skipped: working tree not clean (server/a.mjs)";
-    writeFileSync(join(sb.home, "restart-request.json"), JSON.stringify({
-      current: { id: "rr-new", tip: "abc1234def", state: "firing", firedAt: iso(T0 + MIN), sync: { ok: false, at: iso(T0 + MIN), reason: "skipped: x", note } },
+    const reqs = (cur) => JSON.stringify({
+      current: { id: "rr-new", tip: "abc1234def", state: "firing", firedAt: iso(T0 + MIN), sync: { ok: false, at: iso(T0 + MIN), reason: "skipped: x", note }, ...cur },
       history: [
         { id: "rr-old", tip: "0000000aaa", state: "done", firedAt: iso(T0 - 5 * 60 * MIN), sync: { ok: false, note: "runtime NOT updated: still OLDOLD" } },
         { id: "rr-ok", tip: "2222222bbb", state: "done", firedAt: iso(T0 - 30 * MIN), sync: { ok: true, commit: "2222222bbb" } },
       ],
-    }));
+    });
+    writeFileSync(join(sb.home, "restart-request.json"), reqs());
     addWatch({ owner: "lead-1", items: [{ kind: "restart" }] }, { home: sb.home, now: T0 });
     const { engine, delivered, clock } = engineFor(sb);
     writeFileSync(join(sb.home, "restart-2026-11-10T12-02-00-000Z.json"), JSON.stringify({ startedAt: iso(T0 + 2 * MIN), finishedAt: iso(T0 + 3 * MIN), ok: true, cutAgents: ["rn-1"], resumedAgents: ["rn-1"] }));
+    // H1c: the watch reads an ok:true record as done only once its request confirmed it (marked done).
+    writeFileSync(join(sb.home, "restart-request.json"), reqs({ state: "done", result: { file: "/h/restart-2026-11-10T12-02-00-000Z.json", ok: true } }));
     clock.t = T0 + 4 * MIN;
     await engine.tick();
     assert.equal(delivered.length, 1);
