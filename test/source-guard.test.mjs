@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { realpathSync, renameSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { fixtureNode } from './helpers/git-shim-home.mjs';
 import os, { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,8 +107,16 @@ test('B1 PATH handles expanded argv, fails closed and drops the shim across role
   assert.equal(touch('server/new', agentEnv('next', { role: 'worker' }, env)).status, 0);
 });
 
+// Set up all trusted directories before the first Git check snapshots them.
+const home = join(root, 'account');
+const trusted = [join(temp, 'vs-test-tmp'), join(temp, 'vibesquad-tmp'), join(home, '.vibesquad/scratch')];
+if (posix) {
+  for (const dir of trusted) mkdirSync(dir, { recursive: true });
+  symlinkSync(temp, join(home, '.cache'));
+}
+
 test('B1 and R17 ignore caller-selected home and temp roots', { skip: !posix }, t => {
-  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: home }));
   assert.equal(isScratchRepo('/tmp'), false);
   const fake = join(root, 'fake');
   const repo = join(fake, '.cache', 'vs-test-tmp', 'repo');
@@ -116,10 +124,16 @@ test('B1 and R17 ignore caller-selected home and temp roots', { skip: !posix }, 
   assert.equal(isScratchRepo(repo, { HOME: fake }), false);
   assert.equal(isScratchRepo(repo, { USERPROFILE: fake }), false);
   const args = ['reset', '--hard'];
-  for (const parent of [join(root, 'projects'), join(root, 'work')]) {
+  const env = agentEnv('fixture', { role: 'lead' }, base);
+  env.VS_SOURCE_NODE = fixtureNode(home);
+  for (const parent of [join(home, 'projects'), join(home, 'work')]) {
     const cwd = join(parent, 'VibeSquad');
     mkdirSync(join(cwd, '.git'), { recursive: true });
-    for (const extra of [{ HOME: '/tmp/fake', TMPDIR: parent }, { VS_TEST_TMPDIR: parent }, { TMP: parent }, { TEMP: parent }]) {
+    const spoofed = { HOME: fake, TMPDIR: parent, VIBESQUAD_SCRATCH_DIR: parent };
+    const result = spawnSync('git', args, { cwd, env: { ...env, ...spoofed }, encoding: 'utf8' });
+    assert.equal(result.status, 77, result.stderr);
+    assert.match(result.stderr, /R17/);
+    for (const extra of [spoofed, { HOME: '/tmp/fake', TMPDIR: parent }, { VS_TEST_TMPDIR: parent }, { TMP: parent }, { TEMP: parent }]) {
       const opts = { cwd, env: { ...base, ...extra } };
       assert.match(sourceArgvRefusal('git', args, opts), /R17/);
       assert.equal(gitArgvViolation(args, opts)?.root, cwd);
@@ -128,17 +142,14 @@ test('B1 and R17 ignore caller-selected home and temp roots', { skip: !posix }, 
 });
 
 test('Git PATH gates resolve linked cache roots, projects and checkout paths', { skip: !posix }, t => {
-  const home = join(root, 'account');
-  mkdirSync(home);
   t.mock.method(os, 'userInfo', () => ({ homedir: home }));
-  symlinkSync(temp, join(home, '.cache'));
   const check = (cwd, allowed) => {
     const opts = { cwd: root, env: base };
     const args = ['-C', cwd, 'reset', '--hard'];
     assert.equal(sourceArgvRefusal('git', args, opts) === null, allowed, cwd);
     assert.equal(gitArgvViolation(args, opts) === null, allowed, cwd);
   };
-  for (const dir of [join(temp, 'vs-test-tmp'), join(temp, 'vibesquad-tmp'), join(home, '.vibesquad/scratch')]) {
+  for (const dir of trusted) {
     const repo = join(dir, 'throwaway');
     mkdirSync(join(repo, '.git'), { recursive: true });
     assert.equal(isScratchRepo(dir), false);
@@ -152,6 +163,14 @@ test('Git PATH gates resolve linked cache roots, projects and checkout paths', {
       assert.match(sourceArgvRefusal('touch', [file], { cwd: root, env: base }), /R17/);
     }
   }
+  // Changing the cache link after initialization cannot bless a new checkout.
+  const other = join(home, 'other');
+  const repo = join(other, 'vs-test-tmp', 'source');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  renameSync(join(home, '.cache'), join(home, 'original-cache'));
+  symlinkSync(other, join(home, '.cache'));
+  check(repo, false);
+  if (existsSync(join(home, 'projects'))) renameSync(join(home, 'projects'), join(home, 'original-projects'));
   symlinkSync(join(temp, 'vs-test-tmp'), join(home, 'projects'));
   check(join(temp, 'vs-test-tmp', 'throwaway'), false);
   check(join(home, 'projects', 'throwaway'), false);

@@ -39,6 +39,7 @@ import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, 
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
 const OPS = ['&&', '||', ';;', ';', '|&', '|', '&', '\n', '(', ')'];
 // Leading reserved words of compound commands: `if x; then git ...; fi`, `for ...; do git ...; done`, `{ git ...; }`.
@@ -851,27 +852,40 @@ export function scratchRootsOf(env = process.env) {
 
 // Both Git PATH gates see test subprocesses. The caller controls HOME and
 // even os.tmpdir(), so only trust the account home and fixed system paths.
-function gitScratchRoots(home) {
-  const roots = [
-    path.join(home, '.cache', 'vs-test-tmp'),
+function resolveGitScratchPolicy() {
+  // os.homedir() can fall back to HOME. If the account lookup fails, refuse
+  // exemptions rather than accepting an environment-selected home.
+  const home = realpathSync.native(os.userInfo().homedir);
+  const candidates = [
+    testTempRoot(home),
     path.join(home, '.cache', 'vibesquad-tmp'),
-    path.join(home, '.vibesquad', 'scratch'),
+    resolveManagedScratchRoot({}, home),
   ];
   if (process.platform === 'win32') {
     // Use the NT SystemRoot link, independent of the caller's SystemRoot variable.
-    roots.push(path.join(home, 'AppData', 'Local', 'Temp'), String.raw`\\?\GLOBALROOT\SystemRoot\Temp`);
+    candidates.push(path.join(home, 'AppData', 'Local', 'Temp'), String.raw`\\?\GLOBALROOT\SystemRoot\Temp`);
   } else {
-    roots.push('/tmp', '/var/tmp', '/private/tmp', '/var/folders', '/private/var/folders');
+    candidates.push('/tmp', '/var/tmp', '/private/tmp', '/var/folders', '/private/var/folders');
   }
-  return roots;
+  const roots = new Set();
+  for (const candidate of candidates) {
+    let base;
+    try { base = realpathSync.native(candidate); } catch { continue; }
+    if (path.dirname(base) !== base && !within(home, base)) roots.add(base);
+  }
+  return { projects: path.join(home, 'projects'), roots: [...roots] };
 }
 
+// Snapshot allowed roots once per shim process. Resolve the target and the
+// protected projects directory on each check, including newly created links.
+let gitScratchPolicy;
 export function isScratchRepo(root, _env, scratchRoots) {
-  let repo, home;
-  try { repo = realpathSync.native(root); } catch { return false; }
-  try { home = os.userInfo().homedir; } catch { home = os.homedir(); }
-  try { home = realpathSync.native(home); } catch { return false; }
-  const projects = path.join(home, 'projects');
+  let repo;
+  try {
+    gitScratchPolicy ??= resolveGitScratchPolicy();
+    repo = realpathSync.native(root);
+  } catch { return false; }
+  const { projects, roots } = gitScratchPolicy;
   if (within(repo, projects)) return false;
   try {
     if (within(repo, realpathSync.native(projects))) return false;
@@ -881,14 +895,7 @@ export function isScratchRepo(root, _env, scratchRoots) {
 
   // Explicit roots are an in-process classifier test fixture only.
   if (scratchRoots) return scratchRoots.some(r => within(repo, r));
-  for (const candidate of gitScratchRoots(home)) {
-    let base;
-    try { base = realpathSync.native(candidate); } catch { continue; }
-    // A redirected root must never exempt the whole drive or home directory.
-    if (path.dirname(base) === base || within(home, base)) continue;
-    if (within(repo, base, { strict: true })) return true;
-  }
-  return false;
+  return roots.some(base => within(repo, base, { strict: true }));
 }
 
 /**

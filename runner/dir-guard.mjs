@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { msysToWin, scratchRootsOf, tokenize } from './git-guard.mjs';
 import { resolveManagedCacheRoot } from '../server/build-caches.mjs';
-import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from '../server/team-worktrees.mjs';
+import { resolveManagedScratchRoot, resolveManagedWorktreeRoot, testTempRoot } from '../server/scratch-paths.mjs';
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
 const WRAPPERS = new Set(['sudo', 'env', 'nice', 'time', 'nohup', 'command', 'exec', 'then', 'else', 'do', '{', '!']);
@@ -117,7 +117,7 @@ export function isManagedDir(target, { env = process.env } = {}) {
   const at = real(target);
   const home = path.resolve(env.HOME || os.homedir());
   // R19 test temp: this also covers a $TMPDIR that resolves under it.
-  const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), path.join(home, '.cache', 'vs-test-tmp')];
+  const roots = [resolveManagedWorktreeRoot(env), resolveManagedScratchRoot(env), resolveManagedCacheRoot(env), testTempRoot(home)];
   if (roots.some((r) => within(at, real(r)))) return true;
   const temp = scratchRootsOf(env).map(real).find((r) => within(at, r));
   if (temp) return path.relative(temp, at).split(path.sep)[0].startsWith('vs-');

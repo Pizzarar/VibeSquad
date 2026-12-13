@@ -6,6 +6,8 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, linkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
+export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
 import { killTrees } from "./proc-tree.mjs";
@@ -323,32 +325,6 @@ function safeSlug(value) {
   s = s.replace(/[^A-Za-z0-9._-]+/g, "-");
   s = s.replace(/^-+/, "").replace(/-+$/, "");
   return s;
-}
-
-/**
- * The root folder that holds all managed git worktrees, kept out of the user's `projects` folder.
- *   - VIBESQUAD_WORKTREES_DIR (when set) wins.
- *   - On Windows with LOCALAPPDATA: `%LOCALAPPDATA%\VibeSquad\worktrees`.
- *   - Otherwise: `~/.vibesquad/worktrees`.
- */
-export function resolveManagedWorktreeRoot(env = process.env) {
-  if (env.VIBESQUAD_WORKTREES_DIR) {
-    return resolve(env.VIBESQUAD_WORKTREES_DIR);
-  }
-  if (process.platform === "win32" && env.LOCALAPPDATA) {
-    return resolve(env.LOCALAPPDATA, "VibeSquad", "worktrees");
-  }
-  return resolve(homedir(), ".vibesquad", "worktrees");
-}
-
-/**
- * idea-2040 (PLAN_INBOX_1211A block A): the managed scratch root, a sibling of the worktree sanctuary under the same managed
- * base (`~/.vibesquad/scratch`, `%LOCALAPPDATA%\VibeSquad\scratch`). Unit scratch lives at `<root>/<project>/<unit>`
- * (server/managed-scratch.mjs). VIBESQUAD_SCRATCH_DIR (when set) wins.
- */
-export function resolveManagedScratchRoot(env = process.env) {
-  if (env.VIBESQUAD_SCRATCH_DIR) return resolve(env.VIBESQUAD_SCRATCH_DIR);
-  return resolve(dirname(resolveManagedWorktreeRoot(env)), "scratch");
 }
 
 /**
