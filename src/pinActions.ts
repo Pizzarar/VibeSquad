@@ -142,6 +142,7 @@ async function quickStart(pin: Pin, profile: string, deps: OpenPinDeps): Promise
     existingAgentId?: string;
     profile?: string;
     agent?: PaseoAgent;
+    spawnConfig?: Partial<Pick<PaseoAgent, "provider" | "model" | "cwd">>;
   };
   if ((!res.ok || body.ok === false) && !DEMO) throw new Error(body.error ?? `Quick start failed (${res.status})`);
   if (body.reused && (body.existingAgentId || body.newAgentId)) {
@@ -157,9 +158,9 @@ async function quickStart(pin: Pin, profile: string, deps: OpenPinDeps): Promise
     ({
       id: newAgentId,
       title: titleFor("brainstorm", pin.lane.name, { laneId: pin.lane.id }),
-      provider: "claude",
-      model: "claude-opus-5-5",
-      cwd: "",
+      provider: body.spawnConfig?.provider ?? "",
+      model: body.spawnConfig?.model ?? null,
+      cwd: body.spawnConfig?.cwd ?? "",
       status: "idle",
       updatedAt: new Date().toISOString(),
       lastUsage: { contextWindowUsedTokens: 0, inputTokens: 0 },

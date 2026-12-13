@@ -4,6 +4,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripTypeScriptTypes } from "node:module";
+import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { effectiveWalkOrder, roleLandingPick } from "../src/roleSpawn.ts";
 
 const H = await import("../src/hunkUndo.ts");
 const src = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
@@ -204,16 +207,32 @@ test("ideUrl: vscode uses forward slashes; jetbrains uses the Toolbox navigate f
   assert.equal(H.absPath("C:\\w", "src/x.ts"), "C:\\w\\src\\x.ts");
 });
 
-test("wiring: Changes has per-hunk Keep/Undo, file Keep all/Undo all, Review spawns Review - Sonnet via spawnTeamAgent", () => {
+test("wiring: Changes has per-hunk Keep/Undo, file Keep all/Undo all, Review spawns via the configured role", () => {
   const s = src("ChangesPanel.tsx");
   for (const id of ["changes-hunk-keep", "changes-hunk-undo", "changes-file-keep-all", "changes-file-undo-all", "changes-review-diff-btn"]) {
     assert.ok(s.includes(`data-testid="${id}"`), id);
   }
   assert.match(s, /spawnTeamAgent\(/);
-  assert.match(s, /"Review - Sonnet"/);
+  assert.match(s, /reviewDiffRoute\(getProfilesState\(\)\)/);
+  assert.match(s, /profile: REVIEW_ROLE,/);
   assert.doesNotMatch(s, /agents\.create\(/, "no second spawn path");
   assert.match(s, /vsWriteFile\(cwd, f\.path, next, read\.modifiedAt\)/);
   assert.match(s, /status === "conflict"/);
+});
+
+test("diff review skips disabled providers and accepts a custom provider", () => {
+  const routeCode = src("ChangesPanel.tsx").match(/const REVIEW_ROLE =[^]*?\n}/)[0];
+  const route = new Function(
+    "effectiveWalkOrder", "roleLandingPick", "DEFAULT_TIER_LADDER", "ROLE_PROVIDER_CHAINS", "ROUTE_POOLS", "DEMO",
+    stripTypeScriptTypes(routeCode) + "\nreturn reviewDiffRoute;",
+  )(effectiveWalkOrder, roleLandingPick, DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, false);
+  const state = {
+    roles: { review: { name: "Review", tier: "mid", providers: ["claude", "acme"] } },
+    providers: [{ id: "claude", disabled: true }, { id: "acme", disabled: false }],
+    ladder: { claude: DEFAULT_TIER_LADDER.claude, acme: { mid: { model: "acme-review" } } },
+  };
+  assert.deepEqual(route(state), { name: "Review", provider: "acme" });
+  assert.throws(() => route({ ...state, disabled: ["acme"] }), /No Review provider is available/);
 });
 
 test("wiring: open-in-IDE pref lives in Settings › App and shows in Changes and Files", async () => {

@@ -33,7 +33,7 @@ export const EMPTY_FORM: ScheduleForm = {
   intervalUnit: "m",
   targetKind: "new-agent",
   agentId: "",
-  provider: "claude",
+  provider: "",
   cwd: "",
   model: "",
   maxRuns: "",

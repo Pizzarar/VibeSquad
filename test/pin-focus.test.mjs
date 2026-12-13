@@ -182,11 +182,12 @@ test("spinUpPin sets spinUpError on failure and clears it when changing pins or 
 
 test("openPin in pinActions forwards explicit profile as profileName (accepted by remote relay policy)", async () => {
   const posted = [];
+  const spawned = [];
   const pin = makePin("lane-remote", "Brainstorm - Claude");
   const id = await pinActionsMod.openPin(pin, {
     profile: "Brainstorm - Gemini",
     agents: new Map(),
-    onSpawned: () => {},
+    onSpawned: (agent) => spawned.push(agent),
     saveTeams: async () => {},
     fetch: async (url, init) => {
       posted.push({ url, body: JSON.parse(init.body) });
@@ -194,13 +195,16 @@ test("openPin in pinActions forwards explicit profile as profileName (accepted b
         ok: true,
         status: 200,
         async json() {
-          return { ok: true, newAgentId: "bs-gemini-1", profile: "Brainstorm - Gemini" };
+          return { ok: true, newAgentId: "bs-gemini-1", profile: "Brainstorm - Gemini", spawnConfig: { provider: "acme", model: "acme-chat", cwd: "/project" } };
         },
       };
     },
   });
 
   assert.equal(id, "bs-gemini-1");
+  assert.equal(spawned[0].provider, "acme");
+  assert.equal(spawned[0].model, "acme-chat");
+  assert.equal(spawned[0].cwd, "/project");
   assert.equal(posted.length, 1);
   assert.equal(posted[0].url, "/__vibesquad/brainstorm-restart");
   assert.equal(posted[0].body.profileName, "Brainstorm - Gemini");
