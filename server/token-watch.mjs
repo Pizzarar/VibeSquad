@@ -1,5 +1,5 @@
 // Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). The same duty the Paseo plugin ran in
-// server/hooks/agent-duties.ts (lead 150k nudge / 300k successor, Buddy warn / hard-limit retire), now driven by the runner's
+// server/hooks/agent-duties.ts (lead 100k nudge / 300k successor, Buddy warn / hard-limit retire), now driven by the runner's
 // usage-bearing "agent" upserts. Idempotent through labels, so a server restart or an event replay never repeats a send.
 import { asleepTeamIds, effectiveAgentRole, readTeamsConfig } from "./identity.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
@@ -51,6 +51,7 @@ export function startTokenWatcher({
   restartBuddy = (body) => performBrainstormRestart({ ...restartExtra, ...body }, rootDir),
   getBuddyThresholds = (agent) => loadBrainstormThresholds(agent, rootDir),
   compactor,
+  compactCrossing,
   briefWaitMs = BRIEF_WAIT_MS,
   workerGuard,
   baseHome,
@@ -67,7 +68,7 @@ export function startTokenWatcher({
   const busy = new Set();
   const warned = new Set();
   const restarted = new Set();
-  // idea-353: the 150k wrap-up needs no decision. A running lead takes it as a steer (no new turn); an idle lead with an armed watch is
+  // idea-353: the 100k wrap-up needs no decision. A running lead takes it as a steer (no new turn); an idle lead with an armed watch is
   // woken by that watch anyway, so the notice is held and re-tried (it steers into that turn); an idle lead with nothing armed is woken once.
   const heldNotices = new Map(); // lead id -> notice text
   const noticeTimers = new Map();
@@ -79,7 +80,7 @@ export function startTokenWatcher({
     }
   };
   // Idle + nothing armed: wait one re-check for a wake we cannot see (a queued log wake starts a turn we can steer into); only if the lead
-  // is STILL idle with nothing armed is it woken, once (otherwise it would never see the 150k notice).
+  // is STILL idle with nothing armed is it woken, once (otherwise it would never see the 100k notice).
   const idleUnarmedSeen = new Set();
   async function sendLeadNotice(id, text) {
     heldNotices.delete(id);
@@ -109,7 +110,7 @@ export function startTokenWatcher({
   }
   const briefPending = new Map(); // id -> ms the warn nudge (brief update) was sent; cleared by that agent's turn_ended
 
-  // K2: compact-before-handoff (Claude only), logged to the agent's own lane. Shared by the Buddy path and the lead ladder.
+  // Compaction logs to the agent's own lane. Buddies use it by default.
   const compact =
     compactor ??
     createCompactor({
@@ -139,6 +140,7 @@ export function startTokenWatcher({
           ...(p.env ? { env: p.env } : {}),
         }),
       compactStep: runCompact,
+      compactCrossing,
       listAgents: async () => [...live.values()],
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch((err) => { if (isAgentNotFoundError(err)) return null; throw err; }))?.agent ?? null,
       deleteHeartbeat: (id) => runner.deleteHeartbeat(id),

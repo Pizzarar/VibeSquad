@@ -1,6 +1,6 @@
 // idea-162 (unit-worker-context-guard): the worker rung of the context ladder. Leads run lead-handoff.mjs evaluateLead and Buddies
 // token-watch.mjs evaluateBuddy; a worker (incl. digest workers and reviewers) had nothing, so one could run to 219k with no handoff.
-// Same meter (leadUsedTokens), same constant family (LEAD_FLAG_DEFAULT / LEAD_AUTO_HANDOFF_DEFAULT), driven by the same token-watch
+// Uses the leadUsedTokens meter and is driven by the same token-watch
 // event loop. Soft: the worker is told to wrap up with a handoff note and its lead is pinged once. Hard, still running: the lead is
 // pinged once more with the worker's last message. VS never cancels or respawns the worker; the lead decides (no duplicate work).
 // Fired marks live in <VIBESQUAD_HOME>/worker-context-guard.json (temp+rename) so a server restart or event replay never repeats one.
@@ -10,14 +10,14 @@ import { dirname, join, resolve } from "node:path";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { parentOf } from "./detach-children.mjs";
 import { effectiveAgentRole, isRetiredAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
-import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
 
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
 export const WORKER_WIP_DEFAULT = 120_000;
-export const WORKER_SOFT_DEFAULT = LEAD_FLAG_DEFAULT;
+export const WORKER_SOFT_DEFAULT = 150_000;
 export const WORKER_HARD_DEFAULT = LEAD_AUTO_HANDOFF_DEFAULT;
 export const WORKER_GUARD_FILE = "worker-context-guard.json";
 const MAX_MARKS = 2000;

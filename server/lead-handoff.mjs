@@ -44,7 +44,8 @@ import { defangPromptFences } from "./write-guards.mjs";
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
-export const LEAD_FLAG_DEFAULT = 150_000;
+export const LEAD_FLAG_DEFAULT = 100_000;
+export const LEAD_COMPACT_LIFE_CAP = 0;
 export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
 export const LEAD_HARD_CAP_DEFAULT = 300_000;
 
@@ -54,7 +55,7 @@ export const LEAD_HARD_CAP_DEFAULT = 300_000;
 export const STALE_PREDECESSOR_MS =
   Number(process.env.VS_STALE_PREDECESSOR_MS) || 30 * 60 * 1000; // 30 min stuck starting/queued
 
-export const SOFT_FLAG_REASON = "Lead at 150k+ tokens: wrap up and hand off at a good stopping point";
+export const SOFT_FLAG_REASON = "Lead at 100k+ tokens: wrap up and hand off at a good stopping point";
 export const SOFT_FLAG_NUDGE =
   "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
 export const WRITE_HANDOFF_PROMPT =
@@ -683,7 +684,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
   const autoHandedOff250 = new Set();
   const forced300 = new Set();
   const selfHandedOff = new Set();
-  const compactCrossing = deps.compactCrossing ?? createCrossingTracker(); // K2c: one compaction attempt per stage per crossing
+  const compactCrossing = deps.compactCrossing ?? createCrossingTracker({ lifeCap: LEAD_COMPACT_LIFE_CAP });
   // K2a: ids with a compaction in flight (compact-step run), shared with token-watch's compactor: this coordinator (also the
   // HTTP route's, which has no compactStep) defers its soft stages while one runs.
   const compactInFlight = deps.compactPending ?? compactPending;
@@ -1491,9 +1492,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : loadLeadThresholds(teamDef || teamId, rootDir));
 
     // G2: working tokens (meter minus the provider's fixed preamble) so an agy lead is not handed off for a cost it cannot shed.
-    // Idle seam: the 150k nudge is steerOnly, the 250k stage writes the packet and waits for idle, only the 300k hard cap
+    // Idle seam: the 100k nudge is steerOnly, the 250k stage writes the packet and waits for idle, only the 300k hard cap
     // (used >= hardCapTokens) may act on a running lead, unchanged.
-    // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, 150k, 250k) only.
+    // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, 100k, 250k) only.
     const used = leadWorkingTokens(lead, options.usedTokens);
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
     const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
@@ -1503,11 +1504,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "compact-deferred", triggered: false, usedTokens: used };
     }
 
-    // K2c: compaction is the default path. Before each soft stage (150k nudge, 250k packet) a lead whose provider can compact (compact-step COMPACT_PROVIDERS; others skip as no-compact) gets one compaction
-    // attempt per crossing (server/compact-crossing.mjs: re-armed once the meter is back under min(90% of the lowest stage,
-    // 75% of the stage tried), at most COMPACT_LIFE_CAP per life). Busy = defer to the next idle upsert. Anything else but a clean "ok" under the stage
-    // threshold falls through to the unchanged ladder, and that crossing is not tried again. The hard cap (raw meter) is never
-    // delayed by an attempt, and a handoff already under way is not compacted.
+    // An injected tracker can enable one compaction attempt per soft stage per crossing.
+    // Busy defers to the next idle upsert. A failed attempt falls through to the handoff ladder.
+    // The hard cap runs immediately, and a handoff already under way skips compaction.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
@@ -1515,7 +1514,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) || writePrompted250.has(lead.id) ||
       inFlightBySlot.has(slotKey) || completedBySlot.has(slotKey) ||
       labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1";
-    // After an ok compaction / on re-arm the 150k soft flag is stale: clear it (and its nudge stamp, so the next crossing can
+    // After an ok compaction / on re-arm the 100k soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
     const softFlagClear = () => {
       flagged150.delete(lead.id);
@@ -1647,7 +1646,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
     }
 
-    // Stage 1: >= 150k Soft Flag + Nudge (fires at most once per lead).
+    // Stage 1: >= flagTokens (100k by default), once per lead. The result retains the legacy stage ID.
     if (used >= flagTokens) {
       // "handoff-nudged" (not "handoff-flagged") proves the nudge went out: the browser used to pre-set handoff-flagged as a display flag,
       // which silently suppressed the nudge for three leads in a row.

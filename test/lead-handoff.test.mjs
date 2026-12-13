@@ -40,8 +40,6 @@ function makeTempEnv() {
     join(dir, "teams.json"),
     JSON.stringify(
       {
-        leadHandoffTokens: 150000,
-        leadFlagTokens: 150000,
         leadAutoHandoffTokens: 250000,
         leadHardCapTokens: 300000,
         workerBudgetTokens: 200000,
@@ -52,7 +50,6 @@ function makeTempEnv() {
             id: "vibesquad",
             name: "VibeSquad",
             color: "#b07cf5",
-            leadFlagTokens: 150000,
             leadAutoHandoffTokens: 250000,
             leadHardCapTokens: 300000,
             lanes: [{ id: "vibesquad", name: "VibeSquad" }],
@@ -62,7 +59,6 @@ function makeTempEnv() {
             id: "site",
             name: "example.dev",
             color: "#5cc9a7",
-            leadFlagTokens: 150000,
             leadAutoHandoffTokens: 250000,
             leadHardCapTokens: 300000,
             lanes: [{ id: "site-polish", name: "Site Polish" }],
@@ -193,7 +189,7 @@ test("huge prompt line: scan finds the prompt — queued 5s not stale, past thre
   }
 });
 
-test("Done-when #1: simulated lead stepping 150k -> 250k -> 300k triggers flag, auto-handoff, and forced handoff each at most once", async () => {
+test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, auto-handoff, and forced handoff each at most once", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -273,27 +269,27 @@ test("Done-when #1: simulated lead stepping 150k -> 250k -> 300k triggers flag, 
       },
     });
 
-    // Below 150k -> nothing fires
-    const r120 = await coordinator.evaluateLead(lead, { usedTokens: 120_000 });
-    assert.equal(r120.triggered, false);
-    assert.equal(r120.stage, "none");
+    // Below 100k -> nothing fires
+    const belowFlag = await coordinator.evaluateLead(lead, { usedTokens: 99_999 });
+    assert.equal(belowFlag.triggered, false);
+    assert.equal(belowFlag.stage, "none");
 
-    // Step 1: 150k -> Soft flag + nudge fires ONCE
-    const r150a = await coordinator.evaluateLead(lead, { usedTokens: 150_000 });
-    assert.equal(r150a.triggered, true);
-    assert.equal(r150a.stage, "flag-150");
+    // Step 1: 100k -> Soft flag + nudge fires ONCE
+    const firstFlag = await coordinator.evaluateLead(lead, { usedTokens: 100_000 });
+    assert.equal(firstFlag.triggered, true);
+    assert.equal(firstFlag.stage, "flag-150");
     assert.equal(lead.labels["handoff-flagged"], "1");
     assert.equal(lead.labels["needs-you"], SOFT_FLAG_REASON);
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, lead.id);
     assert.equal(messages[0].text, SOFT_FLAG_NUDGE);
     // idea-214: a plain send. It asks the lead to start its handoff and fires once (handoff-nudged), so a drop would lose it.
-    assert.equal(messages[0].steerOnly, undefined, "the 150k nudge may wake an idle lead");
+    assert.equal(messages[0].steerOnly, undefined, "the 100k nudge may wake an idle lead");
 
-    // Repeated evaluation at 150k / 180k -> does NOT fire again
-    const r150b = await coordinator.evaluateLead(lead, { usedTokens: 150_000 });
+    // Repeated evaluation at 100k / 180k -> does NOT fire again
+    const repeatedFlag = await coordinator.evaluateLead(lead, { usedTokens: 100_000 });
     const r180 = await coordinator.evaluateLead(lead, { usedTokens: 180_000 });
-    assert.equal(r150b.triggered, false);
+    assert.equal(repeatedFlag.triggered, false);
     assert.equal(r180.triggered, false);
     assert.equal(messages.length, 1);
 
@@ -433,7 +429,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
   try {
     writeBrainstormSummary(
       "site-polish",
-      "# Brainstorm Summary · SITE POLISH\n\n## Decided\n- Use 150k/250k/300k lead ladder\n\n## Open\n- None\n\n## In Flight\n- Worker w-open-1\n",
+      "# Brainstorm Summary · SITE POLISH\n\n## Decided\n- Use 100k/250k/300k lead ladder\n\n## Open\n- None\n\n## In Flight\n- Worker w-open-1\n",
       env.dir,
     );
 
@@ -577,7 +573,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
     // 2. First prompt contains the synthesized handoff doc (with vs log + lane summary + open workers) and latest plan
     assert.match(succ.prompt, /verified hero contrast on mobile/);
     assert.match(succ.prompt, /Hold footer animation until lighthouse passes/);
-    assert.match(succ.prompt, /Use 150k\/250k\/300k lead ladder/);
+    assert.match(succ.prompt, /Use 100k\/250k\/300k lead ladder/);
     assert.match(succ.prompt, /w-open-1/);
     assert.match(succ.prompt, /docs\/PLAN_LEAD_HANDOFF\.md/);
     assert.match(succ.prompt, /Reply confirming takeover so the previous lead can be retired\./);
