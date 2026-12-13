@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { poolIds } from "../server/headroom-spill.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { SPAWN_REASON, SPAWN_REASONS, routeWhy, shownSpawnReason, spawnShownLine } from "../server/spawn-reason.mjs";
@@ -308,7 +309,7 @@ test("digest reviewer stamp names the model: `reviewer=<profile> · <actual mode
 test(
   "all-capped: Implement at normal refuses before dispatch",
   withEnv(async () => {
-    const caps = Object.fromEntries(["claude", "agy-claude", "antigravity-cli", "opencode", "codex"].map((k) => [k, { capped: true }]));
+    const caps = Object.fromEntries(poolIds([], "automatic").map((pool) => [pool, { capped: true }]));
     const { go, creates, stop } = rig({ hookCaps: caps });
     try {
       await assert.rejects(() => go({ profile: "Implement", stakes: "normal" }), { code: "NO_ELIGIBLE_POOL", reason: "all-capped" });

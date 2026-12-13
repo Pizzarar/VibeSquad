@@ -2,7 +2,6 @@
 // cheap), agy GPT -> codex (agy-gpt-codex-family), custom-provider family rows (custom-provider-family-rows).
 // Done-check: rows appear in `vs profiles --roles`; family resolution; a fake run on each row resolves the right family.
 // No live provider calls: the opencode runs below go through a fake ACP child.
-import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -24,6 +23,7 @@ import {
   CAP_KIN_TABLE,
   LOCAL_MODEL_ROUTES,
   MODEL_FAMILIES,
+  OPENCODE_GO_POOL,
   PROVIDERS,
   REVIEW_FAMILY_IDS,
   ROLE_PROVIDER_CHAINS,
