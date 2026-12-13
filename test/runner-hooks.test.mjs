@@ -290,6 +290,7 @@ test('a signal-only exit marks the active turn errored', () => {
   const turn = { status: 'running', errored: false };
   const ended = reduceTurn(turn, { type: 'exit', seq: 1, code: null, signal: 'SIGKILL' });
   assert.equal(ended.outcome.kind, 'failed');
+  assert.equal(ended.outcome.error.message, 'agent exited (signal SIGKILL)');
   assert.equal(turn.errored, true);
 });
 

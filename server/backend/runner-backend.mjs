@@ -617,7 +617,9 @@ export function reduceTurn(t, e) {
     t.status = "closed";
     t.awaiting = false;
     if (inTurn && (e.error || e.signal || (e.code ?? 0) !== 0)) t.errored = true; // died mid-turn
-    return inTurn ? { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error: { message: String(e.error ?? `agent exited (code ${e.code ?? "?"})`) } } } : null;
+    if (!inTurn) return null;
+    const exitReason = e.signal && e.code == null ? `signal ${e.signal}` : `code ${e.code ?? "?"}`;
+    return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error: { message: String(e.error ?? `agent exited (${exitReason})`) } } };
   }
   return null;
 }

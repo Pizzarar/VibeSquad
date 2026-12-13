@@ -500,13 +500,19 @@ if (isMain) {
     console.warn("Could not restrict ~/.vibesquad to the current user:", err?.message ?? err);
   }
   getLocalToken();
-  // Attach lifecycle hooks before serving requests or starting the push watcher on the shared runner stream.
-  if (process.env.VS_RUNNER_HOOKS !== "0") {
-    await startRunnerLifecycle();
-  }
   installUncaughtGuard();
   startLoopLagMonitor("server");
-  server.listen(port, "127.0.0.1", () => {
+  server.listen(port, "127.0.0.1", async () => {
+    // Only the bound server owns the lifecycle. Attach it before opening the shared runner stream for push notifications.
+    if (process.env.VS_RUNNER_HOOKS !== "0") {
+      try {
+        await startRunnerLifecycle();
+      } catch (err) {
+        console.error("Runner lifecycle failed to start:", err);
+        server.close();
+        process.exit(1);
+      }
+    }
     console.log(`VibeSquad serving ${distDir} on ${url}`);
     logServerStart({ rootDir });
     // idea-116: clear server-restart debt for whatever commit this process loaded, so a manual/desktop-respawn restart
