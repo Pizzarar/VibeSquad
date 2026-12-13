@@ -67,9 +67,9 @@ const ALLOW_MAX = {
   "server/interruptible-work.mjs": 3,
   "server/legacy-profile-roles.mjs": 3,
   "server/profile-aliases.mjs": 1,
-  "server/profiles-v2.mjs": 3,
-  "server/profiles.mjs": 9,
-  "server/provider-failover.mjs": 20,
+  "server/profiles.mjs": 3,
+  "server/provider-failover.mjs": 17,
+  "server/provider-registry.mjs": 9,
   "server/route-override.mjs": 1,
   "server/watch-sets.mjs": 2,
 };
