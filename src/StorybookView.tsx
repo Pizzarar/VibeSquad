@@ -13,6 +13,7 @@ import {
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbTab,
   type EntityIndex, type LoadState, type SbCategory, type SbEntity, type SbFinding, type SbSnapshot, type ListItem,
 } from "./storybookLogic";
+import { closeDarkroom, getDarkroomTarget, takeDarkroomReplace } from "./darkroomNavigation";
 import { ProjectTabs } from "./ProjectTabs";
 import { StorybookHome } from "./StorybookHome";
 import type { TextChanges, TextPreset } from "./StorybookText";
@@ -55,9 +56,16 @@ export function takeStorybookReplace(): boolean {
   return r;
 }
 export function openStorybook(projectId: string, name?: string): void {
+  const switching = Boolean(getDarkroomTarget());
+  const owned = !switching || Boolean(history.state?.dr);
+  if (switching) {
+    closeDarkroom("replace");
+    takeDarkroomReplace();
+  }
   target = { projectId, name: name || projectId };
-  history.pushState({ sb: projectId }, "", withSb(projectId));
-  pushed = true;
+  if (switching) history.replaceState(owned ? { sb: projectId } : null, "", withSb(projectId));
+  else history.pushState({ sb: projectId }, "", withSb(projectId));
+  pushed = owned;
   popped = false;
   stripOnPop = false;
   emit();

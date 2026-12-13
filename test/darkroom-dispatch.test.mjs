@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ART_DUET, ART_PAINTERS } from "../server/art-duet.mjs";
+import { assembleDarkroomSendPayload, resolveDarkroomTargets } from "../src/darkroomDispatch.ts";
+
+const context = { projectId: "studio", selectedAgentId: "buddy" };
+const agent = (id, profile, role = "worker") => ({
+  id, title: id, status: "idle", labels: { team: "studio", role, profile },
+});
+const lead = agent("lead", "", "lead");
+const buddy = agent("buddy", "", "brainstorm");
+const director = agent("director", "Art Director");
+const painter = agent("painter", "Art Painter");
+
+test("painters precede directors, then selected Squad chat and coordinators", () => {
+  const agents = [lead, director, buddy, painter];
+  const targets = resolveDarkroomTargets(agents, context);
+  assert.deepEqual(targets, { defaultTarget: painter, artAgents: [painter, director], otherAgents: [lead, buddy], hasArtAgent: true });
+  assert.equal(resolveDarkroomTargets(agents.slice(0, 3), context).defaultTarget, director);
+  assert.equal(resolveDarkroomTargets([lead, buddy], context).defaultTarget, buddy);
+  assert.equal(resolveDarkroomTargets([agent("helper"), lead], context).defaultTarget, lead);
+  const roleOnly = agent("role-only", "", "art-painter");
+  assert.equal(resolveDarkroomTargets([director, roleOnly], context).defaultTarget, roleOnly);
+  for (const profile of ART_PAINTERS) {
+    const first = agent("p", profile);
+    const second = agent("d", ART_DUET[profile]);
+    assert.deepEqual(resolveDarkroomTargets([second, first], context).artAgents, [first, second]);
+  }
+});
+
+test("dead, retired and foreign agents cannot be selected, even from an active tab", () => {
+  const excluded = [
+    ...["closed", "exited", "archived", "error"].map(status => ({ ...painter, status })),
+    { ...director, archivedAt: "2026-01-01" }, { ...lead, title: "(old) Lead" },
+    agent("retired", "Art Painter", "former-lead"), agent("past", "", "former-brainstorm"),
+    { ...buddy, labels: { ...buddy.labels, team: "elsewhere" } }, { ...painter, teamId: "elsewhere" },
+  ];
+  assert.deepEqual(resolveDarkroomTargets(excluded, context), {
+    defaultTarget: undefined, artAgents: [], otherAgents: [], hasArtAgent: false,
+  });
+});
+
+const png = data => ({ data, mimeType: "image/png", width: 10, height: 20 });
+const payload = {
+  markdown: '## Darkroom annotations\n\n- **#1 Box**\n  > Fix "glow" 🌟',
+  overview: png("AAAA"), crops: [png("BBBB"), png("C".repeat(200)), png("DDDD")],
+};
+const bytes = value => Buffer.byteLength(JSON.stringify(value));
+
+test("send carries optional note, markdown and only base64 + MIME in overview-first order", () => {
+  const result = assembleDarkroomSendPayload(payload, { overallNote: "  Final pass  " });
+  assert.equal(result.text, "Final pass\n\n" + payload.markdown);
+  assert.deepEqual(result.images, [payload.overview, ...payload.crops].map(({ data, mimeType }) => ({ data, mimeType })));
+});
+
+test("count and UTF-8 JSON limits preserve notes, account for the omission notice and reject oversized overviews", () => {
+  const limited = assembleDarkroomSendPayload(payload, { maxImages: 2 });
+  assert.equal(limited.images.length, 2);
+  assert.ok(limited.text.startsWith(payload.markdown));
+  assert.match(limited.text, /2 crop.*omitted/);
+  assert.deepEqual(assembleDarkroomSendPayload(payload, { maxBytes: bytes(limited) }), limited);
+  const overviewOnly = assembleDarkroomSendPayload(payload, { maxBytes: bytes(limited) - 1 });
+  assert.equal(overviewOnly.images.length, 1);
+  assert.match(overviewOnly.text, /3 crop.*omitted/);
+  assert.throws(() => assembleDarkroomSendPayload(payload, { maxBytes: 1 }), /exceed/);
+  const all = assembleDarkroomSendPayload(payload);
+  assert.deepEqual(assembleDarkroomSendPayload(payload, { maxBytes: bytes(all) }), all);
+});

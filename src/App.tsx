@@ -56,6 +56,9 @@ import { MobileBar, useMobileTeamView } from "./MobileBar";
 import { BoringApp, boringAgentLanding } from "./BoringAde";
 import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, useBoringDecisionView } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
+import { DarkroomHost } from "./DarkroomView";
+import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomReplace, useDarkroomTarget } from "./darkroomNavigation";
+import { readDarkroomProject } from "./darkroomLogic";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { isPhoneShell } from "./phoneCockpitLogic";
@@ -138,6 +141,11 @@ import {
   useUiScaleHud,
 } from "./uiScale";
 import { etDateTime } from "./etTime";
+
+function takeWorkspaceReplace() {
+  const darkroom = takeDarkroomReplace();
+  return takeStorybookReplace() || darkroom;
+}
 
 const COLLAPSED_TEAMS_KEY = "vibesquad.collapsedTeams";
 const DISMISSED_LAN_IPS_KEY = "vibesquad.dismissedLanIps";
@@ -1389,6 +1397,7 @@ function openTopNeedsYou() {
   // Row 0 of the SAME list that renders boring-needs-you-count (R6-2), in Normal and in the Psycho sidebar spine; empty = no-op.
   const id = topNeedsYouId(filterAwakeViews(derived().views, getFolders()), nowTickValue()); // R11-1: asleep projects are not in the visible Needs-you list
   if (!id) return;
+  closeDarkroom("replace");
   closeStorybook("replace"); // a Storybook takeover must not swallow the jump
   // Normal mode opens it like a Needs-you click (keeps ?agent= in step); otherwise the plain open.
   const handled = !window.dispatchEvent(new CustomEvent("vs:boring-open-agent", { detail: { agentId: id }, cancelable: true }));
@@ -1543,6 +1552,7 @@ export function App() {
   const [screen, setScreen] = useState<"teams">("teams");
   const sbTarget = useStorybookTarget();
   const storybookOpen = sbTarget != null;
+  const darkroomTarget = useDarkroomTarget();
   const [query, setQuery] = useState("");
   const [showOld, setShowOld] = useState(true);
   const [showArchived, setShowArchived] = useState(false);
@@ -1751,6 +1761,7 @@ export function App() {
     setTeamId(id);
     setScreen("teams");
     perfStart("switch-team", id);
+    closeDarkroom("replace");
     closeStorybook("replace"); // a palette/sidebar pick must leave a Storybook takeover (sync, order-independent; no-op otherwise)
   }, []);
 
@@ -1817,6 +1828,7 @@ export function App() {
   );
 
   const onAgent = useCallback((tid: string, aid: string) => {
+    closeDarkroom("replace");
     closeStorybook("replace");
     setTeamId(tid);
     selectAgent(aid);
@@ -1926,7 +1938,8 @@ export function App() {
     const k = `${activeTeamId}|${sbNavAgent}`;
     if (sbNav.current === k) return;
     sbNav.current = k;
-    if (popActive.current && new URLSearchParams(location.search).get("sb")) return;
+    if (popActive.current && (new URLSearchParams(location.search).get("sb") || readDarkroomProject(location.search))) return;
+    closeDarkroom("replace");
     closeStorybook("replace");
   }, [activeTeamId, sbNavAgent]);
   const boringDecisionView = useBoringDecisionView();
@@ -1935,7 +1948,7 @@ export function App() {
     // on). Nothing App derives can name a new screen then: BoringApp unmounting clears its published agent / screen keys, which is not a
     // navigation. Any real navigation closes Storybook first (sbNav above, or the palette/sidebar handler), so the live target is null here.
     // Esc / Close (history.back()) likewise: until its pop lands the URL is still the Storybook entry (storybookBackInFlight).
-    if (getStorybookTarget() || storybookBackInFlight()) return;
+    if (getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight()) return;
     if (parseUrlState(location.search).view === "conference") return;
     // U2 (idea-983): a pop BoringApp has not landed yet. Its render still shows the screen before the pop, so writing now would put that
     // screen's URL into the popped entry; and if a second Back lands before the heal, the heal goes into the wrong entry. Write once it
@@ -1954,12 +1967,12 @@ export function App() {
     const screenKeys = urlSyncScreen({ boring: vibe === "boring", live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
     const decisionView = vibe === "boring" ? (getBoringScreenKeys() === undefined ? parseUrlState(location.search).view : getBoringDecisionView() ? "decisions" : null) : null;
     const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, ...(decisionView ? { view: decisionView } : {}), squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
-    const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeStorybookReplace });
+    const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
-    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight()) return;
+    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight()) return;
     if (parseUrlState(location.search).view === "conference") return;
     const landed = getBoringLandedGen();
     if (landed !== undefined && landed < popGen.current) return;
@@ -1968,7 +1981,7 @@ export function App() {
     if (hold2.hold) return;
     const screenKeys = urlSyncScreen({ boring: true, live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
     const next = serializeUrlState({ team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys, ...(boringDecisionView ? { view: "decisions" } : {}) }, location.search);
-    const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeStorybookReplace });
+    const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [vibe, boringDecisionView]);
   useEffect(() => { views.forEach((v) => probeStorybook(v.team.id)); }, [views.map((v) => v.team.id).join("\n")]); // menu hides "Open Storybook" correctly on first open (R19 m6)
@@ -2133,6 +2146,14 @@ export function App() {
   );
 
   // Storybook (SB5): read-only per-project view, opened from the project ⋯ menu; replaces the cockpit until Back.
+  if (darkroomTarget && deviceRole !== "bug-tester") {
+    const project = views.find(v => v.team.id === darkroomTarget.projectId);
+    return (<><DarkroomHost project={project} needsYou={needsYouTotal(filterAwakeViews(views, getFolders()), nowTickValue())} onNeedsYou={openTopNeedsYou} onJump={(id) => {
+      closeDarkroom("replace");
+      if (project && vibe !== "boring") routeNeedsYou(project, id);
+      else onAgent(darkroomTarget.projectId, id);
+    }} />{overlays}</>);
+  }
   if (storybookOpen && deviceRole !== "bug-tester") return (<><StorybookHost needsYou={needsYouTotal(filterAwakeViews(views, getFolders()), nowTickValue())} onNeedsYou={openTopNeedsYou} projectName={(id) => views.find((v) => v.team.id === id)?.team.name} />{overlays}</>);
 
   // E6b: a scoped bug-tester device gets the Alpha Tester Desk on desktop AND phone: no IDE chrome, owner menus or pairing modals.

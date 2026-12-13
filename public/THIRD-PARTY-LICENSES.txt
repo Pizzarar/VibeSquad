@@ -50,6 +50,11 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 - Implemented runtime debug bridge — Thanks to **godot-mcp-runtime** by `Erodenn`
 - Implemented Normal-mode self-hosted typography — Thanks to **Plus Jakarta Sans** by `Tokotype` (SIL OFL 1.1) and **IBM Plex Mono** by `IBM` (SIL OFL 1.1); woff2 + licences in `public/fonts/`
 
+## Darkroom
+
+- Implemented the Darkroom media bin — Thanks to **Sony Vegas** by `Sony Creative Software`
+- Implemented Darkroom workspace chrome — Thanks to **Hypnospace Outlaw** by `No More Robots`
+
 ## Third-party runtime dependencies (v0.2.9)
 
 - **@noble/curves 2.4.0** by `Paul Miller` (MIT) — runtime dependency: X25519 key agreement for the E2E relay tunnel (pure-JS fallback where WebCrypto lacks it)

@@ -14,6 +14,7 @@ export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
+const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
 
@@ -201,11 +202,11 @@ export async function runSearch(cwd, opts, { signal, timeoutMs = SEARCH_TIMEOUT_
 // ---- quick open file list -----------------------------------------------------------------
 
 /** `git ls-files -co --exclude-standard -z` output → relative paths with forward slashes. */
-export function parseLsFiles(out, max = FILES_MAX) {
+export function parseLsFiles(out, max = FILES_MAX, accepts = () => true) {
   const files = [];
   const seen = new Set();
   for (const p of out.split("\0")) {
-    if (!p || seen.has(p)) continue;
+    if (!p || seen.has(p) || !accepts(p)) continue;
     seen.add(p);
     files.push(slash(p));
     if (files.length >= max) return { files, truncated: true };
@@ -214,7 +215,7 @@ export function parseLsFiles(out, max = FILES_MAX) {
 }
 
 /** Bounded walk for non-git folders: skips SKIP_DIRS and dot-dirs. */
-export function walkFiles(root, max = FILES_MAX) {
+export function walkFiles(root, max = FILES_MAX, accepts = () => true) {
   const files = [];
   const stack = [""];
   while (stack.length) {
@@ -229,7 +230,7 @@ export function walkFiles(root, max = FILES_MAX) {
       const p = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) stack.push(p);
-      } else if (e.isFile()) {
+      } else if (e.isFile() && accepts(p)) {
         files.push(p);
         if (files.length >= max) return { files, truncated: true };
       }
@@ -257,23 +258,25 @@ const fileInflight = new Map(); // real cwd -> in-flight listFilesAsync (single-
 
 /** listFiles() for the request handlers (idea-518): same cache and result, but `git ls-files` runs async (it was a
  * spawnSync on the server loop, up to SEARCH_TIMEOUT_MS per cold call). Concurrent cold calls for one dir share a spawn. */
-export function listFilesAsync(rawCwd, { refresh = false, now = Date.now() } = {}) {
+export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false } = {}) {
   const cwd = realOr(rawCwd);
-  const hit = fileCache.get(cwd);
+  const key = media ? `media:${cwd}` : cwd;
+  const accepts = media ? isMediaPath : undefined;
+  const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
-  const inflight = fileInflight.get(cwd);
+  const inflight = fileInflight.get(key);
   if (inflight) return inflight;
   const p = new Promise((ok) => {
     try {
       execFile("git", LS_FILES_ARGS, { cwd, windowsHide: true, timeout: SEARCH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" }, (err, stdout) => ok(err ? null : stdout));
     } catch { ok(null); }
   }).then((out) => {
-    const value = out ? { ...parseLsFiles(out.toString("utf8")), source: "git" } : { ...walkFiles(cwd), source: "walk" };
-    fileCache.set(cwd, { at: now, value });
+    const value = out ? { ...parseLsFiles(out.toString("utf8"), FILES_MAX, accepts), source: "git" } : { ...walkFiles(cwd, FILES_MAX, accepts), source: "walk" };
+    fileCache.set(key, { at: now, value });
     if (fileCache.size > 32) fileCache.delete(fileCache.keys().next().value);
     return value;
-  }).finally(() => fileInflight.delete(cwd));
-  fileInflight.set(cwd, p);
+  }).finally(() => fileInflight.delete(key));
+  fileInflight.set(key, p);
   return p;
 }
 
@@ -300,13 +303,17 @@ function confined(cwd, roots, next) {
 }
 
 /** GET ?cwd=&refresh=1 → { ok, files, truncated, source }. `roots` = allowed cwd roots (real paths). */
-export function handleFileList(req, res, roots, sendJson) {
+export function handleFileList(req, res, roots, sendJson, projectCwd) {
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
   const params = new URL(req.url, "http://x").searchParams;
-  return confined(params.get("cwd") ?? "", roots, (c) => {
+  const media = params.get("media") === "1";
+  const project = media ? params.get("project") : null;
+  const cwd = project ? projectCwd?.(project) : params.get("cwd");
+  if (project && !cwd) return sendJson(res, 404, { ok: false, error: "No project folder is configured." });
+  return confined(cwd ?? "", roots, (c) => {
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
-    return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1" }).then(
-      (v) => sendJson(res, 200, { ok: true, ...v }),
+    return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1", media }).then(
+      (v) => sendJson(res, 200, { ok: true, ...v, ...(media ? { cwd: c.cwd } : {}) }),
       (e) => sendJson(res, 500, { ok: false, error: String(e?.message ?? e) }),
     );
   });
@@ -339,7 +346,7 @@ export const FS_READ_MAX = 25 * 1024 * 1024;
 const FS_MIME = {
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
   ico: "image/x-icon", bmp: "image/bmp", pdf: "application/pdf", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg",
-  mp4: "video/mp4", webm: "video/webm", json: "application/json", html: "text/html", md: "text/markdown",
+  m4a: "audio/mp4", mov: "video/quicktime", mp4: "video/mp4", webm: "video/webm", json: "application/json", html: "text/html", md: "text/markdown",
 };
 export const fsMime = (p) => FS_MIME[(p.split(".").pop() ?? "").toLowerCase()] ?? "application/octet-stream";
 

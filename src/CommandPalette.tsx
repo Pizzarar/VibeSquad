@@ -1,3 +1,4 @@
+import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
@@ -911,6 +912,7 @@ export function CommandPaletteHost(props: {
       act("focus", "Toggle Focus Mode"),
       act("reopen", "Reopen Closed Tab"),
       ...stops,
+      ...props.views.map<PaletteItem>((v) => ({ id: `action:darkroom:${v.team.id}`, kind: "action", label: `Open Darkroom: ${v.team.name}`, hint: "darkroom" })),
       ...storybooks,
       ...crunches,
       ...(hasQuery ? laneCrunches : []),
@@ -974,6 +976,9 @@ export function CommandPaletteHost(props: {
     } else if (id.startsWith("crunch:")) {
       const tid = id.slice("crunch:".length);
       void setCrunchMode(tid, !(getTeams().find((t) => t.id === tid)?.vibeMode === true));
+    } else if (id.startsWith("darkroom:")) {
+      const v = props.views.find((x) => x.team.id === id.slice("darkroom:".length));
+      if (v) openDarkroom(v.team.id, v.team.name);
     } else if (id.startsWith("storybook:")) {
       const v = props.views.find((x) => x.team.id === id.slice("storybook:".length));
       if (v) openStorybook(v.team.id, v.team.name);
