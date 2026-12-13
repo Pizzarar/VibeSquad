@@ -1,4 +1,4 @@
-import type { Point, Size, StageTransform } from "./darkroomLogic";
+import type { GeneratedAssetItem, Point, Size, StageTransform } from "./darkroomLogic";
 
 export type Bbox = Point & Size;
 export type Annotation = { id: string; number: number; note: string } & (
@@ -74,7 +74,7 @@ function markdownText(value: string): string {
     .replace(/[\\`*_[\]~]/g, "\\$&");
 }
 
-export function formatAnnotationMarkdown(assetPath: string, image: Size, annotations: readonly Annotation[]): string {
+export function formatAnnotationMarkdown(assetPath: string, image: Size, annotations: readonly Annotation[], manifest?: GeneratedAssetItem): string {
   const coordinate = (value: number) => Number(value.toFixed(2));
   const entries = annotations.map((annotation) => {
     const { x, y } = annotation.kind === "box" ? annotation.bbox : annotation.point;
@@ -85,7 +85,15 @@ export function formatAnnotationMarkdown(assetPath: string, image: Size, annotat
     const note = annotation.note.trim().split(/\r?\n/).map(markdownText).join("\n  > ");
     return `- **${annotationLabel(annotation)}** · ${geometry}\n  > ${note || "(No fix note)"}`;
   });
-  return ["## Darkroom annotations", `**Asset:** ${markdownText(assetPath)}\n**Natural dimensions:** ${image.width} × ${image.height} px`, ...entries].join("\n\n");
+  const header = [`**Asset:** ${markdownText(assetPath)}`, `**Natural dimensions:** ${image.width} × ${image.height} px`];
+  if (manifest) {
+    const { source, unit, lane, round, kind, verdict, promotedTo } = manifest;
+    const context = { Source: source, Unit: unit, Lane: lane, Round: round, Kind: kind, Verdict: verdict, PromotedTo: promotedTo };
+    for (const [label, value] of Object.entries(context)) {
+      if (value != null && value !== "") header.push(`**${label}:** ${markdownText(String(value).replace(/[\r\n]+/g, " "))}`);
+    }
+  }
+  return ["## Darkroom annotations", header.join("\n"), ...entries].join("\n\n");
 }
 
 function imageSize(img: HTMLImageElement): Size {
@@ -188,9 +196,9 @@ export function renderAnnotationThumbnail(img: HTMLImageElement, annotation: Ann
   return `data:image/png;base64,${data}`;
 }
 
-export function buildDarkroomExportPayload(img: HTMLImageElement, assetPath: string, annotations: readonly Annotation[]) {
+export function buildDarkroomExportPayload(img: HTMLImageElement, assetPath: string, annotations: readonly Annotation[], manifest?: GeneratedAssetItem) {
   return {
-    markdown: formatAnnotationMarkdown(assetPath, imageSize(img), annotations),
+    markdown: formatAnnotationMarkdown(assetPath, imageSize(img), annotations, manifest),
     overview: renderAnnotatedOverviewPng(img, annotations),
     crops: annotations.map((annotation) => ({
       id: annotation.id, number: annotation.number, kind: annotation.kind, label: annotationLabel(annotation),
