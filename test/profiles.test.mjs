@@ -904,3 +904,13 @@ test("findProfileOrFallback resolves a coordinator fallback in the target lane",
   assert.equal(profile?.name, "Lead - Claude");
   assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Claude"']);
 });
+
+test("Art Painter profile note bounds batch size (2-3 sprites) and gallery PNG context (downscale + prune)", async () => {
+  const { ART_PAINTER_NOTE_BODY } = await import("../server/profiles.mjs");
+  assert.match(ART_PAINTER_NOTE_BODY, /at most 2-3 sprites per batch/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /downscale/i);
+  assert.match(ART_PAINTER_NOTE_BODY, /overwrite\/prune previous round gallery PNGs/i);
+  const painter = DEFAULT_PACK_PROFILES.find((p) => p.name === "Art Painter - Opus");
+  assert.ok(painter, "Art Painter - Opus profile missing");
+  assert.ok(painter.notes.includes(ART_PAINTER_NOTE_BODY), "Art Painter - Opus note missing ART_PAINTER_NOTE_BODY");
+});
