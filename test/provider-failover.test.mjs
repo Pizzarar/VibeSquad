@@ -269,21 +269,21 @@ ${stripTypeScriptTypes(tsSnippet)}`;
 });
 
 test("7. canonical role/tier names resolve to their primary profiles", () => {
-  assert.equal(resolveProfileWithFailover("Lead", DEFAULT_PACK_PROFILES, []).profile.name, "Lead - Sonnet");
-  assert.equal(resolveProfileWithFailover("Brainstorm", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Sonnet");
+  assert.equal(resolveProfileWithFailover("Lead", DEFAULT_PACK_PROFILES, []).profile.name, "Lead - Gemini");
+  assert.equal(resolveProfileWithFailover("Brainstorm", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Gemini");
   assert.equal(resolveProfileWithFailover("Worker", DEFAULT_PACK_PROFILES, []).profile.name, "Implement - Sonnet");
-  assert.equal(resolveProfileWithFailover("Buddy", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Sonnet");
+  assert.equal(resolveProfileWithFailover("Buddy", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Gemini");
   assert.equal(resolveProfileWithFailover("RiffBot", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Claude");
   assert.equal(resolveProfileWithFailover("Reviewer", DEFAULT_PACK_PROFILES, []).profile.name, "Review - Gemini");
   assert.equal(resolveProfileWithFailover("Fast", DEFAULT_PACK_PROFILES, []).profile.name, "Pre-check - Flash");
   assert.equal(resolveProfileWithFailover("Coder", DEFAULT_PACK_PROFILES, []).profile.name, "Work Order - DSP");
 
   // Also via findProfile in server/profiles.mjs and when stored profiles list is trimmed
-  assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Sonnet");
+  assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Gemini");
   assert.equal(findProfile("Worker", DEFAULT_PACK_PROFILES)?.name, "Implement - Sonnet");
   assert.equal(findProfile("Reviewer", DEFAULT_PACK_PROFILES)?.name, "Review - Gemini");
   const trimmedList = DEFAULT_PACK_PROFILES.filter((p) => p.name === "Lead - Claude");
-  const failoverFromTrimmed = resolveProfileWithFailover("Lead", trimmedList, [
+  const failoverFromTrimmed = resolveProfileWithFailover("Lead - Claude", trimmedList, [
     { id: "claude", status: "ok", usedPct: 99 },
     { id: "antigravity-cli", status: "ok", usedPct: 10 },
   ]);

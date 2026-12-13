@@ -26,9 +26,9 @@ export function familyOfRoute(route) {
 }
 
 /** Route families that must all be capped (or disabled) before `family` may review its own work: the chain minus its routes. */
-export function crossCapFamilies(family) {
+export function crossCapFamilies(family, tier) {
   const own = routesOfFamily(family);
-  return REVIEW_CHAIN.filter((f) => !own.includes(f));
+  return REVIEW_CHAIN.filter((f) => !own.includes(f) && (!tier || automaticRung(f, tier, "review", DEFAULT_TIER_LADDER[f]?.[tier]?.model)));
 }
 
 /** Only active Review fits count. A provider may have rungs for other roles only. */

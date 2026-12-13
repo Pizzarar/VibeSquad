@@ -901,6 +901,6 @@ test("Add Buddy keeps custom profiles on a shared provider and requires an expli
 test("findProfileOrFallback resolves a coordinator fallback in the target lane", () => {
   const warnings = [];
   const profile = findProfileOrFallback("Unknown", "Lead", DEFAULT_PACK_PROFILES, (warning) => warnings.push(warning), "bug-chaser");
-  assert.equal(profile?.name, "Lead - Claude");
-  assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Claude"']);
+  assert.equal(profile?.name, "Lead - Gemini");
+  assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Gemini"']);
 });

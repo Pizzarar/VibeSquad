@@ -50,7 +50,8 @@ const A2_CLAUDE_MECHANICAL_MODEL = "claude-haiku-5-5";
 
 /** Today's route for a profile name (b634cc9a, pinned + the deltas above): the failover walk, then the stakes ladder on the landed profile. */
 export function today(name, caps, stakes) {
-  const byCaps = TODAY_FIXTURE.index[name];
+  const alias = { Lead: "Lead - Gemini", Brainstorm: "Brainstorm - Gemini", Buddy: "Brainstorm - Gemini" };
+  const byCaps = TODAY_FIXTURE.index[alias[name] ?? name];
   if (!byCaps) throw new Error(`no pinned golden row for ${name}`);
   const capKey = [C, A, O].filter((f) => caps.includes(f)).join(",");
   const i = byCaps[capKey]?.[stakes === undefined ? "(none)" : stakes];

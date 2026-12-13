@@ -402,7 +402,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     for (const t of [first, "top", "mid", "cheap"]) {
       if (family === "claude" && t === "top" && stakesTier(stakes) !== "top") continue;
       const m = rungs?.[provider]?.[t]?.model;
-      if (m && automaticRung(provider, t, found.key, m) && !picks.includes(m)) picks.push(m);
+      if (m && automaticRung(provider, t, found.key, m, first) && !picks.includes(m)) picks.push(m);
     }
   }
   const knownLines = Array.isArray(pre.writerModels) ? pre.writerModels : [];

@@ -218,24 +218,25 @@ test(
 
 // Case 5: Leads and Buddies stay direct claude even with the pool at 0%.
 test(
-  "R10-5: Leads and Buddies stay direct claude even with claude-gpt pool at 0%",
+  "R10-5: Leads and Buddies skip the Claude worker pool even with claude-gpt pool at 0%",
   withEnv(async () => {
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW });
     const caps = cappedFamilies(u);
     for (const roleKey of ["lead", "brainstorm"]) {
+      assert.equal(roleSpawnProfile(roleKey, { caps: [...caps, A] }).route.provider, C);
       const rp = roleSpawnProfile(roleKey, { caps });
-      assert.equal(rp.profile.provider, C, roleKey);
-      assert.equal(rp.route.provider, C, roleKey);
+      assert.equal(rp.profile.provider, A, roleKey);
+      assert.equal(rp.route.provider, A, roleKey);
       assert.ok(!rp.route.walk.includes(AGY_CLAUDE_FAMILY), `${roleKey} walk must exclude agy-claude`);
     }
     const h = harness({ usageProviders: u });
     try {
       const lead = await h.spawn({ provider: C }, { labels: LABELS("lead", { role: "lead" }) });
-      assert.equal(lead.config.provider, C);
+      assert.equal(lead.config.provider, A);
       assert.doesNotMatch(lead.labels[ROUTE_LABEL], /family=agy-claude/);
 
       const buddy = await h.spawn({ provider: C }, { labels: LABELS("Brainstorm", { role: "brainstorm" }) });
-      assert.equal(buddy.config.provider, C);
+      assert.equal(buddy.config.provider, A);
       assert.doesNotMatch(buddy.labels[ROUTE_LABEL], /family=agy-claude/);
     } finally {
       h.stop?.();

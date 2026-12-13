@@ -73,12 +73,13 @@ test("golden failover: 24 rows (each name with its own provider capped, then two
   }
 });
 
-test("bare coordinator aliases follow the lane while RiffBot keeps the hub profile", () => {
+test("bare coordinator aliases prefer Gemini and fall back to lane-specific Claude while RiffBot keeps the hub profile", () => {
   for (const [alias, role] of [["Lead", "Lead"], ["Brainstorm", "Brainstorm"], ["Buddy", "Brainstorm"]]) {
     for (const [lane, suffix, model] of [["usage", "Sonnet", "claude-sonnet-5-5"], ["vibesquad", "Claude", "claude-opus-5-5"]]) {
       const r = resolveRoute({ role: alias, lane, stakes: "normal" });
-      assert.deepEqual(pick(r), row(C, model, "medium", "auto"), alias);
-      assert.deepEqual([r.reason, r.legacy, r.alias], ["legacy-name", `${role} - ${suffix}`, alias]);
+      assert.deepEqual(pick(r), NEON_AE, alias);
+      assert.deepEqual([r.reason, r.legacy, r.alias], ["legacy-name", `${role} - Gemini`, alias]);
+      assert.equal(resolveRoute({ role: alias, lane, caps: [A] }).model, model, suffix);
     }
   }
   assert.deepEqual(pick(resolveRoute({ role: "RiffBot" })), OPUS_MED);
@@ -166,7 +167,7 @@ test("done check: capped claude + Lead -> antigravity top rung", () => {
   for (const caps of [[C], new Set(["anthropic"]), { claude: true, opencode: false }]) {
     const r = resolveRoute({ role: "lead", stakes: "normal", caps });
     assert.deepEqual(pick(r), row(A, "gemini-4-neon", "high", "accept-edits"));
-    assert.deepEqual([r.tier, r.reason, r.capped], ["top", "failover", false]);
+    assert.deepEqual([r.tier, r.reason, r.capped], ["top", "default", false]);
   }
 });
 
@@ -175,7 +176,7 @@ test("role failover only walks providers with an active rung for that role and t
   assert.deepEqual(pick(normal), row("codex", "gpt-6.2-sol", "medium", "default"));
   assert.deepEqual(normal.walk, ["codex", AGY, C, A]);
   for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
-    const r = resolveRoute({ role, caps: [AGY, A, C] });
+    const r = resolveRoute({ role, caps: [AGY, A, C, "codex"] });
     assert.equal(r.capped, true, role);
     assert.ok(!r.walk.includes(O), role);
   }
@@ -209,8 +210,8 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
   for (const s of ["normal", undefined, "", "bogus"]) assert.equal(stakesTier(s), null);
   const tiers = Object.fromEntries(Object.keys(ROLE_TABLE).map((k) => [k, resolveRoute({ role: k }).tier]));
   assert.deepEqual(tiers, {
-    lead: "mid",
-    brainstorm: "mid",
+    lead: "top",
+    brainstorm: "top",
     planner: "mid",
     implement: "mid",
     "work-order": "mid",
@@ -249,11 +250,11 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
       assert.ok(r.modes[p === "opencode-go" ? O : p]?.modeId, `${k}/${p} mode`);
     }
   }
-  assert.deepEqual(ROLE_TABLE.review.providers, [A, C]);
+  assert.deepEqual(ROLE_TABLE.review.providers, [A, C, "codex"]);
   for (const n of ["Work Order", "work-order", "WORK_ORDER", " work order "]) assert.equal(lookupRole(n)?.key, "work-order", n);
   assert.equal(lookupRole("review - gemini")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("Art Painter")?.key, "art-painter");
-  assert.equal(lookupRole("Lead")?.legacy?.name, "Lead - Sonnet");
+  assert.equal(lookupRole("Lead")?.legacy?.name, "Lead - Gemini");
   assert.equal(lookupRole("Reviewer")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("lead")?.legacy, null);
 });
@@ -279,7 +280,7 @@ test("unknown role -> null; unknown role with an explicit provider still routes"
 });
 
 test("all providers capped -> first preference kept, reason all-capped, capped=true", () => {
-  const r = resolveRoute({ role: "review", caps: [A, AGY, C, O] });
+  const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex"] });
   assert.deepEqual([r.provider, r.model, r.reason, r.capped], [A, "gemini-4-neon", "all-capped", true]);
   const l = resolveRoute({ role: "Lead - Gemini", caps: [A, C, O] });
   assert.deepEqual([pick(l), l.reasons, l.capped], [NEON_AE, ["legacy-name", "all-capped"], true]);
@@ -419,4 +420,12 @@ test("stored coordinator orders cannot add worker-only or role-ineligible rungs"
     assert.deepEqual(r.walk, [C, A]);
     assert.equal(r.model, "claude-sonnet-5-5");
   }
+});
+
+test("legacy first-hop pins survive provider alias normalization", () => {
+  const role = "Work Order - DSP";
+  const hops = { ...LEGACY_HOP_PROFILES, [role]: { ...LEGACY_HOP_PROFILES[role], provider: "deepseek" } };
+  const route = resolveRoute({ role }, { hops });
+  assert.deepEqual(pick(route), DSP);
+  assert.equal(route.walk[0], O);
 });

@@ -79,7 +79,7 @@ test("real automatic tables are checked independently of bestRoles on inactive r
     assert.ok(validateModelRegistry({ priceFor, ladder, chains }).some(m => m.includes("no active ladder slot")), row.id);
     assert.notEqual(roleSpawnProfile("Pre-check", { ladder }).profile.model, row.id);
   }
-  assert.match(validateModelRegistry({ priceFor, chains: { review: ["codex"] } }).join(), /no active role slot/);
+  assert.match(validateModelRegistry({ priceFor, chains: { lead: ["codex"] } }).join(), /no active role slot/);
   for (const id of ["ollama/qwen3-coder:30b", "gpt-6.3-astra", "opencode-go/deepseek-v4-pro"]) {
     const { provider, pool } = modelRowOf(id);
     const r = roleSpawnProfile("Implement", { kind: "spike", override: { provider, model: id } });

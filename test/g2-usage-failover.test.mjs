@@ -258,11 +258,11 @@ test(
     assert.equal(allCapped.spawnCfg.provider, "claude");
     assert.equal(allCapped.failover, null);
 
-    // Role-name lead: a `vs cap` on claude wins over a fresh claude quota row that says 10% (caps are read first).
-    const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["claude"], usageProviders: freshClaude(10) });
-    assert.equal(role.spawnCfg.provider, "antigravity-cli");
+    // Role-name lead: a `vs cap` on Gemini wins over a fresh Gemini quota row that says 10% (caps are read first).
+    const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders: [{ id: "antigravity-cli", usedPct: 10 }] });
+    assert.equal(role.spawnCfg.provider, "claude");
     assert.equal(role.failover?.to, "lead");
-    assert.match(role.failover.reason, /^claude status is exhausted$/);
+    assert.match(role.failover.reason, /^antigravity-cli status is exhausted$/);
   }),
 );
 
@@ -409,7 +409,7 @@ test(
   }),
 );
 
-test("G2 r1 M1: at claude >=95% live quota a plain Implement spawn picks the Neon arm (capped:claude); labels match the model run", async () => {
+test("G2 r1 M1: at claude >=95% live quota an opt-in Implement experiment picks the Carbon arm (capped:claude); labels match the model run", async () => {
   const { callTool, createContext } = await import("../server/mcp/tools.mjs");
   const { verifiedIdentity } = await import("./helpers/agent-token.mjs");
   const { USER_PROFILES } = await import("./helpers/route-golden.mjs");
@@ -435,7 +435,7 @@ test("G2 r1 M1: at claude >=95% live quota a plain Implement spawn picks the Neo
         withBackend: async (_t, fn) => fn(backend), findLiveLeads: async () => [], writeLog: async () => {},
       });
       const caps = await readArmCaps({ env: { VIBESQUAD_HOME: h } });
-      const res = await callTool(ctx, "spawn_worker", { title: "t", prompt: "go", profile: "Implement", stakes: "normal" });
+      const res = await callTool(ctx, "spawn_worker", { title: "t", prompt: "go", profile: "Implement", stakes: "normal", labels: { ab: "on" } });
       return { res, c: creates[0], caps };
     } finally {
       rmSync(h, { recursive: true, force: true });

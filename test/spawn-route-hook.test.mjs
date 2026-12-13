@@ -543,7 +543,7 @@ test(
 );
 
 test(
-  "role row: lowercase lead with claude capped -> antigravity top rung, reason=failover, label lead, not refused after spawn",
+  "role row: lowercase lead with claude capped -> antigravity top rung, reason=default, label lead, not refused after spawn",
   withEnv(async () => {
     const h = harness({ cappedProviders: { claude: { capped: true } } });
     try {
@@ -553,7 +553,7 @@ test(
       assert.equal(out.config.thinkingOptionId, "high");
       assert.equal(out.labels.profile, "lead");
       assert.equal(out.labels.tier, "top");
-      assert.match(out.labels[ROUTE_LABEL], /reason=failover tier=top role=lead/);
+      assert.match(out.labels[ROUTE_LABEL], /reason=default tier=top role=lead/);
 
       const agent = { id: "lead-1", title: "LEAD", cwd: CWD, provider: out.config.provider, model: out.config.model, labels: { ...out.labels } };
       const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
@@ -640,7 +640,7 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(roleSpawnConfig("Lead", { profiles: USER_PROFILES }), null, "bare Lead stays the old alias");
   const lead = roleSpawnConfig("lead", { profiles: USER_PROFILES });
   assert.equal(lead.profileName, "lead");
-  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [C, "claude-sonnet-5-5", "medium"]);
+  assert.deepEqual([lead.spawnCfg.provider, lead.spawnCfg.model, lead.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
   assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
@@ -657,7 +657,7 @@ test(
     const noDisk = { cappedProvidersPath: join(vsHome, "none.json") };
     const fresh = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: [] });
     assert.equal(fresh.profileName, "lead");
-    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [C, "claude-sonnet-5-5", "medium"]);
+    assert.deepEqual([fresh.spawnCfg.provider, fresh.spawnCfg.model, fresh.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
 
     const capped = resolveLeadProfile({ provider: "claude", labels: { profile: "lead" } }, profilesPath, { ...noDisk, cappedProviders: ["claude"] });
     assert.equal(capped.profileName, "lead");
@@ -1102,7 +1102,7 @@ test(
 );
 
 test("Claude coordinator spawns use the lane tier and honor named Opus profiles", withEnv(async () => {
-  const h = harness();
+  const h = harness({ cappedProviders: { [A]: { capped: true } } });
   try {
     for (const role of ["lead", "brainstorm"]) {
       for (const [lane, model, tier] of [
@@ -1112,7 +1112,7 @@ test("Claude coordinator spawns use the lane tier and honor named Opus profiles"
         const out = await h.spawn({ provider: C }, { labels: LABELS(role, { role, lane }) });
         assert.equal(out.config.model, model, `${role}/${lane}`);
         assert.equal(out.labels.tier, tier);
-        assert.equal(roleSpawnConfig(role, { profiles: USER_PROFILES, lane }).spawnCfg.model, model);
+        assert.equal(roleSpawnConfig(role, { profiles: USER_PROFILES, lane, override: { provider: C } }).spawnCfg.model, model);
       }
       const opusProfile = role === "lead" ? "Lead - Claude" : "Brainstorm - Claude";
       const pinned = await h.spawn({ provider: C }, { labels: LABELS(opusProfile, { role, lane: "usage" }) });

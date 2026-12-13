@@ -285,33 +285,33 @@ test("7. lead-handoff prefers a family under its soft line and preserves G2 disk
     const noDisk = { cappedProvidersPath: join(dir, "none.json") };
     const oldRoleLead = { provider: "claude", model: "claude-opus-5-5", labels: { profile: "lead" } };
 
-    // Role-name lead: claude at 78% (soft), gemini at 20% -> hands off to Gemini with soft reason.
+    // Role-name lead: antigravity-cli at 78% (soft), Claude at 20% -> hands off to Claude with soft reason.
     const roleSoft = resolveLeadProfile(oldRoleLead, profilesPath, {
       ...noDisk,
       cappedProviders: [],
-      usageProviders: [row("claude", 78), row("antigravity-cli", 20)],
+      usageProviders: [row("antigravity-cli", 78), row("claude", 20)],
     });
-    assert.equal(roleSoft.spawnCfg.provider, "antigravity-cli");
-    assert.equal(roleSoft.failover?.reason, "claude pool 78% >= soft 70: interruptible only -> antigravity-cli");
+    assert.equal(roleSoft.spawnCfg.provider, "claude");
+    assert.equal(roleSoft.failover?.reason, "antigravity-cli pool 78% >= soft 70: interruptible only -> claude");
 
-    // All families past soft (under hard): keeps Claude.
+    // All families past soft (under hard): keeps Gemini.
     const roleAllSoft = resolveLeadProfile(oldRoleLead, profilesPath, {
       ...noDisk,
       cappedProviders: [],
-      usageProviders: [row("claude", 78), row("antigravity-cli", 80), row("opencode", 80)],
+      usageProviders: [row("antigravity-cli", 78), row("claude", 80), row("opencode", 80)],
     });
-    assert.equal(roleAllSoft.spawnCfg.provider, "claude");
+    assert.equal(roleAllSoft.spawnCfg.provider, "antigravity-cli");
     assert.equal(roleAllSoft.failover, null);
 
-    // G2 disk-cap precedence: disk cap on claude wins over a 10% live quota row.
+    // G2 disk-cap precedence: disk cap on antigravity-cli wins over a 10% live quota row.
     const capPath = join(dir, "capped-providers.json");
-    writeFileSync(capPath, JSON.stringify({ capped: { claude: { reason: "manual cap", updatedAt: new Date().toISOString() } } }));
+    writeFileSync(capPath, JSON.stringify({ capped: { "antigravity-cli": { reason: "manual cap", updatedAt: new Date().toISOString() } } }));
     const diskCap = resolveLeadProfile(oldRoleLead, profilesPath, {
       cappedProvidersPath: capPath,
-      usageProviders: [row("claude", 10), row("antigravity-cli", 10)],
+      usageProviders: [row("antigravity-cli", 10), row("claude", 10)],
     });
-    assert.equal(diskCap.spawnCfg.provider, "antigravity-cli");
-    assert.match(diskCap.failover?.reason ?? "", /claude status is exhausted/);
+    assert.equal(diskCap.spawnCfg.provider, "claude");
+    assert.match(diskCap.failover?.reason ?? "", /antigravity-cli status is exhausted/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -739,11 +739,11 @@ test("C fu2 m1/m3/L1: shared soft formatter, short soft gloss, arm soft-skip lab
   assert.equal(drawerSoftReason(armCap), "");
 
   // landingPick with boolean/array softCapped (empty message) does not produce malformed ". Runs on ..." detail.
-  const emptySoftArr = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: ["claude"], roleKey: "lead" });
+  const emptySoftArr = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: ["antigravity-cli"], roleKey: "lead" });
   assert.equal(emptySoftArr.via, "soft");
-  assert.equal(emptySoftArr.detail, "Claude pool past its soft line. Runs on Gemini.");
-  const emptySoftBool = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: { claude: true }, roleKey: "lead" });
-  assert.equal(emptySoftBool.detail, "Claude pool past its soft line. Runs on Gemini.");
+  assert.equal(emptySoftArr.detail, "Gemini pool past its soft line. Runs on Claude.");
+  const emptySoftBool = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: { "antigravity-cli": true }, roleKey: "lead" });
+  assert.equal(emptySoftBool.detail, "Gemini pool past its soft line. Runs on Claude.");
 
   // Tooltip order: cause before result, "soft line" at most once per tooltip.
   const countSoftLine = (s) => (s.match(/soft line/gi) ?? []).length;

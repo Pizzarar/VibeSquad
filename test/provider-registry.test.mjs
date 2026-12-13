@@ -71,7 +71,7 @@ test("a GPT-written branch has writer family codex (census 2b)", () => {
 test("registry tables feed the catalog, chains and cap kin unchanged", () => {
   assert.deepEqual(REVIEW_FAMILIES, ["claude", "gemini", "deepseek", "codex", "qwen", "llama"]);
   assert.deepEqual(PROBE_COMMANDS, { claude: "claude", codex: "codex-acp", "antigravity-cli": "agy", opencode: "opencode" });
-  assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude"]);
+  assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", "codex"]);
   assert.deepEqual(capKin("opencode"), ["opencode", "deepseek"]);
   assert.deepEqual(capKin("deepseek"), ["deepseek", "opencode"]);
   assert.equal(capAliasRoute("deepseek/deepseek-v4-pro"), "opencode");
@@ -83,10 +83,10 @@ test("registry tables feed the catalog, chains and cap kin unchanged", () => {
 test("pickRoleProfile: by role, caller's provider first, else the role chain order (no provider-named first pick)", () => {
   const P = (name, role, provider) => ({ name, role, provider, model: "m" });
   const list = [P("Senior - DSP", "lead", "opencode"), P("Lead - Gemini", "lead", "antigravity-cli"), P("Lead - Claude", "lead", "claude"), P("Brainstorm - Gemini", "brainstorm", "antigravity-cli")];
-  assert.equal(pickRoleProfile(list, "lead").name, "Lead - Sonnet", "chain order: claude first");
+  assert.equal(pickRoleProfile(list, "lead").name, "Lead - Gemini", "chain order: Gemini first");
   assert.equal(pickRoleProfile(list, "lead", "antigravity-cli").name, "Lead - Gemini", "caller's own provider");
   assert.equal(pickRoleProfile(list, "lead", "antigravity-cli/claude-opus-5-5-high").name, "Lead - Gemini", "agy runner");
-  assert.equal(pickRoleProfile(list, "lead", "codex").name, "Lead - Sonnet", "no codex lead -> chain");
+  assert.equal(pickRoleProfile(list, "lead", "codex").name, "Lead - Gemini", "no codex lead -> chain");
   assert.equal(pickRoleProfile(list.filter((p) => p.provider !== "claude"), "lead").name, "Lead - Gemini", "Claude gone -> next in chain");
   assert.equal(pickRoleProfile(list, "brainstorm").name, "Brainstorm - Gemini");
   assert.equal(pickRoleProfile(list, "worker"), null, "no chain for worker");
@@ -107,7 +107,8 @@ test("Claude coordinator profiles and allowlist are shared across the default pa
       assert.deepEqual([profile.provider, profile.model, profile.modeId, profile.thinkingOptionId],
         ["claude", opus ? "claude-opus-5-5" : "claude-sonnet-5-5", "auto", "medium"]);
       assert.equal(DEFAULT_PACK_PROFILES.find(p => p.id === profile.id)?.name, profile.name);
-      const route = resolveRoute({ role, lane });
+      assert.equal(resolveRoute({ role, lane }).provider, "antigravity-cli");
+      const route = resolveRoute({ role, lane, explicit: { provider: "claude" } });
       assert.deepEqual([route.provider, route.model, route.tier], [profile.provider, profile.model, opus ? "top" : "mid"]);
     }
   }

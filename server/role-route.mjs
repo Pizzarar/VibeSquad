@@ -96,6 +96,7 @@ export const ROLE_TABLE = deepFreeze({
     providers: roleChain("review"),
     modes: {
       "antigravity-cli": { modeId: "default", effort: "medium" }, // Review - Gemini
+      codex: { modeId: "default", effort: "medium" },
       claude: { modeId: "auto", effort: "medium" }, // Review - Sonnet
       opencode: { modeId: "build", effort: "high" }, // Work Order - DSP / Senior Reasoning - DSP
     },
@@ -420,7 +421,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
     if (legacy) {
       // The requested legacy profile is a pin. Only its fallback hops are automatic.
       const row = registryRow(hops.find(h => routeProviderFamily(h.provider) === p)?.model);
-      if (p !== hops[0]?.provider && row && row.status !== "active") continue;
+      if (p !== routeProviderFamily(hops[0]?.provider) && row && row.status !== "active") continue;
     } else if (!automaticRung(p, tier, found?.key, rungs[p]?.[tier]?.model)) continue;
     order.push(p);
   }

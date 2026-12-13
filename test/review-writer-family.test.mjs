@@ -205,38 +205,38 @@ test("security: a caller writer label cannot hide the branch's real implementer 
   const moved = await resolveWriterFamilies({ labels: { branch: "some-other-unit" }, cwd: CWD, agents });
   assert.deepEqual(moved.families, ["claude"]);
   // And through roleSpawnProfile: the union never lands on claude.
-  const hit = roleSpawnProfile("Review", { writerFamilies: moved.families, caps: ["antigravity-cli", "opencode"] });
+  const hit = roleSpawnProfile("Review", { writerFamilies: moved.families, caps: ["antigravity-cli", "codex"] });
   assert.ok(hit?.reviewWaits, "waits");
   assert.equal(isClaudeRoute(hit) && !hit.reviewWaits, false);
 });
 
 // ---- roleSpawnProfile
 
-test("Claude-written + agy capped -> reviewWaits; no claude / agy-claude route", () => {
-  const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli", "opencode"] });
+test("Claude-written + agy and Codex capped -> reviewWaits; no claude / agy-claude route", () => {
+  const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli", "codex"] });
   assert.ok(hit.reviewWaits, "must wait");
   assert.equal(hit.reviewWaits.kind, "capped");
   assert.deepEqual(hit.reviewWaits.writer, ["claude"]);
-  assert.deepEqual(hit.reviewWaits.waitingOn, ["antigravity-cli"]);
+  assert.deepEqual(hit.reviewWaits.waitingOn, ["antigravity-cli", "codex"]);
   assert.ok(!CLAUDE_FAMS.has(hit.route.provider), `route ${hit.route.provider}`);
   assert.equal(hit.route.writerSkip, "claude");
   // Same with agy-claude capped too (as at the 85% pool line): still never claude.
-  const hit2 = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli", "agy-claude", "opencode"] });
+  const hit2 = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli", "agy-claude", "codex"] });
   assert.ok(hit2.reviewWaits);
   assert.ok(!CLAUDE_FAMS.has(hit2.route.provider));
   // Control: without the writer family, today's chain falls over to claude.
-  const today = roleSpawnProfile("Review", { caps: ["antigravity-cli", "opencode"] });
+  const today = roleSpawnProfile("Review", { caps: ["antigravity-cli", "codex"] });
   assert.equal(today.reviewWaits, undefined);
 });
 
-test("Claude-written + agy capped, inactive DeepSeek cannot review", () => {
+test("Claude-written + agy capped routes to Codex ahead of inactive DeepSeek", () => {
   const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli"] });
-  assert.equal(hit.reviewWaits.kind, "capped");
+  assert.equal(hit.route.provider, "codex");
   assert.notEqual(hit.route.provider, "opencode");
 });
 
-test("Gemini-written + claude and agy-claude capped -> waits (never Gemini)", () => {
-  const hit = roleSpawnProfile("Review", { writerFamilies: ["gemini"], caps: ["claude", "agy-claude", "opencode"] });
+test("Gemini-written + claude and agy-claude and codex capped -> waits (never Gemini)", () => {
+  const hit = roleSpawnProfile("Review", { writerFamilies: ["gemini"], caps: ["claude", "agy-claude", "codex"] });
   assert.ok(hit.reviewWaits);
   assert.equal(hit.reviewWaits.kind, "capped");
   assert.deepEqual(hit.reviewWaits.writer, ["gemini"]);
@@ -255,10 +255,10 @@ test("Claude-written + agy free -> antigravity-cli (Gemini model)", () => {
   assert.equal(hit.route.provider, "antigravity-cli");
   assert.equal(hit.profile.provider, "antigravity-cli");
   assert.match(String(hit.profile.model), /^gemini/);
-  // Past the agy soft line only (not capped): agy still takes it, never claude.
+  // Past the agy soft line only (not capped): Codex takes it, never claude.
   const soft = roleSpawnProfile("Review", { writerFamilies: ["claude"], softCaps: ["antigravity-cli"], caps: ["opencode"] });
   assert.equal(soft.reviewWaits, undefined);
-  assert.equal(soft.route.provider, "antigravity-cli");
+  assert.equal(soft.route.provider, "codex");
   // A prefer naming the writer's family cannot pull it back in.
   const pref = roleSpawnProfile("Review", { writerFamilies: ["claude"], prefer: "claude" });
   assert.equal(pref.route.provider, "antigravity-cli");
@@ -295,7 +295,7 @@ test("pin to the writer's family -> reviewWaits.kind === 'pinned' (provider, mod
 });
 
 test("every family wrote it -> waits with no family left; non-review roles ignore writerFamilies", () => {
-  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "opencode"] });
+  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex"] });
   assert.equal(all.profile, null);
   assert.equal(all.reviewWaits.kind, "capped");
   assert.deepEqual(all.reviewWaits.waitingOn, []);
@@ -375,11 +375,11 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
 }
 
 const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });
-const AGY_CAPPED = { "antigravity-cli": { capped: true }, opencode: { capped: true } };
+const AGY_CAPPED = { "antigravity-cli": { capped: true }, codex: { capped: true } };
 // Role routes read caps from usage rows (cappedFamilies), the legacy path from the cap map: give both.
 const AGY_CAPPED_USAGE = [
   { id: "antigravity-cli", status: "exhausted", usedPct: 100 },
-  { id: "opencode", status: "exhausted", usedPct: 100 },
+  { id: "codex", status: "exhausted", usedPct: 100 },
   { id: "claude", usedPct: 10 },
 ];
 
@@ -400,7 +400,7 @@ test(
 );
 
 test(
-  "hook: stamped writer (label or env twin) + agy and opencode capped -> idea-2217 Claude self-review (models unknown)",
+  "hook: stamped writer (label or env twin) + agy and codex capped -> idea-2217 Claude self-review (models unknown)",
   withEnv(async () => {
     const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
     try {
@@ -409,12 +409,12 @@ test(
         assert.equal(out.config.provider, "claude");
         assert.match(String(out.labels[CLAUDE_CROSS_LABEL]), / mode=self /);
       }
-      // Direct DeepSeek availability does not affect review.
+      // With Gemini capped but Codex available, Sol reviews before any self-review.
       const h3 = harness({ usage: [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "claude", usedPct: 10 }], cappedProviders: { "antigravity-cli": { capped: true } } });
       try {
         const o = await h3.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" }) });
-        assert.equal(reviewFamilyOf(o.config.provider, o.config.model), "claude");
-        assert.match(o.labels[CLAUDE_CROSS_LABEL], / mode=self /);
+        assert.equal(reviewFamilyOf(o.config.provider, o.config.model), "codex");
+        assert.equal(o.labels[CLAUDE_CROSS_LABEL], undefined);
       } finally {
         h3.stop?.();
       }
@@ -436,7 +436,7 @@ test(
 );
 
 test(
-  "hook: branch record via agent list (Opus+Sonnet or unknown-model Claude implementers) + agy and opencode capped -> idea-2217 self-review",
+  "hook: branch record via agent list (Opus+Sonnet or unknown-model Claude implementers) + agy and codex capped -> idea-2217 self-review",
   withEnv(async () => {
     // No git evidence here, so the writer models are unknown: idea-2217 lets a Claude line review (mode=self), preferring
     // a line no recorded writer used (Haiku for Sonnet+unknown; rn-db2035b45de2 M2: Haiku for Opus+Sonnet+unknown at normal
@@ -606,9 +606,9 @@ test(
 );
 
 test(
-  "M3 + rn-db2035b45de2 L5: legacy Review - Gemini on a Claude-written branch, agy + opencode capped -> the Review role's claude-cross route (tierA Opus self, never Haiku; normal may be Haiku)",
+  "M3 + rn-db2035b45de2 L5: legacy Review - Gemini on a Claude-written branch, agy + codex capped -> the Review role's claude-cross route (tierA Opus self, never Haiku; normal may be Haiku)",
   withEnv(async () => {
-    const usage = [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "opencode", status: "exhausted", usedPct: 100 }, row("claude", 10)];
+    const usage = [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "codex", status: "exhausted", usedPct: 100 }, row("claude", 10)];
     // No git evidence: the writer models are unknown, so idea-2217 lets the old name land on a Claude line as a binding
     // self-review. L5: the old name never waits where a `Review` spawn would not, and lands on the same line as one.
     const opusSonnet = [implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")];
@@ -620,7 +620,7 @@ test(
       [sonnetUnknown, undefined, "haiku"],
       [sonnetUnknown, "tierA-security", "opus"],
     ]) {
-      const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, opencode: { capped: true } } });
+      const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, codex: { capped: true } } });
       try {
         await h.attachPaseo(writers);
         const why = `${writers.map((w) => w.model || "?").join("+")} ${stakes ?? "normal"}`;
@@ -819,13 +819,13 @@ function evFixture({ dir, vsHome }, { geminiCommits = false, geminiLeftEdit = fa
   ];
   return { repo, agents, geminiSha };
 }
-const OPENCODE_CAPPED = { usage: [{ id: "opencode", status: "exhausted", usedPct: 100 }, row("antigravity-cli", 10), row("claude", 10)], cappedProviders: { opencode: { capped: true } } };
+const CODEX_CAPPED = { usage: [{ id: "codex", status: "exhausted", usedPct: 100 }, row("antigravity-cli", 10), row("claude", 10)], cappedProviders: { codex: { capped: true } } };
 
 test(
   "1782 hook: a Gemini run that only read the branch is not a writer -> Review routes to Gemini (was: both families wrote it -> waits)",
   withEnv(async (env) => {
     const { repo, agents } = evFixture(env);
-    const h = harness(OPENCODE_CAPPED);
+    const h = harness(CODEX_CAPPED);
     try {
       await h.attachPaseo(agents);
       const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
@@ -843,7 +843,7 @@ test(
   "1782 hook fail-closed: the Gemini run left an uncommitted edit -> both families wrote it -> waits; a forged writer label cannot clear it",
   withEnv(async (env) => {
     const { repo, agents } = evFixture(env, { geminiLeftEdit: true });
-    const h = harness(OPENCODE_CAPPED);
+    const h = harness(CODEX_CAPPED);
     try {
       await h.attachPaseo(agents);
       for (const labels of [LABELS("Review"), LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" }), LABELS("Review", { writer: "claude", "review-base": EV_UNIT })]) {
@@ -859,7 +859,7 @@ test(
   "1785 hook: review-base past Gemini's commit scopes a delta re-review to Claude's commits -> Gemini may review; no base -> waits",
   withEnv(async (env) => {
     const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
-    const h = harness(OPENCODE_CAPPED);
+    const h = harness(CODEX_CAPPED);
     try {
       await h.attachPaseo(agents);
       await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
@@ -877,9 +877,9 @@ test(
 );
 
 // ---- idea-1798 (@bug, owner go 12-06 11:00 AM ET): claude-cross. A Claude reviewer on Claude-written work only on a model
-// line no Claude writer used, only while gemini AND opencode are both capped; metric + Gemini spot-check card when used.
+// line no Claude writer used, only while gemini AND codex are both capped; metric + Gemini spot-check card when used.
 
-const BOTH = ["antigravity-cli", "opencode"];
+const BOTH = ["antigravity-cli", "codex"];
 const crossV = (writerModels, reviewerModel, { caps = BOTH, known = true, writers = ["claude"], record = writerModels, stakes = "" } = {}) =>
   claudeCrossVerdict({ writers, writerModels, records: record ? [record] : record, writerModelsKnown: known, caps, stakes, reviewerModel });
 
@@ -894,12 +894,12 @@ test("1798 claudeCrossVerdict: Haiku on Sonnet-written ok when both capped; refu
   assert.deepEqual(crossV(["sonnet"], "claude-haiku-5-5"), { ok: true, reason: "", reviewer: "haiku", mode: "cross" });
   assert.equal(crossV(["opus"], "claude-sonnet-5-5").ok, true);
   // deepseek ids count as the opencode family; a Set or a cap map works too.
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: new Set(["antigravity-cli", "deepseek-v4-flash"]) }).ok, true);
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: { "antigravity-cli": true, opencode: true } }).ok, true);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: new Set(["antigravity-cli", "codex"]) }).ok, true);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: { "antigravity-cli": true, codex: true } }).ok, true);
   // Either family uncapped -> refused.
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli"] }).ok, true);
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["codex"] }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli"] }).reason, "uncapped:codex");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, "uncapped:antigravity-cli+codex");
   // Same model line while another review line is free (idea-2217: the free lines are named).
   assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=haiku");
   assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet free=haiku");
@@ -1129,8 +1129,8 @@ test("2217 roleSpawnProfile: any non-Claude family uncapped -> today's routing (
   assert.equal(ds.route.provider, "claude");
   assert.equal(ds.route.claudeCross.mode, "self");
   // The verdict agrees: uncapped:<family>, never a self grant.
-  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV([], "claude-sonnet-5-5", { caps: ["antigravity-cli"], known: false }).ok, true);
+  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps: ["codex"] }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV([], "claude-sonnet-5-5", { caps: ["antigravity-cli"], known: false }).reason, "uncapped:codex");
 });
 
 test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: no self grant, the review waits or goes cross-family", () => {
@@ -1138,7 +1138,7 @@ test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: 
   for (const usage of [[], null, undefined, {}]) assert.deepEqual(cappedFamilies(usage, [], { ignoreDiskCaps: true }), [], String(usage));
   for (const caps of [[], null, undefined, {}, new Set()]) {
     const v = claudeCrossVerdict({ writers: ["claude"], writerModels: ["opus", "sonnet", "haiku"], records: [["opus", "sonnet", "haiku"]], writerModelsKnown: true, caps, reviewerModel: "claude-opus-5-5" });
-    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", "uncapped:antigravity-cli"], String(caps));
+    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", "uncapped:antigravity-cli+codex"], String(caps));
   }
   const r = roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models: [], modelsKnown: false }, caps: [], stakes: "tierA-security" });
   assert.equal(r.route.claudeCross, undefined);
@@ -1148,11 +1148,11 @@ test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: 
 test("2217 agy weekly window over the line counts as gemini capped (idea-2074 a)", () => {
   const usage = [
     { id: "antigravity-cli", usedPct: 20, windows: [{ window: "5h", usedPct: 20 }, { window: "weekly", usedPct: 100, resetsAt: "2026-12-12T22:32:00Z" }] },
-    { id: "opencode", status: "exhausted", usedPct: 100 },
+    { id: "codex", status: "exhausted", usedPct: 100 },
     { id: "claude", usedPct: 10 },
   ];
   const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true });
-  assert.ok(caps.includes("antigravity-cli") && caps.includes("opencode"), caps.join(","));
+  assert.ok(caps.includes("antigravity-cli") && caps.includes("codex"), caps.join(","));
   assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-sonnet-5-5", { caps }).mode, "self");
 });
 
@@ -1161,8 +1161,8 @@ test("2217 non-Claude writer never gets a same-family review: Gemini/DeepSeek wr
     const v = claudeCrossVerdict({ writers, writerModels: [], writerModelsKnown: false, caps: ["antigravity-cli", "opencode", "claude"], reviewerModel: "claude-opus-5-5" });
     assert.equal(v.reason, "writer-not-claude", writers[0]);
   }
-  // Gemini-written, claude + opencode capped, gemini free: still waits (never Gemini), even with a claudeCross arg.
-  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], claudeCross: { models: [], modelsKnown: false }, caps: ["claude", "agy-claude", "opencode"] });
+  // Gemini-written, claude + codex capped, gemini free: still waits (never Gemini), even with a claudeCross arg.
+  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], claudeCross: { models: [], modelsKnown: false }, caps: ["claude", "agy-claude", "codex"] });
   assert.equal(r.reviewWaits?.kind, "capped");
 });
 
@@ -1187,7 +1187,7 @@ const metricLines = (vsHome) => {
 };
 
 test(
-  "1798 hook: Sonnet-written + gemini & opencode capped -> Opus reviewer, metric line, hook-only label, one Gemini spot-check card",
+  "1798 hook: Sonnet-written + gemini & codex capped -> Opus reviewer, metric line, hook-only label, one Gemini spot-check card",
   withEnv(async (env) => {
     const { repo, agents } = evFixture(env); // Gemini only read the branch: Claude Sonnet is the sole writer.
     const tip = evGit(repo, ["rev-parse", "HEAD"]);
@@ -1228,8 +1228,8 @@ test(
     const { repo, agents } = evFixture(env);
     const cards = [];
     const queueInboxCard = async (body, scope) => (cards.push({ body, scope }), { ok: true });
-    // gemini uncapped (only opencode capped): the Review goes to Gemini, never claude-cross.
-    const h1 = harness({ ...OPENCODE_CAPPED, queueInboxCard });
+    // gemini uncapped (only codex capped): the Review goes to Gemini, never claude-cross.
+    const h1 = harness({ ...CODEX_CAPPED, queueInboxCard });
     try {
       await h1.attachPaseo(agents);
       const out = await h1.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
@@ -1283,7 +1283,7 @@ test(
   "1798 hook security: a caller's vs.claude-cross label is dropped; a forged writer-model label on an unrecorded branch unlocks nothing; no card",
   withEnv(async (env) => {
     const cards = [];
-    const h = harness({ ...OPENCODE_CAPPED, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) });
+    const h = harness({ ...CODEX_CAPPED, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) });
     try {
       const { repo, agents } = evFixture(env);
       await h.attachPaseo(agents);

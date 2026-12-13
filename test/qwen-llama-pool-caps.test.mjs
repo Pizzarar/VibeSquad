@@ -19,7 +19,7 @@ const POOLS = [
   { family: "qwen", pool: "opencode-qwen", mid: QWEN_MID_MODEL, local: QWEN_LOCAL_MODEL, midLine: "plus" },
   { family: "llama", pool: "opencode-llama", mid: LLAMA_MID_MODEL, local: LLAMA_LOCAL_MODEL, midLine: "maverick" },
 ];
-const CHAIN_CAPS = ["antigravity-cli", "claude", "agy-claude", "opencode"];
+const CHAIN_CAPS = ["antigravity-cli", "claude", "agy-claude", "opencode", "codex"];
 const exhausted = (id) => ({ id, status: "exhausted", usedPct: 100 });
 
 test("#1 spawnFamily / capFamilyOf: opencode + a Qwen / Llama id is its pool; DeepSeek, bare and agy-claude unchanged", () => {
@@ -173,8 +173,8 @@ test("#3 same-family fallback: Qwen / Llama work needs an explicit model once ev
 
     // Waits: an uncapped chain family, the pool's own cap, an unresolved writer.
     for (const [why, opts] of [
-      ["opencode uncapped", { caps: ["antigravity-cli", "claude", "agy-claude"] }],
-      ["gemini uncapped", { caps: ["claude", "agy-claude", "opencode"] }],
+      ["codex uncapped", { caps: ["antigravity-cli", "claude", "agy-claude"] }],
+      ["gemini uncapped", { caps: ["claude", "agy-claude", "codex"] }],
       ["unreadable caps = uncapped", { caps: [] }],
     ]) {
       const r = review({ override: null, crossLines: lines(["local"], [["local"]]), ...opts });

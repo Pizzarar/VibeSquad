@@ -591,3 +591,18 @@ test("R2 upgrades saved worker defaults without reordering custom provider lists
   assert.equal(resolveRoute({ role: "implement", stakes: "mechanical" }, { roles: { implement } }).modeId, "build");
   assert.deepEqual(review.providers, ["claude", "antigravity-cli"]);
 });
+
+test("v2 coordinator defaults upgrade to Gemini first without reordering custom providers", () => {
+  for (const key of ["lead", "brainstorm"]) {
+    const load = providers => normalizeRoles({ [key]: { providers, prompt: "my prompt" } })[key];
+    for (const prior of [[C, A, O], [C, A, "codex", O], [C, A]]) {
+      const upgraded = load(prior);
+      assert.deepEqual(upgraded.providers, [A, C]);
+      assert.equal(upgraded.prompt, "my prompt");
+      assert.deepEqual(load(upgraded.providers), upgraded);
+    }
+    for (const custom of [[C], [A, C, O], [O, C, A], [C, "codex", A]]) {
+      assert.deepEqual(load(custom).providers, custom);
+    }
+  }
+});

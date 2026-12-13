@@ -191,7 +191,7 @@ export const PROVIDERS = deepFreeze({
     models: [
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
-      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, bestRoles: roles(["implement", "mid", "medium"]), source: "Routing conference 12-13: ROLE_FIT_MAP 3/3 clean, normal Implement" },
+      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]), source: "Routing conference 12-13: ROLE_FIT_MAP 3/3 clean, normal Implement and Phase 1 Review" },
       { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; $8/$40 vendor list unverified 12-12; live-proofed on codex 12-12" },
       { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
       { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
@@ -217,7 +217,7 @@ export const PROVIDERS = deepFreeze({
     // on agy is codex by lineage (`lineages`), so a run on it resolves to codex like one on the codex provider.
     lineages: ["codex"],
     models: [
-      { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", preferredFor: ["review", "art-director"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
+      { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", preferredFor: ["lead", "brainstorm", "review", "art-director"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null, bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
       { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap", "pre-check"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
       { id: "claude-opus-5-5-high", key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
@@ -303,6 +303,11 @@ const fits = (b, role) => b.role === "*" || b.role === role;
 export const TIERS = Object.freeze(["top", "mid", "cheap"]);
 const routeId = row => row.routeId ?? row.id;
 
+// A normal fit can share an existing mid rung on the same model. A standalone
+// normal fit (experiment arm) never creates a rung or enters an automatic chain.
+const fitsTier = (row, fit, tier, requestedTier = tier) => fit.stakes === tier ||
+  (tier === "mid" && requestedTier === tier && fit.stakes === "normal" && row.bestRoles.some(b => b?.stakes === tier));
+
 function routingTables(rows) {
   const ladder = {};
   const stakes = {};
@@ -311,7 +316,10 @@ function routingTables(rows) {
     if (row.status !== "active") continue;
     for (const fit of row.bestRoles) {
       const tier = TIERS.includes(fit.stakes);
-      if (!tier && fit.stakes === "normal") continue; // explicit experiment arm
+      if (fit.stakes === "normal") {
+        if (fitsTier(row, fit, "mid") && !ROUTE_POOLS[row.pool]?.direct) slots.push({ row, fit });
+        continue;
+      }
       const table = tier ? ladder : stakes;
       const pool = table[row.pool] ??= {};
       const rung = { model: routeId(row), ...(fit.thinking ? { effort: fit.thinking } : {}) };
@@ -323,6 +331,7 @@ function routingTables(rows) {
   }
   function chain(role, tier) {
     const rank = ({ row, fit }) => {
+      if (fit.stakes === "normal") return 3; // additional normal-stakes fallback
       if (fit.role !== "*") return 0;
       return row.preferredFor?.includes(tier ?? role) ? 1 : 2;
     };
@@ -347,10 +356,10 @@ export function registryRow(model) {
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
-export function automaticRung(pool, tier, role, model) {
+export function automaticRung(pool, tier, role, model, requestedTier = tier) {
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
   const row = registryRow(model);
-  if (row) return row.status === "active" && row.pool === pool && row.bestRoles.some(b => fits(b, role) && b.stakes === tier);
+  if (row) return row.status === "active" && row.pool === pool && row.bestRoles.some(b => fits(b, role) && fitsTier(row, b, tier, requestedTier));
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
 }
 
@@ -775,7 +784,7 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
   for (const [pool, rungs] of Object.entries(ladder)) {
     for (const [tier, rung] of Object.entries(rungs)) {
       const row = rows.find(r => routeId(r) === rung.model && r.pool === pool);
-      const eligible = row?.status === "active" && Array.isArray(row.bestRoles) && row.bestRoles.filter(b => b?.stakes === tier);
+      const eligible = row?.status === "active" && Array.isArray(row.bestRoles) && row.bestRoles.filter(b => b && fitsTier(row, b, tier));
       if (!eligible?.length) bad.push(pool + "/" + tier + ": no active ladder slot for " + rung.model);
       else slots.set(pool, [...(slots.get(pool) ?? []), ...eligible]);
     }

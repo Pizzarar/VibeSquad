@@ -35,6 +35,13 @@ import { writeSettingsAtomic } from "./user-settings.mjs";
 
 export const PROFILES_BACKUP_SUFFIX = ".bak-p5";
 
+// Historical snapshots, independent of today's registry and pack ordering.
+const coordinatorDefaults = [
+  ["claude", "antigravity-cli", "opencode"],
+  ["claude", "antigravity-cli", "codex", "opencode"],
+  ["claude", "antigravity-cli"],
+];
+
 /**
  * role -> provider -> v1 profile names to copy that provider's mode from, first found wins (user file, then the shipped
  * pack). The same profiles ROLE_TABLE's modes were taken from, i.e. where today's failover lands for that role.
@@ -135,7 +142,9 @@ export function buildRolesFromProfiles(profilesInput) {
     let primary = null;
     const own = {}; // provider -> same-role source (its prompt/tools may differ per provider)
     // Carry explicit-only modes too, without adding trial providers to automatic routing.
-    for (const fam of new Set([...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
+    // Keep the original base prompt and per-provider overrides across changes to routing order.
+    const sourcesInOrder = key === "lead" || key === "brainstorm" ? coordinatorDefaults[0] : [];
+    for (const fam of new Set([...sourcesInOrder, ...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
       const src = pick(ROLE_MODE_SOURCES[key]?.[fam] ?? []);
       const fallback = def.modes[fam] ?? {};
       if (!src && !fallback.modeId) continue; // route pools inherit the runner mode
@@ -309,8 +318,10 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
     let fill = byKey[key];
     // R1 persisted the worker defaults in the same order as the legacy mode sources.
     // Upgrade only exact copies. A custom order or subset remains authoritative.
-    const prior = Object.keys(ROLE_MODE_SOURCES[key] ?? {});
-    if (Array.isArray(fill?.providers) && prior.length === fill.providers.length && prior.every((p, i) => p === fill.providers[i])) {
+    const prior = key === "lead" || key === "brainstorm"
+      ? coordinatorDefaults : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
+    const stored = fill?.providers;
+    if (Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };
     }
     if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
