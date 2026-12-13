@@ -42,7 +42,8 @@
 }
 .dr-header h1 { margin: 0; font-size: 16px; }
 .dr-header .project-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
-html .dr-root .dr-header .project-tabs .boring-switch-pill {
+/* Specificity must beat boring.css's `html[data-vibe="boring"][data-theme="light"] .project-tabs .boring-switch-pill.on` (0,5,1). */
+html:root .dr-root .dr-header .project-tabs button.boring-switch-pill {
   padding: 4px 10px;
   font-size: 13px;
   font-weight: 600;
@@ -51,12 +52,14 @@ html .dr-root .dr-header .project-tabs .boring-switch-pill {
   border: 1px solid var(--dr-line);
   border-radius: 999px;
   white-space: nowrap;
+  box-shadow: none;
 }
-html .dr-root .dr-header .project-tabs .boring-switch-pill:hover,
-html .dr-root .dr-header .project-tabs .boring-switch-pill.on {
+html:root .dr-root .dr-header .project-tabs button.boring-switch-pill:hover,
+html:root .dr-root .dr-header .project-tabs button.boring-switch-pill.on {
   background: var(--dr-control);
   color: var(--dr-active);
   border-color: var(--dr-active);
+  box-shadow: none;
 }
 .dr-root .dr-header .dr-needs {
   margin-inline-start: auto;

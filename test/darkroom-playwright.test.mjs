@@ -86,6 +86,24 @@ test("Darkroom navigation, media retry, annotation tools, and dispatch work from
     await tab.click();
     await page.waitForURL(/dr=vibesquad/);
     assert.equal(await page.getByTestId("project-tab-storybook").count(), 0);
+    // Light theme: boring.css loads after darkroom.css and its lilac active pill must not win here.
+    const pillStyle = await page.evaluate(() => {
+      const root = document.documentElement;
+      root.dataset.vibe = "boring";
+      root.dataset.theme = "light";
+      const pill = document.querySelector('[data-testid="project-tab-darkroom"]');
+      const style = getComputedStyle(pill);
+      return { color: style.color, boxShadow: style.boxShadow, className: pill.className, theme: root.dataset.theme };
+    });
+    assert.equal(pillStyle.theme, "light");
+    assert.match(pillStyle.className, /\bon\b/);
+    assert.equal(pillStyle.color, "rgb(79, 214, 207)");
+    assert.notEqual(pillStyle.color, "rgb(29, 26, 36)");
+    assert.equal(pillStyle.boxShadow, "none");
+    await page.evaluate(() => {
+      document.documentElement.dataset.vibe = "boring";
+      delete document.documentElement.dataset.theme;
+    });
     const bin = page.getByRole("complementary", { name: "Media bin" });
     const mediaError = bin.getByRole("alert");
     const retryMedia = bin.getByRole("button", { name: "Retry", exact: true });
