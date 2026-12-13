@@ -3546,11 +3546,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        const admission = resolveAdmission({
+          provider: next.provider ?? provider, model: next.model, effort: next.thinkingOptionId,
+          identity: explicitRole || titleRole || role,
+          profileKey: roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role,
+          review: reviewSpawn, tier: stampTier, stakes: stakesRaw,
+          modality: config.modality ?? reqLabels.modality,
+          reserveProfile: Boolean(matchedProfile && (wasExplicit || legacySpill)),
+        });
+
         // P1 (idea-223): stamp the workflow arm at dispatch from the final provider/model (after failover + stakes route); the
         // caller's `wf` label / VS_WF wins. It rides the spawn labels into the runner's `created` meta; label-less spawns get
         // it from agent.created instead.
         if ((request as any).labels) {
-          const wf = resolveWfLabel({ labels: reqLabels, env, provider: String(next.provider ?? provider), model: next.model, profile: matchedProfile });
+          const wf = resolveWfLabel({ labels: reqLabels, env, provider: admission.provider, model: admission.model, profile: matchedProfile });
           if ((nextReqLabels ?? reqLabels)[WF_LABEL] !== wf) {
             nextReqLabels = { ...(nextReqLabels ?? reqLabels), [WF_LABEL]: wf };
             changed = true;
@@ -3559,7 +3568,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const stamp: Labels = {};
           const stampVals: Record<string, string> = {
             provider: String(next.provider ?? provider ?? "").trim(),
-            model: String(next.model ?? "").trim(),
+            model: admission.model,
             tier: stampTier,
             stakes: normalizeStakes(stakesRaw),
           };
@@ -3781,14 +3790,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           delete nextReqLabels[CLAUDE_CROSS_LABEL];
           changed = true;
         }
-        const admission = resolveAdmission({
-          provider: next.provider ?? provider, model: next.model, effort: next.thinkingOptionId,
-          identity: explicitRole || titleRole || role,
-          profileKey: roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role,
-          review: reviewSpawn, tier: stampTier, stakes: stakesRaw,
-          modality: config.modality ?? reqLabels.modality,
-          reserveProfile: Boolean(matchedProfile && (wasExplicit || legacySpill)),
-        });
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
         if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
         if (admission.review && reviewWriter?.families.length) {
@@ -4014,22 +4015,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
 
           st.mark("lead-ord-scan");
-          // P1 (idea-223): a spawn whose labels never reached before(agent.create) still gets its workflow arm.
-          if (!normalizeWfLabel(labels[WF_LABEL])) {
-            const s: any = me ?? {};
-            const hint = String(labels.profile ?? "").trim();
-            want[WF_LABEL] = deriveWfArm({
-              provider: s.provider ?? agent.provider ?? s.config?.provider,
-              model: s.model ?? agent.model ?? s.config?.model,
-              profile: hint ? matchStoredProfile(hint)?.profile : null,
-            });
-          }
-          // P5c: spawns whose labels never reached before(agent.create) still get the route stamps (only the missing ones).
+          // P1/P5c: spawns whose labels never reached before(agent.create) still get their missing workflow and route stamps.
           // `tier` = the tier before() actually routed at (routedTiers); only a spawn before() never saw by name (label-only:
           // enforceProfileAfterSpawn applied the profile) takes the tier from its labels.
           {
             const s: any = me ?? {};
             const hint = String(labels.profile ?? "").trim();
+            const { provider, model: requested } = splitProviderModel(
+              s.provider ?? agent.provider ?? s.config?.provider, s.model ?? agent.model ?? s.config?.model,
+            );
+            const { model } = resolveRegisteredModel(provider, requested,
+              s.thinkingOptionId ?? agent.thinkingOptionId ?? s.config?.thinkingOptionId);
+            if (!normalizeWfLabel(labels[WF_LABEL])) {
+              want[WF_LABEL] = deriveWfArm({ provider, model, profile: hint ? matchStoredProfile(hint)?.profile : null });
+            }
             const tierKey = `${agent.title ?? ""}::${agent.cwd ?? s.cwd ?? ""}`;
             const nowT = Date.now();
             const routed = [agent.id ? routedTiers.get(agent.id) : undefined, routedTiers.get(tierKey)].find((v) => v && nowT - v.at < 120_000);
@@ -4037,13 +4036,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             routedTiers.delete(tierKey);
             const stampVals: Record<string, string> = {
               provider: String(s.provider ?? agent.provider ?? s.config?.provider ?? "").trim(),
-              model: String(s.model ?? agent.model ?? s.config?.model ?? "").trim(),
+              model,
               tier: routed?.tier || routeTierOf(hint, labels.stakes),
               stakes: normalizeStakes(labels.stakes),
             };
             for (const k of ROUTE_STAMP_LABELS) {
               if (!String(labels[k] ?? "").trim() && stampVals[k]) want[k] = stampVals[k];
             }
+            if (!String(labels["vs.model"] ?? "").trim() && model) want["vs.model"] = model;
           }
           if (Object.keys(want).length > 0) {
             await deps.setLabels(agent.id, { ...labels, ...want }).catch((e) => log(`label failed: ${e}`));
