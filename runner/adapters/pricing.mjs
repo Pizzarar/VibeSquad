@@ -1,6 +1,6 @@
 // Per-model price table (USD per 1M tokens) so ACP adapters can put a costUsd on turn_done like the claude adapter does.
 // Dated 2026-11-07, LIST-PRICE ESTIMATES (not read from any provider API): verify against the provider's pricing page
-// when a number matters. Keys match by longest prefix after stripping a "provider/" (or "provider/vendor/") prefix and a -low/-medium/-high/-minimal variant.
+// when a number matters. Keys match by longest prefix after stripping a "provider/" (or "provider/vendor/") prefix and a bracketed or dash effort suffix.
 // Entries may be a flat { input, output, cachedRead } or a list of { from?: ISO date, input, output, cachedRead } tiers.
 // Unknown model -> no price -> callers omit costUsd (never write 0).
 import { localRouteOf } from '../../server/provider-registry.mjs';
@@ -11,6 +11,7 @@ export const MODEL_PRICES = {
   'deepseek-flash': { input: 0.14, output: 0.28, cachedRead: 0.014 },
   'gemini-4-argon': { input: 2, output: 12, cachedRead: 0.2 }, // retired by N1; kept so old runs still price
   'gemini-4-neon': { input: 3, output: 15, cachedRead: 0.15 }, // N1 2026-11-21: launch list price (secondary sources, 11-18)
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5, cachedRead: 0.075 },
   // usa-71 2026-11-27: intro -> GA list prices (secondary sources: apidog.com, braindetox.kr, aipricing.guru; Google page unconfirmed); thinking bills as output (already folded into outputTokens by parseAcpUsage)
   'gemini-4-carbon': [
     { input: 2, output: 10, cachedRead: 0.1 },

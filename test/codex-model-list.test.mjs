@@ -101,3 +101,11 @@ test('pricing resolves Codex effort variants and keeps unknown models unpriced',
   assert.equal(priceFor('gpt-6.2-terra[medium]'), null);
   assert.equal(estimateCostUsd('gpt-6.2-terra[medium]', { inputTokens: 1e6 }), null);
 });
+
+test('pricing resolves Gemini Hydrogen low and xhigh to the same rates', () => {
+  const expected = { input: 1.5, output: 7.5, cachedRead: 0.075 };
+  for (const id of ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-xhigh']) {
+    assert.equal(normalizeModelId(id), 'gemini-4-hydrogen');
+    assert.deepEqual(priceFor(id), expected);
+  }
+});
