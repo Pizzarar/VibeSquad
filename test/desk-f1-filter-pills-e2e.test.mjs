@@ -6,9 +6,9 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir } from "../scripts/ui-overlap/env.mjs";
+import { REPO_ROOT, findBrowser, resolvePlaywright, browserSkipReason, shotsDir, cleanupShotsDir, withBrowserSession, closeServer } from "../scripts/ui-overlap/env.mjs";
 
-let pw, exe, server, baseUrl, browser, unavailable;
+let pw, exe, unavailable;
 const SHOTS_DIR = shotsDir("desk-f1");
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 
@@ -46,16 +46,22 @@ function resetBackend() {
   };
 }
 
-before(async () => {
+before(() => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
   const why = browserSkipReason({ pw, exe });
   if (why) { unavailable = why; return; }
-  await ensureDist();
   mkdirSync(SHOTS_DIR, { recursive: true });
-  resetBackend();
+});
+
+after(() => {
+  cleanupShotsDir(SHOTS_DIR);
+});
+
+// Per-test mock server; withBrowserSession owns ensureDist, Chromium and server teardown (bounded, abort-safe).
+async function serveDemo() {
   const dist = path.join(REPO_ROOT, "dist");
-  server = createServer((req, res) => {
+  const server = createServer((req, res) => {
     const u = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = decodeURIComponent(u.pathname);
     if (pathname === "/api/teams" && req.method === "GET") {
@@ -80,26 +86,40 @@ before(async () => {
     createReadStream(fp).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  baseUrl = `http://127.0.0.1:${server.address().port}`;
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
-});
+  return { server, baseUrl: `http://127.0.0.1:${server.address().port}`, close: () => closeServer(server) };
+}
 
-after(async () => {
-  cleanupShotsDir(SHOTS_DIR);
-  await browser?.close();
-  await new Promise((r) => (server ? server.close(r) : r()));
-});
+function withDesk(t, cfg, fn) {
+  return withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDemo, stepTimeoutMs: 30_000 }, async ({ baseUrl, step, openPage }) => {
+    const { page, errs } = await openDesk({ openPage, step, baseUrl }, cfg);
+    return step(`drive ${cfg.name ?? "desk"}`, () => fn(page, errs), 120_000);
+  });
+}
 
-async function openDesk({ theme, width, height, dpr = 1 }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
-  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-  const page = await context.newPage();
+async function openDesk({ openPage, step, baseUrl }, { theme, width, height, dpr = 1 }) {
+  const initScript = `try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`;
   const errs = [];
+  const { context, page } = await openPage({
+    label: "openDesk",
+    contextOptions: { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme },
+    initScript,
+    routes: null,
+    url: null,
+  });
   page.on("pageerror", (e) => errs.push(String(e)));
-  await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector('[data-testid="boring-decision-pills-on-hold"]', { timeout: 20000 });
-  await page.waitForTimeout(400);
+  await step("openDesk: goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }));
+  await step("openDesk: ready", () => waitDeskReady(page));
   return { context, page, errs };
+}
+
+// Pills render before the decisions fetch resolves, so a fixed sleep raced it under load: wait for the
+// store to be loaded (summary leaves the empty-store text) instead.
+async function waitDeskReady(page) {
+  await page.waitForSelector('[data-testid="boring-decision-pills-on-hold"]', { timeout: 20000 });
+  await page.waitForFunction(() => {
+    const t = document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? "";
+    return /[1-9]\d* open|selected projects/.test(t);
+  }, null, { timeout: 20000 });
 }
 
 for (const cfg of [
@@ -111,8 +131,7 @@ for (const cfg of [
   test(`F1 Done-check (${cfg.name}): 5-project demo (2 asleep) filter pills`, async (t) => {
     if (unavailable) { t.skip(unavailable); return; }
     resetBackend();
-    const { context, page, errs } = await openDesk(cfg);
-    try {
+    await withDesk(t, cfg, async (page, errs) => {
       // 1. Asleep pills are dimmed and OFF; their items are absent from all 3 sections
       assert.equal(await page.locator('[data-testid="boring-decision-pills-on-hold"] .boring-decision-pill-group-label').textContent(), "Asleep");
       for (const [id, name, count] of [
@@ -216,9 +235,7 @@ for (const cfg of [
       }
 
       assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
-    } finally {
-      await context.close();
-    }
+    });
   });
 }
 
@@ -226,8 +243,7 @@ test("F1 Done-check (on-hold only): sidebar badge is 0 and empty state offers Sh
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   state.items = state.items.filter((i) => i.squad === "forework" || i.squad === "sbb");
-  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, dpr: 1 });
-  try {
+  await withDesk(t, { name: "on-hold-only", theme: "dark", width: 1920, height: 1080, dpr: 1 }, async (page, errs) => {
     assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 0", "sidebar badge is 0 when only asleep projects have items");
     assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "0 open in selected projects");
     const emptyText = await page.locator('[data-testid="boring-decision-empty"]').textContent();
@@ -240,7 +256,5 @@ test("F1 Done-check (on-hold only): sidebar badge is 0 and empty state offers Sh
     assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "3 open · 2 here · 1 off-screen");
     assert.equal(await page.locator('[data-testid="boring-decision-empty"]').count(), 0);
     assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
-  } finally {
-    await context.close();
-  }
+  });
 });
