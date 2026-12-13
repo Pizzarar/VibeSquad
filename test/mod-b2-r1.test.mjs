@@ -1,10 +1,13 @@
 // B2 fix round 1: test isolation of providers.disabled (M1), model-family match (L1), the provider switch API (L3).
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import test, { after } from "node:test";
 
@@ -143,4 +146,51 @@ test("vs provider validates registry IDs and applies only the requested switch a
   assert.equal(await run("worker", "list", AGY_CLAUDE_FAMILY), `${AGY_CLAUDE_FAMILY}: disabled\n`);
   await run("hub", "enable", AGY_CLAUDE_FAMILY);
   assert.deepEqual((await as("read-only", "GET")).json.disabled, [PROVIDER_IDS[0]]);
+});
+
+test("vs provider list reads the selected server when CLI and server profiles disagree", async () => {
+  const { providerSwitchIds } = await import("../server/provider-registry.mjs");
+  const [serverDisabled, localDisabled] = providerSwitchIds();
+  const cliProfiles = join(ROOT, "cli-profiles.json");
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [], providers: { disabled: [serverDisabled] } }));
+  writeFileSync(cliProfiles, JSON.stringify({ profiles: [], providers: { disabled: [localDisabled] } }));
+  resetDisabledCache();
+
+  const cli = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "provider", "list"], {
+    env: {
+      ...process.env,
+      VIBESQUAD_PORT: String(port),
+      VIBESQUAD_PROFILES_PATH: cliProfiles,
+      VS_AGENT_ID: "worker",
+      VS_AGENT_TOKEN: "t0k",
+    },
+  });
+  assert.ok(stdout.split("\n").includes(`${serverDisabled}: disabled`), stdout);
+  assert.ok(stdout.split("\n").includes(`${localDisabled}: enabled`), stdout);
+});
+
+test("vs provider list falls back on connection failure and surfaces HTTP errors", async () => {
+  const { commandProvider } = await import("../cli/vs.mjs");
+  const { providerSwitchIds } = await import("../server/provider-registry.mjs");
+  const [id] = providerSwitchIds();
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [], providers: { disabled: [id] } }));
+  resetDisabledCache();
+
+  const ctx = { env: { VIBESQUAD_PORT: port }, identity: { agentId: "worker", token: "t0k" } };
+  const flags = { _: ["list", id] };
+  let output = "";
+  const out = (line) => { output += line; };
+  await commandProvider(flags, {
+    ...ctx,
+    fetch: async () => { throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }); },
+  }, out);
+  assert.equal(output, `${id}: disabled\n`);
+
+  output = "";
+  await assert.rejects(commandProvider(flags, {
+    ...ctx,
+    fetch: async () => new Response(null, { status: 403 }),
+  }, out), { status: 403 });
+  assert.equal(output, "");
 });

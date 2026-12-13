@@ -342,7 +342,7 @@ describe("source guard: the header is minted in one place", () => {
     assert.deepEqual(offenders, [], "send the token through fetchWithLocalToken() (server/local-token.mjs), never by hand");
   });
 
-  test("the five known callers use the helper; the MCP posts keep a failed proof out of the in-process fallback", () => {
+  test("known callers use the helper; MCP requests keep a failed proof out of the in-process fallback", () => {
     const vs = readFileSync(join(rootDir, "cli", "vs.mjs"), "utf8");
     const tools = readFileSync(join(rootDir, "server", "mcp", "tools.mjs"), "utf8");
     const lt = readFileSync(join(rootDir, "server", "local-token.mjs"), "utf8");
@@ -351,8 +351,8 @@ describe("source guard: the header is minted in one place", () => {
       [vs, "export async function requestWorkerSweep(", "export async function commandAgentVerb("],
       [vs, "export async function requestPairStart(", "async function commandPair("],
       [lt, "export async function requestLocalLoginUrl(", "export async function proveLocalServer("],
-      // X1d: the MCP posts (lead handoff, Buddy restart, vs-log / inbox triage) share one owner-shell path, postAsCaller.
-      [tools, "async function postAsCaller(", "\n}\n"],
+      // X1d: the MCP GET and POST helpers share one owner-shell path, requestAsCaller.
+      [tools, "async function requestAsCaller(", "\n}\n"],
     ]) {
       const body = fn(src, start, end);
       assert.ok(body.length > 0, start);
@@ -361,13 +361,19 @@ describe("source guard: the header is minted in one place", () => {
       // L1: a caller that defaulted fetchImpl to the global fetch would silently skip the single-connection client.
       assert.ok(!/fetchImpl\s*=\s*fetch\b/.test(body) && !body.includes("?? fetch"), `${start} leaves fetchImpl undefined outside tests so the proof binds the socket`);
     }
-    assert.ok(fn(tools, "async function postAsCaller(", "\n}\n").includes("if (e?.proofFailed) throw e;"), "postAsCaller: a failed proof is never 'unreachable'");
-    for (const start of ["async function postLeadHandoffToServer(", "async function postBuddyRestartToServer(", "export async function postToVsServer("]) {
+    assert.ok(fn(tools, "async function requestAsCaller(", "\n}\n").includes("if (e?.proofFailed) throw e;"), "requestAsCaller: a failed proof is never 'unreachable'");
+    assert.ok(fn(tools, "function postAsCaller(", "\n}\n").includes("return requestAsCaller("), "postAsCaller goes through requestAsCaller");
+    for (const [start, helper] of [
+      ["async function postLeadHandoffToServer(", "postAsCaller"],
+      ["async function postBuddyRestartToServer(", "postAsCaller"],
+      ["export async function postToVsServer(", "postAsCaller"],
+      ["export async function getFromVsServer(", "requestAsCaller"],
+    ]) {
       const body = fn(tools, start, "\n}\n");
-      assert.ok(body.includes("await postAsCaller("), `${start} goes through postAsCaller`);
+      assert.ok(body.includes(`await ${helper}(`), `${start} goes through ${helper}`);
       assert.ok(!body.includes("fetchWithLocalToken(") && !body.includes("readLocalToken(") && !body.includes("localTokenHeaders("), `${start} never touches the local token itself`);
     }
-    assert.equal((tools.match(/await fetchWithLocalToken\(/g) ?? []).length, 1, "tools.mjs sends the local token from exactly one place (postAsCaller)");
+    assert.equal((tools.match(/await fetchWithLocalToken\(/g) ?? []).length, 1, "tools.mjs sends the local token from exactly one place (requestAsCaller)");
     assert.ok(/async function commandOpen\(flags\) \{\s*const url = await requestLocalLoginUrl\(/.test(vs), "vs open goes through requestLocalLoginUrl");
     assert.ok(vs.indexOf("export async function proveLocalServer") === -1 && !vs.includes("proveLocalServer("), "cli/vs.mjs no longer calls the proof by hand (one wrapper, not two patterns)");
   });

@@ -165,58 +165,56 @@ export async function vsServerHeaders(ctx) {
   return {}; // the owner header is minted only inside fetchWithLocalToken, after the listener proved it holds the token
 }
 
-/** An agent's POST: its own headers, a plain socket (no local token leaves the process, so no loopback proof is needed). */
-async function postAsAgent(ctx, route, payload, timeoutMs, headers) {
-  const port = Number(ctx?.env?.VIBESQUAD_PORT || process.env.VIBESQUAD_PORT || 4180);
+function requestAsAgent(ctx, route, { method, body, headers, port, timeoutMs }) {
   return (ctx.fetch ?? fetch)(`http://127.0.0.1:${port}${route}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", ...headers },
-    body: payload,
-    redirect: "error",
+    method, body, headers, redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
 /**
- * POST `route` as this caller: an agent with its own headers (an incomplete (id, token) pair is a 403 thrown here, before
- * any socket opens); the owner's shell makes the listener prove it holds the local token over the one socket the request
- * then rides (X1 E4a L3 / prove-local L1) before x-vibesquad-token goes out. A failed proof is an error (`proofFailed`),
- * never a disk fallback; nothing listening is `unreachable`. Returns the raw Response.
+ * Request as this caller. Agents send their own credentials. Owners use the local-token proof before
+ * sending that token. A failed proof or incomplete agent credentials must never trigger a disk fallback.
  */
-async function postAsCaller(ctx, route, payload, timeoutMs) {
+async function requestAsCaller(ctx, route, { method, body, timeoutMs }) {
   const caller = agentCallerOf(ctx);
-  const headers = caller ? agentHeaders(caller) : null; // 403 before the try: never reported as "unreachable"
+  const agentAuth = caller ? agentHeaders(caller) : null;
+  const port = Number(ctx?.env?.VIBESQUAD_PORT || process.env.VIBESQUAD_PORT || 4180);
+  const headers = body === undefined ? {} : { "content-type": "application/json" };
   try {
-    return headers
-      ? await postAsAgent(ctx, route, payload, timeoutMs, headers)
-      : await fetchWithLocalToken(route, ownerPostInit(ctx, payload, timeoutMs));
+    return agentAuth
+      ? await requestAsAgent(ctx, route, {
+        method, body, headers: { ...headers, ...agentAuth }, port, timeoutMs,
+      })
+      : await fetchWithLocalToken(route, {
+        method, body, headers, port, ...localTokenFile(ctx), fetchImpl: ctx.fetch, timeoutMs, tokenOptional: true,
+      });
   } catch (e) {
     if (e?.proofFailed) throw e;
     throw Object.assign(new Error(`VS server unreachable: ${e?.message ?? e}`), { unreachable: true });
   }
 }
 
-/** fetchWithLocalToken options for the owner's shell: proof first, one socket, token from this home. */
-const ownerPostInit = (ctx, payload, timeoutMs) => ({
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: payload,
-  port: Number(ctx?.env?.VIBESQUAD_PORT || process.env.VIBESQUAD_PORT || 4180),
-  ...localTokenFile(ctx),
-  fetchImpl: ctx.fetch,
-  timeoutMs,
-  tokenOptional: true,
-});
+function postAsCaller(ctx, route, body, timeoutMs) {
+  return requestAsCaller(ctx, route, { method: "POST", body, timeoutMs });
+}
 
-/**
- * POST `route` on the local VS server as this caller. Connection failures throw with `unreachable: true`; a non-2xx
- * answer throws `<status>: <server error>` tagged with `status` (so a 403 reads as 403 to the agent). Returns the JSON body.
- */
-export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000 } = {}) {
-  const r = await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs);
+async function readVsServerJson(r) {
   const json = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(`${r.status}: ${json?.error ?? `server answered ${r.status}`}`), { status: r.status, body: json });
   return json;
+}
+
+/**
+ * Call the local VS server as this caller. Connection failures carry `unreachable: true` and non-2xx
+ * responses carry `status`. Returns the JSON body.
+ */
+export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000 } = {}) {
+  return readVsServerJson(await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs));
+}
+
+export async function getFromVsServer(ctx, route, { timeoutMs = 20_000 } = {}) {
+  return readVsServerJson(await requestAsCaller(ctx, route, { method: "GET", timeoutMs }));
 }
 
 /**

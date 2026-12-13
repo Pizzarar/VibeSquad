@@ -35,7 +35,7 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
-import { agentCallerOf, callTool, createContext, hasOwnerProof, lastAssistantText, postToVsServer, verifyCaller } from "../server/mcp/tools.mjs";
+import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, verifyCaller } from "../server/mcp/tools.mjs";
 import { evaluateVerdictGate } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
@@ -3398,8 +3398,13 @@ export async function commandProvider(flags, ctx = createContext(), out = (s) =>
   }
   const ids = providerSwitchIds();
   if (id && !ids.includes(id)) throw new Error(`unknown provider or route pool "${id}". See vs provider list`);
-  const disabled = action === "list" ? readDisabledProviders()
-    : (await postToVsServer(ctx, "/__vibesquad/providers/disabled", { action, id })).disabled;
+  const route = "/__vibesquad/providers/disabled";
+  const { disabled } = action === "list"
+    ? await getFromVsServer(ctx, route).catch((err) => {
+      if (!err?.unreachable) throw err;
+      return { disabled: readDisabledProviders() };
+    })
+    : await postToVsServer(ctx, route, { action, id });
   for (const key of id ? [id] : ids) out(`${key}: ${disabled.includes(key) ? "disabled" : "enabled"}\n`);
   return 0;
 }
