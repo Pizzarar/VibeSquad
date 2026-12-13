@@ -295,3 +295,46 @@ test("an unread spill puts spill-last models last and excludes invalid measured 
     assert.equal(result.exclusions.invalid, "reserved");
   }
 });
+
+test("a profileless worker is refused at hard cap and binds a lease below hard cap", async () => {
+  const slots = createDispatchSlots();
+  const usage = sample(primary, 100);
+  let create;
+  const stop = createPlugin({ startWatcher: false, usageProviders: [usage], dispatchSlots: slots, cappedProviders: {} })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  const request = () => ({
+    config: { cwd: dir, provider: primary, model: route.model, title: "Profileless worker" },
+    labels: { role: "worker" },
+  });
+  try {
+    await assert.rejects(create({ request: request() }), { code: "NO_ELIGIBLE_POOL", spawnRefused: true });
+    usage.usedPct = 10;
+    let token, settle;
+    await create({ request: request(), onDispatch: (callback, id) => { settle = callback; token = id; } });
+    assert.ok(token);
+    await settle("profileless-worker");
+    assert.equal(slots.state(primary, "worker", true).count, 1);
+    await slots.finish("profileless-worker");
+    assert.equal(slots.state(primary, "worker", true).count, 0);
+  } finally { stop(); }
+});
+
+test("profile-override checks image support on the caller's final model", async () => {
+  const row = modelRows().find(row => row.status === "active" && row.pool !== primary && row.modalities?.length === 1 && row.modalities.includes("text"));
+  let create;
+  const stop = createPlugin({ startWatcher: false, usageProviders: poolIds().map(id => sample(id, 10)), cappedProviders: {} })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  try {
+    const request = {
+      config: { cwd: dir, provider: row.pool, model: row.id, modality: "image" },
+      labels: { role: "worker", profile: "Implement", "profile-override": "1" },
+    };
+    await assert.rejects(create({ request }), {
+      code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [row.pool]: "modality" },
+    });
+  } finally { stop(); }
+});

@@ -1976,7 +1976,7 @@ export class Runner {
     if (retry && this.resume(id)) { this._pump(); return { action: 'retried' }; }
     const message = `resume did not finish starting${reason ? `: ${reason}` : ''}`;
     this.store.append(id, 'error', { message });
-    this.store.append(id, 'status', { status: 'lost', resume: true, reason: message });
+    this.store.append(id, 'status', { status: 'lost', resume: true, abandoned: true, reason: message });
     this._pump();
     return { action: 'failed', status: this.status(id)?.status ?? null };
   }

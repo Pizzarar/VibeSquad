@@ -8,6 +8,7 @@ import { isRunnerId, logHooksUnavailable } from "./runner-backend.mjs";
 const HOOK_FOR = {
   created: "agent.created",
   archived: "agent.archived",
+  abandoned: "agent.abandoned",
   turn_started: "agent.turn_started",
   turn_ended: "agent.turn_ended",
   upstream_exit: "agent.upstream_exit", // idea-504: one-time respawn of a worker that died on an upstream model-API failure

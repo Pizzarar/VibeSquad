@@ -110,7 +110,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
+import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, registryRow } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -3783,13 +3783,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
-        // Reserve against the finalized config, including the stakes model and caller overrides.
-        if (matchedProfile && (wasExplicit || legacySpill)) {
-          const pool = spawnFamily(next.provider ?? provider, next.model);
-          const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
+        // Check and reserve against the finalized config, including caller overrides.
+        const final = splitProviderModel(next.provider ?? provider, next.model);
+        const pool = spawnFamily(final.provider, final.model);
+        const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
+        const modality = config.modality ?? reqLabels.modality;
+        const modalities = registryRow(final.model)?.modalities;
+        if (modality && modalities && !modalities.includes(modality)) {
+          throw spillRefusal(key, { [pool]: "modality" });
+        }
+        if (pool && (role === "worker" || (matchedProfile && (wasExplicit || legacySpill)))) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
-          if (pool) onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
+          onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
         }
 
         return changed
@@ -4352,6 +4358,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }),
       );
+      stops.push(server.on("agent.abandoned" as any, async ({ agentId }: { agentId: string }) => {
+        await slots.finish(agentId, true).catch(e => log(`dispatch release failed: ${e}`));
+      }));
     } catch {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
     }

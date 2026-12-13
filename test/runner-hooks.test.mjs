@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, append
 import os from 'node:os';
 import path from 'node:path';
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
+import { poolIds } from "../server/headroom-spill.mjs";
 import { budget } from "./helpers/load-budget.mjs";
 
 const tmpDirs = [];
@@ -33,8 +34,14 @@ const { Runner } = await import('../runner/runner.mjs');
 const { createServer, writeDiscovery } = await import('../runner/server.mjs');
 const { RunnerClient } = await import('../server/backend/runner-client.mjs');
 const { RunnerBackend } = await import('../server/backend/runner-backend.mjs');
-const { startRunnerLifecycle, stopRunnerLifecycle } = await import('../server/backend/runner-lifecycle.mjs');
+const { startRunnerLifecycle: startLifecycle, stopRunnerLifecycle } = await import('../server/backend/runner-lifecycle.mjs');
 const { createPlugin } = await import('../server/hooks/agent-duties.ts');
+
+// These fake adapters have headroom unless a test explicitly exercises unread quota.
+const startRunnerLifecycle = ({ deps, ...opts }) => startLifecycle({
+  ...opts,
+  deps: { usageProviders: poolIds().map(id => ({ id, usedPct: 0 })), ...deps },
+});
 
 const until = async (fn, ms = 6000, what = 'condition') => {
   const end = Date.now() + budget(ms);
@@ -70,7 +77,7 @@ function fakeAdapter(starts) {
   };
 }
 
-async function boot({ agy = false } = {}) {
+async function boot({ agy = false, deps } = {}) {
   const starts = [];
   const adapters = { claude: fakeAdapter(starts) };
   if (agy) adapters['antigravity-cli'] = fakeAdapter(starts);
@@ -80,7 +87,7 @@ async function boot({ agy = false } = {}) {
   const home = tmp();
   writeDiscovery(home, { port: server.address().port, token: 't' });
   const backend = new RunnerBackend({ client: new RunnerClient({ home }), rootDir: ROOT, lanes: () => new Set(['bug-chaser']) });
-  const lifecycle = await startRunnerLifecycle({ runner: backend, startWatcher: false });
+  const lifecycle = await startRunnerLifecycle({ runner: backend, startWatcher: false, deps });
   return {
     runner, backend, starts, lifecycle,
     async close() {
@@ -883,9 +890,10 @@ test('plugin-log-leak: the hook host routes plugin logs to stderr via a module s
 });
 
 test("an idle runner archive releases the dispatch lease without a turn ending", async () => {
-  const b = await boot();
+  const file = path.join(tmp(), "dispatch-slots.json");
+  const b = await boot({ deps: { dispatchSlots: createDispatchSlots({ file }) } });
   try {
-    const slots = createDispatchSlots({ file: path.join(VS_HOME, "dispatch-slots.json") });
+    const slots = createDispatchSlots({ file });
     const pool = req().config.provider;
     const id = b.runner.create({ provider: pool, cwd: CWD, meta: { title: "Idle agent" } });
     await until(async () => (await b.backend.fetchAgent(id)).agent.status === "idle");
@@ -895,5 +903,24 @@ test("an idle runner archive releases the dispatch lease without a turn ending",
       slots.refresh();
       return slots.state(pool, "worker", true).count === 0;
     }, 6000, "dispatch lease release on idle archive");
+  } finally { await b.close(); }
+});
+
+test('a failed unwedge releases the dispatch lease and records the canary failure', async () => {
+  const b = await bootCtl();
+  const slots = createDispatchSlots();
+  try {
+    const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots, usageProviders: [] } });
+    b.tap(lc);
+    const { provider, model } = req().config;
+    const id = b.runner.create({ provider, model, cwd: b.home });
+    await until(() => b.count('agent.created', id) === 1);
+    await slots.reserve(provider, 'worker', {}, id);
+    assert.equal(slots.state(provider, 'worker', false).blocked, 'canary-in-flight');
+
+    assert.deepEqual(b.runner.unwedge(id), { action: 'failed', status: 'lost' });
+    await until(() => slots.state(provider, 'worker', false).blocked === 'canary-failed');
+    assert.equal(slots.state(provider, 'worker', true).count, 0);
+    assert.equal(b.count('agent.turn_ended', id), 0);
   } finally { await b.close(); }
 });

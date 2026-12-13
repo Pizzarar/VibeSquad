@@ -578,7 +578,7 @@ export function reduceTurn(t, e) {
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
     if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.quotaFault = undefined; }
-    return null;
+    return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
     // idea-868: the runner parked an idle process whose next prompt still waits in its family queue (to free a live slot).
@@ -1579,6 +1579,7 @@ export class RunnerBackend {
    *   { kind: 'timeline', agentId, seq, type }        a timeline entry was appended
    *   { kind: 'created' | 'turn_started', agentId, agent }
    *   { kind: 'turn_ended', agentId, agent, turnId, outcome }   outcome: { kind: 'completed' | 'cancelled' } | { kind: 'failed', error: { message } }
+   *   { kind: 'abandoned', agentId, agent }   an unwedge closed a stuck resume
    *   { kind: 'upstream_exit', agentId, agent, error, ts }   the agent exited on an upstream model-API failure (idea-442/504)
    *     (+ quota: true: its turn ended on agy's quota notice instead, the agent is parked, not exited; idea-1077)
    * Returns the unsubscribe.
