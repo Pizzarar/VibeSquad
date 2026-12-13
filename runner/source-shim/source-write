@@ -10,5 +10,5 @@ for d in $PATH; do
   if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ]; then real=$d/$cmd; break; fi
 done
 if [ -z "$real" ]; then echo "vs source-guard: missing $cmd on PATH" >&2; exit 127; fi
-NODE_OPTIONS= "${VS_SOURCE_NODE:-node}" "$dir/../cmd-guard-check.mjs" "$cmd" "$@" || exit 77
+NODE_OPTIONS= "${VS_SOURCE_NODE:-node}" "$dir/../cmd-guard-check.mjs" --source-guard "$cmd" "$@" || exit 77
 exec "$real" "$@"

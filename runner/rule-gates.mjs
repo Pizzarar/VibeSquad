@@ -123,7 +123,7 @@ export function acpGateRefusal(command, { env = process.env, cwd = process.cwd()
 
 /** The PATH gate's decision for one expanded command and its argv (R17 or worker R19). */
 export function argvRuleRefusal(cmd, args, opts) {
-  if (isLeadAgent({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
+  if (opts?.sourceGuard || isLeadAgent({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
   if (cmd === 'mkdir') return mkdirArgvRefusal(args, opts);
   return null;
 }

@@ -3,7 +3,7 @@
 // Hook entry points fail open on a broken checker. The PATH shim fails closed.
 import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { destructiveGit, msysToWin, parseGitArgv, repoKind, tokenize } from './git-guard.mjs';
+import { destructiveGit, msysToWin, parseGitArgv, repoKind, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -121,16 +121,29 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       }
       return null;
     }
-    case 'cp': case 'install': case 'ln': case 'copy-item': case 'copy': {
-      const i = args.findIndex(a => a === '-t' || a === '--target-directory');
-      return check(cwd, [i >= 0 ? args[i + 1] : args.find(a => a.startsWith('--target-directory='))?.slice(19) ?? operands.at(-1)]);
+    case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
+      let target;
+      let directories = false;
+      for (const [i, arg] of args.entries()) {
+        if (arg === '--') break;
+        if (arg === '--directory' || /^-[a-zA-Z]*d/.test(arg)) directories = true;
+        if (arg === '--target-directory') target = args[i + 1];
+        else if (arg.startsWith('--target-directory=')) target = arg.slice('--target-directory='.length);
+        else {
+          const match = /^-[a-zA-Z]*?t(.*)$/.exec(arg);
+          if (match) target = match[1] || args[i + 1];
+        }
+      }
+      // mv removes its inputs too. install -d creates every operand.
+      if (cmd === 'mv' || (cmd === 'install' && directories)) return check(cwd, [...operands, target]);
+      return check(cwd, [target ?? operands.at(-1)]);
     }
     case 'set-content': case 'add-content': case 'out-file': case 'new-item':
       return check(cwd, [operands[0]]);
     case 'sed': case 'perl':
       if (!args.some(a => /^-[a-zA-Z]*i|^--in-place/.test(a))) return null;
       break;
-    case 'touch': case 'tee': case 'mv': case 'rm': case 'mkdir': case 'rmdir':
+    case 'touch': case 'tee': case 'rm': case 'mkdir': case 'rmdir':
     case 'truncate': case 'unlink': case 'vim': case 'vi': case 'nano':
     case 'remove-item': case 'move-item': case 'clear-content': case 'tee-object':
       break;
@@ -141,8 +154,9 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
 
 export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0 } = {}) {
   if (depth > 8 || typeof command !== 'string') return null;
+  cwd = msysToWin(cwd);
   const { tokens } = tokenize(command, { env, powershell, redirects: true });
-  const nested = text => sourceCommandRefusal(text, { cwd, env, powershell, depth: depth + 1 });
+  const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1 });
   const stack = [];
   const subshells = [];
   let words = [];
@@ -158,29 +172,30 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
         const why = check(cwd, [token.text]);
         if (why) return why;
         redirect = false;
-      } else words.push(token.text);
+      } else words.push(token);
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
-    const args = words;
+    const { ws, segDir } = unwrapCommand(words, cwd, { env, powershell });
+    const at = typeof segDir === 'string' ? segDir : cwd;
+    const args = ws.map(w => w.text);
     words = [];
     redirect = false;
-    while (/^(?:[\w]+=[\s\S]*|sudo|env|command|exec|then|do|else|if|!|\{)$/.test(args[0])) args.shift();
     const cmd = path.basename(args.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
     if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
       if (cmd === 'pushd') stack.push(cwd);
       cwd = path.resolve(cwd, msysToWin(args.at(-1) || env.HOME || cwd));
     } else if (cmd === 'popd') cwd = stack.pop() ?? cwd;
-    else if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd)) {
-      const i = args.findIndex(a => /^-\w*c/.test(a));
-      const why = i >= 0 && nested(args[i + 1]);
+    else if (cmd === 'eval' || ['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd)) {
+      const script = cmd === 'eval' ? args.slice(args[0] === '--' ? 1 : 0).join(' ') : shellScript(ws)?.text;
+      const why = script && nested(script, at);
       if (why) return why;
     } else if (/^(node|python(?:\d+(?:\.\d+)?)?)$/.test(cmd)) {
       const i = args.findIndex(a => ['-c', '-e', '--eval'].includes(a));
-      const why = check(cwd, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
+      const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
       if (why) return why;
     } else {
-      const why = cmd === 'apply_patch' ? check(cwd, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd, env });
+      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env });
       if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;

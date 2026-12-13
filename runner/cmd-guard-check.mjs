@@ -3,8 +3,9 @@
 // (the reason is on stderr); any other exit (an import error, a crash) is refused by the shim too: it fails closed.
 import { argvRuleRefusal } from './rule-gates.mjs';
 
-const [cmd, ...args] = process.argv.slice(2);
-const why = argvRuleRefusal(cmd, args, { cwd: process.cwd(), env: process.env });
+const sourceGuard = process.argv[2] === '--source-guard';
+const [cmd, ...args] = process.argv.slice(sourceGuard ? 3 : 2);
+const why = argvRuleRefusal(cmd, args, { sourceGuard, cwd: process.cwd(), env: process.env });
 if (why) {
   process.stderr.write(`${why}\n`);
   process.exitCode = 77;

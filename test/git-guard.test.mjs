@@ -473,7 +473,7 @@ test('adapter: --git-guard only for role=worker (even without a drain path); lea
   assert.equal(worker.matcher, 'Bash|PowerShell');
   assert.match(worker.hooks[0].command, /^node .*drain-hook\.mjs .*drain\.json --git-guard$/);
   assert.match(start({ VS_ROLE: 'worker' }).PreToolUse[0].hooks[0].command, /^node .*drain-hook\.mjs - --git-guard$/);
-  assert.match(start({ VS_ROLE: 'lead' }, drainFile).PreToolUse[0].hooks[0].command, /drain\.json"?$/);
+  assert.match(start({ VS_ROLE: 'lead' }, drainFile).PreToolUse[0].hooks[0].command, /drain\.json"? --source-guard$/);
   assert.match(start({ VS_ROLE: 'brainstorm' }).PreToolUse[0].matcher, /Write/);
 
   // the installed command runs through a shell and refuses in the main checkout

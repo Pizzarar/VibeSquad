@@ -9,7 +9,7 @@
 // idea-767: with --git-guard (installed for role=worker agents only) the same hook also refuses destructive git in a repo's
 // main checkout (runner/git-guard.mjs). Workers always read stdin; everyone else keeps the no-drain fast path.
 // B4: it also refuses a dir created outside the managed roots (R19) and a long sleep / poll loop (R6): runner/rule-gates.mjs.
-//   node runner/drain-hook.mjs <drain.json | -> [--git-guard]
+//   node runner/drain-hook.mjs <drain.json | -> [--git-guard | --source-guard]
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -127,7 +127,7 @@ if (process.argv[1] && norm(fileURLToPath(import.meta.url)) === norm(process.arg
   // idea-673: a request drain whose request already ended (or was replaced) is lifted here, before the server's next tick.
   const drain = activeDrain(drainPath);
   const draining = Boolean(drain);
-  const sourceGuard = ['lead', 'brainstorm'].includes(process.env.VS_ROLE?.trim().toLowerCase());
+  const sourceGuard = argv.includes('--source-guard');
   if (!draining && !gitGuard && !sourceGuard) process.exit(0);
   let raw = '';
   process.stdin.setEncoding('utf8');

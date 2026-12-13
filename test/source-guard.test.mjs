@@ -170,3 +170,42 @@ for (const [id, { commandHook, editPermissionConfig: key }] of Object.entries(PR
     assert.equal(rules(linked)['src/*'], undefined);
   });
 }
+
+for (const command of [
+  'env -u VS_ROLE touch src/x', 'env -i command -p touch src/x', 'env -C src touch x',
+  'sudo -u guest touch src/x', 'exec -a label touch src/x',
+]) test('H2 ' + command, () => assert.match(sourceCommandRefusal(command, { cwd: main }), /R17/));
+
+test('H2 shim without VS_ROLE', { skip: !posix }, () => {
+  const env = agentEnv('fixture', { role: 'lead' }, base);
+  const result = spawnSync('env', ['-u', 'VS_ROLE', 'touch', 'src/env'], { cwd: main, env, encoding: 'utf8' });
+  assert.match(result.stderr, /R17/);
+  assert.equal(existsSync(join(main, 'src/env')), false);
+});
+
+test('H2 drain without VS_ROLE', { skip: !posix }, () => {
+  const [id] = Object.entries(PROVIDERS).find(([, p]) => p.commandHook === 'drain');
+  const call = launch(id, 'drain', 'lead');
+  delete call.env.VS_ROLE;
+  assert.match(run(call, 'drain', main, 'touch src/x'), /R17/);
+});
+
+for (const command of [
+  "eval 'echo hi > src/x'", "sh -c -- 'touch runner/x'", "bash -ec -o pipefail -- 'touch server/x'",
+  "zsh -c -- 'touch src/x'", 'echo hi >& src/x', 'echo hi &>src/x',
+]) test('H3 ' + command, () => assert.match(sourceCommandRefusal(command, { cwd: main }), /R17/));
+
+test('H3 preserve descriptor duplication, literal text and scoped cwd', () => {
+  for (const command of ['echo hi >&2', 'cat src/x 2>&1', 'echo ">& src/x"', 'env -C src true && touch docs/x']) {
+    assert.equal(sourceCommandRefusal(command, { cwd: main }), null);
+  }
+});
+
+for (const command of [
+  'cp -tsrc docs/a', 'mv -tsrc docs/a', 'mv --target-directory=src docs/a', 'cp --target-directory=src docs/a',
+  'install -d src/a docs/b', 'install -Dtsrc docs/a', 'install -D docs/a server/a',
+]) test('M1 ' + command, () => {
+  const [cmd, ...args] = command.split(' ');
+  assert.match(sourceArgvRefusal(cmd, args, { cwd: main }), /R17/);
+  assert.equal(sourceArgvRefusal(cmd, args, { cwd: linked }), null);
+});
