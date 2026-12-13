@@ -1,8 +1,10 @@
 // idea-909 (O3 follow-up, idea-896): read-only live-agent and orphan-provider-process diagnostics for runner GET /health.
 // Pure breakdown from runner.live + held state (idea-631 _bgHeldNow / heldSince / heldWork) + an on-demand cached process
 // snapshot (no polling loop, never kills anything).
-import { snapshotProcesses, shellCmdTail } from './background.mjs';
+import { snapshotProcesses, shellCmdTail, matchProviderProcess } from './background.mjs';
 import { PROVIDER_ALIASES } from './adapters/acp.mjs';
+
+export { matchProviderProcess };
 
 export const HEALTH_SNAPSHOT_TTL_MS = 15_000;
 export const HEALTH_SNAPSHOT_FAIL_TTL_MS = 5_000;
@@ -11,21 +13,8 @@ export const HELD_CMD_MAX = 120;
 export const ORPHAN_CMD_MAX = 160;
 
 const BUSY_STATUSES = new Set(['running', 'starting', 'initializing', 'working']);
-const JS_RUNTIMES = new Set(['node', 'bun', 'deno', 'npx']);
 const LINK_SLACK_MS = 50;
 const MAX_DEPTH = 64;
-
-const imageOf = (name) => String(name ?? '').replace(/^["']|["']$/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
-
-function firstToken(cmd) {
-  const s = String(cmd ?? '').trim();
-  if (!s) return '';
-  if (s[0] === '"' || s[0] === "'") {
-    const end = s.indexOf(s[0], 1);
-    return end > 1 ? s.slice(1, end) : s.slice(1);
-  }
-  return s.split(/\s+/)[0] ?? '';
-}
 
 /** Redacts common secret patterns from command lines before exposing them on /health. */
 export function redactCmdSecrets(text) {
@@ -63,44 +52,6 @@ export function formatHeldCmd(shells, max = HELD_CMD_MAX) {
   }
   if (!parts.length) return null;
   return cleanCmd(parts.join('; '), max);
-}
-
-/**
- * Classifies a process as a runner-managed provider process (for orphan reporting), or null.
- * Matches only executable images / runtime launchers of supported providers so shells (`bash -c "grep opencode"`)
- * and unrelated scripts are never flagged.
- */
-export function matchProviderProcess(proc) {
-  if (!proc || typeof proc !== 'object') return null;
-  const img = imageOf(proc.name);
-  const cmd = String(proc.cmd ?? '');
-  const exe = imageOf(firstToken(cmd));
-
-  if (img === 'opencode' || exe === 'opencode') return 'opencode';
-  if (JS_RUNTIMES.has(img) || JS_RUNTIMES.has(exe)) {
-    if (/(?:^|[\s"'\\/])opencode(?:\.(?:m?js|cjs))?["']?\s+(?:acp|serve)\b/i.test(cmd)) return 'opencode';
-    if (/(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i.test(cmd) &&
-        (/--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) || /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd))) {
-      return 'claude';
-    }
-    if (/(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i.test(cmd)) return 'antigravity-cli';
-    if (/@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return 'codex';
-  }
-
-  if (img === 'claude' || exe === 'claude') {
-    if (/--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) || /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd)) {
-      return 'claude';
-    }
-    return null;
-  }
-
-  if (img === 'agy' || exe === 'agy' || img === 'antigravity-cli' || exe === 'antigravity-cli') {
-    return /\bacp\b/i.test(cmd) ? 'antigravity-cli' : null;
-  }
-
-  if (img === 'codex-acp' || exe === 'codex-acp') return 'codex';
-
-  return null;
 }
 
 function validParent(child, parent) {

@@ -8,10 +8,86 @@ import { spawn } from 'node:child_process';
 import { spawnCaptureOffLoop } from './spawn-off-loop.mjs';
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'ksh', 'tcsh', 'csh', 'nu', 'cmd', 'powershell', 'pwsh']);
-const imageOf = (name) => String(name ?? '').split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+const POSIX_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'ksh', 'tcsh', 'csh']);
+const JS_RUNTIMES = new Set(['node', 'bun', 'deno', 'npx']);
+const imageOf = (name) => String(name ?? '').replace(/^["']|["']$/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+
+function firstToken(cmd) {
+  const s = String(cmd ?? '').trim();
+  if (!s) return '';
+  if (s[0] === '"' || s[0] === "'") {
+    const end = s.indexOf(s[0], 1);
+    return end > 1 ? s.slice(1, end) : s.slice(1);
+  }
+  return s.split(/\s+/)[0] ?? '';
+}
+
+/**
+ * Classifies a process as a runner-managed provider process (shared by health-diag orphan reporting and
+ * backgroundWork launcher-shell detection), or null. Matches only executable images / runtime launchers of supported
+ * providers so shells (`bash -c "grep opencode"`) and unrelated scripts are never flagged.
+ */
+export function matchProviderProcess(proc) {
+  if (!proc || typeof proc !== 'object') return null;
+  const img = imageOf(proc.name);
+  const cmd = String(proc.cmd ?? '');
+  const exe = imageOf(firstToken(cmd)).replace(/\.cmd$/, '');
+
+  if (img === 'opencode' || exe === 'opencode') return 'opencode';
+  if (JS_RUNTIMES.has(img) || JS_RUNTIMES.has(exe)) {
+    if (/(?:^|[\s"'\\/])opencode(?:\.(?:m?js|cjs))?["']?\s+(?:acp|serve)\b/i.test(cmd)) return 'opencode';
+    if (/(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i.test(cmd) &&
+        (/--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) || /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd))) {
+      return 'claude';
+    }
+    if (/(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i.test(cmd)) return 'antigravity-cli';
+    if (/@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return 'codex';
+  }
+
+  if (img === 'claude' || exe === 'claude') {
+    if (/--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) || /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd)) {
+      return 'claude';
+    }
+    return null;
+  }
+
+  if (img === 'agy' || exe === 'agy' || img === 'antigravity-cli' || exe === 'antigravity-cli') {
+    return /\bacp\b/i.test(cmd) ? 'antigravity-cli' : null;
+  }
+
+  if (img === 'codex-acp' || exe === 'codex-acp') return 'codex';
+
+  return null;
+}
+
 // A tool shell's launcher (Claude Code: shell-snapshots / CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; agy/gemini PowerShell:
 // `-Command "try { $OutputEncoding ...`) is always work, whatever its command mentions.
 const TOOL_SHELL = /shell-snapshots|CLAUDE_CODE_SHELL_LAUNCHER|\$OutputEncoding/i;
+const SHELL_META_RE = /[;&|`$()<>\r\n]/;
+const POSIX_SH_C_RE = /^(?:"[^"]+"|'[^']+'|\S+)\s+-c\s+([\s\S]+)$/;
+const POSIX_SH_SCRIPT_RE = /^(?:"[^"]+"|'[^']+'|\S+)\s+([^\s-][\s\S]*)$/;
+const CMD_C_RE = /^(?:"[^"]+"|'[^']+'|\S+)(?:\s+\/[a-z](?::\S+)?)*\s+\/c\s+([\s\S]+)$/i;
+
+// idea-2482: a shell whose command ONLY launches a provider CLI (e.g. npx's `sh -c codex-acp`, Windows
+// `cmd.exe /d /s /c codex-acp`, or a `/bin/sh /path/to/codex-acp` shim) is part of the CLI, not background work.
+// Rejects TOOL_SHELL launchers, POSIX `-l`/`-lc` tool shells (codex runs `/bin/bash -lc '<cmd>'`), and any compound
+// shell syntax (`&&`, `;`, `|`, redirects, subshells) so real agent work is never under-counted.
+function isProviderLauncherShell(p) {
+  const cmd = String(p?.cmd ?? '').trim();
+  if (!cmd || TOOL_SHELL.test(cmd)) return false;
+  const img = imageOf(p?.name);
+  let m = null;
+  if (img === 'cmd') m = CMD_C_RE.exec(cmd);
+  else if (POSIX_SHELLS.has(img)) m = POSIX_SH_C_RE.exec(cmd) ?? POSIX_SH_SCRIPT_RE.exec(cmd);
+  if (!m) return false;
+  let inner = m[1].trim();
+  if (!inner || SHELL_META_RE.test(inner)) return false;
+  if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+    inner = inner.slice(1, -1).trim();
+  }
+  if (!inner) return false;
+  return Boolean(matchProviderProcess({ name: '', cmd: inner }));
+}
 // An MCP server a CLI (or a wrapper it runs, e.g. `opencode serve`) launched, maybe via a shell (`cmd /c npx some-mcp`):
 // real launcher shapes only, never a bare "mcp" substring (`npm run test:mcp`, `node scripts/check-mcp.mjs` are work).
 const END = String.raw`(?=$|[\s"'@])`;
@@ -54,7 +130,11 @@ export function backgroundWork(procs, rootPid) {
       seen.add(c.pid);
       if (parent?.createdMs && c.createdMs && c.createdMs + Math.max(50, c.createdTolMs ?? 0, parent.createdTolMs ?? 0) < parent.createdMs) continue; // createdTolMs: ps etimes is whole seconds, read per row
       if (isSidecar(c)) continue; // at any depth: wrapper CLIs start their MCP servers one level down
-      if (SHELLS.has(imageOf(c.name))) { out.push({ pid: c.pid, name: imageOf(c.name), cmd: shellCmdTail(c.cmd, 240), ...(c.createdMs ? { createdMs: c.createdMs } : {}) }); continue; } // createdMs: a restart drain refuses holds on work started after it (Runner._drainRefusesHold)
+      if (SHELLS.has(imageOf(c.name))) {
+        if (isProviderLauncherShell(c)) { walk(c.pid); continue; } // part of the CLI itself (e.g. npx's `sh -c codex-acp`), not work; children can still be real work
+        out.push({ pid: c.pid, name: imageOf(c.name), cmd: shellCmdTail(c.cmd, 240), ...(c.createdMs ? { createdMs: c.createdMs } : {}) });
+        continue;
+      } // createdMs: a restart drain refuses holds on work started after it (Runner._drainRefusesHold)
       walk(c.pid);
     }
   };
