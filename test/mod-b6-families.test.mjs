@@ -434,7 +434,7 @@ test("r1 M1: the review's flips stay put (registered and loaded from profiles.js
     ["fable", "gemini", "claude"],
     ["gpt-6", "claude", "codex"],
     ["ollama", "claude", ""],
-    ["agy", "claude", ""],
+    ["agy", "claude", "gemini"],
   ];
   const check = () => {
     for (const [id, , fam] of FLIPS) {

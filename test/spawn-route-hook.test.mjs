@@ -333,6 +333,30 @@ test(
   }),
 );
 
+test("agy spawn overrides keep Gemini and R10 Claude models and drop GPT models", withEnv(async () => {
+  const h = harness({ cappedProviders: {} });
+  try {
+    for (const [model, expectedModel, dropped] of [
+      ["gemini-4-carbon-high", "gemini-4-carbon-high", false],
+      ["claude-opus-5-5", "claude-opus-5-5", false],
+      ["gpt-6.2-sol", DEFAULT_TIER_LADDER[A].top.model, true],
+    ]) {
+      const override = { provider: "agy", model };
+      const routed = roleSpawnProfile("Review", { stakes: "tierA-invariant", override });
+      assert.equal(routed.override.modelDropped, dropped, model);
+      assert.equal(routed.route.provider, model === "claude-opus-5-5" ? AGY : A, model);
+      const out = await h.spawn(override, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("agy", model) }) });
+      assert.deepEqual([out.config.provider, out.config.model], [A, expectedModel], model);
+      assert.equal(out.labels[ROUTE_LABEL].includes("model-dropped=family"), dropped, model);
+    }
+    const caller = await h.spawn({ provider: "agy", model: "gemini-4-carbon-high" }, { labels: LABELS("Review") });
+    assert.deepEqual([caller.config.provider, caller.config.model], [A, "gemini-4-carbon-high"]);
+    assert.match(caller.labels[ROUTE_LABEL], /reason=explicit\+ladder/);
+  } finally {
+    h.stop?.();
+  }
+}));
+
 // r2 (rn-a5cd265243b5 L1): provider + a model of another family must not launch e.g. claude/gemini-4-neon. The foreign
 // model is dropped, the provider kept with its own rung, and the metric says model-dropped=family.
 test("r2 isForeignModel: another ladder family's model is foreign; opencode vendor ids and unknown ids are not", () => {
@@ -349,6 +373,10 @@ test("r2 isForeignModel: another ladder family's model is foreign; opencode vend
     ["opencode", "gemini-4-neon", true],
     ["claude", "claude-sonnet-5-5", false],
     ["antigravity-cli", "gemini-4-neon-low", false],
+    ["agy", "gemini-4-carbon-high", false],
+    ["agy", "claude-opus-5-5", false],
+    ["agy", "gpt-6.2-sol", true],
+    ["antigravity-cli", "gpt-6.2-sol", true],
     ["opencode", "deepseek/deepseek-flash", false],
     ["opencode", "anthropic/claude-opus-5-5", false],
     ["claude", "some-unknown-model", false],

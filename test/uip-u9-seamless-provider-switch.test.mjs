@@ -38,7 +38,8 @@ test("resolveProviderSwitchTarget pins the target profile and never inverts an a
   const norm = grab(/export function normalizeProviderId[\s\S]*?\r?\n}\r?\n/, "normalizeProviderId");
   const opposite = grab(/export type OppositeProviderTarget[\s\S]*?(?=export type DrawerHeaderProps)/, "oppositeProviderTarget");
   const js = stripTypeScriptTypes(counter + norm + opposite, { mode: "strip" });
-  const dep = `import { GEMINI_TOP_MODEL } from ${JSON.stringify(new URL("../server/model-ids.mjs", import.meta.url).href)};
+  const dep = `import { providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+import { GEMINI_TOP_MODEL } from ${JSON.stringify(new URL("../server/model-ids.mjs", import.meta.url).href)};
 `;
   const modSrc = dep + js;
   const mod = await import("data:text/javascript," + encodeURIComponent(modSrc));

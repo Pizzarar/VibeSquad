@@ -237,9 +237,12 @@ test("6. oppositeProviderTarget and switch buttons in DrawerHeader.tsx and Hando
   const endMarker = "export type DrawerHeaderProps";
   const endIdx = drawerSrc.indexOf(endMarker);
   assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate oppositeProviderTarget block in DrawerHeader.tsx");
-  const tsSnippet = drawerSrc.slice(startIdx, endIdx);
+  const normalize = drawerSrc.match(/export function normalizeProviderId[\s\S]*?\r?\n}\r?\n/)?.[0];
+  assert.ok(normalize);
+  const tsSnippet = normalize + drawerSrc.slice(startIdx, endIdx);
   // src imports GEMINI_TOP_MODEL from server/model-ids.mjs; the extracted snippet gets the same value inline.
-  const jsSnippet = `const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
+  const jsSnippet = `import { providerOfRouteName } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
 ${stripTypeScriptTypes(tsSnippet)}`;
   const mod = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(jsSnippet)}`);
 

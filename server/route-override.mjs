@@ -1,8 +1,8 @@
 // H1 (PLAN_PER_ROLES_LADDER_1125 R1 fix, idea-974): the label that carries a caller's own provider/model on a role-name
 // spawn from spawn_worker (server/mcp/tools.mjs) to the spawn hook (server/hooks/agent-duties.ts). Kept light: tools.mjs
 // loads it eagerly and must stay instant on `initialize` / `tools/list`. Routing itself: spawn-route.mjs roleSpawnProfile.
-// The only import is the provider-family helper (stakes-ladder.mjs, itself light: no profiles load).
 import { routeProviderFamily } from "./stakes-ladder.mjs";
+import { lineageOfModel } from "./provider-registry.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
 
 /**
@@ -41,6 +41,8 @@ export function isForeignModel(provider, model) {
   const prov = routeProviderFamily(provider);
   // R10: agy runs Claude (agy-claude family): a claude-opus/sonnet id on antigravity-cli or agy-claude is its own.
   if ((prov === "antigravity-cli" || prov === AGY_CLAUDE_FAMILY) && isAgyClaudeModel(m)) return false;
+  // GPT lineage can appear in Antigravity telemetry, but it is foreign to the Gemini spawn route.
+  if (prov === "antigravity-cli" && lineageOfModel(m) === "codex") return true;
   const fam = routeProviderFamily(m);
   if (!m || !prov || !LADDER_FAMILIES.has(fam) || fam === prov) return false;
   return !(prov === "opencode" && m.includes("/"));
