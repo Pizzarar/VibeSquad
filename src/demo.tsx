@@ -224,7 +224,7 @@ export function demoTimeline(agentId: string): { item: unknown; seqStart: number
   const agy = agyTimeline(agentId);
   if (agy.length) return agy.map((e, i) => ({ ...e, seqStart: i }));
   const items = [
-    { type: "user_message", text: "Run the neon-noir Painter + Director loop. Painter renders a 4x gallery PNG; Director critiques against the brief." },
+    { type: "user_message", text: "Run the neon-noir Painter + Director loop. Painter renders a 2x gallery PNG of up to 3 sprites and overwrites it each round. Director critiques the current gallery against the brief." },
     { type: "assistant_message", text: "Dispatching Art Painter - Opus and Art Director - Gemini. Painter draws and renders the gallery; Director judges the PNG and returns numbered fixes." },
     { type: "tool_call", name: "Grep", status: "completed", detail: { query: "palette" } },
     { type: "tool_call", name: "PowerShell", status: "completed", detail: { type: "shell", command: "node scripts/check-cast.mjs" } },

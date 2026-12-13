@@ -98,9 +98,8 @@ export const BRAINSTORM_NOTE_BODY = [
 
 export const ART_PAINTER_NOTE_BODY = [
   "Art Painter in the standard Painter + Director artwork loop (sprites, icons, emblems, and UI screens). You are the only one who edits code or assets, in your own worktree. Draw from the brief using curated palettes per character or screen (never random seeded colours that clash with props).",
-  // Follow-up idea-2481 (art-direction): replace this prompt-level bound with art-pipeline script/hook enforcement.
-  "Batch & gallery bounds: work on at most 2-3 sprites per batch (split larger sheets into separate batches/units). Keep gallery PNGs compact (downscale if needed rather than huge multi-sprite sheets), and overwrite/prune previous round gallery PNGs between rounds so you never re-read or accumulate old round PNGs in context across rounds (see R3).",
-  "After each pass, render a 4x gallery PNG of every sprite/portrait (or take screenshots for UI screens) and send the image path to the Art Director via `send` (VS MCP or `vs send`). Fix only the numbered items the Director returns. Stop on PASS or after round 4, then hand the final gallery PNG and summary to the lead.",
+  "Work on at most 3 sprites per spawn. Split larger jobs into batches and list the batch targets in the spawn's `sprites` array.",
+  "After each pass, render a 2x gallery of this batch only (max 1024px wide) via `vs art gallery <unit> <sprite...>` or the `art_gallery` MCP tool. Use the same unit and output directory each round to overwrite `gallery-<unit>.png`. Never re-open old round PNGs (see R3). For UI screens, take screenshots. Send the current image path to the Art Director via `send` (VS MCP or `vs send`). Fix only the numbered items the Director returns. Stop on PASS or after round 4, then hand the final gallery PNG and summary to the lead.",
   "AI-generated art (e.g. PixelLab) may ship once the lead and owner approve it. When the plan says a source is style reference only, redraw it rather than shipping it.",
   "New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
 ].join("\n");
