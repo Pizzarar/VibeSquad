@@ -29,18 +29,13 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { ROUTE_POOLS } from "./provider-registry.mjs";
+import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
 export const PROFILES_BACKUP_SUFFIX = ".bak-p5";
 
-// Historical snapshots, independent of today's registry and pack ordering.
-const coordinatorDefaults = [
-  ["claude", "antigravity-cli", "opencode"],
-  ["claude", "antigravity-cli", "codex", "opencode"],
-  ["claude", "antigravity-cli"],
-];
+const packProviderByName = new Map(DEFAULT_PACK_PROFILES.map(({ name, provider }) => [name, provider]));
 
 /**
  * role -> provider -> v1 profile names to copy that provider's mode from, first found wins (user file, then the shipped
@@ -54,28 +49,13 @@ export const ROLE_MODE_SOURCES = deepFreeze({
     }
     return [role, sources];
   })),
-  planner: { claude: ["Planner - Sonnet"], "antigravity-cli": ["Lead - Gemini"], opencode: ["Senior Reasoning - DSP"] },
-  implement: {
-    claude: ["Implement - Sonnet"],
-    "antigravity-cli": ["Implement - Gemini (trial)", "Lead - Gemini"],
-    opencode: ["Work Order - DSP"],
-  },
-  "work-order": { opencode: ["Work Order - DSP"], claude: ["Implement - Sonnet"], "antigravity-cli": ["Lead - Gemini"] },
-  review: { "antigravity-cli": ["Review - Gemini"], claude: ["Review - Sonnet"], opencode: ["Work Order - DSP"] },
-  // R1 fu: no Gemini UX profile ships; the Gemini mode is the visual-judging Art Director's (a cross-role hop, so the
-  // prompt stays the role's own UX brief).
-  "ux-review": { claude: ["UX Reviewer - Opus"], "antigravity-cli": ["Art Director - Gemini"] },
-  "pre-check": { "antigravity-cli": ["Pre-check - Flash"], claude: ["Check - Haiku"], opencode: ["Audit - DSF"] },
-  "art-director": {
-    "antigravity-cli": ["Art Director - Gemini"],
-    claude: ["Art Painter - Opus"],
-    opencode: ["Work Order - DSP"],
-  },
-  "art-painter": {
-    claude: ["Art Painter - Opus"],
-    "antigravity-cli": ["Art Director - Gemini"],
-    opencode: ["Work Order - DSP"],
-  },
+  ...Object.fromEntries(Object.entries(LEGACY_ROLE_MODE_NAMES).map(([role, groups]) => [
+    role,
+    Object.fromEntries(groups.flatMap(names => {
+      const provider = names.map(name => packProviderByName.get(name)).find(Boolean);
+      return provider ? [[provider, names]] : [];
+    })),
+  ])),
 });
 
 function deepFreeze(o) {
@@ -143,7 +123,7 @@ export function buildRolesFromProfiles(profilesInput) {
     const own = {}; // provider -> same-role source (its prompt/tools may differ per provider)
     // Carry explicit-only modes too, without adding trial providers to automatic routing.
     // Keep the original base prompt and per-provider overrides across changes to routing order.
-    const sourcesInOrder = key === "lead" || key === "brainstorm" ? coordinatorDefaults[0] : [];
+    const sourcesInOrder = key === "lead" || key === "brainstorm" ? LEGACY_COORDINATOR_DEFAULTS[0] : [];
     for (const fam of new Set([...sourcesInOrder, ...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
       const src = pick(ROLE_MODE_SOURCES[key]?.[fam] ?? []);
       const fallback = def.modes[fam] ?? {};
@@ -319,7 +299,7 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
     // R1 persisted the worker defaults in the same order as the legacy mode sources.
     // Upgrade only exact copies. A custom order or subset remains authoritative.
     const prior = key === "lead" || key === "brainstorm"
-      ? coordinatorDefaults : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
+      ? LEGACY_COORDINATOR_DEFAULTS : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
     const stored = fill?.providers;
     if (Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };

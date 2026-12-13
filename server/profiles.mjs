@@ -22,8 +22,8 @@ import {
 } from "./provider-failover.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
-import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
-import { PROVIDER_IDS } from "./provider-registry.mjs";
+import { migrateModelId } from "./model-ids.mjs";
+import { PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS } from "./provider-registry.mjs";
 
 export {
   COUNTERPART_PROFILES,
@@ -131,26 +131,26 @@ const CAUSE_GATE_NOTE =
 const VERDICT_LINE_NOTE =
   "Final verdict line: end with exactly one line `PASS|FAIL H/M/L <sha>`, where H/M/L are numeric high/medium/low finding counts and <sha> is the branch tip commit hash (e.g. `PASS 0/1/2 abc1234`). For a docs-only review of untracked lane docs (no commit), put a docs target in the sha slot instead: `docs:<repo-relative path>` (e.g. `PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md`) or a bare repo-relative path ending in `.md` (e.g. `PASS 0/0/0 EXP3.md`).";
 
+// Bodies with review routing use the family and provider of the shipped profile.
 const NOTE_BODIES = {
-  ...Object.fromEntries(COORDINATOR_PROFILES.map(p => [p.name, coordinatorBody(p, LEAD_NOTE_BODY, BRAINSTORM_NOTE_BODY)])),
-  "Spec - Opus": [
+  "Spec - Opus": ({ family }) => [
     'Writes specs for new systems and final revisions after review: behavior, invariants, edge cases. Writes draft spec files in its own folder only; the lead files them. Never edits source. Every open design question goes in an "Owner decisions" section with options and a recommendation; never decide one yourself.',
-    reviewLineFor("claude") + " Small first drafts may come from a Planner on another family; Review routes those by their writer the same way.",
+    reviewLineFor(family) + " Small first drafts may come from a Planner on another family; Review routes those by their writer the same way.",
   ].join("\n"),
   "Planner - Sonnet":
     "Turns one block into a work order that an Implement worker can execute exactly. Read the spec and the code, quote the current line for every step (file:line), list the files exhaustively, and give exact verification commands with expected results. Write only the work-order file at the path the lead gives. Never edit source or decide design: if the order needs a design call, stop and report it. Keep it under ~150 lines. Skip blocks of one file or less (those go straight to Implement at stakes=mechanical). If the repo has a work-order template, use it.",
-  "Implement - Sonnet": [
+  "Implement - Sonnet": ({ family }) => [
     "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.",
-    reviewLineFor("claude"),
+    reviewLineFor(family),
   ].join("\n"),
-  "Implement - Opus": [
+  "Implement - Opus": ({ family }) => [
     "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.",
-    reviewLineFor("claude"),
+    reviewLineFor(family),
   ].join("\n"),
-  "Work Order - DSP": [
+  "Work Order - DSP": ({ family }) => [
     "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.",
     "Report: raw terminal output, `git diff --stat`, test pass/fail counts and commit hashes.",
-    reviewLineFor("deepseek"),
+    reviewLineFor(family),
   ].join("\n"),
   "Mechanical - DSF": [
     `Low-judgment DeepSeek worker, only when DeepSeek is asked for by name (mechanical work goes to Implement at stakes=mechanical: ${MECHANICAL_MODEL_ORDER}): renames, tests against an existing spec, data or config edits, behavior-neutral refactors, follow-up cleanups, one-file blocks, and scripted measurement runs under a read-only brief. Never touch Tier A areas; stop and report on any design decision.`,
@@ -158,15 +158,15 @@ const NOTE_BODIES = {
   ].join("\n"),
   "Audit - DSF":
     "Read-only census and audits: enumerate usages, map dependencies, inventory files, find dead code. The DeepSeek hop of the Pre-check role. Never edit files. Report raw findings with file:line, not prose summaries. Mark anything unverifiable UNVERIFIED. Runs that need to execute tools go to Implement at stakes=mechanical (this profile is in plan mode).",
-  "Review - Sonnet": [
-    "Claude-family reviewer (Review with provider=claude). " + reviewerDutyText("claude"),
+  "Review - Sonnet": ({ id, family }) => [
+    `${MODEL_FAMILIES[family].label}-family reviewer (Review with provider=${id}). ` + reviewerDutyText(family),
     "Read-only: verify the diff, invariants and scope, confirm the verification output is real and matches the claims, and rerun the tests yourself. Gates merges.",
     REVIEW_CONTEXT_BUDGET_NOTE,
     VERDICT_LINE_NOTE,
     CAUSE_GATE_NOTE,
   ].join("\n"),
-  "Review - Gemini":
-    reviewerDutyText("gemini") + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE,
+  "Review - Gemini": ({ family }) =>
+    reviewerDutyText(family) + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE,
   "Check - Haiku": [
     PRE_CHECK_ROUTING_TEXT,
     "",
@@ -196,8 +196,13 @@ const NOTE_BODIES = {
 
 export function buildDefaultPackNotesMap() {
   const map = {};
-  for (const [name, body] of Object.entries(NOTE_BODIES)) {
-    map[name] = `${SHARED_NOTE_PREFIX}\n\n${body}`;
+  for (const p of COORDINATOR_PROFILES) {
+    map[p.name] = `${SHARED_NOTE_PREFIX}\n\n${coordinatorBody(p, LEAD_NOTE_BODY, BRAINSTORM_NOTE_BODY)}`;
+  }
+  for (const { name, provider } of PACK_WORKER_PROFILES) {
+    const note = NOTE_BODIES[name];
+    const body = typeof note === "function" ? note(PROVIDERS[provider]) : note;
+    if (body) map[name] = `${SHARED_NOTE_PREFIX}\n\n${body}`;
   }
   return map;
 }
@@ -205,226 +210,9 @@ export function buildDefaultPackNotesMap() {
 const DEFAULT_NOTES_MAP = buildDefaultPackNotesMap();
 
 export const DEFAULT_PACK_PROFILES = [
-  ...COORDINATOR_PROFILES.map(p => ({ ...p, notes: DEFAULT_NOTES_MAP[p.name] })),
-  {
-    id: "agent_profile_mvudgq9z_vbjndxtxxfg",
-    name: "Spec - Opus",
-    role: "worker",
-    icon: "fileText",
-    color: "indigo",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Spec - Opus"],
-  },
-  {
-    id: "agent_profile_mvudhaxu_z0e5uc53htl",
-    name: "Planner - Sonnet",
-    role: "worker",
-    icon: "compass",
-    color: "emerald",
-    provider: "claude",
-    model: "claude-sonnet-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Planner - Sonnet"],
-  },
-  {
-    id: "agent_profile_mut1e4lx_us7pdrypi8q",
-    name: "Implement - Sonnet",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    icon: "terminal",
-    color: "orange",
-    provider: "claude",
-    model: "claude-sonnet-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Implement - Sonnet"],
-  },
-  {
-    id: "agent_profile_mut1ermy_d30l6lq8qeh",
-    name: "Implement - Opus",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    icon: "terminal",
-    color: "orange",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Implement - Opus"],
-  },
-  {
-    id: "agent_profile_mvudibrj_5i1m1t2onb9",
-    name: "Work Order - DSP",
-    role: "worker",
-    icon: "terminal",
-    color: "blue",
-    provider: "opencode",
-    model: "deepseek/deepseek-v4-pro",
-    modeId: "build",
-    thinkingOptionId: "high",
-    featureValues: {
-      auto_accept: true,
-    },
-    notes: DEFAULT_NOTES_MAP["Work Order - DSP"],
-  },
-  {
-    id: "agent_profile_mut1pwtx_5vn0k6kykj",
-    name: "Mechanical - DSF",
-    role: "worker",
-    icon: "wrench",
-    color: "blue",
-    provider: "opencode",
-    model: "deepseek/deepseek-flash",
-    modeId: "build",
-    thinkingOptionId: "default",
-    featureValues: {
-      auto_accept: true,
-    },
-    notes: DEFAULT_NOTES_MAP["Mechanical - DSF"],
-  },
-  {
-    id: "agent_profile_mut1qpl3_5g9byvuwmd",
-    name: "Audit - DSF",
-    role: "worker",
-    icon: "fileText",
-    color: "blue",
-    provider: "opencode",
-    model: "deepseek/deepseek-flash",
-    modeId: "plan",
-    thinkingOptionId: "default",
-    featureValues: {
-      auto_accept: true,
-    },
-    notes: DEFAULT_NOTES_MAP["Audit - DSF"],
-  },
-  {
-    id: "agent_profile_mut1flqr_vtuwucehsdk",
-    name: "Review - Sonnet",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    icon: "search",
-    color: "orange",
-    provider: "claude",
-    model: "claude-sonnet-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Review - Sonnet"],
-  },
-  {
-    id: "agent_profile_mvdsk3gf_8xrqtncy3ly",
-    name: "Review - Gemini",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    icon: "search",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "default",
-    thinkingOptionId: "medium",
-    featureValues: {
-      approvalPolicy: "skip",
-    },
-    notes: DEFAULT_NOTES_MAP["Review - Gemini"],
-  },
-  {
-    id: "agent_profile_mvwio5b4_e8sm15468n",
-    name: "Check - Haiku",
-    role: "worker",
-    provider: "claude",
-    model: "claude-haiku-5-5",
-    modeId: "auto",
-    thinkingOptionId: "low",
-    notes: DEFAULT_NOTES_MAP["Check - Haiku"],
-  },
-  {
-    id: "agent_profile_mvudk4px_3gkch41gmqx",
-    name: "Pre-check - Flash",
-    role: "worker",
-    icon: "search",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_CHEAP_MODEL,
-    modeId: "default",
-    thinkingOptionId: "low",
-    featureValues: {
-      approvalPolicy: "skip",
-    },
-    notes: DEFAULT_NOTES_MAP["Pre-check - Flash"],
-  },
-  {
-    id: "agent_profile_mvudixp2_tgnpgduunt",
-    name: "Scout - Flash",
-    role: "worker",
-    icon: "search",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_CHEAP_MODEL,
-    modeId: "plan",
-    thinkingOptionId: "low",
-    featureValues: {
-      approvalPolicy: "skip",
-    },
-    notes: DEFAULT_NOTES_MAP["Scout - Flash"],
-  },
-  {
-    id: "agent_profile_mvso6xcl_hk9afi1fz2r",
-    name: "Art Director - Gemini",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    icon: "palette",
-    color: "emerald",
-    provider: "antigravity-cli",
-    model: GEMINI_TOP_MODEL,
-    modeId: "accept-edits",
-    thinkingOptionId: "medium",
-    featureValues: {
-      approvalPolicy: "skip",
-      sandbox: "off",
-      shareMcp: "off",
-    },
-    notes: DEFAULT_NOTES_MAP["Art Director - Gemini"],
-  },
-  {
-    id: "agent_profile_mvwjrb2k_enr1rgj8hg5",
-    name: "Art Painter - Opus",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["Art Painter - Opus"],
-  },
-  {
-    id: "agent_profile_mvubmm57_98bxdnpwdc8",
-    name: "Senior Reasoning - DSP",
-    role: "worker",
-    icon: "brain",
-    color: "sky",
-    provider: "opencode",
-    model: "deepseek/deepseek-v4-pro",
-    modeId: "build",
-    thinkingOptionId: "high",
-    notes: DEFAULT_NOTES_MAP["Senior Reasoning - DSP"],
-  },
-  {
-    id: "agent_profile_muxrvw01_ux0reviewer",
-    name: "UX Reviewer - Opus",
-    mcpExtras: ["playwright"],
-    role: "worker",
-    icon: "search",
-    color: "emerald",
-    provider: "claude",
-    model: "claude-opus-5-5",
-    modeId: "auto",
-    thinkingOptionId: "medium",
-    notes: DEFAULT_NOTES_MAP["UX Reviewer - Opus"],
-  },
-];
+  ...COORDINATOR_PROFILES,
+  ...PACK_WORKER_PROFILES,
+].map(p => ({ ...structuredClone(p), notes: DEFAULT_NOTES_MAP[p.name] ?? SHARED_NOTE_PREFIX }));
 
 export const DEFAULT_PROFILES = DEFAULT_PACK_PROFILES;
 

@@ -14,8 +14,8 @@ import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, customProviders, poolOfRun } from "./provider-registry.mjs";
-import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, OPENCODE_GO_PREFIX } from "./model-ids.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun } from "./provider-registry.mjs";
+import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { capKin, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -72,16 +72,16 @@ function runVersion(file, args, execImpl) {
 
 // M1: codex is probed with the exact command the launcher uses (codexAcpLaunch). The npx fallback must never download:
 // `--no-install --offline` only succeeds when the package is already in the npm cache.
-async function probeCodex({ execImpl, resolveImpl }) {
+async function probeCodex(provider, { execImpl, resolveImpl }) {
   const l = codexAcpLaunch({ resolveImpl });
   if (l.via === "bin") {
     const v = await runVersion(l.resolved.file, l.resolved.args, execImpl);
-    return v.ok ? { provider: "codex", available: true, version: v.version } : { provider: "codex", available: false, error: v.error };
+    return v.ok ? { provider, available: true, version: v.version } : { provider, available: false, error: v.error };
   }
   const hint = `codex-acp not installed (npm i -g ${CODEX_ACP_PACKAGE})`;
-  if (!l.resolved) return { provider: "codex", available: false, error: hint };
+  if (!l.resolved) return { provider, available: false, error: hint };
   const v = await runVersion(l.resolved.file, [...l.resolved.args, "--no-install", "--offline", CODEX_ACP_PACKAGE], execImpl);
-  return v.ok ? { provider: "codex", available: true, version: v.version } : { provider: "codex", available: false, error: hint };
+  return v.ok ? { provider, available: true, version: v.version } : { provider, available: false, error: hint };
 }
 
 /** custom-provider-adapters: a custom ACP agent is available when its command resolves on PATH (it need not answer --version). */
@@ -96,7 +96,7 @@ function probeCustom(provider, launch, { resolveImpl }) {
 
 async function probeOne(provider, { execImpl, resolveImpl }) {
   probeRuns++;
-  if (provider === "codex") return probeCodex({ execImpl, resolveImpl });
+  if (REGISTRY_PROVIDERS[provider]?.catalog?.probe === "acp-package") return probeCodex(provider, { execImpl, resolveImpl });
   const custom = !PROBE_COMMANDS[provider] ? customProviders().get(provider)?.launch : null;
   if (custom) return probeCustom(provider, custom, { resolveImpl });
   let r;
@@ -330,7 +330,7 @@ export function buildCatalog({ probes, home, codexCachePath } = {}) {
     };
     for (const [mid, label] of BASE_MODELS[id] ?? []) add(mid, label, "built-in");
     for (const m of cachedModelLists()[id]?.models ?? []) add(m.id, m.label, "cli probe");
-    if (id === "codex") { // codex-model-list-refresh: the account catalog file (listed rows), else the typed gpt-6.x fallback
+    if (REGISTRY_PROVIDERS[id]?.catalog?.models === "account-cache") { // codex-model-list-refresh: the account catalog file (listed rows), else the typed gpt-6.x fallback
       const c = codexListedModels(codexCachePath ? { path: codexCachePath } : {});
       for (const m of c.models) add(m.id, m.label, c.source);
     }
@@ -1060,12 +1060,16 @@ const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
 // readLimits lives in ./limits-read.mjs (G2 idea-1012: a leaf module, so the spawn hook reads it without this catalog).
 export { readCredits, readLimits } from "./limits-read.mjs";
 
-const AGY_THIRD_PARTY_POOL = "antigravity-cli/claude-gpt";
+const sharedUsagePoolById = new Map(PROVIDER_IDS.flatMap(id => {
+  const pool = REGISTRY_PROVIDERS[id].usageTable?.sharedPool;
+  return pool ? [[pool.id, { provider: id, models: pool.models }]] : [];
+}));
 /** Attribute the Antigravity 3rd-party (Claude/GPT) pool to VibeSquad agents: antigravity-cli agents running claude or gpt models. */
 export function withPoolAgents(limits, agents) {
   return limits.map((l) => {
-    if (l.provider !== AGY_THIRD_PARTY_POOL) return l;
-    const ids = agents.filter((a) => a.provider === "antigravity-cli" && /^(claude|gpt)/i.test(a.model || "")).map((a) => a.agentId);
+    const pool = sharedUsagePoolById.get(l.provider);
+    if (!pool) return l;
+    const ids = agents.filter(a => a.provider === pool.provider && pool.models.test(a.model || "")).map(a => a.agentId);
     return { ...l, poolAgents: { count: ids.length, agentIds: ids, text: ids.length ? `${ids.length} VibeSquad agent${ids.length === 1 ? "" : "s"}` : "0 VibeSquad agents (used outside VibeSquad)" } };
   });
 }
@@ -2824,15 +2828,22 @@ const OPUS_BLENDED_IN_FALLBACK_PER_MT = 0.85; // ~90% cache-read blend, used whe
 const OPUS_MODEL_RE = /^claude-(?:opus|fable)/i;
 const BRIEF_TOKENS = 5000; // isolated workers each carry a <5k brief (spec)
 
-/** Implementer provider -> one of the workflow families: gemini | claude | dsp | null. */
+const usageWorkflowFamilies = Object.entries(MODEL_FAMILIES).filter(([, family]) => family.workflow?.usageProviderAlias);
+const usageWorkflowProviders = new Map(PROVIDER_IDS.flatMap(id => {
+  const provider = REGISTRY_PROVIDERS[id];
+  return provider.usageWorkflow ? [id, ...provider.usageWorkflow.aliases].map(alias => [alias, provider]) : [];
+}));
+
+/** Workflow family for historical usage records, including their legacy aliases and bucket names. */
 function providerFamily(provider, model) {
-  const p = String(provider ?? "").toLowerCase();
-  // R10: Claude on agy (antigravity-cli + claude-opus/sonnet id) is Claude work: its reviewer family is claude.
-  if ((p === "antigravity-cli" || p === "agy") && /^claude-(?:opus|sonnet)-/i.test(String(model ?? "").trim())) return "claude";
-  if (p === "antigravity-cli" || p === "agy" || p.includes("antigravity") || p.includes("gemini")) return "gemini";
-  if (p === "claude") return "claude";
-  if (p === "opencode" || p.includes("deepseek") || p.includes("dsp")) return "dsp";
-  return p || null;
+  const id = String(provider ?? "").toLowerCase();
+  const configured = usageWorkflowProviders.get(id);
+  const override = configured?.usageWorkflow.modelFamily;
+  if (override?.[1].test(String(model ?? "").trim())) return override[0];
+  const family = (configured ?? REGISTRY_PROVIDERS[id])?.family;
+  if (family) return MODEL_FAMILIES[family]?.workflow?.usageFamily ?? family;
+  const alias = usageWorkflowFamilies.find(([, row]) => row.workflow.usageProviderAlias.test(id));
+  return (alias?.[1].workflow.usageFamily ?? alias?.[0] ?? id) || null;
 }
 
 /** The reviewer run attributed to a merged unit (idea-300): the reviewer run(s) in the unit's worktree (else the lane's
@@ -2849,8 +2860,11 @@ function attributeReviewerAgent(unit, implementer, index) {
   return revs.slice().sort((x, y) => (y.createdAt ?? 0) - (x.createdAt ?? 0))[0];
 }
 
+const legacyReviewerId = Object.keys(MODEL_FAMILIES).find(id => MODEL_FAMILIES[id].workflow?.legacyReviewerFallback);
+const legacyReviewerFamily = legacyReviewerId ? `${legacyReviewerId}-review` : "unknown-review";
+
 /** usa-86: the one reviewer-less shim: an "unknown-review" unit keeps the legacy "gemini-review" name in workflow modes and byWorkflow groups. */
-function wfReviewerFamily(reviewerFamily) { return reviewerFamily === "unknown-review" ? "gemini-review" : reviewerFamily; }
+function wfReviewerFamily(reviewerFamily) { return reviewerFamily === "unknown-review" ? legacyReviewerFamily : reviewerFamily; }
 
 /** Reviewer family for a merged unit: the attributed reviewer run's provider -> `${providerFamily}-review`. No reviewer run found:
  * "unknown-review" when the unit was reviewed (reviewRounds > 0) or the implementer is known (usa-86: no longer assumed Gemini, so a
@@ -2867,7 +2881,7 @@ function attributeReviewerFamily(unit, implementer, reviewer) {
  * (2) the attributed implementer run's `wf` label (stamped at dispatch by wf-label.mjs), (3) derived dynamically as
  * `${implModel} · ${stakes} -> ${reviewerFamily}` (usa-29). No tag and no implementer = "unattributed". An empty or
  * "unknown" wf label falls through to derived. Returns `{ mode, source }` with source "tag" | "label" | "derived". */
-function classifyWorkflow(unit, implementer, reviewerFamily = "gemini-review") {
+function classifyWorkflow(unit, implementer, reviewerFamily = legacyReviewerFamily) {
   const m = WF_TAG_RE.exec(unit?.subject ?? "");
   if (m) return { mode: m[1].trim().toLowerCase() || "unattributed", source: "tag" };
   if (!implementer) return { mode: "unattributed", source: "derived" };
@@ -2877,7 +2891,7 @@ function classifyWorkflow(unit, implementer, reviewerFamily = "gemini-review") {
 }
 
 /** String form for the per-unit ledger field; `classifyWorkflow` is the single source of the precedence logic. */
-function classifyWorkflowMode(unit, implementer, reviewerFamily = "gemini-review") {
+function classifyWorkflowMode(unit, implementer, reviewerFamily = legacyReviewerFamily) {
   return classifyWorkflow(unit, implementer, reviewerFamily).mode;
 }
 
@@ -3718,8 +3732,12 @@ export function oneShotReviewRun(cmd, args, { promptFile = false } = {}) {
       }
     });
 }
-const defaultRunOpus = oneShotReviewRun("claude", ["-p", "--model", "claude-opus-5-5"]);
-const defaultRunGemini = oneShotReviewRun("agy", ["-p"], { promptFile: true });
+const usageReviewRunners = Object.values(REGISTRY_PROVIDERS).flatMap(({ cli, usageReview }) => {
+  if (!usageReview) return [];
+  const { recordKey, overrideOption, args, modelKey } = usageReview;
+  const run = oneShotReviewRun(cli, modelKey ? [...args, modelIdByKey(modelKey)] : args, usageReview);
+  return [{ recordKey, overrideOption, run }];
+});
 
 // ---------------------------------------------------------------- usa-15 / usa-19: auto-route review bullets to perfection inbox
 
@@ -3874,7 +3892,7 @@ const isBugLaneId = (laneId) => BUG_LANE_FALLBACK_IDS.includes(String(laneId || 
  * an existing card (findReviewMatch), including one filed earlier in this run, is recorded on that card instead.
  * Returns the enqueued card ids (never throws).
  */
-async function routeReviewToInbox(opusResult, geminiResult, dir, nowMs) {
+async function routeReviewToInbox(results, dir, nowMs) {
   const sent = [];
   if (!dir || isForbiddenRealHome(dir)) return sent;
   const thisRun = new Set(); // card ids filed or counted by this run: both models reporting a finding is one sighting
@@ -3896,17 +3914,16 @@ async function routeReviewToInbox(opusResult, geminiResult, dir, nowMs) {
       }
     }
   };
-  await process(opusResult, "usage-review:opus");
-  await process(geminiResult, "usage-review:gemini");
+  for (const [name, result] of results) await process(result, `usage-review:${name}`);
   return sent;
 }
 
 /**
- * Run one Opus + Gemini usage review (parallel, one-shot). `runOpus`/`runGemini` default to the real CLIs and refuse
+ * Run the registered usage reviewers in parallel. `runOpus`/`runGemini` default to the real CLIs and refuse
  * under a test runner; inject fakes in tests. One provider failing never loses the other. Appends one record to
  * usage-reviews.jsonl. A second call while one is running returns the in-flight promise (never a second spawn).
  */
-export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGemini, promptPath, now = Date.now } = {}) {
+export function runUsageReview({ home, trigger = "manual", usage, promptPath, now = Date.now, ...options } = {}) {
   if (usageReviewInFlight) return usageReviewInFlight;
   usageReviewInFlight = (async () => {
     try {
@@ -3914,8 +3931,6 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
       const last = latestUsageReview(home);
       const sinceMs = last ? toMs(last.at) : null;
       const prompt = buildUsageReviewPrompt(usage, { home, sinceMs, previousReview: last, promptPath });
-      const opusRun = runOpus ?? defaultRunOpus;
-      const geminiRun = runGemini ?? defaultRunGemini;
       // idea-319 fix1: retry a provider call once, only on an explicit `timedOut` flag from the killTree timer (never by
       // matching error text), and give the retry half the original budget so the two attempts total <= 1.5x timeoutMs.
       const withTimeoutRetry = (run) => async ({ prompt, timeoutMs }) => {
@@ -3924,15 +3939,15 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         if (first.ok || first.timedOut !== true) return first;
         return attempt(Math.floor(timeoutMs / 2));
       };
-      const results = await Promise.all([
-        withTimeoutRetry(opusRun)({ prompt, timeoutMs }),
-        withTimeoutRetry(geminiRun)({ prompt, timeoutMs }),
-      ]);
-      for (const [name, r] of [["opus", results[0]], ["gemini", results[1]]]) {
+      const results = await Promise.all(usageReviewRunners.map(async ({ recordKey, overrideOption, run }) => [
+        recordKey,
+        await withTimeoutRetry(options[overrideOption] ?? run)({ prompt, timeoutMs }),
+      ]));
+      for (const [name, r] of results) {
         console.log(`usage-review: ${name} ${r?.ok ? "ok" : "failed"} ms=${r?.ms ?? 0} timeoutMs=${timeoutMs} promptChars=${prompt.length}${r?.ok ? "" : ` error=${String(r?.error ?? "").slice(0, 120)}`}`);
       }
       const dir = home || vibesquadHome();
-      const sentCardIds = await routeReviewToInbox(results[0], results[1], dir, now());
+      const sentCardIds = await routeReviewToInbox(results, dir, now());
       const record = {
         at: new Date(now()).toISOString(),
         trigger,
@@ -3941,8 +3956,7 @@ export function runUsageReview({ home, trigger = "manual", usage, runOpus, runGe
         kpis: usageKpis(usage),
         kpisSinceLast: usageKpisSince(usage, last?.at),
         window: { since: sinceMs === null ? null : new Date(sinceMs).toISOString(), until: new Date(now()).toISOString() },
-        opus: results[0],
-        gemini: results[1],
+        ...Object.fromEntries(results),
         sentCardIds,
       };
       try {
@@ -4239,12 +4253,9 @@ function providerRowId(raw, ids) {
  * `credit` = the prepaid credit provider shown on the sub-row; `limitProvider` = the limits.jsonl provider of its windows;
  * `rowCap` = the row's own cap key (opencode / deepseek) is this sub-account's cap.
  */
-export const PROVIDER_SUB_ACCOUNTS = Object.freeze({
-  opencode: Object.freeze([
-    Object.freeze({ id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", credit: "deepseek", rowCap: true }),
-    Object.freeze({ id: OPENCODE_GO_POOL, prefix: OPENCODE_GO_PREFIX, label: "OpenCode Go", billing: "plan", pool: OPENCODE_GO_POOL, limitProvider: OPENCODE_GO_POOL }),
-  ]),
-});
+export const PROVIDER_SUB_ACCOUNTS = Object.freeze(Object.fromEntries(
+  PROVIDER_IDS.filter(id => REGISTRY_PROVIDERS[id].subAccounts).map(id => [id, REGISTRY_PROVIDERS[id].subAccounts]),
+));
 
 /** The sub-account a run on registry row `rowId` is billed to (G1 poolOfRun first, then the model's route prefix), or null. */
 export function subAccountOfRun(rowId, provider, model) {
@@ -4267,7 +4278,8 @@ function subAccountOfLimit(raw) {
 function reviewerFamilyProvider(reviewerFamily, ids) {
   const fam = String(reviewerFamily ?? "").replace(/-review$/, "");
   if (!fam || fam === "no") return null;
-  const direct = { gemini: "antigravity-cli", dsp: "opencode" }[fam];
+  const match = usageWorkflowFamilies.find(([id, row]) => (row.workflow.usageFamily ?? id) === fam);
+  const direct = match?.[1].workflow.usageDirectProvider;
   if (direct && ids.has(direct)) return direct;
   return providerRowId(fam, ids);
 }
@@ -4278,7 +4290,7 @@ const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
 /** The provider a failover/soft spawn skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner);
  * a tier-forced run follows that tier's chain; else the role's default chain head. */
 const failoverFromProvider = (a) => {
-  const head = a.family === "claude" ? AGY_CLAUDE_FAMILY : (TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole));
+  const head = MODEL_FAMILIES[a.family]?.workflow?.failoverHead ?? TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole);
   // Usage rows and self-hop checks use runner ids, even when the chain starts on a quota pool.
   return ROUTE_POOLS[head]?.runner ?? head;
 };
@@ -4537,7 +4549,18 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     const full = own.find((l) => l.usedPct >= 100 && !isStale(l)); // usa-95: a stale 100% reading (usageFromLimits drops it) never caps
     if (isProviderDisabled(id, { profilesPath })) { status = "off"; statusDetail = "disabled in profiles.json"; }
     else if (probed.get(id)?.available === false) { status = "not installed"; statusDetail = probed.get(id).error ?? ""; }
-    else if (cappedIds.has(id)) { status = "capped"; const v = cappedIds.get(id); statusDetail = String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped"; const cc = r.credits.find((c) => c.capped && Number.isFinite(c.balance)); if (cc) { const bal = Number(cc.balance); statusDetail += ` · ${(String(cc.provider).toLowerCase() === "deepseek" ? "DeepSeek" : cc.provider)} credit ${bal < 0 ? "−" : ""}$${Math.abs(bal).toFixed(2)}`; } }
+    else if (cappedIds.has(id)) {
+      status = "capped";
+      const cap = cappedIds.get(id);
+      statusDetail = String((cap && typeof cap === "object" ? cap.reason : cap) ?? "capped") || "capped";
+      const credit = r.credits.find(c => c.capped && Number.isFinite(c.balance));
+      if (credit) {
+        const key = String(credit.provider).toLowerCase();
+        const label = MODEL_FAMILIES[key]?.label ?? REGISTRY_PROVIDERS[key]?.label ?? credit.provider;
+        const balance = Number(credit.balance);
+        statusDetail += ` · ${label} credit ${balance < 0 ? "−" : ""}$${Math.abs(balance).toFixed(2)}`;
+      }
+    }
     else if (full) { status = "capped"; statusDetail = `${full.window} window at ${full.usedPct}%`; }
     else if (stale) { status = "stale"; statusDetail = "no limit reading in the last 5h"; }
     const rt = readyOf(id);

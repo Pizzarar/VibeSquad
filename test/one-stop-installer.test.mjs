@@ -44,8 +44,7 @@ test("GET /__vibesquad/first-run/status has the agent-CLI shape and no Paseo blo
 });
 
 test("first run requires the Codex ACP adapter to count Codex as installed", async () => {
-  for (const bin of ["codex", PROVIDERS.codex.cli]) {
-    const hasAdapter = bin === PROVIDERS.codex.cli;
+  for (const [bin, hasAdapter] of [["codex", false], ["codex-acp", true]]) {
     const st = await firstRun.inspectFirstRunStatus({
       env: { PATH: "/agent-bin" },
       platform: "linux",

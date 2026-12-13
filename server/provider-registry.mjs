@@ -90,7 +90,10 @@ export const MODEL_FAMILIES = deepFreeze({
   claude: {
     label: "Claude",
     guestBustHue: 28,
-    workflow: { arms: [["opus", /opus/], ["sonnet", /sonnet/], ["haiku", /haiku/], ["fable", /fable/]] },
+    workflow: {
+      arms: [["opus", /opus/], ["sonnet", /sonnet/], ["haiku", /haiku/], ["fable", /fable/]],
+      failoverHead: AGY_CLAUDE_FAMILY,
+    },
     match: /^(?:claude(?:$|-)|(?:sonnet|opus|haiku|fable)(?:$|[-_.\d]))/,
     routes: ["claude", AGY_CLAUDE_FAMILY],
     // B3 cross-line (idea-1798/2217): model lines told apart; reviewLines = the lines a self-review needs all of (Fable never
@@ -106,7 +109,12 @@ export const MODEL_FAMILIES = deepFreeze({
   gemini: {
     label: "Gemini",
     guestBustHue: 205,
-    workflow: { arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" } },
+    workflow: {
+      legacyReviewerFallback: true,
+      arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" },
+      usageProviderAlias: /antigravity|gemini/,
+      usageDirectProvider: ANTIGRAVITY_PROVIDER_ID,
+    },
     match: /^gemini(?:$|-)/,
     routes: ["antigravity-cli"],
     aliases: ["google"],
@@ -120,7 +128,10 @@ export const MODEL_FAMILIES = deepFreeze({
   deepseek: {
     label: "DeepSeek",
     guestBustHue: 262,
-    workflow: { arms: [["dsf", /flash|\bdsf\b/]], defaultArm: "dsp", providerAlias: /deepseek|^dsp$/ },
+    workflow: {
+      arms: [["dsf", /flash|\bdsf\b/]], defaultArm: "dsp", providerAlias: /deepseek|^dsp$/,
+      usageProviderAlias: /deepseek|dsp/, usageFamily: "dsp", usageDirectProvider: "opencode",
+    },
     match: /^deepseek/,
     routes: ["opencode"],
     aliases: ["opencode"],
@@ -210,6 +221,7 @@ const providerEntries = {
       requiredArgs: /--(?:input-format|output-format)\s+stream-json\b|--strict-mcp-config\b|\s-p(?:\s|$)/i,
     },
     compact: { focus: true },
+    usageReview: { recordKey: "opus", overrideOption: "runOpus", args: ["-p", "--model"], modelKey: "CLAUDE_OPUS_MODEL" },
     coordinator: {
       ids: { lead: "agent_profile_mut29zs5_43hj7ob2leq", brainstorm: "agent_profile_mvtxojgu_d9xphn5qczt" },
       color: "orange", effort: "medium",
@@ -245,6 +257,7 @@ const providerEntries = {
   codex: {
     badge: { match: /codex|openai/i, spec: { key: "codex", name: "Codex", color: "#e2e8f0", dim: "#475569", symbol: "●" } },
     commandHook: "config",
+    catalog: { probe: "acp-package", models: "account-cache" },
     coordinator: { negotiateModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
@@ -312,7 +325,11 @@ const providerEntries = {
       requiredArgs: /\bacp\b/i,
       wrapped: /(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i,
     },
+    usageReview: { recordKey: "gemini", overrideOption: "runGemini", args: ["-p"], promptFile: true },
+    // Legacy usage records group these model IDs separately on the provider and its old alias.
+    usageWorkflow: { aliases: ["agy"], modelFamily: ["claude", /^claude-(?:opus|sonnet)-/i] },
     usageTable: {
+      sharedPool: { id: AGY_SHARED_USAGE_KEY, models: /^(claude|gpt)/i },
       default: true,
       args: ["-p", "/usage"],
       stateDirectory: [".gemini", "antigravity-cli"],
@@ -371,6 +388,10 @@ const providerEntries = {
       deepseekBalance: { integrationId: "deepseek", envVar: "DEEPSEEK_API_KEY", url: "https://api.deepseek.com/user/balance" },
       goUsage: { integrationId: OPENCODE_GO_POOL, envVar: "OPENCODE_GO_API_KEY" },
     },
+    subAccounts: [
+      { id: "deepseek", prefix: "deepseek/", label: "DeepSeek API", billing: "api", credit: "deepseek", rowCap: true },
+      { id: OPENCODE_GO_POOL, prefix: OPENCODE_GO_PREFIX, label: "OpenCode Go", billing: "plan", pool: OPENCODE_GO_POOL, limitProvider: OPENCODE_GO_POOL },
+    ],
     label: "OpenCode",
     family: "deepseek",
     // B6: opencode now serves three families; a model id of no known lineage still reads as DeepSeek, as before B6.
@@ -380,7 +401,7 @@ const providerEntries = {
       // Direct DeepSeek API rows: OFF (owner: the direct API stays off).
       { id: "deepseek/deepseek-v4-pro", key: "DEEPSEEK_TOP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-pro", status: "off", retireDate: null, bestRoles: [], source: "Work Order - DSP / Senior Reasoning - DSP; direct API off (owner)" },
       { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: [], source: "R7 2026-11-25 cheap rung; direct API off (owner)" },
-      { id: "deepseek/deepseek-v4-flash", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
+      { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
       // OpenCode Go subscription (opencode-go pool, live `opencode models | grep opencode-go/` 12-12): Flash for cheap text, Pro by pin only.
       { id: "opencode-go/deepseek-v4-pro", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
       { id: "opencode-go/deepseek-v4.1-flash", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
@@ -914,6 +935,237 @@ export function modelRowByKey(key) {
 }
 /** The model id behind a model-ids.mjs constant key. */
 export const modelIdByKey = (key) => routeId(modelRowByKey(key));
+
+// Historical snapshots, independent of current routing and pack ordering.
+export const LEGACY_COORDINATOR_DEFAULTS = deepFreeze([
+  ["claude", ANTIGRAVITY_PROVIDER_ID, "opencode"],
+  ["claude", ANTIGRAVITY_PROVIDER_ID, "codex", "opencode"],
+  ["claude", ANTIGRAVITY_PROVIDER_ID],
+]);
+
+// v1 mode source groups, in historical provider order. A group can include a saved-only alias
+// before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.
+export const LEGACY_ROLE_MODE_NAMES = deepFreeze({
+  planner: [["Planner - Sonnet"], ["Lead - Gemini"], ["Senior Reasoning - DSP"]],
+  implement: [["Implement - Sonnet"], ["Implement - Gemini (trial)", "Lead - Gemini"], ["Work Order - DSP"]],
+  "work-order": [["Work Order - DSP"], ["Implement - Sonnet"], ["Lead - Gemini"]],
+  review: [["Review - Gemini"], ["Review - Sonnet"], ["Work Order - DSP"]],
+  "ux-review": [["UX Reviewer - Opus"], ["Art Director - Gemini"]],
+  "pre-check": [["Pre-check - Flash"], ["Check - Haiku"], ["Audit - DSF"]],
+  "art-director": [["Art Director - Gemini"], ["Art Painter - Opus"], ["Work Order - DSP"]],
+  "art-painter": [["Art Painter - Opus"], ["Art Director - Gemini"], ["Work Order - DSP"]],
+});
+
+// Shipped v1 worker profiles. Model keys identify both the model and its owning provider.
+const PACK_WORKERS = [
+  {
+    id: "agent_profile_mvudgq9z_vbjndxtxxfg",
+    name: "Spec - Opus",
+    icon: "fileText",
+    color: "indigo",
+    modelKey: "CLAUDE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvudhaxu_z0e5uc53htl",
+    name: "Planner - Sonnet",
+    icon: "compass",
+    color: "emerald",
+    modelKey: "CLAUDE_SONNET_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mut1e4lx_us7pdrypi8q",
+    name: "Implement - Sonnet",
+    mcpExtras: ["playwright"],
+    icon: "terminal",
+    color: "orange",
+    modelKey: "CLAUDE_SONNET_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mut1ermy_d30l6lq8qeh",
+    name: "Implement - Opus",
+    mcpExtras: ["playwright"],
+    icon: "terminal",
+    color: "orange",
+    modelKey: "CLAUDE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvudibrj_5i1m1t2onb9",
+    name: "Work Order - DSP",
+    icon: "terminal",
+    color: "blue",
+    modelKey: "DEEPSEEK_TOP_MODEL",
+    modeId: "build",
+    thinkingOptionId: "high",
+    featureValues: {
+      auto_accept: true,
+    },
+  },
+  {
+    id: "agent_profile_mut1pwtx_5vn0k6kykj",
+    name: "Mechanical - DSF",
+    icon: "wrench",
+    color: "blue",
+    modelKey: "DEEPSEEK_CHEAP_MODEL",
+    modeId: "build",
+    thinkingOptionId: "default",
+    featureValues: {
+      auto_accept: true,
+    },
+  },
+  {
+    id: "agent_profile_mut1qpl3_5g9byvuwmd",
+    name: "Audit - DSF",
+    icon: "fileText",
+    color: "blue",
+    modelKey: "DEEPSEEK_CHEAP_MODEL",
+    modeId: "plan",
+    thinkingOptionId: "default",
+    featureValues: {
+      auto_accept: true,
+    },
+  },
+  {
+    id: "agent_profile_mut1flqr_vtuwucehsdk",
+    name: "Review - Sonnet",
+    mcpExtras: ["playwright"],
+    icon: "search",
+    color: "orange",
+    modelKey: "CLAUDE_SONNET_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvdsk3gf_8xrqtncy3ly",
+    name: "Review - Gemini",
+    mcpExtras: ["playwright"],
+    icon: "search",
+    color: "emerald",
+    modelKey: "GEMINI_TOP_MODEL",
+    modeId: "default",
+    thinkingOptionId: "medium",
+    featureValues: {
+      approvalPolicy: "skip",
+    },
+  },
+  {
+    id: "agent_profile_mvwio5b4_e8sm15468n",
+    name: "Check - Haiku",
+    modelKey: "CLAUDE_HAIKU_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "low",
+  },
+  {
+    id: "agent_profile_mvudk4px_3gkch41gmqx",
+    name: "Pre-check - Flash",
+    icon: "search",
+    color: "emerald",
+    modelKey: "GEMINI_CHEAP_MODEL",
+    modeId: "default",
+    thinkingOptionId: "low",
+    featureValues: {
+      approvalPolicy: "skip",
+    },
+  },
+  {
+    id: "agent_profile_mvudixp2_tgnpgduunt",
+    name: "Scout - Flash",
+    icon: "search",
+    color: "emerald",
+    modelKey: "GEMINI_CHEAP_MODEL",
+    modeId: "plan",
+    thinkingOptionId: "low",
+    featureValues: {
+      approvalPolicy: "skip",
+    },
+  },
+  {
+    id: "agent_profile_mvso6xcl_hk9afi1fz2r",
+    name: "Art Director - Gemini",
+    mcpExtras: ["playwright"],
+    icon: "palette",
+    color: "emerald",
+    modelKey: "GEMINI_TOP_MODEL",
+    modeId: "accept-edits",
+    thinkingOptionId: "medium",
+    featureValues: {
+      approvalPolicy: "skip",
+      sandbox: "off",
+      shareMcp: "off",
+    },
+  },
+  {
+    id: "agent_profile_mvwjrb2k_enr1rgj8hg5",
+    name: "Art Painter - Opus",
+    mcpExtras: ["playwright"],
+    modelKey: "CLAUDE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+  {
+    id: "agent_profile_mvubmm57_98bxdnpwdc8",
+    name: "Senior Reasoning - DSP",
+    icon: "brain",
+    color: "sky",
+    modelKey: "DEEPSEEK_TOP_MODEL",
+    modeId: "build",
+    thinkingOptionId: "high",
+  },
+  {
+    id: "agent_profile_muxrvw01_ux0reviewer",
+    name: "UX Reviewer - Opus",
+    mcpExtras: ["playwright"],
+    icon: "search",
+    color: "emerald",
+    modelKey: "CLAUDE_OPUS_MODEL",
+    modeId: "auto",
+    thinkingOptionId: "medium",
+  },
+];
+
+const packModelRows = new Map(registry.filter(row => row.key).map(row => [row.key, row]));
+export const PACK_WORKER_PROFILES = deepFreeze(PACK_WORKERS.flatMap(({ modelKey, ...profile }) => {
+  const row = packModelRows.get(modelKey);
+  return row ? [{ ...profile, role: "worker", provider: row.provider, model: routeId(row) }] : [];
+}));
+
+// Standalone failover (before profiles.mjs registers the full pack) has its own historical order and effort defaults.
+const FALLBACK_WORKERS = [
+  "Spec - Opus",
+  "Planner - Sonnet",
+  "Implement - Sonnet",
+  "Implement - Opus",
+  "Review - Sonnet",
+  "Review - Gemini",
+  "Check - Haiku",
+  "Pre-check - Flash",
+  "Art Director - Gemini",
+  "Art Painter - Opus",
+  "Work Order - DSP",
+  "Mechanical - DSF",
+  "Audit - DSF",
+  "Senior Reasoning - DSP",
+];
+const fallbackEffort = { "Mechanical - DSF": "medium", "Audit - DSF": "medium" };
+const packWorkersByName = new Map(PACK_WORKER_PROFILES.map(profile => [profile.name, profile]));
+export const PACK_FALLBACK_PROFILES = deepFreeze(FALLBACK_WORKERS.flatMap(name => {
+  const profile = packWorkersByName.get(name);
+  if (!profile) return [];
+  const { role, provider, model, modeId, thinkingOptionId } = profile;
+  const featureValues = PROVIDERS[provider].featureValues;
+  return [{
+    name, role, provider, model, modeId,
+    thinkingOptionId: fallbackEffort[name] ?? thinkingOptionId,
+    ...(featureValues ? { featureValues: { ...featureValues, ...profile.featureValues } } : {}),
+  }];
+}));
 
 const ISO_TIMESTAMP = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 function workaroundStart(marker) {
