@@ -10,7 +10,7 @@ import { seedDefaultPack } from "../server/profiles.mjs";
 process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
 
-function makeTestEnv(laneId = "bug-chaser") {
+function makeTestEnv(laneId = "bug-chaser", lastProfile = "Brainstorm") {
   const dir = mkdtempSync(join(tmpdir(), "vs-brainstorm-test-"));
   const vsHome = join(dir, ".vibesquad");
   const profilesPath = join(vsHome, "profiles.json");
@@ -25,7 +25,7 @@ function makeTestEnv(laneId = "bug-chaser") {
           id: "vibesquad",
           name: "VibeSquad",
           paths: ["vibesquad"],
-          lanes: [{ id: laneId, name: laneId, lastProfile: "Brainstorm - Claude" }],
+          lanes: [{ id: laneId, name: laneId, lastProfile }],
         },
       ],
     }),
@@ -182,7 +182,7 @@ test("performBrainstormRestart accepts profileName for known brainstorm profiles
       async cancelAgent() {},
     };
 
-    // 1. Valid brainstorm profileName ("Brainstorm - Gemini") overrides lane's lastProfile ("Brainstorm - Claude").
+    // 1. Valid brainstorm profileName ("Brainstorm - Gemini") overrides the lane's profile ("Brainstorm").
     const resGemini = await performBrainstormRestart(
       {
         reason: "start-brainstorm",
@@ -201,7 +201,7 @@ test("performBrainstormRestart accepts profileName for known brainstorm profiles
     assert.equal(created[0].labels.profile, "Brainstorm - Gemini");
     assert.equal(created[0].config.provider, "antigravity-cli");
 
-    // 2. Non-brainstorm or unknown profileName ("Lead - Claude") is ignored and falls back to lane's lastProfile ("Brainstorm - Claude").
+    // 2. Non-brainstorm or unknown profileName ("Lead") is ignored and falls back to the lane's profile ("Brainstorm").
     const resFallback = await performBrainstormRestart(
       {
         reason: "start-brainstorm",
@@ -209,7 +209,7 @@ test("performBrainstormRestart accepts profileName for known brainstorm profiles
         teamId: "vibesquad",
         laneId: "bug-chaser",
         laneName: "Bug Chaser",
-        profileName: "Lead - Claude",
+        profileName: "Lead",
         forceNew: true,
         agentClient,
         profilesPath: env.profilesPath,
@@ -217,9 +217,9 @@ test("performBrainstormRestart accepts profileName for known brainstorm profiles
       },
       env.dir,
     );
-    assert.equal(resFallback.profile, "Brainstorm - Claude");
-    assert.equal(created[1].labels.profile, "Brainstorm - Claude");
-    assert.equal(created[1].config.provider, "claude");
+    assert.equal(resFallback.profile, "Brainstorm - Gemini");
+    assert.equal(created[1].labels.profile, "Brainstorm - Gemini");
+    assert.equal(created[1].config.provider, "antigravity-cli");
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
     else process.env.VIBESQUAD_HOME = prevHome;
@@ -237,7 +237,7 @@ test("Buddy restart migrates inherited Claude profiles by lane and keeps explici
     { lane: "model-agnostic-ops", firstStart: true, expected: "Sonnet" },
   ];
   for (const { lane, expected, profile, profileName, failover, firstStart } of cases) {
-    const env = makeTestEnv(lane);
+    const env = makeTestEnv(lane, "Brainstorm - Claude");
     const prevHome = process.env.VIBESQUAD_HOME;
     process.env.VIBESQUAD_HOME = env.vsHome;
     resetBrainstormRestartState();
