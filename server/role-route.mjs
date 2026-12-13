@@ -247,6 +247,7 @@ const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legac
  * @param {Iterable<string>} [input.unknown] families with no fresh quota row; ranked after known-under-soft while the soft line is in play
  * @param {object} [input.ladder]       tier ladder (role names); default DEFAULT_TIER_LADDER. Pass loadTierLadder().
  * @param {object} [input.stakesLadder] old per-stakes ladder (legacy names); default DEFAULT_STAKES_LADDER. Pass loadStakesLadder().
+ * @param {string} [input.skipHostedPool] Hosted pool to leave out for a direct-route pin
  * @param {boolean} [input.directClaude] R10: never walk agy-claude (a caller's explicit Claude model/effort pins direct claude)
  * @param {object} [opts]           {roles, legacy, hops, aliases} table overrides (tests, P5b)
  * @returns {null | {provider, model, effort, modeId, tier, reason, reasons, capped, stakes, role, legacy, alias, hop}}
@@ -257,7 +258,7 @@ const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legac
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, ladder, stakesLadder, directClaude = false } = {}, opts = {}) {
+export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, ladder, stakesLadder, directClaude = false, skipHostedPool } = {}, opts = {}) {
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
   const exModel = nonEmpty(ex.model);
@@ -307,7 +308,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
   // (top/mid; no Haiku on agy, so cheap stays direct). Leads and Buddies stay direct claude. Role names only: legacy
   // names replay today's routing. The pool (>= AGY_CLAUDE_FAILOVER_THRESHOLD) or `vs cap add agy-claude` caps it.
   const ci = order.indexOf(AGY_POOL.direct);
-  if (!legacy && !disabled.has(AGY_CLAUDE_FAMILY) && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && automaticRung(AGY_CLAUDE_FAMILY, tier, found?.key, rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model)) {
+  if (!legacy && !disabled.has(AGY_CLAUDE_FAMILY) && !directClaude && skipHostedPool !== AGY_CLAUDE_FAMILY && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && automaticRung(AGY_CLAUDE_FAMILY, tier, found?.key, rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model)) {
     order.splice(ci, 0, AGY_CLAUDE_FAMILY);
   }
 

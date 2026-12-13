@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
-import { PROVIDERS } from "../server/provider-registry.mjs";
 import * as firstRun from "../server/first-run.mjs";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
 const ROOT = join(fileURLToPath(import.meta.url), "../../");

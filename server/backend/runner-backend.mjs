@@ -20,7 +20,7 @@ import { createRunnerHookHost } from "./runner-hooks.mjs";
 import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL } from "../model-ids.mjs";
+import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
@@ -146,13 +146,15 @@ function usageFields(u) {
 const MODE_LABELS = { default: "Default", plan: "Plan", acceptEdits: "Accept Edits", auto: "Auto", bypassPermissions: "Bypass Perms", dontAsk: "Don't Ask" };
 /** The modes a runner agent really has: claude's permission modes, or what its ACP agent advertised (none until its first session). */
 function modesFor(rec) {
-  const ids = rec.provider === "claude" ? CLAUDE_MODE_IDS : (rec.offered?.modes ?? []);
+  const ids = PROVIDERS[rec.provider]?.nativePermissionConfig ? CLAUDE_MODE_IDS : (rec.offered?.modes ?? []);
   return ids.map((id) => ({ id, label: MODE_LABELS[id] ?? id }));
 }
 
 /** Runner status record -> the agent snapshot shape (PaseoAgent) the callers and UI read. */
 export function toAgent(rec) {
   const meta = rec.meta ?? {};
+  const providerConfig = PROVIDERS[rec.provider];
+  const defaultMode = providerConfig?.nativePermissionConfig ? providerConfig.roleMode ?? null : null;
   const labels = { ...(meta.labels ?? {}) };
   for (const k of FIRST_CLASS) if (meta[k] !== undefined && meta[k] !== null && meta[k] !== "") labels[k] = String(meta[k]);
   labels.backend = "runner";
@@ -171,12 +173,12 @@ export function toAgent(rec) {
     lost: rec.status === "lost",
     labels,
     ...(labels["vs.parent"] ? { parentAgentId: labels["vs.parent"] } : {}),
-    modeId: meta.permissionMode ?? meta.acpMode ?? (rec.provider === "claude" ? "auto" : null),
-    currentModeId: meta.permissionMode ?? meta.acpMode ?? (rec.provider === "claude" ? "auto" : null),
+    modeId: meta.permissionMode ?? meta.acpMode ?? defaultMode,
+    currentModeId: meta.permissionMode ?? meta.acpMode ?? defaultMode,
     thinkingOptionId: meta.thinkingOptionId ?? null,
     availableModes: modesFor(rec),
     // Only claude has a thinking/effort knob (--effort); ACP providers get none, so the UI offers none.
-    thinkingOptions: rec.provider === "claude" ? CLAUDE_EFFORTS.map((id) => ({ id, label: id })) : [],
+    thinkingOptions: providerConfig?.nativePermissionConfig ? CLAUDE_EFFORTS.map((id) => ({ id, label: id })) : [],
     ...(meta.featureValues ? { featureValues: meta.featureValues } : {}),
     ...(rec.queued ? { queued: { ahead: rec.queued.ahead } } : {}),
     requiresAttention: (rec.pendingPermissions ?? []).length > 0,
@@ -663,7 +665,7 @@ export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api
 // a bare HTTP 429. Only ever read for a run in the opencode-go pool (quotaFault family), so it never touches another family.
 const OPENCODE_GO_QUOTA_CORE = /(?:usage limit reached\b|subscription_sharing_usage_limit_exceeded|\brate-limited\b|\b429\b|opencode go usage is unavailable)/i;
 /** The families an opencode-go limit notice may cap (the pool only: never claude, opencode or deepseek). */
-export const OPENCODE_GO_QUOTA_FAMILIES = Object.freeze([OPENCODE_GO_POOL]);
+export const OPENCODE_GO_QUOTA_FAMILIES = quotaMatcherFamilies("opencode-go");
 /** Workaround: opencode-go limit notice in `text`, or null: { msg, resetInMs }. Pure. */
 export function opencodeGoQuotaOf(text) {
   const msg = String(text ?? "").trim();
@@ -761,7 +763,7 @@ function quotaFault(text, { agyOnly = false, family } = {}) {
     return go ? { kind: "quota", ttlMs: go.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: go.msg, resetParsed: go.resetInMs !== null, families: OPENCODE_GO_QUOTA_FAMILIES, reasonPrefix: "opencode-go limit (workaround)" } : null;
   }
   // L1: when the run's family is known and is not codex, the placeholder must not claim the notice (falls through to Claude/Gemini).
-  const codex = family && family !== "codex" ? null : codexQuotaOf(text); // placeholder regex; before Claude (shared "hit your usage limit" wording)
+  const codex = family && !CODEX_QUOTA_FAMILIES.includes(family) ? null : codexQuotaOf(text); // placeholder regex; before Claude (shared "hit your usage limit" wording)
   if (codex) return { kind: "quota", ttlMs: codex.resetInMs ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg: codex.msg, resetParsed: codex.resetInMs !== null, families: CODEX_QUOTA_FAMILIES, reasonPrefix: "provider quota" };
   // Scope by the run: a known non-claude family (opencode, deepseek, ...) never reads a notice as Claude's; same for Gemini below.
   const claude = family && !CLAUDE_QUOTA_FAMILIES.includes(family) ? null : claudeQuotaOf(text);
@@ -772,13 +774,13 @@ function quotaFault(text, { agyOnly = false, family } = {}) {
 }
 
 /** idea-1077: the families an agy quota notice may cap: agy-claude (a Claude id on agy) or antigravity-cli (agy Gemini). */
-export const AGY_QUOTA_FAMILIES = Object.freeze([AGY_CLAUDE_FAMILY, "antigravity-cli"]);
+export const AGY_QUOTA_FAMILIES = quotaMatcherFamilies("third-party");
 /** idea-1101: the families a Claude 5h/weekly limit notice may cap. */
-export const CLAUDE_QUOTA_FAMILIES = Object.freeze(["claude"]);
+export const CLAUDE_QUOTA_FAMILIES = quotaMatcherFamilies("claude-plan-limit");
 /** idea-2233: the families a ChatGPT/Codex plan-limit notice may cap. */
-export const CODEX_QUOTA_FAMILIES = Object.freeze(["codex"]);
+export const CODEX_QUOTA_FAMILIES = quotaMatcherFamilies("chatgpt-plan-limit");
 /** idea-1101: the families a Gemini quota notice may cap. */
-export const GEMINI_QUOTA_FAMILIES = Object.freeze(["antigravity-cli", "gemini"]);
+export const GEMINI_QUOTA_FAMILIES = quotaMatcherFamilies("gemini-quota");
 
 /** True when `fault` applies to the given normalized provider `family`. */
 function faultMatchesFamily(fault, family) {
@@ -1162,7 +1164,7 @@ export class RunnerBackend {
       }
       // Claude permission modes only mean something to claude; for ACP providers modeId is the agent's own ACP mode.
       if (config.modeId) {
-        if (config.provider === "claude") { if (CLAUDE_PERMISSION_MODES.has(config.modeId)) meta.permissionMode = config.modeId; }
+        if (PROVIDERS[config.provider]?.nativePermissionConfig) { if (CLAUDE_PERMISSION_MODES.has(config.modeId)) meta.permissionMode = config.modeId; }
         else meta.acpMode = config.modeId;
       }
       let prefix;
