@@ -1,6 +1,6 @@
 // New squad creation modal: add a local folder or clone a GitHub repo (idea-343), auto-fill name, optionally start a Buddy.
 import { coordinatorChoices } from "./coordinatorChoices";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   getTeams,
   saveTeams,
@@ -12,6 +12,8 @@ import { Modal } from "./TeamActions";
 import { buildNewSquadTeamDef, githubCloneHintPath } from "./newSquadDef";
 import { isRemote } from "./remoteSession";
 import { DEMO } from "./demoFlag";
+
+const PITCH_LIMIT = 8_000;
 
 export function deriveSquadNameFromPath(rawPath: string): { id: string; name: string; pathMatcher: string } {
   const normalized = rawPath.replace(/\.git$/, "").replace(/[/\\]+$/, "");
@@ -138,6 +140,10 @@ export function NewSquadModal({
   const [startBuddy, setStartBuddy] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [pitch, setPitch] = useState("");
+  const [pitchError, setPitchError] = useState("");
+  const [readingPitch, setReadingPitch] = useState(false);
+  const pitchFileInput = useRef<HTMLInputElement>(null);
   const [source, setSource] = useState<"path" | "github">("path");
   const [ghQuery, setGhQuery] = useState("");
   const [ghPicked, setGhPicked] = useState<string | null>(null);
@@ -200,6 +206,32 @@ export function NewSquadModal({
   const errSlots = ghErrorSlots(github ? ghErr : "", err);
   const canSubmit = (!startBuddy || !!selectedProfile) && (github ? ghSpec !== null : remote ? squadName.trim().length > 0 : folderPath.trim().length > 0);
 
+  const attachPitch = (file: File) => {
+    setPitchError("");
+    if (!/\.(md|txt)$/i.test(file.name)) {
+      setPitchError("Choose a .md or .txt file.");
+      return;
+    }
+    const reader = new FileReader();
+    setReadingPitch(true);
+    reader.onloadend = () => setReadingPitch(false);
+    reader.onerror = () => setPitchError("Could not read the pitch file.");
+    reader.onload = () => {
+      const bytes = new Uint8Array(reader.result as ArrayBuffer);
+      if (bytes.includes(0)) {
+        setPitchError("Choose a plain-text file. This file contains a NUL byte.");
+        return;
+      }
+      const text = new TextDecoder().decode(bytes).replace(/\r\n?/g, "\n");
+      if (text.length > PITCH_LIMIT) {
+        setPitchError("The pitch file exceeds 8,000 characters.");
+        return;
+      }
+      setPitch(text);
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
   const create = async () => {
     if (!canSubmit) return;
     setBusy(true);
@@ -229,7 +261,8 @@ export function NewSquadModal({
         startBuddy,
         selectedProfile,
       });
-      await saveTeams([...teams, newTeam]);
+      const text = pitch.trim();
+      await saveTeams([...teams, newTeam], text ? { seedPitch: { teamId: newTeam.id, text } } : {});
       onCreated(newTeam.id, pin);
     } catch (e) {
       setErr(String((e as Error)?.message ?? e));
@@ -251,7 +284,7 @@ export function NewSquadModal({
             type="button"
             className="btn ok"
             data-testid="new-squad-submit"
-            disabled={busy || !canSubmit}
+            disabled={busy || readingPitch || !canSubmit}
             onClick={() => void create()}
           >
             {busy ? (github ? "Cloning…" : "…") : "Create"}
@@ -385,6 +418,43 @@ export function NewSquadModal({
             setNameEdited(true);
           }}
         />
+      </div>
+      <div className="pin-idea-field">
+        <div className="new-squad-pitch-row">
+          <label className="muted small" htmlFor="new-squad-pitch">Pitch (what are we building?)</label>
+          <button type="button" className="btn ghost small" disabled={busy || readingPitch} onClick={() => pitchFileInput.current?.click()}>
+            Attach .md/.txt
+          </button>
+          <input
+            ref={pitchFileInput}
+            type="file"
+            hidden
+            accept=".md,.txt,text/markdown,text/plain"
+            aria-label="Attach pitch file"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = "";
+              if (file) attachPitch(file);
+            }}
+          />
+        </div>
+        <textarea
+          id="new-squad-pitch"
+          rows={4}
+          maxLength={PITCH_LIMIT}
+          value={pitch}
+          disabled={busy || readingPitch}
+          aria-describedby="new-squad-pitch-hint new-squad-pitch-count"
+          onChange={(e) => {
+            setPitch(e.target.value.slice(0, PITCH_LIMIT));
+            setPitchError("");
+          }}
+        />
+        <div className="new-squad-pitch-row muted small">
+          <span id="new-squad-pitch-hint">Optional. The pitch is used only if the repo has no hub brief.</span>
+          <span id="new-squad-pitch-count">{pitch.length.toLocaleString("en-US")} / 8,000</span>
+        </div>
+        {pitchError && <div className="stat-alert small" role="alert">{pitchError}</div>}
       </div>
       <label style={{ display: "flex", alignItems: "center", gap: 8, margin: "10px 0 6px", cursor: "pointer" }}>
         <input

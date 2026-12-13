@@ -3831,6 +3831,8 @@ html, body, #root { overflow-x: hidden; }
 .pin-idea-field { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 2px; }
 .pin-idea-field label { flex: none; }
 .pin-idea-field input, .pin-idea-field select { min-width: 0; }
+.new-squad-pitch-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.new-squad-pitch-row button, #new-squad-pitch-count { white-space: nowrap; }
 .pin-profile-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 :root .pin-profile-chips button:disabled {
   filter: grayscale(1);

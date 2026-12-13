@@ -364,7 +364,7 @@ test("idea-343 NewSquadModal wires the From GitHub tab to gh-repos / gh-clone an
   assert.match(modalSrc, /\(await cloneGhRepo\(ghSpec\)\)\.path/);
   assert.match(modalSrc, /Clones into \{githubCloneHintPath\(ghDir, ghSpec, ghPathSeparator\)\}/);
   assert.match(modalSrc, /folderPath: finalPath/);
-  assert.match(modalSrc, /await saveTeams\(\[\.\.\.teams, newTeam\]\)/);
+  assert.match(modalSrc, /await saveTeams\(\[\.\.\.teams, newTeam\],/);
   assert.match(modalSrc, /"Cloning…"/);
 });
 

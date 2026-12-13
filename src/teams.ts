@@ -202,7 +202,7 @@ export type TeamsUpdater = (cur: TeamDef[]) => TeamDef[];
  * file (only the teams and lanes this edit touched win); its base is the live TEAMS unless the caller edited
  * an older copy, e.g. a modal open across polls, which must pass that copy as `base`.
  */
-export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: TeamsSnapshot } = {}): Promise<{ disk: boolean }> {
+export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: TeamsSnapshot; seedPitch?: { teamId: string; text: string } } = {}): Promise<{ disk: boolean }> {
   if (teamsRevision === "unknown") {
     await refreshTeams();
   }
@@ -222,7 +222,9 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
     try {
       let conflicts = 0;
       for (;;) {
-        const r = await fetch(url, { method, headers, body: JSON.stringify({ teams, revision }) });
+        const pitch = opts.seedPitch;
+        const requestTeams = pitch ? teams.map((team) => team.id === pitch.teamId ? { ...team, seedPitch: pitch.text } : team) : teams;
+        const r = await fetch(url, { method, headers, body: JSON.stringify({ teams: requestTeams, revision }) });
         if (r.ok) {
           const data = await r.json().catch(() => null);
           if (typeof data?.revision === "string") teamsRevision = data.revision;

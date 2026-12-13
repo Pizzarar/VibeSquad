@@ -297,7 +297,22 @@ function teamsRegistryWrite(parsed, rootDir) {
     if (!Array.isArray(parsed) && typeof parsed.revision === "string" && parsed.revision !== currentRevision) {
       return { status: 409, file: readPath, prevTeams: cur.teams, body: { error: "teams.json changed", ...cur, folders: foldersOf(cur), revision: currentRevision } };
     }
-    return commitRegistry(lock, { rootDir, file, parsed: Array.isArray(parsed) ? {} : parsed, cur, teams, folders });
+    // Determine which teams are new from the same locked snapshot the write replaces.
+    const existingIds = new Set((Array.isArray(cur.teams) ? cur.teams : []).map((team) => team?.id));
+    const seedPitches = new Map();
+    const persistedTeams = [];
+    for (const { seedPitch, ...team } of teams) {
+      if (seedPitch !== undefined && !existingIds.has(team.id)) {
+        if (typeof seedPitch !== "string" || seedPitch.length > 8_000) {
+          return { status: 400, body: { error: "seedPitch must be a string of at most 8,000 characters" } };
+        }
+        const pitch = seedPitch.replace(/\r\n/g, "\n").replace(/(?![\n\t])\p{Cc}/gu, "").trim();
+        if (pitch) seedPitches.set(team.id, pitch);
+      }
+      persistedTeams.push(team);
+    }
+    const result = commitRegistry(lock, { rootDir, file, parsed: Array.isArray(parsed) ? {} : parsed, cur, teams: persistedTeams, folders });
+    return { ...result, seedPitches };
   } };
 }
 

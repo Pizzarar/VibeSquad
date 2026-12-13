@@ -86,10 +86,11 @@ export function nameFromIdea(text) {
   return clean.length > 40 ? `${clean.slice(0, 40).replace(/\s+\S*$/, "")}` : clean;
 }
 
-/** A fresh team brief (same sections as server/brainstorm.mjs) with the idea under Open. */
-export function newPinBrief(laneId, name, idea, { hub = false } = {}) {
-  const ideaLines = String(idea ?? "")
-    .replace(/\r\n/g, "\n")
+/** A fresh team brief with the idea under Open, or a New Squad pitch in its own section. */
+export function newPinBrief(laneId, name, idea, { hub = false, ideaAsPitch = false } = {}) {
+  const text = String(idea ?? "").replace(/\r\n/g, "\n");
+  const pitch = hub && ideaAsPitch ? text.trim() : "";
+  const ideaLines = (pitch ? "" : text)
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
@@ -114,6 +115,7 @@ export function newPinBrief(laneId, name, idea, { hub = false } = {}) {
     "- (none recorded yet)",
     "",
     ...(hub ? ["## Teams", "- (none yet: one line per Team, state + current block)", "", "## Unsplit threads", "- (none yet)", ""] : []),
+    ...(pitch ? ["", "## Pitch", pitch, ""] : []),
   ].join("\n");
 }
 
