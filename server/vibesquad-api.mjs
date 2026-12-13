@@ -54,6 +54,7 @@ import {
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider } from "./auth.mjs";
 import {
@@ -587,6 +588,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
+  if (path === "/__vibesquad/council/seats" || path === "/__vibesquad/council/asks") return true; // Conference B1: owner-only seat list + ask history
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
   if (String(path).startsWith("/__vibesquad/remote-gui/")) return true; // idea-1395 B4: approval state is POST-only, never an open GET
   if (isTerminalsPath(path)) return true; // live shells and script logs
@@ -2869,6 +2871,14 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/decisions/answer": {
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };
         return path === "/__vibesquad/decisions" ? handleDecisionsList(req, res, dctx) : handleDecisionsAnswer(req, res, dctx);
+      }
+      // Conference Ask2 B1 (tierA-security): the owner asks one guest model from the RiffBot. Owner-only like the Desk: gated reads +
+      // a write that is not in AGENT_WRITE_ALLOWLIST, then the in-handler check.
+      case "/__vibesquad/council/seats":
+      case "/__vibesquad/council/asks":
+      case "/__vibesquad/council/ask": {
+        const cctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, ...(opts.councilAsk ? { service: opts.councilAsk } : {}) };
+        return path === "/__vibesquad/council/seats" ? handleCouncilSeats(req, res, cctx) : path === "/__vibesquad/council/asks" ? handleCouncilAsks(req, res, cctx) : handleCouncilAsk(req, res, cctx);
       }
       // idea-1395 B4 (tierA-security): `vs remote --gui` approval cards. Agent callers only (re-checked in the handler).
       case "/__vibesquad/remote-gui/request":
