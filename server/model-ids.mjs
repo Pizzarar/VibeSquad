@@ -5,7 +5,7 @@
 // family id and pass the effort as thinkingOptionId, and runner/adapters/acp.mjs pickModel() picks the advertised variant.
 // R1 (docs/PLAN_MODEL_REGISTRY_1212.md): every model id below is READ from the model rows in provider-registry.mjs (a leaf with no
 // imports, so still cycle-free); change a model there. Exported names and values are unchanged.
-import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRows } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRowByKey, modelRowOf, modelRows } from "./provider-registry.mjs";
 
 /** Top/mid-tier Gemini (leads, Buddies, reviewers, implementers, Tier A). Was gemini-4-argon until N1. */
 export const GEMINI_TOP_MODEL = modelIdByKey("GEMINI_TOP_MODEL");
@@ -25,10 +25,15 @@ export const DEEPSEEK_TOP_MODEL = modelIdByKey("DEEPSEEK_TOP_MODEL");
 /** Cheap-tier DeepSeek on opencode (mechanical stakes, cheap rung; Mechanical/Audit - DSF). R7 2026-11-25. */
 export const DEEPSEEK_CHEAP_MODEL = modelIdByKey("DEEPSEEK_CHEAP_MODEL");
 
-/** Retired model family id -> its replacement. Read by the profiles.json load-time migration (server/profiles.mjs). */
+/** Replacements for stored model IDs. A model-only migration must stay on the profile's provider. */
 export const RETIRED_MODEL_IDS = Object.freeze(
-  Object.fromEntries(modelRows().filter((r) => r.status === "off" && r.replacedBy && !r.alsoIds).map((r) => [r.id, modelIdByKey(r.replacedBy)])),
-); // gemini-4-argon -> neon (N1: Argon deprecated, price doubles 2026-12-01)
+  Object.fromEntries(modelRows().flatMap((row) => {
+    if (row.status !== "off" || !row.replacedBy || row.alsoIds) return [];
+    const replacement = modelRowOf(row.replacedBy) ?? modelRowByKey(row.replacedBy);
+    if (replacement.provider !== row.provider) return [];
+    return [[row.id, replacement.routeId ?? replacement.id]];
+  })),
+);
 
 /** agy dropped gemini-3.8-flash (MODEL_CENSUS_1212): exact stored ids (bare or with an effort suffix) that migrate to the cheap-tier constant. */
 export const RETIRED_FLASH_MODEL_IDS = Object.freeze(
@@ -36,9 +41,7 @@ export const RETIRED_FLASH_MODEL_IDS = Object.freeze(
 );
 
 /**
- * A retired model id -> its replacement, keeping a "provider/" prefix and an effort suffix: "gemini-4-argon" ->
- * "gemini-4-neon", "gemini-4-argon-high" -> "gemini-4-neon-high". Anything else (incl. non-strings) comes back as-is,
- * so it is idempotent.
+ * Replace a retired model id, preserving a provider qualifier and effort suffix. The migration is idempotent.
  */
 export function migrateModelId(model) {
   if (typeof model !== "string") return model;
@@ -48,6 +51,12 @@ export function migrateModelId(model) {
   const m = /^((?:[^/]+\/)?)(.+?)(-(?:minimal|low|medium|high|xhigh|max))?$/i.exec(model.trim());
   if (!m) return model;
   const [, prefix, base, suffix = ""] = m;
+  // A registered namespaced model has its own replacement rules.
+  const qualified = prefix && modelRowOf(`${prefix}${base}`);
+  if (qualified) {
+    const next = RETIRED_MODEL_IDS[qualified.id];
+    return next ? `${next}${suffix}` : model;
+  }
   const next = RETIRED_MODEL_IDS[base.toLowerCase()];
   return next ? `${prefix}${next}${suffix}` : model;
 }

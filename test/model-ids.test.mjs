@@ -1,4 +1,4 @@
-// N1 (2026-11-21): gemini-4-argon -> gemini-4-neon. One constant (server/model-ids.mjs) + the profiles.json load-time
+// MODEL_RESEARCH_1213: Argon -> Carbon. Registry replacements drive profiles.json load-time
 // migration, run on a temp copy of the real 2026-11-17 user file (5 Argon profiles).
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,10 +11,10 @@ import { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, loadStakesLadder, loadTierL
 
 const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.url);
 
-test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from agy), Argon is retired to Neon", () => {
+test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from agy), Argon is retired to Carbon", () => {
   assert.equal(GEMINI_TOP_MODEL, "gemini-4-neon");
   assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-hydrogen-low");
-  assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
+  assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "claude-fable-5-1": "claude-fable-5-2", "gemini-4-argon": "gemini-4-carbon" });
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].top.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].mid.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model, GEMINI_CHEAP_MODEL);
@@ -27,12 +27,15 @@ test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from 
 
 test("migrateModelId: bare id, effort variants, provider prefix; everything else untouched (idempotent)", () => {
   const cases = [
-    ["gemini-4-argon", "gemini-4-neon"],
-    ["gemini-4-argon-low", "gemini-4-neon-low"],
-    ["gemini-4-argon-medium", "gemini-4-neon-medium"],
-    ["gemini-4-argon-high", "gemini-4-neon-high"],
-    ["Gemini-4-Argon", "gemini-4-neon"],
-    ["antigravity-cli/gemini-4-argon", "antigravity-cli/gemini-4-neon"],
+    ["gemini-4-argon", "gemini-4-carbon"],
+    ["gemini-4-argon-low", "gemini-4-carbon-low"],
+    ["gemini-4-argon-medium", "gemini-4-carbon-medium"],
+    ["gemini-4-argon-high", "gemini-4-carbon-high"],
+    ["Gemini-4-Argon", "gemini-4-carbon"],
+    ["antigravity-cli/gemini-4-argon", "antigravity-cli/gemini-4-carbon"],
+    ["opencode-go/gemini-4-argon", "opencode-go/gemini-4-argon"],
+    ["opencode-go/gemini-4-argon-low", "opencode-go/gemini-4-argon-low"],
+    ["claude-fable-5-1", "claude-fable-5-2"],
     ["gemini-4-neon", "gemini-4-neon"],
     ["gemini-4-neon-xhigh", "gemini-4-neon-xhigh"],
     // flash-gone r2: exact retired-flash ids (bare or effort-suffixed, optional provider prefix) -> the cheap-tier constant, never "<cheap>-low"
@@ -66,11 +69,11 @@ test("migrateRetiredProfileModels: rewrites only retired models, reports change 
     { name: "Lead - Claude", model: "claude-opus-5-5" },
   ];
   assert.equal(migrateRetiredProfileModels(list), true);
-  assert.deepEqual(list.map((p) => p.model), ["gemini-4-neon", GEMINI_CHEAP_MODEL, "claude-opus-5-5"]);
+  assert.deepEqual(list.map((p) => p.model), ["gemini-4-carbon", GEMINI_CHEAP_MODEL, "claude-opus-5-5"]);
   assert.equal(migrateRetiredProfileModels(list), false);
 });
 
-test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neon, rest byte-for-byte, idempotent", () => {
+test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Carbon, rest byte-for-byte, idempotent", () => {
   const dir = mkdtempSync(join(tmpdir(), "vs-n1-"));
   try {
     const file = join(dir, "profiles.json");
@@ -86,11 +89,11 @@ test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neo
     for (let i = 0; i < before.profiles.length; i++) {
       const b = before.profiles[i];
       const a = after.profiles[i];
-      const want = argon.includes(b.name) ? { ...b, model: "gemini-4-neon" } : b.model === "gemini-3.8-flash" ? { ...b, model: GEMINI_CHEAP_MODEL } : b; // r2: a stored flash profile moves to the cheap tier
+      const want = argon.includes(b.name) ? { ...b, model: "gemini-4-carbon" } : b.model === "gemini-3.8-flash" ? { ...b, model: GEMINI_CHEAP_MODEL } : b; // r2: a stored flash profile moves to the cheap tier
       assert.deepEqual({ ...a, notes: undefined }, { ...want, notes: undefined }, b.name);
     }
     assert.ok(!readFileSync(file, "utf8").includes("gemini-4-argon"));
-    assert.deepEqual(res.profiles.filter((p) => argon.includes(p.name)).map((p) => p.model), argon.map(() => "gemini-4-neon"));
+    assert.deepEqual(res.profiles.filter((p) => argon.includes(p.name)).map((p) => p.model), argon.map(() => "gemini-4-carbon"));
     // Thinking/mode/featureValues kept: the effort still rides on thinkingOptionId.
     const lead = after.profiles.find((p) => p.name === "Lead - Gemini");
     assert.deepEqual([lead.provider, lead.thinkingOptionId, lead.modeId], ["antigravity-cli", "medium", "accept-edits"]);
@@ -104,15 +107,15 @@ test("loadProfiles migrates the 2026-11-17 user file (temp copy): 5 Argon -> Neo
   }
 });
 
-test("stakes-ladder.json overrides naming Argon read as Neon (tier + per-stakes views); the file is not rewritten", () => {
+test("stakes-ladder.json overrides naming Argon read as Carbon (tier + per-stakes views); the file is not rewritten", () => {
   const dir = mkdtempSync(join(tmpdir(), "vs-n1-ladder-"));
   try {
     const file = join(dir, "stakes-ladder.json");
     const body = JSON.stringify({ "antigravity-cli": { "tierA-security": { model: "gemini-4-argon-high" }, mid: { model: "gemini-4-argon" } } });
     writeFileSync(file, body, "utf8");
-    assert.equal(loadTierLadder(file)["antigravity-cli"].top.model, "gemini-4-neon-high");
-    assert.equal(loadTierLadder(file)["antigravity-cli"].mid.model, "gemini-4-neon");
-    assert.equal(loadStakesLadder(file)["antigravity-cli"]["tierA-security"].model, "gemini-4-neon-high");
+    assert.equal(loadTierLadder(file)["antigravity-cli"].top.model, "gemini-4-carbon-high");
+    assert.equal(loadTierLadder(file)["antigravity-cli"].mid.model, "gemini-4-carbon");
+    assert.equal(loadStakesLadder(file)["antigravity-cli"]["tierA-security"].model, "gemini-4-carbon-high");
     assert.equal(readFileSync(file, "utf8"), body);
   } finally {
     rmSync(dir, { recursive: true, force: true });

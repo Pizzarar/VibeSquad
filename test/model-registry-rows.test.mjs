@@ -38,7 +38,15 @@ test("trial rows: Go DeepSeek, Codex GPT-6, local Qwen; off rows: local Llama, d
   assert.ok(trial.every((id) => modelRowOf(id).bestRoles.length === 0), "trial rows never sit on the ladder");
   for (const id of ["ollama/llama3.3:70b", "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash", "deepseek/deepseek-v4-flash"]) assert.ok(by("off").includes(id), id);
   assert.ok(modelRows().filter((r) => r.pool === "opencode-go").every((r) => r.priceRef === "plan" && ROUTE_POOLS["opencode-go"]));
-  assert.equal(modelRowOf("gpt-5.6-luna").retireDate, "2026-12-23");
+  assert.equal(modelRowOf("gpt-5.6-luna").retireDate, null);
+  assert.equal(modelRowOf("gpt-6.2-astra").status, "off");
+  assert.equal(CODEX_LISTED_FALLBACK.includes("gpt-6.2-astra"), false);
+  for (const id of ["gemini-4-argon", "opencode-go/gemini-4-argon"]) {
+    const { status, retireDate, replacedBy } = modelRowOf(id);
+    assert.deepEqual({ status, retireDate, replacedBy }, { status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon" });
+  }
+  assert.equal(modelRowOf("claude-fable-5-1").status, "off");
+  assert.equal(modelRowOf("claude-fable-5-1").replacedBy, "claude-fable-5-2");
 });
 
 test("model-ids.mjs constants read the registry with promoted values", () => {
@@ -56,16 +64,17 @@ test("model-ids.mjs constants read the registry with promoted values", () => {
       QWEN_MID_MODEL: "qwen/qwen3-coder-plus", QWEN_LOCAL_MODEL: "ollama/qwen3-coder:30b", LLAMA_MID_MODEL: "meta-llama/llama-4-maverick", LLAMA_LOCAL_MODEL: "ollama/llama3.3:70b",
     },
   );
-  assert.deepEqual({ ...ids.RETIRED_MODEL_IDS }, { "gemini-4-argon": "gemini-4-neon" });
+  assert.deepEqual({ ...ids.RETIRED_MODEL_IDS }, { "claude-fable-5-1": "claude-fable-5-2", "gemini-4-argon": "gemini-4-carbon" });
   assert.deepEqual([...ids.RETIRED_FLASH_MODEL_IDS], ["gemini-3.8-flash", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"]);
   assert.deepEqual([ids.AGY_CLAUDE_FAMILY, ids.OPENCODE_QWEN_POOL, ids.OPENCODE_LLAMA_POOL, ids.OPENCODE_GO_POOL, ids.OPENCODE_GO_PREFIX], ["agy-claude", "opencode-qwen", "opencode-llama", "opencode-go", "opencode-go/"]);
 });
 
-test("watch rows never widen what a provider serves (B3 fail-closed family stays \"\")", async () => {
+test("watch rows and separate Go-pool rows never widen what a provider serves (B3 fail-closed family stays \"\")", async () => {
   const { familyOfProviderModel, servedFamilies } = await import("../server/provider-registry.mjs");
   assert.equal(familyOfProviderModel("opencode", "claude-sonnet-5-5"), "");
   assert.equal(familyOfProviderModel("opencode", "gemini-4-neon"), "");
   assert.ok(!servedFamilies("opencode").includes("claude"));
+  assert.equal(familyOfProviderModel("opencode", "opencode-go/gemini-4-argon"), "gemini");
   assert.equal(modelRowOf("opencode-go/gpt-5.6-luna"), null);
   assert.ok(modelRows().some((r) => r.id === "opencode-go/gpt-5.6-luna" && r.status === "watch"), "the watch row stays in modelRows()");
 });
