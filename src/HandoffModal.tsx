@@ -63,9 +63,9 @@ export function HandoffModal({ view, lead, onClose, onCreated }: { view: TeamVie
   const fallbackLeadProfile = lead.agent.provider.startsWith("antigravity-cli") ? "Lead - Gemini" : claudeProfile;
   const oldLabels = labelsOf(lead);
   const inherited = inheritedCoordinatorProfile("lead", laneId, oldLabels["vs.failover-from"] || oldLabels.profile || "");
-  const initialLeadProfile = findProfile(inherited, profiles)?.role === "lead" ? inherited : fallbackLeadProfile;
+  const initialLeadProfile = findProfile(inherited, profiles, laneId)?.role === "lead" ? inherited : fallbackLeadProfile;
   const [targetProfileName, setTargetProfileName] = useState<string>(initialLeadProfile);
-  const profile = findProfile(targetProfileName, profiles);
+  const profile = findProfile(targetProfileName, profiles, laneId);
   const targetProvider = profile?.provider ?? "claude";
   const targetModel = profile?.model ?? "";
   const defaults = defaultSpawnConfigFor(targetProvider);

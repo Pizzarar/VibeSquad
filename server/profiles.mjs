@@ -1114,7 +1114,7 @@ function findStoredProfile(nameOrRole, profilesInput, lane) {
 export function findProfileOrFallback(requested, fallbackName, profiles, warn = console.warn, lane) {
   const found = findProfile(requested, profiles, lane);
   if (found) return found;
-  const fallback = findProfile(fallbackName, profiles);
+  const fallback = findProfile(fallbackName, profiles, lane);
   if (String(requested ?? "").trim()) {
     warn(`[vibesquad] profile "${requested}" not found; falling back to "${fallback?.name ?? fallbackName}"`);
   }

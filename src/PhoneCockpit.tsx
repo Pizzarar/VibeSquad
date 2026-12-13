@@ -252,14 +252,15 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, pairSl
     const nextDefault = switchTarget.provider === "antigravity-cli" ? "gemini" : "claude";
     chooseDefaultProv(nextDefault);
     if (activeMember.kind === "brainstorm") {
-      const nextProfile = switchTarget.provider === "antigravity-cli" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", activeMember.laneId ?? undefined);
+      const laneId = activeMember.laneId || (activeMember.agent.labels as Record<string, string> | undefined)?.lane || "";
+      const nextProfile = switchTarget.provider === "antigravity-cli" ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", laneId);
       setLastBrainstormProfile(nextProfile);
       setSwitching(true);
       try {
         await triggerBrainstormRestart({
           agent: activeMember.agent,
           teamId: view?.team.id ?? ((activeMember.agent.labels as any)?.team ?? ""),
-          laneId: activeMember.laneId || ((activeMember.agent.labels as any)?.lane ?? ""),
+          laneId,
           reason: "provider-switch",
           usedTokens: brainstormUsedTokens(activeMember.agent),
           profileName: nextProfile,

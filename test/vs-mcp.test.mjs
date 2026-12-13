@@ -13,6 +13,7 @@ import { Runner, agentEnv } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { toAgent, readRunnerAgentSync } from '../server/backend/runner-backend.mjs';
+import { DEFAULT_PACK_PROFILES } from '../server/profiles.mjs';
 import { ALIASES, callTool, createContext, VS_TOOLS } from '../server/mcp/tools.mjs';
 import { handleMessage, toolList } from '../server/mcp/server.mjs';
 import { commandAgentVerb, parseArgs, resolveIdentity, runAgentVerb } from '../cli/vs.mjs';
@@ -263,6 +264,32 @@ test('spawn_worker: a Buddy starts the lane lead when none is live (lead labels 
   const req = runnerBackend.calls[0][1];
   assert.deepEqual([req.labels.role, req.labels.lane, req.labels.team, req.labels.lead, req.labels.profile], ['lead', 'own', 'efi', 'own', 'Lead - Opus']);
   assert.deepEqual([req.env.VS_ROLE, req.env.VS_LANE, req.env.VS_TEAM, req.env.VS_PROFILE], ['lead', 'own', 'efi', 'Lead - Opus']);
+});
+
+test('spawn_worker: cross-lane Lead alias uses the canonical target lane', async () => {
+  for (const [callerLane, target, targetLane, profile, modelFamily] of [
+    ['vibesquad', 'feature', 'feature', 'Lead - Sonnet', /^claude-sonnet-/],
+    ['feature', 'bugs', 'bug-chaser', 'Lead - Claude', /^claude-opus-/],
+  ]) {
+    // Only a hub lead can spawn cross-lane, so make the feature lane the hub in the second Squad fixture.
+    const { ctx, runnerBackend } = leadCtx({ role: 'lead', lane: callerLane });
+    ctx.teams = [{ id: 'efi', lanes: [
+      { id: callerLane, hub: true },
+      { id: targetLane, aliases: [target] },
+    ] }];
+    runnerBackend.fetchAgent = async (id) => ({ agent: leadAgent(id, { lane: callerLane }) });
+    ctx.withBackend = async (_target, fn) => fn(runnerBackend);
+    const real = createContext({ identity: ctx.identity, teams: ctx.teams, withBackend: ctx.withBackend });
+    ctx.findLiveLeads = real.findLiveLeads;
+    ctx.resolveProfile = real.resolveProfile;
+    ctx.loadProfiles = async () => DEFAULT_PACK_PROFILES;
+
+    await askLead(ctx, { profile: 'Lead', labels: { role: 'lead', lane: target } });
+    const req = runnerBackend.calls[0][1];
+    assert.deepEqual([req.labels.lane, req.labels.profile], [targetLane, profile]);
+    assert.match(req.config.model, modelFamily);
+    assert.deepEqual([req.env.VS_LANE, req.env.VS_PROFILE], [targetLane, profile]);
+  }
 });
 
 test('spawn_worker: lead request is an error (no downgrade) unless Buddy + own lane + Lead profile + no live lead', async () => {

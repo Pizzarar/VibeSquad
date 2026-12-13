@@ -444,68 +444,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const prompt = need(args, "prompt", "initialPrompt");
   const profileName = clean(pick(args, "profile", "profileId") ?? args.labels?.profile);
   const given = { provider: clean(args.provider), model: clean(args.model), modeId: clean(pick(args, "modeId", "mode")) };
-  let spawn = {};
-  let profile = null;
-  // R0 (PLAN_PER_ROLES_LADDER_1125): stakes=normal implementer spawns alternate per lane between the Sonnet and Neon arms
-  // (exp6-arm.mjs decideArm); DSP is never an arm (explicit request or failover only). A capped arm is never picked
-  // (idea-703). ab=pin / wf=<arm> / an explicit provider/model opt out. Every outcome is visible: result.ab carries
-  // arm + reason + model and the spawn labels carry vs.arm / vs.arm-reason / vs.model (no silent swap).
-  // ctx.implementerArms overrides the arm set (tests; R3/R8 seam); unset = IMPLEMENTER_ARMS.
-  // R1: the role name `Implement` alternates too, but keeps profile=Implement: the arm only sets the provider the role
-  // route tries first (ab.provider -> resolveProfile prefer; the hook re-reads it from vs.arm), the ladder names the model.
-  let ab = null;
-  let pickedProfile = profileName;
-  const stakesNow = clean(args.labels?.stakes) || clean(args.stakes);
-  // C fu1 L5: kind (docs | audit | spike | pre-check = interruptible past the soft line), like stakes: labels.kind wins.
-  const kindNow = clean(args.labels?.kind) || clean(args.kind);
-  // An explicit provider/model is the caller's choice: no pick. VS_STAKES is not forwarded by this tool, so only args stakes count.
-  if (profileName && (given.provider || given.model)) {
-    const asked = armOfProfile(profileName);
-    if (asked && (stakesNow || "normal").toLowerCase() === "normal" && clean(args.labels?.role).toLowerCase() !== LEAD_ROLE) {
-      // A role-name hit (`Implement`) keeps role: true like decideArm's, so result.ab still reports the provider it ran on.
-      ab = { mode: "arm", arm: null, requestedArm: asked.wf, swapped: false, reason: "override", counts: null, profile: profileName, ...(asked.role ? { role: true } : {}) };
-    }
-  } else if (profileName) {
-    // Same precedence the spawn stamps below (identity wins over a caller label).
-    const abLane = clean(ctx.identity.lane) || clean(args.labels?.lane);
-    const abTeam = clean(ctx.identity.team) || clean(args.labels?.team);
-    ab = await decideArm({
-      profile: profileName, stakes: stakesNow, asLead: clean(args.labels?.role).toLowerCase() === LEAD_ROLE, labels: { ...(args.labels ?? {}), ...(kindNow ? { kind: kindNow } : {}) }, lane: abLane, team: abTeam,
-      arms: ctx.implementerArms,
-      capProbe: () => (ctx.readCaps ? ctx.readCaps() : readArmCaps({ env: ctx.env, stakes: stakesNow, kind: kindNow, role: profileName })),
-      listAgents: async () => entriesOf(await ctx.withBackend({ lane: abLane }, (b) => (b.fetchAgents ?? b.listAgents).call(b, { filter: { includeArchived: true } }))).map((e) => e?.agent ?? e),
-    });
-    if (ab?.swapped && !ab.role) pickedProfile = ab.profile;
-  }
-  if (profileName) {
-    const profiles = await ctx.loadProfiles();
-    const stk = {
-      lane: clean(ctx.identity.lane) || clean(args.labels?.lane),
-      stakes: clean(args.labels?.stakes) || clean(args.stakes),
-      ...(kindNow ? { kind: kindNow } : {}),
-      ...(ab?.role && ab.provider ? { prefer: ab.provider } : {}),
-      ...(ab?.role && ab.tier ? { tier: ab.tier } : {}),
-      ...(ab?.role && ab.armModel ? { armModel: ab.armModel } : {}),
-      ...(given.provider || given.model ? { override: { provider: given.provider, model: given.model } } : {}),
-    };
-    let hit = await ctx.resolveProfile(pickedProfile, profiles, stk);
-    if (!hit && ab?.swapped) { // fail open: the swapped-to profile is not installed, keep the requested one
-      hit = await ctx.resolveProfile(profileName, profiles, stk);
-      ab = { ...ab, arm: ab.requestedArm, swapped: false, failOpen: true, reason: "fail-open:not-installed" };
-    }
-    if (!hit) {
-      const known = profiles.map((p) => p.name).join(", ");
-      throw new Error(`unknown profile "${profileName}". Known: ${known}`);
-    }
-    ({ profile, spawn } = hit);
-  } else if (!given.provider) {
-    throw new Error("profile is required (or provider + model)");
-  }
-  const provider = given.provider || spawn.provider;
-  const model = given.model || (given.provider && given.provider !== spawn.provider ? "" : spawn.model);
-  const modeId = given.modeId || spawn.modeId;
-  const givenThinking = clean(pick(args, "thinkingOptionId", "thinking"));
-  const thinkingOptionId = givenThinking || (given.provider && given.provider !== spawn.provider ? "" : clean(spawn.thinkingOptionId));
   const { team, lane } = ctx.identity;
   const title = clean(args.title) || `Worker ${new Date().toISOString().slice(11, 19)}`;
   const labels = { ...(args.labels ?? {}) };
@@ -515,7 +453,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     if (!STAKES_VALUES.includes(stakesArg)) throw new Error(`unknown stakes "${stakesArg}". Known: ${STAKES_VALUES.join(", ")}`);
     if (!clean(labels.stakes)) labels.stakes = stakesArg;
   }
-  if (kindNow && !clean(labels.kind)) labels.kind = kindNow;
   const requestedRole = clean(labels.role).toLowerCase();
   const requestedTeam = clean(labels.team);
   const requestedLane = clean(labels.lane);
@@ -523,7 +460,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   for (const k of ["role", "digestFor", "lead", "orphan", "topic", "ord", "schedule", "scheduleName"]) delete labels[k]; // idea-629: schedule marks are the server's
   // Handoff bookkeeping is written only by the lead-handoff flow; a caller-supplied one could forge a takeover (demote the live lead).
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-)/i.test(k)) delete labels[k];
-  // A Buddy may start the lane's lead; nobody else, and no other role. Any failed condition is an error, never a downgrade.
+  // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.
   const asLead = requestedRole === LEAD_ROLE;
   if (asLead) {
     const callerRole = clean(ctx.identity.role).toLowerCase();
@@ -557,6 +494,77 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       throw new Error(`cannot spawn a lead: target lane "${requestedLane}" is not the caller's lane "${canonLane}"`);
     }
     if (requestedTeam && findTeamInRegistry(requestedTeam, teams)?.id !== canonTeam) throw new Error(`cannot spawn a lead: target team "${requestedTeam}" is not the caller's team "${canonTeam}"`);
+    labels.lead = canonLane;
+    labels.team = canonTeam;
+    labels.lane = canonLane;
+  } else {
+    if (team || labels.team) labels.team = team || labels.team;
+    if (lane || labels.lane) labels.lane = lane || labels.lane;
+  }
+  let spawn = {};
+  let profile = null;
+  // R0 (PLAN_PER_ROLES_LADDER_1125): stakes=normal implementer spawns alternate per lane between the Sonnet and Neon arms
+  // (exp6-arm.mjs decideArm); DSP is never an arm (explicit request or failover only). A capped arm is never picked
+  // (idea-703). ab=pin / wf=<arm> / an explicit provider/model opt out. Every outcome is visible: result.ab carries
+  // arm + reason + model and the spawn labels carry vs.arm / vs.arm-reason / vs.model (no silent swap).
+  // ctx.implementerArms overrides the arm set (tests; R3/R8 seam); unset = IMPLEMENTER_ARMS.
+  // R1: the role name `Implement` alternates too, but keeps profile=Implement: the arm only sets the provider the role
+  // route tries first (ab.provider -> resolveProfile prefer; the hook re-reads it from vs.arm), the ladder names the model.
+  let ab = null;
+  let pickedProfile = profileName;
+  const stakesNow = clean(args.labels?.stakes) || clean(args.stakes);
+  // C fu1 L5: kind (docs | audit | spike | pre-check = interruptible past the soft line), like stakes: labels.kind wins.
+  const kindNow = clean(args.labels?.kind) || clean(args.kind);
+  if (kindNow && !clean(labels.kind)) labels.kind = kindNow;
+  // An explicit provider/model is the caller's choice: no pick. VS_STAKES is not forwarded by this tool, so only args stakes count.
+  if (profileName && (given.provider || given.model)) {
+    const asked = armOfProfile(profileName);
+    if (asked && (stakesNow || "normal").toLowerCase() === "normal" && !asLead) {
+      // A role-name hit (`Implement`) keeps role: true like decideArm's, so result.ab still reports the provider it ran on.
+      ab = { mode: "arm", arm: null, requestedArm: asked.wf, swapped: false, reason: "override", counts: null, profile: profileName, ...(asked.role ? { role: true } : {}) };
+    }
+  } else if (profileName) {
+    const abLane = clean(labels.lane);
+    const abTeam = clean(labels.team);
+    ab = await decideArm({
+      profile: profileName, stakes: stakesNow, asLead, labels: { ...(args.labels ?? {}), ...(kindNow ? { kind: kindNow } : {}) }, lane: abLane, team: abTeam,
+      arms: ctx.implementerArms,
+      capProbe: () => (ctx.readCaps ? ctx.readCaps() : readArmCaps({ env: ctx.env, stakes: stakesNow, kind: kindNow, role: profileName })),
+      listAgents: async () => entriesOf(await ctx.withBackend({ lane: abLane }, (b) => (b.fetchAgents ?? b.listAgents).call(b, { filter: { includeArchived: true } }))).map((e) => e?.agent ?? e),
+    });
+    if (ab?.swapped && !ab.role) pickedProfile = ab.profile;
+  }
+  if (profileName) {
+    const profiles = await ctx.loadProfiles();
+    const stk = {
+      lane: clean(labels.lane),
+      stakes: clean(args.labels?.stakes) || clean(args.stakes),
+      ...(kindNow ? { kind: kindNow } : {}),
+      ...(ab?.role && ab.provider ? { prefer: ab.provider } : {}),
+      ...(ab?.role && ab.tier ? { tier: ab.tier } : {}),
+      ...(ab?.role && ab.armModel ? { armModel: ab.armModel } : {}),
+      ...(given.provider || given.model ? { override: { provider: given.provider, model: given.model } } : {}),
+    };
+    let hit = await ctx.resolveProfile(pickedProfile, profiles, stk);
+    if (!hit && ab?.swapped) { // fail open: the swapped-to profile is not installed, keep the requested one
+      hit = await ctx.resolveProfile(profileName, profiles, stk);
+      ab = { ...ab, arm: ab.requestedArm, swapped: false, failOpen: true, reason: "fail-open:not-installed" };
+    }
+    if (!hit) {
+      const known = profiles.map((p) => p.name).join(", ");
+      throw new Error(`unknown profile "${profileName}". Known: ${known}`);
+    }
+    ({ profile, spawn } = hit);
+  } else if (!given.provider) {
+    throw new Error("profile is required (or provider + model)");
+  }
+  const provider = given.provider || spawn.provider;
+  const model = given.model || (given.provider && given.provider !== spawn.provider ? "" : spawn.model);
+  const modeId = given.modeId || spawn.modeId;
+  const givenThinking = clean(pick(args, "thinkingOptionId", "thinking"));
+  const thinkingOptionId = givenThinking || (given.provider && given.provider !== spawn.provider ? "" : clean(spawn.thinkingOptionId));
+  if (asLead) {
+    const { team: canonTeam, lane: canonLane } = labels;
     // A "Lead - …" profile, or the lead ROLE (P5c: profile "lead", routed by the spawn hook).
     if (!clean(profile?.name).startsWith(LEAD_PROFILE_PREFIX) && profile?.roleKey !== LEAD_ROLE) throw new Error(`cannot spawn a lead: profile "${clean(profile?.name) || profileName || "none"}" is not a "${LEAD_PROFILE_PREFIX}" profile`);
     const leaseKey = `${canonTeam}:${canonLane}`;
@@ -570,12 +578,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       throw new Error(e?.message?.startsWith("can't verify") ? e.message : `can't verify the lane has no live lead: ${e?.message ?? e}`);
     }
     if (live.length) throw new Error(`cannot spawn a lead: lane "${canonLane}" already has a live lead (${live.map((a) => a.id).join(", ")})`);
-    labels.lead = canonLane;
-    labels.team = canonTeam;
-    labels.lane = canonLane;
-  } else {
-    if (team || labels.team) labels.team = team || labels.team;
-    if (lane || labels.lane) labels.lane = lane || labels.lane;
   }
   const role = asLead ? LEAD_ROLE : WORKER_ROLE;
   labels.role = role;

@@ -1,3 +1,4 @@
+import { findProfileOrFallback } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -895,4 +896,11 @@ test("Add Buddy keeps custom profiles on a shared provider and requires an expli
     assert.equal(pick.viaRole, false);
   }
   assert.equal(buddyProfileOptions({ ...state, providers: COORDINATOR_PROVIDERS }, "").viaRole, true);
+});
+
+test("findProfileOrFallback resolves a coordinator fallback in the target lane", () => {
+  const warnings = [];
+  const profile = findProfileOrFallback("Unknown", "Lead", DEFAULT_PACK_PROFILES, (warning) => warnings.push(warning), "bug-chaser");
+  assert.equal(profile?.name, "Lead - Claude");
+  assert.deepEqual(warnings, ['[vibesquad] profile "Unknown" not found; falling back to "Lead - Claude"']);
 });

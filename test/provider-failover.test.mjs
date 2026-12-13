@@ -230,6 +230,8 @@ test("6. oppositeProviderTarget and switch buttons in DrawerHeader.tsx and Hando
   assert.match(drawerSrc, /export function oppositeProviderTarget/);
 
   assert.match(handoffSrc, /data-testid="handoff-switch-provider-btn"/);
+  assert.match(handoffSrc, /findProfile\(inherited, profiles, laneId\)/);
+  assert.match(handoffSrc, /findProfile\(targetProfileName, profiles, laneId\)/);
   assert.match(handoffSrc, /Switch Provider \(Claude ↔ Gemini\)/);
 
   // Extract and execute oppositeProviderTarget directly from DrawerHeader.tsx
