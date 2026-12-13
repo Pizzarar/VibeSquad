@@ -1,6 +1,7 @@
 // idea-1414 (a): explicit provider/model pins on review-kind spawns must never reroute across provider families
 // by soft-line or quota logic; hard-capped pins are refused with a clear error; unpinned spawns keep today's failover.
 import "./setup/hermetic.mjs";
+import { PROVIDER_IDS } from "../server/provider-registry.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,6 +78,23 @@ const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad",
 const OV = (provider, model) => ({
   [ROUTE_OVERRIDE_LABEL]: [provider && `provider=${provider}`, model && `model=${model}`].filter(Boolean).join(" "),
 });
+
+test("no enabled route refuses the spawn without suggesting a quota reset", withEnv(async () => {
+  writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({
+    profiles: DEFAULT_PACK_PROFILES, providers: { disabled: PROVIDER_IDS },
+  }));
+  const h = harness();
+  try {
+    for (const role of ["Implement", "Review"]) {
+      await assert.rejects(
+        () => h.spawn({ provider: "codex" }, { labels: LABELS(role, OV("codex")) }),
+        { spawnRefused: true, reason: "provider-disabled", code: "PROVIDER_DISABLED" },
+      );
+    }
+  } finally {
+    h.stop();
+  }
+}));
 
 test("short Claude model aliases (sonnet/opus/haiku) resolve to claude family", () => {
   for (const alias of ["sonnet", "opus", "haiku", "Sonnet", "OPUS"]) {

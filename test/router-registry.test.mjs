@@ -1,6 +1,6 @@
 import { parseSync } from "vite";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +27,7 @@ const fixture = registerHooks({
     return { ...result, source };
   },
 });
-const { PROVIDER_IDS, REVIEW_FAMILY_IDS, DEFAULT_TIER_LADDER } = await import("../server/provider-registry.mjs");
+const { PROVIDER_IDS, DEFAULT_TIER_LADDER } = await import("../server/provider-registry.mjs");
 fixture.deregister();
 const { legacyRouteMeta, roleSpawnProfile, roleSpawnConfig, runnerProviderOf } = await import("../server/spawn-route.mjs");
 const { ROLE_TABLE, LEGACY_ROUTES, routeProviderFamily } = await import("../server/role-route.mjs");
@@ -116,35 +116,55 @@ test("model-only GPT override is explicit and keeps the review pin when capped",
   assert.equal(hit.override.refused, true);
 });
 
-function disabledOptions(name, disabled) {
+function disabledOptions(name, disabled, provider = "codex") {
   const path = join(dir, name + ".json");
   writeFileSync(path, JSON.stringify({ providers: { disabled } }));
-  return { profilesPath: path, override: { provider: "codex" } };
+  return { profilesPath: path, override: { provider } };
 }
 
-test("a disabled override hops even when every enabled pool is capped", () => {
-  const opts = disabledOptions("all-capped", ["codex"]);
-  const hit = roleSpawnProfile("implement", { ...opts, caps: pools });
-  assert.equal(hit.override.hopped, true);
-  assert.equal(hit.route.capped, true);
-  assert.deepEqual(hit.route, roleSpawnProfile("implement", { profilesPath: opts.profilesPath, caps: pools }).route);
-  assert.notEqual(hit.profile.provider, "codex");
-});
+for (const provider of ["codex", "acme"]) {
+  test(`disabled ${provider} hops even when every enabled pool is capped`, () => {
+    const opts = disabledOptions(provider + "-all-capped", [provider], provider);
+    const hit = roleSpawnProfile("implement", { ...opts, caps: pools });
+    assert.equal(hit.override.hopped, true);
+    assert.equal(hit.explicitCapped, false);
+    assert.equal(hit.route.capped, true);
+    const walk = roleSpawnProfile("implement", { profilesPath: opts.profilesPath, caps: pools });
+    assert.equal(hit.route.provider, walk.route.provider);
+    assert.notEqual(hit.profile.provider, provider);
+  });
 
-test("a disabled override cannot spawn when all runners are disabled", () => {
-  const opts = disabledOptions("none", PROVIDER_IDS);
-  assert.equal(roleSpawnProfile("implement", opts), null);
-  assert.equal(roleSpawnConfig("implement", opts), null);
-  assert.equal(roleSpawnConfig("review", opts), null);
-});
+  test(`disabled ${provider} refuses when all runners are disabled`, () => {
+    const opts = disabledOptions(provider + "-none", PROVIDER_IDS, provider);
+    for (const role of ["implement", "review"]) {
+      const hit = roleSpawnProfile(role, opts);
+      assert.equal(hit.override.refused, true);
+      assert.equal(hit.route.reason, "provider-disabled");
+      assert.equal(hit.route.provider, undefined);
+      assert.equal(hit.route.capped, false);
+      assert.equal(hit.profile, null);
+      assert.equal(roleSpawnConfig(role, opts), null);
+    }
+  });
 
-test("a disabled review pin hops to an enabled provider before building spawnCfg", () => {
-  const opts = disabledOptions("review", ["codex"]);
-  const config = roleSpawnConfig("review", opts);
-  assert.notEqual(config.spawnCfg.provider, "codex");
-  assert.equal(config.spawnCfg.provider, runnerProviderOf(config.route.provider));
-  assert.equal(roleSpawnProfile("review", opts).override.hopped, true);
-});
+  test(`disabled ${provider} review pin hops before building spawnCfg`, () => {
+    const opts = disabledOptions(provider + "-review", [provider], provider);
+    const config = roleSpawnConfig("review", opts);
+    assert.notEqual(config.spawnCfg.provider, provider);
+    assert.equal(config.spawnCfg.provider, runnerProviderOf(config.route.provider));
+    assert.equal(roleSpawnProfile("review", opts).override.hopped, true);
+  });
+
+  test(`quota-only ${provider} retains the all-capped override and refuses pinned reviews`, () => {
+    const opts = { profilesPath, override: { provider }, caps: pools };
+    const hit = roleSpawnProfile("implement", opts);
+    assert.equal(hit.route.provider, provider);
+    assert.equal(hit.override.hopped, false);
+    const review = roleSpawnProfile("review", opts);
+    assert.equal(review.route.reason, "explicit-capped");
+    assert.equal(review.override.refused, true);
+  });
+}
 
 test("runner disables also exclude explicit hosted pools and model-only pins", () => {
   const opts = disabledOptions("hosted", ["antigravity-cli", "codex"]);
@@ -173,12 +193,14 @@ test("registry line policy governs review stakes even for prefixed ids", async (
   assert.equal(reviewModelRequiresTierA("sonnet", "normal"), false);
 });
 
-const names = ["agy", "antigravity", ...PROVIDER_IDS, ...REVIEW_FAMILY_IDS];
+// Audit production ids only. The fixture family "forge" also names an unrelated git workflow.
+const production = await import("../server/provider-registry.mjs?production");
+const names = ["agy", "antigravity", ...production.PROVIDER_IDS, ...production.REVIEW_FAMILY_IDS];
 const providerName = new RegExp("\\b(?:" + names.join("|") + ")\\b", "i");
 
-function providerLiterals(code) {
-  const { program, errors } = parseSync("router.mjs", code);
-  assert.deepEqual(errors, []);
+function providerLiterals(code, file = "router.mjs") {
+  const { program, errors } = parseSync(file, code);
+  assert.deepEqual(errors, [], file);
   const hits = [];
   function visit(node) {
     if (!node || typeof node !== "object") return;
@@ -213,4 +235,32 @@ test("P2 routing code uses registry provider names", () => {
     }
     assert.deepEqual(providerLiterals(code), allowed[file] ?? [], file);
   }
+});
+
+// P3 removes the existing uses. Count each id separately so a new provider
+// literal cannot hide behind a different provider's allowance in the same file.
+function quotedProviderCounts() {
+  const counts = {};
+  const root = new URL("../", import.meta.url);
+  const ids = new Set(names);
+  for (const dir of ["cli", "runner", "scripts", "server", "src"]) {
+    for (const entry of readdirSync(new URL(dir, root), { recursive: true })) {
+      const file = dir + "/" + entry.replaceAll("\\", "/");
+      if (!/\.[cm]?[jt]sx?$/.test(file) || file.includes("/node_modules/") || file.includes(".test.")) continue;
+      if (file === "server/provider-registry.mjs" || file.startsWith("runner/adapters/")) continue;
+      const code = readFileSync(new URL(file, root), "utf8");
+      if (!providerName.test(code)) continue;
+      for (const value of providerLiterals(code, file)) {
+        if (!ids.has(value)) continue;
+        const row = counts[file] ??= {};
+        row[value] = (row[value] ?? 0) + 1;
+      }
+    }
+  }
+  return counts;
+}
+
+test("quoted provider ids outside the registry and adapters stay within the P3 allowlist", () => {
+  const allowed = JSON.parse(readFileSync(new URL("./fixtures/provider-literals.json", import.meta.url), "utf8"));
+  assert.deepEqual(quotedProviderCounts(), allowed);
 });

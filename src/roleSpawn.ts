@@ -173,9 +173,10 @@ export function landingPick(
   role: RoleLike,
   ladder: LadderLike | undefined,
   stakes: string,
-  opts: { capped?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
+  opts: { capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
 ): { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string } {
-  const ov = opts.override ?? null;
+  const disabled = new Set(opts.disabled);
+  const ov = opts.override && !disabled.has(opts.override.provider) ? opts.override : null;
   const capped = opts.capped ?? [];
   const tier = tierFor(role, stakes);
   const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase();
@@ -195,7 +196,10 @@ export function landingPick(
       refused: true,
     };
   }
-  const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey);
+  const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey).filter(p => !disabled.has(p));
+  if (!providers.length && !ov && disabled.size) {
+    return { provider: "", model: "", via: "refused (provider disabled)", allCapped: false, refused: true };
+  }
   const interruptible = isInterruptibleRole({ stakes, kind: opts.kind, role: opts.roleKey ?? role.key ?? role.name });
   const softMap = interruptible ? new Map<string, string>() : normalizeSoftCapped(opts.softCapped);
 
@@ -251,13 +255,13 @@ export function landingPick(
   return { provider: stay, model: ov?.model ?? modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true };
 }
 
-/** The caps a New Agent / Add Buddy badge walks: GET /__vibesquad/roles `capped`, `softCapped`, `quotaUnknown` (C fu1 L2). */
-export type QuotaCaps = { capped?: readonly string[]; softCapped?: Record<string, string | boolean>; quotaUnknown?: readonly string[] };
+/** The caps a New Agent / Add Buddy badge walks: GET /__vibesquad/roles `capped`, `disabled`, `softCapped`, `quotaUnknown` (C fu1 L2). */
+export type QuotaCaps = { capped?: readonly string[]; disabled?: readonly string[]; softCapped?: Record<string, string | boolean>; quotaUnknown?: readonly string[] };
 
 /** C fu1 L2: where a role row lands, fed from the roles GET's capped + soft-capped + no-row families (server/roles-api.mjs
  *  quotaRouteState, the spawn hook's list), so the badge names the provider the server routes to at the soft line too. */
 export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderLike | undefined, stakes: string, override: Override | null, quota: QuotaCaps = {}, kind?: string, lane?: string) {
-  return landingPick(role, ladder, stakes, { capped: quota.capped ?? [], softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
+  return landingPick(role, ladder, stakes, { capped: quota.capped ?? [], disabled: quota.disabled, softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
 }
 
 /** What an all-capped landing will do, in plain words (shown under the badges; Spawn stays enabled). */

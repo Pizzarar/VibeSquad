@@ -466,15 +466,24 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     writeFileSync(paths.profilesPath, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES, providers: { disabled: ["claude"] } }));
     const usage = [row("claude", 78), row("antigravity-cli", 20)];
     const disabled = getRolesState({ ...paths, usage });
-    assert.ok(disabled.capped.includes("claude"));
+    assert.ok(disabled.disabled.includes("claude"));
+    assert.ok(!disabled.capped.includes("claude"));
     assert.equal(disabled.softCapped.claude, undefined);
     const disabledBadge = roleLandingPick("lead", disabled.roles.lead, disabled.ladder, "normal", null, disabled);
     assert.equal(disabledBadge.provider, "antigravity-cli");
     assert.equal(disabledBadge.provider, roleSpawnConfig("lead", { ...paths, usageList: usage }).route.provider);
+    const pin = { provider: "claude" };
+    const review = roleLandingPick("review", disabled.roles.review, disabled.ladder, "normal", pin, disabled);
+    assert.equal(review.provider, roleSpawnConfig("review", { ...paths, usageList: usage, override: pin }).route.provider);
+    const none = roleLandingPick("review", disabled.roles.review, disabled.ladder, "normal", pin, {
+      disabled: [...disabled.disabled, ...disabled.roles.review.providers],
+    });
+    assert.equal(none.refused, true);
+    assert.equal(none.provider, "");
     // The dialog feeds the badge from that same GET (useProfiles), not the bare capped list.
     const tsx = readFileSync(new URL("../src/TeamActions.tsx", import.meta.url), "utf8");
     assert.match(tsx, /roleLandingPick\(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane\)/);
-    assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, softCapped, quotaUnknown \};/g) ?? []).length, 2, "New Agent + Add Buddy");
+    assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, disabled: disabledRoutes, softCapped, quotaUnknown \};/g) ?? []).length, 2, "New Agent + Add Buddy");
   } finally {
     if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
     else process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = prev;

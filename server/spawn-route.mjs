@@ -64,7 +64,7 @@ export function runnerProviderOf(family) {
   return ROUTE_POOLS[family]?.runner ?? family;
 }
 
-function disabledRoutes(profilesPath) {
+export function disabledRoutes(profilesPath) {
   const disabled = disabledFamilies({ profilesPath });
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
     if (disabled.has(pool.runner)) disabled.add(id);
@@ -122,7 +122,9 @@ export function cappedFamilies(usageList, extra = [], opts = {}) {
     if (f) fams.add(f);
   }
   const list = Array.isArray(usageList) ? usageList : [];
-  return [...fams].filter((f) => isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, opts).overQuota);
+  // The router reads configuration disables separately, even if a disabled pool also has a real quota cap.
+  const quotaOnly = { ...opts, disabledProviders: [] };
+  return [...fams].filter((f) => isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, quotaOnly).overQuota);
 }
 
 /**
@@ -179,7 +181,7 @@ export function reviewTierARefusal(name, model) {
  *   - the caller's provider is capped/over quota: failover still hops along the role's list (the caller's model is kept
  *     only when it belongs to the hop's family). `override.hopped` + `explicitCapped` report it. Every provider capped =
  *     the caller's provider is kept. A configuration disable always wins, including for review pins:
- *     use the enabled walk even if capped, or return null when it has no provider.
+ *     use the enabled walk even if capped, or refuse with provider-disabled when it has no provider.
  *   - provider + a model of ANOTHER family (provider=claude model=gemini-4-neon; isForeignModel): the model is dropped,
  *     the provider is kept and its ladder rung applies, as the hook does for a caller model (r2, rn-a5cd265243b5 L1).
  *   Returned `override` = {provider, model, hopped, modelDropped} (null when no override applied): the hook stamps
@@ -242,9 +244,8 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   // capped. Preserve the original order for the review wait explanation.
   const disabled = disabledRoutes(profilesPath);
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
-  capList.push(...disabled);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
-  const preferCapped = Boolean(fam && capList.some((c) => routeProviderFamily(c) === fam));
+  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => routeProviderFamily(c) === fam)));
   const preferSoftCapped = Boolean(
     fam && !isInterruptibleWork({ stakes, kind, role: found0.key }) && softList.some((c) => routeProviderFamily(c) === fam),
   );
@@ -284,6 +285,12 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && ovModelFam && rungs[ovModelFam]) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
+  if (route?.reason === "provider-disabled") {
+    return {
+      profile: null, route, reason: route.reason, explicitCapped: false,
+      override: { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: true, reason: route.reason },
+    };
+  }
   // A fully disabled independent chain can still qualify for the existing
   // cross-line verdict. Never return a disabled route as the all-capped pick.
   if (!route?.provider && !(writers.length && order.some(p => disabled.has(routeProviderFamily(p))))) {
@@ -294,13 +301,8 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   let applied = null;
   if (explicit) {
     applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: false };
-    if (disabled.has(route.provider)) {
-      // Discard the disabled pin entirely. The ordinary walk excludes disabled runners and pools.
-      const walk = resolveRoute(base, { roles: table });
-      if (!walk?.provider) return null;
-      route = walk;
+    if (route.disabledOverride) {
       applied.hopped = true;
-      explicitCapped = true;
       explicit = null; // apply ordinary writer-family waits to the replacement review
     } else if (route.reasons.includes("explicit-capped")) {
       if (isReviewRole(found.key)) {
@@ -413,6 +415,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     ...(Array.isArray(data.records) ? { records: data.records } : {}),
     writerModelsKnown: data.modelsKnown === true,
     caps,
+    disabled: base.disabled,
     stakes,
   };
   if (crossLineBlocker(pre)) return null;

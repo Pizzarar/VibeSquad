@@ -13,7 +13,7 @@ import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
-import { cappedFamilies as quotaCappedFamilies, softCappedFamilies, unknownQuotaFamilies } from "./spawn-route.mjs";
+import { cappedFamilies as quotaCappedFamilies, disabledRoutes, softCappedFamilies, unknownQuotaFamilies } from "./spawn-route.mjs";
 import { getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
 import { buildRolesFromProfiles, loadRoles, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
 import { ROLE_TABLE, isHiddenRole } from "./role-route.mjs";
@@ -107,6 +107,7 @@ export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
     tiers: [...TIERS],
     efforts: [...EFFORT_VALUES],
     providers: [...ROLE_PROVIDERS],
+    disabled: [...disabledRoutes(profilesPath)],
     capped: quota.capped,
     softCapped: quota.softCapped,
     quotaUnknown: quota.quotaUnknown,

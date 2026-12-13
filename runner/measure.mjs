@@ -4,7 +4,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtempSync } from 'node:fs';
-import { PROVIDER_IDS, DEFAULT_TIER_LADDER, ROUTE_POOLS } from '../server/provider-registry.mjs';
+import { PROVIDERS, PROVIDER_IDS, DEFAULT_TIER_LADDER, ROUTE_POOLS } from '../server/provider-registry.mjs';
 import { isProfileDisabled } from '../server/provider-failover.mjs';
 import { Runner } from './runner.mjs';
 import { createServer } from './server.mjs';
@@ -75,7 +75,7 @@ for (const provider of providers) {
       row.events = tl.events.length;
       const out = tl.events.filter((e) => e.type === 'output').map((e) => e.text).join('');
       row.reply = out.slice(0, 40);
-      row.model = tl.events.find((e) => e.type === 'session')?.model ?? models[provider] ?? '(default)';
+      row.model = tl.events.find((e) => e.type === 'session')?.model ?? models[provider] ?? `(${PROVIDERS[provider]?.label || 'provider'} default)`;
       runner.kill(id);
     } catch (err) {
       row.error = err.message;

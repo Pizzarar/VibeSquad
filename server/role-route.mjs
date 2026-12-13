@@ -233,7 +233,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**
  * @param {object}  input
@@ -252,7 +252,7 @@ const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped"
  * @returns {null | {provider, model, effort, modeId, tier, reason, reasons, capped, stakes, role, legacy, alias, hop}}
  *   hop = the legacy profile name the walk landed on (legacy names only, else null).
  *   null = unknown role and no explicit provider (caller keeps its request). `reason` is the primary one, in precedence
- *   explicit-capped > explicit > legacy-name > all-capped > failover > stakes > default; `reasons` lists all that
+ *   provider-disabled > explicit-capped > explicit > legacy-name > all-capped > failover > stakes > default; `reasons` lists all that
  *   applied. `capped` = the returned provider is capped: "all-capped" (every hop capped, so the first is kept, as today)
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
@@ -314,7 +314,6 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
   // Provider: explicit > (model's own family, when only a model is given) > walk skipping hard+soft capped
   // (soft line only applies to non-interruptible work; if every family is past soft, fall back to first under hard).
   const capped = cappedSet(caps);
-  for (const id of disabled) capped.add(id);
   const interruptible = isInterruptibleWork({ stakes: s, kind, role: found?.key ?? role });
   const softMap = interruptible ? new Map() : softCapMap(softCaps);
   const unknownSet = interruptible ? new Set() : new Set(softCapMap(unknown).keys());
@@ -324,13 +323,19 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
   let walked = false;
   let softFailover = false;
   let softReason = null;
+  // Discard every field of a disabled pin. A quota-only pin still reaches the caller as explicit-capped.
+  let disabledOverride = false;
   if (exProvider || (modelFam && (rungs[modelFam] || order.includes(modelFam)))) {
     provider = exProvider ? routeProviderFamily(exProvider) || exProvider : modelFam;
     // qwen-llama-pool-caps: a pin of the pool's runner with a Qwen / Llama id ("opencode" + "qwen/...") is that pool's
     // spawn: its own cap key (opencode-qwen / opencode-llama), so a pool cap stops the pin and a DeepSeek cap does not.
     if (exProvider && exModel) provider = poolOfRun(provider, exModel) || provider;
-    if (capped.has(provider)) reasons.push("explicit-capped");
-  } else {
+    disabledOverride = disabled.has(provider);
+    if (disabledOverride) {
+      if (!order.length) reasons.push("provider-disabled");
+    } else if (capped.has(provider)) reasons.push("explicit-capped");
+  }
+  if (!provider || disabledOverride) {
     // C fu1 L4: while the soft line is in play (a family on the walk is past soft, under hard), a family with a known
     // reading under soft ranks before one with no fresh quota row (`unknown`: limits-read drops stale rows). No family
     // past soft = walk order, exactly as before C.
@@ -369,7 +374,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     }
   }
   if (legacy) reasons.push("legacy-name");
-  if (exProvider || exModel || exEffort || exMode) reasons.push("explicit");
+  if (!disabledOverride && (exProvider || exModel || exEffort || exMode)) reasons.push("explicit");
 
   if (!legacy && !forced && provider === AGY_POOL.direct && tier === "top"
       && coordinator && !isOpusCoordinatorLane(lane)) {
@@ -399,9 +404,11 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     effort = rung.effort ?? roleMode.effort;
     modeId = roleMode.modeId;
   }
-  model = exModel ?? model ?? undefined;
-  effort = exEffort ?? effort ?? undefined;
-  modeId = exMode ?? modeId ?? undefined;
+  if (!disabledOverride) {
+    model = exModel ?? model ?? undefined;
+    effort = exEffort ?? effort ?? undefined;
+    modeId = exMode ?? modeId ?? undefined;
+  }
 
   const listed = REASON_ORDER.filter((r) => reasons.includes(r));
   return {
@@ -410,6 +417,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     effort,
     modeId,
     tier,
+    ...(disabledOverride ? { disabledOverride } : {}),
     reason: listed[0] ?? "default",
     reasons: listed.length ? listed : ["default"],
     capped: Boolean(provider) && capped.has(provider),

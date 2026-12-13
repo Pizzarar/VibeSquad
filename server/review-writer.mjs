@@ -840,8 +840,8 @@ export function writerFamiliesFromAgents(branch, agents, evidence = null) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 // B3 (PLAN_MODEL_AGNOSTIC_1211, owner 12-11): the rule above, for ANY family. A `family`-written scope may be reviewed by
-// that family's own models only when every other review-chain family is capped (crossCapFamilies: B2's disabled providers
-// arrive through the same caps list), on a model line no writer of that family used (mode=cross), else the idea-2217
+// that family's own models only when every other review-chain family is capped or disabled
+// (crossCapFamilies), on a model line no writer of that family used (mode=cross), else the idea-2217
 // binding self-review (mode=self) by exactly the claude rules below, with the family's own lines (registry MODEL_FAMILIES
 // lines / reviewLines / weakest: tierA never lands on the weakest line). A family with no lines (qwen, llama) never gets
 // one: its review waits. claude-cross is this rule with family "claude"; every claude* helper below is a thin wrapper and
@@ -943,14 +943,14 @@ function capRouteFamilies(caps) {
  * B3: the preconditions of a `family` cross-line review that do not depend on the reviewer: "" when met, else why not
  * (writer-not-<family> | writer-family-unknown | uncapped:<route families>). `writersUnresolved` = some writer run's
  * family is unknown (it may be any family, any line): never a grant.
- * @param {{family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
-export function crossLineBlocker({ family = "", writers = [], writersUnresolved = false, caps = [], stakes = "" } = {}) {
+export function crossLineBlocker({ family = "", writers = [], writersUnresolved = false, caps = [], disabled = new Set(), stakes = "" } = {}) {
   const fam = canonicalFamily(family);
   if (!fam || !Array.isArray(writers) || !writers.includes(fam)) return `writer-not-${fam || "?"}`;
   if (writersUnresolved) return "writer-family-unknown";
   const capped = capRouteFamilies(caps);
-  const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid").filter((f) => !capped.has(f));
+  const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid").filter((f) => !disabled.has(f) && !capped.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
   return "";
 }
@@ -978,7 +978,7 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
  * Same contract and rules as claudeCrossVerdict (below), with the family's own lines. At tierA the reviewer's line must be
  * a tierA review line (familyReviewLines) or one of the family's tierAArms (Claude Fable, its pre-B3 grant), else
  * tierA-no-<line> (rn-f91a6592780e M1: codex nano, gemini carbon/argon are refused, not just the weakest review line).
- * @param {{family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self", family: string}}
  */
 export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", ...pre } = {}) {
@@ -1036,7 +1036,7 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
  *     that line free, so the label only refuses it or marks the grant mode=self; it never turns a refusal into a grant).
  * Fail closed: no `records` array = a writer line never self-reviews.
  * B3: crossLineVerdict with family "claude".
- * @param {{reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self"}}
  */
 export function claudeCrossVerdict(opts = {}) {

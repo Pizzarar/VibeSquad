@@ -65,6 +65,7 @@ import {
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
   cappedFamilies,
+  disabledRoutes,
   formatMainCheckoutWriterRefusal,
   hasMainCheckoutOptOut,
   isForeignModel,
@@ -2760,6 +2761,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // every other review-chain family is capped; a writer run of unknown family (unresolved) refuses every grant.
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
+        const crossDisabled = reviewWriter ? disabledRoutes() : new Set<string>();
         const crossData = (family: string) =>
           family === "claude"
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
@@ -2774,6 +2776,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             records: d.records,
             writerModelsKnown: d.writerModelsKnown,
             caps: crossCaps,
+            disabled: crossDisabled,
             stakes: stakesRaw,
             reviewerModel: model,
           });
@@ -2830,6 +2833,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
+              if (roleRoute.route?.reason === "provider-disabled") {
+                throw Object.assign(
+                  new Error(`refused ${requestedProfileName} spawn: "${fam}" is disabled and no enabled provider remains`),
+                  { spawnRefused: true, code: "PROVIDER_DISABLED", reason: "provider-disabled" },
+                );
+              }
               // idea-1660: say why (quota window vs manual cap vs cli cap), not just "hard-capped".
               const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true, cappedProviders: readCappedProviderMap() });
               const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}${(capQ as any).capDetail ? ` (${(capQ as any).capDetail})` : ""}; ` : "";
@@ -3039,7 +3048,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               ? [
                   ...new Set([
                     ...(onWriter ? [] : [routeProviderFamily(matchedProfile.provider)].filter(Boolean)),
-                    ...cappedFamilies(usageList, [provider]).filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
+                    ...[...crossCaps, ...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
                   ]),
                 ]
               : []);
