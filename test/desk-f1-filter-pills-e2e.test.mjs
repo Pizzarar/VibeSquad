@@ -178,8 +178,7 @@ for (const cfg of [
         assert.equal(await page.evaluate(() => location.search), "?demo=&view=decisions", "filter is not in the URL");
 
         await page.reload({ waitUntil: "domcontentloaded" });
-        await page.waitForSelector('[data-testid="boring-decision-pills-on-hold"]', { timeout: 20000 });
-        await page.waitForTimeout(300);
+        await waitDeskReady(page);
         assert.equal(await page.locator('[data-testid="boring-decision-pill-site"]').getAttribute("aria-pressed"), "false");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-forework"]').getAttribute("aria-pressed"), "true");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-sbb"]').getAttribute("aria-pressed"), "true");
