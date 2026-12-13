@@ -115,6 +115,36 @@ test("burn: a deduped quota check counts as an unchanged recent sample", async (
   assert.deepEqual(await r.burn(), []);
 });
 
+test("burn: a recent check keeps an old burst cooled after all samples leave the recent window", async () => {
+  const r = rig();
+  const resetsAt = resetAfterRollover(4);
+  r.limits = [wk(40, 8, resetsAt)];
+  assert.equal((await r.burn()).length, 1);
+
+  useLimitSamples(r, { resetsAt, samples: [[200, 5], [100, 40]], checkedMinutesAgo: 0 });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.deepEqual(activeTripwireAlerts(r.home, { now: T, limits: r.limits }), []);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("burn: a stale check leaves recent burn unknown after all samples leave the window", async () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(4), samples: [[200, 5], [100, 40]], checkedMinutesAgo: 91 });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null);
+  const [hit] = await r.burn();
+  assert.match(hit.text, /fallback: insufficient recent samples/);
+});
+
+test("burn: persisted samples with unknown usage do not replace a valid reading", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [0, null]] });
+  assert.equal(r.limits[0].usedPct, 40);
+});
+
+test("burn: rows with unknown usage are skipped even when the average exceeds the threshold", () => {
+  assert.deepEqual(burnCrossings([wk(null, 8, inDays(3))], { now: T }), []);
+});
+
 test("burn: dedupe once per pool|window|resetsAt, a new resetsAt fires again", async () => {
   const r = rig();
   r.limits = [wk(40, 8, inDays(3))];
