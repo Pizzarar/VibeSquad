@@ -236,6 +236,7 @@ export type ProviderSubAccount = {
   agents?: { live: number; byRole: Record<string, number> };
   spendTodayUsd: number; spend7dUsd: number; spendUsd?: number;
   spendByDay?: { day: string; costUsd: number }[];
+  tokensToday?: number; tokens7d?: number; tokens?: number;
 };
 export type ProviderRow = {
   id: string; label: string; family?: string; custom?: boolean; status: ProviderStatus; statusDetail?: string;
@@ -248,6 +249,7 @@ export type ProviderRow = {
   spendTodayUsd: number; spend7dUsd: number; spendUsd: number; units?: number;
   /** usa-83 r1: last 7 days, oldest first, zero days kept. */
   spendByDay?: { day: string; costUsd: number }[];
+  tokensToday?: number; tokens7d?: number; tokens?: number;
   costPerUnit: number | null; firstTryPassRate: number | null;
   reviews: { given: number; received: number };
   failovers: { in: number; out: number; allCapped: number; windowDays: number };
@@ -1398,6 +1400,11 @@ export function providerWhyText(r: Pick<ProviderRow, "status" | "statusDetail" |
   return d;
 }
 export const providerSpendText = (usd: number): string => (usd > 0 ? usdText(usd) : "$0");
+/** Keep token activity visible when the recorded spend is zero. */
+export function providerUsageText(usd: number, tokens: number | undefined, estimated = false): string {
+  const spend = `${estimated && usd > 0 ? "~" : ""}${providerSpendText(usd)}`;
+  return tokens && tokens > 0 ? `${spend} · ${tokText(tokens)} tokens` : spend;
+}
 /** Live agents by role as "2 implement · 1 review", biggest first. */
 export function providerRolesText(byRole: Record<string, number> | undefined): string {
   const e = Object.entries(byRole ?? {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
@@ -1469,6 +1476,7 @@ export type ProviderBox = {
   spendTodayText: string; spend7dText: string; agentsText: string; row: ProviderRow;
   /** usa-93 r1: the row's spend is real API spend only (a flat-plan sub-account's API-equivalent is left out); labelled "API spend". */
   apiSpendOnly?: boolean;
+  statusScope?: string;
   /** usa-93 r1: a flat-plan sub-account at or near its cap, as a suffix next to the parent chip ("Go capped"). The chip itself keeps the usa-87 rule. */
   subNote?: { text: string; status: "capped" | "near cap"; title: string };
 };
@@ -1566,7 +1574,6 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
   const stale = bars.length > 0 && bars.every((b) => b.stale);
   const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : stale ? "stale" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
   const plan = sa.billing === "plan";
-  const money = (usd: number) => (plan && usd > 0 ? `~${providerSpendText(usd)}` : providerSpendText(usd));
   const why = sa.status === "capped" ? (sa.statusDetail || "capped") : "";
   const [noLimitShort, noLimitWhy] = limits.length ? ["", ""] : GO_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
   return {
@@ -1575,7 +1582,7 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
     bars,
     account: {
       status, why,
-      spendTodayText: money(sa.spendTodayUsd), spend7dText: money(sa.spend7dUsd),
+      spendTodayText: providerUsageText(sa.spendTodayUsd, sa.tokensToday, plan), spend7dText: providerUsageText(sa.spend7dUsd, sa.tokens7d, plan),
       // r1: the $ is shown once, in the spend column; this line only says what kind of $ it is
       planNote: plan ? "plan · API-equivalent" : "",
       // r1 m3: the reason is visible (phones have no hover); the tooltip keeps the long form
@@ -1594,6 +1601,12 @@ export function boxCreditLines(subs: readonly BoxSub[]): { key: string; label: s
 export function boxSubCapLines(subs: readonly BoxSub[]): { key: string; text: string }[] {
   return subs.flatMap((s) => s.capReason ? [{ key: s.key, text: `${s.label} · capped: ${s.capReason}` }]
     : s.account?.status === "capped" ? [{ key: s.key, text: `${s.label} · capped: ${s.account.why || "capped"}` }] : []);
+}
+
+/** Plan statuses alongside the provider's status. Capped plans already have a reason in boxSubCapLines. */
+export function boxPlanStatusLines(subs: readonly BoxSub[]): { key: string; text: string }[] {
+  return subs.flatMap((s) => s.account?.plan && s.account.status !== "capped"
+    ? [{ key: s.key, text: `${s.label} · ${s.account.status}` }] : []);
 }
 
 const BOX_RANK: Record<BoxStatus, number> = { capped: 0, "near cap": 1, stale: 2, ok: 3, "no data": 4, off: 5, "not installed": 6 };
@@ -1641,12 +1654,14 @@ export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, n
       status: worst.account!.status as "capped" | "near cap",
       title: hot.map((x) => `${x.label} ${x.account!.status}${x.account!.why ? `: ${x.account!.why}` : ""}`).join("; ") + `. Only runs billed to ${hot.length > 1 ? "those accounts" : "that account"} are affected.`,
     } : undefined;
+    const directCap = status === "capped" && accounts.find((a) => a.billing === "api" && a.status === "capped");
     const box: ProviderBox = {
       id: r.id, label: r.label || providerLabel(r.id), custom: Boolean(r.custom), status, why, bars, subs,
       minLeft: bars.length ? Math.min(...bars.map((b) => b.leftPct)) : Infinity,
-      spendTodayText: providerSpendText(r.spendTodayUsd), spend7dText: providerSpendText(r.spend7dUsd), agentsText: providerRolesText(r.agents?.byRole), row: r,
+      spendTodayText: providerUsageText(r.spendTodayUsd, r.tokensToday), spend7dText: providerUsageText(r.spend7dUsd, r.tokens7d), agentsText: providerRolesText(r.agents?.byRole), row: r,
       ...(accounts.some((a) => a.billing === "plan") ? { apiSpendOnly: true } : {}),
       ...(subNote ? { subNote } : {}),
+      ...(directCap ? { statusScope: directCap.label } : {}),
     };
     return { box, i };
   });
