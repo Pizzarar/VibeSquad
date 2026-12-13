@@ -99,14 +99,16 @@ test("2) server/profiles.mjs and server/hooks/agent-duties.ts require attributio
     );
   }
 
-  for (const profileName of ["Lead - Claude", "Lead - Gemini", "Brainstorm - Claude", "Brainstorm - Gemini"]) {
-    const prof = DEFAULT_PROFILES.find((p) => p.name === profileName);
-    assert.ok(prof, `Expected default profile ${profileName}`);
-    assert.equal(
-      prof.notes.includes(ATTRIBUTION_TEMPLATE),
-      true,
-      `Profile ${profileName} notes missing attribution format`,
-    );
+  for (const role of ["lead", "brainstorm"]) {
+    const roleProfiles = DEFAULT_PROFILES.filter((p) => p.role === role);
+    assert.ok(roleProfiles.length > 0, `Expected default ${role} profiles`);
+    for (const prof of roleProfiles) {
+      assert.equal(
+        prof.notes.includes(ATTRIBUTION_TEMPLATE),
+        true,
+        `Profile ${prof.name} notes missing attribution format`,
+      );
+    }
   }
 });
 
