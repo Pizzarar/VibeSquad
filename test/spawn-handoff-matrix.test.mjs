@@ -458,9 +458,9 @@ test("R3 stakes param: sets labels.stakes, labels.stakes wins, unknown rejected,
     const last = () => [...w.agents.values()].at(-1);
     await callTool(ctx, "spawn_worker", { title: "A", profile: "Lead - Opus", prompt: "x", stakes: "mechanical" });
     assert.equal(last().labels.stakes, "mechanical");
-    await callTool(ctx, "create_agent", { title: "B", profile: "Lead - Opus", prompt: "x", stakes: "mechanical", labels: { stakes: "tierA-security" } });
+    await callTool(ctx, "create_agent", { title: "B", profile: "Lead - Opus", prompt: "x", stakes: "mechanical", stakesReason: "auth relay token check", labels: { stakes: "tierA-security" } });
     assert.equal(last().labels.stakes, "tierA-security");
-    await callTool(ctx, "spawn_worker", { title: "C", profile: "Lead - Opus", prompt: "x", stakes: "tierA-invariant", labels: { "vs.handoff-from": "rn-lead1", "handoff-successor": "rn-x" } });
+    await callTool(ctx, "spawn_worker", { title: "C", profile: "Lead - Opus", prompt: "x", stakes: "tierA-invariant", stakesReason: "lead handoff lock invariant", labels: { "vs.handoff-from": "rn-lead1", "handoff-successor": "rn-x" } });
     assert.equal(last().labels.stakes, "tierA-invariant");
     assert.equal(last().labels["vs.handoff-from"], undefined);
     const before = w.creates;

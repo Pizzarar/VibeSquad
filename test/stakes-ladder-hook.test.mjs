@@ -268,7 +268,7 @@ test(
   withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
-      const out = await viaSpawnWorker(h, { stakes: "tierA-security" });
+      const out = await viaSpawnWorker(h, { stakes: "tierA-security", stakesReason: "auth relay token check" });
       assert.equal(out.config.model, "claude-opus-5-5");
       assert.equal(out.config.thinkingOptionId, "high");
       assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-opus-5-5 effort=high reason=ladder+legacy-name tier=top role=implement"]);
@@ -283,7 +283,7 @@ test(
   withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
-      const out = await viaSpawnWorker(h, { stakes: "tierA-invariant", provider: "claude", model: "claude-haiku-5-5", thinkingOptionId: "high" });
+      const out = await viaSpawnWorker(h, { stakes: "tierA-invariant", stakesReason: "state-machine lock check", provider: "claude", model: "claude-haiku-5-5", thinkingOptionId: "high" });
       assert.equal(out.config.model, "claude-haiku-5-5");
       assert.equal(out.config.thinkingOptionId, "high");
       assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-invariant model=claude-haiku-5-5 effort=high reason=explicit+legacy-name tier=top role=implement"]);
@@ -330,7 +330,7 @@ test(
   withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
-      const out = await viaSpawnWorker(h, { stakes: "tierA-security", provider: "claude", model: "claude-haiku-5-5" });
+      const out = await viaSpawnWorker(h, { stakes: "tierA-security", stakesReason: "auth relay token check", provider: "claude", model: "claude-haiku-5-5" });
       assert.equal(out.config.model, "claude-haiku-5-5");
       assert.equal(out.config.thinkingOptionId, "high");
       assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-security model=claude-haiku-5-5 effort=high reason=explicit+ladder+legacy-name tier=top role=implement"]);
@@ -345,7 +345,7 @@ test(
   withEnv(async ({ vsHome }) => {
     const h = harness();
     try {
-      const out = await viaSpawnWorker(h, { stakes: "tierA-invariant", thinkingOptionId: "low" });
+      const out = await viaSpawnWorker(h, { stakes: "tierA-invariant", stakesReason: "state-machine lock check", thinkingOptionId: "low" });
       assert.equal(out.config.model, "claude-opus-5-5");
       assert.equal(out.config.thinkingOptionId, "low");
       assert.deepEqual(routeMetrics(vsHome), ["route: stakes=tierA-invariant model=claude-opus-5-5 effort=low reason=explicit+ladder+legacy-name tier=top role=implement"]);
@@ -362,6 +362,7 @@ test(
     try {
       const out = await viaSpawnWorker(h, {
         stakes: "tierA-security",
+        stakesReason: "auth relay token check",
         provider: "claude",
         model: "claude-haiku-5-5",
         thinkingOptionId: "low",

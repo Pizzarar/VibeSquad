@@ -68,7 +68,7 @@ test("role names spawn as the role: labels.profile = role, config pre-filled fro
 
 test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-routes it the same way)", async () => {
   const { ctx, creates } = ctxFor();
-  await spawn(ctx, { profile: "Implement", stakes: "tierA-invariant" });
+  await spawn(ctx, { profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
   // R10: the top rung is agy-claude first.
   assert.equal(creates[0].config.provider, "antigravity-cli");
   assert.equal(creates[0].config.model, "claude-opus-5-5-high");
@@ -132,7 +132,7 @@ test("Art Painter role spawn starts the Art Director role partner (role names pa
 test("H1: role spawn + caller provider/model stamps vs.route-override and pre-fills the caller provider's rung", async () => {
   {
     const { ctx, creates } = ctxFor();
-    await spawn(ctx, { profile: "Review", provider: "claude", model: "claude-sonnet-5-5", stakes: "tierA-invariant" });
+    await spawn(ctx, { profile: "Review", provider: "claude", model: "claude-sonnet-5-5", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     const req = creates[0];
     assert.equal(req.labels["vs.route-override"], "provider=claude model=claude-sonnet-5-5");
     assert.equal(req.env.VS_ROUTE_OVERRIDE, "provider=claude model=claude-sonnet-5-5"); // Paseo: the hook sees env only
@@ -141,7 +141,7 @@ test("H1: role spawn + caller provider/model stamps vs.route-override and pre-fi
   }
   {
     const { ctx, creates } = ctxFor();
-    await spawn(ctx, { profile: "Review", provider: "claude", stakes: "tierA-invariant" });
+    await spawn(ctx, { profile: "Review", provider: "claude", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     const req = creates[0];
     assert.equal(req.labels["vs.route-override"], "provider=claude");
     assert.deepEqual([req.config.provider, req.config.model, req.config.thinkingOptionId], ["claude", "claude-opus-5-5", "high"]);
