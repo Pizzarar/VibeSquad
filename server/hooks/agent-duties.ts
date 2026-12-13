@@ -5880,6 +5880,14 @@ ${detail}` : text, refs: [d.setId] };
           weekly: !boot,
           probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),
           log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry }),
+          queueResearch: async (ideas: string[]) => {
+            try {
+              const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
+              await add({ ideas }, { teamId: team, laneId: "usage", source: "model-drift" });
+            } catch (err) {
+              log(`model drift research inbox add failed: ${err}`);
+            }
+          },
         });
       } catch (err) {
         log(`model drift check failed: ${err}`);

@@ -30,11 +30,31 @@ test("a removed live id raises exactly one needs-you; the second run none", asyn
 });
 
 test("a failed list raises nothing (unknown, never gone)", async () => {
-  const rows = [row({ id: "a/x" })];
-  const a = await run(rows, lists([], false), tmp());
+  const rows = [row({ id: "a/x", retireDate: "2026-12-15" })];
+  const queueResearch = async () => assert.fail("unknown providers cannot queue research");
+  const a = await run(rows, lists(["a/unconfirmed"], false), tmp(), { queueResearch });
   assert.equal(a.logged.length, 0);
-  const t = await runDriftCheck({ rows, probe: async () => { throw new Error("boom"); }, log: () => assert.fail(), now: NOW, file: tmp() });
+  const t = await runDriftCheck({ rows, probe: async () => { throw new Error("boom"); }, log: () => assert.fail(), queueResearch, now: NOW, file: tmp() });
   assert.equal(t.raised.length, 0);
+});
+
+test("research queues one card per new, new-on-sub or retiring id across repeated ticks", async () => {
+  const rows = [
+    row({ id: "a/watched", status: "watch" }),
+    row({ id: "a/retiring", retireDate: "2026-12-15" }),
+    row({ id: "a/gone" }),
+  ];
+  const file = tmp();
+  const live = lists(["a/new", "a/second-new", "a/watched", "a/retiring"]);
+  const cards = [];
+  const queueResearch = async (ideas) => { cards.push(...ideas); };
+  const first = await run(rows, live, file, { queueResearch });
+  assert.equal(first.logged.length, 4); // the two new ids share a needs-you; gone still raises one
+  const expected = ["new-on-sub: a/watched", "retiring: a/retiring", "new: a/new", "new: a/second-new"];
+  assert.deepEqual(cards, expected);
+  const second = await run(rows, live, file, { queueResearch, now: NOW + 7 * 86400_000 });
+  assert.deepEqual(second.logged, []);
+  assert.deepEqual(cards, expected);
 });
 
 test("a live id without a row is new (add as trial row)", async () => {
@@ -78,6 +98,7 @@ test("watch rows: never gone; on a live list they are new-on-sub; validator rule
 // ---- review-Opus rn-09992b55df52 fixes ----
 import { driftDue, liveLists, opencodeList, readDriftState } from "../server/model-drift.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { readInboxCards } from "../server/inbox.mjs";
 
 // real `agy models` output (12-12, agy 1.5.29): thinking-suffixed ids only
 const AGY_REAL = `gemini-4-neon-high gemini-4-neon-xhigh gemini-4-neon-medium gemini-4-neon-low gemini-4-carbon-medium gemini-4-carbon-high gemini-4-carbon-low
@@ -175,24 +196,38 @@ test("opencodeList parses `opencode models`; a failing CLI is not loaded", async
   assert.equal(l.codex.loaded, false);
 });
 
-test("duty hook: boot tick runs the injected probe once, logs needs-you to the team log; no real probe without one", async () => {
+test("duty hook: boot queues a Usage card, and an inbox failure still leaves a needs-you", async () => {
   const dir = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "drifthook-"));
   const prevHome = process.env.VIBESQUAD_HOME;
+  const prevTeams = process.env.VIBESQUAD_TEAMS_FILE;
   process.env.VIBESQUAD_HOME = dir;
+  process.env.VIBESQUAD_TEAMS_FILE = path.join(dir, "teams.json");
+  fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
+    { id: "vibesquad", lanes: [{ id: "usage", code: "usa" }] },
+    { id: "no-usage", lanes: [] },
+  ] }));
   let probes = 0;
   const server = { before: () => () => {}, on: () => () => {} };
   const mk = (modelDrift) => createPlugin({ startWatcher: true, watchIntervalMs: 20, setLabels: async () => {}, archiveAgent: async () => {}, modelDrift })(server);
   try {
     const none = mk({ file: path.join(dir, "none.json"), bootDelayMs: 0 }); // no probe: NODE_TEST_CONTEXT guard keeps the real CLIs unspawned
     const stop = mk({ file: path.join(dir, "d.json"), bootDelayMs: 0, team: "vibesquad", probe: async () => { probes++; return { opencode: { loaded: true, ids: ["zzz/never-heard"] } }; } });
+    const stopMissing = mk({ file: path.join(dir, "missing.json"), bootDelayMs: 0, team: "no-usage", probe: async () => lists(["zzz/other"]) });
     await new Promise((r) => setTimeout(r, 400));
-    stop(); none();
+    stop(); none(); stopMissing();
     assert.equal(probes, 1);
     assert.equal(fs.existsSync(path.join(dir, "none.json")), false);
     const st = JSON.parse(fs.readFileSync(path.join(dir, "d.json"), "utf8"));
     assert.ok(Object.keys(st.raised).some((k) => k.startsWith("zzz/never-heard|new")));
+    const cards = readInboxCards(dir);
+    assert.deepEqual(cards.map(({ teamId, laneId, text, source }) => ({ teamId, laneId, text, source })), [
+      { teamId: "vibesquad", laneId: "usage", text: "new: zzz/never-heard", source: "model-drift" },
+    ]);
+    const entries = fs.readFileSync(path.join(dir, "teams", "no-usage", "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.ok(entries.some((entry) => entry.type === "needs-you" && entry.text.includes("zzz/other")));
   } finally {
     prevHome === undefined ? delete process.env.VIBESQUAD_HOME : (process.env.VIBESQUAD_HOME = prevHome);
+    prevTeams === undefined ? delete process.env.VIBESQUAD_TEAMS_FILE : (process.env.VIBESQUAD_TEAMS_FILE = prevTeams);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

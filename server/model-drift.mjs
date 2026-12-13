@@ -96,7 +96,7 @@ export function diffRegistry({ rows = modelRows(), lists = {}, now = Date.now(),
       if (SUFFIXED.has(r.provider)) for (const x of [...ids]) ids.add(baseOf(x));
       if (!ids.has(r.id.toLowerCase())) out.push({ kind: "gone", id: r.id, provider: r.provider, row: r });
     }
-    if (r.retireDate) {
+    if (l?.loaded && r.retireDate) {
       const days = Math.round((Date.parse(`${r.retireDate}T00:00:00Z`) - Math.floor(now / DAY_MS) * DAY_MS) / DAY_MS);
       if (Number.isFinite(days) && days <= windowDays) out.push({ kind: "retiring", id: r.id, provider: r.provider, row: r, days });
     }
@@ -152,18 +152,18 @@ export function needsYouFor(c) {
 }
 
 /**
- * One drift run. Injected: probe() -> lists, log(entry) -> void. Raises each new (id, kind) once; persists state.
+ * One drift run. Raises each new (id, kind) once and persists state before queuing research cards.
  * Returns { raised: entry[], changes, tick }. A probe that throws raises nothing (all lists unknown).
  * R4 extension point: state.tick counts runs, state.lastResearchAt is R4's last research spawn; shouldResearch() reads them.
  */
 /** Dedupe entries are { at, provider }; a pre-fix entry was the bare ISO string (provider unknown, read from the rows). */
 const entryOf = (v) => (v && typeof v === "object" ? v : { at: String(v ?? ""), provider: null });
 
-/** @param {{ probe?: () => Promise<any>, log?: (e: any) => void, now?: number, file?: string, rows?: any[], weekly?: boolean }} [o] */
-export async function runDriftCheck({ probe, log, now = Date.now(), file = driftStatePath(), rows, weekly = false } = {}) {
-  const st = readDriftState(file);
+/** @param {{ probe?: () => Promise<any>, log?: (e: any) => void, queueResearch?: (ideas: string[]) => Promise<void>, now?: number, file?: string, rows?: any[], weekly?: boolean }} [o] */
+export async function runDriftCheck({ probe, log, queueResearch, now = Date.now(), file = driftStatePath(), rows, weekly = false } = {}) {
   let lists = {};
   try { lists = (await probe()) ?? {}; } catch { lists = {}; }
+  const st = readDriftState(file);
   const allRows = rows ?? modelRows();
   const changes = diffRegistry({ rows, lists, now });
   const live = new Set(changes.map((c) => `${c.id.toLowerCase()}|${c.kind}`));
@@ -181,8 +181,13 @@ export async function runDriftCheck({ probe, log, now = Date.now(), file = drift
     if (!still && (goneVisible(lists[row?.provider]) || row?.status !== "active")) delete st.off[k];
   }
   const raised = [];
+  const research = [];
   const stamp = new Date(now).toISOString();
-  const mark = (c) => { st.raised[`${c.id.toLowerCase()}|${c.kind}`] = { at: stamp, provider: c.provider }; };
+  const mark = (c) => {
+    const key = `${c.id.toLowerCase()}|${c.kind}`;
+    if (!st.raised[key] && c.kind !== "gone") research.push(`${c.kind}: ${c.id}`);
+    st.raised[key] = { at: stamp, provider: c.provider };
+  };
   const newBy = new Map(); // provider -> unraised new changes: ONE needs-you per provider per run
   for (const c of changes) {
     const key = `${c.id.toLowerCase()}|${c.kind}`;
@@ -206,6 +211,7 @@ export async function runDriftCheck({ probe, log, now = Date.now(), file = drift
   else { st.lastRunAt = now; st.retryAfter = 0; }
   if (weekly && !failed) st.tick = (st.tick ?? 0) + 1;
   writeDriftState(file, st);
+  if (research.length) await queueResearch?.(research);
   return { raised, changes, tick: st.tick, failed };
 }
 
