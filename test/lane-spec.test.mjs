@@ -25,32 +25,39 @@ afterEach(() => {
   else process.env.VIBESQUAD_TEAMS_FILE = prevTeamsFile;
 });
 
+function initCheckout(dir) {
+  const init = spawnSync("git", ["init", "--quiet"], { cwd: dir, encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
+}
+
 function setupLib() {
   const base = mkdtempSync(join(tmpdir(), "vs-lane-spec-lib-"));
   const root = join(base, "repo");
   mkdirSync(root, { recursive: true });
+  initCheckout(root);
   const teamsFile = join(base, "teams.json");
   writeFileSync(
     teamsFile,
-    JSON.stringify({ teams: [{ id: "squad", name: "Squad", paths: [], lanes: [{ id: "feat-x", name: "Feat X" }] }] }),
+    JSON.stringify({ teams: [{ id: "squad", name: "Squad", paths: [root], lanes: [{ id: "feat-x", name: "Feat X" }] }] }),
     "utf8",
   );
   process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
   return { base, root, teamsFile };
 }
 
-function makeCliEnv() {
+function makeCliEnv({ registered = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vs-lane-spec-cli-"));
   const vsHome = join(dir, ".vibesquad");
-  const specRoot = join(dir, "spec-root");
+  const specRoot = join(dir, registered ? "spec-root" : "runtime");
   const paseoHome = join(dir, ".paseo");
   mkdirSync(vsHome, { recursive: true });
   mkdirSync(specRoot, { recursive: true });
+  if (registered) initCheckout(specRoot);
   mkdirSync(join(paseoHome, "agents", "srv_test"), { recursive: true });
   const teamsFile = join(dir, "teams.json");
   writeFileSync(
     teamsFile,
-    JSON.stringify({ teams: [{ id: "squad", name: "Squad", paths: [], lanes: [{ id: "feat-x", name: "Feat X" }] }] }) + "\n",
+    JSON.stringify({ teams: [{ id: "squad", name: "Squad", paths: registered ? [specRoot] : [], lanes: [{ id: "feat-x", name: "Feat X" }] }] }) + "\n",
     "utf8",
   );
   const baseEnv = () =>
@@ -61,14 +68,15 @@ function makeCliEnv() {
     specRoot,
     paseoHome,
     teamsFile,
-    run(args) {
+    run(args, { cwd = REPO_ROOT, root = specRoot } = {}) {
       return spawnSync(process.execPath, [CLI_PATH, ...args], {
-        cwd: REPO_ROOT,
+        cwd,
         encoding: "utf8",
         env: {
           ...baseEnv(),
           VIBESQUAD_HOME: vsHome,
-          VIBESQUAD_ROOT: specRoot,
+          VIBESQUAD_ROOT: root,
+          VIBESQUAD_RUNTIME_DIR: join(dir, "runtime"),
           VIBESQUAD_TEAMS_FILE: teamsFile,
           PASEO_HOME: paseoHome,
         },
@@ -339,6 +347,59 @@ test("vs task set then vs task list round-trips and merges", () => {
   }
 });
 
+test("installed vs task set never falls back to runtime if the project lookup stops resolving", (t) => {
+  const env = makeCliEnv();
+  t.after(env.cleanup);
+  const runtime = join(env.dir, "runtime");
+  mkdirSync(runtime);
+  const args = ["task", "set", "u1", "--team", "squad", "--lane", "feat-x"];
+
+  const set = env.run(args, { cwd: env.specRoot, root: runtime });
+  assert.equal(set.status, 0, set.stderr);
+  const board = join(env.specRoot, "docs", "lanes", "feat-x", "TASKS.json");
+  assert.equal(set.stderr, `wrote ${board}\n`);
+  const original = readFileSync(board, "utf8");
+  assert.equal(JSON.parse(original).units[0].id, "u1");
+
+  writeFileSync(env.teamsFile, JSON.stringify({
+    teams: [{ id: "squad", paths: ["missing-project"], lanes: [{ id: "feat-x" }] }],
+  }));
+  const repeat = env.run([...args, "--status", "done"], { cwd: env.specRoot, root: runtime });
+  assert.equal(existsSync(join(runtime, "docs")), false, repeat.stderr);
+  assert.equal(repeat.status, 1, repeat.stdout);
+  assert.equal(readFileSync(board, "utf8"), original);
+});
+
+test("installed task and spec mutations refuse an unresolved lane before creating runtime artifacts", (t) => {
+  const env = makeCliEnv({ registered: false });
+  t.after(env.cleanup);
+  const checkout = join(env.dir, "checkout");
+  mkdirSync(checkout);
+  initCheckout(checkout);
+
+  for (const args of [["task", "set", "u1"], ["spec", "write", "# Spec"]]) {
+    const result = env.run([...args, "--team", "squad", "--lane", "feat-x"], { cwd: checkout });
+    assert.equal(existsSync(join(env.specRoot, "docs")), false, result.stderr);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /Cannot resolve a Git checkout for lane "feat-x"/);
+    assert.equal(existsSync(join(checkout, "docs")), false);
+  }
+});
+
+test("task set refuses even a Git checkout registered inside the runtime", (t) => {
+  const env = makeCliEnv({ registered: false });
+  t.after(env.cleanup);
+  initCheckout(env.specRoot);
+  writeFileSync(env.teamsFile, JSON.stringify({
+    teams: [{ id: "squad", paths: [env.specRoot], lanes: [{ id: "feat-x" }] }],
+  }));
+
+  const set = env.run(["task", "set", "u1", "--team", "squad", "--lane", "feat-x"]);
+  assert.equal(set.status, 1, set.stdout);
+  assert.match(set.stderr, /Choose a project checkout outside the VibeSquad runtime/);
+  assert.equal(existsSync(join(env.specRoot, "docs")), false);
+});
+
 test("vs task set validates status and requires an id", () => {
   const env = makeCliEnv();
   try {
@@ -439,6 +500,7 @@ for (const [name, render] of [
     const out = render(root);
     assert.ok(!out.includes("u-upper") && out.includes("u-live"));
     assert.ok(!out.includes("unreadable"));
+    assert.equal(readFileSync(join(root, "docs", "lanes", "lane-m", "TASKS.json"), "utf8"), "\ufeff" + MIXED_TASKS);
   });
 
   test(`${name}: malformed TASKS.json gives the notice line and no raw text`, () => {

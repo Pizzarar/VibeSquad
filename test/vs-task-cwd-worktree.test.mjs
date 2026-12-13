@@ -35,8 +35,8 @@ function setup({ registryPath, rootIsMain = false }) {
 const ids = ["--team", "squad", "--lane", "feat-x"];
 
 for (const [name, registryPath] of [
-  ["registry path is a symlink to the main checkout", (dir, main) => { const l = join(dir, "link"); symlinkSync(main, l); return l; }],
-  ["registry path does not resolve (rootDir is the same repo)", () => "NoSuchProject-1056"],
+  ["registry path is relative to the projects directory", () => "Proj"],
+  ["registry path is a symlink to the main checkout", (dir, main) => { const l = join(dir, "projects", "link"); symlinkSync(main, l); return l; }],
 ]) {
   test(`vs task/spec from a linked worktree write the worktree (${name})`, () => {
     const { dir, main, specRoot, wt, run } = setup({ registryPath, rootIsMain: true });
@@ -94,14 +94,16 @@ test("registry resolves to a different repo: that repo is written, never the cwd
   }
 });
 
-test("unresolved registry + a non-git VIBESQUAD_ROOT: the explicit root wins over the cwd worktree", () => {
-  const { dir, specRoot, wt, run } = setup({ registryPath: () => "NoSuchProject-1056" });
-  try {
-    const set = run(wt, ["task", "set", "u1", ...ids]);
-    assert.equal(set.status, 0, set.stderr);
-    assert.ok(existsSync(join(specRoot, "docs", "lanes", "feat-x", "TASKS.json")));
-    assert.ok(!existsSync(join(wt, "docs", "lanes", "feat-x", "TASKS.json")));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+for (const rootIsMain of [true, false]) {
+  test(`unresolved registry refuses worktree writes (CLI root is ${rootIsMain ? "a checkout" : "a plain directory"})`, () => {
+    const { dir, main, specRoot, wt, run } = setup({ registryPath: () => "NoSuchProject-1056", rootIsMain });
+    try {
+      const set = run(wt, ["task", "set", "u1", ...ids]);
+      assert.equal(set.status, 1, set.stderr);
+      assert.match(set.stderr, /Cannot resolve a Git checkout for lane "feat-x"/);
+      for (const root of [main, specRoot, wt]) assert.equal(existsSync(join(root, "docs")), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

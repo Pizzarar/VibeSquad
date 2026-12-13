@@ -1,8 +1,11 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { briefRootFor } from "./brief-path.mjs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { briefRootFor, laneWorkingDir } from "./brief-path.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFileSync, withFileLockSync } from "./file-lock.mjs";
+import { runtimeDir } from "./runtime-dir.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 
 // Durable per-lane source of truth (docs/lanes/<lane>/SPEC.md + TASKS.json) that survives
@@ -19,6 +22,71 @@ function safeLaneId(laneId) {
 function artifactDir(teamId, laneId, rootDir, baseDir) {
   const safeLane = safeLaneId(laneId);
   return join(baseDir || briefRootFor(teamId, safeLane, rootDir), "docs", "lanes", safeLane);
+}
+
+function gitPaths(dir) {
+  if (!dir) return null;
+  const result = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"], {
+    cwd: dir,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (result.status !== 0) return null;
+  const [gitDir, commonDir, top] = result.stdout.trimEnd().split(/\r?\n/);
+  if (!gitDir || !commonDir || !top) return null;
+  try {
+    return { gitDir: realpathSync.native(gitDir), commonDir: realpathSync.native(commonDir), top: realpathSync.native(top) };
+  } catch {
+    return null;
+  }
+}
+
+function linkedCheckout(candidate, project) {
+  return candidate && project && candidate.commonDir === project.commonDir &&
+    candidate.gitDir !== candidate.commonDir && candidate.gitDir.replace(/\\/g, "/").includes("/worktrees/");
+}
+
+// idea-932 / idea-1056: use cwd only when it is a linked worktree of the resolved project.
+export function laneArtifactWorktree(teamId, laneId, rootDir, cwd) {
+  const here = gitPaths(cwd);
+  if (!here || here.gitDir === here.commonDir) return undefined;
+  const project = gitPaths(laneWorkingDir(teamId, laneId, rootDir) || rootDir);
+  return linkedCheckout(here, project) ? here.top : undefined;
+}
+
+function realPathWithMissingParents(target) {
+  try {
+    return realpathSync.native(target);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    const parent = dirname(target);
+    if (parent === target) throw err;
+    return join(realPathWithMissingParents(parent), basename(target));
+  }
+}
+
+function inside(base, target) {
+  const rel = relative(base, target);
+  return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+}
+
+function artifactWriteDir(teamId, laneId, rootDir = resolve(import.meta.dirname, ".."), baseDir) {
+  const projectDir = laneWorkingDir(teamId, laneId, rootDir);
+  const project = gitPaths(projectDir);
+  if (!project) {
+    throw new Error(`Cannot resolve a Git checkout for lane "${laneId}" in team "${teamId}". Configure an existing lane or team project path.`);
+  }
+
+  const candidate = gitPaths(baseDir);
+  const worktree = linkedCheckout(candidate, project) ? candidate.top : null;
+  const dir = join(worktree || projectDir, "docs", "lanes", safeLaneId(laneId));
+  const realDir = realPathWithMissingParents(dir);
+  const runtimes = [runtimeDir(), join(homedir(), ".vibesquad", "runtime")];
+  const inRuntime = runtimes.some((root) => inside(realPathWithMissingParents(resolve(root)), realDir));
+  if (inRuntime || !inside(worktree || project.top, realDir)) {
+    throw new Error(`Cannot write artifacts for lane "${laneId}" at "${dir}". Choose a project checkout outside the VibeSquad runtime.`);
+  }
+  return dir;
 }
 
 /**
@@ -48,7 +116,7 @@ export function readLaneSpec(teamId, laneId, rootDir, baseDir) {
 /** Writes docs/lanes/<lane>/SPEC.md (UTF-8, no BOM), creating the folder as needed. */
 export function writeLaneSpec(teamId, laneId, content, rootDir, baseDir) {
   const safeLane = safeLaneId(laneId);
-  const dir = artifactDir(teamId, laneId, rootDir, baseDir);
+  const dir = artifactWriteDir(teamId, laneId, rootDir, baseDir);
   mkdirSync(dir, { recursive: true });
   const fullPath = join(dir, "SPEC.md");
   const text = String(content ?? "");
@@ -68,7 +136,7 @@ export function readLaneTasks(teamId, laneId, rootDir, baseDir) {
   let updatedAt = "";
   let unreadable = false;
   if (exists) {
-    const res = readJsonFileWithBom(fullPath, { label: "TASKS.json", fallback: null });
+    const res = readJsonFileWithBom(fullPath, { label: "TASKS.json", fallback: null, rewriteBom: false });
     if (res.ok && res.data && typeof res.data === "object" && Array.isArray(res.data.units)) {
       units = res.data.units;
       updatedAt = typeof res.data.updatedAt === "string" ? res.data.updatedAt : "";
@@ -85,13 +153,13 @@ export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir) {
   const id = String(unitPatch?.id ?? "").trim();
   if (!id) throw new Error("task set needs a unit id");
 
-  const dir = artifactDir(teamId, laneId, rootDir, baseDir);
+  const dir = artifactWriteDir(teamId, laneId, rootDir, baseDir);
   mkdirSync(dir, { recursive: true });
   const fullPath = join(dir, "TASKS.json");
 
   let merged;
   let units;
-  // Locked read-modify-write: server and CLI both upsert, so an unlocked one loses units. A corrupt file throws.
+  // Lock the read-modify-write across CLI processes. A corrupt file throws.
   updateJsonFileSync(
     fullPath,
     (data) => {
@@ -125,7 +193,7 @@ export function upsertLaneTask(teamId, laneId, unitPatch, rootDir, baseDir) {
     { fallback: {} },
   );
 
-  return { unit: merged, units };
+  return { unit: merged, units, fullPath };
 }
 
 /**

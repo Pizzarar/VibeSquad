@@ -78,6 +78,8 @@ function makeCliEnv() {
   const paseoHome = join(dir, ".paseo");
   mkdirSync(vsHome, { recursive: true });
   mkdirSync(specRoot, { recursive: true });
+  const init = spawnSync("git", ["init", "--quiet"], { cwd: specRoot, encoding: "utf8" });
+  assert.equal(init.status, 0, init.stderr);
   mkdirSync(join(paseoHome, "agents", "srv_test"), { recursive: true });
   const teamsFile = join(dir, "teams.json");
   writeFileSync(
@@ -87,7 +89,7 @@ function makeCliEnv() {
         {
           id: "vibesquad",
           name: "VibeSquad",
-          paths: [],
+          paths: [specRoot],
           lanes: [
             { id: "vibesquad", name: "VibeSquad", code: "Hub" },
             { id: "bug-chaser", name: "Bug Chaser", code: "Bug" },
