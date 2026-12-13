@@ -124,6 +124,7 @@ export interface WatchEngineOptions {
   legacyTmpdir?: string | null;
   now?: () => number;
   alive?: (pid: number) => boolean;
+  /** Returns null for confirmed missing agents and undefined when a snapshot is unavailable. */
   getAgent?: (id: string) => Promise<any>;
   deliver?: (d: WatchDelivery) => Promise<void> | void;
   /** W4: spawn the merge worker for a too-long ping; truthy = spawned (the worker sends the merged digest). */

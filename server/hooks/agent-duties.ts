@@ -168,6 +168,16 @@ export interface PluginServerContext {
 }
 type Paseo = any;
 
+export async function getWatchAgent(paseo: Paseo, id: string) {
+  if (!paseo) return undefined;
+  try {
+    return (await paseo.agents.ref(id).refresh())?.agent ?? undefined;
+  } catch (err) {
+    if ((err as { status?: number } | null)?.status === 404) return null;
+    throw err;
+  }
+}
+
 export const HANDOFF_FLAG_TOKENS = LEAD_FLAG_DEFAULT;
 export const HANDOFF_AUTO_TOKENS = LEAD_AUTO_HANDOFF_DEFAULT;
 export const HANDOFF_HARD_CAP_TOKENS = LEAD_HARD_CAP_DEFAULT;
@@ -4784,7 +4794,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       ? createWatchEngine({
           asleep: teamAsleep,
           ...watchOpts,
-          getAgent: (id: string) => (paseoApi ? snap(paseoApi, id) : Promise.resolve(null)),
+          getAgent: (id: string) => getWatchAgent(paseoApi, id),
           lastMessage: (id: string, o?: { completedOnly?: boolean }) => (paseoApi ? lastAssistantText(paseoApi, id, true, o?.completedOnly === true) : Promise.resolve("")),
           deliver: (d: WatchDelivery) => deliverWatchPing(d),
           spawnDigest: (d: WatchDelivery) => spawnWatchDigest(paseoApi, d),

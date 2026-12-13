@@ -200,6 +200,129 @@ test("exactly once across a restart: firedAt is persisted before the send; an un
   }
 });
 
+test("idea-2540: a lead can recover from a lost roster or poll snapshot before watch pings", async () => {
+  const sb = sandbox();
+  try {
+    const refs = ["rn-mod14", "rn-mod15"];
+    const { id } = addWatch({ owner: "lead-1", items: refs.map((ref) => ({ kind: "agent", ref })) }, { home: sb.home, now: T0 });
+    const snapshots = new Map(refs.map((ref) => [ref, { id: ref, status: "closed", lost: true, resumable: true, labels: { role: "lead" } }]));
+    const { engine, delivered, clock } = engineFor(sb, {
+      getAgent: async (ref) => {
+        if (ref === refs[0]) throw new Error("runner reconnecting");
+        return snapshots.get(ref);
+      },
+    });
+    engine.onRunnerEvent({ kind: "roster", agents: [snapshots.get(refs[0])] });
+    await engine.tick();
+    assert.deepEqual(delivered, []);
+    assert.ok(engine.get(id).items.every((item) => item.state === "waiting"));
+
+    clock.t += 2_000;
+    engine.onRunnerEvent(agentEv(refs[0], "running", { labels: { role: "lead" } }));
+    snapshots.set(refs[1], { id: refs[1], status: "idle", labels: { role: "lead" } });
+    // The second lead's recovery event was missed. The confirmation read must see the current idle snapshot.
+    clock.t += 10_000;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map((item) => [item.state, item.phase]), [["waiting", "running"], ["waiting", "idle"]]);
+    assert.deepEqual(delivered, []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2540: fresh reads confirm lost and missing agents, while archived agents retain their status", async () => {
+  const sb = sandbox();
+  try {
+    const refs = ["lost", "missing", "deleted", "archived"];
+    const { id } = addWatch({ owner: "lead-1", items: refs.map((ref) => ({ kind: "agent", ref })) }, { home: sb.home, now: T0 });
+    const { engine, delivered, clock } = engineFor(sb, {
+      getAgent: async (ref) => {
+        if (ref === "lost") {
+          if (clock.t === T0 + 10_000) throw new Error("runner temporarily unavailable");
+          return { id: ref, status: "closed", lost: true, resumable: true };
+        }
+        if (ref === "archived") return { id: ref, status: "closed", lost: true, archivedAt: iso(T0) };
+        return null; // definitive not found
+      },
+    });
+    engine.onRunnerEvent(agentEv("deleted", "running"));
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map((item) => item.reason), [undefined, undefined, undefined, "archived"]);
+
+    clock.t += 10_000;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map((item) => item.reason), [undefined, "lost", "lost", "archived"]);
+
+    clock.t += 10_000;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map((item) => item.reason), ["lost", "lost", "lost", "archived"]);
+    assert.match(delivered.at(-1).text, /agent lost: STALLED \(lost\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2540: a lost watch stalls when confirmation reads remain unavailable", async () => {
+  const sb = sandbox();
+  try {
+    const refs = ["read-error", "no-snapshot"];
+    const { id } = addWatch({ owner: "lead-1", items: refs.map((ref) => ({ kind: "agent", ref })), stallMin: 1 }, { home: sb.home, now: T0 });
+    const { engine, delivered, clock } = engineFor(sb, {
+      getAgent: async (ref) => {
+        if (ref === "read-error") throw new Error("runner unavailable");
+        return undefined;
+      },
+    });
+    engine.onRunnerEvent({ kind: "roster", agents: refs.map((ref) => ({ id: ref, status: "closed", lost: true })) });
+    clock.t = T0 + 1_000;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map(({ state, phase, phaseSince }) => [state, phase, phaseSince]),
+      refs.map(() => ["waiting", "recovering", iso(T0)]));
+
+    clock.t = T0 + MIN;
+    await engine.tick();
+    assert.equal(delivered.length, 0);
+
+    clock.t += 1;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map(({ state, phase, reason }) => [state, phase, reason]),
+      refs.map(() => ["stalled", "closed", "lost"]));
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /agent read-error: STALLED \(lost\)/);
+    assert.match(delivered[0].text, /agent no-snapshot: STALLED \(lost\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2540: a confirmation read uses the clock after the runner responds", async () => {
+  const sb = sandbox();
+  try {
+    const ref = "w-1";
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref }] }, { home: sb.home, now: T0 });
+    const clock = { t: T0 };
+    const { engine, delivered } = engineFor(sb, {
+      clock,
+      getAgent: async () => {
+        await Promise.resolve();
+        clock.t += 1_000;
+        return { id: ref, status: "closed", lost: true };
+      },
+    });
+    await engine.tick();
+    assert.equal(engine.get(id).items[0].phaseSince, iso(T0 + 1_000));
+    assert.equal(delivered.length, 0);
+
+    clock.t = T0 + 10_000;
+    await engine.tick();
+    assert.equal(clock.t, T0 + 11_000);
+    assert.equal(engine.get(id).items[0].reason, "lost");
+    assert.equal(delivered.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("concurrent ticks fire once", async () => {
   const sb = sandbox();
   try {

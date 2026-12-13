@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import test from "node:test";
 import {
   createPlugin,
+  getWatchAgent,
   gitUnitBranchState,
   deriveTeamForSpawn,
   isHubCwd,
@@ -21,6 +22,31 @@ import {
   _resetGitHelperCaches,
 } from "./agent-duties.ts";
 import type { AgentSettingsPatch } from "./agent-duties.ts";
+
+test("watch agent lookup distinguishes confirmed missing from unavailable", async () => {
+  const live = { id: "live", status: "running" };
+  const missing = Object.assign(new Error("agent missing"), { status: 404 });
+  const unavailable = Object.assign(new Error("runner unavailable"), { status: 503 });
+  const paseo = {
+    agents: {
+      ref(id: string) {
+        return {
+          async refresh() {
+            if (id === "missing") throw missing;
+            if (id === "unavailable") throw unavailable;
+            assert.equal(id, live.id);
+            return { agent: live };
+          },
+        };
+      },
+    },
+  };
+
+  assert.equal(await getWatchAgent(paseo, live.id), live);
+  assert.equal(await getWatchAgent(paseo, "missing"), null);
+  await assert.rejects(getWatchAgent(paseo, "unavailable"), (err) => err === unavailable);
+  assert.equal(await getWatchAgent(null, live.id), undefined);
+});
 
 const CWD = "/projects/VibeSquad";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
