@@ -32,7 +32,7 @@ const otherKey = loadOrCreateHostKeypair(join(tmp, "k2", "host-keypair.json"));
 const HOST_ID = selfCertifyingHostId(hostKey.publicRaw);
 const OTHER_ID = selfCertifyingHostId(otherKey.publicRaw);
 const PLAN_CSP =
-  "default-src 'self'; connect-src 'self' wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+  "default-src 'self'; connect-src 'self' wss:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
 // static dir: index + one hashed asset; a secret beside it and one outside it, plus a symlink escaping assets/
 const STATIC = join(tmp, "dist-remote");

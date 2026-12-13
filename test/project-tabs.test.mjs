@@ -19,10 +19,16 @@ writeFileSync(
   `export const openStorybook = (...a) => { globalThis.__sbCalls.push(["openStorybook", ...a]); };
 export const closeStorybook = (...a) => { globalThis.__sbCalls.push(["closeStorybook", ...a]); };`,
 );
+writeFileSync(
+  join(dir, "darkroomNavigation.mjs"),
+  `export const openDarkroom = (...args) => globalThis.__sbCalls.push(["openDarkroom", ...args]);
+export const closeDarkroom = (...args) => globalThis.__sbCalls.push(["closeDarkroom", ...args]);`,
+);
 const tabsCode = transformSync("ProjectTabs.tsx", src("ProjectTabs.tsx"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`)
-  .replace(/from "\.\/StorybookView"/, `from "./StorybookView.mjs"`);
+  .replace(/from "\.\/StorybookView"/, `from "./StorybookView.mjs"`)
+  .replace(/from "\.\/darkroomNavigation"/, `from "./darkroomNavigation.mjs"`);
 writeFileSync(join(dir, "ProjectTabs.mjs"), tabsCode);
 const { ProjectTabs } = await import(pathToFileURL(join(dir, "ProjectTabs.mjs")).href);
 
@@ -35,7 +41,7 @@ function find(n, testid) {
 
 test("ProjectTabs: Storybook click calls openStorybook(id, name); Code click from Storybook closes with Back semantics (no mode)", () => {
   globalThis.__sbCalls = [];
-  const codeView = ProjectTabs({ projectId: "p1", name: "Proj", active: "code" });
+  const codeView = ProjectTabs({ projectId: "p1", name: "Proj", active: "code", storybookPresent: true });
   find(codeView, "project-tab-storybook").props.onClick();
   assert.deepEqual(globalThis.__sbCalls, [["openStorybook", "p1", "Proj"]]);
 
@@ -54,13 +60,22 @@ test("ProjectTabs: the active tab is inert (no re-open / no redundant close)", (
 });
 
 test("ProjectTabs: active tab gets aria-pressed + .on, and the other is a boring-switch-pill", () => {
-  const codeView = ProjectTabs({ projectId: "p1", name: "Proj", active: "code" });
+  const codeView = ProjectTabs({ projectId: "p1", name: "Proj", active: "code", storybookPresent: true });
   const code = find(codeView, "project-tab-code");
   const sb = find(codeView, "project-tab-storybook");
   assert.equal(code.props["aria-pressed"], true);
   assert.match(code.props.className, /\bon\b/);
   assert.match(sb.props.className, /boring-switch-pill/);
   assert.equal(sb.props["aria-pressed"], false);
+});
+
+test("ProjectTabs: Darkroom is available even when Storybook is absent", () => {
+  globalThis.__sbCalls = [];
+  const codeView = ProjectTabs({ projectId: "p1", name: "Proj", active: "code" });
+  assert.equal(find(codeView, "project-tab-storybook"), null);
+  find(codeView, "project-tab-darkroom").props.onClick();
+  find(ProjectTabs({ projectId: "p1", active: "darkroom" }), "project-tab-code").props.onClick();
+  assert.deepEqual(globalThis.__sbCalls, [["openDarkroom", "p1", "Proj"], ["closeDarkroom"]]);
 });
 
 // ── StorybookView present probe + ?sb= round-trip (structural: StorybookView.tsx imports a CSS file, so it is
@@ -85,10 +100,10 @@ test("?sb= round-trips: open pushes ?sb=, and a reload restores the target from 
   assert.ok(s.includes('new URLSearchParams(location.search).get("sb")'), "?sb= parsed from the query string");
 });
 
-test("BoringAde topbar: pill renders right of the breadcrumb only when the project is known-present", () => {
+test("BoringAde topbar: project tabs render next to the breadcrumb in project-scoped modes", () => {
   const a = src("BoringAde.tsx");
   assert.ok(a.includes("const storybookPresent = useStorybookPresent(view?.team.id ?? null);"), "gate reads useStorybookPresent");
-  assert.ok(a.includes("{view && storybookPresent && <ProjectTabs projectId={view.team.id} name={view.team.name} active=\"code\" />}"), "pill gated on known-present, Code active");
+  assert.ok(a.includes("{view && mode !== \"decisions\" && mode !== \"usage\" && <ProjectTabs projectId={view.team.id} name={view.team.name} active=\"code\" storybookPresent={storybookPresent} />}"), "Decision Desk and Usage hide the project tab strip even when a project is selected");
   assert.match(a, /className="boring-topbar-lead"/, "breadcrumb + pill grouped so the breadcrumb ellipsizes first");
 });
 

@@ -28,7 +28,7 @@ export const MAX_WIRE_CHARS = Math.ceil(((MAX_RECORD_BYTES + 8 + 16) * 4) / 3) +
 export const HOST_AUTH_LABEL = "vs-relay-host-auth-v1";
 export const DEFAULT_PORT = 4185;
 export const CSP =
-  "default-src 'self'; connect-src 'self' wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+  "default-src 'self'; connect-src 'self' wss:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 const SECURITY_HEADERS = {
   "Content-Security-Policy": CSP,
   "X-Content-Type-Options": "nosniff",
