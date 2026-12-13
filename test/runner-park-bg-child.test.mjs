@@ -317,6 +317,69 @@ test('backgroundWork: tool shells that mention mcp count; sidecars at any depth 
   assert.deepEqual(backgroundWork(wrapper, 10), [], 'MCP launchers under a wrapper CLI (depth >= 1) are sidecars');
 });
 
+// idea-2482: a shell that just launches a provider CLI (e.g. npx's `sh -c codex-acp`) is part of the CLI, not background
+// work. Walk INTO it so real tool shells under codex app-server still hold park/restart (tierA invariant: never under-count).
+test('backgroundWork: idle codex launcher shell yields no work; tool shell under codex-acp still counts', () => {
+  const codexIdle = [
+    { pid: 100, ppid: 1, name: 'node', cmd: 'node /usr/lib/node_modules/npm/bin/npx-cli.js -y @agentclientprotocol/codex-acp', createdMs: 1000 },
+    { pid: 101, ppid: 100, name: 'sh', cmd: 'sh -c codex-acp', createdMs: 1010 },
+    { pid: 102, ppid: 101, name: 'node', cmd: 'node /home/u/.npm/_npx/abc/node_modules/.bin/codex-acp', createdMs: 1020 },
+    { pid: 103, ppid: 102, name: 'codex', cmd: '/home/u/.npm/_npx/abc/node_modules/@openai/codex/vendor/codex app-server -c hooks={}', createdMs: 1030 },
+    { pid: 104, ppid: 103, name: 'node', cmd: 'node /home/u/.vibesquad/runtime/server/mcp/server.mjs', createdMs: 1040 },
+  ];
+  assert.deepEqual(backgroundWork(codexIdle, 100), [], 'idle codex tree via sh -c codex-acp yields no work');
+
+  // Same tree with a codex tool shell (codex runs literal `/bin/bash -lc '<cmd>'`) running npm test.
+  const codexWorking = [
+    ...codexIdle,
+    { pid: 105, ppid: 103, name: '/bin/bash', cmd: '/bin/bash -lc npm test', createdMs: 2000 },
+    { pid: 106, ppid: 105, name: 'node', cmd: 'node /usr/bin/npm test', createdMs: 2010 },
+  ];
+  const work = backgroundWork(codexWorking, 100);
+  assert.deepEqual(work.map((w) => [w.pid, w.name]), [[105, 'bash']], 'codex tool shell running npm test yields exactly that shell');
+  assert.match(work[0].cmd, /npm test/);
+
+  // Windows npx launcher (`cmd.exe /d /s /c codex-acp`) and shebang shim (`/bin/sh /path/to/codex-acp`).
+  const codexWin = [
+    { pid: 200, ppid: 1, name: 'node.exe', cmd: 'node.exe C:\\nodejs\\node_modules\\npm\\bin\\npx-cli.js -y @agentclientprotocol/codex-acp', createdMs: 1000 },
+    { pid: 201, ppid: 200, name: 'cmd.exe', cmd: 'C:\\Windows\\system32\\cmd.exe /d /s /c codex-acp', createdMs: 1010 },
+    { pid: 202, ppid: 201, name: 'node.exe', cmd: 'node.exe C:\\Users\\u\\.npm\\_npx\\1\\node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js', createdMs: 1020 },
+    { pid: 203, ppid: 202, name: 'codex.exe', cmd: 'codex.exe app-server', createdMs: 1030 },
+  ];
+  assert.deepEqual(backgroundWork(codexWin, 200), [], 'Windows cmd /d /s /c codex-acp yields no work when idle');
+  assert.deepEqual(
+    backgroundWork([...codexWin, { pid: 204, ppid: 203, name: 'powershell.exe', cmd: 'powershell -Command "npm test"', createdMs: 2000 }], 200).map((w) => w.pid),
+    [204],
+    'Windows tool shell under codex-acp still counts',
+  );
+
+  const otherLaunchers = [
+    { pid: 300, ppid: 1, name: 'node', cmd: 'node wrapper', createdMs: 1000 },
+    { pid: 301, ppid: 300, name: '/bin/sh', cmd: '/bin/sh /usr/local/bin/codex-acp', createdMs: 1010 },
+    { pid: 302, ppid: 300, name: 'sh', cmd: 'sh -c "opencode acp"', createdMs: 1011 },
+    { pid: 303, ppid: 300, name: 'sh', cmd: 'sh -c "agy acp"', createdMs: 1012 },
+    { pid: 304, ppid: 300, name: 'sh', cmd: 'sh -c "claude -p --input-format stream-json"', createdMs: 1013 },
+    { pid: 305, ppid: 300, name: 'cmd.exe', cmd: 'cmd.exe /d /s /c "C:\\Users\\u\\node_modules\\.bin\\codex-acp.cmd"', createdMs: 1014 },
+  ];
+  assert.deepEqual(backgroundWork(otherLaunchers, 300), [], 'other provider launcher shells yield no work');
+
+  // TierA invariant: tool shells that mention codex-acp, chain commands, or use codex's `-lc` MUST still count as work.
+  const mustCount = [
+    ...codexIdle,
+    { pid: 401, ppid: 103, name: 'bash', cmd: '/bin/bash -lc "rg codex-acp runner/"', createdMs: 2000 },
+    { pid: 402, ppid: 103, name: 'bash', cmd: '/bin/bash -lc codex-acp', createdMs: 2001 },
+    { pid: 403, ppid: 103, name: 'sh', cmd: 'sh -c "codex-acp && npm test"', createdMs: 2002 },
+    { pid: 404, ppid: 103, name: 'sh', cmd: 'sh -c "codex-acp; sleep 60"', createdMs: 2003 },
+    { pid: 405, ppid: 103, name: 'sh', cmd: 'sh -c "node test/codex-acp.test.mjs"', createdMs: 2004 },
+    { pid: 406, ppid: 103, name: 'bash', cmd: "bash -c \"source /tmp/.claude/shell-snapshots/snap.sh && eval 'codex-acp'\"", createdMs: 2005 },
+  ];
+  assert.deepEqual(
+    backgroundWork(mustCount, 100).map((w) => w.pid),
+    [401, 402, 403, 404, 405, 406],
+    'real tool shells mentioning codex-acp or chaining commands are never under-counted',
+  );
+});
+
 // Review-Gemini Med: a snapshot that started before the agent's turn ended may miss a shell started late in that turn.
 test('createBackgroundProbe: a probe with minAt never uses a snapshot started before it', async () => {
   let n = 0;
