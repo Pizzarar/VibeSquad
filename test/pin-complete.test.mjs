@@ -58,7 +58,7 @@ function makePin(laneId = "uip-polish") {
     lane: squad.lanes[0],
     state: "pinned",
     order: 0,
-    brainstorm: { agent: { id: "bs-1", status: "idle", labels: { profile: "Brainstorm - Claude" } } },
+    brainstorm: { agent: { id: "bs-1", status: "idle", labels: { profile: "Brainstorm" } } },
     lead: { agent: { id: "lead-1", status: "idle", labels: {} } },
     workers: [],
     needsYou: 0,
@@ -93,7 +93,7 @@ test("runMarkComplete still saves state: 'done' when readBrief or writeBrief or 
   assert.deepEqual(res1, { ok: true });
   assert.equal(teams1[0].lanes[0].state, "done");
   assert.equal(teams1[0].lanes[0].doneAt, now().toISOString());
-  assert.equal(teams1[0].lanes[0].lastProfile, "Brainstorm - Claude");
+  assert.equal(teams1[0].lanes[0].lastProfile, "Brainstorm");
 
   // Case 2: writeBrief rejects (e.g. 400 oversize brief)
   let teams2 = [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "uip-polish", name: "UIP Polish", state: "pinned" }], paths: [] }];
