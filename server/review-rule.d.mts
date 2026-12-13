@@ -1,5 +1,6 @@
 export const REVIEW_CHAIN: readonly string[];
 export function familyOfRoute(route: string): string;
+export function reviewFamiliesOfRoute(pool: string, ladder?: object, tier?: string, role?: string): string[];
 export function crossCapFamilies(family: string, tier?: string): string[];
 export function hasOwnRung(family: string): boolean;
 export function selfReviewCapable(family: string): boolean;
@@ -13,7 +14,7 @@ export type ReviewRule = {
   self: { family: string; provider: string; capFamilies: string[] }[];
 };
 export function writerTokensOf(writers: unknown): unknown[];
-export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; routeOf?: (route: string) => string }): ReviewRule;
+export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; ladder?: object; role?: string; routeOf?: (route: string) => string }): ReviewRule;
 export function andList(items: readonly string[]): string;
 export function renderReviewRule(): string;
 export function reviewerDutyText(family: string): string;

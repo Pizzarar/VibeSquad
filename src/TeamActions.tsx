@@ -22,7 +22,7 @@ import { rememberSent, useImageDraft } from "./imageDrafts";
 import { spawnTeamAgentWithImages } from "./paseoSpawn";
 import { defaultNewAgentProfile, getPref, reapplyDefaultProfile } from "./prefs";
 import { DEMO_LADDER, DEMO_ROLES, fetchRoles, findProfile, getProfiles, profileRoleName, rolePickRows, shortModel, useProfiles, type Profile, type Role } from "./profiles";
-import { STAKES_CHOICES, buildRoleSpawn, allCappedNote, landingPick, overrideGroups, parseOverrideValue, providerName, roleLandingPick, type Override, type QuotaCaps } from "./roleSpawn";
+import { STAKES_CHOICES, buildRoleSpawn, allCappedNote, landingPick, overrideGroups, overrideValue, selectedOverride, providerName, roleLandingPick, type Override, type QuotaCaps } from "./roleSpawn";
 
 export { TeamSettingsModal, ProfileImportModal, ARCHETYPES } from "./TeamSettingsModal";
 export { findProfile, getProfiles, useProfiles, type Profile, type Role };
@@ -113,14 +113,14 @@ function roleBadges(roleKey: string, roleDef: { name: string; tier: string; prov
 }
 
 /** Optional model override, grouped by the role's providers: "From ladder (stakes)" | "<provider> · ladder model" | "<provider> · <model>". */
-function ModelOverrideSelect({ role, ladder, value, onChange }: { role: { name: string; tier: string; providers: string[] }; ladder: Parameters<typeof overrideGroups>[1]; value: string; onChange: (v: string) => void }) {
+function ModelOverrideSelect({ groups, value, onChange }: { groups: ReturnType<typeof overrideGroups>; value: string; onChange: (v: string) => void }) {
   return (
     <Field label="MODEL OVERRIDE (optional)">
       <select value={value} data-testid="model-override" onChange={(e) => onChange(e.target.value)}>
         <option value="">From ladder (stakes)</option>
-        {overrideGroups(role, ladder).map((g) => (
+        {groups.map((g) => (
           <optgroup key={g.provider} label={providerName(g.provider)}>
-            <option value={g.provider}>{providerName(g.provider)} · ladder model</option>
+            {g.providerOnly && <option value={g.provider}>{providerName(g.provider)} · ladder model</option>}
             {g.models.map((m) => (
               <option key={m} value={`${g.provider}|${m}`}>
                 {shortModel(m)}
@@ -154,7 +154,9 @@ export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; on
   const roleDef = pickRow ? roles[pickRow.roleKey] : undefined;
   // A saved legacy pick (or an unknown role) keeps today's pinned-profile spawn until changed.
   const viaRole = !!pickRow && !pickRow.legacy && !!roleDef && !!pickRow.roleKey;
-  const override = viaRole ? parseOverrideValue(ovValue) : null;
+  const [laneId, setLaneId] = useState(shownLanesOf(team)[0]?.id ?? "");
+  const groups = viaRole ? overrideGroups(roleDef, ladder, stakes, pickRow.roleKey, laneId) : [];
+  const override = selectedOverride(ovValue, groups);
   const roleSpawn = viaRole ? buildRoleSpawn({ roleKey: pickRow!.roleKey, role: roleDef!, ladder, stakes, override }) : null;
   const savedDefault = getPref("newAgent.profile").trim();
   const savedMissing = !!savedDefault && !findProfile(savedDefault, profiles);
@@ -170,7 +172,6 @@ export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; on
     setRole(p.role);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the profile list changes
   }, [profiles]);
-  const [laneId, setLaneId] = useState(shownLanesOf(team)[0]?.id ?? "");
   const [ord, setOrd] = useState("1");
   const [topic, setTopic, clearTopic] = useDraft(`new-agent:${team.id}:topic`);
   const [task, setTask] = useState("");
@@ -409,7 +410,7 @@ export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; on
                   ))}
                 </select>
               </Field>
-              <ModelOverrideSelect role={roleDef} ladder={ladder} value={ovValue} onChange={setOvValue} />
+              <ModelOverrideSelect groups={groups} value={overrideValue(override)} onChange={setOvValue} />
             </>
           ) : (
             <div className="muted small" data-testid="legacy-pick-note">
@@ -711,7 +712,6 @@ export function AddBuddyModal({
   const [stakes, setStakes] = useState<string>("normal");
   const [ovValue, setOvValue] = useState("");
   const roleDef = viaRole ? roles.brainstorm : undefined;
-  const roleSpawn = roleDef ? buildRoleSpawn({ roleKey: "brainstorm", role: roleDef, ladder, stakes, override: parseOverrideValue(ovValue) }) : null;
   const [topic, setTopic] = useState("");
   const [customBrief, setCustomBrief] = useState<string | null>(null);
   const [cwd, setCwd] = useState("");
@@ -774,6 +774,9 @@ export function AddBuddyModal({
   );
   const title = titleFor("brainstorm", laneName, { topic: existingLane ? topic.trim() : "", laneId });
   const brief = customBrief ?? defaultBuddyBrief(team.name, topic);
+  const groups = roleDef ? overrideGroups(roleDef, ladder, stakes, "brainstorm", laneId) : [];
+  const override = selectedOverride(ovValue, groups);
+  const roleSpawn = roleDef ? buildRoleSpawn({ roleKey: "brainstorm", role: roleDef, ladder, stakes, override }) : null;
   const labels: Record<string, string> = {
     team: team.id,
     lane: laneId,
@@ -787,7 +790,7 @@ export function AddBuddyModal({
   const spawnProvider = roleSpawn ? roleSpawn.provider : profile.provider;
   const defaults = defaultSpawnConfigFor(spawnProvider);
   const modeId = roleSpawn ? undefined : (profile.modeId ?? defaults.modeId);
-  const buddyLanding = roleSpawn && roleDef ? roleBadges(roleSpawn.profile, roleDef, ladder, stakes, parseOverrideValue(ovValue), quota, laneId) : null;
+  const buddyLanding = roleSpawn && roleDef ? roleBadges(roleSpawn.profile, roleDef, ladder, stakes, override, quota, laneId) : null;
   const buddyBadges: [string, string][] = buddyLanding ? buddyLanding.badges : [["provider/model", `${profile.provider}/${profile.model}`]];
 
   const submit = async () => {
@@ -925,7 +928,7 @@ export function AddBuddyModal({
             )}
           </div>
           <div className="row2">
-            {roleDef && <ModelOverrideSelect role={roleDef} ladder={ladder} value={ovValue} onChange={setOvValue} />}
+            {roleDef && <ModelOverrideSelect groups={groups} value={overrideValue(override)} onChange={setOvValue} />}
             <Field label="WORKSPACE">
               <select value={cwd} onChange={(e) => setCwd(e.target.value)}>
                 {dirs.map((d) => (

@@ -43,8 +43,8 @@ import {
   writerFamiliesOfRun,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
-import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
-import { familyOfRoute } from "../server/review-rule.mjs";
+import { modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
 const UNIT = "unit-rw-test";
@@ -334,7 +334,7 @@ test("pin to the writer's family -> reviewWaits.kind === 'pinned' (provider, mod
 });
 
 test("every family wrote it -> waits with no family left; non-review roles ignore writerFamilies", () => {
-  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex", familyOfRoute(OPENCODE_GO_POOL)] });
+  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex", ...reviewFamiliesOfRoute(OPENCODE_GO_POOL)] });
   assert.equal(all.profile, null);
   assert.equal(all.reviewWaits.kind, "capped");
   assert.deepEqual(all.reviewWaits.waitingOn, []);
@@ -372,7 +372,7 @@ function withEnv(fn) {
   };
 }
 
-function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
+function harness({ usage = [], cappedProviders = {}, queueInboxCard, capGo = true } = {}) {
   const before = new Map();
   const on = new Map();
   const server = {
@@ -387,8 +387,8 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard } = {}) {
   };
   // These hook cases exercise the original writer families and their cross-line fallback.
   const stop = createPlugin({
-    usageProviders: () => [...usage, { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }],
-    cappedProviders: { [OPENCODE_GO_POOL]: { capped: true }, ...cappedProviders },
+    usageProviders: () => capGo ? [...usage, { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }] : usage,
+    cappedProviders: capGo ? { [OPENCODE_GO_POOL]: { capped: true }, ...cappedProviders } : cappedProviders,
     log: () => {},
     ...(queueInboxCard ? { queueInboxCard } : {}),
   })(server);
@@ -572,6 +572,78 @@ test("L5: bare Claude names (fable, opus-5-5, sonnet-5-5-medium) are the claude 
   assert.deepEqual(explicitWriterFamilies({ writer: "fable" }), ["claude"]);
   for (const id of ["opusx", "fabled", "gemini-4-neon"]) assert.notEqual(reviewFamilyOf(id), "claude", id);
 });
+
+test("final admission crosses model spelling with role identity and profile key", withEnv(async () => {
+  const pool = OPENCODE_GO_POOL;
+  const { runner, modelPrefix } = ROUTE_POOLS[pool];
+  const rows = modelRows().filter(r => r.pool === pool);
+  const reviewers = rows.filter(r => r.status === "active" && r.bestRoles.some(b => b.role === "review"));
+  assert.equal(reviewers.length, 2);
+  const forms = [
+    ...reviewers.flatMap(row => [
+      { model: modelPrefix + row.family, row },
+      { model: row.id, row },
+    ]),
+    { model: modelPrefix.slice(0, -1), row: rows[0] },
+  ];
+  assert.equal(rows[0].status, "off");
+  const h = harness({ capGo: false });
+  try {
+    for (const { model, row } of forms) {
+      const other = reviewers.find(r => r.family !== row.family);
+      for (const role of ["worker", "lead", "brainstorm"]) {
+        for (const profile of ["Implement", "Review", "UX Review"]) {
+          const at = [model, role, profile].join(" / ");
+          const spawn = writer => h.spawn({ provider: runner, model }, {
+            labels: LABELS(profile, {
+              role, "profile-override": "1", [WRITER_FAMILY_LABEL]: writer,
+              // A prefilled UX model reaches final admission without an earlier explicit-pin refusal.
+              ...(profile === "UX Review" ? { "vs.profile-derived": "model" } : {}),
+            }),
+          });
+          if (role !== "worker" || row.status !== "active" || profile === "UX Review") {
+            const expected = { code: "NO_ELIGIBLE_POOL", spawnRefused: true };
+            if (role !== "worker") expected.role = role;
+            await assert.rejects(spawn(other.family), expected, at);
+          } else {
+            const out = await spawn(other.family);
+            assert.equal(out.config.model, row.id, at);
+            assert.equal(reviewFamilyOf(out.config.provider, out.config.model), row.family, at);
+          }
+          if (profile === "Review" && row.status === "active") {
+            await assert.rejects(spawn(row.family), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true }, at);
+          }
+        }
+      }
+    }
+  } finally { h.stop(); }
+}));
+
+test("route override enforces review admission for abbreviated and canonical model IDs", withEnv(async () => {
+  const pool = OPENCODE_GO_POOL;
+  const { runner, modelPrefix } = ROUTE_POOLS[pool];
+  const reviewers = modelRows().filter(r => r.pool === pool && r.status === "active" && r.bestRoles.some(b => b.role === "review"));
+  assert.equal(reviewers.length, 2);
+  const h = harness({ capGo: false });
+  try {
+    for (const row of reviewers) {
+      for (const model of [modelPrefix + row.family, row.id]) {
+        const spawn = (writer, role = "worker") => h.spawn({ provider: runner }, {
+          labels: LABELS("Review", {
+            role, [WRITER_FAMILY_LABEL]: writer, [ROUTE_OVERRIDE_LABEL]: `provider=${runner} model=${model}`,
+          }),
+        });
+        const out = await spawn("glm");
+        assert.equal(out.config.model, row.id, model);
+        assert.equal(reviewFamilyOf(out.config.provider, out.config.model), row.family, model);
+        await assert.rejects(spawn(row.family), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true }, model);
+        for (const role of ["lead", "brainstorm"]) {
+          await assert.rejects(spawn("glm", role), { code: "NO_ELIGIBLE_POOL", spawnRefused: true, role }, `${model} / ${role}`);
+        }
+      }
+    }
+  } finally { h.stop(); }
+}));
 
 const REFUSED = (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=claude/.test(e.message);
 

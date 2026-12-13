@@ -1,9 +1,9 @@
 // U4 (@mod PLAN_AGNOSTIC_FIX_1212): the family-cross review rule, ONE rule for every writer family, read from the registry.
-// Browser-safe (imports provider-registry.mjs only): the review gate (spawn-route.mjs roleSpawnProfile, review-writer.mjs
+// Browser-safe: the review gate (spawn-route.mjs roleSpawnProfile, review-writer.mjs
 // crossLineBlocker) reads the registry at runtime. Baked profile notes describe the routing rules and point to the live chain.
 //
 // The rule (MODEL_FAMILIES = review families; ROLE_PROVIDER_CHAINS.review = the Review chain, route families in hop order):
-//   1. Reviewers = the Review chain minus every route of every writer family, in chain order (the first uncapped one runs it).
+//   1. Reviewers = the Review chain minus individual models of each writer family, in chain order (the first uncapped one runs it).
 //      No per-family case: Claude, Gemini, DeepSeek, GPT (codex), Qwen, Llama and custom families all take this path.
 //   2. When every route left is capped (or disabled), a writer family with review lines may review its own work on its own
 //      provider (crossLineProviderOf): a model line no writer used first (mode=cross), else the binding self-review
@@ -13,7 +13,8 @@
 //      "", "  " or null is such a token (r2, rn-919b2d98d937 H1), as is an empty piece of a list ("claude+").
 //   4. No writer at all (omitted / undefined or []: nothing recorded, no label) = the whole chain and no self grant
 //      (nobody is "the same family"). Nothing else means "absent".
-import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, registryRow, automaticRung, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
+import { roleRungs } from "./headroom-spill.mjs";
+import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, familyOfProviderModel, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
 
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
@@ -24,10 +25,17 @@ export function familyOfRoute(route) {
   return (r && REVIEW_FAMILY_IDS.find((f) => routesOfFamily(f).includes(r))) || "";
 }
 
-/** Route families that must all be capped (or disabled) before `family` may review its own work: the chain minus its routes. */
+// A quota route can have more than one Review lineage. The scalar
+// familyOfRoute is only the compatibility view for single-family callers.
+export function reviewFamiliesOfRoute(pool, ladder = DEFAULT_TIER_LADDER, tier, role = "review") {
+  const rungs = ladder[pool] ?? {};
+  const tiers = tier ? [tier] : Object.keys(rungs);
+  return [...new Set(tiers.flatMap(t => roleRungs(pool, t, role, rungs[t])
+    .map(c => familyOfProviderModel(pool, c.model))).filter(Boolean))];
+}
+
 export function crossCapFamilies(family, tier) {
-  const own = routesOfFamily(family);
-  return REVIEW_CHAIN.filter((f) => !own.includes(f) && (!tier || automaticRung(f, tier, "review", DEFAULT_TIER_LADDER[f]?.[tier]?.model)));
+  return REVIEW_CHAIN.filter(pool => reviewFamiliesOfRoute(pool, DEFAULT_TIER_LADDER, tier).some(f => f !== family));
 }
 
 /** Only active Review fits count. A provider may have rungs for other roles only. */
@@ -47,7 +55,7 @@ export function runnableReviewLines(family) {
   if (!fam || !route) return [];
   const have = new Set();
   for (const [tier, rung] of Object.entries(DEFAULT_TIER_LADDER[route] ?? {})) {
-    if (automaticRung(route, tier, "review", rung.model)) have.add(modelLineOf(fam, rung.model));
+    for (const { model } of roleRungs(route, tier, "review", rung)) have.add(modelLineOf(fam, model));
   }
   return familyLines(fam).reviewLines.filter((l) => have.has(l));
 }
@@ -91,7 +99,7 @@ function splitWriterText(v) {
  * The reviewer pick for a writer scope.
  * @param {string | string[] | null | undefined} writers writer families (ids or aliases; a string may list several, "a+b");
  *   read by writerTokensOf: only undefined or [] is "no writer", an explicit null / "" / whitespace fails closed
- * @param {{chain?: readonly string[], routeOf?: (route: string) => string}} [opts] chain = the route families to walk (default
+ * @param {{chain?: readonly string[], ladder?: object, role?: string, routeOf?: (route: string) => string}} [opts] chain = the route families to walk (default
  *   the registry Review chain; spawn-route passes the stored role's own list), routeOf = how a chain entry is read as a route
  *   family (spawn-route: routeProviderFamily, for stored spellings). capFamilies always come from the registry chain.
  * @returns {{ok: boolean, reason: "" | "writer-family-unknown" | "no-other-family", writers: string[], unknown: string[],
@@ -99,7 +107,7 @@ function splitWriterText(v) {
  *   ok = false: the review waits (order and self empty). order = route families to walk; reviewers = their review families;
  *   self = writer families that may self-review once every capFamilies route is capped (crossLineVerdict judges the line).
  */
-export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, routeOf = (r) => r } = {}) {
+export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, ladder = DEFAULT_TIER_LADDER, role = "review", routeOf = (r) => r } = {}) {
   const raw = writerTokensOf(writers);
   const list = [];
   const unknown = [];
@@ -111,8 +119,16 @@ export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, routeOf = (r) => 
   }
   if (unknown.length) return { ok: false, reason: "writer-family-unknown", writers: list, unknown, order: [], reviewers: [], self: [] };
   const own = new Set(list.flatMap(routesOfFamily));
-  const order = (Array.isArray(chain) ? chain : []).filter((r) => !own.has(routeOf(r)));
-  const reviewers = [...new Set(order.map((r) => familyOfRoute(routeOf(r))).filter(Boolean))];
+  const order = [];
+  const reviewers = [];
+  for (const entry of Array.isArray(chain) ? chain : []) {
+    const pool = routeOf(entry);
+    const families = reviewFamiliesOfRoute(pool, ladder, undefined, role);
+    const available = families.filter(f => !list.includes(f));
+    if (!available.length && (families.length || own.has(pool))) continue;
+    order.push(entry);
+    for (const family of available) if (!reviewers.includes(family)) reviewers.push(family);
+  }
   const self = list.filter(selfReviewCapable).map((family) => ({ family, provider: crossLineProviderOf(family), capFamilies: crossCapFamilies(family) }));
   return { ok: order.length > 0, reason: order.length ? "" : "no-other-family", writers: list, unknown: [], order, reviewers, self };
 }
@@ -154,9 +170,8 @@ export function planningDocsReviewText(family) {
 
 function cheapModelOrder(role, chain) {
   return chain.flatMap(pool => {
-    const model = DEFAULT_TIER_LADDER[pool]?.cheap?.model;
-    if (!model || !automaticRung(pool, "cheap", role, model)) return [];
-    const row = registryRow(model);
+    const [{ model, row } = {}] = roleRungs(pool, "cheap", role, DEFAULT_TIER_LADDER[pool]?.cheap);
+    if (!model) return [];
     return [row?.label ? `${familyLabel(row.family)} ${row.label}` : model];
   }).join(", then ");
 }

@@ -387,7 +387,7 @@ test("audits seed with Claude disabled and re-resolve the mid-tier route on each
   await store.runOnce(id);
   const fallback = backend.calls[1][1].config;
   assert.equal(fallback.provider, ROUTE_POOLS[OPENCODE_GO_POOL].runner);
-  assert.equal(fallback.model, DEFAULT_TIER_LADDER[OPENCODE_GO_POOL].mid.model);
+  assert.equal(fallback.model, "opencode-go/minimax-m3");
   assert.equal(path.resolve(fallback.cwd), path.resolve(repoDir));
 });
 

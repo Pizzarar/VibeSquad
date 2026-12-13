@@ -7,9 +7,9 @@
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
 import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { modelRows, automaticRung, HOSTED_POOLS, ROUTE_POOLS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { modelRows, HOSTED_POOLS, ROUTE_POOLS, resolveRegisteredModel, reviewModelRequiresTierA, sharedPoolAllows, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { rankSpill } from "../server/headroom-spill.mjs";
+import { rankSpill, roleRungs } from "../server/headroom-spill.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -122,11 +122,11 @@ export function walkOrder(role: RoleLike, stakes: string): string[] {
 export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): string[] {
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-  const order = walkOrder(role, stakes).filter(pool => !ladder || automaticRung(pool, tier, key, ladder[pool]?.[tier]?.model));
+  const order = walkOrder(role, stakes).filter(pool => !ladder || roleRungs(pool, tier, key, ladder[pool]?.[tier]).length);
   if (isCoordinatorRole(key)) return order;
   for (const [pool, { direct }] of HOSTED_POOLS) {
     const index = order.indexOf(direct);
-    if (index >= 0 && !order.includes(pool) && automaticRung(pool, tier, key, ladder?.[pool]?.[tier]?.model)) {
+    if (index >= 0 && !order.includes(pool) && roleRungs(pool, tier, key, ladder?.[pool]?.[tier]).length) {
       order.splice(index, 0, pool);
     }
   }
@@ -136,7 +136,9 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
 /** The provider + model the ladder would pick (the first provider of the stakes' walk order x tier for these stakes). */
 export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): { provider: string; model: string } {
   const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "";
-  return { provider, model: ladder?.[provider]?.[tierFor(role, stakes)]?.model ?? "" };
+  const tier = tierFor(role, stakes);
+  const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  return { provider, model: roleRungs(provider, tier, key, ladder?.[provider]?.[tier])[0]?.model ?? "" };
 }
 
 function normalizeSoftCapped(softCapped?: readonly string[] | Record<string, string | boolean>): Map<string, string> {
@@ -162,6 +164,38 @@ function isReviewRoleKey(role: RoleLike, roleKey?: string): boolean {
   return REVIEW_ROLE_KEYS.has(raw);
 }
 
+function roleChoices(role: RoleLike, ladder: LadderLike | undefined, stakes: string, key?: string, lane?: string) {
+  const roleKey = (key ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
+  const tier = tierFor({ ...role, key: roleKey }, stakes);
+  const coordinatorProfiles = stakes !== "tierA-security" && stakes !== "tierA-invariant"
+    && tier === "top" && isCoordinatorRole(roleKey)
+    ? COORDINATOR_PROFILES.filter(profile => profile.role === roleKey
+      && inheritedCoordinatorProfile(roleKey, lane, profile.name) !== profile.name)
+    : [];
+  const tierOf = (provider: string) => coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
+  const candidateOf = (provider: string) => {
+    const modelTier = tierOf(provider);
+    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier])[0];
+  };
+  return { roleKey, tierOf, candidateOf };
+}
+
+function checkOverride(override: Override, ladder: LadderLike | undefined, stakes: string, choices: ReturnType<typeof roleChoices>) {
+  const { provider } = override;
+  const { roleKey, tierOf, candidateOf } = choices;
+  const tier = tierOf(provider);
+  const model: string = override.model
+    ? resolveRegisteredModel(provider, override.model).model
+    : candidateOf(provider)?.model || ladder?.[provider]?.[tier]?.model || "";
+  if (REVIEW_ROLE_KEYS.has(roleKey) && (reviewModelRequiresTierA(override.model, stakes) || reviewModelRequiresTierA(model, stakes))) {
+    return { model, refusal: "review model requires Tier A stakes" };
+  }
+  if (!sharedPoolAllows(provider, tier, roleKey, model, ladder)) {
+    return { model, refusal: "no eligible model for this role and tier" };
+  }
+  return { model };
+}
+
 export function landingPick(
   role: RoleLike,
   ladder: LadderLike | undefined,
@@ -171,29 +205,23 @@ export function landingPick(
   const disabled = new Set(opts.disabled);
   const ov = opts.override && !disabled.has(opts.override.provider) ? opts.override : null;
   const capped = opts.capped ?? [];
-  const tier = tierFor(role, stakes);
-  const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase();
-  const coordinatorProfiles = stakes !== "tierA-security" && stakes !== "tierA-invariant"
-    && tier === "top" && isCoordinatorRole(roleKey)
-    ? COORDINATOR_PROFILES.filter(profile => profile.role === roleKey
-      && inheritedCoordinatorProfile(roleKey, opts.lane, profile.name) !== profile.name)
-    : [];
-  const modelOf = (provider: string) => {
-    const modelTier = coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
-    return ladder?.[provider]?.[modelTier]?.model ?? "";
-  };
-  if (ov && !capped.includes(ov.provider)) {
-    return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
-  }
-  // idea-1414: an explicit provider/model pin on a review-kind spawn never hops across provider families; when hard-capped it is refused.
-  if (ov && capped.includes(ov.provider) && isReviewRoleKey(role, opts.roleKey)) {
-    return {
-      provider: ov.provider,
-      model: ov.model ?? modelOf(ov.provider),
-      via: `refused (${providerName(ov.provider)} capped)`,
-      allCapped: false,
-      refused: true,
-    };
+  const choices = roleChoices(role, ladder, stakes, opts.roleKey, opts.lane);
+  const { candidateOf } = choices;
+  const modelOf = (provider: string) => candidateOf(provider)?.model ?? "";
+  let overrideModel = "";
+  if (ov) {
+    const { model, refusal } = checkOverride(ov, ladder, stakes, choices);
+    overrideModel = model;
+    if (refusal) {
+      return { provider: ov.provider, model, via: `refused (${refusal})`, allCapped: false, refused: true };
+    }
+    if (!capped.includes(ov.provider)) {
+      return { provider: ov.provider, model: overrideModel, via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
+    }
+    // Capped review pins stay in their original provider family.
+    if (isReviewRoleKey(role, opts.roleKey)) {
+      return { provider: ov.provider, model: overrideModel, via: `refused (${providerName(ov.provider)} capped)`, allCapped: false, refused: true };
+    }
   }
   const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey).filter(p => !disabled.has(p));
   if (!providers.length && !ov && disabled.size) {
@@ -207,10 +235,11 @@ export function landingPick(
 
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
   const walk = providers;
-  const pick: string | undefined = rankSpill(walk.map(pool => ({
-    pool, model: modelOf(pool), margin: opts.margins?.[pool],
+  const { pick: candidate } = rankSpill(walk.map(pool => ({
+    pool, ...candidateOf(pool), margin: opts.margins?.[pool],
     quota: { softOverQuota: softMap.has(pool) }, exclude: capped.includes(pool) && "capped",
-  })), { unknownSet }).pick?.pool;
+  })), { unknownSet });
+  const pick: string | undefined = candidate?.pool;
   if (pick) {
     const skipped = ov ? [`${providerName(ov.provider)} capped`] : [];
     const detail: string[] = ov ? [`${providerName(ov.provider)} capped`] : [];
@@ -233,7 +262,7 @@ export function landingPick(
     // The hook keeps the caller's model only when it belongs to the hop target's family; this badge has no family table, so it shows the ladder model.
     // C fu2 m2: the badge is the short label ("soft" / failover (...)); the soft detail rides the tooltip (`detail`).
     const via = skipped.length ? (soft ? "soft" : `failover (${skipped.join(", ")} → ${providerName(pick)})`) : "ladder";
-    return { provider: pick, model: modelOf(pick), via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
+    return { provider: pick, model: candidate.model ?? "", via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
   }
 
   // Keep the diagnostic provider for the all-capped badge. Admission refuses this route.
@@ -241,7 +270,7 @@ export function landingPick(
   const direct = ROUTE_POOLS[first]?.direct;
   const stay = ov?.provider ?? (direct && providers.includes(direct) ? direct : first);
   const skipped = [...(ov ? [`${providerName(ov.provider)} capped`] : []), ...walk.filter((p) => p !== ov?.provider && capped.includes(p)).map((p) => `${providerName(p)} capped`)];
-  return { provider: stay, model: ov?.model ?? modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true };
+  return { provider: stay, model: ov ? overrideModel : modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true, refused: true };
 }
 
 /** The caps a New Agent / Add Buddy badge walks: GET /__vibesquad/roles `capped`, `disabled`, `softCapped`, `quotaUnknown` (C fu1 L2). */
@@ -256,16 +285,22 @@ export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderL
 /** Admission refuses a spawn while every eligible provider is capped. */
 export const allCappedNote = () => "All eligible providers are capped. Try again when quota is available.";
 
-/** Override choices grouped by provider: the role's provider list, each with its ladder models (top > mid > cheap). */
-export function overrideGroups(role: RoleLike, ladder: LadderLike | undefined): Array<{ provider: string; models: string[] }> {
-  return role.providers.map((provider) => {
-    const models: string[] = [];
-    for (const t of ["top", "mid", "cheap"]) {
-      const m = ladder?.[provider]?.[t]?.model;
-      if (m && !models.includes(m)) models.push(m);
+/** Explicit pins can draw from any rung the admission rules allow at the selected stakes. */
+export function overrideGroups(role: RoleLike, ladder: LadderLike | undefined, stakes = "normal", roleKey?: string, lane?: string) {
+  const choices = roleChoices(role, ladder, stakes, roleKey, lane);
+  const allows = (override: Override) => !checkOverride(override, ladder, stakes, choices).refusal;
+  const groups = [];
+  for (const provider of role.providers) {
+    const providerOnly = allows({ provider });
+    const models = new Set<string>();
+    for (const tier of ["top", "mid", "cheap"]) {
+      for (const { model } of roleRungs(provider, tier, choices.roleKey, ladder?.[provider]?.[tier])) {
+        if (model && !models.has(model) && allows({ provider, model })) models.add(model);
+      }
     }
-    return { provider, models };
-  });
+    if (providerOnly || models.size) groups.push({ provider, providerOnly, models: [...models] });
+  }
+  return groups;
 }
 
 /** Select value <-> override: "" = from ladder, "<provider>" = that provider's ladder model, "<provider>|<model>". */
@@ -274,6 +309,13 @@ export function parseOverrideValue(v: string): Override | null {
   if (!v) return null;
   const [provider, model] = v.split("|");
   return model ? { provider: provider!, model } : { provider: provider! };
+}
+
+export function selectedOverride(value: string, groups: ReturnType<typeof overrideGroups>): Override | null {
+  const override = parseOverrideValue(value);
+  if (!override) return null;
+  const group = groups.find(({ provider }) => provider === override.provider);
+  return (override.model ? group?.models.includes(override.model) : group?.providerOnly) ? override : null;
 }
 
 export type RoleSpawn = { provider: string; model?: string; profile: string; labels: Record<string, string> };

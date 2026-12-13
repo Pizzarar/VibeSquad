@@ -4,10 +4,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { clearCustomProviders, modelRows, OPENCODE_GO_POOL, registerCustomProvider, rungModels } from "../server/provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, loadTierLadder } from "../server/stakes-ladder.mjs";
+import { roleSpawnProfile } from "../server/spawn-route.mjs";
+import { ROLE_TABLE } from "../server/role-route.mjs";
 import { getRolesState } from "../server/roles-api.mjs";
 import { routeWhy } from "../server/spawn-reason.mjs";
 import { SPAWN_REASONS } from "../server/spawn-reason.mjs";
-import { SPAWN_REASON_GLOSS, allCappedNote, buildRoleSpawn, effectiveWalkOrder, ladderPick, landingPick, spawnChipTitle, spawnReasonLabel } from "../src/roleSpawn.ts";
+import { SPAWN_REASON_GLOSS, STAKES_CHOICES, allCappedNote, buildRoleSpawn, effectiveWalkOrder, ladderPick, landingPick, overrideGroups, overrideValue, spawnChipTitle, spawnReasonLabel } from "../src/roleSpawn.ts";
 
 const ladder = {
   claude: { top: { model: "claude-opus-5-5" }, mid: { model: "claude-sonnet-5-5" }, cheap: { model: "claude-haiku-5-5" } },
@@ -101,10 +105,59 @@ test("drawerSpawnWhy: reason from route, hidden while staged, override after a l
   assert.equal(drawerSpawnWhy({}, "m2", false), "");
 });
 
-test("seam: landingPick lands on the same provider (and model) as the hook's roleSpawnProfile, capped overrides included", async () => {
-  const { roleSpawnProfile } = await import("../server/spawn-route.mjs");
-  const { ROLE_TABLE } = await import("../server/role-route.mjs");
-  const { DEFAULT_TIER_LADDER } = await import("../server/stakes-ladder.mjs");
+test("landingPick keeps late Review candidates behind independent spill choices and refuses missing top rungs", t => {
+  const dir = mkdtempSync(join(tmpdir(), "badge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stakes-ladder.json");
+  const pool = OPENCODE_GO_POOL;
+  const late = modelRows().find(r => r.pool === pool && r.lateFor?.includes("review"));
+  writeFileSync(file, JSON.stringify({ [pool]: { mid: { model: late.id } } }));
+  const ladder = loadTierLadder(file);
+  const [first, , independent] = ROLE_TABLE.review.providers;
+  const review = { ...ROLE_TABLE.review, providers: [first, pool, independent] };
+  const capped = [first];
+  const srv = roleSpawnProfile("Review", { roles: { review }, ladder, caps: capped });
+  const ui = landingPick(review, ladder, "normal", { capped });
+  assert.equal(srv.route.provider, independent);
+  assert.deepEqual([ui.provider, ui.model], [srv.route.provider, srv.profile.model]);
+  const override = { provider: pool };
+  const stakes = "tierA-invariant";
+  assert.ok(roleSpawnProfile("Implement", { stakes, ladder, override }).refusal);
+  assert.equal(landingPick(ROLE_TABLE.implement, ladder, stakes, { override }).refused, true);
+});
+
+test("serialized custom ladder validates a judge and keeps role restrictions after a builder pin", t => {
+  const dir = mkdtempSync(join(tmpdir(), "badge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "stakes-ladder.json");
+  const pool = "acme";
+  const fit = role => ({ role, stakes: "mid" });
+  t.after(clearCustomProviders);
+  registerCustomProvider({ id: pool, models: [
+    { id: "builder", status: "active", bestRoles: [fit("implement")] },
+    { id: "judge", status: "active", bestRoles: [fit("review"), fit("ux-review")] },
+  ] });
+  const override = { provider: pool, model: "judge" };
+  const ladder = loadTierLadder(file);
+  const srv = roleSpawnProfile("Review", { ladder, override });
+  assert.equal(srv.profile.model, "judge");
+  writeFileSync(file, JSON.stringify({ [pool]: { mid: { model: "builder" } } }));
+  const pinned = loadTierLadder(file);
+  for (const key of ["review", "ux-review"]) {
+    assert.ok(roleSpawnProfile(key, { ladder: pinned, override: { provider: pool } }).refusal);
+  }
+  assert.equal(roleSpawnProfile("Review", { ladder: pinned, override }).profile.model, "judge");
+  clearCustomProviders(); // The browser has only the /roles response.
+  const wire = value => JSON.parse(JSON.stringify(value));
+  for (const data of [ladder, pinned]) {
+    const ui = landingPick(ROLE_TABLE.review, wire(data), "normal", { override });
+    assert.ok(!ui.refused);
+    assert.deepEqual([ui.provider, ui.model], [srv.route.provider, srv.profile.model]);
+  }
+  assert.equal(landingPick(ROLE_TABLE.review, wire(pinned), "normal", { override: { provider: pool } }).refused, true);
+});
+
+test("seam: landingPick lands on the same provider (and model) as the hook's roleSpawnProfile, capped overrides included", () => {
   const fams = ["claude", "agy-claude", "antigravity-cli", "opencode"];
   const capSets = [[], ["agy-claude"], ["claude"], ["antigravity-cli"], ["agy-claude", "claude"], ["claude", "antigravity-cli"], fams];
   let n = 0;
@@ -119,7 +172,7 @@ test("seam: landingPick lands on the same provider (and model) as the hook's rol
           const at = `${roleRow.name} ${stakes} caps=[${capped}] ov=${override?.provider ?? "-"}`;
           if (!srv.profile) {
             assert.ok(srv.refusal || srv.override?.refused || srv.reviewWaits, at);
-            assert.ok(ui.allCapped || ui.refused, at);
+            assert.equal(ui.refused, true, at);
             continue;
           }
           assert.equal(ui.provider, srv.route.provider, `${at}: provider`);
@@ -131,6 +184,44 @@ test("seam: landingPick lands on the same provider (and model) as the hook's rol
     }
   }
   assert.ok(n > 50, `compared ${n} cases`);
+});
+
+test("seam: the server admits picker overrides and the badge marks rejected overrides", (t) => {
+  const ladder = DEFAULT_TIER_LADDER;
+  let admitted = 0;
+  let refused = 0;
+  for (const [roleKey, role] of Object.entries(ROLE_TABLE)) {
+    for (const stakes of STAKES_CHOICES) {
+      const offered = overrideGroups(role, ladder, stakes, roleKey).flatMap(({ provider, providerOnly, models }) => [
+        ...(providerOnly ? [{ provider }] : []),
+        ...models.map(model => ({ provider, model })),
+      ]);
+      const choices = new Map(offered.map(override => [overrideValue(override), override]));
+      const probes = new Map(choices);
+      // Include choices the picker may suppress, including Go for coordinators.
+      for (const provider of new Set([...role.providers, OPENCODE_GO_POOL])) {
+        probes.set(provider, { provider });
+        const models = Object.values(ladder[provider] ?? {}).flatMap(rungModels);
+        for (const { model } of models) {
+          if (model) probes.set(overrideValue({ provider, model }), { provider, model });
+        }
+      }
+      for (const [value, override] of probes) {
+        const at = `${roleKey} ${stakes} ${value}`;
+        const server = roleSpawnProfile(roleKey, { stakes, ladder, override, explicitModel: override.model });
+        const badge = landingPick(role, ladder, stakes, { override, roleKey });
+        if (choices.has(value)) {
+          assert.ok(server.profile && !server.override?.refused, `${at}: offered but refused`);
+          admitted++;
+        }
+        const rejected = !server.profile || Boolean(server.override?.refused);
+        assert.equal(Boolean(badge.refused), rejected, `${at}: refusal parity`);
+        if (rejected) refused++;
+      }
+    }
+  }
+  assert.ok(admitted > 0 && refused > 0, `compared ${admitted} admissions and ${refused} refusals`);
+  t.diagnostic(`${admitted} offered overrides admitted and ${refused} rejected overrides flagged`);
 });
 
 test("drawer chip: why=all-capped shows all-capped; an old why=rung shows ladder (with its gloss)", () => {

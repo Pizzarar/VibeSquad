@@ -10,7 +10,8 @@ import { findAuditLane, isTeamAsleep, readTeamsConfig } from "./identity.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, ROLE_TABLE } from "./role-route.mjs";
 import crypto from "node:crypto";
-import { automaticRung, DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
+import { roleRungs } from "./headroom-spill.mjs";
+import { DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
 import { runnerProviderOf } from "./spawn-route.mjs";
 
@@ -150,8 +151,8 @@ export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follo
 /** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
 function auditSpawnConfig(providerOptions) {
   for (const pool of ROLE_PROVIDER_CHAINS.implement) {
-    const rung = DEFAULT_TIER_LADDER[pool]?.mid;
-    if (!rung || !automaticRung(pool, "mid", "implement", rung.model)) continue;
+    const [rung] = roleRungs(pool, "mid", "implement", DEFAULT_TIER_LADDER[pool]?.mid);
+    if (!rung) continue;
     const provider = runnerProviderOf(pool);
     if (isProfileDisabled({ provider, model: rung.model }, providerOptions)) continue;
     const mode = ROLE_TABLE.implement.modes[provider];

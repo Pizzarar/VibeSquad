@@ -1,6 +1,8 @@
 import { defaultSpawnConfigFor } from "./antigravity";
 // @ts-expect-error The shared JS module has no declarations.
 import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { roleRungs } from "../server/headroom-spill.mjs";
 import { coordinatorChoices } from "./coordinatorChoices";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
@@ -89,7 +91,8 @@ export function newWorkerProfileDefaults(state: Pick<ProfilesState, "providers" 
   if (!choice) return { provider: "", model: "" };
   const provider = choice.id;
   const role = state.roles?.implement;
-  const rung = (state.ladder ?? DEFAULT_TIER_LADDER)[provider]?.[role?.tier ?? "mid"];
+  const tier = role?.tier ?? "mid";
+  const [rung] = roleRungs(provider, tier, "implement", (state.ladder ?? DEFAULT_TIER_LADDER)[provider]?.[tier]);
   const mode = role?.modes?.[provider];
   return {
     provider,

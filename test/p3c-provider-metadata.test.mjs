@@ -12,6 +12,7 @@ const source = readFileSync(new URL("../src/TeamSettingsModal.tsx", import.meta.
 const start = source.indexOf("export function settingsProviderFor");
 const end = source.indexOf("\n}", source.indexOf("export function newWorkerProfileDefaults")) + 2;
 const settingsModule = `
+import { roleRungs } from ${JSON.stringify(new URL("../server/headroom-spill.mjs", import.meta.url).href)};
 import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { defaultSpawnConfigFor } from ${JSON.stringify(new URL("../src/antigravity.ts", import.meta.url).href)};
 ${stripTypeScriptTypes(source.slice(start, end))}

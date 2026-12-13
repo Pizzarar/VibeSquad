@@ -12,7 +12,7 @@ import { ROLE_TABLE } from "../server/role-route.mjs";
 import { routeOverrideLabel } from "../server/route-override.mjs";
 import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
 import { spawnEnvFor } from "../src/spawn-env.ts";
-import { STAKES_CHOICES, TIER_PROVIDER_ORDER, buildRoleSpawn, ladderPick, overrideGroups, overrideValue, parseOverrideValue, walkOrder } from "../src/roleSpawn.ts";
+import { STAKES_CHOICES, TIER_PROVIDER_ORDER, buildRoleSpawn, ladderPick, overrideGroups, overrideValue, parseOverrideValue, selectedOverride, walkOrder } from "../src/roleSpawn.ts";
 import { TIER_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
 import { USER_PROFILES } from "./helpers/route-golden.mjs";
 
@@ -68,13 +68,8 @@ const roleOf = (key) => ROLES[key];
 const send = (roleKey, o = {}) => buildRoleSpawn({ roleKey, role: roleOf(roleKey), ladder: DEFAULT_TIER_LADDER, ...o });
 const metric = (out) => String(out.labels?.[ROUTE_LABEL] ?? "");
 
-async function assertModelOverride(spawn, key, provider, model) {
+async function assertModelOverride(spawn, key, provider, model, stakes = "normal") {
   const override = { provider, model };
-  const reviewOpus = (key === "review" || key === "ux-review") && /^claude-opus-/.test(model);
-  if (reviewOpus) {
-    await assert.rejects(() => spawn(send(key, { override }), SEAT(key)), { code: "OPUS_REVIEW_TIERA_ONLY" });
-  }
-  const stakes = reviewOpus ? "tierA-invariant" : "normal";
   const out = await spawn(send(key, { stakes, override }), SEAT(key));
   assert.deepEqual([out.config.provider, out.config.model], [runnerProviderOf(provider), model], `${key} ${provider}|${model} at ${stakes}`);
 }
@@ -143,9 +138,14 @@ test("role+override: model and provider overrides land as picked (not reverted),
     assert.deepEqual([o.config.provider, o.config.model], ["claude", "claude-opus-5-5"]);
     assert.match(metric(o), /reason=override/);
     assert.doesNotMatch(metric(o), /legacy-name/);
-    // Every provider in every role's list, every ladder model, plus the provider-only ladder model.
+    const model = opus.model;
+    for (const key of ["review", "ux-review"]) {
+      await assert.rejects(() => h.spawn(send(key, { override: { provider: opus.provider, model } })), { code: "OPUS_REVIEW_TIERA_ONLY" });
+      await assertModelOverride(h.spawn, key, opus.provider, model, "tierA-invariant");
+    }
+    // Every model offered at normal stakes, plus the provider-only top rung.
     for (const [key, role] of Object.entries(ROLES)) {
-      for (const g of overrideGroups(role, DEFAULT_TIER_LADDER)) {
+      for (const g of overrideGroups(role, DEFAULT_TIER_LADDER, "normal", key)) {
         for (const m of g.models) {
           await assertModelOverride(h.spawn, key, g.provider, m);
         }
@@ -215,8 +215,8 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
     const opus = await h.spawnEnvOnly(send("implement", { override: { provider: "claude", model: "claude-opus-5-5" } }));
     assert.deepEqual([opus.config.provider, opus.config.model], ["claude", "claude-opus-5-5"]);
     for (const [key, role2] of Object.entries(ROLES)) {
-      for (const g of overrideGroups(role2, DEFAULT_TIER_LADDER)) {
-        await assertModelOverride(h.spawnEnvOnly, key, g.provider, g.models[0]);
+      for (const g of overrideGroups(role2, DEFAULT_TIER_LADDER, "normal", key)) {
+        if (g.models.length) await assertModelOverride(h.spawnEnvOnly, key, g.provider, g.models[0]);
         if (!DEFAULT_TIER_LADDER[g.provider].top) continue;
         const rung = await h.spawnEnvOnly(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }), SEAT(key));
         assert.deepEqual([rung.config.provider, rung.config.model], [g.provider, DEFAULT_TIER_LADDER[g.provider].top.model], `${key} ${g.provider} rung`);
@@ -224,6 +224,26 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
     }
     const gem = await h.spawnEnvOnly(send("review", { override: { provider: "antigravity-cli" } }));
     assert.equal(gem.config.provider, "antigravity-cli");
+
+    // Work Order's shared pool is selectable only at mechanical stakes.
+    const key = "work-order";
+    const pool = "opencode-go";
+    const groupsAt = (stakes) => overrideGroups(roleOf(key), DEFAULT_TIER_LADDER, stakes, key);
+    const go = groupsAt("mechanical").find(({ provider }) => provider === pool);
+    assert.ok(go?.providerOnly);
+    assert.ok(go.models.length);
+    const model = go.models[0];
+    for (const spawn of [h.spawn, h.spawnEnvOnly]) {
+      await assertModelOverride(spawn, key, pool, model, "mechanical");
+      const out = await spawn(send(key, { stakes: "mechanical", override: { provider: pool } }));
+      assert.deepEqual([out.config.provider, out.config.model], [runnerProviderOf(pool), model]);
+    }
+    for (const stakes of ["normal", "tierA-invariant"]) {
+      const groups = groupsAt(stakes);
+      assert.ok(!groups.some(({ provider }) => provider === pool));
+      assert.equal(selectedOverride(pool, groups), null);
+      assert.equal(selectedOverride(overrideValue({ provider: pool, model }), groups), null);
+    }
 
     // Legacy saved pick: profile=<old name> + pinned model, no stakes/override env.
     const legacyReq = { profile: "Implement - Sonnet", provider: "claude", model: "claude-sonnet-5-5", labels: {} };

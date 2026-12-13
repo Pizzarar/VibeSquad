@@ -3,13 +3,14 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { PROVIDERS, TIERS, isTierAOnlyReviewModel, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
 export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
 
 export { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER };
+export { reviewModelRequiresTierA } from "./provider-registry.mjs";
 
 export function stakesLadderPath() {
   const base = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
@@ -19,12 +20,6 @@ export function stakesLadderPath() {
 export function normalizeStakes(raw) {
   const s = String(raw ?? "").trim();
   return STAKES_VALUES.includes(s) ? s : "normal";
-}
-
-/** Registry review restrictions apply regardless of the serving provider. */
-export function reviewModelRequiresTierA(model, stakes) {
-  const s = normalizeStakes(stakes);
-  return s !== "tierA-security" && s !== "tierA-invariant" && isTierAOnlyReviewModel(model);
 }
 
 /** Defaults with per-provider/per-stakes rungs from ~/.vibesquad/stakes-ladder.json merged on top. Bad file = defaults. */
@@ -135,7 +130,7 @@ export function cleanRung(rung) {
  */
 export function loadTierLadder(file = stakesLadderPath()) {
   const out = {};
-  for (const [fam, rungs] of Object.entries(DEFAULT_TIER_LADDER)) {
+  for (const [fam, rungs] of Object.entries({ ...DEFAULT_TIER_LADDER, ...customTierLadder() })) {
     out[fam] = {};
     for (const [tier, rung] of Object.entries(rungs)) out[fam][tier] = { ...rung };
   }
@@ -161,7 +156,25 @@ export function loadTierLadder(file = stakesLadderPath()) {
     }
     if (!Object.keys(merged).length) continue;
     out[fam] = out[fam] ?? {};
-    for (const [tier, rung] of Object.entries(merged)) out[fam][tier] = { ...(out[fam][tier] ?? {}), ...rung };
+    for (const [tier, rung] of Object.entries(merged)) {
+      const head = out[fam][tier];
+      // A stored model pins this rung. Preserve that candidate's own effort
+      // and metadata. Effort-only edits apply to every candidate.
+      if (rung.model) {
+        const candidates = rungModels(head);
+        const selected = candidates.find(r => r.model === rung.model);
+        const slot = { ...(selected ?? (head?.effort ? { effort: head.effort } : {})), ...rung };
+        // Keep the custom catalog for explicit-pin validation in the browser.
+        // Only the pinned model remains available for automatic selection.
+        if (head?.customRow && head.alternatives) slot.customRows = candidates.map(r => r.customRow);
+        delete slot.alternatives;
+        out[fam][tier] = slot;
+      } else {
+        const slot = { ...head, ...rung };
+        if (slot.alternatives && rung.effort) slot.alternatives = slot.alternatives.map(r => ({ ...r, effort: rung.effort }));
+        out[fam][tier] = slot;
+      }
+    }
   }
   return out;
 }

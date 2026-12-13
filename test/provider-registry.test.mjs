@@ -181,7 +181,7 @@ test("Go privacy flags force off status regardless of model name", () => {
     for (const status of ["active", "trial", "watch"]) {
       assert.match(validateModelRegistry({ ...options, rows: [{ ...row, ...flags, status }] }).join(), /training or non-ZDR rows must be off/);
     }
-    assert.deepEqual(validateModelRegistry({ ...options, rows: [{ ...row, ...flags, status: "off" }] }), []);
+    assert.deepEqual(validateModelRegistry({ ...options, rows: [{ ...row, ...flags, status: "off", bestRoles: [] }] }), []);
   }
   assert.match(validateModelRegistry({ ...options, rows: [{ ...row, zdr: "false" }] }).join(), /zdr must be boolean/);
 
