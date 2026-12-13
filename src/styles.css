@@ -6970,12 +6970,25 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
   padding: 4px 8px;
   border: 0;
   background: transparent;
-  color: var(--text);
+  color: var(--muted);
   font: inherit;
+  text-align: center;
   cursor: pointer;
 }
+.tl-backstage .tl-backstage-toggle:hover,
+.tl-backstage .tl-backstage-toggle:focus-visible { color: var(--text); }
 .tl-backstage .tl-backstage-toggle:hover { background: var(--panel-hi); }
 .tl-backstage .tl-backstage-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.tl-backstage-item {
+  display: flex;
+  flex-direction: column;
+  padding-inline-start: 20px;
+  border-inline-start: 2px solid var(--line);
+}
+.tl-backstage-item-last {
+  padding-block-end: 8px;
+  border-block-end: 1px dashed var(--line);
+}
 
 .tl-reasoning { cursor: pointer; color: var(--muted); font-size: 0.9em; }
 .tl-reasoning-body { margin-top: 4px; white-space: pre-wrap; }

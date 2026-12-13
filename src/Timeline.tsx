@@ -1335,9 +1335,9 @@ type BackstageRun = { key: string; count: number };
 function hasOwnerCallout({ item }: Entry): boolean {
   if (["needs-you", "needs_you", "decision"].includes(item?.type)) return true;
   if (item?.type === "tool_call") {
-    const input = item.detail?.input;
-    const command = typeof input === "string" ? input : input?.command;
-    if (typeof command === "string" && /\bvs\s+log\s+(?:needs-you|decision)\b/.test(command)) return true;
+    const { input, command } = item.detail ?? {};
+    const commands = [command, typeof input === "string" ? input : input?.command, input?.cmd, input?.CommandLine];
+    if (commands.some((value) => typeof value === "string" && /\bvs\s+log\s+(?:needs-you|decision)\b/.test(value))) return true;
   }
   const text = item?.text;
   return typeof text === "string" && /vs:/i.test(text) && tokenizeMarkdown(text).some(
@@ -1360,7 +1360,9 @@ function backstageRuns(entries: Entry[]): Map<Entry, BackstageRun> {
       run = undefined;
     } else {
       const turn = entries.slice(start, end);
-      if (!turn.some(hasOwnerCallout)) {
+      if (turn.some(hasOwnerCallout)) {
+        run = undefined;
+      } else {
         run ??= { key: `${start < providerSwitch ? "previous" : "current"}:${first.seqStart ?? start}`, count: 0 };
         run.count++;
         for (const entry of turn) runs.set(entry, run);
@@ -1440,10 +1442,13 @@ export function Timeline({
   const shown = useMemo(() => groupToolRuns(filtered, collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
   ), [filtered, collapseTools, backstage]);
-  const firstBackstageRows = new Map<BackstageRun, number>();
+  const backstageRows = new Map<BackstageRun, { first: number; last: number }>();
   shown.forEach((row, index) => {
     const run = backstage?.get(row.kind === "run" ? row.entries[0] : row.entry);
-    if (run && !firstBackstageRows.has(run)) firstBackstageRows.set(run, index);
+    if (!run) return;
+    const rows = backstageRows.get(run);
+    if (rows) rows.last = index;
+    else backstageRows.set(run, { first: index, last: index });
   });
   const blips = useMemo(() => recoveredBlips(base, agentStatus, formatToolError), [base, agentStatus]);
   const guestSlots = useMemo(
@@ -1719,25 +1724,8 @@ export function Timeline({
       {shown.map((e, i) => {
         const run = backstage?.get(e.kind === "run" ? e.entries[0] : e.entry);
         const expanded = run ? expandedBackstage.has(run.key) : true;
-        return (
-        <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
-        {guestSlots.before[i]?.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
-        {run && firstBackstageRows.get(run) === i && (
-          <div className="tl tl-compaction tl-backstage">
-            <button type="button" className="tl-backstage-toggle" aria-expanded={expanded} onClick={() => {
-              pinned.current = false;
-              setExpandedBackstage((prev) => {
-                const next = new Set(prev);
-                if (next.has(run.key)) next.delete(run.key);
-                else next.add(run.key);
-                return next;
-              });
-            }}>
-              ⚙ {run.count} backstage {run.count === 1 ? "check-in" : "check-ins"} handled · {expanded ? "click to collapse" : "click to inspect"}
-            </button>
-          </div>
-        )}
-        {expanded && (e.kind === "run" ? (
+        const rows = run ? backstageRows.get(run) : undefined;
+        const content = expanded && (e.kind === "run" ? (
           <ToolRunRow
             key={`run-${e.entries[0]?.seqStart ?? e.startIndex}`}
             run={e}
@@ -1759,25 +1747,48 @@ export function Timeline({
             onExpandForJump={() => setExpandedRunKeys((prev) => (isRunExpanded(e, prev) ? prev : toggleRunExpanded(e, prev, true)))}
           />
         ) : (
-        <Fragment key={e.entry.seqStart ?? e.index}>
-        <i hidden data-tl-seq={e.entry.seqStart ?? e.index} />
-        <TimelineErrorBoundary fallbackLabel={`item #${e.index}`}>
-          <TimelineItem
-            e={e.entry}
-            agentId={agentId}
-            entries={base}
-            hasMore={hasMore}
-            onParkText={onParkText}
-            onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
-            latestReasoning={e.entry === entries[latestReasoningIndex(entries)]}
-            blip={blips.get(e.entry) ?? null}
-            selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
-            onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
-          />
-        </TimelineErrorBoundary>
-        </Fragment>
-        ))}
-        </Fragment>
+          <Fragment key={e.entry.seqStart ?? e.index}>
+            <i hidden data-tl-seq={e.entry.seqStart ?? e.index} />
+            <TimelineErrorBoundary fallbackLabel={`item #${e.index}`}>
+              <TimelineItem
+                e={e.entry}
+                agentId={agentId}
+                entries={base}
+                hasMore={hasMore}
+                onParkText={onParkText}
+                onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
+                latestReasoning={e.entry === entries[latestReasoningIndex(entries)]}
+                blip={blips.get(e.entry) ?? null}
+                selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
+                onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
+              />
+            </TimelineErrorBoundary>
+          </Fragment>
+        ));
+        return (
+          <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
+            {guestSlots.before[i]?.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
+            {run && rows?.first === i && (
+              <div className="tl tl-compaction tl-backstage">
+                <button type="button" className="tl-backstage-toggle" aria-expanded={expanded} onClick={() => {
+                  pinned.current = false;
+                  setExpandedBackstage((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(run.key)) next.delete(run.key);
+                    else next.add(run.key);
+                    return next;
+                  });
+                }}>
+                  ⚙ {run.count} backstage {run.count === 1 ? "check-in" : "check-ins"} handled · {expanded ? "click to collapse" : "click to inspect"}
+                </button>
+              </div>
+            )}
+            {run && expanded ? (
+              <div className={rows?.last === i ? "tl-backstage-item tl-backstage-item-last" : "tl-backstage-item"}>
+                {content}
+              </div>
+            ) : content}
+          </Fragment>
         );
       })}
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}

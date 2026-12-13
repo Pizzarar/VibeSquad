@@ -9,6 +9,7 @@ import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession }
 const agents = [
   { id: "rn-overlord", title: "Overlord", lane: "hub", role: "lead" },
   { id: "rn-feature-lead", title: "Feature Lead", lane: "feature", role: "lead" },
+  { id: "rn-feature-buddy", title: "Buddy", lane: "feature", role: "brainstorm" },
 ].map(({ id, title, lane, role }) => ({
   id, title, status: "idle", cwd: "/workspace/project", provider: "codex",
   labels: { team: "project", lane, role },
@@ -89,10 +90,13 @@ for (const theme of ["dark", "light"]) {
       const shots = join(homedir(), ".cache", "vs-test-tmp", "desk-backstage");
       await mkdir(shots, { recursive: true });
       await strip.scrollIntoViewIfNeeded();
+      await page.mouse.move(0, 0);
       await page.screenshot({ path: join(shots, `${theme}-collapsed.png`) });
       await strip.click();
       assert.equal(await strip.getAttribute("aria-expanded"), "true");
       assert.equal(await timeline.getByText("Report reply 2", { exact: true }).isVisible(), true);
+      assert.equal(await timeline.locator(".tl-backstage-item").count(), 6);
+      assert.equal(await timeline.locator(".tl-backstage-item-last").getByText("Report reply 3").isVisible(), true);
       assert.match(await timeline.innerText(), /Owner opening prompt[\s\S]*Lane report 1[\s\S]*Lane report 3[\s\S]*Legacy owner prompt/);
       await page.screenshot({ path: join(shots, `${theme}-expanded.png`) });
       await strip.press("Space");
@@ -102,9 +106,26 @@ for (const theme of ["dark", "light"]) {
 
       turn({ senderId: "rn-lane-5" }, "Live report", "Live reply");
       await page.evaluate(() => window.emitRunner({ kind: "timeline", agentId: "rn-overlord" }));
-      await timeline.getByRole("button", { name: /2 backstage check-ins handled/ }).waitFor();
+      const singleStrips = timeline.getByRole("button", { name: /1 backstage check-in handled/ });
+      await singleStrips.nth(1).waitFor();
+      assert.equal(await singleStrips.count(), 2);
+      assert.match(await timeline.innerText(), /1 backstage check-in handled[\s\S]*Approve the change\?[\s\S]*1 backstage check-in handled/);
       assert.equal(await timeline.getByText("Live reply", { exact: true }).count(), 0);
       assert.equal(await timeline.getByTestId("decision-card-inline").isVisible(), true);
+      await singleStrips.nth(1).click();
+      assert.equal(await timeline.getByText("Live reply", { exact: true }).isVisible(), true);
+      assert.equal(await singleStrips.nth(0).getAttribute("aria-expanded"), "false");
+      const liveBoundary = timeline.locator(".tl-backstage-item-last").filter({ hasText: "Live reply" });
+      await liveBoundary.evaluate((row) => row.scrollIntoView({ block: "end" }));
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: join(shots, `${theme}-split-boundary.png`) });
+
+      await page.goto(`${baseUrl}/?team=project&agent=rn-feature-buddy`);
+      await strip.waitFor();
+      assert.equal(await strip.getAttribute("aria-expanded"), "false");
+      assert.equal(await timeline.getByText("Report reply 2", { exact: true }).count(), 0);
+      await strip.click();
+      assert.equal(await timeline.getByText("Report reply 2", { exact: true }).isVisible(), true);
 
       await page.goto(`${baseUrl}/?team=project&agent=rn-feature-lead`);
       await timeline.getByText("Live reply", { exact: true }).waitFor();
