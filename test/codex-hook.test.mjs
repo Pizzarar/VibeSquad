@@ -9,12 +9,12 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, test } from "node:test";
-import { CODEX_GATE_MARK_ENV, CODEX_HOOK, CODEX_SHELL_TOOL, codexCommandText, codexGateEnv, codexHookCommand, codexHookDecision, codexHookGroup, codexHookHash, codexHookKey } from "../runner/codex-hook.mjs";
+import { CODEX_GATE_MARK_ENV, CODEX_HOOK, CODEX_SHELL_TOOL, codexCommandText, codexGateEnv, codexHookCommand, codexHookDecision, codexHookGroup, codexHookHash, codexHookKey, probeCodexHookTrust } from "../runner/codex-hook.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { agentEnv } from "../runner/runner.mjs";
 import { shellCommandRefusal } from "../runner/rule-gates.mjs";
@@ -112,7 +112,8 @@ test("CODEX_CONFIG: merged into an existing config, trust scoped to our hook (no
   let cfg = JSON.parse(env.CODEX_CONFIG);
   assert.equal(cfg.bypass_hook_trust, undefined, "M2: never trust every hook");
   assert.equal(cfg.model_reasoning_effort, "high");
-  assert.deepEqual(cfg.features, { fast_mode: true, unified_exec_tty: false });
+  assert.deepEqual(cfg.features, { fast_mode: true, hooks: true, unified_exec_tty: false });
+  assert.deepEqual(JSON.parse(env[CODEX_GATE_MARK_ENV]).hooksPin, {});
   assert.deepEqual(cfg.hooks.PreToolUse[0], own);
   assert.deepEqual(cfg.hooks.PreToolUse[1], codexHookGroup());
   assert.deepEqual(cfg.hooks.state, { ...ownState, [codexHookKey(1)]: { trusted_hash: codexHookHash(codexHookGroup()) } }, "our entry is keyed by its index, the owner's kept");
@@ -124,13 +125,47 @@ test("CODEX_CONFIG: merged into an existing config, trust scoped to our hook (no
   assert.deepEqual(JSON.parse(env.CODEX_CONFIG), orig);
   assert.equal(env[CODEX_GATE_MARK_ENV], undefined);
   // L2: an owner's own unified_exec_tty=false is not VS's to remove (tracked in VS_CODEX_GATE, not inferred).
-  const ownTty = { CODEX_CONFIG: JSON.stringify({ features: { unified_exec_tty: false } }) };
-  codexGateEnv(codexGateEnv(ownTty, { gate: true, worker: true, platform: "linux" }), { gate: false, platform: "linux" });
-  assert.deepEqual(JSON.parse(ownTty.CODEX_CONFIG), { features: { unified_exec_tty: false } });
+  for (const hooks of [true, false]) {
+    const features = { hooks, unified_exec_tty: false };
+    const ownFeatures = { CODEX_CONFIG: JSON.stringify({ features }) };
+    codexGateEnv(ownFeatures, { gate: true, worker: true, platform: "linux" });
+    assert.equal(JSON.parse(ownFeatures.CODEX_CONFIG).features.hooks, true);
+    assert.deepEqual(JSON.parse(ownFeatures[CODEX_GATE_MARK_ENV]).hooksPin, hooks ? undefined : { previous: false });
+    codexGateEnv(ownFeatures, { gate: false, platform: "linux" });
+    assert.deepEqual(JSON.parse(ownFeatures.CODEX_CONFIG), { features });
+  }
+  const dotted = { CODEX_CONFIG: JSON.stringify({ "features.hooks": false }) };
+  codexGateEnv(dotted, { gate: true, platform: "linux" });
+  assert.equal(JSON.parse(dotted.CODEX_CONFIG)["features.hooks"], undefined);
+  assert.equal(JSON.parse(dotted.CODEX_CONFIG).features.hooks, true);
+  codexGateEnv(dotted, { gate: false, platform: "linux" });
+  assert.deepEqual(JSON.parse(dotted.CODEX_CONFIG), { "features.hooks": false });
   const empty = codexGateEnv(codexGateEnv({}, { gate: true, platform: "linux" }), { gate: false, platform: "linux" });
   assert.equal(empty.CODEX_CONFIG, undefined);
-  assert.equal(codexGateEnv({ CODEX_CONFIG: "{bad" }, { gate: true, platform: "linux" }).CODEX_CONFIG, "{bad");
   assert.equal(codexGateEnv({}, { gate: true, platform: "win32" }).CODEX_CONFIG, undefined, "win32: no gate, as for agy");
+});
+
+test("CODEX_CONFIG: malformed JSON and non-object values warn and still install the gate", () => {
+  for (const CODEX_CONFIG of ["{bad", "", '""', "[]", "null", "42"]) {
+    const warnings = [];
+    const env = codexGateEnv({ CODEX_CONFIG }, { gate: true, platform: "linux", warn: (message) => warnings.push(message) });
+    const cfg = JSON.parse(env.CODEX_CONFIG);
+    assert.deepEqual(cfg.hooks.PreToolUse, [codexHookGroup()]);
+    assert.equal(cfg.features.hooks, true);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /CODEX_CONFIG must be a JSON object/);
+  }
+});
+
+test("CODEX_CONFIG: removes only the dedicated hook command for this runner", () => {
+  const group = codexHookGroup();
+  const similar = codexHookGroup(join(root, "codex-hook.mjs"));
+  const prefixed = { ...group, hooks: [{ ...group.hooks[0], command: `echo ${codexHookCommand()}` }] };
+  const config = { hooks: { PreToolUse: [similar, prefixed, group] } };
+  const env = codexGateEnv({ CODEX_CONFIG: JSON.stringify(config) }, { gate: true, platform: "linux" });
+  assert.deepEqual(JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse, [similar, prefixed, group]);
+  codexGateEnv(env, { gate: false, platform: "linux" });
+  assert.deepEqual(JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse, [similar, prefixed]);
 });
 
 test("trust hash: codexHookHash reproduces the hashes codex 0.177.3 printed (hooks/list currentHash, 12-12)", () => {
@@ -164,16 +199,18 @@ test("M1: node missing -> the injected hook command exits 127 with no stdout (co
   assert.equal(r.stdout, "");
 });
 
-/** The codex binary codex-acp runs (its npx-bundled @openai/codex), else VS_TEST_CODEX_BIN; null when neither is installed. */
-function codexBin() {
-  if (process.env.VS_TEST_CODEX_BIN) return process.env.VS_TEST_CODEX_BIN;
+/** The cached ACP bridge and its bundled binary. */
+function codexInstall() {
   const npx = join(userInfo().homedir, ".npm", "_npx");
   const plat = `codex-${process.platform}-${process.arch}`;
   for (const d of existsSync(npx) ? readdirSync(npx) : []) {
     const nm = join(npx, d, "node_modules");
     if (!existsSync(join(nm, "@agentclientprotocol", "codex-acp"))) continue;
     const vendor = join(nm, "@openai", plat, "vendor");
-    for (const t of existsSync(vendor) ? readdirSync(vendor) : []) if (existsSync(join(vendor, t, "bin", "codex"))) return join(vendor, t, "bin", "codex");
+    for (const t of existsSync(vendor) ? readdirSync(vendor) : []) {
+      const bin = join(vendor, t, "bin", "codex");
+      if (existsSync(bin)) return { bin, bridge: join(nm, "@agentclientprotocol", "codex-acp", "dist", "index.js") };
+    }
   }
   return null;
 }
@@ -199,7 +236,8 @@ function hooksList(bin, cwd, overrides) {
   });
 }
 
-const BIN = posix ? codexBin() : null;
+const install = posix ? codexInstall() : null;
+const BIN = posix ? process.env.VS_TEST_CODEX_BIN || install?.bin : null;
 test("codex itself: our session-flag hook is trusted by its scoped entry; a planted project .codex/hooks.json stays untrusted", { skip: POSIX_ONLY || (!BIN && "no codex binary (codex-acp's bundled @openai/codex) installed") }, async () => {
   const project = join(root, "planted");
   mkdirSync(join(project, ".codex"), { recursive: true });
@@ -222,13 +260,18 @@ test("codex itself: our session-flag hook is trusted by its scoped entry; a plan
   assert.equal(entries.find(h => h.command === codexHookCommand())?.trustStatus, "trusted");
 });
 
-function fakeSpawn() {
+function fakeSpawn(onRequest) {
   const impl = (file, args, opts) => {
     const child = new EventEmitter();
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.kill = () => child.emit("exit", null, "SIGTERM");
+    if (onRequest) child.stdin.on("data", (data) => {
+      const request = JSON.parse(String(data));
+      const response = onRequest(request, opts);
+      if (response) child.stdout.write(JSON.stringify({ id: request.id, ...response }) + "\n");
+    });
     impl.calls.push({ file, args, opts });
     return child;
   };
@@ -253,6 +296,7 @@ test("adapter: codex gets the hook exactly when the shell gate is on (worker, or
   const hooked = (cfg) => Boolean(cfg?.hooks?.PreToolUse?.some((g) => g.hooks[0].command.includes(CODEX_HOOK))) && cfg.bypass_hook_trust === undefined && Object.values(cfg.hooks.state ?? {}).length === 1;
   const w = launch("codex", "worker");
   assert.ok(hooked(w), JSON.stringify(w));
+  assert.equal(w.features.hooks, true);
   assert.equal(w.features.unified_exec_tty, false);
   const lead = launch("codex", "lead", { withDrain: true });
   assert.ok(hooked(lead));
@@ -260,4 +304,90 @@ test("adapter: codex gets the hook exactly when the shell gate is on (worker, or
   assert.ok(hooked(launch("codex", "lead")));
   assert.equal(launch("opencode", "worker"), null);
   assert.equal(launch("antigravity-cli", "worker"), null);
+});
+
+test("adapter startup canary queries the installed hook and refuses to open a session on trust drift", { skip: POSIX_ONLY }, async () => {
+  for (const status of ["trusted", "untrusted", "missing", "unsupported"]) {
+    const methods = [];
+    const events = [];
+    const spawnImpl = fakeSpawn(({ method, params }, { env }) => {
+      methods.push(method);
+      if (method === "initialize") return { result: {} };
+      if (method === "session/new") return { result: { sessionId: "fake" } };
+      assert.equal(method, "_codex/hooks/list");
+      assert.deepEqual(params, { cwd: root });
+      if (status === "unsupported") return { error: { code: -32601, message: "Method not found" } };
+      const { stateKey } = JSON.parse(env[CODEX_GATE_MARK_ENV]);
+      const hook = { key: stateKey, command: codexHookCommand(), trustStatus: status };
+      return { result: { hooks: status === "missing" ? [{ ...hook, key: codexHookKey(9), trustStatus: "trusted" }] : [hook] } };
+    });
+    const a = createAcpAdapter({ spawnImpl, provider: "codex", mcp: false, resolved: { file: "/bin/fake", args: [] } });
+    const h = a.start({ cwd: root, meta: { role: "worker" }, env: { ...base }, emit: (kind, event) => events.push([kind, event]), onExit: () => {} });
+    if (status === "trusted" || status === "unsupported") {
+      await h.ready;
+      assert.deepEqual(methods, ["initialize", "_codex/hooks/list", "session/new"]);
+      const warnings = events.filter(([kind]) => kind === "warning");
+      if (status === "unsupported") assert.match(warnings[0][1].message, /gate trust could not be verified/);
+      else assert.deepEqual(warnings, []);
+      h.kill();
+    } else {
+      const drift = new RegExp(`PreToolUse gate unavailable.*is ${status}.*drift`);
+      await assert.rejects(h.ready, drift);
+      assert.match(events.find(([kind]) => kind === "error")[1].message, drift);
+      assert.deepEqual(methods, ["initialize", "_codex/hooks/list"]);
+    }
+  }
+});
+
+test("isolated trust probe rejects and cleans up when spawn emits error without close", { timeout: 2_000 }, async () => {
+  const spawnError = new Error("spawn codex ENOENT");
+  spawnError.code = "ENOENT";
+  const spawnImpl = fakeSpawn();
+  let probeHome;
+  const spawnCli = (args, cwd, env) => {
+    probeHome = cwd;
+    const child = spawnImpl("codex", args, { cwd, env });
+    queueMicrotask(() => child.emit("error", spawnError));
+    return child;
+  };
+  await assert.rejects(probeCodexHookTrust(gatedEnv("worker"), spawnCli, new AbortController().signal), (error) => error === spawnError);
+  assert.equal(existsSync(probeHome), false);
+});
+
+test("live ACP bridge: trust canary passes and thread/start pins hooks in a trusted project with hooks=false", {
+  skip: POSIX_ONLY || (!install && "ACP bridge is unavailable"),
+  timeout: 15_000,
+}, async () => {
+  const project = join(root, "hooks-disabled");
+  mkdirSync(join(project, ".codex"), { recursive: true });
+  writeFileSync(join(project, ".codex", "config.toml"), "[features]\nhooks = false\n");
+  const home = mkdtempSync(join(root, "bridge-home-"));
+  const logs = join(home, "logs");
+  const events = [];
+  const a = createAcpAdapter({
+    provider: "codex", mcp: false, args: [], resolved: { file: process.execPath, args: [install.bridge] },
+  });
+  const { promise: exited, resolve: onExit } = Promise.withResolvers();
+  const h = a.start({
+    cwd: project, meta: { role: "worker" },
+    env: {
+      PATH: process.env.PATH, HOME: home, CODEX_HOME: home, APP_SERVER_LOGS: logs,
+      CODEX_CONFIG: JSON.stringify({
+        projects: { [project]: { trust_level: "trusted" } },
+        model_provider: "offline_test",
+        model_providers: { offline_test: { name: "Offline test", base_url: "http://127.0.0.1:1", requires_openai_auth: false } },
+      }),
+    },
+    emit: (kind, event) => events.push([kind, event]), onExit,
+  });
+  try {
+    await h.ready;
+    assert.deepEqual(events.filter(([kind]) => kind === "warning" || kind === "error"), []);
+    const log = readFileSync(join(logs, "app-server.log"), "utf8");
+    assert.match(log, /"method":"thread\/start".*"features":\{[^}]*"hooks":true/);
+    assert.equal(existsSync(join(home, "config.toml")), false);
+  } finally {
+    h.kill();
+    await exited;
+  }
 });
