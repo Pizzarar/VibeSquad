@@ -1442,7 +1442,6 @@ function restartHostBody(body) {
   if (body.reason !== undefined && typeof body.reason !== "string") throw bad("reason must be a string");
   const reason = String(body.reason ?? "").trim();
   if (reason.length > RESTART_HOST_REASON_MAX) throw bad(`reason is at most ${RESTART_HOST_REASON_MAX} characters`);
-  if (reason && mode === "window") throw bad("reason is only for an urgent restart (a window restart waits for the next restart window)");
   return { mode, reason };
 }
 /**
@@ -1460,10 +1459,9 @@ async function handleRestartHost(req, res, { owner, rootDir, home = undefined, r
     }
     if (req.method === "POST") {
       const { mode, reason } = restartHostBody(await readBody(req));
-      const urgent = mode !== "window";
       const tip = await resolveTip();
-      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), urgent, ...(urgent ? { reason: reason || RESTART_HOST_DEFAULT_REASON } : {}) });
-      console.warn(`[vibesquad] restart-host: owner ${urgent ? "urgent" : "window"} request ${request.id} (tip ${request.tip}) is ${request.state}`);
+      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", reason: reason || RESTART_HOST_DEFAULT_REASON });
+      console.warn(`[vibesquad] restart-host: owner ${mode === "window" ? "window" : "immediate"} request ${request.id} (tip ${request.tip}) is ${request.state}`);
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }
     if (req.method === "DELETE") {
