@@ -418,6 +418,33 @@ test('startOwned starts the runner detached, hidden, unref-ed, with stdio in run
 const rev = (seq, type, o) => ({ seq, ts: 1000 + seq, type, ...o });
 const rsum = (e) => e.map((x) => `${x.item.type}:${x.item.text ?? ''}`);
 
+for (const [label, input, expected] of [
+  ['owner takes precedence', { owner: true, senderId: 'rn-lane', origin: 'relay' }, 'owner'],
+  ['sender takes precedence over origin', { owner: false, senderId: 'rn-lane', origin: 'relay' }, 'rn-lane'],
+  ['background wake', { origin: 'bg-wake' }, 'bg-wake'],
+  ['unstamped input', {}, 'owner'],
+]) {
+  test(`toTimeline carries ownership through the turn: ${label}`, () => {
+    const rows = toTimeline([
+      rev(0, 'input', { text: 'question', ...input }),
+      rev(1, 'output', { text: 'first ' }),
+      rev(2, 'thought', { text: 'thinking' }),
+      rev(3, 'output', { text: 'reply' }),
+      rev(4, 'tool', { phase: 'call', id: 'call' }),
+      rev(5, 'tool', { phase: 'result', id: 'call' }),
+      rev(6, 'error', { message: 'error' }),
+      rev(7, 'exit', { error: 'exit' }),
+      rev(8, 'turn_done'),
+      rev(9, 'error', { message: 'outside the turn' }),
+    ]);
+    assert.deepEqual(rows[0].item, { type: 'user_message', text: 'question', ...input });
+    assert.equal(rows[1].item.text, 'first reply');
+    assert.equal(rows[3].item.status, 'completed');
+    assert.equal(rows[5].turnEnd, true);
+    assert.deepEqual(rows.map((row) => row.turnOwner), [...Array(6).fill(expected), undefined]);
+  });
+}
+
 test('toTimeline: a thought mid-reply does not split it; rows stay in place with unique, increasing seqStart', () => {
   const e = toTimeline([rev(0, 'input', { text: 'q' }), rev(1, 'output', { text: 'Hello ' }), rev(2, 'thought', { text: 'hmm' }), rev(3, 'output', { text: 'world' })]);
   assert.deepEqual(rsum(e), ['user_message:q', 'assistant_message:Hello world', 'reasoning:hmm']);

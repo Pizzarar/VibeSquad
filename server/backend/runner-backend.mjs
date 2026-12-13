@@ -480,12 +480,19 @@ export async function listRunnerAgents({ env = process.env } = {}) {
 export function toTimeline(events) {
   const entries = [];
   const toolIdx = new Map();
+  let turnOwner;
   for (const e of events) {
-    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq };
+    if (e.type === "input") turnOwner = e.owner === true ? "owner" : e.senderId || e.origin || "owner";
+    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(turnOwner ? { turnOwner } : {}) };
     const last = entries[entries.length - 1];
     switch (e.type) {
       case "input":
-        entries.push({ ...base, item: { type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}) } });
+        entries.push({ ...base, item: {
+          type: "user_message", text: e.text, ...(e.images ? { images: e.images } : {}),
+          ...(e.owner !== undefined ? { owner: e.owner } : {}),
+          ...(e.senderId !== undefined ? { senderId: e.senderId } : {}),
+          ...(e.origin !== undefined ? { origin: e.origin } : {}),
+        } });
         break;
       case "output": {
         // The log is walked in order and input / tool / error / turn_done are the separators, so no seq arithmetic:
@@ -518,6 +525,7 @@ export function toTimeline(events) {
         break;
       case "turn_done":
         if (last) last.turnEnd = true; // a real turn boundary: the next turn's text never rejoins this reply
+        turnOwner = undefined;
         break;
       case "error":
         entries.push({ ...base, item: { type: "error", message: e.message } });
@@ -1458,7 +1466,10 @@ export class RunnerBackend {
       // joins across a barrier, so the cut-off head of the window cannot change them.
       const b = entries.findIndex((e) => e.item.type !== "assistant_message" && e.item.type !== "reasoning");
       if (b < 0) continue;
-      const cand = entries.slice(b).filter((e) => before == null || e.seqStart < before);
+      // The first input or turn_done establishes ownership for the rest of the window.
+      const boundary = r.events.find((e) => e.type === "input" || e.type === "turn_done");
+      if (!boundary) continue;
+      const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
       // A tool result whose call sits before the window still counts toward lastSeq.
       const calls = new Set(r.events.filter((e) => e.type === "tool" && e.phase === "call").map((e) => e.id));

@@ -58,6 +58,17 @@ test('tail of a large log equals the last N rows of the full timeline, from a sm
   assert.match(b.calls[0], /\?tail=400$/);
 });
 
+test('windowed reads recover ownership when the first window starts inside a long backstage turn', async () => {
+  const events = [{ seq: 0, ts: 1, type: 'input', text: 'report', senderId: 'rn-lane' }];
+  for (let seq = 1; seq < 550; seq++) events.push({ seq, ts: 1, type: 'error', message: `message ${seq}` });
+  const backend = backendFor(events);
+  for (const cursor of [null, { seq: 510 }]) {
+    const page = await backend.fetchAgentTimeline('a', cursor ? { limit: 10, direction: 'before', cursor } : { limit: 10 });
+    assert.deepEqual(page, full(events, 10, cursor));
+    assert.ok(page.entries.every((row) => row.turnOwner === 'rn-lane'));
+  }
+});
+
 test('every tail size matches the full read across window edges (merge at the edge grows the window)', async () => {
   const events = makeLog(40);
   for (let limit = 1; limit <= 120; limit++) {

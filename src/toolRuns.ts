@@ -110,6 +110,7 @@ export function groupToolRuns<E extends ToolEntry>(
   entries: E[],
   collapseToolCalls = true,
   maxNames = 3,
+  sameGroup?: (first: E, next: E) => boolean,
 ): ToolRunGroup<E>[] {
   if (!collapseToolCalls) {
     return entries.map((entry, index) => ({ kind: "entry", entry, index }));
@@ -124,7 +125,8 @@ export function groupToolRuns<E extends ToolEntry>(
     }
     const startIndex = i;
     const run: E[] = [];
-    while (i < entries.length && isFoldableToolEntry(entries[i])) {
+    while (i < entries.length && isFoldableToolEntry(entries[i]) &&
+      (i === startIndex || !sameGroup || sameGroup(entries[startIndex], entries[i]))) {
       run.push(entries[i]);
       i++;
     }
