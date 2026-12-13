@@ -4,12 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
-import { AGY_CLAUDE_FAMILY, ROUTE_POOLS } from "./provider-registry.mjs";
+import { PROVIDERS } from "./provider-registry.mjs";
 import { QUOTA_WINDOW_MS } from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
-export const QUOTA_ALERT_WINDOWS = { [ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct]: ["*"] };
+export const QUOTA_ALERT_WINDOWS = Object.fromEntries(
+  Object.values(PROVIDERS).filter(p => p.quotaAlertWindows).map(p => [p.id, p.quotaAlertWindows]),
+);
 const STATE_FILE = "quota-alerts.json";
 const STATE_KEEP_MS = 14 * 86400_000;
 

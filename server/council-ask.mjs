@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { oneShotReviewRun } from "./providers-catalog.mjs";
-import { AGY_CLAUDE_FAMILY, PROVIDERS, PROVIDER_IDS, ROUTE_POOLS, familyLabel } from "./provider-registry.mjs";
+import { PROVIDERS, PROVIDER_IDS, familyLabel } from "./provider-registry.mjs";
 import { isProfileDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
@@ -32,7 +32,9 @@ export const COUNCIL_ASKS_KEEP = 200;
 export const GUEST_PREAMBLE = "You are a guest reviewer. Answer the question. No actions.";
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
 /** Providers whose B0 probe proved a tools-off run. Everything else is refused (Gemini/Codex/OpenCode failed B0, 12-13). */
-export const B0_PASSED_PROVIDERS = Object.freeze([ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct]);
+export const B0_PASSED_PROVIDERS = Object.freeze(
+  Object.values(PROVIDERS).filter(p => p.oneShotToolsOff).map(p => p.id),
+);
 /** Fixed argv of a guest run (the model is appended from the registry row, never from the request). */
 export const guestArgs = (model) => ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"];
 

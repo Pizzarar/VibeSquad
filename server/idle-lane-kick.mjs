@@ -11,7 +11,7 @@ import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
-import { modelRowByKey } from "./provider-registry.mjs";
+import { modelRows } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { getInboxPath } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
@@ -189,7 +189,7 @@ export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = 
   let logP;
   const logText = () => (logP ??= tailText(join(homeOf(baseHome), "logs", `${seg(teamId)}--${seg(laneId)}.jsonl`)));
   let held = null;
-  let caps = null;
+  let spotCheckCapped;
   const sameId = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
   for (const c of cards) {
     // idea-481: an explicitly parked card (triage --park stamps parkedAt) waits for triage; and any non-parked
@@ -200,8 +200,11 @@ export async function laneOpenWork({ teamId, laneId, rootDir, baseHome, nowMs = 
     if (!sameId(c.laneId, laneId) || !sameId(c.teamId, teamId)) continue;
     // idea-2236: an auto-filed Gemini spot-check (source claude-cross) is not work while the gemini family is capped
     if (c.source === "claude-cross") {
-      caps ??= cappedFamilies();
-      if (caps.includes(modelRowByKey("GEMINI_TOP_MODEL").pool)) continue;
+      if (spotCheckCapped === undefined) {
+        const pool = modelRows().find(row => row.key === "GEMINI_TOP_MODEL")?.pool;
+        spotCheckCapped = Boolean(pool && cappedFamilies().includes(pool));
+      }
+      if (spotCheckCapped) continue;
     }
     // held: an unanswered needs-you in the lane log names this card, unless the card was accepted or updated after it
     held ??= await needsYouCardIds({ nowMs, text: await logText() });

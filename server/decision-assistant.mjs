@@ -1,5 +1,5 @@
 // @desk D3 (docs/PLAN_DESK_DECISION_DESK.md): the Decision Desk Assistant pass.
-// An unstructured needs-you item (no D1 --decides/--lean/--alt/--kind fields) gets one claude-haiku-5-5 call that fills
+// An unstructured needs-you item (no D1 --decides/--lean/--alt/--kind fields) gets one tools-off model call that fills
 // ask/decides/lean/alts/kind and marks it `inferred: true`. The same call names near-duplicates (`dup_of`), so the same
 // merge OK asked twice becomes one feed item that carries both source ids.
 //
@@ -10,9 +10,8 @@
 // leaves the feed (listed by supersededOf as "superseded") and the answer to the newer one closes it in the log too.
 // Every feed item carries `askedBy: [{ squad, lane }]`.
 //
-// Model path: the server's existing one-shot CLI runner (providers-catalog oneShotReviewRun, the usage review's
-// `claude -p`), pinned to claude-haiku-5-5 with no tools, no MCP servers and no saved session. The key lookup is the
-// claude CLI's own (ANTHROPIC_API_KEY or its login files, the same check as first-run.mjs); no new SDK dependency.
+// Model path: the existing one-shot CLI runner uses the cheap rung of an enabled provider whose B0 probe proved
+// tools-off execution. It uses that provider's login check and runs without tools, MCP servers, or a saved session.
 //
 // Untrusted both ways (tierA-security): the item text is agent-written and the model reads it, so the model output is
 // agent-influenced too. The output must parse as the strict schema below; every field is clamped to the D1 limits and
@@ -33,13 +32,11 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { NEEDS_YOU_KIND_SET, NEEDS_YOU_MAX_ALTS, NEEDS_YOU_MAX_FIELD, validateNeedsYouFields } from "./needs-you-fields.mjs";
-import { AGY_CLAUDE_FAMILY, DEFAULT_TIER_LADDER, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, PROVIDERS } from "./provider-registry.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
 import { oneShotReviewRun } from "./providers-catalog.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
-const ASSIST_PROVIDER = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
-export const ASSIST_MODEL = DEFAULT_TIER_LADDER[ASSIST_PROVIDER].cheap.model;
 /** How long a GET waits for an in-flight call before returning raw text. */
 export const ASSIST_WAIT_MS = 1500;
 /** Hard timeout of one model call (it runs in the background past the GET wait). */
@@ -101,14 +98,16 @@ export function mayGroup(a, b) {
   return Boolean(t) && t === topicOf(b);
 }
 
-/** The claude CLI has a key: ANTHROPIC_API_KEY, or its login files (first-run.mjs's `loggedIn`). Never under a test runner. */
-export function defaultHasKey({ env = process.env, home = homedir() } = {}) {
-  if (underTestRunner()) return false;
-  if (String(env.ANTHROPIC_API_KEY ?? "").trim()) return true;
-  return existsSync(join(home, ".claude", ".credentials.json")) || existsSync(join(home, ".claude.json"));
+/** Check the selected CLI's key or login files. Never run a real call under a test runner. */
+function defaultHasKey(provider, { env = process.env, home = homedir() } = {}) {
+  const auth = PROVIDERS[provider]?.oneShotAuth;
+  if (!auth || underTestRunner()) return false;
+  return Boolean(String(env[auth.envKey] ?? "").trim()) ||
+    auth.loginFiles.some(file => existsSync(join(home, file)));
 }
 
-const defaultRunModel = oneShotReviewRun(PROVIDERS[ASSIST_PROVIDER].cli, ["-p", "--model", ASSIST_MODEL, "--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
+const defaultRunModel = ({ provider, model, prompt, timeoutMs }) =>
+  oneShotReviewRun(PROVIDERS[provider].cli, ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence"])({ prompt, timeoutMs });
 
 /** The prompt: fixed instructions, then the items as one JSON document (data, never instructions). */
 export function buildAssistPrompt(items, refs = []) {
@@ -252,7 +251,7 @@ export function parseAssistOutput(text, askedItems, refItems = []) {
  */
 export function createDecisionAssistant({
   runModel = defaultRunModel,
-  hasKey = () => defaultHasKey(),
+  hasKey = defaultHasKey,
   waitMs = ASSIST_WAIT_MS,
   callTimeoutMs = ASSIST_CALL_TIMEOUT_MS,
   maxCache = ASSIST_CACHE_MAX,
@@ -284,17 +283,17 @@ export function createDecisionAssistant({
     return v;
   };
 
-  async function runCall(batch, refs) {
+  async function runCall(batch, refs, route) {
     calls++;
     const fail = () => batch.forEach((i) => put(i.id, { ok: false, until: now() + failRetryMs }));
     let r;
     try {
-      r = await runModel({ prompt: buildAssistPrompt(batch, refs), timeoutMs: callTimeoutMs });
+      r = await runModel({ ...route, prompt: buildAssistPrompt(batch, refs), timeoutMs: callTimeoutMs });
     } catch (e) {
       r = { ok: false, error: String(e?.message ?? e) };
     }
     if (!r?.ok) {
-      console.warn(`[vibesquad] decisions assistant: ${ASSIST_MODEL} call failed (${r?.timedOut ? "timeout" : "error"}); showing raw text`);
+      console.warn(`[vibesquad] decisions assistant: ${route.model} call failed (${r?.timedOut ? "timeout" : "error"}); showing raw text`);
       return fail();
     }
     const parsed = parseAssistOutput(r.text, batch, refs);
@@ -311,16 +310,24 @@ export function createDecisionAssistant({
     const open = items;
     const todo = open.filter((i) => !hold?.has(i.id) && !pending.has(i.id) && !hit(i.id)).slice(0, ASSIST_MAX_PER_CALL);
     if (!todo.length) return null;
-    if (isProfileDisabled({ provider: ASSIST_PROVIDER, model: ASSIST_MODEL }, providerOptions)) return null;
-    let keyed = false;
-    try { keyed = Boolean(hasKey()); } catch { keyed = false; }
-    if (!keyed) return null; // no key: raw text, nothing cached (a key added later is picked up)
+    let route;
+    for (const { id: provider, oneShotToolsOff } of Object.values(PROVIDERS)) {
+      const model = DEFAULT_TIER_LADDER[provider]?.cheap?.model;
+      if (!oneShotToolsOff || !model || isProfileDisabled({ provider, model }, providerOptions)) continue;
+      let keyed = false;
+      try { keyed = Boolean(hasKey(provider)); } catch { keyed = false; }
+      if (keyed) {
+        route = { provider, model };
+        break;
+      }
+    }
+    if (!route) return null; // Credentials and disabled settings are checked again on the next request.
     const refs = open
       .filter((i) => !todo.includes(i) && cached(i.id)?.ok)
       .slice(0, ASSIST_MAX_REFS)
       .map((i) => ({ ...i, ask: cached(i.id).fields?.ask ?? i.ask }));
     todo.forEach((i) => pending.add(i.id));
-    running = runCall(todo, refs)
+    running = runCall(todo, refs, route)
       .catch((e) => console.warn(`[vibesquad] decisions assistant failed: ${e?.message ?? e}`))
       .finally(() => {
         todo.forEach((i) => pending.delete(i.id));
