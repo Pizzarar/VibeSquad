@@ -17,10 +17,10 @@ export class VsFilesError extends Error {
   }
 }
 
-async function call(kind: "list" | "read", cwd: string, path: string, extra = ""): Promise<Response> {
+async function call(kind: "list" | "read", cwd: string, path: string, extra = "", signal?: AbortSignal): Promise<Response> {
   let r: Response;
   try {
-    r = await fetch(`/__vibesquad/fs/${kind}?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}${extra}`);
+    r = await fetch(`/__vibesquad/fs/${kind}?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}${extra}`, { signal });
   } catch (e) {
     throw new VsFilesError(`Can't read files: ${e instanceof Error ? e.message : String(e)} (is the VibeSquad server running?)`);
   }
@@ -111,4 +111,17 @@ export function vsWatchFile(cwd: string, path: string, onChange: () => void): ()
     }
   })();
   return () => ac.abort();
+}
+
+export async function vsListProjectMedia(project: string, signal: AbortSignal): Promise<{ cwd: string; files: string[]; truncated: boolean }> {
+  const query = new URLSearchParams({ project, media: "1" });
+  const response = await fetch(`/__vibesquad/files?${query}`, { signal });
+  const result = await response.json();
+  if (!response.ok) throw new VsFilesError(result.error || `HTTP ${response.status}`);
+  return result;
+}
+
+export async function vsReadMedia(cwd: string, path: string, signal: AbortSignal): Promise<Blob> {
+  const response = await call("read", cwd, path, "", signal);
+  return response.blob();
 }

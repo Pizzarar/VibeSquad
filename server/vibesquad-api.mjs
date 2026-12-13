@@ -2959,7 +2959,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/workspace-package-scripts":
         return handleWorkspacePackageScripts(req, res, rootDir, opts);
       case "/__vibesquad/files":
-        return handleFileList(req, res, navRoots(rootDir, opts), sendJson);
+        return handleFileList(req, res, navRoots(rootDir, opts), sendJson, (id) => {
+          const project = readTeamsConfig(rootDir).teams.find((team) => team.id === id);
+          return project?.paths?.map((path) => resolveProjectPath(path, rootDir)).find(Boolean);
+        });
       case "/__vibesquad/fs/list":
         return handleFsList(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/resolve":
