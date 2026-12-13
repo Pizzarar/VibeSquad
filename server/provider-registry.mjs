@@ -440,7 +440,7 @@ function customLaunchOf(raw) {
   return { command, args: Array.isArray(raw.args) ? [...raw.args] : [] };
 }
 
-function normalizeCustomEntry(raw) {
+export function normalizeCustomEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const id = String(raw.id ?? "").trim().toLowerCase();
   if (!SLUG_RE.test(id) || builtinNameUse(id)) return null;

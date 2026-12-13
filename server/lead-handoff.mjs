@@ -1,4 +1,4 @@
-import { defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
+import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -34,9 +34,8 @@ import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createC
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
-import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { FAILOVER_FROM_LABEL, isProviderDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
@@ -541,7 +540,8 @@ export function validateLeadProfile(requested, profilesPath) {
   const name = String(requested ?? "").trim().slice(0, 120);
   const bad = (why) => Object.assign(new Error(`lead-handoff: ${why}`), { status: 400 });
   if (!name) throw bad("profile is empty");
-  const { profiles } = loadProfiles(profilesPath, { autoSeed: false });
+  const { profiles: storedProfiles } = loadProfiles(profilesPath, { autoSeed: false });
+  const profiles = [...storedProfiles, ...customCoordinatorProfiles("lead", { profilesPath })];
   const leadNames = () => {
     // findProfile also resolves shipped built-ins missing from an older profiles.json, so list those too.
     const names = new Set([...profiles, ...DEFAULT_PACK_PROFILES].filter((p) => p?.role === "lead").map((p) => p.name));
@@ -566,17 +566,16 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const requested = String(requestedProfile ?? "").trim();
   if (requested) validateLeadProfile(requested, profilesPath);
   const oldLabels = oldLead?.labels ?? {};
-  const rawProvider = String(oldLead?.provider || "claude");
-  const isAgy = rawProvider.startsWith("antigravity");
-  // B2: the literal default is only used while its provider is enabled; otherwise the bare role takes the role chain.
-  const literalFallback = isAgy ? "Lead - Gemini" : defaultClaudeCoordinatorProfile("lead", lane);
-  const fallbackProfileName = isProviderDisabled(isAgy ? "antigravity-cli" : "claude", { profilesPath }) ? "lead" : literalFallback;
+  const profileOpts = { profilesPath, lane };
+  const fallback = defaultCoordinatorProfile("lead", oldLead?.provider, profileOpts);
+  const fallbackProfileName = (fallback?.custom ? fallback.id : fallback?.name) ?? "lead";
   // G2 r1 (L2): a failed-over lead carries the profile it was meant to run (FAILOVER_FROM_LABEL); the next handoff asks
   // for that one again, so the lane returns to it once its quota is back instead of staying on the counterpart.
   const inherited = String(oldLabels[FAILOVER_FROM_LABEL] || oldLabels.profile || fallbackProfileName).trim();
   const desiredKey = requested || inheritedCoordinatorProfile("lead", lane, inherited);
 
-  const { profiles } = loadProfiles(profilesPath, { autoSeed: false });
+  const { profiles: storedProfiles } = loadProfiles(profilesPath, { autoSeed: false });
+  const profiles = [...storedProfiles, ...customCoordinatorProfiles("lead", profileOpts)];
   // P5c (idea-77): a role-name label ("lead", from a role-name spawn) with no stored profile of that name respawns from
   // the role route (provider list skipping capped providers, tier rung model + effort), as the spawn hook routes it.
   // Checked before findProfile: its alias lookup could pick a stored profile. No stakes: the role's default tier.
@@ -622,33 +621,18 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   // usageList already holds the caps (in-memory + disk) ahead of quota rows, so disk is not re-read here.
   let failover = null;
   const leadCheck = profile ? isProviderOverQuota(profile.provider, usageList, undefined, { ignoreDiskCaps: true, role: "lead", profilesPath }) : null;
-  if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota)) {
+  if (profile && (leadCheck?.overQuota || leadCheck?.softOverQuota || isProfileDisabled(profile, profileOpts))) {
     const fo = resolveProfileWithFailover(profile, profiles, usageList, { ignoreDiskCaps: true, role: "lead", profilesPath, lane });
     if (fo.failedOver && fo.profile) {
       failover = { from: profile.name, to: fo.profile.name, reason: fo.reason };
       profile = fo.profile;
     }
   }
-  const spawnCfg = profile
-    ? toPaseoSpawnConfig(profile)
-    : {
-        provider: rawProvider.includes("/") ? rawProvider.split("/")[0] : rawProvider,
-        model:
-          migrateModelId(oldLead?.model) ||
-          (rawProvider.includes("/")
-            ? rawProvider.split("/").slice(1).join("/")
-            : isAgy
-              ? GEMINI_TOP_MODEL
-              : "claude-opus-5-5"),
-        modeId: oldLead?.modeId || (isAgy ? "accept-edits" : "auto"),
-        thinkingOptionId: oldLead?.thinkingOptionId || "medium",
-        ...(oldLead?.featureValues ? { featureValues: { ...oldLead.featureValues } } : {}),
-        notes: "",
-        systemPrompt: "",
-      };
+  if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Lead provider is available");
+  const spawnCfg = toPaseoSpawnConfig(profile);
 
   return {
-    profileName: profile?.name || desiredKey || fallbackProfileName,
+    profileName: profile.name,
     profile,
     spawnCfg,
     failover,

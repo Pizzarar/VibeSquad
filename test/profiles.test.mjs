@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -179,7 +179,13 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
       assert.equal(vsSpawn.modeId, paseoProf.modeId);
       assert.equal(vsSpawn.thinkingOptionId, paseoProf.thinkingOptionId);
       assert.deepEqual(vsSpawn.featureValues ?? undefined, paseoProf.featureValues ?? undefined);
-      assert.equal(stripRuleLines(vsSpawn.notes), stripRuleLines(paseoProf.notes));
+      const generatedBrief = {
+        "Mechanical - DSF": MECHANICAL_MODEL_ORDER,
+        "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
+        "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
+      }[paseoProf.name];
+      if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
+      else assert.equal(stripRuleLines(vsSpawn.notes), stripRuleLines(paseoProf.notes));
     }
 
     // Also verify brainstorm restart and inbox topic brainstorm spawn payloads against Brainstorm - Gemini
@@ -544,7 +550,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     .replace(/^export\s+/gm, "");
   // src/profiles.ts imports GEMINI_TOP_MODEL / GEMINI_CHEAP_MODEL from server/model-ids.mjs: pass the same value into the evaluated slice.
   // U4: it also imports the Review rule renderers from server/review-rule.mjs.
-  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "coordinatorProfileAlias", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", "renderReviewRule", "reviewLineFor", "reviewerDutyText", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, renderReviewRule, reviewLineFor, reviewerDutyText);
+  const evaluated = new Function("COORDINATOR_PROFILES", "coordinatorBody", "coordinatorProfileAlias", "GEMINI_TOP_MODEL", "GEMINI_CHEAP_MODEL", "renderReviewRule", "reviewLineFor", "reviewerDutyText", "CHEAP_REASONING_TEXT", "MECHANICAL_MODEL_ORDER", "PRE_CHECK_ROUTING_TEXT", `${jsSlice}\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };`)(COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL, renderReviewRule, reviewLineFor, reviewerDutyText, CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT);
 
   assert.equal(evaluated.DEFAULT_PROFILES.length, DEFAULT_PACK_PROFILES.length);
   assert.equal(DEFAULT_PACK_PROFILES.length, 16 + COORDINATOR_PROFILES.length);

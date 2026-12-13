@@ -1,4 +1,4 @@
-import { defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
+import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -9,10 +9,9 @@ import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
-import { FAILOVER_FROM_LABEL, isProviderDisabled } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, isProfileDisabled, defaultCoordinatorProfile, customCoordinatorProfiles } from "./provider-failover.mjs";
 import { liveRoles, roleNameHit, roleSpawnConfig } from "./spawn-route.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
-import { GEMINI_TOP_MODEL, migrateModelId } from "./model-ids.mjs";
 import { briefRootFor, laneWorkingDir } from "./brief-path.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { detachLiveChildrenViaClient, listDaemonAgents } from "./detach-children.mjs";
@@ -883,23 +882,23 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
 
     const newTitle = buddyTitle(laneId, resolved.laneName, topic, rootDir);
 
-    const rawOldProvider = String(body.provider || oldAgent?.provider || "claude");
-    const literalFallback = rawOldProvider.startsWith("antigravity") ? "Brainstorm - Gemini" : defaultClaudeCoordinatorProfile("brainstorm", laneId);
-    // B2: the literal default is only used while its provider is enabled; otherwise the bare role takes the role chain.
-    const fallbackProfileName = isProviderDisabled(rawOldProvider.startsWith("antigravity") ? "antigravity-cli" : "claude", { profilesPath: body.profilesPath }) ? "brainstorm" : literalFallback;
+    const profileOpts = { profilesPath: body.profilesPath, lane: laneId };
+    const fallback = defaultCoordinatorProfile("brainstorm", body.provider || oldAgent?.provider, profileOpts);
+    const fallbackProfileName = (fallback?.custom ? fallback.id : fallback?.name) ?? "brainstorm";
     // Remote callers can't send `profile` (REMOTE_FORBIDDEN_BODY_KEYS): the lane's lastProfile in teams.json decides.
     const bootTeams = loadTeamsConfig(rootDir).teams ?? [];
     const sameId = (x, y) => String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
     const bootTeam = bootTeams.find((t) => sameId(t.id, teamId));
     const bootLane = bootTeam?.lanes?.find((l) => sameId(l.id, laneId));
     const laneLastProfile = typeof bootLane?.lastProfile === "string" ? bootLane.lastProfile.trim() : "";
-    const { profiles } = loadProfiles(body.profilesPath, { autoSeed: false });
+    const { profiles: storedProfiles } = loadProfiles(body.profilesPath, { autoSeed: false });
+    const profiles = [...storedProfiles, ...customCoordinatorProfiles("brainstorm", profileOpts)];
     const rawProfileName = typeof body.profileName === "string" ? body.profileName.trim() : "";
-    const validProfileName = rawProfileName
-      ? [...profiles, ...DEFAULT_PACK_PROFILES].find(
-          (p) => p?.role === "brainstorm" && String(p.name).toLowerCase() === rawProfileName.toLowerCase(),
-        )?.name || (roleNameHit(rawProfileName, liveRoles(profiles, body.profilesPath))?.key === "brainstorm" ? "brainstorm" : undefined)
-      : undefined;
+    const namedProfile = [...profiles, ...DEFAULT_PACK_PROFILES].find(p =>
+      p?.role === "brainstorm" && (p.id === rawProfileName || String(p.name).toLowerCase() === rawProfileName.toLowerCase()),
+    );
+    const validProfileName = namedProfile ? rawProfileName
+      : roleNameHit(rawProfileName, liveRoles(profiles, body.profilesPath))?.key === "brainstorm" ? "brainstorm" : undefined;
     const requestedProfile =
       typeof body.profile === "string" && body.profile.trim()
         ? body.profile.trim()
@@ -941,7 +940,7 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
         ...(Array.isArray(body.usageProviders) ? body.usageProviders : []),
         ...Object.keys(cappedMap).map((id) => ({ id, status: "exhausted", usedPct: 100 })),
       ];
-      if (usageList.length > 0 || isProviderDisabled(profile.provider, { profilesPath: body.profilesPath })) {
+      if (usageList.length > 0 || isProfileDisabled(profile, profileOpts)) {
         const fo = resolveProfileWithFailover(profile, profiles, usageList, {
           useDiskCaps: true,
           profilesPath: body.profilesPath,
@@ -955,25 +954,8 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       }
     }
 
-    const spawnCfg = roleCfg
-      ? roleCfg.spawnCfg
-      : profile
-      ? toPaseoSpawnConfig(profile)
-      : {
-          provider: rawOldProvider.includes("/") ? rawOldProvider.split("/")[0] : rawOldProvider,
-          model:
-            migrateModelId(oldAgent?.model) ||
-            (rawOldProvider.includes("/")
-              ? rawOldProvider.split("/").slice(1).join("/")
-              : rawOldProvider.startsWith("antigravity")
-                ? GEMINI_TOP_MODEL
-                : "claude-opus-5-5"),
-          modeId: oldAgent?.modeId || (rawOldProvider.startsWith("antigravity-cli") ? "accept-edits" : "auto"),
-          thinkingOptionId: oldAgent?.thinkingOptionId || "medium",
-          ...(oldAgent?.featureValues ? { featureValues: { ...oldAgent.featureValues } } : {}),
-          notes: "",
-          systemPrompt: "",
-        };
+    if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Brainstorm provider is available");
+    const spawnCfg = roleCfg?.spawnCfg ?? toPaseoSpawnConfig(profile);
 
     const provider = spawnCfg.provider;
     // A staged provider switch can override the profile's default model / mode / thinking with the values the

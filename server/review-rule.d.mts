@@ -20,3 +20,6 @@ export function renderReviewRule(): string;
 export function reviewLineFor(family: string): string;
 export function reviewerDutyText(family: string): string;
 export function planningDocsReviewText(family: string): string;
+export const MECHANICAL_MODEL_ORDER: string;
+export const PRE_CHECK_ROUTING_TEXT: string;
+export const CHEAP_REASONING_TEXT: string;
