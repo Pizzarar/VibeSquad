@@ -1,6 +1,6 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, COORDINATOR_PROVIDERS, type CoordinatorProvider } from "../server/coordinator-profiles.mjs";
 import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { setProviderOverrides } from "./pixel";
@@ -328,7 +328,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "default",
     featureValues: { auto_accept: true },
     notes: note(
-      "Low-judgment DeepSeek worker, only when DeepSeek is asked for by name (mechanical work goes to Implement at stakes=mechanical: Gemini Flash, then Claude Haiku): renames, tests against an existing spec, data or config edits, behavior-neutral refactors, follow-up cleanups, one-file blocks, and scripted measurement runs under a read-only brief. Never touch Tier A areas; stop and report on any design decision.\nReview: same as a work order. If the result is procedurally fine but the reasoning is thin, the lead respawns it as Implement at normal stakes or higher.",
+      `Low-judgment DeepSeek worker, only when DeepSeek is asked for by name (mechanical work goes to Implement at stakes=mechanical: ${MECHANICAL_MODEL_ORDER}): renames, tests against an existing spec, data or config edits, behavior-neutral refactors, follow-up cleanups, one-file blocks, and scripted measurement runs under a read-only brief. Never touch Tier A areas; stop and report on any design decision.\nReview: same as a work order. If the result is procedurally fine but the reasoning is thin, the lead respawns it as Implement at normal stakes or higher.`,
     ),
     brief: defaultBriefFor("Mechanical - DSF", "worker"),
   },
@@ -388,7 +388,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "low",
     notes: note(
-      "Cheap cross-family checker, used only when Gemini is capped or down:\n1. First-pass review of DeepSeek work.\n2. The claude hop of Pre-check on DeepSeek-written reports.\n\nRead-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review with provider=claude. Never a Tier A gate. Never checks Claude-written work.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.",
+      `${PRE_CHECK_ROUTING_TEXT}\n\nRead-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review. Never a Tier A gate.\nContext budget: read only the diff + touched functions (grep, then offset reads); never open whole large files (runner.mjs, test loops). Never end a turn without a PASS/FAIL verdict: run commands in the foreground (no background shells) and finish the verdict in the same turn.\nCause-vs-symptom gate: your verdict must answer \"Does this fix the cause or hide the symptom?\" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.`,
     ),
     brief: REVIEW_BRIEF,
   },
@@ -460,7 +460,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "build",
     thinkingOptionId: "high",
     notes: note(
-      'Escalation only. Use when cheap-tier (Gemini Flash / Claude Haiku) output passes procedural checks but fails on reasoning, trade-off judgment or long-horizon synthesis. Also for architectural "which variant ships and why" calls, genuine plan → act → verify loops, and second opinions on an audit the lead doubts. Not for routine inventory or summaries, anything Flash hasn\'t tried first, or high-frequency steps. Never a merge gate.',
+      CHEAP_REASONING_TEXT,
     ),
     brief: defaultBriefFor("Senior Reasoning - DSP", "worker"),
   },

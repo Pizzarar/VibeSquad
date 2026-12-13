@@ -1,6 +1,6 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
-import { renderReviewRule, reviewLineFor, reviewerDutyText } from "./review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "./review-rule.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -153,7 +153,7 @@ const NOTE_BODIES = {
     reviewLineFor("deepseek"),
   ].join("\n"),
   "Mechanical - DSF": [
-    "Low-judgment DeepSeek worker, only when DeepSeek is asked for by name (mechanical work goes to Implement at stakes=mechanical: Gemini Flash, then Claude Haiku): renames, tests against an existing spec, data or config edits, behavior-neutral refactors, follow-up cleanups, one-file blocks, and scripted measurement runs under a read-only brief. Never touch Tier A areas; stop and report on any design decision.",
+    `Low-judgment DeepSeek worker, only when DeepSeek is asked for by name (mechanical work goes to Implement at stakes=mechanical: ${MECHANICAL_MODEL_ORDER}): renames, tests against an existing spec, data or config edits, behavior-neutral refactors, follow-up cleanups, one-file blocks, and scripted measurement runs under a read-only brief. Never touch Tier A areas; stop and report on any design decision.`,
     "Review: same as a work order. If the result is procedurally fine but the reasoning is thin, the lead respawns it as Implement at normal stakes or higher.",
   ].join("\n"),
   "Audit - DSF":
@@ -168,11 +168,9 @@ const NOTE_BODIES = {
   "Review - Gemini":
     reviewerDutyText("gemini") + " When quota is short, Tier A goes first. Gemini drops long sessions: run commands in the foreground with timeouts, keep a progress log and keep briefs narrow. Check your numbers against your own logs and your quotes against `git show`. " + REVIEW_CONTEXT_BUDGET_NOTE + " " + VERDICT_LINE_NOTE + " " + CAUSE_GATE_NOTE,
   "Check - Haiku": [
-    "Cheap cross-family checker, used only when Gemini is capped or down:",
-    "1. First-pass review of DeepSeek work.",
-    "2. The claude hop of Pre-check on DeepSeek-written reports.",
+    PRE_CHECK_ROUTING_TEXT,
     "",
-    "Read-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review with provider=claude. Never a Tier A gate. Never checks Claude-written work.",
+    "Read-only. Output PASS or FAIL with file:line evidence. On FAIL or doubt, the lead escalates to Review. Never a Tier A gate.",
     REVIEW_CONTEXT_BUDGET_NOTE,
     CAUSE_GATE_NOTE,
   ].join("\n"),
@@ -193,7 +191,7 @@ const NOTE_BODIES = {
   "Art Painter - Opus": ART_PAINTER_NOTE_BODY,
   "UX Reviewer - Opus": UX_REVIEWER_NOTE_BODY,
   "Senior Reasoning - DSP":
-    'Escalation only. Use when cheap-tier (Gemini Flash / Claude Haiku) output passes procedural checks but fails on reasoning, trade-off judgment or long-horizon synthesis. Also for architectural "which variant ships and why" calls, genuine plan → act → verify loops, and second opinions on an audit the lead doubts. Not for routine inventory or summaries, anything Flash hasn\'t tried first, or high-frequency steps. Never a merge gate.',
+    CHEAP_REASONING_TEXT,
 };
 
 export function buildDefaultPackNotesMap() {
