@@ -914,3 +914,12 @@ test("Art Painter profile note bounds batch size (2-3 sprites) and gallery PNG c
   assert.ok(painter, "Art Painter - Opus profile missing");
   assert.ok(painter.notes.includes(ART_PAINTER_NOTE_BODY), "Art Painter - Opus note missing ART_PAINTER_NOTE_BODY");
 });
+
+test("src/profiles.ts ART_PAINTER_NOTE_BODY matches server/profiles.mjs ART_PAINTER_NOTE_BODY", async () => {
+  const { ART_PAINTER_NOTE_BODY } = await import("../server/profiles.mjs");
+  const tsSource = readFileSync(resolve(import.meta.dirname, "..", "src", "profiles.ts"), "utf8");
+  const match = tsSource.match(/const ART_PAINTER_NOTE_BODY\s*=\s*(\[[\s\S]*?\])\.join\("\\n"\);/);
+  assert.ok(match, "Could not find ART_PAINTER_NOTE_BODY in src/profiles.ts");
+  const tsLines = new Function(`return ${match[1]};`)();
+  assert.equal(tsLines.join("\n"), ART_PAINTER_NOTE_BODY);
+});
