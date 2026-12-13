@@ -105,7 +105,8 @@ export function priceFor(model, atMs = Date.now()) {
   // B6: before the provider prefix is stripped (normalizeModelId), so "ollama/qwen3-coder:30b" is local, not "qwen3-coder".
   if (localRouteOf(model)) return { ...LOCAL_PRICE };
   const full = String(model ?? "").toLowerCase();
-  if (full.includes("/") && Object.hasOwn(MODEL_PRICES, full)) return pickTier(MODEL_PRICES[full], atMs);
+  // An explicit suffixed row wins before effort normalization falls back to the base model.
+  if (Object.hasOwn(MODEL_PRICES, full)) return pickTier(MODEL_PRICES[full], atMs);
   const id = normalizeModelId(model);
   if (!id) return null;
   const key = Object.keys(MODEL_PRICES).filter((k) => id === k || id.startsWith(`${k}-`) || id.startsWith(`${k}.`)).sort((a, b) => b.length - a.length)[0];

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CODEX_LISTED_FALLBACK, codexListedModels, parseCodexModelsCache } from '../server/codex-models.mjs';
 import { buildCatalog } from '../server/providers-catalog.mjs';
-import { estimateCostUsd, normalizeModelId, priceFor } from '../runner/adapters/pricing.mjs';
+import { estimateCostUsd, MODEL_PRICES, normalizeModelId, priceFor } from '../runner/adapters/pricing.mjs';
 
 const CACHE = JSON.stringify({ models: [
   { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list' },
@@ -82,6 +82,29 @@ test('pricing: sourced rows use list prices and unknown GPT-6 models stay unpric
   assert.deepEqual([priceFor('claude-fable-5-2').input, priceFor('claude-fable-5-2').output], [8, 40]);
   assert.equal(priceFor('gpt-6-sol'), null);
   assert.equal(priceFor('gpt-5.4').input, 1.25);
+});
+
+test('pricing resolves dash effort variants and keeps unknown models unpriced', () => {
+  for (const [id, base] of [
+    ['gpt-6.2-sol-medium', 'gpt-6.2-sol'],
+    ['gemini-4-neon-high', 'gemini-4-neon'],
+    ['gpt-6.3-astra-high', 'gpt-6.3-astra'],
+  ]) {
+    assert.deepEqual(priceFor(id), priceFor(base), id);
+  }
+  assert.equal(priceFor('unknown-model-high'), null);
+});
+
+test('pricing prefers an exact effort-suffixed row over the base model row', () => {
+  MODEL_PRICES['test-effort-model'] = { input: 1, output: 2, cachedRead: 0.1 };
+  MODEL_PRICES['test-effort-model-medium'] = { input: 3, output: 4, cachedRead: 0.3 };
+  try {
+    assert.deepEqual(priceFor('test-effort-model-medium'), { input: 3, output: 4, cachedRead: 0.3 });
+    assert.deepEqual(priceFor('test-effort-model-high'), { input: 1, output: 2, cachedRead: 0.1 });
+  } finally {
+    delete MODEL_PRICES['test-effort-model'];
+    delete MODEL_PRICES['test-effort-model-medium'];
+  }
 });
 
 test('pricing resolves Codex effort variants and keeps unknown models unpriced', () => {
