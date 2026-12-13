@@ -482,13 +482,38 @@ export function classifyItem(item, set, ctx) {
     : (ctx.restarts ?? []).filter(({ name, rec }) =>
         ref ? name === ref || name === `restart-${ref}.json` || name.includes(ref) : !rec.dryRun && timeOf(rec.finishedAt ?? rec.startedAt) >= created,
       );
-  const last = cands.at(-1)?.rec;
+  const boundReq = bound ? (ctx.restartRequests ?? []).find((r) => r?.id === bound) : null;
+  const lastCand = cands.at(-1);
+  const last = lastCand?.rec;
   if (last) {
     const stale = notUpdatedFor(last, ctx.restartRequests);
+    // H1c: the restart request that owns this record (restart-request.mjs records it as result.file, or it is firing and
+    // this record is the one its matcher takes). No-ref items only: a ref names its record and reads it as recorded.
+    const owner = ref ? null : recordOwner(lastCand, ctx.restartRequests);
+    // H1 L2: after the bound request aborted, a later record is a replacement restart: named by the request that owns it
+    // (if any) and never by the aborted one alone.
+    const replaced = boundReq?.state === "aborted" && owner?.id !== bound;
     // idea-2430: a bound item names its request and when the restart finished, so a ping delivered late (the owner was
     // busy) or from an older set can be told apart from the restart just requested.
     const fin = timeOf(last.finishedAt ?? last.startedAt);
-    const which = bound ? ` (${bound}${Number.isFinite(fin) ? `, finished ${iso(fin).slice(11, 19)}Z` : ""})` : "";
+    const tag = replaced ? `${owner ? `${owner.id}, ` : ""}after ${bound} aborted` : bound;
+    const which = bound ? ` (${tag}${Number.isFinite(fin) ? `, finished ${iso(fin).slice(11, 19)}Z` : ""})` : "";
+    if (last.ok === true && owner?.state === "firing") {
+      // H1c H1(b): an ok:true record is not a landed restart until its request checked the runtime build-stamp against the tip
+      // (restart-request.mjs marks it done, or aborts it on a mismatch, on its next tick). Wait for that verdict; a request
+      // loop that never confirms stalls on the usual clock.
+      const ps = since("verifying");
+      return t - ps > stallMs
+        ? { phase: "verifying", phaseSince: iso(ps), state: "stalled", reason: "unconfirmed", report: `restart finished; request ${owner.id} has not confirmed it (build-stamp check)${which}${stale}` }
+        : { phase: "verifying", phaseSince: iso(ps), state: "waiting" };
+    }
+    // H1 M1 / H1c M1: a record read through the request that owns it (the bound one or a replacement): restart-request.mjs
+    // aborts a request whose restart recorded ok:true when the runtime build-stamp is not the tip (result.ok false). That
+    // restart did not land the tip: never `restart ok`. The item stays open (stalled): a later restart still finishes it.
+    if (last.ok === true && owner?.state === "aborted") {
+      const why = typeof owner.abortReason === "string" && owner.abortReason ? `: ${oneLine(owner.abortReason).slice(0, 200)}` : "";
+      return { phase: "aborted", state: "stalled", reason: "request-aborted", report: `restart request ${owner.id} aborted${why}${which}${stale}` };
+    }
     if (last.ok === true) {
       const cut = Array.isArray(last.cutAgents) ? last.cutAgents.length : 0;
       const resumed = Array.isArray(last.resumedAgents) ? last.resumedAgents.length : 0;
@@ -499,7 +524,6 @@ export function classifyItem(item, set, ctx) {
   }
   // idea-2430: the bound request was aborted before it restarted anything: say so now instead of waiting out the stall
   // clock. The item stays open: a later restart (a new request, started after the bound one was requested) still finishes it.
-  const boundReq = bound ? (ctx.restartRequests ?? []).find((r) => r?.id === bound) : null;
   if (boundReq?.state === "aborted") {
     const why = typeof boundReq.abortReason === "string" && boundReq.abortReason ? `: ${oneLine(boundReq.abortReason).slice(0, 200)}` : "";
     return { phase: "aborted", state: "stalled", reason: "request-aborted", report: `restart request ${bound} aborted${why}` };
@@ -514,29 +538,61 @@ export function classifyItem(item, set, ctx) {
 /** Same slack restart-request.mjs uses to match a fired request's restart record (RESULT_SLACK_MS). */
 const REQUEST_RESULT_SLACK_MS = 60_000;
 
+/** Basename of the restart record a restart request recorded as its result (restart-request.mjs `req.result.file`), or "". */
+function resultFileOf(req) {
+  const file = req?.result?.file;
+  return typeof file === "string" && file ? path.basename(file) : "";
+}
+
+/**
+ * H1c: the restart request that owns restart record `cand` ({name, rec}): the one that recorded it as its result file, else
+ * a firing request (no result yet) whose matcher would take it: started no earlier than max(createdAt, firedAt - slack),
+ * the floor restart-request.mjs stepRequest uses. null for a restart no request fired (a direct `vs restart`).
+ */
+function recordOwner(cand, requests) {
+  if (!cand || !Array.isArray(requests)) return null;
+  const byFile = requests.find((r) => r && resultFileOf(r) === cand.name);
+  if (byFile) return byFile;
+  const started = timeOf(cand.rec?.startedAt);
+  if (!Number.isFinite(started)) return null;
+  return requests.find((r) => {
+    if (r?.state !== "firing" || resultFileOf(r)) return false;
+    const fired = timeOf(r.firedAt);
+    return Number.isFinite(fired) && started >= Math.max(timeOf(r.createdAt) || 0, fired - REQUEST_RESULT_SLACK_MS);
+  }) ?? null;
+}
+
 /**
  * idea-2430 / idea-2437: restart records that can finish a no-ref restart item bound at arm time to request `item.request`.
- * - The request is done and recorded its result file: exactly that record. Aborted after firing (deferred, failed,
- *   build-stamp mismatch): its record or any later restart, the latest wins (a good restart after the failed one ends the watch).
- * - The request fired: records started no earlier than its firedAt minus restart-request.mjs's slack. The arm-time floor
- *   does not apply: a restart that finished between arming and the server marking the request done is still ours.
- * - Not fired yet, or the request is gone from the file (history pruned, mid-write): records started after it was
- *   requested AND finished after the watch was armed (the old rule plus the request floor). A record of the previous
- *   request (started before this one was requested) never matches.
+ * restart-request.mjs never re-queues an aborted request (abort() is terminal, TERMINAL = done|aborted): a replacement
+ * restart comes from a new request or a direct `vs restart`.
+ * - The request is done and recorded its result file: exactly that record.
+ * - Aborted after firing with a result file (deferred, failed, build-stamp mismatch): its record or any later restart,
+ *   the latest wins. classifyItem reads a record through the request that owns it (recordOwner: this one or a
+ *   replacement): a failed record is restart-failed, an ok:true record of an aborted request (build-stamp mismatch, H1)
+ *   is request-aborted, an ok:true record of a still-firing request waits (verifying) for its build-stamp check (H1c),
+ *   never `restart ok` early. A stall stays open: a later good restart (the replacement) ends the watch.
+ * - The request fired, no result file yet: records started no earlier than its firedAt minus restart-request.mjs's slack,
+ *   and never before the request existed (H1 M2: a direct restart that started just before the request was created is
+ *   not its restart). The arm-time floor does not apply: a restart that finished between arming and the server marking
+ *   the request done is still ours.
+ * - Not fired yet (also aborted before firing), or the request is gone from the file (history pruned, mid-write): records
+ *   started after it was requested AND finished after the watch was armed (the old rule plus the request floor). A record
+ *   of the previous request (started before this one was requested) never matches.
  */
 function boundRestartCands(item, created, ctx) {
   const recs = (ctx.restarts ?? []).filter(({ rec }) => rec && !rec.dryRun);
   const req = (ctx.restartRequests ?? []).find((r) => r?.id === item.request) ?? null;
+  const reqAt = Math.max(timeOf(item.requestAt) || 0, timeOf(req?.createdAt) || 0);
   const fired = timeOf(req?.firedAt);
   if (Number.isFinite(fired)) {
-    const file = typeof req.result?.file === "string" && req.result.file ? path.basename(req.result.file) : "";
+    const file = resultFileOf(req);
     const own = file ? recs.find(({ name }) => name === file) : null;
     if (own && req.state === "done") return [own];
-    const floor = own ? timeOf(own.rec.startedAt) : fired - REQUEST_RESULT_SLACK_MS;
+    const floor = own ? timeOf(own.rec.startedAt) : Math.max(reqAt, fired - REQUEST_RESULT_SLACK_MS);
     const after = recs.filter(({ rec }) => timeOf(rec.startedAt) >= floor);
     return own && !after.includes(own) ? [own, ...after] : after;
   }
-  const reqAt = Math.max(timeOf(item.requestAt) || 0, timeOf(req?.createdAt) || 0);
   return recs.filter(({ rec }) => timeOf(rec.startedAt) >= reqAt && timeOf(rec.finishedAt ?? rec.startedAt) >= created);
 }
 
@@ -771,6 +827,9 @@ export function stepSet(set, ctx) {
       item.phase = c.phase;
       item.phaseSince = c.phaseSince ?? at;
     } else if (c.phaseSince && c.phaseSince !== item.phaseSince) item.phaseSince = c.phaseSince;
+    // H1c H1(a): a restart item whose stalled verdict changes (no-result -> request-aborted / restart-failed, or a replacement
+    // request's abort) is news: its spent stall ping is re-armed, so the abort is pinged, not written over silently.
+    if (item.kind === "restart" && item.stallFiredAt && c.state === "stalled" && ((c.reason ?? null) !== (item.reason ?? null) || (c.report !== undefined && c.report !== item.report))) delete item.stallFiredAt;
     if (c.state !== item.state || (c.reason ?? null) !== (item.reason ?? null)) {
       item.state = c.state;
       item.since = at;

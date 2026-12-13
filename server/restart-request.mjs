@@ -777,7 +777,10 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       abort(req, at, `vs restart did not launch: ${req.launch.error}`);
     } else {
       const fired = Date.parse(req.firedAt ?? "") || now;
-      const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
+      // H1 M2 (PLAN_INBOX_1212H): the slack covers clock granularity around the fire, never a restart that started before
+      // this request existed (a direct `vs restart` running when it was created is not its restart).
+      const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(req.createdAt ?? "") || 0);
+      const r = (results ?? []).find((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= floor);
       if (r?.ok) {
         // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
         // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
@@ -823,6 +826,16 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   return actions;
 }
 
+/** H1b: `requesterWatched` is a boolean, or a predicate read once on the closing request (its final state and result). */
+function watchedNow(requesterWatched, req) {
+  if (typeof requesterWatched !== "function") return Boolean(requesterWatched);
+  try {
+    return Boolean(requesterWatched(req));
+  } catch {
+    return false;
+  }
+}
+
 /** Summarize skipped wake entries by reason in deterministic order, e.g. "1 gone, 2 archived". */
 function formatSkippedReasons(skipped) {
   if (!Array.isArray(skipped) || !skipped.length) return "";
@@ -849,7 +862,8 @@ function isManualAbortReason(reason) {
  * are skipped and reported. A lead the restart script's own done broadcast already told (req.result.doneBroadcastLeads,
  * scripts/restart-runtime.mjs D3) is not told twice. Idempotent via `req.notifiedAt` and deduplicated by target lead id.
  * The requester (an agent, not "owner") gets its own outcome line with no "lift your hold" in it, unless `requesterWatched`
- * (it armed a `vs watch --restart`, which pings it) or `requester: false` (the sync-refusal path sends it needs-you instead).
+ * (a boolean, or a predicate read once on the closing request, H1b: it owns a `vs watch --restart` that reports THIS request,
+ * requesterHasRestartWatch) or `requester: false` (the sync-refusal path sends it needs-you instead).
  */
 function notifyClosed(req, at, actions, asleep = null, live = null, { requesterWatched = false, requester = true } = {}) {
   if (req.notifiedAt) return actions;
@@ -951,7 +965,7 @@ function notifyClosed(req, at, actions, asleep = null, live = null, { requesterW
   const by = String(req.requestedBy ?? "");
   const why = String(req.abortReason ?? "");
   const selfAbort = !done && Boolean(by) && [`aborted by ${by}`, `vs restart abort by ${by}`].some((p) => why === p || why.startsWith(`${p}:`) || why.startsWith(`${p} `));
-  if (requester && !requesterWatched && !selfAbort && by && by !== "owner" && !wokenIds.has(by)) {
+  if (requester && !selfAbort && by && by !== "owner" && !wokenIds.has(by) && !watchedNow(requesterWatched, req)) {
     req.wake.requester = by;
     // The heads stay the ones classifyTurnTrigger anchors on (restart-done / restart-request), so usage keeps counting them.
     const reqText = done
@@ -1173,17 +1187,42 @@ export function runVsAsync(args, { env = process.env, timeoutMs = 60_000, exec =
 }
 
 /**
- * idea-1856: true when `req.requestedBy` (an agent) owns a watch set with a `restart` item that is armed now or fired at or
- * after the request was created: that watch pings it when the restart lands, so the request's close notice would be a
- * second prompt for the same news (Bug13, 12-11 21:10Z). false for the owner, no requester, or an unreadable registry.
+ * idea-1856: true when `req.requestedBy` (an agent) owns a watch that reports THIS request's outcome: the watch pings it,
+ * so the request's close notice would be a second prompt for the same news (Bug13, 12-11 21:10Z). `req` is the request as
+ * it closes (state, result). false for the owner, no requester, or an unreadable registry (the notice goes out).
+ * H1b / H1c (idea-2268, Gemini rn-c5c368a94b2a, rn-4a097b6c4d27): a non-cancelled set with a restart item that reports this
+ * request (server/watch-sets.mjs classifyItem, idea-2430 binding):
+ * - which items: bound to this request (item.request === req.id), every outcome; unbound (no ref, no request) only when the
+ *   request has a restart record whose verdict is the request's (not a no-record abort, which the unbound item never sees;
+ *   not a build-stamp abort, result.degraded) that finished after the set was armed; bound to another request or a ref: never.
+ * - a fired set is frozen: it reported this request only if it fired at/after the request fired and its restart record
+ *   finished (createdAt when it never fired) and the item's verdict there is this outcome: done for a done request, a
+ *   request-aborted / restart-failed stall for an aborted one.
+ * - an armed set still pings: not an item already done when the request aborted (it will say done), not an unbound item
+ *   that finished on an earlier restart. A stalled item whose stall ping is spent counts: stepSet re-pings it when its
+ *   stall reason or report changes (H1c).
  */
+const ABORT_REPORT_REASONS = new Set(["request-aborted", "restart-failed"]);
 export function requesterHasRestartWatch(req, { home } = {}) {
   const by = String(req?.requestedBy ?? "");
   if (!by || by === "owner") return false;
-  const since = Date.parse(req?.createdAt ?? "") || 0;
+  const res = req?.result && typeof req.result === "object" ? req.result : null;
+  const recFin = Date.parse(res?.finishedAt ?? "") || 0;
+  const since = Math.max(Date.parse(req?.firedAt ?? "") || Date.parse(req?.createdAt ?? "") || 0, recFin);
+  const aborted = req?.state === "aborted";
+  const unboundReports = typeof res?.file === "string" && res.file !== "" && res.degraded !== true;
+  const reports = (w, i) => {
+    if (i?.kind !== "restart" || i.ref) return false;
+    if (i.request ? !(typeof req?.id === "string" && i.request === req.id) : !(unboundReports && recFin >= (Date.parse(w.createdAt ?? "") || 0))) return false;
+    if (w.firedAt) {
+      if ((Date.parse(w.firedAt) || 0) < since) return false;
+      return aborted ? i.state === "stalled" && ABORT_REPORT_REASONS.has(i.reason) : i.state === "done";
+    }
+    if (i.state === "done") return !aborted && Boolean(i.request);
+    return true;
+  };
   try {
-    return listWatches({ owner: by, all: true }, { home }).some((w) => !w.cancelledAt && (w.items ?? []).some((i) => i?.kind === "restart") &&
-      (!w.firedAt || (Date.parse(w.firedAt) || 0) >= since));
+    return listWatches({ owner: by, all: true }, { home }).some((w) => !w.cancelledAt && (w.items ?? []).some((i) => reports(w, i)));
   } catch {
     return false;
   }
@@ -1309,7 +1348,8 @@ export function createRestartRequestLoop({
     }
     let progress = null;
     let stamp = null;
-    let requesterWatched = false;
+    // H1b: read at close, on the request as stepRequest closes it (state, result), not on this pre-step snapshot.
+    const requesterWatched = (final) => requesterWatch(final);
     if (!open) {
       let willClose = TERMINAL.has(cur.state);
       if (cur.state === "firing") {
@@ -1317,11 +1357,11 @@ export function createRestartRequestLoop({
         results = restartResults(home);
         try { stamp = stampOf(); } catch { stamp = null; }
         const fired = Date.parse(cur.firedAt ?? "") || now();
-        const hasResult = results.some((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= fired - RESULT_SLACK_MS);
+        const floor = Math.max(fired - RESULT_SLACK_MS, Date.parse(cur.createdAt ?? "") || 0); // H1c L1: stepRequest's floor
+        const hasResult = results.some((x) => x && !x.dryRun && (Date.parse(x.startedAt ?? "") || 0) >= floor);
         willClose = Boolean((cur.launch && cur.launch.ok === false) || hasResult || (progress && progress.alive === false) || (now() - fired > FIRING_TIMEOUT_MS));
       }
       if (willClose) {
-        try { requesterWatched = Boolean(requesterWatch(cur)); } catch { requesterWatched = false; }
         // idea-1407: read post-restart live leads once before closing so auto-drained/laggard leads alive after the
         // restart are woken, while dead/archived leads are skipped (not resurrected) and reported.
         let agents = null;

@@ -23,6 +23,10 @@ export interface WatchItem {
   retargeted?: Array<{ from: string; to: string; at: string; reason?: string }>;
   /** idea-1126: resolved verdict expectation for an agent item ("review" | "impl"); absent when role is unknown (fail safe). */
   agentRole?: "review" | "impl";
+  /** idea-2430: a no-ref restart item's arm-time open restart request id (rr-...); absent when none was open or the item has a ref. */
+  request?: string;
+  /** idea-2430: that request's createdAt (ISO), the floor for records started before it was requested. */
+  requestAt?: string;
 }
 
 export interface WatchPing {
