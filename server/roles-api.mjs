@@ -49,6 +49,7 @@ function ladderFamily(raw) {
 }
 
 function isRoleProvider(raw) {
+  // Disabled providers stay saveable so a role can retain its configured order when they are re-enabled.
   const family = routeProviderFamily(raw);
   return COORDINATOR_PROVIDERS.some(({ id, status }) => id === family && (status === "active" || status === "trial"));
 }

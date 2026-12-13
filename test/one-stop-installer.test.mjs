@@ -43,8 +43,9 @@ test("GET /__vibesquad/first-run/status has the agent-CLI shape and no Paseo blo
   });
 });
 
-test("first run passes with only Codex installed", async () => {
+test("first run requires the Codex ACP adapter to count Codex as installed", async () => {
   for (const bin of ["codex", PROVIDERS.codex.cli]) {
+    const hasAdapter = bin === PROVIDERS.codex.cli;
     const st = await firstRun.inspectFirstRunStatus({
       env: { PATH: "/agent-bin" },
       platform: "linux",
@@ -52,9 +53,24 @@ test("first run passes with only Codex installed", async () => {
       exists: (file) => file === `/agent-bin/${bin}`,
       probeVersions: false,
     });
-    assert.deepEqual(st.providers.filter((p) => p.installed).map((p) => p.id), ["codex"]);
+    assert.deepEqual(st.providers.filter((p) => p.installed).map((p) => p.id), hasAdapter ? ["codex"] : []);
     assert.equal(st.git.installed, false);
-    assert.equal(st.ready, true);
+    assert.equal(st.ready, hasAdapter);
+  }
+});
+
+test("first run checks Codex and OpenCode credential locations", async () => {
+  for (const dataHome of ["", "/agent-data"]) {
+    const env = { PATH: "/agent-bin", HOME: "/agent-home", XDG_DATA_HOME: dataHome };
+    const files = new Set(["/agent-home/.codex/auth.json", `${dataHome || "/agent-home/.local/share"}/opencode/auth.json`]);
+    const status = await firstRun.inspectFirstRunStatus({
+      env, platform: "linux", augmentPath: async () => [], exists: (file) => files.has(file), probeVersions: false,
+    });
+    for (const [id, hint] of [["codex", "Run 'codex login'"], ["opencode", "Run 'opencode auth login'"]]) {
+      const provider = status.providers.find((p) => p.id === id);
+      assert.equal(provider.loggedIn, true);
+      assert.equal(provider.loginHint, hint);
+    }
   }
 });
 

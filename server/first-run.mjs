@@ -41,10 +41,15 @@ const CLI_SETUP = {
       ".gemini/antigravity-cli/jetski_state.pbtxt", ".gemini/antigravity-cli/installation_id"],
   },
   codex: {
-    aliases: ["codex"],
     installUrl: "https://github.com/agentclientprotocol/codex-acp",
+    credentials: [".codex/auth.json"],
+    loginHint: "Run 'codex login'",
   },
-  opencode: { installUrl: "https://opencode.ai/docs/" },
+  opencode: {
+    installUrl: "https://opencode.ai/docs/",
+    credentials: [".local/share/opencode/auth.json"],
+    loginHint: "Run 'opencode auth login'",
+  },
 };
 
 function findCli(cli, aliases, env, win, has, delim, join, home) {
@@ -92,7 +97,9 @@ export async function inspectFirstRunStatus(opts = {}) {
       return {
         id, label, cli, status: statusByProvider.get(id),
         installed: Boolean(bin || legacyAgy),
-        loggedIn: credentials.some((file) => has(join(home, ...file.split("/")))),
+        loggedIn: id === "opencode" && env.XDG_DATA_HOME
+          ? has(join(env.XDG_DATA_HOME, "opencode", "auth.json"))
+          : credentials.some((file) => has(join(home, ...file.split("/")))),
         version: probe && bin ? await versionOf(bin, ["--version"]) : null,
         installUrl, loginHint,
       };

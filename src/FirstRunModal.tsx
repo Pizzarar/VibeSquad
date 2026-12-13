@@ -170,7 +170,7 @@ const Row = ({ id, name, children }: { id: string; name: string; children: React
 );
 
 const Ext = ({ href, children }: { href: string; children: React.ReactNode }) => (
-  <a href={href} target="_blank" rel="noreferrer noopener">
+  <a href={href} target="_blank" rel="noreferrer noopener" style={{ color: "var(--accent)" }}>
     {children}
   </a>
 );
@@ -189,6 +189,7 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
   }, [refresh]);
 
   const canContinue = Boolean(status?.ready);
+  const activeLabels = status?.providers?.filter((p) => p.status === "active").map((p) => p.label) ?? [];
   const done = () => {
     localStorage.setItem(FIRST_RUN_DONE_KEY, "1");
     localStorage.setItem(VIBE_PICKED_KEY, "1");
@@ -235,7 +236,11 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
                 </span>
               )}
             </Row>
-            <p style={{ fontSize: 11, opacity: 0.7 }}>Install at least one active provider to continue.</p>
+            {!canContinue && activeLabels.length > 0 && (
+              <p style={{ fontSize: 11, opacity: 0.7 }}>
+                Install {new Intl.ListFormat("en", { type: "disjunction", style: "short" }).format(activeLabels)} to continue.
+              </p>
+            )}
           </>
         )}
       </div>

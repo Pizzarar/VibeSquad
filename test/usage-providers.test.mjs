@@ -123,9 +123,9 @@ async function newPage({ phone = false, mutate, scheme = "dark" } = {}) {
 }
 test("U5 e2e: Codex setup and registry provider choices", async (t) => {
   if (unavailable) return t.skip(unavailable);
-  const { context, page, errs } = await newPage();
+  const { context, page, errs } = await newPage({ scheme: "light" });
   const providers = [
-    ...coordinatorProviders(),
+    ...coordinatorProviders().reverse(),
     { id: "watch-provider", label: "Watch provider", status: "watch" },
     { id: "off-provider", label: "Off provider", status: "off" },
     { id: "disabled-provider", label: "Disabled provider", status: "active", disabled: true },
@@ -133,27 +133,71 @@ test("U5 e2e: Codex setup and registry provider choices", async (t) => {
   await context.addInitScript(() => {
     localStorage.setItem("vs.vibeMigratedNormal", "1");
     localStorage.setItem("vs.sidebarSignalsOpen", "1");
-    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun" }));
+    localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "fun", "app.theme": "light" }));
   });
   await page.route("**/__vibesquad/log**", (route) => route.fulfill({ json: [] }));
   await page.route("**/__vibesquad/profiles", (route) => route.fulfill({ json: { providers } }));
   const setup = await inspectFirstRunStatus({
     env: { PATH: "/agent-bin" }, platform: "linux", augmentPath: async () => [],
-    exists: (file) => file === "/agent-bin/codex", probeVersions: false,
+    exists: (file) => file === "/agent-bin/codex-acp", probeVersions: false,
   });
-  await page.route("**/__vibesquad/first-run/status", (route) => route.fulfill({ json: setup }));
+  let setupResponse = {
+    ...setup,
+    ready: false,
+    providers: setup.providers.map((p) => ({ ...p, installed: false })),
+  };
+  await page.route("**/__vibesquad/first-run/status", (route) => route.fulfill({ json: setupResponse }));
   await page.route("**/__vibesquad/roles", (route) => route.fulfill({ json: {
-    roles: { implement: { name: "Implement", prompt: "", tier: "mid", providers: ["claude"], modes: {} } },
+    roles: { implement: { name: "Implement", prompt: "", tier: "mid", providers: ["claude", "disabled-provider"], modes: {} } },
   } }));
   try {
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
     page.setDefaultTimeout(5000);
     assert.match(await page.getByTestId("provider-signal-codex").innerText(), /Codex/);
     assert.match(await page.getByTestId("provider-signal-opencode").innerText(), /OpenCode trial/);
-    assert.match(await page.getByTestId("checklist-row-codex").innerText(), /Installed/);
+    await t.test("light-mode legend and toggle colors follow provider IDs", async () => {
+      assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+      for (const [id, token] of Object.entries({ claude: "--coral-t", codex: "--text", "antigravity-cli": "--cyan-t", opencode: "--violet-t" })) {
+        const glyphs = page.locator(`:is(.sidebar-signals-dots, .legend-row) > [data-provider="${id}"]`);
+        const colors = await glyphs.evaluateAll((elements, variable) => {
+          const probe = document.createElement("span");
+          probe.style.color = `var(${variable})`;
+          document.body.append(probe);
+          const expected = getComputedStyle(probe).color;
+          probe.remove();
+          return elements.map((element) => [getComputedStyle(element).color, expected]);
+        }, token);
+        assert.equal(colors.length, 2, id);
+        for (const [actual, expected] of colors) assert.equal(actual, expected, id);
+      }
+    });
+    const modal = page.getByTestId("first-run-checklist-modal");
+    const installPrompt = modal.getByText(/^Install .+ to continue\.$/);
+    assert.equal(await page.getByTestId("first-run-continue-btn").isDisabled(), true);
+    const prompt = await installPrompt.innerText();
+    for (const provider of providers.filter((p) => p.status === "active" && !p.disabled)) {
+      assert.ok(prompt.includes(provider.label), prompt);
+    }
+    assert.doesNotMatch(prompt, /OpenCode/);
+    const linkColors = await modal.getByRole("link", { name: /Install Codex/ }).evaluate((link) => {
+      const actual = getComputedStyle(link).color;
+      link.style.color = "var(--accent)";
+      return [actual, getComputedStyle(link).color];
+    });
+    assert.equal(...linkColors);
+    setupResponse = setup;
+    await page.getByTestId("first-run-check-again-btn").click();
+    assert.match(await page.getByTestId("checklist-row-codex").getByText(/Installed/).innerText(), /Installed/);
+    assert.equal(await installPrompt.count(), 0);
     await page.getByTestId("first-run-continue-btn").click();
     await page.getByTestId("sidebar-settings-btn").click();
     await page.getByTestId("settings-nav-profiles").click();
+    await t.test("disabled provider already in a role has a dimmed off tag and tooltip", async () => {
+      const row = page.getByTestId("role-mode-row-disabled-provider");
+      assert.equal(await row.getByText("off", { exact: true }).isVisible(), true);
+      assert.match(await row.getAttribute("title"), /Settings → Runner & Providers and skipped on spawn/);
+      assert.equal(await row.evaluate((element) => getComputedStyle(element).filter), "grayscale(1)");
+    });
     assert.match(await page.getByTestId("role-add-provider-codex").innerText(), /Codex/);
     assert.match(await page.getByTestId("role-add-provider-opencode").innerText(), /OpenCode trial/);
     for (const id of ["watch-provider", "off-provider", "disabled-provider"]) {

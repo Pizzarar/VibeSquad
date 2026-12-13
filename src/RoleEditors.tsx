@@ -289,10 +289,18 @@ export function RoleEditorSection() {
           <tbody>
             {draft.providers.map((fam, i) => {
               const effort = draft.modes[fam]?.effort ?? "";
+              const provider = providerById.get(fam);
+              const disabledHint = provider?.disabled
+                ? `${provider.label} is disabled in Settings → Runner & Providers and skipped on spawn.`
+                : undefined;
               return (
-                <tr key={fam} data-testid={`role-mode-row-${fam}`}>
+                <tr key={fam} data-testid={`role-mode-row-${fam}`} data-provider-disabled={provider?.disabled || undefined} title={disabledHint}>
                   <td className="re-num">{i + 1}</td>
-                  <td><b>{roleProviderLabel(fam)}</b> <span className="muted small">{fam}</span>{providerById.get(fam)?.status === "trial" && <small> trial</small>}</td>
+                  <td>
+                    <b>{roleProviderLabel(fam)}</b> <span className="muted small">{fam}</span>
+                    {provider?.status === "trial" && <small> trial</small>}
+                    {provider?.disabled && <> <small className="re-provider-off">off</small></>}
+                  </td>
                   <td>
                     <input
                       value={draft.modes[fam]?.modeId ?? ""}

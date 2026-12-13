@@ -356,7 +356,7 @@ test("usa-14: providerLabel names the Antigravity 3rd-party pool; limitTooltip e
   assert.equal(providerLabel("antigravity-cli/claude-gpt"), "Gemini plan · 3rd-party models (Claude/GPT)");
   assert.equal(providerLabel("claude"), "Claude");
   assert.equal(limitTooltip({ provider: "claude" }), undefined);
-  assert.match(limitTooltip({ provider: "antigravity-cli/claude-gpt" }), /built-in 3rd-party model pool.*separate from the Anthropic Claude subscription.*0 VibeSquad agents \(used outside VibeSquad\)/);
+  assert.match(limitTooltip({ provider: "antigravity-cli/claude-gpt" }), /built-in 3rd-party model pool.*separate from the Claude subscription.*0 VibeSquad agents \(used outside VibeSquad\)/);
   assert.match(limitTooltip({ provider: "antigravity-cli/claude-gpt", poolAgents: { count: 2, agentIds: [], text: "2 VibeSquad agents" } }), /2 VibeSquad agents/);
 });
 

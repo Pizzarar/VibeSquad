@@ -464,7 +464,7 @@ const Sidebar = memo(function Sidebar(props: {
         >
           <span>PROVIDER SIGNALS {signalsOpen ? "▾" : "▸"}</span>
           <span className="sidebar-signals-dots">
-            {signals.map(({ id, color, symbol }) => <span key={id}><span style={{ color }}>{symbol}</span></span>)}
+            {signals.map(({ id, color, symbol }) => <span key={id} data-provider={id} style={{ color }}>{symbol}</span>)}
           </span>
         </button>
         {signalsOpen && (
@@ -472,8 +472,8 @@ const Sidebar = memo(function Sidebar(props: {
             <div className="legend-title">PROVIDER SIGNALS</div>
             <div className="legend-row">
               {signals.map(({ id, color, symbol, label, status }) => (
-                <span key={id} data-testid={`provider-signal-${id}`}>
-                  <span style={{ color }}>{symbol} {label}{status === "trial" && <small> trial</small>}</span>
+                <span key={id} data-provider={id} data-testid={`provider-signal-${id}`} style={{ color }}>
+                  {symbol} {label}{status === "trial" && <small> trial</small>}
                 </span>
               ))}
             </div>

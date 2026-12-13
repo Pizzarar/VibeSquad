@@ -56,7 +56,7 @@ function poolTitle(key: string): string | undefined {
   if (!pool) return undefined;
   const runner = registryLabel(pool.runner);
   return pool.direct
-    ? `${runner}'s built-in 3rd-party model pool (${sharedPoolFamilies(pool.keys[0])}), separate from the Anthropic ${registryLabel(pool.direct)} subscription.`
+    ? `${runner}'s built-in 3rd-party model pool (${sharedPoolFamilies(pool.keys[0])}), separate from the ${registryLabel(pool.direct)} subscription.`
     : `${poolLabel(key)} has its own quota on ${runner}.`;
 }
 
