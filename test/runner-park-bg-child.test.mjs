@@ -355,15 +355,13 @@ test('backgroundWork: idle codex launcher shell yields no work; tool shell under
 
   const otherLaunchers = [
     { pid: 300, ppid: 1, name: 'node', cmd: 'node wrapper', createdMs: 1000 },
-    { pid: 301, ppid: 300, name: '/bin/sh', cmd: '/bin/sh /usr/local/bin/codex-acp', createdMs: 1010 },
-    { pid: 302, ppid: 300, name: 'sh', cmd: 'sh -c "opencode acp"', createdMs: 1011 },
-    { pid: 303, ppid: 300, name: 'sh', cmd: 'sh -c "agy acp"', createdMs: 1012 },
-    { pid: 304, ppid: 300, name: 'sh', cmd: 'sh -c "claude -p --input-format stream-json"', createdMs: 1013 },
-    { pid: 305, ppid: 300, name: 'cmd.exe', cmd: 'cmd.exe /d /s /c "C:\\Users\\u\\node_modules\\.bin\\codex-acp.cmd"', createdMs: 1014 },
+    { pid: 301, ppid: 300, name: 'sh', cmd: 'sh -c "/usr/local/bin/codex-acp"', createdMs: 1010 },
+    { pid: 302, ppid: 300, name: 'cmd.exe', cmd: 'cmd.exe /d /s /c "C:\\Users\\u\\node_modules\\.bin\\codex-acp.cmd"', createdMs: 1011 },
   ];
-  assert.deepEqual(backgroundWork(otherLaunchers, 300), [], 'other provider launcher shells yield no work');
+  assert.deepEqual(backgroundWork(otherLaunchers, 300), [], 'direct-child codex-acp launcher shells yield no work');
 
-  // TierA invariant: tool shells that mention codex-acp, chain commands, or use codex's `-lc` MUST still count as work.
+  // TierA invariant: tool shells that mention codex-acp, chain commands, use codex's `-lc`, or run `sh -c codex-acp`
+  // deeper in the tree MUST still count as work.
   const mustCount = [
     ...codexIdle,
     { pid: 401, ppid: 103, name: 'bash', cmd: '/bin/bash -lc "rg codex-acp runner/"', createdMs: 2000 },
@@ -372,12 +370,48 @@ test('backgroundWork: idle codex launcher shell yields no work; tool shell under
     { pid: 404, ppid: 103, name: 'sh', cmd: 'sh -c "codex-acp; sleep 60"', createdMs: 2003 },
     { pid: 405, ppid: 103, name: 'sh', cmd: 'sh -c "node test/codex-acp.test.mjs"', createdMs: 2004 },
     { pid: 406, ppid: 103, name: 'bash', cmd: "bash -c \"source /tmp/.claude/shell-snapshots/snap.sh && eval 'codex-acp'\"", createdMs: 2005 },
+    { pid: 407, ppid: 103, name: 'sh', cmd: 'sh -c codex-acp', createdMs: 2006 },
+    { pid: 408, ppid: 103, name: 'cmd.exe', cmd: 'cmd.exe /d /s /c codex-acp', createdMs: 2007 },
   ];
   assert.deepEqual(
     backgroundWork(mustCount, 100).map((w) => w.pid),
-    [401, 402, 403, 404, 405, 406],
-    'real tool shells mentioning codex-acp or chaining commands are never under-counted',
+    [401, 402, 403, 404, 405, 406, 407, 408],
+    'real tool shells mentioning codex-acp, chaining commands, or deeper-in-tree sh -c codex-acp are never under-counted',
   );
+
+  // Adversarial direct-child tool shells (under an opencode acp root, each with a node child): none match the exact
+  // codex-acp launcher allowlist, so every one MUST count as work.
+  const directCases = [
+    { name: '/bin/bash', cmd: '/bin/bash -c npx vitest run codex-acp' },
+    { name: 'bash', cmd: 'bash -c "node scripts/smoke.mjs codex-acp"' },
+    { name: 'bash', cmd: 'bash -c "node runner/codex-acp.mjs"' },
+    { name: 'bash', cmd: 'bash -c "node scripts/codex-acp"' },
+    { name: 'bash', cmd: 'bash -c "node test/x.mjs --provider codex-acp"' },
+    { name: 'bash', cmd: 'bash -c "node --test test/codex-acp.mjs"' },
+    { name: 'bash', cmd: 'bash -c "deno run x.ts codex-acp"' },
+    { name: 'bash', cmd: 'bash -c "claude -p hi"' },
+    { name: 'bash', cmd: 'bash -c "claude -p \\"review the diff\\""' },
+    { name: 'bash', cmd: 'bash -c "opencode run fix-the-tests"' },
+    { name: 'bash', cmd: 'bash -c "opencode --version"' },
+    { name: 'bash', cmd: 'bash -c "codex-acp --help"' },
+    { name: 'bash', cmd: 'bash -c "agy acp"' },
+    { name: 'sh', cmd: 'sh -c "npx -y @agentclientprotocol/codex-acp"' },
+    { name: 'sh', cmd: 'sh /home/u/scripts/codex-acp' },
+    { name: 'cmd.exe', cmd: 'cmd.exe /d /s /c "npx vitest run codex-acp"' },
+    { name: 'cmd.exe', cmd: 'cmd /c node scripts\\codex-acp.mjs' },
+  ];
+  for (const [i, tc] of directCases.entries()) {
+    const procs = [
+      { pid: 500, ppid: 1, name: 'opencode', cmd: 'opencode acp', createdMs: 1000 },
+      { pid: 501, ppid: 500, name: tc.name, cmd: tc.cmd, createdMs: 1010 + i },
+      { pid: 502, ppid: 501, name: 'node', cmd: 'node worker.mjs', createdMs: 1020 + i },
+    ];
+    assert.deepEqual(
+      backgroundWork(procs, 500).map((w) => w.pid),
+      [501],
+      `direct-child tool shell must count as work: ${tc.cmd}`,
+    );
+  }
 });
 
 // Review-Gemini Med: a snapshot that started before the agent's turn ended may miss a shell started late in that turn.
