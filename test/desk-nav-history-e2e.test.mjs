@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import { REPO_ROOT, ensureDist, withStepTimeout, closeBrowser, closeServer, LOCK_WAIT_MS, VITE_BUILD_MS, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 // Needs-you rows as {title, text}: title = the where-span title= ("Lane · Project", full text; the separator is CSS-drawn since U3), text = row textContent.
 const needsRows = (page) => page.locator(".boring-sidebar .boring-needs-open").evaluateAll((els) => els.map((e) => ({ title: (e.querySelector('[data-testid="boring-needs-where"]')?.getAttribute("title") || "").trim(), text: (e.textContent || "").trim() })));
 // Same-project (VibeSquad) Needs-you rows' text, optionally excluding some, in DOM order.
@@ -23,7 +23,7 @@ before(async () => {
   exe = findBrowser();
   const why = browserSkipReason({ pw, exe });
   if (why) { unavailable = why; return; }
-  await ensureDist();
+  await withStepTimeout("ensureDist", () => ensureDist(), LOCK_WAIT_MS + VITE_BUILD_MS + 5_000);
   const dist = path.join(REPO_ROOT, "dist");
   // Static harness: /api/* and /__vibesquad/* 404 → the app falls back to the bundled teams.example.json and the ?demo cast.
   server = createServer((req, res) => {
@@ -35,12 +35,16 @@ before(async () => {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
-  browser = await pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"] });
+  const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
+  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
+  let abandoned = false;
+  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
+  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
 });
 
 after(async () => {
-  await browser?.close();
-  await new Promise((r) => (server ? server.close(r) : r()));
+  await closeBrowser(browser);
+  await closeServer(server);
 });
 
 // Wrap history so the page records every pushState/replaceState/popstate (the review's R22 harness).
