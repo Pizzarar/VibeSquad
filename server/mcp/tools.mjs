@@ -20,7 +20,7 @@ import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { quietHoursRefusal } from "../quiet-hours.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
-import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, explicitWriterFamilies, invalidWriterTokens } from "../review-writer.mjs";
+import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
 import { gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
@@ -647,7 +647,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // r2 (rn-919b2d98d937 H2): invalid explicit tokens ("mistral", an empty label) stay in the stamp ("?" for an empty one) so
   // the spawn hook refuses them; dropping them here would erase a caller's vs.writer-family before the gate saw it.
   const reviewStamp = !asLead && isReviewRole(profile?.roleKey || profile?.name || profileName);
-  const writerStamp = reviewStamp ? [...explicitWriterFamilies(labels), ...invalidWriterTokens(labels).map((t) => t || "?")] : [];
+  const writerStamp = reviewStamp ? writerStampOf(labels) : []; // r3 H1: one parser (array labels keep their families)
   delete labels[WRITER_FAMILY_LABEL];
   delete labels[WRITER_SOURCE_LABEL];
   if (writerStamp.length) {

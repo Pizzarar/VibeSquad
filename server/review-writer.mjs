@@ -65,21 +65,45 @@ export function routeFamiliesOf(reviewFamily) {
 
 const clean = (v) => (typeof v === "string" ? v.trim() : "");
 
-/** Families named by a comma/plus list ("claude", "claude+gemini"); unknown tokens dropped, order kept, deduped. */
-export function parseWriterFamilies(raw) {
-  const out = [];
-  for (const tok of clean(String(raw ?? "")).split(/[+,\s]+/)) {
-    const f = reviewFamilyOf(tok);
-    if (f && !out.includes(f)) out.push(f);
+/** One writer token (a writerTokensOf entry) as text: null/undefined = "" (an empty token), else String, trimmed. */
+function writerTokenText(tok) {
+  return tok == null ? "" : String(tok).trim();
+}
+
+/**
+ * r3 (rn-c8c58f1e8300 H1): the ONE reading of a writer value. Every token review-rule.mjs writerTokensOf yields (a string's
+ * "+"/","/whitespace pieces, an array's entries as given, null as one empty token) is judged by reviewFamilyOf: `families`
+ * = the known ones (order kept, deduped), `invalid` = the rest as given ("" for an empty token, deduped). Validation and
+ * family extraction both read this, so an accepted token always reaches the gate with its family (["gemini"] excludes
+ * gemini exactly like "gemini"). undefined = not given (both empty).
+ * @param {unknown} raw
+ * @returns {{families: string[], invalid: string[]}}
+ */
+export function readWriterValue(raw) {
+  const families = [];
+  const invalid = [];
+  for (const tok of writerTokensOf(raw)) {
+    const t = writerTokenText(tok);
+    const f = reviewFamilyOf(t);
+    if (f) {
+      if (!families.includes(f)) families.push(f);
+    } else if (!invalid.includes(t)) invalid.push(t);
   }
-  return out;
+  return { families, invalid };
+}
+
+/** Families named by a writer value ("claude", "claude+gemini", ["gemini", "claude"]); unknown tokens dropped (readWriterValue). */
+export function parseWriterFamilies(raw) {
+  return readWriterValue(raw).families;
 }
 
 /** Source (a): the writer families every explicit spawn label names (union across WRITER_LABEL_KEYS), [] when none. */
 export function explicitWriterFamilies(labels) {
   const out = [];
+  if (!labels || typeof labels !== "object") return out;
   for (const k of WRITER_LABEL_KEYS) {
-    for (const f of parseWriterFamilies(clean(labels?.[k]))) if (!out.includes(f)) out.push(f);
+    if (!Object.prototype.hasOwnProperty.call(labels, k)) continue;
+    for (const f of parseWriterFamilies(labels[k])) if (!out.includes(f)) out.push(f);
   }
   return out;
 }
@@ -87,18 +111,12 @@ export function explicitWriterFamilies(labels) {
 /**
  * r2 (rn-919b2d98d937 H2): the explicit writer tokens that name no known family, as given ("" for an empty token), so the
  * spawn can refuse them instead of parseWriterFamilies dropping them (fail open). `raw` is one writer value (a label or the
- * env twin): undefined = not given ([]); anything else is read by review-rule.mjs writerTokensOf (null, "" and whitespace
- * are one empty token, an empty list piece "claude+" is one too). Legacy spellings reviewFamilyOf reads ("claude-cross",
- * "opencode", "agy-claude", model ids) are valid tokens, exactly as parseWriterFamilies keeps them.
+ * env twin): undefined = not given ([]); anything else is read by readWriterValue (review-rule.mjs writerTokensOf: null, ""
+ * and whitespace are one empty token, an empty list piece "claude+" is one too). Legacy spellings reviewFamilyOf reads
+ * ("claude-cross", "opencode", "agy-claude", model ids) are valid tokens, exactly as parseWriterFamilies keeps them.
  */
 export function invalidWriterTokensOf(raw) {
-  if (raw === undefined) return [];
-  const out = [];
-  for (const tok of writerTokensOf(raw)) {
-    const t = typeof tok === "string" ? tok.trim() : tok == null ? "" : String(tok).trim();
-    if (!reviewFamilyOf(t) && !out.includes(t)) out.push(t);
-  }
-  return out;
+  return readWriterValue(raw).invalid;
 }
 
 /** r2 H2: invalid tokens of every explicit writer label (WRITER_LABEL_KEYS present on `labels`, union, first-seen order). */
@@ -108,6 +126,20 @@ export function invalidWriterTokens(labels) {
   for (const k of WRITER_LABEL_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(labels, k)) continue;
     for (const t of invalidWriterTokensOf(labels[k])) if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+/**
+ * r3 H1: the vs.writer-family stamp spawn_worker forwards for a Review spawn: every explicit writer label's families, then
+ * its invalid tokens (so the hook refuses them). An invalid token is stamped so it cannot re-read as valid tokens once
+ * joined with "+": empty = "?", separators inside it ("gemini+mistral" given as ONE array entry) become "_".
+ */
+export function writerStampOf(labels) {
+  const out = [...explicitWriterFamilies(labels)];
+  for (const t of invalidWriterTokens(labels)) {
+    const s = t.replace(/[+,\s]+/g, "_") || "?";
+    if (!out.includes(s)) out.push(s);
   }
   return out;
 }
