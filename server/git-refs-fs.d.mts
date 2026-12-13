@@ -11,5 +11,6 @@ export function gitCheckoutKind(
   cwd: string | undefined | null,
   opts?: { git?: (dir: string, args: string[]) => Promise<string | null> },
 ): Promise<GitCheckoutKindResult>;
+export function isManagedScratchCheckout(cwd: string, checkout: GitCheckoutKindResult, root?: string): Promise<boolean>;
 export function readHeadFs(dirs: GitDirs | null): Promise<{ branch: string; sha?: undefined } | { sha: string; branch?: undefined } | null>;
 export function resolveRefsFs(dirs: GitDirs | null, refs: string[]): Promise<Map<string, string> | null>;

@@ -14,6 +14,7 @@
 // stays sync because its callers (warmPooledMergedUnits, refreshRepoMergedUnits) call it inline. Keep the two in step.
 import { promises as fsp } from "node:fs";
 import path from "node:path";
+import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const MISSING = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
@@ -108,6 +109,30 @@ async function sameResolvedPath(a, b) {
   }
 }
 
+/** idea-2539: only a standalone clone wholly inside managed scratch can skip the spawn guard. */
+export async function isManagedScratchCheckout(cwd, checkout, root = resolveManagedScratchRoot()) {
+  if (checkout.kind !== "main-checkout" || !cwd || cwd.split(/[\\/]+/).includes("..")) return false;
+  const contains = (base, target) => {
+    const rel = path.relative(base, target);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  };
+  try {
+    const [rootReal, cwdReal, repoReal, gitReal, rootStat, gitStat] = await Promise.all([
+      fsp.realpath(root), fsp.realpath(cwd), fsp.realpath(checkout.repoRoot), fsp.realpath(checkout.gitDir),
+      fsp.lstat(root), fsp.lstat(checkout.gitDir),
+    ]);
+    // Compare canonical paths by exact case as well, including on case-sensitive Windows directories.
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    return rootStat.isDirectory() && path.dirname(rootReal) !== rootReal &&
+      (contains(root, path.resolve(cwd)) || contains(rootReal, path.resolve(cwd))) &&
+      contains(rootReal, repoReal) && repoReal.startsWith(rootPrefix) &&
+      (cwdReal === repoReal || cwdReal.startsWith(repoReal + path.sep)) &&
+      gitReal === path.join(repoReal, ".git") && gitStat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * idea-1331: classify `cwd` as a git main checkout (`gitDir == commonDir`), a linked worktree (`gitDir != commonDir`),
  * or non-git. Walks ancestors via async fs first (zero child processes for standard checkouts, linked worktrees, and
@@ -118,6 +143,8 @@ export async function gitCheckoutKind(cwd, { git } = {}) {
   const raw = typeof cwd === "string" ? cwd.trim() : "";
   if (!raw) return { kind: "non-git" };
   let dir = path.resolve(raw);
+  // Follow an existing cwd to its actual repository, including links into a repository subdirectory.
+  try { dir = await fsp.realpath(raw); } catch { /* walk lexical ancestors for missing cwds */ }
   let foundAt = null;
   for (let i = 0; i < 64; i++) {
     const dotGit = path.join(dir, ".git");

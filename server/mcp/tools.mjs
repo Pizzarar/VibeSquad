@@ -25,7 +25,7 @@ import { quietHoursRefusal } from "../quiet-hours.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
-import { gitCheckoutKind } from "../git-refs-fs.mjs";
+import { isManagedScratchCheckout, gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
 import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
@@ -690,7 +690,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
         return r.ok ? r.out : null;
       },
     });
-    if (ck.kind === "main-checkout") {
+    if (ck.kind === "main-checkout" && !(await isManagedScratchCheckout(spawnCwd, ck))) {
       throw Object.assign(
         new Error(formatMainCheckoutWriterRefusal(profile?.name || profileName || writerTarget, ck.repoRoot)),
         { spawnRefused: true, code: "MAIN_CHECKOUT_WRITER", status: 400 },
