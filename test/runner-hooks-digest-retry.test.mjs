@@ -23,7 +23,7 @@ writeFileSync(
 
 const { createRunnerHookHost } = await import('../server/backend/runner-hooks.mjs');
 const { addWatch } = await import('../server/watch-sets.mjs');
-const { formatInlineDigest, INLINE_DIGEST_MAX } = await import('../server/hooks/agent-duties.ts');
+const { DIGEST_PROVIDER, formatInlineDigest, INLINE_DIGEST_MAX } = await import('../server/hooks/agent-duties.ts');
 
 const LOG = path.join(VS_HOME, 'teams', 'vibesquad', 'log.jsonl');
 const teamLog = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -231,21 +231,25 @@ test('formatInlineDigest: reviewer verdicts preserved byte-for-byte with R2 revi
 
 // --- Integration tests via createRunnerHookHost (zero agents.create calls) ---
 
-test('(a) normal worker completion -> inline [done] logged, 0 agents.create calls', async () => {
-  const workerId = 'rn-w-inline-normal';
-  const f = fakeRunner([], workerId, { workerFinal: 'PASS: built thing' });
-  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
-  f.setHost(host);
-  try {
-    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
-    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
-    assert.equal(f.created.length, 0, 'zero digest agents created');
-    assert.deepEqual(entries.map((e) => e.text), ['PASS: built thing']);
-    assert.equal(entries[0].verdict, undefined, 'non-reviewer has no attested verdict');
-  } finally {
-    host.dispose();
-  }
-});
+for (const [scenario, cappedProviders] of [
+  ['uncapped', []],
+  ['cheap provider capped', [DIGEST_PROVIDER.split('/')[0]]],
+]) {
+  test(`(a) worker completion with ${scenario} quota logs an inline digest without creating an agent`, async () => {
+    const workerId = `rn-w-inline-${scenario.replaceAll(' ', '-')}`;
+    const f = fakeRunner([], workerId, { workerFinal: 'PASS: built thing' });
+    const host = await createRunnerHookHost(f.backend, { deps: { cappedProviders, usageProviders: [] } });
+    try {
+      await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+      const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+      assert.equal(f.created.length, 0, 'zero digest agents created');
+      assert.deepEqual(entries.map((e) => e.text), ['PASS: built thing']);
+      assert.equal(entries[0].verdict, undefined, 'non-reviewer has no attested verdict');
+    } finally {
+      host.dispose();
+    }
+  });
+}
 
 test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= stamp + attested verdict, 0 agents.create calls', async () => {
   const workerId = 'rn-w-rev-pass';
@@ -353,23 +357,27 @@ test('(d) reviewer with no verdict line -> NO-VERDICT: ..., never PASS, 0 agents
   }
 });
 
-test('(e) Art Director duet (isDuetDirector) -> skipped, 0 agents.create calls, 0 [done] entries; Art Painter still digests', async () => {
-  const dirId = 'rn-w-art-dir';
-  const fDir = fakeRunner([], dirId, {
-    workerTitle: 'Art Director · sprites',
-    workerLabels: { profile: 'Art Director', job: 'sprite-sheet' },
-    workerFinal: 'PASS: feedback sent to painter',
+for (const [source, options] of [
+  ['profile-label', { workerLabels: { profile: 'Art Director', job: 'sprite-sheet' } }],
+  ['role-label', { workerLabels: { role: 'art-director' } }],
+  ['profile', { workerProfile: 'Art Director' }],
+  ['role', { workerRole: 'art-director' }],
+]) {
+  test(`(e) skips a worker identified as Art Director by its ${source}`, async () => {
+    const dirId = `rn-w-art-dir-${source}`;
+    const fDir = fakeRunner([], dirId, options);
+    const host = await createRunnerHookHost(fDir.backend);
+    try {
+      await host.emit('agent.turn_ended', { agent: await fDir.backend.getAgent(dirId), turnId: 't1', outcome: { kind: 'completed' } });
+      assert.equal(fDir.created.length, 0, 'zero digest agents created for Art Director');
+      assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(dirId)).length, 0, 'zero [done] entries for Art Director');
+    } finally {
+      host.dispose();
+    }
   });
-  const host1 = await createRunnerHookHost(fDir.backend, { startWatcher: false, pollMs: 20 });
-  fDir.setHost(host1);
-  try {
-    await host1.emit('agent.turn_ended', { agent: await fDir.backend.getAgent(dirId), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(fDir.created.length, 0, 'zero digest agents created for Art Director');
-    assert.equal(teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(dirId)).length, 0, 'zero [done] entries for Art Director');
-  } finally {
-    host1.dispose();
-  }
+}
 
+test('(e) Art Painter still digests', async () => {
   const paintId = 'rn-w-art-painter';
   const fPaint = fakeRunner([], paintId, {
     workerTitle: 'Art Painter · sprites',
