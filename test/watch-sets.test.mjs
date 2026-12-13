@@ -262,6 +262,67 @@ test("idea-2540: fresh reads confirm lost and missing agents, while archived age
   }
 });
 
+test("idea-2540: a lost watch stalls when confirmation reads remain unavailable", async () => {
+  const sb = sandbox();
+  try {
+    const refs = ["read-error", "no-snapshot"];
+    const { id } = addWatch({ owner: "lead-1", items: refs.map((ref) => ({ kind: "agent", ref })), stallMin: 1 }, { home: sb.home, now: T0 });
+    const { engine, delivered, clock } = engineFor(sb, {
+      getAgent: async (ref) => {
+        if (ref === "read-error") throw new Error("runner unavailable");
+        return undefined;
+      },
+    });
+    engine.onRunnerEvent({ kind: "roster", agents: refs.map((ref) => ({ id: ref, status: "closed", lost: true })) });
+    clock.t = T0 + 1_000;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map(({ state, phase, phaseSince }) => [state, phase, phaseSince]),
+      refs.map(() => ["waiting", "recovering", iso(T0)]));
+
+    clock.t = T0 + MIN;
+    await engine.tick();
+    assert.equal(delivered.length, 0);
+
+    clock.t += 1;
+    await engine.tick();
+    assert.deepEqual(engine.get(id).items.map(({ state, phase, reason }) => [state, phase, reason]),
+      refs.map(() => ["stalled", "closed", "lost"]));
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].text, /agent read-error: STALLED \(lost\)/);
+    assert.match(delivered[0].text, /agent no-snapshot: STALLED \(lost\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("idea-2540: a confirmation read uses the clock after the runner responds", async () => {
+  const sb = sandbox();
+  try {
+    const ref = "w-1";
+    const { id } = addWatch({ owner: "lead-1", items: [{ kind: "agent", ref }] }, { home: sb.home, now: T0 });
+    const clock = { t: T0 };
+    const { engine, delivered } = engineFor(sb, {
+      clock,
+      getAgent: async () => {
+        await Promise.resolve();
+        clock.t += 1_000;
+        return { id: ref, status: "closed", lost: true };
+      },
+    });
+    await engine.tick();
+    assert.equal(engine.get(id).items[0].phaseSince, iso(T0 + 1_000));
+    assert.equal(delivered.length, 0);
+
+    clock.t = T0 + 10_000;
+    await engine.tick();
+    assert.equal(clock.t, T0 + 11_000);
+    assert.equal(engine.get(id).items[0].reason, "lost");
+    assert.equal(delivered.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("concurrent ticks fire once", async () => {
   const sb = sandbox();
   try {

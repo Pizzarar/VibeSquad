@@ -441,7 +441,10 @@ export function classifyItem(item, set, ctx) {
     // re-prompt). `finalText` is read from the timeline for an idle agent and cleared when a new turn starts.
     if (!busy && (o.archived || o.status !== "closed") && o.status !== "error" && o.finalText && Math.max(o.activeAt ?? -Infinity, o.progressAtMs ?? -Infinity) >= floor) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: o.finalText, ...fin };
     if (o.archived) return { phase: "archived", state: "stalled", reason: "archived" };
-    if (o.lossPendingAt !== undefined) return { phase: "recovering", state: "waiting" };
+    if (o.lossPendingAt !== undefined) {
+      const ps = since("recovering", o.lossPendingAt);
+      return t - ps > stallMs ? { phase: "closed", state: "stalled", reason: "lost" } : { phase: "recovering", phaseSince: iso(ps), state: "waiting" };
+    }
     if (o.status === "closed") return { phase: "closed", state: "stalled", reason: isLostAgent(o) ? "lost" : "exited" };
     if (o.status === "error") return { phase: "error", state: "stalled", reason: "error" };
     if (o.attention) return { phase: o.status || "running", state: "stalled", reason: "blocked (permission)" };
@@ -1267,22 +1270,24 @@ export function createWatchEngine({
         const previous = agents.get(ref);
         const pendingAt = previous?.lossPendingAt;
         const refreshMs = pendingAt === undefined ? SNAP_REFRESH_MS : LOSS_CONFIRM_MS;
-        if (t - (lastSnap.get(ref) ?? -Infinity) < refreshMs) continue;
-        lastSnap.set(ref, t);
+        const attemptAt = now();
+        if (attemptAt - (lastSnap.get(ref) ?? -Infinity) < refreshMs) continue;
+        lastSnap.set(ref, attemptAt);
         try {
           const lastEventAt = previous?.lastEventAt;
           const a = await getAgent(ref);
+          const readAt = now();
           const current = agents.get(ref);
           if (current?.lastEventAt !== lastEventAt) continue; // a runner event arrived during the read
           // Only an authoritative not-found counts as missing. Preserve archive events so completed archived turns
           // still get their final-message read even if the runner has removed the record.
           const snapshot = a === null && !current?.archived ? { id: ref, status: "closed", lost: true } : a;
           if (!snapshot) continue;
-          observe({ ...snapshot, id: snapshot.id ?? ref }, now(), false);
+          observe({ ...snapshot, id: snapshot.id ?? ref }, readAt, false);
           const o = agents.get(ref);
           // Roster seeds can see a lost process before a restart's resume starts. Require a successful direct read
           // after the grace period before spending the watch item's one stall ping.
-          if (o?.lossPendingAt !== undefined && t - o.lossPendingAt >= LOSS_CONFIRM_MS) delete o.lossPendingAt;
+          if (o?.lossPendingAt !== undefined && readAt - o.lossPendingAt >= LOSS_CONFIRM_MS) delete o.lossPendingAt;
         } catch {
           /* runner hiccup: the stall clock still runs */
         }
