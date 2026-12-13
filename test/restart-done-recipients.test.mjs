@@ -1,5 +1,5 @@
-// idea-1856: who a finished restart request tells. (a) a requester with a `vs watch --restart` set (armed, or fired since the
-// request was created) gets no close notice: the watch pings it. (b) leads the restart script's own done broadcast reached
+// idea-1856: who a finished restart request tells. (a) a requester with a `vs watch --restart` set that reports THIS request
+// (H1b: bound to it, or unbound with a record to read; armed, or fired since the request fired) gets no close notice: the watch pings it. (b) leads the restart script's own done broadcast reached
 // (doneBroadcast.sent in restart-<ts>.json -> req.result.doneBroadcastLeads) are not told twice. (c) a requester that
 // aborted the request itself is not told about its own abort. (d) a quiet (never prompted) lead gets nothing at all, while
 // a prompted lead on the same request gets exactly one close line.
