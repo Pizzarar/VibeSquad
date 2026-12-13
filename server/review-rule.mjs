@@ -9,10 +9,12 @@
 //   2. When every route left is capped (or disabled), a writer family with review lines may review its own work on its own
 //      provider (crossLineProviderOf): a model line no writer used first (mode=cross), else the binding self-review
 //      (mode=self), judged by review-writer.mjs crossLineVerdict. A family with no review lines (a custom provider) waits.
-//   3. Fail closed: a writer token that names no known family (an unknown id, "", null) makes the whole scope unresolvable:
-//      no reviewer (the review waits, reason writer-family-unknown) and never a same-family grant.
-//   4. No writer at all ([]: nothing recorded, no label) = the whole chain and no self grant (nobody is "the same family").
-import { PROVIDERS, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, routesOfFamily } from "./provider-registry.mjs";
+//   3. Fail closed: a writer token that names no known family (an unknown id, "", whitespace, null) makes the whole scope
+//      unresolvable: no reviewer (the review waits, reason writer-family-unknown) and never a same-family grant. A scalar
+//      "", "  " or null is such a token (r2, rn-919b2d98d937 H1), as is an empty piece of a list ("claude+").
+//   4. No writer at all (omitted / undefined or []: nothing recorded, no label) = the whole chain and no self grant
+//      (nobody is "the same family"). Nothing else means "absent".
+import { PROVIDERS, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
 
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
@@ -46,6 +48,33 @@ export function hasOwnRung(family) {
   );
 }
 
+/**
+ * r2 (rn-919b2d98d937 M1): `family`'s review lines its own route holds a ladder rung for, review-line order: the only lines
+ * an unpinned same-family Review can run on (spawn-route.mjs crossLineRoute picks from the route's rungs). A review line
+ * with no rung (Gemini Flash: retired; Qwen Local) still counts as free for crossLineVerdict, so a writer scope whose only
+ * free line is such a line gets no cross line and no self-review (a self-review needs no review line free): it waits.
+ */
+export function runnableReviewLines(family) {
+  const fam = canonicalFamily(family);
+  const route = crossLineProviderOf(fam);
+  if (!fam || !route) return [];
+  const have = new Set();
+  for (const [id, p] of Object.entries(PROVIDERS)) {
+    for (const m of p.models ?? []) {
+      if (m.family !== fam || (m.pool ?? id) !== route || !(m.bestRoles ?? []).some((b) => RUNG_TIERS.includes(b.stakes))) continue;
+      const line = modelLineOf(fam, m.id);
+      if (line) have.add(line);
+    }
+  }
+  return familyLines(fam).reviewLines.filter((l) => have.has(l));
+}
+
+/** `family`'s review lines with no rung on its own route (review lines minus runnableReviewLines). */
+export function unrunnableReviewLines(family) {
+  const run = runnableReviewLines(family);
+  return familyLines(canonicalFamily(family)).reviewLines.filter((l) => !run.includes(l));
+}
+
 /** Whether `family` can review its own work once every other chain family is capped: it has review lines and a provider
  * (without an own rung only through a model pin, see hasOwnRung). */
 export function selfReviewCapable(family) {
@@ -54,8 +83,24 @@ export function selfReviewCapable(family) {
 }
 
 /**
+ * The raw writer tokens of a writer value, unfiltered (rule 3/4): undefined or [] = none; an array = its entries as given
+ * (null and "" kept, so they fail closed); null = one empty token; a string = its trimmed "+"/","/whitespace pieces, where
+ * "" or whitespace alone is one empty token and an empty piece ("claude+") stays an empty token. Never drops a token.
+ * @param {unknown} writers
+ * @returns {unknown[]}
+ */
+export function writerTokensOf(writers) {
+  if (writers === undefined) return [];
+  if (Array.isArray(writers)) return writers;
+  if (writers === null) return [null];
+  const s = String(writers).trim();
+  return s ? s.split(/\s*[+,\s]\s*/) : [""];
+}
+
+/**
  * The reviewer pick for a writer scope.
- * @param {string | string[] | null | undefined} writers writer families (ids or aliases; a string may list several, "a+b")
+ * @param {string | string[] | null | undefined} writers writer families (ids or aliases; a string may list several, "a+b");
+ *   read by writerTokensOf: only undefined or [] is "no writer", an explicit null / "" / whitespace fails closed
  * @param {{chain?: readonly string[], routeOf?: (route: string) => string}} [opts] chain = the route families to walk (default
  *   the registry Review chain; spawn-route passes the stored role's own list), routeOf = how a chain entry is read as a route
  *   family (spawn-route: routeProviderFamily, for stored spellings). capFamilies always come from the registry chain.
@@ -65,7 +110,7 @@ export function selfReviewCapable(family) {
  *   self = writer families that may self-review once every capFamilies route is capped (crossLineVerdict judges the line).
  */
 export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, routeOf = (r) => r } = {}) {
-  const raw = Array.isArray(writers) ? writers : writers == null ? [] : String(writers).split(/[+,]/);
+  const raw = writerTokensOf(writers);
   const list = [];
   const unknown = [];
   for (const w of raw) {
@@ -112,8 +157,15 @@ const tableText = () =>
     .map(({ writers, reviewers }) => `${andList(writers.map(label))} work → ${reviewers.length ? thenList(reviewers) : "waits (no other family)"}`)
     .join("; ");
 
+// r2 (rn-919b2d98d937 M1): the same-family fallback is conditional on an eligible line (crossLineVerdict + the route's rungs).
 const SELF_TAIL =
-  "a model line no writer used first, else the same line as a binding self-review (logged mode=self, queues a cross-family spot-check after merge; Tier A never lands on the family's weakest line)";
+  "a review line no writer used that has a ladder rung (mode=cross), else, once no review line is free (every one wrote, or the writer lines are unknown), the same line as a binding self-review (logged mode=self, queues a cross-family spot-check after merge; Tier A never lands on the family's weakest line)";
+
+/** "Gemini work whose only free review line is Flash; Qwen work whose only free review line is Local" (families with a rung). */
+const strandedText = () =>
+  REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && hasOwnRung(f) && unrunnableReviewLines(f).length)
+    .map((f) => `${label(f)} work whose only free review line${unrunnableReviewLines(f).length > 1 ? "s are" : " is"} ${andList(unrunnableReviewLines(f).map(cap))}`)
+    .join("; ");
 
 /** The lead pack's Review rule (server/profiles.mjs and src/profiles.ts LEAD_NOTE_BODY). */
 export function renderReviewRule() {
@@ -121,9 +173,10 @@ export function renderReviewRule() {
   const pinOnly = REVIEW_FAMILY_IDS.filter((f) => selfReviewCapable(f) && !hasOwnRung(f));
   return (
     `Review: spawn Review by role name; the server routes it to a different model family than the writer, along the Review chain (${thenList(REVIEW_CHAIN.map(familyOfRoute))}) minus every writer family: ${tableText()}. ` +
-    `When every family left is capped, it runs on the writer's own family instead of waiting: ${SELF_TAIL}; ` +
-    `${pinOnly.length ? `${andList(pinOnly.map(label))} work (no own ladder rung) does this only when the Review spawn pins one of its models, else it waits; ` : ""}` +
-    `${noSelf.length ? `${andList(noSelf.map(label))} and ` : ""}a family with no model lines (a custom provider) waits for a reset. ` +
+    `When every family left is capped, it runs on the writer's own family only if one of its model lines is eligible: ${SELF_TAIL}. ` +
+    `With no eligible line the review waits for a reset${strandedText() ? ` (${strandedText()}: no rung runs it)` : ""}; ` +
+    `${pinOnly.length ? `${andList(pinOnly.map(label))} work (no own ladder rung) runs on its own family only when the Review spawn pins one of its models, else it waits; ` : ""}` +
+    `${noSelf.length ? `${andList(noSelf.map(label))} and ` : ""}a family with no model lines (a custom provider) always waits. ` +
     "A provider/model pin into the writer's family is refused while another family is up, and a writer the server cannot resolve to a known family never gets a same-family review."
   );
 }
@@ -138,13 +191,19 @@ export function reviewLineFor(family) {
   const { reviewLines, weakest } = familyLines(fam);
   const others = reviewers.map(label);
   const when = others.length === 1 ? `${others[0]} is` : others.length === 2 ? `both are` : "all are";
-  const how = hasOwnRung(fam)
-    ? `the server runs it on ${L} instead of waiting`
-    : `the review waits for a reset unless the Review spawn pins a ${L} model (provider=${crossLineProviderOf(fam)}); then it runs on that line`;
+  const own = hasOwnRung(fam);
+  // r2 M1: unpinned, only lines with a rung run; a pin may name any review line.
+  const lines = own ? runnableReviewLines(fam) : reviewLines;
+  const stranded = own ? unrunnableReviewLines(fam) : [];
+  const how = own
+    ? `the server runs it on ${L} only if a ${L} line is eligible`
+    : `the review waits for a reset unless the Review spawn pins a ${L} model (provider=${crossLineProviderOf(fam)}); then it runs on that line if it is eligible`;
+  const tierA = lines.includes(weakest) ? `; Tier A never lands on ${cap(weakest)}` : "";
   return (
-    `${head} When ${when} capped, ${how}: a ${L} line no writer used first ` +
-    `(${reviewLines.map(cap).join(", ")}; Tier A never lands on ${cap(weakest)}), else the same line as a binding self-review ` +
-    "(logged mode=self, queues a cross-family spot-check after merge)."
+    `${head} When ${when} capped, ${how}: a ${L} line no writer used (${lines.map(cap).join(", ")}${tierA}), ` +
+    "else, once no review line is free (every one wrote, or the writer lines are unknown), the same line as a binding self-review " +
+    "(logged mode=self, queues a cross-family spot-check after merge). " +
+    `No eligible line = the review waits for a reset${stranded.length ? ` (also when the only free line is ${andList(stranded.map(cap))}: no rung runs it)` : ""}.`
   );
 }
 

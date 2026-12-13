@@ -32,7 +32,7 @@ A worker's final message is its report. The worker pack says: "Your final messag
 
 ## Review rule text
 
-The Review rule in profile notes is generated, not hand-written: `server/review-rule.mjs` holds the one family-cross rule the server routes Review by (`reviewRuleFor`: the Review chain minus every writer family, a same-family review only once every other family is capped, an unknown writer waits) and renders its text for every family from the registry (`renderReviewRule` for the lead note, `reviewLineFor` for worker profiles, `reviewerDutyText` for the Review profiles, `planningDocsReviewText` for coordinator notes). Change the rule or the registry, never the text; then append the changed default notes' hashes to `server/profile-note-history.json` and regenerate the notes in `docs/profiles/vibesquad-profiles-pack.json`.
+The Review rule in profile notes is generated, not hand-written: `server/review-rule.mjs` holds the one family-cross rule the server routes Review by (`reviewRuleFor`: the Review chain minus every writer family, a same-family review only once every other family is capped and one of its lines is eligible (else it waits), an unknown or empty writer token waits) and renders its text for every family from the registry (`renderReviewRule` for the lead note, `reviewLineFor` for worker profiles, `reviewerDutyText` for the Review profiles, `planningDocsReviewText` for coordinator notes). Change the rule or the registry, never the text; then append the changed default notes' hashes to `server/profile-note-history.json` and regenerate the notes in `docs/profiles/vibesquad-profiles-pack.json`.
 
 ## Measuring
 

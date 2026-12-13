@@ -12,6 +12,7 @@ export type ReviewRule = {
   reviewers: string[];
   self: { family: string; provider: string; capFamilies: string[] }[];
 };
+export function writerTokensOf(writers: unknown): unknown[];
 export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; routeOf?: (route: string) => string }): ReviewRule;
 export function andList(items: readonly string[]): string;
 export function reviewTable(): { writers: string[]; reviewers: string[] }[];

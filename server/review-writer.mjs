@@ -17,7 +17,7 @@ import path from "node:path";
 import { PROVIDER_IDS, PROVIDERS, REVIEW_FAMILY_IDS, isKnownProvider, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
-import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor } from "./review-rule.mjs";
+import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
@@ -82,6 +82,39 @@ export function explicitWriterFamilies(labels) {
     for (const f of parseWriterFamilies(clean(labels?.[k]))) if (!out.includes(f)) out.push(f);
   }
   return out;
+}
+
+/**
+ * r2 (rn-919b2d98d937 H2): the explicit writer tokens that name no known family, as given ("" for an empty token), so the
+ * spawn can refuse them instead of parseWriterFamilies dropping them (fail open). `raw` is one writer value (a label or the
+ * env twin): undefined = not given ([]); anything else is read by review-rule.mjs writerTokensOf (null, "" and whitespace
+ * are one empty token, an empty list piece "claude+" is one too). Legacy spellings reviewFamilyOf reads ("claude-cross",
+ * "opencode", "agy-claude", model ids) are valid tokens, exactly as parseWriterFamilies keeps them.
+ */
+export function invalidWriterTokensOf(raw) {
+  if (raw === undefined) return [];
+  const out = [];
+  for (const tok of writerTokensOf(raw)) {
+    const t = typeof tok === "string" ? tok.trim() : tok == null ? "" : String(tok).trim();
+    if (!reviewFamilyOf(t) && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+/** r2 H2: invalid tokens of every explicit writer label (WRITER_LABEL_KEYS present on `labels`, union, first-seen order). */
+export function invalidWriterTokens(labels) {
+  const out = [];
+  if (!labels || typeof labels !== "object") return out;
+  for (const k of WRITER_LABEL_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(labels, k)) continue;
+    for (const t of invalidWriterTokensOf(labels[k])) if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+/** r2 H2: the refusal text for invalid writer tokens (formatReviewWaits' unknown-writer branch, "?" for an empty token). */
+export function formatInvalidWriterRefusal(families, invalid) {
+  return formatReviewWaits({ writer: [...(families ?? []), ...invalid.map((t) => t || "?")] });
 }
 
 /** Last path segment of a cwd, lowercased ("" for a main checkout with no /worktrees/ segment). */
@@ -1022,11 +1055,14 @@ export function claudeCrossSpotCheckText({ family = "claude", branch = "", tip =
  * run of its own it adds no record (it only makes writerModelsKnown false: a cross grant becomes a binding self), and its
  * own record can only add refusals, so the grant never depends on which worktree the Review runs in.
  * B3 (`perFamily: true`, the hook's call; off keeps the pre-B3 shape): `lines` = { [family]: { writerModels, records, writerModelsKnown } } for every writer family with model lines (claude's
- * equal the top-level fields); `unresolved` = some writer run's family is unknown (writerFamiliesOfRun: no cross-line grant).
- * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean}>}
+ * equal the top-level fields); `unresolved` = some writer run's family is unknown (writerFamiliesOfRun: no cross-line grant);
+ * `invalid` (r2 H2) = explicit writer label tokens naming no known family (invalidWriterTokens; the spawn refuses).
+ * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
 export async function resolveWriterFamilies({ labels, cwd, agents, evidence, perFamily = false } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
+  // r2 H2: explicit label tokens naming no family survive resolution (perFamily `invalid`); the hook refuses on them.
+  const invalid = invalidWriterTokens(labels);
   const branches = reviewBranchesOf(labels, cwd);
   const branch = branch0(branches);
   const base = reviewRangeBaseOf(labels);
@@ -1116,7 +1152,7 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, per
     lines[fam] = { writerModels: fModels, records: fRecords, writerModelsKnown: everyHas && everyBranchExplained && unknownLines === 0 };
   }
   // tipBranch (above) = the branch the Review actually reads: the spot-check card's target (never a verdict input).
-  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(perFamily ? { lines, unresolved } : {}) };
+  const out = { families, source, branch, tipBranch, writerModels, records, writerModelsKnown, tips, ...(perFamily ? { lines, unresolved, invalid } : {}) };
   return scopes.length ? { ...out, scope: scopes.join("+") } : out;
 }
 

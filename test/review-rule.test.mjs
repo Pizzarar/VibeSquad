@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { MODEL_FAMILIES, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
-import { familyOfRoute, hasOwnRung, planningDocsReviewText, renderReviewRule, reviewLineFor, reviewRuleFor, reviewerDutyText, selfReviewCapable } from "../server/review-rule.mjs";
-import { formatReviewWaits, reviewFamilyOf } from "../server/review-writer.mjs";
+import { familyOfRoute, hasOwnRung, planningDocsReviewText, renderReviewRule, reviewLineFor, reviewRuleFor, reviewerDutyText, runnableReviewLines, selfReviewCapable, unrunnableReviewLines, writerTokensOf } from "../server/review-rule.mjs";
+import { formatReviewWaits, invalidWriterTokens, invalidWriterTokensOf, parseWriterFamilies, reviewFamilyOf } from "../server/review-writer.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES, LEAD_NOTE_BODY } from "../server/profiles.mjs";
 
@@ -82,7 +82,10 @@ test("no writer ([]) gets the whole chain and never a same-family grant", () => 
   assert.deepEqual(rule.order, [...CHAIN]);
   assert.deepEqual(rule.self, []);
   assert.equal(rule.ok, true);
-  assert.deepEqual(reviewRuleFor(null).order, [...CHAIN]);
+  // r2 (rn-919b2d98d937 H1): only [] or an omitted writer is "no writer"; an explicit null is an unknown token (below).
+  assert.deepEqual(reviewRuleFor(undefined).order, [...CHAIN]);
+  assert.equal(reviewRuleFor(null).reason, "writer-family-unknown");
+  assert.deepEqual(roleSpawnProfile("Review", {}).route.provider, CHAIN[0]);
   const r = roleSpawnProfile("Review", { writerFamilies: [] });
   assert.equal(r.route.provider, CHAIN[0]);
   assert.equal(r.reviewWaits, undefined);
@@ -92,7 +95,7 @@ test("no writer ([]) gets the whole chain and never a same-family grant", () => 
 });
 
 test("a writer value naming no known family fails closed (kind unknown), pinned or not", () => {
-  for (const bad of [["mistral"], [""], [null], ["claude", "mistral"], "mistral", "claude+mistral"]) {
+  for (const bad of [["mistral"], [""], [null], ["claude", "mistral"], "mistral", "claude+mistral", null, "", "   ", "claude+", "\t"]) {
     const why = JSON.stringify(bad);
     const rule = reviewRuleFor(bad);
     assert.equal(rule.ok, false, why);
@@ -147,4 +150,76 @@ test("rule text is rendered from the registry: no hand-written family names in r
   // Text agrees with the route: a family without an own rung is told it waits unless pinned.
   assert.match(reviewLineFor("codex"), /waits for a reset unless the Review spawn pins/);
   assert.doesNotMatch(reviewLineFor("claude"), /unless the Review spawn pins/);
+});
+
+// r2 (rn-919b2d98d937 H1): a scalar "", whitespace or null writer used to read as "no writer", so a pinned Gemini review of a
+// Gemini scope with that label went through. It is an unknown token now: the review waits, pinned or not, nothing capped.
+test("scalar empty / whitespace / null writer with a pin into any family waits (kind unknown); omitted and [] do not", () => {
+  for (const bad of [null, "", "   ", "\n"]) {
+    for (const override of [{ provider: "antigravity-cli" }, { provider: "antigravity-cli", model: "gemini-4-neon" }, { provider: "claude" }, { provider: "opencode" }]) {
+      const why = `${JSON.stringify(bad)} pin=${JSON.stringify(override)}`;
+      const r = roleSpawnProfile("Review", { writerFamilies: bad, override });
+      assert.equal(r?.reviewWaits?.kind, "unknown", why);
+      assert.equal(r.route, null, why);
+      assert.equal(r.profile, null, why);
+      assert.match(formatReviewWaits({ writer: r.reviewWaits.writer }), /writer family unknown \(\?\)/, why);
+    }
+  }
+  // The absent forms still route (the pin is honoured: nobody is "the writer's family").
+  for (const absent of [undefined, []]) {
+    const r = roleSpawnProfile("Review", { writerFamilies: absent, override: { provider: "antigravity-cli" } });
+    assert.equal(r.reviewWaits, undefined, JSON.stringify(absent));
+    assert.equal(r.route.provider, "antigravity-cli");
+  }
+  assert.deepEqual(writerTokensOf(undefined), []);
+  assert.deepEqual(writerTokensOf([]), []);
+  assert.deepEqual(writerTokensOf(null), [null]);
+  assert.deepEqual(writerTokensOf("  "), [""]);
+  assert.deepEqual(writerTokensOf("claude, gemini"), ["claude", "gemini"]);
+  assert.deepEqual(writerTokensOf("claude+"), ["claude", ""]);
+});
+
+// r2 (rn-919b2d98d937 H2): writer resolution keeps invalid explicit tokens; legacy spellings stay valid.
+test("invalidWriterTokens keeps unknown and empty label tokens; legacy writer spellings keep parsing", () => {
+  assert.deepEqual(invalidWriterTokens({ writer: "mistral" }), ["mistral"]);
+  assert.deepEqual(invalidWriterTokens({ writer: "claude+mistral" }), ["mistral"]);
+  assert.deepEqual(invalidWriterTokens({ writerFamily: "" }), [""]);
+  assert.deepEqual(invalidWriterTokens({ "writer-family": "  " }), [""]);
+  assert.deepEqual(invalidWriterTokens({ "vs.writer-family": "gemini+?" }), ["?"]);
+  assert.deepEqual(invalidWriterTokens({ branch: "x", unit: "y" }), [], "no writer label = nothing invalid");
+  assert.deepEqual(invalidWriterTokensOf(undefined), []);
+  assert.deepEqual(invalidWriterTokensOf(""), [""]);
+  for (const legacy of ["claude-cross", "opencode", "agy-claude", "anthropic", "claude-opus-5-5", "gemini-4-neon", "antigravity-cli", "codex", "gpt-5.4", "deepseek/deepseek-v4-pro", "fable", "opus"]) {
+    assert.deepEqual(invalidWriterTokens({ writer: legacy }), [], legacy);
+    assert.equal(parseWriterFamilies(legacy).length, 1, legacy);
+  }
+  assert.deepEqual(parseWriterFamilies("claude-cross"), ["claude"]);
+  assert.deepEqual(parseWriterFamilies("opencode"), ["deepseek"]);
+});
+
+// r2 (rn-919b2d98d937 M1): the same-family fallback is conditional on an eligible line, and the text says so.
+test("a Neon-written Gemini review with Claude and DeepSeek capped waits (Flash has no rung), and the text describes that wait", () => {
+  assert.deepEqual(runnableReviewLines("gemini"), ["neon"]);
+  assert.deepEqual(unrunnableReviewLines("gemini"), ["flash"]);
+  const neon = { models: ["neon"], records: [["neon"]], modelsKnown: true };
+  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", "deepseek"]) });
+  assert.ok(r.reviewWaits, "Neon-written Gemini scope must wait");
+  assert.equal(r.route?.crossLine, undefined);
+  // Every family's worker line and the lead rule: conditional on an eligible line, and the wait is described.
+  for (const f of REVIEW_FAMILY_IDS.filter(selfReviewCapable)) {
+    const line = reviewLineFor(f);
+    assert.doesNotMatch(line, /instead of waiting/, f);
+    assert.match(line, /only if a .* line is eligible|unless the Review spawn pins/, f);
+    assert.match(line, /No eligible line = the review waits for a reset/, f);
+    for (const l of unrunnableReviewLines(f)) if (hasOwnRung(f)) assert.match(line, new RegExp(`only free line is .*${l}`, "i"), `${f} ${l}`);
+  }
+  assert.match(reviewLineFor("gemini"), /a Gemini line no writer used \(Neon\)/);
+  const rule = renderReviewRule();
+  assert.doesNotMatch(rule, /instead of waiting/);
+  assert.match(rule, /only if one of its model lines is eligible/);
+  assert.match(rule, /With no eligible line the review waits for a reset \(Gemini work whose only free review line is Flash/);
+  // A Flash-written scope (neon free, has a rung) does run on Gemini: the text's cross case.
+  const flash = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: oneLine("gemini") }, caps: capsOf(["claude", "deepseek"]) });
+  assert.equal(flash.reviewWaits, undefined);
+  assert.equal(flash.route.crossLine.mode, "cross");
 });
