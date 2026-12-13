@@ -3,6 +3,8 @@
 // `vs.route` = the route text, ending in ` why=<reason>`. Pure, no node imports: the drawer header (src/DrawerHeader.tsx),
 // spawn_worker (server/mcp/tools.mjs) and the hook all share it.
 
+import { PROVIDERS, ROUTE_POOLS, familyLabel } from "./provider-registry.mjs";
+
 /** The reason values, by name, so the UI (badge, chip) and the server use the same words. */
 export const SPAWN_REASON = Object.freeze({
   LADDER: "ladder",
@@ -68,7 +70,10 @@ export function routeSoftReason(routeText) {
 }
 
 /** Provider id -> the one name the UI uses for it (also src/roleSpawn.ts PROVIDER_NAME). */
-export const PROVIDER_DISPLAY_NAME = { claude: "Claude", "agy-claude": "Claude (AGY)", "antigravity-cli": "Gemini", opencode: "OpenCode" };
+export const PROVIDER_DISPLAY_NAME = Object.fromEntries([
+  ...Object.entries(PROVIDERS).map(([id, p]) => [id, p.routeLabel ?? p.label]),
+  ...Object.entries(ROUTE_POOLS).map(([id, pool]) => [id, pool.label ?? familyLabel(pool.family || id)]),
+]);
 const displayName = (id) => PROVIDER_DISPLAY_NAME[id] ?? id;
 
 /**

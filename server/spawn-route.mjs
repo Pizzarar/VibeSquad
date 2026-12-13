@@ -13,7 +13,7 @@
 //   read-only and the server refuses legacy writes that would change a role (roles-api.mjs legacyProfilesConflict).
 import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
-import { QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
+import { disabledFamilies, QUOTA_FAILOVER_THRESHOLD, isInterruptibleWork, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROUTE_POOLS, PROVIDER_IDS, DEFAULT_TIER_LADDER, registryRow, automaticRung, crossLineProviderOf } from "./provider-registry.mjs";
 import {
@@ -21,6 +21,7 @@ import {
   ALLOW_MAIN_CHECKOUT_LABEL,
   REVIEW_ROLES,
   ROLE_TABLE,
+  LEGACY_HOP_PROFILES,
   WRITER_ROLES,
   formatMainCheckoutWriterRefusal,
   hasMainCheckoutOptOut,
@@ -51,6 +52,7 @@ export {
 /** Labels every routed spawn is stamped with (plus `profile` = the role or old profile name, and `wf`). */
 export const ROUTE_STAMP_LABELS = Object.freeze(["provider", "model", "tier", "stakes"]);
 
+const LEGACY_CROSS_FAMILY = ROUTE_POOLS[AGY_CLAUDE_FAMILY].family;
 const ROUTE_FAMILIES = Object.keys(DEFAULT_TIER_LADDER);
 
 /**
@@ -60,6 +62,14 @@ const ROUTE_FAMILIES = Object.keys(DEFAULT_TIER_LADDER);
 export function runnerProviderOf(family) {
   // B6: every route pool names its runner (agy-claude -> antigravity-cli, opencode-qwen / opencode-llama -> opencode).
   return ROUTE_POOLS[family]?.runner ?? family;
+}
+
+export function disabledRoutes(profilesPath) {
+  const disabled = disabledFamilies({ profilesPath });
+  for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
+    if (disabled.has(pool.runner)) disabled.add(id);
+  }
+  return disabled;
 }
 
 /**
@@ -112,7 +122,9 @@ export function cappedFamilies(usageList, extra = [], opts = {}) {
     if (f) fams.add(f);
   }
   const list = Array.isArray(usageList) ? usageList : [];
-  return [...fams].filter((f) => isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, opts).overQuota);
+  // The router reads configuration disables separately, even if a disabled pool also has a real quota cap.
+  const quotaOnly = { ...opts, disabledProviders: [] };
+  return [...fams].filter((f) => isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, quotaOnly).overQuota);
 }
 
 /**
@@ -168,7 +180,8 @@ export function reviewTierARefusal(name, model) {
  *     id) is ignored here, as before (the hook's caller-model rule decides it).
  *   - the caller's provider is capped/over quota: failover still hops along the role's list (the caller's model is kept
  *     only when it belongs to the hop's family). `override.hopped` + `explicitCapped` report it. Every provider capped =
- *     the caller's provider is kept.
+ *     the caller's provider is kept. A configuration disable always wins, including for review pins:
+ *     use the enabled walk even if capped, or refuse with provider-disabled when it has no provider.
  *   - provider + a model of ANOTHER family (provider=claude model=gemini-4-neon; isForeignModel): the model is dropped,
  *     the provider is kept and its ladder rung applies, as the hook does for a caller model (r2, rn-a5cd265243b5 L1).
  *   Returned `override` = {provider, model, hopped, modelDropped} (null when no override applied): the hook stamps
@@ -227,9 +240,12 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (writerRoute.size && order.length !== order0.length) {
     table = { ...table, [found0.key]: { ...found0.role, providers: [...order] } };
   }
+  // Keep disabled routes out of the walk even when every enabled route is
+  // capped. Preserve the original order for the review wait explanation.
+  const disabled = disabledRoutes(profilesPath);
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
-  const preferCapped = Boolean(fam && capList.some((c) => routeProviderFamily(c) === fam));
+  const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => routeProviderFamily(c) === fam)));
   const preferSoftCapped = Boolean(
     fam && !isInterruptibleWork({ stakes, kind, role: found0.key }) && softList.some((c) => routeProviderFamily(c) === fam),
   );
@@ -249,7 +265,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   }
   const found = roleNameHit(hint, table);
   const rungs = ladder ?? loadTierLadder();
-  const base = { role: found.key, lane, stakes, kind, caps, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude) };
+  const base = { role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude) };
   const ovModelRaw = String(override?.model ?? "").trim();
   const tierAPin = isReviewRole(found.key) && [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes));
   const tierAWait = (model) => ({
@@ -269,8 +285,15 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && ovModelFam && rungs[ovModelFam]) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
-  if (!route?.provider) {
-    // idea-1517: the writer's family was the whole Review chain: nothing may review it here.
+  if (route?.reason === "provider-disabled") {
+    return {
+      profile: null, route, reason: route.reason, explicitCapped: false,
+      override: { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: true, reason: route.reason },
+    };
+  }
+  // A fully disabled independent chain can still qualify for the existing
+  // cross-line verdict. Never return a disabled route as the all-capped pick.
+  if (!route?.provider && !(writers.length && order.some(p => disabled.has(routeProviderFamily(p))))) {
     if (writers.length && !explicit) return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "capped", writer: writers, pinned: "", waitingOn: [] } };
     return null;
   }
@@ -278,7 +301,10 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   let applied = null;
   if (explicit) {
     applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: false };
-    if (route.reasons.includes("explicit-capped")) {
+    if (route.disabledOverride) {
+      applied.hopped = true;
+      explicit = null; // apply ordinary writer-family waits to the replacement review
+    } else if (route.reasons.includes("explicit-capped")) {
       if (isReviewRole(found.key)) {
         // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider families;
         // keep route.capped = true and signal refusal so the caller returns a clear error.
@@ -308,10 +334,10 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
     if (explicit && (writers.includes(reviewFamilyOf(ovProvider, ovModel)) || writers.includes(landed))) {
       // A pin (provider and/or model) naming the writer's own family: same rule, no failover (idea-1414 keeps pins in-family).
       reviewWaits = { kind: "pinned", writer: writers, pinned: ovProvider || ovModel || route.provider, waitingOn: [] };
-    } else if (!explicit && (!order.length || route.capped || writers.includes(landed))) {
+    } else if (!explicit && (!order.length || !route.provider || route.capped || writers.includes(landed))) {
       // Every remaining review family is hard-capped (or none is left): wait, never substitute a same-family reviewer.
       // disabled-wait-reason: a providers.disabled family never resets; list it apart (kind "disabled" when nothing else is waited on).
-      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))], profilesPath ? { profilesPath } : {});
+      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))], { disabledProviders: [...disabled] });
       reviewWaits = { kind: waitingOn.length || !disabledOn.length ? "capped" : "disabled", writer: writers, pinned: "", waitingOn, ...(disabledOn.length ? { disabledOn } : {}) };
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
@@ -319,7 +345,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
     // idea-2217: or, when no line is free of the writers (or the models are unknown), the same line (binding self-review).
     // B3: the same for ANY writer family with line data (`crossLines`): its own model lines, once every other review-chain
     // family is capped (crossLineBlocker). Writer families are tried in their order; the first refusal names the hint.
-    const lineData = crossLines ?? (claudeCross ? { claude: claudeCross } : null);
+    const lineData = crossLines ?? (claudeCross ? { [LEGACY_CROSS_FAMILY]: claudeCross } : null);
     if (reviewWaits && lineData) {
       let refused = "";
       let refusedFamily = "";
@@ -336,14 +362,15 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
         }
       }
       // crossFamily (B3): whose lines the reason names (formatReviewWaits family); claude keeps the idea-2217 shape.
-      if (reviewWaits && refused) reviewWaits = { ...reviewWaits, crossReason: refused, ...(refusedFamily !== "claude" ? { crossFamily: refusedFamily } : {}) };
+      if (reviewWaits && refused) reviewWaits = { ...reviewWaits, crossReason: refused, ...(refusedFamily !== LEGACY_CROSS_FAMILY ? { crossFamily: refusedFamily } : {}) };
     }
     const skipped = order0.some((p) => writerRoute.has(routeProviderFamily(p)));
     route = { ...route, writerFamilies: [...writers], ...(skipped ? { writerSkip: label } : {}) };
   }
+  if (!route.provider) return { profile: null, route: null, explicitCapped, override: applied, reviewWaits };
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
-  if (armModelId && registryRow(armModelId)?.status === "active" && !explicit && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
+  if (armModelId && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
@@ -388,6 +415,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     ...(Array.isArray(data.records) ? { records: data.records } : {}),
     writerModelsKnown: data.modelsKnown === true,
     caps,
+    disabled: base.disabled,
     stakes,
   };
   if (crossLineBlocker(pre)) return null;
@@ -400,7 +428,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
   else {
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
     for (const t of [first, "top", "mid", "cheap"]) {
-      if (family === "claude" && t === "top" && stakesTier(stakes) !== "top") continue;
+      if (family === LEGACY_CROSS_FAMILY && t === "top" && stakesTier(stakes) !== "top") continue;
       const m = rungs?.[provider]?.[t]?.model;
       if (m && automaticRung(provider, t, found.key, m, first) && !picks.includes(m)) picks.push(m);
     }
@@ -429,7 +457,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
   if (!v.ok) return null;
   const info = { reviewer: v.reviewer, mode: v.mode, model: route.model, writers: [...knownLines] };
   // route.crossLine (B3, any family) + route.claudeCross (the idea-1798 shape, claude only).
-  return { ...route, crossLine: { family, ...info }, ...(family === "claude" ? { claudeCross: info } : {}) };
+  return { ...route, crossLine: { family, ...info }, ...(family === LEGACY_CROSS_FAMILY ? { claudeCross: info } : {}) };
 }
 
 /**
@@ -456,14 +484,15 @@ export function roleMcpExtras(name, profiles, provider, profilesPath) {
  * @param {string} name
  * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], explicitModel?: string, stakesLadder?: Record<string, any>}} [opts]
  */
-export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], explicitModel, stakesLadder } = {}) {
+export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], explicitModel, stakesLadder, profilesPath } = {}) {
   if (!legacyProfileRole(name)) return null;
   // The hook applies the user's stakes-ladder.json override on top of the landed profile: the replay must too.
   const sl = stakesLadder ?? loadStakesLadder();
-  const route = resolveRoute({ role: name, lane, stakes, kind, caps, softCaps, unknown, stakesLadder: sl });
+  const base = { role: name, lane, stakes, kind, caps, softCaps, unknown, stakesLadder: sl, disabled: disabledRoutes(profilesPath) };
+  const route = resolveRoute(base);
   if (!route) return null;
   const exModel = String(explicitModel ?? "").trim();
-  const probe = exModel ? resolveRoute({ role: name, lane, stakes, kind, caps, softCaps, unknown, stakesLadder: sl, explicit: { model: exModel } }) : null;
+  const probe = exModel ? resolveRoute({ ...base, explicit: { model: exModel } }) : null;
   return { route, explicitCapped: Boolean(probe?.reasons?.includes("explicit-capped")) };
 }
 
@@ -493,7 +522,7 @@ export function legacyDeepSeekReroute(name, { capped, profile, stakes } = {}) {
   const hit = legacyProfileRole(name);
   const entry = hit ? LEGACY_DEEPSEEK_PIN_ROUTES[hit.name] : null;
   if (!entry) return null;
-  if (profile && routeProviderFamily(profile.provider || profile.model) !== "opencode") return null;
+  if (profile && routeProviderFamily(profile.provider || profile.model) !== LEGACY_HOP_PROFILES[hit.name].provider) return null;
   if (!armCapped("dsp", capped ?? {})) return null;
   const s = normalizeStakes(stakes);
   return { name: hit.name, alias: hit.alias, role: entry.role, stakes: s.startsWith("tierA-") ? s : entry.stakes };

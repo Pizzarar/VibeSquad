@@ -108,6 +108,7 @@ export const Field = ({ label, children }: { label: string; children: React.Reac
 function roleBadges(roleKey: string, roleDef: { name: string; tier: string; providers: string[] }, ladder: Parameters<typeof landingPick>[1], stakes: string, override: Override | null, quota: QuotaCaps, lane: string): { badges: [string, string][]; note: string; viaTitle?: string } {
   // C fu1 L2: soft-capped + no-row families from the same roles GET as `capped`, so the badge matches the server route.
   const l = roleLandingPick(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane);
+  if (l.refused && !l.provider) return { badges: [["via", l.via], ["stakes", stakes]], note: "No enabled provider is available for this role." };
   return { badges: [["provider/model", `${providerName(l.provider)}/${l.model}`], ["via", l.via], ["stakes", stakes]], note: l.allCapped ? allCappedNote(l.provider) : "", viaTitle: l.detail };
 }
 
@@ -134,9 +135,9 @@ function ModelOverrideSelect({ role, ladder, value, onChange }: { role: { name: 
 
 export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; onClose: () => void; onCreated: (id: string) => void }) {
   const { agents, workspaces } = usePaseo();
-  const { profiles, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, softCapped, quotaUnknown } = useProfiles();
+  const { profiles, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown } = useProfiles();
   const capped = cappedState ?? [];
-  const quota: QuotaCaps = { capped, softCapped, quotaUnknown };
+  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown };
   useEffect(() => void fetchRoles(), []); // R2: fresh caps each time the modal opens
   const roles = rolesState ?? DEMO_ROLES;
   const ladder = ladderState ?? DEMO_LADDER;
@@ -697,9 +698,9 @@ export function AddBuddyModal({
   onOpenExisting?: (id: string) => void;
 }) {
   const { agents, workspaces } = usePaseo();
-  const { profiles, providers, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, softCapped, quotaUnknown } = useProfiles();
+  const { profiles, providers, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown } = useProfiles();
   const capped = cappedState ?? [];
-  const quota: QuotaCaps = { capped, softCapped, quotaUnknown };
+  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown };
   useEffect(() => void fetchRoles(), []);
   const roles = rolesState ?? DEMO_ROLES;
   const ladder = ladderState ?? DEMO_LADDER;

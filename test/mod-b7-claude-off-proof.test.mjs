@@ -16,7 +16,7 @@ import { performBrainstormRestart, resetBrainstormRestartState } from "../server
 import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
 import { LLAMA_MID_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
 import { clearCustomProviders } from "../server/provider-registry.mjs";
-import { isProviderDisabled, resetDisabledCache } from "../server/provider-failover.mjs";
+import { disabledFamilies, isProviderDisabled, resetDisabledCache } from "../server/provider-failover.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
 import { reviewFamilyOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { cappedFamilies, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -86,7 +86,8 @@ function assertNonClaude({ provider, model }, role) {
 test("B7 setup: claude is off, the echo provider is registered", proofEnv((e) => {
   assert.equal(isProviderDisabled("claude"), true);
   assert.equal(isProviderDisabled("echo-acp"), false);
-  assert.deepEqual(cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }).sort(), ["agy-claude", "claude"]);
+  assert.deepEqual([...disabledFamilies({ profilesPath: e.profilesPath })].sort(), ["agy-claude", "claude"]);
+  assert.deepEqual(cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }), []);
 }));
 
 test("B7 Lead handoff and Buddy restart follow the role chain, not Claude", proofEnv(async (e) => {
@@ -179,7 +180,6 @@ const CAP_SETS = [
 ];
 
 test("B7 Review routing: every writer family gets a non-Claude reviewer from another family, or a reasoned wait", proofEnv((e) => {
-  const claudeCaps = cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath });
   const matrix = [];
   for (const [family, provider, model] of WRITERS) {
     const unit = `b7-${family}-unit`;
@@ -189,7 +189,7 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
     for (const set of CAP_SETS) {
       // Like the hook (agent-duties.ts ~2629): pass the writer's model lines. qwen/llama wrote on the hosted mid line.
       const crossLines = family === "qwen" || family === "llama" ? { [family]: { models: [hostedLine(family)], records: [[hostedLine(family)]], modelsKnown: true } } : null;
-      const r = roleSpawnProfile("Review", { caps: [...claudeCaps, ...set.caps], writerFamilies: writers, crossLines });
+      const r = roleSpawnProfile("Review", { profilesPath: e.profilesPath, caps: set.caps, writerFamilies: writers, crossLines });
       const cell = `${family} / ${set.name}`;
       if (r?.reviewWaits) {
         // disabled-wait-reason: the disabled claude is listed apart (disabledOn), never as a "capped" family.
@@ -227,7 +227,7 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
 }));
 
 test("B7 Qwen/Llama review requires a pin when the active chain is down, including tierA", proofEnv((e) => {
-  const caps = [...cappedFamilies([], [], { ignoreDiskCaps: true, profilesPath: e.profilesPath }), "antigravity-cli", "codex"];
+  const caps = ["antigravity-cli", "codex"];
   for (const [family, , mid] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
     const lines = (models, records) => ({ [family]: { models, records, modelsKnown: true } });
     const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], caps, override: { provider: "opencode", model: mid }, ...opts });

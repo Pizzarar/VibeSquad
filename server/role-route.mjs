@@ -6,10 +6,10 @@
 // Legacy profile names (Workaround, removed in P5f) do NOT use the tier ladder: they replay today's routing exactly
 // (failover hop profiles + the old per-stakes ladder), with the Review ceiling applied to legacy model defaults.
 import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
-import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
-import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "./model-ids.mjs";
+import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
+import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
-import { ROUTE_POOLS, poolOfRun, automaticRung, registryRow } from "./provider-registry.mjs";
+import { PROVIDERS, ROUTE_POOLS, poolOfRun, automaticRung, registryRow } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -26,200 +26,70 @@ export { routeProviderFamily };
 /** R10 agy-claude pool (registry ROUTE_POOLS): runs on `runner`, sits just before its `direct` provider in worker walks. */
 const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
 
-/**
- * The 10 roles (8 from the 12 profiles in use 2026-11-17, + planner in R1, + ux-review in R1 fu). `providers` is the preference order walked on cap/quota, read
- * from the role-keyed chain table (server/provider-failover.mjs ROLE_PROVIDER_CHAINS, R1): the same three hops the old
- * names' COUNTERPART_PROFILES + ROLE_FAILOVER_CHAINS land on.
- * `modes[provider]` = {modeId, effort}: copied from the profile today's failover lands on for that role + provider;
- * effort is the fallback used only when the tier rung has none.
- * `hidden: true` = resolves and routes as usual but is left out of role listings (`vs profiles`, Settings pickers):
- * work-order is the old DSP-first lane kept for old names and explicit requests (R1); new spawns pick implement.
- */
+// Modes belong to the runner, including for pools that share a runner.
+// A rung's effort takes precedence over these profile defaults.
+function roleDefinition(key, name, tier) {
+  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => [id, {
+    modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
+    effort: tier === "cheap" ? p.cheapEffort ?? "low" : p.roleEffort ?? "medium",
+  }]));
+  return { name, tier, providers: roleChain(key), modes };
+}
+
 export const ROLE_TABLE = deepFreeze({
-  lead: {
-    name: "Lead",
-    tier: "top",
-    providers: roleChain("lead"),
-    modes: {
-      claude: { modeId: "auto", effort: "medium" }, // Lead - Claude
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Lead - Gemini
-      opencode: { modeId: "build", effort: "high" }, // Senior Reasoning - DSP
-    },
-  },
-  brainstorm: {
-    name: "Brainstorm",
-    tier: "top",
-    providers: roleChain("brainstorm"),
-    modes: {
-      claude: { modeId: "auto", effort: "medium" }, // Brainstorm - Claude
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Brainstorm - Gemini
-      opencode: { modeId: "build", effort: "high" }, // Senior Reasoning - DSP
-    },
-  },
-  planner: {
-    // R1: planning/spec work (old Planner - Sonnet, Spec - Opus) gets its own role instead of riding implement.
-    name: "Planner",
-    tier: "mid",
-    providers: roleChain("planner"),
-    modes: {
-      claude: { modeId: "auto", effort: "medium" }, // Planner - Sonnet
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Lead - Gemini
-      opencode: { modeId: "build", effort: "high" }, // Senior Reasoning - DSP
-    },
-  },
-  implement: {
-    name: "Implement",
-    tier: "mid",
-    providers: roleChain("implement"),
-    modes: {
-      codex: { modeId: "default", effort: "medium" },
-      claude: { modeId: "auto", effort: "medium" }, // Implement - Sonnet
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Lead - Gemini / Implement - Gemini (trial)
-      opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
-    },
-  },
-  "work-order": {
-    name: "Work Order",
-    tier: "mid",
-    hidden: true,
-    providers: roleChain("work-order"),
-    modes: {
-      opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
-      claude: { modeId: "auto", effort: "medium" }, // Implement - Sonnet
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Lead - Gemini
-    },
-  },
-  review: {
-    // EXP4 (d9692a36): Gemini stays the default reviewer.
-    name: "Review",
-    tier: "mid",
-    providers: roleChain("review"),
-    modes: {
-      "antigravity-cli": { modeId: "default", effort: "medium" }, // Review - Gemini
-      codex: { modeId: "default", effort: "medium" },
-      claude: { modeId: "auto", effort: "medium" }, // Review - Sonnet
-      opencode: { modeId: "build", effort: "high" }, // Work Order - DSP / Senior Reasoning - DSP
-    },
-  },
-  "ux-review": {
-    // R1 fu (UX_REVIEW_PER_R1A owner decision 2): the old "UX Reviewer - Opus" profile as its own visible role. Judges the
-    // whole window after UI merges. The soft line applies, same as Review.
-    name: "UX Review",
-    tier: "mid",
-    providers: roleChain("ux-review"),
-    modes: {
-      claude: { modeId: "auto", effort: "medium" }, // UX Reviewer - Opus
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Art Director - Gemini (writes its UX_REVIEW doc + shots)
-    },
-  },
-  "pre-check": {
-    name: "Pre-check",
-    tier: "cheap",
-    providers: roleChain("pre-check"),
-    modes: {
-      "antigravity-cli": { modeId: "default", effort: "low" }, // Pre-check - Flash
-      claude: { modeId: "auto", effort: "low" }, // Check - Haiku
-      opencode: { modeId: "plan", effort: "default" }, // Audit - DSF (read-only)
-    },
-  },
-  "art-director": {
-    name: "Art Director",
-    tier: "mid",
-    providers: roleChain("art-director"),
-    modes: {
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Art Director - Gemini
-      claude: { modeId: "auto", effort: "medium" }, // Art Painter - Opus
-      opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
-    },
-  },
-  "art-painter": {
-    name: "Art Painter",
-    tier: "mid", // Tier A stakes select the top rung.
-    providers: roleChain("art-painter"),
-    modes: {
-      claude: { modeId: "auto", effort: "medium" }, // Art Painter defaults to Sonnet.
-      "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Art Director - Gemini
-      opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
-    },
-  },
+  lead: roleDefinition("lead", "Lead", "top"),
+  brainstorm: roleDefinition("brainstorm", "Brainstorm", "top"),
+  planner: roleDefinition("planner", "Planner", "mid"),
+  implement: roleDefinition("implement", "Implement", "mid"),
+  "work-order": { ...roleDefinition("work-order", "Work Order", "mid"), hidden: true },
+  review: roleDefinition("review", "Review", "mid"),
+  "ux-review": roleDefinition("ux-review", "UX Review", "mid"),
+  "pre-check": roleDefinition("pre-check", "Pre-check", "cheap"),
+  "art-director": roleDefinition("art-director", "Art Director", "mid"),
+  "art-painter": roleDefinition("art-painter", "Art Painter", "mid"),
 });
 
-/**
- * Every old profile name and every profile today's failover can land on from one, with the provider/model/effort/mode
- * each spawns with at normal stakes (DEFAULT_PACK_PROFILES + the user-file-only "Implement - Gemini (trial)"). Legacy pins.
- */
+// Legacy names are pins. Replay the shipped profile's exact mode, effort and model,
+// including for retired models. The user-file-only trial shared the lead's settings.
+const packPins = DEFAULT_PACK_PROFILES.filter(p => Object.hasOwn(LEGACY_PROFILE_ROLES, p.name));
+const pin = p => ({ provider: p.provider, model: p.model, effort: p.thinkingOptionId, modeId: p.modeId });
 export const LEGACY_HOP_PROFILES = deepFreeze({
-  "Lead - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
-  "Lead - Claude": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
-  "Lead - Gemini": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" },
-  "Brainstorm - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
-  "Brainstorm - Claude": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
-  "Brainstorm - Gemini": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" },
-  "Implement - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
-  "Implement - Gemini (trial)": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" },
-  "Work Order - DSP": { provider: "opencode", model: "deepseek/deepseek-v4-pro", effort: "high", modeId: "build" },
-  "Review - Gemini": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "default" },
-  "Review - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
-  "Pre-check - Flash": { provider: "antigravity-cli", model: GEMINI_CHEAP_MODEL, effort: "low", modeId: "default" },
-  "Art Director - Gemini": { provider: "antigravity-cli", model: GEMINI_TOP_MODEL, effort: "medium", modeId: "accept-edits" },
-  "Art Painter - Opus": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
-  "Check - Haiku": { provider: "claude", model: "claude-haiku-5-5", effort: "low", modeId: "auto" },
-  "Audit - DSF": { provider: "opencode", model: "deepseek/deepseek-flash", effort: "default", modeId: "plan" },
-  "Senior Reasoning - DSP": { provider: "opencode", model: "deepseek/deepseek-v4-pro", effort: "high", modeId: "build" },
-  // P5b: the rest of the shipped pack (chain-only names in ROLE_FAILOVER_CHAINS + their hops).
-  "Spec - Opus": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
-  "Planner - Sonnet": { provider: "claude", model: "claude-sonnet-5-5", effort: "medium", modeId: "auto" },
-  "Implement - Opus": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
-  "Mechanical - DSF": { provider: "opencode", model: "deepseek/deepseek-flash", effort: "default", modeId: "build" },
-  "Scout - Flash": { provider: "antigravity-cli", model: GEMINI_CHEAP_MODEL, effort: "low", modeId: "plan" },
-  "UX Reviewer - Opus": { provider: "claude", model: "claude-opus-5-5", effort: "medium", modeId: "auto" },
+  ...Object.fromEntries(packPins.map(p => [p.name, pin(p)])),
+  "Implement - Gemini (trial)": pin(packPins.find(p => p.name === "Lead - Gemini")),
 });
 
-/**
- * Old profile name -> `via`: the profile today's failover lands on per provider, in walk order (own profile, then the
- * first uncapped hop), replayed against today's 12-profile user file. Each hop pins provider/model/effort/mode and the
- * old per-stakes ladder applies on top, so an old name routes exactly as today under any caps and stakes.
- */
-const LEGACY_VIA = {
-  "Lead - Sonnet": ["Lead - Sonnet", "Lead - Gemini", "Senior Reasoning - DSP"],
-  "Lead - Claude": ["Lead - Claude", "Lead - Gemini", "Senior Reasoning - DSP"],
-  "Lead - Gemini": ["Lead - Gemini", "Lead - Claude", "Senior Reasoning - DSP"],
-  "Brainstorm - Sonnet": ["Brainstorm - Sonnet", "Brainstorm - Gemini", "Senior Reasoning - DSP"],
-  "Brainstorm - Claude": ["Brainstorm - Claude", "Brainstorm - Gemini", "Senior Reasoning - DSP"],
-  "Brainstorm - Gemini": ["Brainstorm - Gemini", "Brainstorm - Claude", "Senior Reasoning - DSP"],
-  "Implement - Sonnet": ["Implement - Sonnet", "Lead - Gemini", "Work Order - DSP"],
-  "Implement - Gemini (trial)": ["Implement - Gemini (trial)", "Implement - Sonnet", "Work Order - DSP"],
-  "Work Order - DSP": ["Work Order - DSP", "Implement - Sonnet", "Lead - Gemini"],
-  "Review - Gemini": ["Review - Gemini", "Review - Sonnet", "Work Order - DSP"],
-  "Review - Sonnet": ["Review - Sonnet", "Review - Gemini", "Senior Reasoning - DSP"],
-  "Pre-check - Flash": ["Pre-check - Flash", "Check - Haiku", "Audit - DSF"],
-  "Art Director - Gemini": ["Art Director - Gemini", "Art Painter - Opus", "Work Order - DSP"],
-  "Art Painter - Opus": ["Art Painter - Opus", "Art Director - Gemini", "Work Order - DSP"],
-  // P5b: the rest of the shipped pack (chain-only names in ROLE_FAILOVER_CHAINS).
-  "Spec - Opus": ["Spec - Opus", "Lead - Gemini", "Senior Reasoning - DSP"],
-  "Planner - Sonnet": ["Planner - Sonnet", "Lead - Gemini", "Senior Reasoning - DSP"],
-  "Implement - Opus": ["Implement - Opus", "Lead - Gemini", "Work Order - DSP"],
-  "Senior Reasoning - DSP": ["Senior Reasoning - DSP", "Lead - Gemini", "Implement - Sonnet"],
-  "Mechanical - DSF": ["Mechanical - DSF", "Pre-check - Flash", "Check - Haiku"],
-  "UX Reviewer - Opus": ["UX Reviewer - Opus", "Work Order - DSP", "Review - Gemini"],
-  "Check - Haiku": ["Check - Haiku", "Pre-check - Flash", "Audit - DSF"],
-  "Audit - DSF": ["Audit - DSF", "Scout - Flash", "Implement - Sonnet"],
-  "Scout - Flash": ["Scout - Flash", "Implement - Sonnet", "Work Order - DSP"],
-};
+// Only shipped pins can replay an old profile hop. Walk the registry in role
+// order, selecting a same-role profile where available. These historical names
+// borrowed another role's profile (or a specific variant of it).
+function legacyVia(name, role) {
+  const first = LEGACY_HOP_PROFILES[name];
+  const mechanical = name === "Mechanical - DSF";
+  const source = mechanical ? "pre-check" : role === "ux-review" ? "review" : role;
+  // Senior Reasoning historically used the coordinator preference for its fallback.
+  const chain = roleChain(name === "Senior Reasoning - DSP" ? "lead" : source);
+  const via = [name];
+  for (const provider of chain) {
+    if (provider === first.provider) continue;
+    const candidates = packPins.filter(p => p.provider === provider);
+    const byRole = key => candidates.find(p => LEGACY_PROFILE_ROLES[p.name] === key);
+    const profile = (name === "Audit - DSF" && candidates.find(p => p.name === "Scout - Flash"))
+      || (["Audit - DSF", "Scout - Flash"].includes(name) && byRole("implement"))
+      || byRole(source)
+      || (role.startsWith("art-") && candidates.find(p => LEGACY_PROFILE_ROLES[p.name].startsWith("art-")))
+      || byRole("implement") || byRole("lead");
+    if (profile) via.push(profile.name);
+  }
+  return via;
+}
 
-/**
- * Legacy profile name -> {role, via}. The role is the legacy alias table's role column (profiles.mjs
- * LEGACY_PROFILE_ROLES); aliases reach an entry through LEGACY_PROFILE_ALIASES. Covers every old name.
- * Workaround: removed in P5f.
- */
-export const LEGACY_ROUTES = deepFreeze(
-  Object.fromEntries(Object.entries(LEGACY_VIA).map(([name, via]) => [name, { role: LEGACY_PROFILE_ROLES[name], via }])),
-);
+export const LEGACY_ROUTES = deepFreeze(Object.fromEntries(
+  Object.entries(LEGACY_PROFILE_ROLES).map(([name, role]) => [name, { role, via: legacyVia(name, role) }]),
+));
 
 /** A copy of the role's failover chain (ROLE_PROVIDER_CHAINS), so ROLE_TABLE never aliases the shared table. */
 function roleChain(key) {
   const chain = ROLE_PROVIDER_CHAINS[key];
-  if (!chain?.length) throw new Error(`role-route: no failover chain for role "${key}"`);
+  if (!chain) throw new Error(`role-route: no failover chain for role "${key}"`);
   return [...chain];
 }
 
@@ -327,7 +197,7 @@ export function isReviewRole(nameOrKey, opts) {
 export function legacyReviewMidRung(provider, model, stakes) {
   if (!reviewModelRequiresTierA(model, stakes)) return null;
   const agy = spawnFamily(provider, model) === AGY_CLAUDE_FAMILY;
-  return DEFAULT_TIER_LADDER[agy ? AGY_CLAUDE_FAMILY : "claude"].mid;
+  return DEFAULT_TIER_LADDER[agy ? AGY_CLAUDE_FAMILY : AGY_POOL.direct].mid;
 }
 
 /** idea-1331: worker roles that commit code/assets and must run in a linked worktree, never a repo's shared main checkout. */
@@ -363,7 +233,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**
  * @param {object}  input
@@ -371,6 +241,7 @@ const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped"
  * @param {string} [input.stakes]   tierA-security | tierA-invariant | normal | mechanical; missing/unknown = normal
  * @param {object} [input.explicit] caller-passed {provider, model, effort | thinkingOptionId, modeId}; each given field wins
  * @param {Iterable<string>|Record<string, boolean>} [input.caps] capped/over-quota providers (any alias)
+ * @param {Set<string>} [input.disabled] disabled route ids, excluded even from the all-capped fallback
  * @param {string} [input.kind]     labels.kind (docs | audit | spike | pre-check = interruptible: the soft line never applies)
  * @param {Iterable<string>|Record<string, string|boolean>} [input.softCaps] families past their soft line (under hard), name -> reason
  * @param {Iterable<string>} [input.unknown] families with no fresh quota row; ranked after known-under-soft while the soft line is in play
@@ -381,12 +252,12 @@ const REASON_ORDER = ["explicit-capped", "explicit", "legacy-name", "all-capped"
  * @returns {null | {provider, model, effort, modeId, tier, reason, reasons, capped, stakes, role, legacy, alias, hop}}
  *   hop = the legacy profile name the walk landed on (legacy names only, else null).
  *   null = unknown role and no explicit provider (caller keeps its request). `reason` is the primary one, in precedence
- *   explicit-capped > explicit > legacy-name > all-capped > failover > stakes > default; `reasons` lists all that
+ *   provider-disabled > explicit-capped > explicit > legacy-name > all-capped > failover > stakes > default; `reasons` lists all that
  *   applied. `capped` = the returned provider is capped: "all-capped" (every hop capped, so the first is kept, as today)
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCaps, unknown, ladder, stakesLadder, directClaude = false } = {}, opts = {}) {
+export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, ladder, stakesLadder, directClaude = false } = {}, opts = {}) {
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
   const exModel = nonEmpty(ex.model);
@@ -417,7 +288,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
   const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name }).filter((h) => h?.provider);
   const order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
-    if (!p || order.includes(p)) continue;
+    if (!p || disabled.has(p) || order.includes(p)) continue;
     if (legacy) {
       // The requested legacy profile is a pin. Only its fallback hops are automatic.
       const row = registryRow(hops.find(h => routeProviderFamily(h.provider) === p)?.model);
@@ -436,7 +307,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
   // (top/mid; no Haiku on agy, so cheap stays direct). Leads and Buddies stay direct claude. Role names only: legacy
   // names replay today's routing. The pool (>= AGY_CLAUDE_FAILOVER_THRESHOLD) or `vs cap add agy-claude` caps it.
   const ci = order.indexOf(AGY_POOL.direct);
-  if (!legacy && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && automaticRung(AGY_CLAUDE_FAMILY, tier, found?.key, rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model)) {
+  if (!legacy && !disabled.has(AGY_CLAUDE_FAMILY) && !directClaude && !AGY_CLAUDE_EXCLUDED_ROLES.has(found?.key) && ci >= 0 && !order.includes(AGY_CLAUDE_FAMILY) && automaticRung(AGY_CLAUDE_FAMILY, tier, found?.key, rungs[AGY_CLAUDE_FAMILY]?.[tier]?.model)) {
     order.splice(ci, 0, AGY_CLAUDE_FAMILY);
   }
 
@@ -452,13 +323,19 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
   let walked = false;
   let softFailover = false;
   let softReason = null;
+  // Discard every field of a disabled pin. A quota-only pin still reaches the caller as explicit-capped.
+  let disabledOverride = false;
   if (exProvider || (modelFam && (rungs[modelFam] || order.includes(modelFam)))) {
     provider = exProvider ? routeProviderFamily(exProvider) || exProvider : modelFam;
     // qwen-llama-pool-caps: a pin of the pool's runner with a Qwen / Llama id ("opencode" + "qwen/...") is that pool's
     // spawn: its own cap key (opencode-qwen / opencode-llama), so a pool cap stops the pin and a DeepSeek cap does not.
     if (exProvider && exModel) provider = poolOfRun(provider, exModel) || provider;
-    if (capped.has(provider)) reasons.push("explicit-capped");
-  } else {
+    disabledOverride = disabled.has(provider);
+    if (disabledOverride) {
+      if (!order.length) reasons.push("provider-disabled");
+    } else if (capped.has(provider)) reasons.push("explicit-capped");
+  }
+  if (!provider || disabledOverride) {
     // C fu1 L4: while the soft line is in play (a family on the walk is past soft, under hard), a family with a known
     // reading under soft ranks before one with no fresh quota row (`unknown`: limits-read drops stale rows). No family
     // past soft = walk order, exactly as before C.
@@ -497,9 +374,9 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
     }
   }
   if (legacy) reasons.push("legacy-name");
-  if (exProvider || exModel || exEffort || exMode) reasons.push("explicit");
+  if (!disabledOverride && (exProvider || exModel || exEffort || exMode)) reasons.push("explicit");
 
-  if (!legacy && !forced && provider === "claude" && tier === "top"
+  if (!legacy && !forced && provider === AGY_POOL.direct && tier === "top"
       && coordinator && !isOpusCoordinatorLane(lane)) {
     tier = "mid";
   }
@@ -527,9 +404,11 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
     effort = rung.effort ?? roleMode.effort;
     modeId = roleMode.modeId;
   }
-  model = exModel ?? model ?? undefined;
-  effort = exEffort ?? effort ?? undefined;
-  modeId = exMode ?? modeId ?? undefined;
+  if (!disabledOverride) {
+    model = exModel ?? model ?? undefined;
+    effort = exEffort ?? effort ?? undefined;
+    modeId = exMode ?? modeId ?? undefined;
+  }
 
   const listed = REASON_ORDER.filter((r) => reasons.includes(r));
   return {
@@ -538,6 +417,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
     effort,
     modeId,
     tier,
+    ...(disabledOverride ? { disabledOverride } : {}),
     reason: listed[0] ?? "default",
     reasons: listed.length ? listed : ["default"],
     capped: Boolean(provider) && capped.has(provider),

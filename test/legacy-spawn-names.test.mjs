@@ -70,7 +70,6 @@ const ALLOW_MAX = {
   "server/profiles-v2.mjs": 3,
   "server/profiles.mjs": 9,
   "server/provider-failover.mjs": 20,
-  "server/role-route.mjs": 17,
   "server/route-override.mjs": 1,
   "server/watch-sets.mjs": 2,
 };

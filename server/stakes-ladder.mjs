@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { TIERS, modelLineOf, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { PROVIDERS, TIERS, isTierAOnlyReviewModel, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
@@ -21,13 +21,10 @@ export function normalizeStakes(raw) {
   return STAKES_VALUES.includes(s) ? s : "normal";
 }
 
-/** Opus and Fable may review only at Tier A stakes, regardless of the serving provider. */
+/** Registry review restrictions apply regardless of the serving provider. */
 export function reviewModelRequiresTierA(model, stakes) {
   const s = normalizeStakes(stakes);
-  if (s === "tierA-security" || s === "tierA-invariant") return false;
-  const raw = String(model ?? "").trim();
-  const bare = raw.slice(raw.lastIndexOf("/") + 1);
-  return [raw, bare].some((id) => ["opus", "fable"].includes(modelLineOf("claude", id)));
+  return s !== "tierA-security" && s !== "tierA-invariant" && isTierAOnlyReviewModel(model);
 }
 
 /** Defaults with per-provider/per-stakes rungs from ~/.vibesquad/stakes-ladder.json merged on top. Bad file = defaults. */
@@ -83,7 +80,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
 // (tierA-* -> top, mechanical -> cheap, normal -> the role's default tier, see server/role-route.mjs). Same override
 // file as above; its old per-stakes keys are read onto top/cheap. The per-stakes view above (DEFAULT_STAKES_LADDER,
 // loadStakesLadder, resolveStakesRoute) stays as-is for the live spawn hook until P5c switches it to resolveRoute.
-// Fable is explicit-only (never a rung): an override rung naming a fable model is dropped.
+// Override rungs naming explicit-only models are dropped.
 
 export { TIERS } from "./provider-registry.mjs";
 
@@ -99,8 +96,16 @@ const LEGACY_STAKES_TIER_KEYS = [
 export function routeProviderFamily(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
-  if (s === "deepseek" || s.startsWith("deepseek/") || s.startsWith("deepseek-")) return "opencode";
-  return normalizeProviderFamily(s);
+  for (const [provider, entry] of Object.entries(PROVIDERS)) {
+    if (entry.capAliases?.some(a => s === a || s.startsWith(a + "/") || s.startsWith(a + "-"))) return provider;
+  }
+  // A normalized pool (including effort-suffixed ids) wins over a model
+  // lookup, which can strip the suffix and find the direct runner instead.
+  const normalized = normalizeProviderFamily(s);
+  if (normalized !== s) return normalized;
+  // A registered bare model may have no provider prefix (e.g. a GPT id).
+  const row = registryRow(s);
+  return row && row.provider === row.pool ? row.pool : normalized;
 }
 
 /** The tier stakes force, or null when the role's default tier applies (normal / missing / unknown). */
@@ -119,7 +124,7 @@ export function cleanRung(rung) {
   if (typeof rung.effort === "string" && rung.effort.trim()) clean.effort = rung.effort.trim();
   const row = registryRow(clean.model);
   if (row && row.status !== "active") return null;
-  if (clean.model && /fable/i.test(clean.model)) return null; // Fable: explicit-only, never a rung
+  if (isExplicitOnlyModel(clean.model)) return null;
   return clean;
 }
 

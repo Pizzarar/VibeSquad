@@ -83,10 +83,18 @@ test('env knobs: per-family turn caps and park grace', () => {
   assert.equal(turnCapsFromEnv({ VS_RUNNER_TURN_CAP_OTHER: 'x' }).other, DEFAULT_TURN_CAPS.other);
   assert.equal(parkGraceFromEnv({ VS_RUNNER_PARK_GRACE_MS: '0' }), 0);
   assert.equal(providerFamily('claude'), 'claude');
-  assert.equal(providerFamily('agy'), 'antigravity');
-  assert.equal(providerFamily('antigravity-cli'), 'antigravity');
+  assert.equal(providerFamily('agy'), 'gemini');
+  assert.equal(providerFamily('antigravity-cli'), 'gemini');
   assert.equal(providerFamily('gemini-cli'), 'gemini');
-  assert.equal(providerFamily('codex'), 'other');
+  assert.equal(providerFamily('codex'), 'codex');
+  assert.equal(providerFamily('opencode'), 'deepseek');
+  assert.equal(providerFamily('unregistered'), 'other');
+  assert.equal(DEFAULT_TURN_CAPS.gemini, 3);
+  assert.equal(turnCapsFromEnv({ VS_RUNNER_TURN_CAP_ANTIGRAVITY: '2' }).gemini, 2);
+  assert.equal(turnCapsFromEnv({ VS_RUNNER_TURN_CAP_OPENCODE: '5' }).deepseek, 5);
+  const split = turnCapsFromEnv({ VS_RUNNER_TURN_CAP_CODEX: '6', VS_RUNNER_TURN_CAP_OTHER: '2' });
+  assert.equal(split.codex, 6);
+  assert.equal(split.deepseek, 2);
 });
 
 test('40 idle agents -> 0 live processes (parked right after turn_done)', async () => {

@@ -4,13 +4,25 @@
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtempSync } from 'node:fs';
+import { PROVIDERS, PROVIDER_IDS, DEFAULT_TIER_LADDER, ROUTE_POOLS } from '../server/provider-registry.mjs';
+import { isProfileDisabled } from '../server/provider-failover.mjs';
 import { Runner } from './runner.mjs';
 import { createServer } from './server.mjs';
 
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i > 0 ? process.argv[i + 1] : d; };
 const N = Number(arg('n', 3));
-const providers = arg('providers', 'claude,opencode').split(',');
-const models = { claude: arg('claude-model', 'claude-haiku-5-5'), opencode: undefined };
+// Measure the cheapest active rung on each enabled runner, including
+// subscription pools. Never default to a runner's unconfigured paid model.
+const defaults = new Map();
+for (const tier of ['cheap', 'mid', 'top']) {
+  for (const [pool, ladder] of Object.entries(DEFAULT_TIER_LADDER)) {
+    const provider = ROUTE_POOLS[pool]?.runner ?? pool;
+    const model = ladder[tier]?.model;
+    if (model && !defaults.has(provider) && !isProfileDisabled({ provider, model })) defaults.set(provider, model);
+  }
+}
+const providers = arg('providers')?.split(',') ?? PROVIDER_IDS.filter(id => defaults.has(id));
+const models = Object.fromEntries(providers.map(id => [id, arg(`${id}-model`, defaults.get(id))]));
 
 const runner = new Runner({ dir: mkdtempSync(path.join(os.tmpdir(), 'vs-measure-')) });
 const server = createServer(runner);
@@ -63,7 +75,7 @@ for (const provider of providers) {
       row.events = tl.events.length;
       const out = tl.events.filter((e) => e.type === 'output').map((e) => e.text).join('');
       row.reply = out.slice(0, 40);
-      row.model = tl.events.find((e) => e.type === 'session')?.model ?? models[provider] ?? '(opencode default)';
+      row.model = tl.events.find((e) => e.type === 'session')?.model ?? models[provider] ?? `(${PROVIDERS[provider]?.label || 'provider'} default)`;
       runner.kill(id);
     } catch (err) {
       row.error = err.message;

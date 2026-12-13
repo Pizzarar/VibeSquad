@@ -18,7 +18,7 @@ import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
-import { customProviders } from '../server/provider-registry.mjs';
+import { customProviders, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
 import { COLD_FOLD_MIN, coldFoldEntries, coldFoldWorkersFromEnv } from './fold-cold.mjs';
@@ -352,7 +352,11 @@ export function maxLiveFromEnv(env = process.env) {
 }
 
 // Concurrent RUNNING TURNS per provider family. Over the cap a send/create is queued (FIFO), never refused.
-export const DEFAULT_TURN_CAPS = { claude: 12, gemini: 4, antigravity: 3, other: 4 };
+const turnProviders = Object.entries(PROVIDERS);
+export const DEFAULT_TURN_CAPS = {
+  other: 4,
+  ...Object.fromEntries(turnProviders.map(([, p]) => [p.family, p.turnCap ?? 4])),
+};
 // Owner turns (a human send from the UI / `vs send`) may run over a family's cap: at most this many extra
 // owner turns per family at once, so an owner message to a busy Buddy starts within seconds instead of
 // waiting behind the worker backlog. The count is released as each over-cap owner turn ends. idea-896: the same number is the
@@ -368,13 +372,29 @@ export function digestReserveFromEnv(env = process.env) {
   const n = Number(raw);
   return raw !== undefined && raw !== '' && Number.isInteger(n) && n >= 0 ? n : DEFAULT_DIGEST_RESERVE;
 }
-export function turnCapsFromEnv(env = process.env) {
-  const caps = { ...DEFAULT_TURN_CAPS };
-  for (const f of Object.keys(caps)) {
-    const n = Number(env[`VS_RUNNER_TURN_CAP_${f.toUpperCase()}`]);
-    if (Number.isInteger(n) && n >= 1) caps[f] = n;
+// Queue accounting uses registry families. Accept runner ids and the old
+// environment/constructor keys too, so existing cap overrides keep working.
+function familyTurnCaps(input) {
+  const caps = { ...DEFAULT_TURN_CAPS, ...input };
+  for (const [id, p] of turnProviders) {
+    const n = input[id] ?? input[p.family] ?? (p.legacyTurnCap && input[p.legacyTurnCap]);
+    if (n != null) caps[p.family] = n;
   }
   return caps;
+}
+
+export function turnCapsFromEnv(env = process.env) {
+  const overrides = {};
+  const keys = new Set(Object.keys(DEFAULT_TURN_CAPS));
+  for (const [id, p] of turnProviders) {
+    keys.add(id);
+    if (p.legacyTurnCap) keys.add(p.legacyTurnCap);
+  }
+  for (const key of keys) {
+    const n = Number(env[`VS_RUNNER_TURN_CAP_${key.toUpperCase().replaceAll('-', '_')}`]);
+    if (Number.isInteger(n) && n >= 1) overrides[key] = n;
+  }
+  return familyTurnCaps(overrides);
 }
 // A finished agent keeps its process this long so a quick follow-up (a lead's reply, the user's next line) skips the
 // resume cost (CLI boot + MCP sidecars + session reload); past it the process is parked. 0 parks on the next tick.
@@ -512,11 +532,8 @@ export function isDigestMeta(meta) {
   return isDigestProfileLabel(profile) && !!String(labels?.digestFor ?? '').trim();
 }
 export function providerFamily(provider) {
-  const p = PROVIDER_ALIASES[provider] ?? provider;
-  if (p === 'claude') return 'claude';
-  if (typeof p === 'string' && p.startsWith('gemini')) return 'gemini';
-  if (p === 'antigravity-cli') return 'antigravity';
-  return 'other';
+  const id = PROVIDER_ALIASES[provider] ?? provider;
+  return PROVIDERS[providerOfRouteName(String(id))]?.family ?? 'other';
 }
 
 // The status record of a fold state (no liveness: status() adds that).
@@ -570,7 +587,7 @@ export class Runner {
     this._pollAgy = pollAgy ? createAgyUsagePoller({ store: this.limits, ...agyPollConfigFromEnv(), ...(agyUsage ? { run: agyUsage, canRun: () => !this._agyBusy() } : {}) }) : null;
     this.adapters = adapters;
     this.maxLive = maxLive;
-    this.turnCaps = { ...DEFAULT_TURN_CAPS, ...turnCaps };
+    this.turnCaps = familyTurnCaps(turnCaps);
     this.parkGraceMs = parkGraceMs;
     this.parkHoldMaxMs = parkHoldMaxMs;
     this.parkHoldYieldMs = parkHoldYieldMs;
