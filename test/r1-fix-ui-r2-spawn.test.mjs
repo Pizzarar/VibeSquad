@@ -70,11 +70,6 @@ const metric = (out) => String(out.labels?.[ROUTE_LABEL] ?? "");
 
 async function assertModelOverride(spawn, key, provider, model, stakes = "normal") {
   const override = { provider, model };
-  const reviewOpus = (key === "review" || key === "ux-review") && /^claude-opus-/.test(model);
-  if (reviewOpus) {
-    await assert.rejects(() => spawn(send(key, { override }), SEAT(key)), { code: "OPUS_REVIEW_TIERA_ONLY" });
-    stakes = "tierA-invariant";
-  }
   const out = await spawn(send(key, { stakes, override }), SEAT(key));
   assert.deepEqual([out.config.provider, out.config.model], [runnerProviderOf(provider), model], `${key} ${provider}|${model} at ${stakes}`);
 }
@@ -143,6 +138,11 @@ test("role+override: model and provider overrides land as picked (not reverted),
     assert.deepEqual([o.config.provider, o.config.model], ["claude", "claude-opus-5-5"]);
     assert.match(metric(o), /reason=override/);
     assert.doesNotMatch(metric(o), /legacy-name/);
+    const model = opus.model;
+    for (const key of ["review", "ux-review"]) {
+      await assert.rejects(() => h.spawn(send(key, { override: { provider: opus.provider, model } })), { code: "OPUS_REVIEW_TIERA_ONLY" });
+      await assertModelOverride(h.spawn, key, opus.provider, model, "tierA-invariant");
+    }
     // Every model offered at normal stakes, plus the provider-only top rung.
     for (const [key, role] of Object.entries(ROLES)) {
       for (const g of overrideGroups(role, DEFAULT_TIER_LADDER, "normal", key)) {

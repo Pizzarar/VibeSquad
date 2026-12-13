@@ -3,13 +3,14 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { customTierLadder, rungModels, PROVIDERS, TIERS, isTierAOnlyReviewModel, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
 export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
 
 export { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER };
+export { reviewModelRequiresTierA } from "./provider-registry.mjs";
 
 export function stakesLadderPath() {
   const base = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
@@ -19,12 +20,6 @@ export function stakesLadderPath() {
 export function normalizeStakes(raw) {
   const s = String(raw ?? "").trim();
   return STAKES_VALUES.includes(s) ? s : "normal";
-}
-
-/** Registry review restrictions apply regardless of the serving provider. */
-export function reviewModelRequiresTierA(model, stakes) {
-  const s = normalizeStakes(stakes);
-  return s !== "tierA-security" && s !== "tierA-invariant" && isTierAOnlyReviewModel(model);
 }
 
 /** Defaults with per-provider/per-stakes rungs from ~/.vibesquad/stakes-ladder.json merged on top. Bad file = defaults. */

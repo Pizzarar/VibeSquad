@@ -1018,6 +1018,12 @@ export function isTierAOnlyReviewModel(model) {
   });
 }
 
+/** Review restrictions apply regardless of the serving provider. */
+export function reviewModelRequiresTierA(model, stakes) {
+  const requested = String(stakes ?? "").trim();
+  return requested !== "tierA-security" && requested !== "tierA-invariant" && isTierAOnlyReviewModel(model);
+}
+
 export function isExplicitOnlyModel(model) {
   return Boolean(model && Object.values(MODEL_FAMILIES).some(f => f.explicitOnlyModel?.test(model)));
 }
