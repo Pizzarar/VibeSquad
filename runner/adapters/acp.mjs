@@ -274,7 +274,7 @@ function guardEditPermissions(env, key, cwd) {
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
-  const { commandHook, editPermissionConfig } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
+  const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
   command ??= launch?.command ?? def.command;
@@ -298,6 +298,21 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // PreToolUse hook instead, injected via codex-acp's CODEX_CONFIG (runner/codex-hook.mjs; guarded roles also lose TTY exec sessions).
       if (env && commandHook === 'config') {
         env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env), warn: (message) => emit('warning', { message }) });
+      }
+      // Codex ACP forwards CODEX_CONFIG to thread/resume for both ACP restore methods.
+      // Setting the model after the RPC returns is too late for the thread's resume-time model selection.
+      const pinOnResume = Boolean(resume && model && acpResumeConfigEnv);
+      if (pinOnResume) {
+        const baseEnv = env ?? process.env;
+        const config = JSON.parse(baseEnv[acpResumeConfigEnv] || '{}');
+        if (!config || typeof config !== 'object' || Array.isArray(config)) {
+          throw new Error(`${acpResumeConfigEnv} must be a JSON object to resume with a pinned model`);
+        }
+        const family = modelFamily(model);
+        const effort = family === model ? meta.thinkingOptionId : model.slice(family.length + 1, -1);
+        config.model = family;
+        if (effort) config.model_reasoning_effort = effort;
+        env = { ...baseEnv, [acpResumeConfigEnv]: JSON.stringify(config) };
       }
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
@@ -518,7 +533,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         availableModelIds = (s.models?.availableModels ?? []).map((m) => m.modelId ?? m.id).filter(Boolean);
         if (model) {
           const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
-          let id = advertised.length ? pickModel(model, advertised, meta.thinkingOptionId) : null;
+          const candidates = pinOnResume
+            ? advertised.filter((m) => modelFamily(m?.modelId ?? m?.id) === modelFamily(model))
+            : advertised;
+          let id = pickModel(model, candidates, meta.thinkingOptionId);
           if (id && meta.thinkingOptionId && !viaConfig && id.startsWith(`${model}[`) && id !== `${model}[${meta.thinkingOptionId}]`) {
             const lv = advertised.map((m) => m?.modelId ?? m?.id).filter((i) => i?.startsWith(`${model}[`)).map((i) => i.slice(model.length + 1, -1));
             emit('stderr', { line: `reasoning effort "${meta.thinkingOptionId}" not offered for ${model} (${lv.join(', ')}); using ${id}` });
@@ -526,14 +544,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const modelRow = registryRow(model);
           const fallbackId = modelRow?.routeId === model && modelRow.provider === (PROVIDER_ALIASES[provider] ?? provider)
             ? modelRow.fallbackId : undefined;
-          if (!id && fallbackId && advertised.some((m) => (m?.modelId ?? m?.id) === fallbackId)) {
+          if (!pinOnResume && !id && fallbackId && advertised.some((m) => (m?.modelId ?? m?.id) === fallbackId)) {
             id = fallbackId;
             emit('stderr', { line: `model "${model}" not in ${provider}'s catalog; using ${id}` });
           }
           if (!id && viaConfig) {
             if (!advertised.length) id = model; // no list to check against: trust the profile
             // A missing registry rung must fail through model-unavailable, never substitute a trial or higher tier.
-            else if (def?.allowsUnlistedModel && !modelRow?.bestRoles.length) {
+            else if (!pinOnResume && def?.allowsUnlistedModel && !modelRow?.bestRoles.length) {
               // codex only (any other provider with a list falls to the model-unavailable guard below): a profile model outside the session's catalog (gpt-5.5 on a ChatGPT plan) is a 400 under the deprecated package; pick: current model, then catalog ids, then the first advertised
               // the session's own current model first when it is advertised (the new package's list is the account's real catalog, so its default works), then catalog ids, then the first advertised
               const ids = advertised.map((m) => m?.modelId ?? m?.id).filter(Boolean);
@@ -548,13 +566,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             emit('stderr', { line: modelUnavailable });
             throw new Error(modelUnavailable);
           }
-          if (!id) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
-          else if (id !== current) {
+          if (!id) {
+            if (!pinOnResume) emit('stderr', { line: `model "${model}" not offered by ${name}; using ${current ?? 'its default'}` });
+            else if (current && modelFamily(current) !== modelFamily(model)) throw new Error(`resumed with ${current} instead of ${model}`);
+          } else if (id !== current) {
             try {
               if (viaConfig) { const r = await request('session/set_config_option', { sessionId, configId: opt.id, value: id }); if (Array.isArray(r?.configOptions)) configOptions = r.configOptions; }
               else await request('session/set_model', { sessionId, modelId: id });
               current = id;
-            } catch (e) { emit('stderr', { line: `set model ${id} failed: ${e.message}` }); }
+            } catch (e) {
+              if (pinOnResume) throw new Error(`set model ${id} failed: ${e.message}`, { cause: e });
+              emit('stderr', { line: `set model ${id} failed: ${e.message}` });
+            }
           }
         }
         // astra-a0: codex-acp (@agentclientprotocol/codex-acp 2.14.1, dist/index.js REASONING_EFFORT_CONFIG_ID) advertises effort as a select configOption

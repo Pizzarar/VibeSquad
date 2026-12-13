@@ -313,6 +313,76 @@ test('acp park prefers session/resume over session/load when advertised', async 
   assert.equal(runner.timeline(id).filter((e) => e.type === 'output').at(-1).text, 'S1 remembers [a]');
 });
 
+for (const method of ['session/resume', 'session/load']) {
+  test(`Codex ACP ${method} receives the pin before restoring after a runner restart`, async (t) => {
+    const dir = tmp();
+    const id = 'rn-codex-resume-pin';
+    const model = 'gpt-6.2-sol';
+    const effort = 'high';
+    const sessionId = 'saved-codex-thread';
+    const inheritedConfig = { model: 'gpt-6.3-astra', model_reasoning_effort: 'low', features: { example: true } };
+    const originalConfig = process.env.CODEX_CONFIG;
+    process.env.CODEX_CONFIG = JSON.stringify(inheritedConfig);
+    t.after(() => {
+      if (originalConfig === undefined) delete process.env.CODEX_CONFIG;
+      else process.env.CODEX_CONFIG = originalConfig;
+    });
+    const caps = method === 'session/resume' ? { sessionCapabilities: { resume: {} } } : { loadSession: true };
+    let restoreConfig;
+    const spawnImpl = fakeSpawn((m, child) => {
+      const reply = (result) => child.push({ jsonrpc: '2.0', id: m.id, result });
+      if (m.method === 'initialize') {
+        child.stdin.once('end', () => child.emit('exit', 0, null));
+        reply({ protocolVersion: 1, agentCapabilities: caps });
+      } else if (m.method === method) {
+        restoreConfig = JSON.parse(spawnImpl.calls.at(-1).opts.env.CODEX_CONFIG);
+        const currentModelId = `${restoreConfig.model}[${restoreConfig.model_reasoning_effort}]`;
+        const availableModels = [`${model}[${effort}]`, 'gpt-6.3-astra[low]'].map((modelId) => ({ modelId }));
+        reply(method === 'session/resume' ? { models: { currentModelId, availableModels } } : {});
+      } else if (m.method === 'session/set_model') {
+        reply({});
+      } else if (m.method === 'session/prompt') {
+        reply({ stopReason: 'end_turn' });
+      }
+    });
+    const adapters = { codex: createAcpAdapter({ spawnImpl, provider: 'codex', mcp: false, resolved: { file: '/bin/fake', args: [] } }) };
+    const original = new Runner({ dir, adapters });
+    original.store.append(id, 'created', { provider: 'codex', model, cwd: dir, meta: { thinkingOptionId: effort } });
+    original.store.append(id, 'session', { sessionId, model: 'gpt-6.3-astra[low]' });
+    if (method === 'session/load') original.store.append(id, 'parked', { sessionId });
+    original.shutdown();
+
+    const runner = trackRunner(new Runner({ dir, adapters }));
+    runner.send(id, 'continue');
+    await runner.live.get(id).handle.ready;
+    await tick();
+    assert.deepEqual(restoreConfig, { ...inheritedConfig, model, model_reasoning_effort: effort });
+    assert.equal(process.env.CODEX_CONFIG, JSON.stringify(inheritedConfig));
+    const calls = spawnImpl.last.written.filter((m) => m.method.startsWith('session/'));
+    assert.deepEqual(calls.map((m) => m.method), [method, 'session/prompt']);
+    assert.deepEqual(calls.map((m) => m.params.sessionId), [sessionId, sessionId]);
+    const exit = once(spawnImpl.last, 'exit');
+    runner.shutdown();
+    await exit;
+  });
+}
+
+test('Codex ACP resume fails when the catalog only offers a different model', async (t) => {
+  const spawnImpl = fakeSpawn((m, child) => {
+    const reply = (result) => child.push({ jsonrpc: '2.0', id: m.id, result });
+    if (m.method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+    else if (m.method === 'session/load') {
+      reply({ configOptions: [{ id: 'model', currentValue: 'gpt-6.3-astra', options: [{ value: 'gpt-6.3-astra' }] }] });
+    }
+  });
+  const handle = fakeAdapter(spawnImpl, 'codex').start({
+    cwd: '.', env: {}, resume: 'S1', model: 'custom-sol', emit() {}, onExit() {},
+  });
+  t.after(() => handle.kill());
+  await assert.rejects(handle.ready, /custom-sol/);
+  assert.deepEqual(spawnImpl.last.written.map((m) => m.method), ['initialize', 'session/load']);
+});
+
 for (const { label, activeWriterFailures, expectedAttempts, fallsBack } of [
   { label: 'after a clean process exit', activeWriterFailures: 0, expectedAttempts: 1 },
   { label: 'after a transient active writer', activeWriterFailures: 1, expectedAttempts: 2 },

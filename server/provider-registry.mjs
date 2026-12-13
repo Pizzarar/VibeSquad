@@ -311,6 +311,7 @@ const providerEntries = {
     },
     quotaMatchers: ["chatgpt-plan-limit"],
     commandHook: "config",
+    acpResumeConfigEnv: "CODEX_CONFIG",
     catalog: { probe: "acp-package", models: "account-cache" },
     coordinator: { negotiateModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
