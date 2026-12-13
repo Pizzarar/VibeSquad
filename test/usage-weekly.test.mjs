@@ -33,7 +33,7 @@ test("four weeks: per-week values, deltas, excluded skipped", () => {
   assert.deepEqual(d.weeks.map((w) => w.tokensPerUnit), [500, 1000, 1000, 2000]);
   assert.deepEqual(d.weeks.map((w) => w.runsPerUnit), [5, 10, 10, 10]);
   assert.deepEqual(d.weeks.map((w) => w.costPerUnit), [2, 2, 2, 2]);
-  assert.equal(d.weeks[0].opusShare, 0.5);
+  assert.equal(d.weeks[0].implOpusShare, 0.5);
   assert.equal(d.deltas.tokensPerUnit, 1); // W50 vs W49: +100%
   assert.match(d.md, /2026-W50/);
 });
@@ -199,7 +199,8 @@ test("r1 M4: watcher first start runs once, persists state, no re-run before nex
   const home = tmp("w1");
   const clock = { t: NOW };
   const { w, runs } = watcher(home, clock);
-  await w.tick(); await w.tick();
+  await new Promise((r) => setTimeout(r, 100)); // the start-up tick
+  await w.tick();
   assert.equal(runs.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(stateOf(home), "utf8")).lastRunAt, NOW);
   clock.t = Date.parse("2026-12-21T12:59:00Z");
@@ -223,4 +224,13 @@ test("r1 M4: skipped run does not write state.json", async () => {
   const after = fs.existsSync(path.join(forbidden, "runner", "usage-weekly", "state.json")) ? fs.readFileSync(path.join(forbidden, "runner", "usage-weekly", "state.json"), "utf8") : null;
   assert.equal(after, before);
   w.stop(); w2.stop();
+});
+
+test("r1 M4: VS_USAGE_WEEKLY=0 opts out (no timer, no run, no state)", async () => {
+  const home = tmp("w3");
+  let timers = 0;
+  const w = startUsageWeeklyWatcher({ home, env: { VS_USAGE_WEEKLY: "0" }, now: () => NOW, setIntervalFn: () => { timers++; return { unref() {} }; }, readLedger: () => ledger(), researchDir: tmp("wr3") });
+  await w.tick();
+  assert.equal(timers, 0);
+  assert.ok(!fs.existsSync(stateOf(home)));
 });

@@ -29,32 +29,42 @@ export function weekStartMs(ms) {
 }
 
 function readLimitRows(home) {
+  if (isForbiddenRealHome(home)) return [];
   try {
-    return fs.readFileSync(path.join(home, "runner", "limits.jsonl"), "utf8").split("\n").flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
+    return fs.readFileSync(path.join(home, "runner", "limits.jsonl"), "utf8").split("\n").flatMap((l) => { try { const r = l.trim() ? JSON.parse(l) : null; return r?.provider ? [r] : []; } catch { return []; } });
   } catch { return []; }
 }
+const atMs = (v) => (typeof v === "number" ? v : Date.parse(v ?? ""));
 
-const idTokens = (s) => [...new Set(String(s ?? "").toLowerCase().match(/[a-z0-9][a-z0-9._/]*[-/][a-z0-9._/-]+/g) ?? [])];
+/** model-drift card text, fixed by server/model-drift.mjs: "<kind>: <id> (<YYYY-MM-DD>)". */
+export const DRIFT_TEXT_RE = /^(new|new-on-sub|gone|retiring):\s+(\S+)\s+\((\d{4}-\d{2}-\d{2})\)$/;
+const tokenSet = (text) => new Set(text.toLowerCase().split(/[^a-z0-9._/-]+/).map((t) => t.replace(/[.]+$/, "")).filter(Boolean));
 
-/** Inbox cards in lane usage, source model-drift, >48h past their drift date, whose model id no MODEL_RESEARCH_*.md names. */
+/** Open inbox cards in lane usage, source model-drift, >48h past their drift date, whose model id no MODEL_RESEARCH_*.md names as a whole token (or its last path segment). Unparsed cards are always listed. */
 export function findOverdueDrift({ cards = [], researchDir, now = Date.now() } = {}) {
   let research = "";
   try {
-    for (const f of fs.readdirSync(researchDir)) if (/^MODEL_RESEARCH_.*\.md$/.test(f)) research += `\n${fs.readFileSync(path.join(researchDir, f), "utf8").toLowerCase()}`;
+    for (const f of fs.readdirSync(researchDir)) if (/^MODEL_RESEARCH_.*\.md$/.test(f)) research += `\n${fs.readFileSync(path.join(researchDir, f), "utf8")}`;
   } catch { /* no research dir: nothing is covered */ }
-  return cards.filter((c) => {
-    if (c?.laneId !== "usage" || c.source !== "model-drift") return false;
-    const at = Date.parse(c.driftDate ?? c.createdAt ?? "");
-    if (!Number.isFinite(at) || now - at <= DRIFT_SLA_MS) return false;
-    const ids = (c.modelId ? [String(c.modelId).toLowerCase()] : idTokens(c.text));
-    return !ids.some((id) => research.includes(id));
-  }).map((c) => ({ id: c.id, modelId: c.modelId ?? idTokens(c.text)[0] ?? null, driftAt: c.driftDate ?? c.createdAt, text: String(c.text ?? "").slice(0, 120) }));
+  const toks = tokenSet(research);
+  const out = [];
+  for (const c of cards) {
+    if (c?.laneId !== "usage" || c.source !== "model-drift" || c.status === "archived" || c.status === "rejected") continue;
+    const m = DRIFT_TEXT_RE.exec(String(c.text ?? "").trim());
+    if (!m) { out.push({ id: c.id, modelId: null, driftAt: c.createdAt ?? null, unparsed: true, text: String(c.text ?? "").slice(0, 120) }); continue; }
+    const id = m[2].toLowerCase(), at = Date.parse(`${m[3]}T00:00:00Z`);
+    if (!Number.isFinite(at) || now - at <= DRIFT_SLA_MS) continue;
+    if (toks.has(id) || toks.has(id.slice(id.lastIndexOf("/") + 1))) continue;
+    out.push({ id: c.id, modelId: m[2], driftAt: m[3], text: String(c.text).slice(0, 120) });
+  }
+  return out;
 }
 
 /** The digest for the 4 complete ISO weeks before `now`'s week. Pure over its inputs (limits.jsonl is read from home). */
-export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsageLedger, readLimits = readLimitsDefault, cards = null, researchDir, rows = modelRows } = {}) {
+export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsageLedger, readLimits = readLimitsDefault, cards = null, researchDir, rows = modelRows, ledger: ledgerIn = null } = {}) {
   const dir = home || vibesquadHome();
-  const ledger = readLedger(dir) ?? [];
+  const ledger = ledgerIn ?? readLedger(dir) ?? [];
+  const limitRows = readLimitRows(dir);
   const cur = weekStartMs(now);
   const weeks = [];
   for (let k = 4; k >= 1; k--) {
@@ -68,10 +78,16 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     const poolless = !days.length || days.some((r) => !r.byPool);
     const runs = poolless ? null : days.reduce((s, r) => s + Object.values(r.byPool).reduce((a, p) => a + num(p?.runs), 0), 0);
     const unitCost = units.reduce((s, r) => s + num(r.costUsd), 0);
-    const opusCost = units.filter((r) => /opus/i.test(r.implementerModel ?? "")).reduce((s, r) => s + num(r.costUsd), 0);
+    const implOpus = units.filter((r) => /opus/i.test(r.implementerModel ?? "")).reduce((s, r) => s + num(r.costUsd), 0);
+    const implOpusShare = unitCost > 0 ? r2(implOpus / unitCost) : null;
+    // usa-100 r1: true all-role Opus share only from day rows that all carry costByFamily (new rows; the ledger is never backfilled)
+    const famful = days.length > 0 && days.every((r) => r.costByFamily);
+    const famTotal = famful ? days.reduce((s, r) => s + Object.values(r.costByFamily).reduce((a, v) => a + num(v), 0), 0) : 0;
+    const famOpus = famful ? days.reduce((s, r) => s + Object.entries(r.costByFamily).filter(([k]) => k.endsWith("/opus")).reduce((a, [, v]) => a + num(v), 0), 0) : 0;
+    const opusShare = famful && famTotal > 0 ? r2(famOpus / famTotal) : null;
     const peakPool = {};
-    for (const r of readLimitRows(dir)) {
-      if (!/^weekly/.test(String(r.window ?? "")) || !inW(Date.parse(r.at ?? ""))) continue;
+    for (const r of limitRows) {
+      if (!/^weekly/.test(String(r.window ?? "")) || !inW(atMs(r.at))) continue;
       const u = Number(r.usedPct);
       if (Number.isFinite(u) && u > (peakPool[r.provider] ?? -1)) peakPool[r.provider] = u;
     }
@@ -80,19 +96,21 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
       tokensPerUnit: n ? r2(tokens / n) : null,
       runsPerUnit: n && runs !== null ? r2(runs / n) : null,
       costPerUnit: n ? r2(cost / n) : null,
-      opusShare: unitCost > 0 ? r2(opusCost / unitCost) : null,
+      opusShare, implOpusShare,
       peakPool,
     });
   }
   const [prev, last] = [weeks[2], weeks[3]];
   const delta = (f) => (prev[f] && last[f] !== null ? r2((last[f] - prev[f]) / prev[f]) : null);
   const deltas = { tokensPerUnit: delta("tokensPerUnit"), runsPerUnit: delta("runsPerUnit"), costPerUnit: delta("costPerUnit") };
+  const days0 = ledger.filter((r) => r?.kind === "day");
   const watch = rows().filter((r) => r.status === "watch");
   const unknown = rows().filter((r) => r.family === "unknown" || r.family === "");
   const overdue = findOverdueDrift({ cards: cards ?? readInboxCards(dir), researchDir, now });
   let limitsNow = [];
   try { limitsNow = readLimits(dir, { now }) ?? []; } catch { /* optional */ }
 
+  const firstFam = days0.filter((r) => r.costByFamily).map((r) => r.day).sort()[0];
   const f = (v, suf = "") => (v === null || v === undefined ? "n/a" : `${v}${suf}`);
   const pct = (v) => (v === null ? "n/a" : `${v > 0 ? "+" : ""}${Math.round(v * 100)}%`);
   const label = isoWeek(now);
@@ -101,9 +119,9 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     "",
     `Complete ISO weeks ${weeks[0].week} to ${weeks[3].week}. Zero-token digest (usa-100). \`excluded\` unit rows skipped; runs/unit is n/a for a week with a day row lacking byPool.`,
     "",
-    "| week | units | tokens/unit | runs/unit | $/unit | Opus share of $ | peak pool %/wk |",
-    "|---|---|---|---|---|---|---|",
-    ...weeks.map((w) => `| ${w.week} | ${w.units} | ${f(w.tokensPerUnit)} | ${f(w.runsPerUnit)} | ${f(w.costPerUnit)} | ${f(w.opusShare === null ? null : Math.round(w.opusShare * 100), "%")} | ${Object.entries(w.peakPool).map(([p, v]) => `${p} ${Math.round(v)}%`).join(", ") || "n/a"} |`),
+    "| week | units | tokens/unit | runs/unit | $/unit | Opus share of $ (all roles) | Opus share of unit $ (implementer-only) | peak pool %/wk |",
+    "|---|---|---|---|---|---|---|---|",
+    ...weeks.map((w) => `| ${w.week} | ${w.units} | ${f(w.tokensPerUnit)} | ${f(w.runsPerUnit)} | ${f(w.costPerUnit)} | ${w.opusShare === null ? `n/a (all-role split starts ${firstFam ?? "n/a"})` : `${Math.round(w.opusShare * 100)}%`} | ${f(w.implOpusShare === null ? null : Math.round(w.implOpusShare * 100), "%")} (implementer-only) | ${Object.entries(w.peakPool).map(([p, v]) => `${p} ${Math.round(v)}%`).join(", ") || "n/a"} |`),
     "",
     `Last week vs prior: tokens/unit ${pct(deltas.tokensPerUnit)}, runs/unit ${pct(deltas.runsPerUnit)}, $/unit ${pct(deltas.costPerUnit)}.`,
     ...(limitsNow.length ? ["", `Pools now: ${limitsNow.filter((l) => /^weekly/.test(l.window)).map((l) => `${l.provider} ${Math.round(l.usedPct)}%`).join(", ") || "n/a"}.`] : []),
@@ -113,7 +131,7 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     ...unknown.slice(0, 40).map((r) => `- unknown: ${r.provider}/${r.id}`),
     "",
     `## Drift research: ${overdue.length} overdue (>48h, no MODEL_RESEARCH_*.md names the id)`,
-    ...(overdue.length ? overdue.map((o) => `- overdue: ${o.modelId ?? o.id} (card ${o.id}, drift ${o.driftAt})`) : ["- none"]),
+    ...(overdue.length ? overdue.map((o) => (o.unparsed ? `- overdue: ${o.id} (unparsed) "${o.text}"` : `- overdue: ${o.modelId} (card ${o.id}, drift ${o.driftAt})`)) : ["- none"]),
     "",
   ].join("\n");
   return { label, weeks, deltas, overdue, watchCount: watch.length, unknownCount: unknown.length, md };
@@ -134,19 +152,21 @@ function appendWeekRows(home, weeks, existing) {
 export async function runUsageWeekly({ home, now = Date.now(), runVs, readLedger = readUsageLedger, researchDir, ...deps } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return { skipped: true, appended: 0 };
-  const d = buildWeeklyDigest({ home: dir, now, readLedger, researchDir, ...deps });
+  const ledger = readLedger(dir) ?? [];
+  const d = buildWeeklyDigest({ home: dir, now, readLedger, researchDir, ledger, ...deps });
   const out = dirOf(dir);
   fs.mkdirSync(out, { recursive: true });
   const file = path.join(out, `${d.label}.md`);
   fs.writeFileSync(file, d.md);
   fs.writeFileSync(latestPath(dir), d.md);
-  const appended = appendWeekRows(dir, d.weeks, readLedger(dir) ?? []);
+  const appended = appendWeekRows(dir, d.weeks, ledger);
   if (runVs) await Promise.resolve(runVs(["log", "metric", `usage-weekly digest ${file} (${d.overdue.length} overdue drift)`, "--team", "vibesquad", "--lane", "usage"])).catch(() => null);
   return { file, appended, digest: d };
 }
 
 /** Server job: wakes every tickMs; runs once when nextCronRun(WEEKLY_CRON) after the last run has passed. State: runner/usage-weekly/state.json. */
-export function startUsageWeeklyWatcher({ home, tickMs = 600_000, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval, log = () => {}, researchDir, ...deps } = {}) {
+export function startUsageWeeklyWatcher({ home, tickMs = 600_000, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval, log = () => {}, researchDir, env = process.env, ...deps } = {}) {
+  if (env.VS_USAGE_WEEKLY === "0") return { tick: async () => {}, stop() {} }; // opt-out
   const dir = home || vibesquadHome();
   const stateFile = path.join(dirOf(dir), "state.json");
   let busy = false;
@@ -159,7 +179,8 @@ export function startUsageWeeklyWatcher({ home, tickMs = 600_000, now = Date.now
       const t = now();
       const due = nextCronRun(WEEKLY_CRON, last || t - WEEK, "UTC");
       if (due === null || due > t) return;
-      await runUsageWeekly({ home: dir, now: t, researchDir: researchDir ?? path.resolve("docs/lanes/usage"), ...deps });
+      const res = await runUsageWeekly({ home: dir, now: t, researchDir: researchDir ?? path.resolve("docs/lanes/usage"), ...deps });
+      if (res?.skipped) return;
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
       fs.writeFileSync(stateFile, JSON.stringify({ lastRunAt: t }));
     } catch (e) { log(`usage-weekly failed: ${e?.message ?? e}`); }
