@@ -254,7 +254,7 @@ test('fixOfferBucket counts lean-asks into the total with a kind tag', () => {
 });
 
 // ---- bucket 5 dedupe (per-b5-dedupe): repeats collapse per (lane, agent, question, UTC day); low-day flag ----
-import { lowDays } from '../scripts/audit-owner-stamps.mjs';
+import { lowDays, partialEdgeDays, normalizeAsk } from '../scripts/audit-owner-stamps.mjs';
 const D1 = Date.UTC(2026, 11, 11, 10), D2 = Date.UTC(2026, 11, 12, 10);
 const ASK = (n) => `Status: ${n} units merged, build ${n}abcdef12 is live and the inbox is empty.\n\nStill open: should I queue an investigation into why the counts jump around (${n}, 249, 6)?`;
 const writeAgent = (dir, name, lane, outs) => fs.writeFileSync(path.join(dir, `${name}.jsonl`), [
@@ -319,4 +319,17 @@ test('topRepeater ranks by repeats, not raw hits', () => {
   writeAgent(dir, 'rn-b', 'usage', [[D1, ASK(1)], [D1 + 1, ASK(2)]]);
   const r = fixOfferBucket(dir);
   assert.deepEqual(r.topRepeater, { agent: 'rn-b', repeats: 1, raw: 2 });
+});
+
+test('normalizeAsk keeps different offers after a prefix lead-in apart (L1, idea-2312)', () => {
+  const k = (s) => normalizeAsk(s);
+  assert.notEqual(k('Status: 3 units merged.\n\nIf you want, I can fix the timestamp bug in auth.mjs.'), k('Status: 4 units merged.\n\nIf you want, I can refactor the relay queue in server.mjs.'));
+  assert.notEqual(k('Done with the review.\n\nSay the word and I\'ll merge PR 123.'), k('Done with the review.\n\nSay the word and I\'ll close issue 456.'));
+  assert.equal(k('Status: 3 units merged.\n\nIf you want, I can fix the timestamp bug in auth.mjs.'), k('Status: 9 units merged.\n\nIf you want, I can fix the timestamp bug in auth.mjs.'));
+});
+
+test('undated outputs do not hijack partialEdgeDays or lowDays (L2, idea-2312)', () => {
+  const pd = { '2026-12-06': 7000, '2026-12-07': 7100, '2026-12-08': 7200, '2026-12-09': 7300, '2026-12-10': 50, unknown: 1 };
+  assert.deepEqual(partialEdgeDays(pd), ['2026-12-06', '2026-12-10']);
+  assert.deepEqual(lowDays(pd), []);
 });
