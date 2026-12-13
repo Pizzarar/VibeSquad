@@ -440,6 +440,8 @@ export function synthesizeHandoffPacket({
   lines.push("");
   lines.push(summary.content.trim());
   lines.push("");
+  const usageTrend = join(getBaseHome(baseHome), "runner", "usage-weekly", "latest.md");
+  if (existsSync(usageTrend)) lines.push(`Usage 4-week trend: ${usageTrend}`, "");
 
   const content = lines.join("\n");
   mkdirSync(dirname(packetPath), { recursive: true });

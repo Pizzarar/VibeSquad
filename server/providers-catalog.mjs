@@ -3345,7 +3345,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
   const poolAgentIds = new Map(); // day|pool -> Set of agent ids
   for (const r of rows) {
     if (!r.day) continue;
-    const g = getOrSet(byDay, r.day, () => ({ day: r.day, costUsd: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0, byProvider: {}, byPool: {} }));
+    const g = getOrSet(byDay, r.day, () => ({ day: r.day, costUsd: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0, byProvider: {}, byPool: {}, costByFamily: {} }));
     g.costUsd += r.costUsd;
     g.inputTokens += r.inputTokens;
     g.outputTokens += r.outputTokens;
@@ -3362,6 +3362,9 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     // Keys are cap/pool keys (spawnFamily: opencode-go / opencode-qwen / opencode-llama / agy-claude, else the runner id), so a
     // deepseek/ direct-key run is `opencode` (matches rowCap), NOT the usa-93 sub-account id (`deepseek`): never join byPool to subAccountOfRun ids.
     const poolKey = spawnFamily(r.provider, String(r.model ?? "").trim().toLowerCase()) || r.provider;
+    // usa-100 r1: costByFamily {family: usd}, same spawnFamily key as byPool; Opus line split out as "<family>/opus" (all roles). New rows only.
+    const famKey = /opus/i.test(String(r.model ?? "")) ? `${poolKey}/opus` : poolKey;
+    g.costByFamily[famKey] = (g.costByFamily[famKey] ?? 0) + r.costUsd;
     const pl = g.byPool[poolKey] ?? (g.byPool[poolKey] = { turns: 0, costUsd: 0, totalTokens: 0, runs: 0 });
     // runs = distinct agent ids in the pool that day (rows are provider|model|lane|day buckets, so an agent can span several); only the count is persisted
     const ids = agentIdsByRow?.get(`${r.provider}|${r.model}|${r.lane}|${r.day}`);
@@ -3395,6 +3398,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     locChanged: locByDay.get(g.day) ?? 0,
     byProvider: g.byProvider,
     byPool: g.byPool,
+    costByFamily: g.costByFamily,
   }));
   return [...units, ...days];
 }

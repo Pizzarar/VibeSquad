@@ -46,6 +46,7 @@ import { installVsShim } from "../cli/vs.mjs";
 import { requestLocalLoginUrl } from "./local-token.mjs";
 import { startPushWatcher, broadcastWebPush, pushKindEnabled } from "./push.mjs";
 import { startQuotaAlertWatcher } from "./quota-alert.mjs";
+import { startUsageWeeklyWatcher } from "./usage-weekly.mjs";
 import { startCreditGuardWatcher } from "./credit-guard.mjs";
 import { startOpencodeGoUsageWatcher } from "./go-usage-guard.mjs";
 import { loadRunnerSettings, readLimits, readUsageLedger } from "./providers-catalog.mjs";
@@ -582,6 +583,9 @@ if (isMain) {
     startPushWatcher(rootDir);
     if (process.env.VS_QUOTA_ALERT !== "0" && !underTestRunner()) {
       try { const qa = startQuotaAlertWatcher({ readLimits, readLedger: readUsageLedger, push: broadcastWebPush, pushEnabled: pushKindEnabled, runVs: runVsAsync, log: (m) => console.warn(m) }); server.once("close", () => qa.stop()); } catch (err) { console.warn("quota alert not started:", err?.message ?? err); }
+    }
+    if (process.env.VS_USAGE_WEEKLY !== "0" && !underTestRunner()) {
+      try { const uw = startUsageWeeklyWatcher({ runVs: runVsAsync, researchDir: join(rootDir, "docs", "lanes", "usage"), log: (m) => console.warn(m) }); server.once("close", () => uw.stop()); } catch (err) { console.warn("usage-weekly not started:", err?.message ?? err); }
     }
     if (process.env.VS_CREDIT_GUARD !== "0" && !underTestRunner()) {
       try { const cg = startCreditGuardWatcher({ getThreshold: () => loadRunnerSettings().creditGuard.thresholdUsd }); server.once("close", () => cg.stop()); } catch (err) { console.warn("credit guard not started:", err?.message ?? err); }

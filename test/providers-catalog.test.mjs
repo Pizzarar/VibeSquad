@@ -4434,3 +4434,13 @@ test('usa-85 r2: KPI delta block uses the all-units basis (same as stored prevKp
   assert.match(line, /cleanShare 0\.5->0\.75 \(Δ0\.25\)/);
   assert.match(line, /lifetime, 3 units\)/, 'all-units basis, unreviewed included');
 });
+
+test('usa-100 r1: day rows carry costByFamily (opus line split out); sums to costUsd', () => {
+  const row = (provider, model, lane, costUsd) => ({ day: '2026-11-09', lane, provider, model, turns: 1, costUsd, inputTokens: 10, outputTokens: 1, agents: 1 });
+  const day = buildLedgerSnapshot([], [row('claude', 'claude-opus-5-5', 'usage', 3), row('claude', 'claude-sonnet-5-5', 'usage', 1), row('antigravity-cli', 'claude-opus-5-5', 'usage', 2), row('antigravity-cli', 'gemini-3-pro', 'bug', 4)], new Map()).find((r) => r.kind === 'day');
+  assert.equal(day.costByFamily['claude/opus'], 3);
+  assert.equal(day.costByFamily.claude, 1);
+  assert.equal(day.costByFamily['agy-claude/opus'], 2);
+  assert.equal(day.costByFamily['antigravity-cli'], 4);
+  assert.equal(Object.values(day.costByFamily).reduce((s, v) => s + v, 0), day.costUsd);
+});
