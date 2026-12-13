@@ -2,7 +2,7 @@ import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias, COORDIN
 // @ts-expect-error The shared JS module has no declarations.
 import { ANTIGRAVITY_PROVIDER_ID, DEFAULT_TIER_LADDER, modelIdByKey, PROVIDERS, ROLE_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewLineFor, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import { useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { setProviderOverrides } from "./pixel";
@@ -252,7 +252,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "medium",
     notes: note(
       'Writes specs for new systems and final revisions after review: behavior, invariants, edge cases. Writes draft spec files in its own folder only; the lead files them. Never edits source. Every open design question goes in an "Owner decisions" section with options and a recommendation; never decide one yourself.\n' +
-        reviewLineFor(PROVIDERS.claude.family) +
+        renderReviewRule() +
         " Small first drafts may come from a Planner on another family; Review routes those by their writer the same way.",
     ),
     brief: defaultBriefFor("Spec - Opus", "worker"),
@@ -283,7 +283,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + reviewLineFor(PROVIDERS.claude.family),
+      "Default implementer for work without a clean work order: ambiguous or exploratory blocks. Medium effort; the lead never raises it. Tier A invariant work is spawned at stakes=tierA-invariant (the top rung) instead. Work on the task branch only.\n" + renderReviewRule(),
     ),
     brief: defaultBriefFor("Implement - Sonnet", "worker"),
   },
@@ -298,7 +298,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     modeId: "auto",
     thinkingOptionId: "medium",
     notes: note(
-      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + reviewLineFor(PROVIDERS.claude.family),
+      "Only for Tier A invariant work: data or save formats and migrations, determinism, numeric precision, security, or changes spanning 2+ systems. Never routine features, refactors, UI or read-only work. Medium effort; the lead may raise it to high for format, determinism or precision work.\n" + renderReviewRule(),
     ),
     brief: defaultBriefFor("Implement - Opus", "worker"),
   },
@@ -314,7 +314,7 @@ export const DEFAULT_PROFILES: Profile[] = [
     thinkingOptionId: "high",
     featureValues: { auto_accept: true },
     notes: note(
-      "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.\nReport: raw terminal output, `git diff --stat`, test pass/fail counts and commit hashes.\n" + reviewLineFor(PROVIDERS.opencode.family),
+      "Executes a Planner work order exactly, on its own task branch. Do only the listed steps, in the listed files. If a quoted line isn't where the order says, a file outside the list seems needed, or a test fails for a reason the order doesn't explain: STOP and report with raw output. Never improvise. Never touch Tier A areas unless the order names them.\nReport: raw terminal output, `git diff --stat`, test pass/fail counts and commit hashes.\n" + renderReviewRule(),
     ),
     brief: defaultBriefFor("Work Order - DSP", "worker"),
   },

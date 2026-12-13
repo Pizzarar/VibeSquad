@@ -9,12 +9,12 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOf, localRouteOpencodeConfig, registryRow, PROVIDERS, customProviders } from '../../server/provider-registry.mjs';
+import { localRouteOf, localRouteOpencodeConfig, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
-import { codexGateEnv } from '../codex-hook.mjs';
+import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
 
 const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : undefined);
 
@@ -296,7 +296,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       if (env && editPermissionConfig && sourceGuard) guardEditPermissions(env, editPermissionConfig, cwd);
       // acp-shell-gate-codex: codex runs a literal `/bin/bash -lc` and ignores $SHELL, so the same checks reach it through its native
       // PreToolUse hook instead, injected via codex-acp's CODEX_CONFIG (runner/codex-hook.mjs; guarded roles also lose TTY exec sessions).
-      if (env && commandHook === 'config') env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env) });
+      if (env && commandHook === 'config') {
+        env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env), warn: (message) => emit('warning', { message }) });
+      }
       // acp-shell-gate-agy-verify: agy types run_command into a PTY terminal, never `$SHELL -c`, so the same checks reach it through
       // its native PreToolUse hook instead: `--add-dir runner/agy-gate` loads that dir's .agents/hooks.json (runner/agy-hook.mjs).
       const spawnArgs = commandHook === 'add-dir' ? agyGateArgs(args, { gate }) : args;
@@ -308,10 +310,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const stderrTail = []; // last agent stderr lines: codex-acp reports the real failure there and answers the RPC with a bare "Internal error"
       child.stdin.on('error', () => {}); // EPIPE from a write racing child exit: the 'exit' handler already reports it
       const write = (o) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
-      const request = (method, params) => new Promise((resolve, reject) => {
+      const request = (method, params, timeoutMs) => new Promise((resolve, reject) => {
         lifetime.signal.throwIfAborted();
         const id = nextId++;
-        pending.set(id, { resolve, reject });
+        const timer = timeoutMs && setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`${method} timed out`));
+        }, timeoutMs);
+        pending.set(id, {
+          resolve: (value) => { clearTimeout(timer); resolve(value); },
+          reject: (error) => { clearTimeout(timer); reject(error); },
+        });
         write({ id, method, params });
       });
       let sessionId = null;
@@ -440,6 +449,26 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
 
       const ready = (async () => {
         const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        if (commandHook === 'config' && gate && process.platform !== 'win32' && env?.[CODEX_GATE_MARK_ENV]) {
+          // The bridge queries its own app-server, using the same cwd and startup hook overrides. This RPC is read-only.
+          let listing = await request('_codex/hooks/list', { cwd }, 5000).then((result) => result ?? {}).catch((error) => {
+            lifetime.signal.throwIfAborted();
+            emit('warning', { message: `Codex PreToolUse gate trust could not be verified: ${error.message}` });
+            return undefined;
+          });
+          if (listing?.hooks?.length === 0) {
+            // The thread-level pin is not visible to the sessionless RPC when the project disables hooks.
+            const spawnCli = (cliArgs, probeCwd, probeEnv) => spawnNoShell(command, [...spawnArgs, ...cliArgs], {
+              cwd: probeCwd, env: probeEnv, ...(resolved ? { resolved } : {}),
+            }, spawnImpl);
+            try {
+              listing = await probeCodexHookTrust(env, spawnCli, lifetime.signal);
+            } catch (error) {
+              throw new Error(`Codex PreToolUse gate trust could not be verified by the isolated probe: ${error.message}`);
+            }
+          }
+          if (listing !== undefined) verifyCodexHookTrust(env, listing);
+        }
         imageCapable = !!init?.agentCapabilities?.promptCapabilities?.image;
         const sessionParams = { cwd, mcpServers: mcp ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
         const caps = init?.agentCapabilities ?? {};
@@ -679,7 +708,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           // A compacted turn with no measure at all emits no usage: the meter keeps its pre-compact value (compact-step: still-over).
           // `compacted: true` marks the estimate: the server's crossing tracker never re-arms on it (compact-crossing isCompactEstimate).
           if (usage) emit('usage', { contextTokens: usage.contextTokens, ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) });
-          if (tok) turnCost = estimateCostUsd(activeModel, tok);
+          // Go uses the subscription allowance. The price table only gives its list-price equivalent.
+          if (tok && !activeModel?.toLowerCase().startsWith(OPENCODE_GO_PREFIX)) turnCost = estimateCostUsd(activeModel, tok);
           const done = { stopReason: r?.stopReason };
           if (reportedCost !== undefined) { costTotal = reportedCost; costKnown = true; }
           else if (turnCost !== null) { costTotal += turnCost; costKnown = true; done.costEstimated = true; } // price-table figure, not provider-billed

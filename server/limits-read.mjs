@@ -12,6 +12,7 @@ import { vibesquadHome } from "./user-settings.mjs";
 import { poolOfKey } from "./provider-registry.mjs";
 
 const BURN_LOOKBACK_MS = 2 * 3600_000;
+export const RECENT_BURN_MINUTES = 90;
 
 const toMs = (v) => {
   if (v === null || v === undefined || v === "") return null;
@@ -47,7 +48,7 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     try { r = JSON.parse(line); } catch { continue; }
     const at = toMs(r?.at);
     const used = Number(r?.usedPct);
-    if (!r?.provider || !r?.window || at === null || !Number.isFinite(used)) continue;
+    if (!r?.provider || !r?.window || at === null || r.usedPct == null || !Number.isFinite(used)) continue;
     getOrSet(groups, `${r.provider}|${r.window}`, () => []).push({ ...r, atMs: at, used, resetMs: resetToMs(r.resetsAt) });
   }
   const out = [];
@@ -71,12 +72,24 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     }
     const sidecarMs = tsMs(checked[`${last.provider}|${last.window}`]);
     const checkedMs = sidecarMs === null ? last.atMs : Math.max(sidecarMs, last.atMs);
+    const cutoff = now - RECENT_BURN_MINUTES * 60_000;
+    const firstRecent = pts.find((p, i) => i >= start && p.atMs >= cutoff);
+    // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
+    let recentBurnPctPerHour = null;
+    if (checkedMs >= cutoff && checkedMs <= now) {
+      if (firstRecent && checkedMs > firstRecent.atMs) {
+        const recentHours = (checkedMs - firstRecent.atMs) / 3600_000;
+        recentBurnPctPerHour = (last.used - firstRecent.used) / recentHours;
+      } else if (!firstRecent && checkedMs > last.atMs) {
+        recentBurnPctPerHour = 0;
+      }
+    }
     out.push({
       provider: last.provider, window: last.window, usedPct: last.used,
       resetsAt: last.resetMs === null ? null : new Date(last.resetMs).toISOString(),
       source: last.source ?? "provider", agentId: last.agentId ?? null, at: new Date(last.atMs).toISOString(),
       checkedAt: new Date(checkedMs).toISOString(),
-      burnPctPerHour: Math.round(burn * 100) / 100, etaToCap,
+      burnPctPerHour: Math.round(burn * 100) / 100, recentBurnPctPerHour, etaToCap,
     });
   }
   return out.sort((x, y) => x.provider.localeCompare(y.provider) || x.window.localeCompare(y.window));

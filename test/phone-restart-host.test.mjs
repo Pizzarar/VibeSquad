@@ -140,7 +140,7 @@ describe("H2 restart-host: the gate", () => {
   for (const method of ["GET", "POST", "DELETE"]) {
     test(`attacker: every non-owner ${method} is refused and the request file is untouched`, async () => {
       resetRequests();
-      rr.createRestartRequest(undefined, { tip: "abc1234", requestedBy: "owner", urgent: false });
+      rr.createRestartRequest(undefined, { tip: "abc1234", requestedBy: "owner", window: true });
       const before = readFileSync(reqFile(), "utf8");
       for (const [who, opts, want] of NON_OWNERS) {
         const r = await call({ url: URL_, method, body: bodyFor(method), ...opts });
@@ -198,7 +198,7 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
     assert.deepEqual(r.json, { ok: true, request: null, status: rr.formatRequestStatus(null) });
   });
 
-  test("POST (default urgent) records a requested, urgent owner request at the sync checkout's short HEAD; GET reads it; DELETE aborts", async () => {
+  test("POST defaults to an immediate owner request at the sync checkout's short HEAD; GET reads it; DELETE aborts", async () => {
     resetRequests();
     const p = await owner("POST", {});
     assert.equal(p.status, 200, p.body);
@@ -210,16 +210,19 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
     assert.equal(req.tip, SHORT_HEAD);
     assert.deepEqual([req.team, req.lane], ["vibesquad", "vibesquad"], "logged to the owner hub lane like vs restart request");
     assert.equal(req.scope, "all");
-    assert.match(p.json.status, new RegExp(`restart request ${req.id}: requested URGENT`));
+    assert.match(p.json.status, new RegExp(`restart request ${req.id}: requested`));
     assert.deepEqual(rr.readRestartRequest(), req, "what the server loop reads is what POST answered");
 
     const g = await owner("GET");
     assert.equal(g.json.request.id, req.id);
-    assert.match(g.json.status, new RegExp(`restart request ${req.id}: requested URGENT`));
+    assert.match(g.json.status, new RegExp(`restart request ${req.id}: requested`));
 
     const again = await owner("POST", { mode: "urgent", reason: "second" });
-    assert.equal(again.status, 409, "an open requested restart refuses a second one (no stacking)");
-    assert.match(again.json.error, /still requested/);
+    assert.equal(again.status, 200);
+    assert.equal(again.json.request.id, req.id);
+    assert.equal(again.json.request.reason, "second");
+    assert.deepEqual(again.json.request.tips, [SHORT_HEAD]);
+    assert.equal((await owner("POST", { mode: "window" })).status, 409);
 
     const d = await owner("DELETE");
     assert.equal(d.status, 200, d.body);
@@ -232,9 +235,10 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
     assert.match(d2.json.error, /no open restart request/);
   });
 
-  test("POST mode=window queues for the next window with no reason; urgent with a reason promotes it", async () => {
+  test("POST mode=window queues for the next window with a reason; urgent with a reason promotes it", async () => {
     resetRequests();
-    const q = await owner("POST", { mode: "window" });
+    const q = await owner("POST", { mode: "window", reason: "after hours" });
+    assert.equal(q.json.request.reason, "after hours");
     assert.equal(q.status, 200, q.body);
     assert.equal(q.json.request.state, "queued");
     assert.equal(q.json.request.urgent, false);
@@ -265,7 +269,6 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
       { mode: 1 },
       { mode: "urgent", reason: 5 },
       { mode: "urgent", reason: "x".repeat(api.RESTART_HOST_REASON_MAX + 1) },
-      { mode: "window", reason: "why" },
       { mode: "urgent", tip: "evil;rm -rf" },
       { requestedBy: "rn-someone" },
       ["urgent"],

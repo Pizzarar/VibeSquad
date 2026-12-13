@@ -3,8 +3,8 @@
 // 1.5.29: `echo gate=$VS_SHELL_GATE shell0=$0; sleep 45` printed `gate= shell0=bash`, ran 45s, output CRLF). agy has its own
 // PreToolUse hook instead (hooks.json in a customization root: `<workspace>/.agents/hooks.json`), so the ACP adapter adds
 // `--add-dir runner/agy-gate` (agyGateArgs) whenever it installs the $SHELL gate; that dir holds only `.agents/hooks.json`, which
-// runs this file for every run_command (and task-input call, below). Same check and same scope as the shell gate: rule-gates.mjs acpGateRefusal on the
-// command line, reading VS_SHELL_GATE_DRAIN / VS_ROLE from the env agy passes down (the env the adapter built).
+// runs this file for shell commands, task input, and native schedule calls. Shell text goes to rule-gates.mjs acpGateRefusal
+// with the env the adapter built. Native schedule calls are gated directly because they carry a prompt instead of shell text.
 // Contract (agy's embedded hooks doc): stdin = {toolCall: {name, args}, cwd, ...}; stdout = protojson. Refuse =
 // {"decision":"deny","reason":...} (agy fails the step: "tool call denied by pre-tool hook: <reason>"). Live 12-11: `{}` (no decision)
 // is a DENY with an empty reason, but an EMPTY stdout (or a hook that exits non-zero, e.g. 127 when node is missing) fails open and
@@ -15,13 +15,14 @@
 // Pass output per tool (agyPassOutput, agy-gate-gaps L1): run_command prints {"decision":"ask"} (AGY_PASS): agy sends
 // session/request_permission for every run_command with or without the hook (live baseline S2: 2 commands, 2 requests; gated: the
 // same), so it adds no round trip, and the ACP adapter answers it (permissionOutcome: a lane's permissionMode 'deny' still holds).
-// The task tools print nothing: there `ask` forces a permission request the baseline never sends (live: manage_task asked only under
+// The task and schedule tools print nothing on pass: `ask` adds a permission request (live: manage_task asked only under
 // an `ask` hook), and agy's changelog says `ask` on such tools is denied in headless/autonomous runs. A crash prints nothing too (fail
 // open, like the shell gate); the turn-end _drainRefusesHold stays the backstop.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isLeadAgent } from './git-guard.mjs';
+import { activeDrain } from './drain-hook.mjs';
+import { isLeadAgent, isWorkerAgent } from './git-guard.mjs';
 import { sourceToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
 
@@ -46,16 +47,36 @@ export function agyCommandText(call) {
   }
 }
 
+function commandForCheck(call) {
+  let text = agyCommandText(call);
+  if (call.name === 'manage_task' || call.name === 'send_command_input') {
+    // Check the whole write so CR/LF submissions and chunks in the same call retain their command boundaries.
+    if (Array.isArray(text) && text.every((chunk) => typeof chunk === 'string')) text = text.join('');
+    if (typeof text === 'string') text = text.replace(/\r\n?/g, '\n');
+  }
+  // Ignore terminal controls throughout the command while preserving tabs and newlines.
+  return typeof text === 'string' ? text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '') : null;
+}
+
 /** Pure: agy's PreToolUse output for one hook payload: a deny with the gate's reason, or null (pass: agyPassOutput). */
 export function agyHookDecision(input, { env = process.env, now = Date.now() } = {}) {
   const call = input?.toolCall;
+  if (call?.name === 'schedule') {
+    if (activeDrain(env.VS_SHELL_GATE_DRAIN, now)) {
+      return { decision: 'deny', reason: 'VibeSquad restart drain gate: new native schedule calls are refused.' };
+    }
+    if (isWorkerAgent({}, env)) {
+      return { decision: 'deny', reason: 'vs rule-gate R6: workers cannot schedule background prompts. Use `vs wait <id> --timeout <s>` to wait for a run.' };
+    }
+    return null;
+  }
   if (AGY_EDIT_TOOLS.has(call?.name) && isLeadAgent({}, env)) {
     const reason = sourceToolRefusal(call, input.cwd, env);
     return reason ? { decision: 'deny', reason } : null;
   }
   if (!AGY_COMMAND_TOOLS.has(call?.name)) return null;
-  const command = agyCommandText(call);
-  if (typeof command !== 'string' || !command.trim()) return null;
+  const command = commandForCheck(call);
+  if (!command?.trim()) return null;
   const why = acpGateRefusal(command, { env, now, cwd: call.args?.Cwd || input.cwd });
   if (!why) return null;
   return { decision: 'deny', reason: call.name === 'run_command' ? why : `input sent to a running command (${call.name}): ${why}` };

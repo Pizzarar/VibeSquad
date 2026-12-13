@@ -17,6 +17,7 @@ import { AGY_EDIT_TOOLS, AGY_COMMAND_TOOLS, AGY_GATE_DIR, agyCommandText, agyGat
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
 import { agentEnv } from "../runner/runner.mjs";
 import { applyShellGate } from "../runner/shell-gate.mjs";
+import { ANTIGRAVITY_PROVIDER_ID, PROVIDERS } from "../server/provider-registry.mjs";
 
 const posix = process.platform !== "win32";
 const testTmp = join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "mod-agy-verify");
@@ -71,14 +72,22 @@ test("allow: short sleep, short loop sleep, bg with no drain, sleep as text, a l
   assert.equal(decide("npm test &", "lead", { withDrain: false }), null);
 });
 
-test("the shipped hooks.json, run as agy runs it (sh -c in its dir, payload on stdin), denies / passes with decision ask under the runner env", { skip: !posix }, () => {
+test("agy hook contract canary: shipped matchers, exact deny and pass output, and fail-open behavior", { skip: !posix }, () => {
   const agents = join(AGY_GATE_DIR, ".agents");
   const spec = JSON.parse(readFileSync(join(agents, "hooks.json"), "utf8"));
   const groups = spec["vibesquad-gate"].PreToolUse;
-  // One group per gated tool (agy matchers are tool-name regexes; one exact name each avoids alternation syntax), same command.
-  assert.deepEqual(groups.map((g) => g.matcher).sort(), [...AGY_COMMAND_TOOLS, ...AGY_EDIT_TOOLS].sort());
+  assert.deepEqual(Object.keys(spec), ["vibesquad-gate"]);
+  assert.deepEqual(Object.keys(spec["vibesquad-gate"]), ["PreToolUse"]);
+  const commandNames = ["run_command", "manage_task", "send_command_input", "shell_exec"];
+  assert.deepEqual([...AGY_COMMAND_TOOLS].sort(), [...commandNames].sort());
+  assert.deepEqual(groups.map((g) => g.matcher).sort(), [...commandNames, ...AGY_EDIT_TOOLS, "schedule"].sort());
   const [group] = groups;
-  for (const g of groups) assert.equal(g.hooks[0].command, group.hooks[0].command);
+  const hook = {
+    type: "command",
+    command: 'NODE_OPTIONS= "${VS_SHELL_GATE_NODE:-node}" ../../agy-hook.mjs',
+    timeout: 10,
+  };
+  for (const g of groups) assert.deepEqual(g, { matcher: g.matcher, hooks: [hook] });
   const exec = (input, role, opts, env = envFor(role, opts)) =>
     spawnSync("/bin/sh", ["-c", group.hooks[0].command], { cwd: agents, env, input: typeof input === "string" ? input : JSON.stringify(input), encoding: "utf8" });
   const run = (cmd, role, opts) => {
@@ -87,28 +96,51 @@ test("the shipped hooks.json, run as agy runs it (sh -c in its dir, payload on s
     return JSON.parse(r.stdout);
   };
   closeDrain();
-  const deny = run("sleep 45", "worker");
-  assert.equal(deny.decision, "deny");
-  assert.match(deny.reason, /R6/);
-  assert.deepEqual(Object.keys(deny).sort(), ["decision", "reason"]); // agy parses hook output strictly (protojson)
+  const assertDeny = (deny, reason) => {
+    assert.deepEqual(deny, { decision: "deny", reason: deny.reason });
+    assert.match(deny.reason, reason);
+  };
+  assertDeny(run("sleep 45", "worker"), /R6/);
   assert.deepEqual(run("sleep 1; echo ok", "worker"), { decision: "ask" }); // never {}: live, agy reads no decision as deny
   openDrain();
   try { assert.equal(run("true &", "lead").decision, "deny"); } finally { closeDrain(); }
   // Task tools: a refused send_input is a deny; a passing one prints NOTHING (agy fails open = no hook; `ask` would add a
   // permission request the baseline never sends: live probes S1/S2/S4).
-  const fed = exec(task("send_input", "sleep 45\n"), "worker");
-  assert.equal(fed.status, 0, fed.stderr);
-  assert.match(JSON.parse(fed.stdout).reason, /^input sent to a running command \(manage_task\): vs rule-gate R6/);
-  for (const ok of [task("send_input", "echo ok\n"), task("status"), task("kill")]) {
+  const cases = [
+    [task("send_input", "sleep 45\n"), task("send_input", "echo ok\n")],
+    [payload(null, "send_command_input", { Input: "sleep 45\n" }), payload(null, "send_command_input", { Input: "echo ok\n" })],
+    [payload(null, "shell_exec", { Command: "sleep 45" }), payload(null, "shell_exec", { Command: "echo ok" })],
+  ];
+  for (const [blocked, ok] of cases) {
+    const fed = exec(blocked, "worker");
+    assert.equal(fed.status, 0, fed.stderr);
+    assertDeny(JSON.parse(fed.stdout), /R6/);
     const r = exec(ok, "worker");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, "", JSON.stringify(ok.toolCall.args));
   }
+  for (const args of [{ DurationSeconds: 45 }, { CronExpression: "*/5 * * * *" }]) {
+    const schedule = payload(null, "schedule", { ...args, Prompt: "summarize the run" });
+    const worker = exec(schedule, "worker", { withDrain: true });
+    assert.equal(worker.status, 0, worker.stderr);
+    assertDeny(JSON.parse(worker.stdout), /R6/);
+    const lead = exec(schedule, "lead", { withDrain: true });
+    assert.equal(lead.status, 0, lead.stderr);
+    assert.equal(lead.stdout, "");
+    openDrain();
+    try {
+      const draining = exec(schedule, "lead", { withDrain: true });
+      assert.equal(draining.status, 0, draining.stderr);
+      assertDeny(JSON.parse(draining.stdout), /restart drain.*schedule/);
+    } finally { closeDrain(); }
+  }
   // A payload the hook cannot parse fails open with a warning and no output (agy: no decision printed = fail open, live S3).
-  const bad = exec("not json", "worker");
-  assert.equal(bad.status, 0);
-  assert.equal(bad.stdout, "");
-  assert.match(bad.stderr, /could not run.*allowed/);
+  for (const [input, role] of [["not json", "worker"], [payload("cd .", "run_command", { CommandLine: "cd .", Cwd: {} }), "lead"]]) {
+    const bad = exec(input, role);
+    assert.equal(bad.status, 0);
+    assert.equal(bad.stdout, "");
+    assert.match(bad.stderr, /could not run.*allowed/);
+  }
 });
 
 function fakeSpawn() {
@@ -134,12 +166,12 @@ const launch = (provider, role, { withDrain = false } = {}) => {
 
 test("adapter: agy gets --add-dir runner/agy-gate exactly when the shell gate is on (worker, or any role with a drain file)", { skip: !posix }, () => {
   const added = (c) => c.args.join(" ").includes(`--add-dir ${AGY_GATE_DIR}`);
-  const w = launch("antigravity-cli", "worker");
+  const w = launch(ANTIGRAVITY_PROVIDER_ID, "worker");
   assert.ok(added(w), w.args.join(" "));
   assert.equal(w.args[0], "acp");
-  assert.ok(added(launch("agy", "lead", { withDrain: true })));
-  assert.ok(added(launch("antigravity-cli", "lead")));
-  assert.ok(!added(launch("opencode", "worker"))); // opencode runs `$SHELL -c`: the shell gate reaches it
+  assert.ok(added(launch(PROVIDERS[ANTIGRAVITY_PROVIDER_ID].usageWorkflow.aliases[0], "lead", { withDrain: true })));
+  assert.ok(added(launch(ANTIGRAVITY_PROVIDER_ID, "lead")));
+  assert.ok(!added(launch(PROVIDERS.opencode.id, "worker"))); // opencode runs `$SHELL -c`: the shell gate reaches it
   assert.deepEqual(agyGateArgs(["acp", "--add-dir", AGY_GATE_DIR], { gate: true, platform: "linux" }), ["acp", "--add-dir", AGY_GATE_DIR]);
   assert.deepEqual(agyGateArgs(["acp"], { gate: true, platform: "win32" }), ["acp"]);
 });
@@ -172,7 +204,32 @@ test("task-input tools: manage_task send_input / send_command_input / shell_exec
   for (const n of ["manage_task", "send_command_input", "shell_exec", undefined]) assert.equal(agyPassOutput({ toolCall: { name: n } }), null);
 });
 
-test("L2: node missing -> the shipped hook command exits 127 with no stdout (agy fails open: live probe S3, exit 127 ran the command)", { skip: !posix }, () => {
+test("agy checks controls throughout commands and multi-line task input under R6", () => {
+  const env = envFor("worker", { withDrain: false });
+  for (const command of [
+    "\x00\x1fsleep 45",
+    " \x7fwhile true; do sleep 5; done",
+    "echo ok; \x00sleep 45",
+    "while true; do \x1fsleep 5; done",
+    "true; \x7fwhile true; do sleep 5; done",
+  ]) {
+    for (const call of [payload(command), payload(null, "shell_exec", { Command: command })]) {
+      assert.match(agyHookDecision(call, { env })?.reason ?? "", /R6/, JSON.stringify(call.toolCall.args));
+    }
+  }
+  for (const input of [
+    "echo ok\r\x00sleep 45\r\n",
+    "echo ok\n\x7fwhile true\rdo sleep 5\rdone\r",
+    ["echo ok\r\nsl", "eep ", "45\r"],
+  ]) {
+    for (const call of [task("send_input", input), payload(null, "send_command_input", { Input: input })]) {
+      assert.match(agyHookDecision(call, { env })?.reason ?? "", /R6/);
+    }
+  }
+  assert.equal(agyHookDecision(task("send_input", ["echo 'sleep ", "45'\r\n", "vs wait run-id --timeout 45\r"]), { env }), null);
+});
+
+test("agy hook contract: missing Node exits 127 with no decision on stdout", { skip: !posix }, () => {
   const agents = join(AGY_GATE_DIR, ".agents");
   const { command } = JSON.parse(readFileSync(join(agents, "hooks.json"), "utf8"))["vibesquad-gate"].PreToolUse[0].hooks[0];
   const env = { ...envFor("worker"), VS_SHELL_GATE_NODE: join(root, "no-such-dir", "node") };

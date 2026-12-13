@@ -50,10 +50,11 @@ function deepFreeze(o) {
  *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
+ *   training, zdr  optional booleans from the provider catalog when published. Training or non-ZDR rows must be off.
  *   source     one-line evidence / origin note.
  * Optional: preferredFor (roles or tiers where this wildcard fit takes precedence over other generalists),
  * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (the replacement row id or key),
- * storedReplacement (alternate replacement row key for saved profiles and ladders),
+ * storedReplacement (replacement row id or key for saved profiles and ladders),
  * fallbackId (ACP model to use on the same provider when the requested route id is missing from its catalog),
  * alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
  */
@@ -61,6 +62,13 @@ export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool
 export const MODEL_STATUSES = Object.freeze(["active", "trial", "off", "watch"]);
 
 const watchRows = (src, ...groups) => groups.flatMap(([family, ...ids]) => ids.map((id) => ({ id, family, status: "watch", pool: null, priceRef: null, retireDate: null, bestRoles: [], listed: true, source: src }))); // listed: already on the live list when seeded, so never a new-on-sub card
+const GO_RESEARCH = "MODEL_RESEARCH_1213B: Go v1/models";
+const goRow = (model, family, status, details) => ({
+  id: OPENCODE_GO_PREFIX + model, family, status, pool: OPENCODE_GO_POOL, priceRef: "plan",
+  retireDate: null, bestRoles: [], listed: true, source: GO_RESEARCH, ...details,
+});
+const GO_PRIVATE = { training: false, zdr: true };
+const GO_CONTRIBUTOR = { training: true, zdr: false };
 const DRIFT_SEED = "drift-seed 12-12"; // live `agy models` / `opencode models` ids with no row, seeded as watch rows (pool/priceRef unknown, left unset)
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
@@ -183,6 +191,10 @@ export const MODEL_FAMILIES = deepFreeze({
     reviewLines: ["maverick", "local"],
     weakest: "local",
   },
+  // Go trials have a lineage but no automatic review or routing slots.
+  kimi: { label: "Kimi", match: /^kimi-/, routes: [] },
+  glm: { label: "GLM", match: /^glm-/, routes: [] },
+  minimax: { label: "MiniMax", match: /^minimax-/, routes: [] },
 });
 
 /**
@@ -257,7 +269,7 @@ const providerEntries = {
       { id: "claude-opus-5-5", key: "CLAUDE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
-      { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, replacedBy: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
+      { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, storedReplacement: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
       { id: "claude-fable-5-2", label: "Fable 5.2", family: "claude", pool: "claude", priceRef: "claude-fable-5-2", status: "trial", retireDate: null, bestRoles: [], source: "astra-a0 12-12: role-fit trial (PLAN_ASTRA_TRIAL_1212 A5); explicit pick only, no ladder slot" },
     ],
     modes: [
@@ -302,7 +314,7 @@ const providerEntries = {
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
       { id: "gpt-6-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6-sol", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
-      { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "gpt-6-luna", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
+      { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "gpt-6-luna", status: "off", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213B: low Terminal-Bench scores" },
       { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: "2026-12-23", bestRoles: [], source: "MODEL_RESEARCH_1213: single secondary source reports GPT-5.6 Sol and Terra retire in ChatGPT Work and Codex on 2026-12-23; Luna is excluded, re-check before 2026-12-23" },
     ],
     modes: [["default", "Default", ""]],
@@ -431,30 +443,46 @@ const providerEntries = {
       { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: [], source: "R7 2026-11-25 cheap rung; direct API off (owner)" },
       { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
       // OpenCode Go subscription (opencode-go pool, live `opencode models | grep opencode-go/` 12-12): Flash for cheap text, Pro by pin only.
-      { id: "opencode-go/deepseek-v4-pro", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
-      { id: "opencode-go/deepseek-v4.1-flash", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
+      { id: "opencode-go/deepseek-v4-pro", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
+      { id: "opencode-go/deepseek-v4.1-flash", family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
       // B6: hosted (mid) Qwen and Llama, unverified live, no spend until the plan's Open item is answered: off. Local Ollama: Qwen trial, Llama off.
       { id: "qwen/qwen3-coder-plus", key: "QWEN_MID_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "qwen3-coder-plus", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-qwen pool; no live spend yet" },
       { id: "ollama/qwen3-coder:30b", key: "QWEN_LOCAL_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "ollama/qwen3-coder:30b", status: "trial", retireDate: null, bestRoles: [], source: "local Ollama, 30 tok/s all-GPU (rn-f48c3f78d47e); trial per plan" },
       { id: "meta-llama/llama-4-maverick", key: "LLAMA_MID_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "llama-4-maverick", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-llama pool; no live spend yet" },
       { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: [], source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off" },
       { id: "opencode-go/gemini-4-argon", family: "gemini", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", listed: true, bestRoles: [], source: "MODEL_RESEARCH_1213: upstream Gemini API routes Argon to Carbon from 2026-12-15" },
+      goRow("kimi-k3.1-pro", "kimi", "trial", GO_PRIVATE),
+      goRow("glm-5.3", "glm", "trial", GO_PRIVATE),
+      goRow("glm-5.3-flash", "glm", "trial", GO_PRIVATE),
+      goRow("minimax-m3", "minimax", "trial", GO_PRIVATE),
+      goRow("kimi-k3", "kimi", "off", { replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
+      goRow("qwen3.8-max", "qwen", "off"),
+      goRow("grok-4.7", "grok", "off", { zdr: false }),
+      goRow("muse-spark-1.2-contributor", "muse", "off", GO_CONTRIBUTOR),
+      goRow("muse-spark-1.3-contributor", "muse", "off", GO_CONTRIBUTOR),
+      goRow("beam-contributor", "unknown", "off", GO_CONTRIBUTOR),
+      goRow("iceman-contributor-free", "unknown", "off", GO_CONTRIBUTOR),
+      goRow("qwen4-max", "qwen", "watch", { zdr: true }),
+      goRow("qwen3.8-flash", "qwen", "watch", { zdr: true }),
+      goRow("minimax-m4", "minimax", "watch", { zdr: true }),
+      goRow("minimax-m3.1-flash", "minimax", "watch", { zdr: true }),
+      goRow("step-5", "stepfun", "watch", GO_PRIVATE),
+      goRow("hy4", "hunyuan", "watch", { zdr: true }),
+      goRow("hy4-flash", "hunyuan", "watch", { zdr: true }),
+      goRow("longcat-2.5", "longcat", "watch", { zdr: true }),
+      goRow("mimo-v2.6-flash", "mimo", "watch", { zdr: true }),
+      goRow("mimo-v2.6-pro", "mimo", "watch", { zdr: true }),
       ...watchRows(DRIFT_SEED,
         ["claude", "opencode-go/claude-haiku-5-5"],
         ["codex", "opencode-go/gpt-5.6-luna", "opencode-go/gpt-6-luna"],
-        ["glm", "opencode-go/glm-5.3", "opencode-go/glm-5.3-flash", "opencode-go/glm-5.4"],
-        ["grok", "opencode-go/grok-4.7"],
-        ["hunyuan", "opencode-go/hy4", "opencode-go/hy4-flash", "opencode/hy4-flash-free"],
-        ["kimi", "opencode-go/kimi-k3", "opencode-go/kimi-k3.1-pro"],
-        ["longcat", "opencode-go/longcat-2.5"],
-        ["mimo", "opencode-go/mimo-v2.6-flash", "opencode-go/mimo-v2.6-pro", "opencode/mimo-v2.6-flash-free"],
-        ["minimax", "opencode-go/minimax-m3", "opencode-go/minimax-m3.1-flash", "opencode-go/minimax-m4"],
-        ["qwen", "opencode-go/qwen3.7-plus", "opencode-go/qwen3.8-flash", "opencode-go/qwen3.8-max", "opencode-go/qwen4-max"],
-        ["stepfun", "opencode-go/step-5"],
+        ["glm", "opencode-go/glm-5.4"],
+        ["hunyuan", "opencode/hy4-flash-free"],
+        ["mimo", "opencode/mimo-v2.6-flash-free"],
+        ["qwen", "opencode-go/qwen3.7-plus"],
         ["deepseek", "opencode/deepseek-v4.1-flash-free"],
-        ["muse", "opencode-go/muse-ember-1.1-free", "opencode-go/muse-spark-1.2-contributor", "opencode-go/muse-spark-1.3-contributor", "opencode/muse-ember-1.1-free"],
+        ["muse", "opencode-go/muse-ember-1.1-free", "opencode/muse-ember-1.1-free"],
         ["nemotron", "opencode/nemotron-3.5-lightning-free", "opencode/nemotron-3.5-super-vl-free"],
-        ["unknown", "opencode-go/beam-contributor", "opencode-go/iceman-contributor-free", "opencode-go/subq-savant-1.4-free", "opencode/big-pickle", "opencode/flint-v1.1-free", "opencode/iceman-free", "opencode/subq-savant-1.4-free", "opencode/tidepool-alpha-free"]),
+        ["unknown", "opencode-go/subq-savant-1.4-free", "opencode/big-pickle", "opencode/flint-v1.1-free", "opencode/iceman-free", "opencode/subq-savant-1.4-free", "opencode/tidepool-alpha-free"]),
     ],
     modes: [["default", "Default", ""]],
   },
@@ -991,7 +1019,9 @@ export function localRouteOpencodeConfig(model, env = {}) {
 
 /** Every concrete provider x model row (the unit test walks these). */
 export function providerModelRows() {
-  return PROVIDER_IDS.flatMap((provider) => PROVIDERS[provider].models.filter((r) => r.status !== "watch").map((r) => ({ provider, model: r.id, family: r.family }))); // watch rows are tracked, never spawned: no lineage guarantee
+  return PROVIDER_IDS.flatMap((provider) => PROVIDERS[provider].models
+    .filter((r) => r.status !== "watch" && Object.hasOwn(MODEL_FAMILIES, r.family))
+    .map((r) => ({ provider, model: r.id, family: r.family })));
 }
 
 /** Every model row with its provider attached, registry order: { id, provider, family, pool, priceRef, bestRoles, retireDate, status, source, ...optional }. */
@@ -1264,13 +1294,23 @@ function readModelIdsSource() {
   return process.getBuiltinModule?.("node:fs")?.readFileSync(new URL("./model-ids.mjs", import.meta.url), "utf8") ?? "";
 }
 
+// Validation runs on demand in Node. Load the router's config reader after this registry
+// has initialized, since provider-failover also imports the registry.
+function configuredDisabledProviders() {
+  if (typeof process === "undefined") return [];
+  const createRequire = process.getBuiltinModule?.("node:module")?.createRequire;
+  return createRequire ? createRequire(import.meta.url)("./provider-failover.mjs").readDisabledList() : [];
+}
+
 /**
  * Shape check of the model registry: [] when sound, else one message per problem. `priceFor` (runner/adapters/pricing.mjs) is
  * passed in (this module is a leaf and cannot import it). Rules: ids unique; status valid; every active/trial row has a pool
  * (a provider id or ROUTE_POOLS id), a family (MODEL_FAMILIES key) and a priceRef that priceFor resolves or "plan"; a trial
- * row has no bestRoles (never a ladder slot). Validate the actual ladder and chains independently. retireDate is YYYY-MM-DD or null; bestRoles entries are { role, stakes, thinking }.
+ * row has no bestRoles (never a ladder slot). Privacy flags can force a row off, and replacedBy must name
+ * an active or trial target on an enabled provider. Validate the actual ladder and chains independently. retireDate is YYYY-MM-DD or null; bestRoles entries are { role, stakes, thinking }.
  */
-export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = DEFAULT_TIER_LADDER, chains = ROLE_PROVIDER_CHAINS, tiers = TIER_PROVIDER_CHAINS, modelIdsSource = readModelIdsSource() } = {}) {
+export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = DEFAULT_TIER_LADDER, chains = ROLE_PROVIDER_CHAINS, tiers = TIER_PROVIDER_CHAINS, modelIdsSource = readModelIdsSource(), disabledProviders = configuredDisabledProviders() } = {}) {
+  const disabled = new Set(disabledProviders.map((id) => String(id).trim().toLowerCase()));
   const bad = [];
   const seen = new Set();
   for (const r of rows) {
@@ -1282,6 +1322,20 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
       seen.add(key);
     }
     if (!MODEL_STATUSES.includes(r.status)) bad.push(`${at}: status ${JSON.stringify(r.status)} not one of ${MODEL_STATUSES.join("|")}`);
+    for (const field of ["training", "zdr"]) {
+      if (Object.hasOwn(r, field) && typeof r[field] !== "boolean") bad.push(`${at}: ${field} must be boolean`);
+    }
+    if ((r.training === true || r.zdr === false) && r.status !== "off") {
+      bad.push(`${at}: training or non-ZDR rows must be off`);
+    }
+    if (Object.hasOwn(r, "replacedBy")) {
+      const replacementId = typeof r.replacedBy === "string" ? r.replacedBy.trim().toLowerCase() : "";
+      const target = replacementId && (rows.find((row) => row.key === r.replacedBy)
+        ?? rows.find((row) => [row.id, routeId(row)].some((id) => String(id).toLowerCase() === replacementId)));
+      if (!target) bad.push(`${at}: replacedBy target ${r.replacedBy} does not exist`);
+      else if (target.status !== "active" && target.status !== "trial") bad.push(`${at}: replacedBy target ${r.replacedBy} must be active or trial`);
+      else if (disabled.has(target.provider)) bad.push(`${at}: replacedBy target ${r.replacedBy} belongs to disabled provider ${target.provider}`);
+    }
     if (r.retireDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(r.retireDate))) bad.push(`${at}: retireDate must be YYYY-MM-DD or null`);
     if (!Array.isArray(r.bestRoles) || r.bestRoles.some((b) => !b || typeof b.role !== "string" || typeof b.stakes !== "string" || !("thinking" in b))) bad.push(`${at}: bestRoles must be [{role, stakes, thinking}]`);
     if (!String(r.source ?? "").trim()) bad.push(`${at}: source note missing`);

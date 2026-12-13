@@ -14,7 +14,7 @@ import { REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProvider
 import { roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
-import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { DEFAULT_PACK_PROFILES, loadProfiles } from "../server/profiles.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 
 // Review-chain families (the ones a Review can run on) and every route a family runs on (claude = claude + agy-claude).
@@ -39,9 +39,12 @@ const route = (writer, capped, stakes, data = oneLine(writer), extra = {}) =>
     ...extra,
   });
 
-test("B3 table: CHAIN_FAMS are the active Review-chain families; qwen/llama write but never run a Review", () => {
+test("B3 table: CHAIN_FAMS are the active Review-chain families; Go trial families have no Review-chain route", () => {
   assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "codex", "gemini"]);
-  assert.deepEqual(REVIEW_FAMILY_IDS.length, 6);
+  for (const family of ["kimi", "glm", "minimax"]) {
+    assert.ok(REVIEW_FAMILY_IDS.includes(family));
+    assert.deepEqual(routesOfFamily(family), []);
+  }
 });
 
 test("B3 table: writer family x capped set x stakes -> another family when one is up, else own-family cross-line, else wait", () => {
@@ -88,7 +91,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
       }
     }
   }
-  assert.equal(rows, 6 * 8 * STAKES.length);
+  assert.equal(rows, REVIEW_FAMILY_IDS.length * 8 * STAKES.length);
 });
 
 test("B3 table: Claude writer under the generic path matches the idea-1798 claudeCross route byte for byte", () => {
@@ -457,7 +460,13 @@ test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude di
   const dir = mkdtempSync(join(tmpdir(), "review-cutover-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profilesPath = join(dir, "profiles.json");
+  const profileOptions = { autoSeed: false, paseoProfiles: [] };
+  const defaultNotes = () => loadProfiles(profilesPath, profileOptions).profiles.map(({ notes }) => notes);
+  const enabledNotes = defaultNotes();
+  const { spawnCfg: enabledReview } = roleSpawnConfig("Review", { profilesPath, stakes: "normal", writerFamilies: ["gemini"] });
+  assert.equal(reviewFamilyOf(enabledReview.provider, enabledReview.model), "claude");
   writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: ["claude"] } }));
+  assert.deepEqual(defaultNotes(), enabledNotes, "disabling Claude leaves the baked notes intact");
   for (const [stakes, codexModel, effort, tier] of [
     ["normal", "gpt-6.2-sol", "medium", "mid"],
     ["tierA-security", "gpt-6.3-astra", "high", "top"],

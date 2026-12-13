@@ -6046,6 +6046,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
   .usage-pbar-drain-reading .usage-pbar-reset > [aria-hidden] { display: none; }
 }
 .usage-prov-status { display: inline-block; padding: 0 var(--sp-2, 8px); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.usage-prov-name-cell .usage-prov-status { margin-left: 8px; }
 .usage-prov-status.is-ok { color: var(--cyan-t); border-color: var(--cyan-t); }
 .usage-prov-status.is-capped { color: var(--pink-t); border-color: currentColor; }
 .usage-prov-status.is-stale, .usage-prov-status.is-near-cap { color: var(--amber-t); border-color: currentColor; }
