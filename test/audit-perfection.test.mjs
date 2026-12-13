@@ -226,6 +226,7 @@ test('newModelFindings skips cross-provider models and orchestrator wrappers whi
         { id: 'claude-opus-5-5', source: 'built-in' },
         { id: 'claude-sonnet-5-5', source: 'built-in' },
         { id: 'claude-haiku-5-5', source: 'built-in' },
+        // The retired Fable id is reported under its replacement.
         { id: 'claude-fable-5-1', source: 'built-in' },
       ],
     },
@@ -250,7 +251,7 @@ test('newModelFindings skips cross-provider models and orchestrator wrappers whi
     findings.map((x) => x.key),
     [
       'new-model:claude/claude-haiku-5-5',
-      'new-model:claude/claude-fable-5-1',
+      'new-model:claude/claude-fable-5-2',
       'new-model:antigravity-cli/gemini-4-carbon',
     ],
   );

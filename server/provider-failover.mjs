@@ -1007,7 +1007,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     const chain = ROLE_PROVIDER_CHAINS[profile.role];
     const next = chain.indexOf(curFamily) + 1;
     for (const provider of [...chain.slice(next), ...chain.slice(0, next)]) {
-      if (provider === curFamily) continue;
+      // A disabled model family can leave the coordinator's route available to another family.
+      if (provider === curFamily && !check.disabled) continue;
       const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
       if (!candidate) continue;
       const stored = lookup(candidate.name);
