@@ -84,7 +84,7 @@ test("vs profiles: built-ins missing from a stored profiles.json still resolve; 
   assert.equal(r.status, 0, r.stderr);
   // R1 fu: UX Reviewer - Opus is now a hidden alias of the UX Review role, listed as a role instead.
   assert.doesNotMatch(r.stdout, /^UX Reviewer - Opus · /m);
-  assert.match(r.stdout, /^UX Review · label=UX Review · tier=top · claude=claude-opus-5-5\/high > antigravity-cli=gemini-4-neon\/high$/m);
+  assert.match(r.stdout, /^UX Review · label=UX Review · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon$/m);
   assert.doesNotMatch(r.stdout, /^My Custom .*\[built-in\]/m, "custom profiles are not marked");
   assert.match(r.stdout, /^Implement · label=Implement/m, "role names still listed as routing labels");
   const j = JSON.parse(run(["--name", "UX Reviewer", "--json"]).stdout);

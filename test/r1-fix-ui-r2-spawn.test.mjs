@@ -66,6 +66,17 @@ const roleOf = (key) => ROLES[key];
 const send = (roleKey, o = {}) => buildRoleSpawn({ roleKey, role: roleOf(roleKey), ladder: DEFAULT_TIER_LADDER, ...o });
 const metric = (out) => String(out.labels?.[ROUTE_LABEL] ?? "");
 
+async function assertModelOverride(spawn, key, provider, model) {
+  const override = { provider, model };
+  const reviewOpus = (key === "review" || key === "ux-review") && /^claude-opus-/.test(model);
+  if (reviewOpus) {
+    await assert.rejects(() => spawn(send(key, { override }), SEAT(key)), { code: "OPUS_REVIEW_TIERA_ONLY" });
+  }
+  const stakes = reviewOpus ? "tierA-invariant" : "normal";
+  const out = await spawn(send(key, { stakes, override }), SEAT(key));
+  assert.deepEqual([out.config.provider, out.config.model], [provider, model], `${key} ${provider}|${model} at ${stakes}`);
+}
+
 test("role rows send the role key, no model, stakes label; no override label", () => {
   const r = send("implement");
   assert.equal(r.profile, "implement");
@@ -134,8 +145,7 @@ test("role+override: model and provider overrides land as picked (not reverted),
     for (const [key, role] of Object.entries(ROLES)) {
       for (const g of overrideGroups(role, DEFAULT_TIER_LADDER)) {
         for (const m of g.models) {
-          const out = await h.spawn(send(key, { override: { provider: g.provider, model: m } }));
-          assert.deepEqual([out.config.provider, out.config.model], [g.provider, m], `${key} ${g.provider}|${m}`);
+          await assertModelOverride(h.spawn, key, g.provider, m);
         }
         const rung = await h.spawn(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }));
         assert.equal(rung.config.provider, g.provider, `${key} ${g.provider} rung`);
@@ -203,9 +213,7 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
     assert.deepEqual([opus.config.provider, opus.config.model], ["claude", "claude-opus-5-5"]);
     for (const [key, role2] of Object.entries(ROLES)) {
       for (const g of overrideGroups(role2, DEFAULT_TIER_LADDER)) {
-        const m = g.models[0];
-        const out = await h.spawnEnvOnly(send(key, { override: { provider: g.provider, model: m } }), SEAT(key));
-        assert.deepEqual([out.config.provider, out.config.model], [g.provider, m], `${key} ${g.provider}|${m}`);
+        await assertModelOverride(h.spawnEnvOnly, key, g.provider, g.models[0]);
         const rung = await h.spawnEnvOnly(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }), SEAT(key));
         assert.deepEqual([rung.config.provider, rung.config.model], [g.provider, DEFAULT_TIER_LADDER[g.provider].top.model], `${key} ${g.provider} rung`);
       }

@@ -30,7 +30,7 @@ import {
   resolveRoute,
   routeProviderFamily,
 } from "./role-route.mjs";
-import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, stakesTier } from "./stakes-ladder.mjs";
+import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, reviewModelRequiresTierA, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
 import { crossLineBlocker, crossLineVerdict, reviewFamilyOf, routeFamiliesOf, splitDisabledWaits } from "./review-writer.mjs";
 import { reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
@@ -152,6 +152,13 @@ export function unknownQuotaFamilies(usageList, extra = [], opts = {}) {
   return [...fams].filter((f) => !isProviderOverQuota(f, list, opts.threshold ?? QUOTA_FAILOVER_THRESHOLD, opts).hasRow);
 }
 
+export function reviewTierARefusal(name, model) {
+  return Object.assign(
+    new Error(`refused ${name} spawn: "${model}" requires stakes=tierA-security or tierA-invariant for Opus/Fable review`),
+    { spawnRefused: true, code: "OPUS_REVIEW_TIERA_ONLY" },
+  );
+}
+
 /**
  * The profile a role-name spawn runs as. {profile, route, explicitCapped, override} | null (hint is not a role).
  * `override` (H1, idea-974): the caller's own provider and/or model (spawn_worker's ROUTE_OVERRIDE_LABEL). They win:
@@ -244,6 +251,12 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   const rungs = ladder ?? loadTierLadder();
   const base = { role: found.key, lane, stakes, kind, caps, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude) };
   const ovModelRaw = String(override?.model ?? "").trim();
+  const tierAPin = isReviewRole(found.key) && [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes));
+  const tierAWait = (model) => ({
+    profile: null, route: null, explicitCapped: false, override: null,
+    reviewWaits: { kind: "tierA-only", writer: writers, pinned: model, waitingOn: [], crossReason: "opus-review-tierA-only" },
+  });
+  if (tierAPin) return tierAWait(tierAPin);
   // R10: an override of antigravity-cli + a Claude id is the agy-claude family (own cap/pool), so the cap check and
   // failover hop judge agy-claude, never Gemini.
   const ovProviderRaw = String(override?.provider ?? "").trim();
@@ -333,6 +346,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (armModelId && !explicit && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
   }
+  if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
   const def = found.role;
   // agy-claude runs on the antigravity-cli runner with that provider's mode set (unless a stored role names its own).
   // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
@@ -357,7 +371,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
 /**
  * idea-1798: the direct-claude route a claude-cross Review runs on, or null (not allowed: the review waits as before).
  * Model = the first Claude tier-ladder rung no Claude writer used, tried in order: the rung the stakes / Review tier pick,
- * then top, then mid, then cheap (idea-2217: Haiku as a last cross line beats a self-review; L3: never at tierA stakes).
+ * then top (Tier A), then mid, then cheap (idea-2217: Haiku as a last cross line beats a self-review; L3: never at tierA stakes).
  * idea-2217: no cross line = a self-review: the first of those rungs whose line no known writer used (a partial record), then
  * one the branch record did not use (a label-only line), else the stakes' own rung (tierA = top = Opus). claudeCrossVerdict
  * judges each with the stakes, so Opus+Sonnet+unknown at normal stakes self-reviews on Haiku (the free line) instead of waiting.
@@ -386,6 +400,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
   else {
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
     for (const t of [first, "top", "mid", "cheap"]) {
+      if (family === "claude" && t === "top" && stakesTier(stakes) !== "top") continue;
       const m = rungs?.[provider]?.[t]?.model;
       if (m && !picks.includes(m)) picks.push(m);
     }
@@ -556,6 +571,7 @@ export function roleSpawnConfig(name, { profiles, profilesPath, lane, stakes, ki
   const softCaps = softCappedFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
   const unknown = unknownQuotaFamilies(usageList, [], { ...quotaOpts, stakes, kind, role: name });
   const hit = roleSpawnProfile(name, { lane, stakes, kind, caps, softCaps, unknown, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
+  if (hit?.reviewWaits?.kind === "tierA-only") throw reviewTierARefusal(name, hit.reviewWaits.pinned);
   if (!hit?.profile) return null;
   const p = hit.profile;
   return {

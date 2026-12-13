@@ -85,10 +85,13 @@ function fixtureCopy(dir, name = "profiles.json") {
 
 const load = (f) => loadProfiles(f, { paseoProfiles: [], autoSeed: false });
 
-/** Today's route for an old name: the failover walk over the real user file, then the old stakes ladder. */
+/** Legacy failover replay over the real user file, including the approved UX Review ceiling. */
 function today(name, caps, stakes) {
   const fo = resolveProfileWithFailover(name, LIVE_PROFILES, [], { cappedProviders: caps, ignoreDiskCaps: true });
   const p = fo.profile;
+  if (p.name === "UX Reviewer - Opus" && stakes !== "tierA-security" && stakes !== "tierA-invariant") {
+    return { provider: p.provider, model: "claude-sonnet-5-5", effort: "medium", modeId: p.modeId };
+  }
   const sr = resolveStakesRoute(p.provider, p, stakes, false, { ladder: DEFAULT_STAKES_LADDER });
   return {
     provider: p.provider,
@@ -378,7 +381,7 @@ test("legacy names: every old name and alias resolves to the P5a golden-table ro
   for (const r of Object.values(LEGACY_PROFILE_ROLES)) assert.ok(ROLE_TABLE[r], r);
 });
 
-test("the 9 names P5b adds route exactly as today (real user file) for every caps x stakes", () => {
+test("the 9 names P5b adds follow legacy failover and the review ceiling for every caps x stakes", () => {
   let n = 0;
   for (const name of Object.keys(P5B_ROLES)) {
     for (const v of LEGACY_ROUTES[name].via) {

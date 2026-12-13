@@ -599,7 +599,7 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   // The UX Review role carries the UX brief and Playwright, so a role spawn behaves like the old profile did.
   const { buildRolesFromProfiles } = await import("../server/profiles-v2.mjs");
   const role = buildRolesFromProfiles([]).roles["ux-review"];
-  assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "top", ["claude", "antigravity-cli"]]);
+  assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["claude", "antigravity-cli"]]);
   assert.equal(role.prompt, ux.notes);
   assert.deepEqual(role.mcpExtras, ["playwright"]);
   assert.equal(role.modes["antigravity-cli"].prompt, undefined, "Gemini hop keeps the UX brief");
