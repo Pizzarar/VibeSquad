@@ -20,11 +20,12 @@ const focusablesIn = (root: HTMLElement): HTMLElement[] =>
  * behind the backdrop. On close, focus returns to the element that had it before the dialog opened
  * (only when focus is still stranded inside the dialog, so an explicit jump is never overridden).
  */
-function useDialogFocus(rootRef: React.RefObject<HTMLElement | null>) {
+function useDialogFocus(rootRef: React.RefObject<HTMLElement | null>, open = true) {
   // Render-time capture: autoFocus children move focus during commit, before any effect runs.
   const openerRef = useRef(document.activeElement as HTMLElement | null);
 
   useEffect(() => {
+    if (!open) return; // closed while still mounted: cleanup already ran and restored the opener
     const root = rootRef.current;
     if (!root) return;
     const dialog = root.closest<HTMLElement>(".modal") ?? root;
@@ -48,6 +49,10 @@ function useDialogFocus(rootRef: React.RefObject<HTMLElement | null>) {
         // Focus sits behind the backdrop (sidebar/body): Tab must come back into the dialog.
         e.preventDefault();
         (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === dialogNow) {
+        // Shift+Tab from the dialog container itself wraps to the last focusable, not out the top.
+        e.preventDefault();
+        last.focus();
       } else if (e.shiftKey && active === first) {
         e.preventDefault();
         last.focus();
@@ -64,7 +69,7 @@ function useDialogFocus(rootRef: React.RefObject<HTMLElement | null>) {
       const stranded = !cur || cur === document.body || !!cur.closest?.(".modal-back"); // don't steal focus a jump/action already moved
       if (stranded && opener && opener.isConnected && opener !== document.body) opener.focus();
     };
-  }, [rootRef]);
+  }, [rootRef, open]);
 }
 
 export type FirstRunStatus = {
@@ -177,7 +182,7 @@ export function VibePickerCards({ onPicked }: { onPicked?: () => void }) {
 export function FirstLaunchVibePicker() {
   const [open, setOpen] = useState(() => shouldShowFirstLaunchVibePicker());
   const pickerDialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(pickerDialogRef); // autoFocus on the Normal card moves focus first; the trap still applies
+  useDialogFocus(pickerDialogRef, open); // autoFocus on the Normal card moves focus first; the trap still applies
   const close = useCallback(() => {
     try {
       localStorage.setItem(VIBE_PICKED_KEY, "1");

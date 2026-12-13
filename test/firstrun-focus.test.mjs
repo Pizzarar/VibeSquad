@@ -5,7 +5,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, withStepTimeout, closeBrowser, closeServer, LOCK_WAIT_MS, VITE_BUILD_MS, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 
@@ -120,6 +120,7 @@ test("idea-2466: FirstRunModal focus moves in, Tab/Shift+Tab trap, opener restor
       assert.equal(await inDialog(page), false);
       await page.keyboard.press("Tab");
       assert.equal(await inDialog(page), true, "focus pulled back into the dialog");
+      await page.evaluate(() => document.querySelector('[data-testid="sidebar-settings-btn"]').focus()); // behind the backdrop again
       await page.keyboard.press("Shift+Tab");
       assert.equal(await inDialog(page), true, "Shift+Tab pulled back into the dialog too");
     });
