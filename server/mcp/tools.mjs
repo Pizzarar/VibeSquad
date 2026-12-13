@@ -24,8 +24,8 @@ import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStrea
 import { quietHoursRefusal } from "../quiet-hours.mjs";
 import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
-import { ALLOW_MAIN_CHECKOUT_ENV, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
-import { gitCheckoutKind } from "../git-refs-fs.mjs";
+import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
+import { isManagedScratchCheckout, gitCheckoutKind } from "../git-refs-fs.mjs";
 import { SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy, shownSpawnReason, spawnShownLine } from "../spawn-reason.mjs";
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember, normalizeDuetJob } from "../art-duet.mjs";
 import { MAX_ART_SPRITES, renderArtGallery } from "../art-gallery.mjs";
@@ -681,6 +681,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   }
   const spawnCwd = clean(args.cwd) || ctx.cwd;
   const allowMainCheckout = hasMainCheckoutOptOut(labels, ctx.env);
+  if (allowMainCheckout) labels[ALLOW_MAIN_CHECKOUT_LABEL] = "1";
   const writerTarget = profileName || profile?.roleKey || profile?.name || labels.profile || "";
   if (!asLead && !allowMainCheckout && writerTarget && isWriterRole(writerTarget)) {
     const ck = await gitCheckoutKind(spawnCwd, {
@@ -690,7 +691,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
         return r.ok ? r.out : null;
       },
     });
-    if (ck.kind === "main-checkout") {
+    if (ck.kind === "main-checkout" && !(await isManagedScratchCheckout(spawnCwd, ck))) {
       throw Object.assign(
         new Error(formatMainCheckoutWriterRefusal(profile?.name || profileName || writerTarget, ck.repoRoot)),
         { spawnRefused: true, code: "MAIN_CHECKOUT_WRITER", status: 400 },
@@ -1401,6 +1402,12 @@ async function postBuddyRestartToServer(body, ctx) {
 
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: true });
 const S = { type: "string" };
+const SPAWN_LABELS = obj({
+  [ALLOW_MAIN_CHECKOUT_LABEL]: {
+    ...S,
+    description: 'Set to "1" to permit a writer spawn in the shared main checkout for work that requires no git writes.',
+  },
+});
 const KIND_PARAM = { type: "string", description: "Work kind; sets labels.kind (an explicit labels.kind wins). docs | audit | spike | pre-check are interruptible: they may still run on a pool past its soft quota line." };
 const STAKES_PARAM = { type: "string", enum: STAKES_VALUES, description: "Routes the spawn's model + effort by stakes; sets labels.stakes (an explicit labels.stakes wins)." };
 const SPRITE_PATHS = { type: "array", items: { type: "string" } };
@@ -1430,7 +1437,7 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 export const VS_TOOLS = {
   spawn_worker: {
     description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Returns {id, title}.",
-    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: { type: "object" }, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
+    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
   art_gallery: {
@@ -1494,7 +1501,7 @@ const aliasResult = (name, r) => {
 // Paseo-shaped inputs per alias (agentId, prompt/initialPrompt, mode/modeId); the canonical schemas stay VS-shaped.
 const AGENT_ID = { agentId: S, id: S };
 const ALIAS_SCHEMAS = {
-  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: { type: "object" }, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
+  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: SPAWN_LABELS, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
   send_agent_prompt: obj({ ...AGENT_ID, prompt: S, text: S }),
   get_agent_status: obj({ ...AGENT_ID, full: { type: "boolean" } }),
   list_agents: obj({}),

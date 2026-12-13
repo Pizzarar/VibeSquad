@@ -136,7 +136,7 @@ import {
   readJsonFileWithBom,
 } from "../user-settings.mjs";
 import { LESSONS_BEGIN, LESSONS_END, readLessons } from "../lessons.mjs";
-import { gitCheckoutKind, gitDirsFs, readHeadFs, resolveRefsFs } from "../git-refs-fs.mjs";
+import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, readHeadFs, resolveRefsFs } from "../git-refs-fs.mjs";
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
@@ -3145,7 +3145,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 () => null,
               ),
           });
-          if (ck.kind === "main-checkout") {
+          if (ck.kind === "main-checkout" && !(await isManagedScratchCheckout(cwd, ck))) {
             throw Object.assign(
               new Error(formatMainCheckoutWriterRefusal(requestedProfileName || matchedProfile?.name || writerTarget, ck.repoRoot)),
               { spawnRefused: true, code: "MAIN_CHECKOUT_WRITER", status: 400 },

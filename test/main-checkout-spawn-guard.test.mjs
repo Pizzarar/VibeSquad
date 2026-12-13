@@ -3,12 +3,15 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import test from "node:test";
 import { parseArgs, runAgentVerb } from "../cli/vs.mjs";
-import { gitCheckoutKind } from "../server/git-refs-fs.mjs";
+import { RunnerBackend, spawnViaVsServer } from "../server/backend/runner-backend.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
+import { handleMessage, toolList } from "../server/mcp/server.mjs";
+import { gitCheckoutKind, isManagedScratchCheckout } from "../server/git-refs-fs.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
@@ -377,4 +380,137 @@ test("idea-1331: before(agent.create) refuses writer spawns in main checkouts (i
   const runRes = await schStore.runOnce(schId);
   assert.equal(runRes.result.agentId, "rn-aud1");
   assert.equal(schCreated.length, 1);
+});
+
+
+test("idea-2539: both spawn guards exempt only real standalone clones inside managed scratch", async (t) => {
+  const fx = makeGitFixture();
+  t.after(fx.cleanup);
+  const scratch = join(fx.root, "scratch");
+  const clone = join(scratch, "merc", "clone");
+  const sibling = join(fx.root, "scratch2", "merc", "clone");
+  for (const target of [clone, sibling]) {
+    mkdirSync(target, { recursive: true });
+    git(target, "clone", "-q", fx.repo, ".");
+  }
+  const vsHome = join(fx.root, "vs-home");
+  mkdirSync(vsHome);
+  const mainSubdir = join(fx.repo, "subdir");
+  mkdirSync(mainSubdir);
+  const escape = join(scratch, "escape");
+  const escapeSubdir = join(scratch, "escape-subdir");
+  symlinkSync(fx.repo, escape, "junction");
+  symlinkSync(mainSubdir, escapeSubdir, "junction");
+
+  const cloneSubdir = join(clone, "subdir");
+  mkdirSync(cloneSubdir);
+  const prevRoot = process.env.VIBESQUAD_SCRATCH_DIR;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  t.after(() => {
+    if (prevRoot === undefined) delete process.env.VIBESQUAD_SCRATCH_DIR;
+    else process.env.VIBESQUAD_SCRATCH_DIR = prevRoot;
+  });
+  const { ctx, creates } = makeToolCtx({ vsHome, cwd: fx.repo });
+  const hook = makeHookHarness({ vsHome });
+  t.after(hook.stop);
+  const spawn = (cwd) => callTool(ctx, "spawn_worker", { title: "Build unit", profile: "Implement", prompt: "go", cwd });
+  const runHook = (cwd) => hook.runBefore({ cwd, provider: "claude" }, { labels: { role: "worker", profile: "Implement" } });
+
+  for (const cwd of [clone, cloneSubdir]) {
+    assert.ok((await spawn(cwd)).id);
+    assert.ok((await runHook(cwd)).config);
+  }
+
+  const traversalInside = [clone, "..", "clone"].join(sep);
+  const traversalOutside = [scratch, "..", "merc-sim-game"].join(sep);
+  for (const cwd of [
+    fx.repo, escape, escapeSubdir, sibling, traversalInside, traversalOutside, join(clone, "missing"),
+  ]) {
+    await assert.rejects(spawn(cwd), { code: "MAIN_CHECKOUT_WRITER" }, cwd);
+    await assert.rejects(runHook(cwd), { code: "MAIN_CHECKOUT_WRITER" }, cwd);
+  }
+  assert.equal(creates.length, 2);
+
+  const checkout = await gitCheckoutKind(clone);
+  assert.equal(await isManagedScratchCheckout(clone, checkout, join(fx.root, "missing-root")), false);
+  const rootLink = join(fx.root, "root-link");
+  symlinkSync(scratch, rootLink, "junction");
+  assert.equal(await isManagedScratchCheckout(join(rootLink, "merc", "clone"), checkout, rootLink), false);
+});
+
+
+test("idea-2539: MCP advertises the opt-out and forwards it through the server spawn route and hook", async (t) => {
+  const fx = makeGitFixture();
+  t.after(fx.cleanup);
+  const vsHome = join(fx.root, "vs-home");
+  mkdirSync(vsHome);
+  const hook = makeHookHarness({ vsHome });
+  t.after(hook.stop);
+  const caller = { id: "rn-lead1", token: "test-token" };
+  let hookRequest;
+  let runnerRequest;
+  const serverBackend = new RunnerBackend({
+    hooks: {
+      before: async (_name, { request }) => {
+        hookRequest = request;
+        return hook.runBefore(request.config, request);
+      },
+    },
+    client: {
+      caller: null,
+      async requireRunning() {},
+      async request(method, route, body, options) {
+        assert.equal(method, "POST");
+        assert.equal(route, "/agents");
+        assert.deepEqual(options.caller, { ...caller, viaServer: true });
+        runnerRequest = body;
+        return { id: "rn-created" };
+      },
+    },
+  });
+  serverBackend.fetchAgent = async (id) => ({ agent: { id, title: runnerRequest.meta.title, labels: runnerRequest.meta.labels } });
+  serverBackend.refreshLaneWhosHere = async () => {};
+  const sidecarBackend = new RunnerBackend({
+    client: { caller },
+    spawnViaServer: (body, identity) => spawnViaVsServer(body, identity, {
+      env: { VIBESQUAD_PORT: "1" },
+      fetchImpl: (_url, req) => handleRunnerApi({ url: "/__vibesquad/runner/spawn", method: req.method }, {}, {
+        backend: serverBackend,
+        caller: { kind: "agent", id: req.headers["x-vs-agent-id"], token: req.headers["x-vs-agent-token"] },
+        readBody: async () => JSON.parse(req.body),
+        sendJson: (_res, status, body) => Response.json(body, { status }),
+      }),
+    }),
+  });
+  const { ctx } = makeToolCtx({ vsHome, cwd: fx.repo });
+  ctx.withBackend = async (_opts, fn) => fn(sidecarBackend);
+  ctx.exp14 = false;
+
+  const schema = toolList().find((tool) => tool.name === "spawn_worker").inputSchema.properties.labels;
+  assert.equal(schema.properties[ALLOW_MAIN_CHECKOUT_LABEL].type, "string");
+  assert.equal(schema.additionalProperties, true);
+
+  const spawn = (labels) => handleMessage(ctx, {
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "spawn_worker", arguments: { title: "Read files", profile: "Implement", prompt: "Inspect the repo", labels } },
+  });
+  const refused = await spawn({ [ALLOW_MAIN_CHECKOUT_LABEL]: "0" });
+  assert.equal(refused.result.isError, true);
+  assert.match(refused.result.content[0].text, /refused Implement spawn in main checkout/);
+  assert.equal(hookRequest, undefined);
+
+  const accepted = await spawn({
+    [ALLOW_MAIN_CHECKOUT_LABEL]: "1",
+    "vs.handoff-from": "forged",
+    "vs.spawn-configured": "forged",
+    "vs.route": "forged",
+  });
+  assert.equal(accepted.result.isError, undefined, accepted.result.content[0].text);
+  assert.equal(JSON.parse(accepted.result.content[0].text).id, "rn-created");
+  assert.equal(hookRequest.labels[ALLOW_MAIN_CHECKOUT_LABEL], "1");
+  assert.equal(hookRequest.env[ALLOW_MAIN_CHECKOUT_ENV], "1");
+  for (const key of ["vs.handoff-from", "vs.spawn-configured", "vs.route"]) {
+    assert.equal(hookRequest.labels[key], undefined, key);
+  }
+  assert.equal(runnerRequest.meta.labels["vs.spawn-configured"], "1");
 });
