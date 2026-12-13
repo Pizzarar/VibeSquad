@@ -2,14 +2,17 @@
 //  - claude: a `rate_limit_event` line in the stream-json output, every turn. Parsed by the claude adapter.
 //  - antigravity-cli (Gemini): NOT in the ACP stream. `agy -p /usage` prints the quota table (~9s, no model call),
 //    so the runner polls it after turns (see createAgyUsagePoller).
+//  - codex: token_count rate_limits events in local Codex session rollouts.
 // Records land in <runner home>/limits.jsonl, append-only, one line each:
-//   { at, provider, window: "5h"|"weekly", usedPct (0-100), resetsAt (ISO), source: "provider"|"estimate", agentId }
+//   { at, provider, window: "5h"|"weekly"|"<n>m", usedPct (0-100), resetsAt (ISO), source: "provider"|"estimate", agentId }
 import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { open, readdir, stat } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
 import { redactSecrets } from './log.mjs';
+import { providerOfRouteName } from '../server/provider-registry.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
 
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
@@ -758,5 +761,143 @@ export function createOpencodeGoUsagePoller({
   poll.shutdown = () => { stopped = true; };
   poll.last = () => last;
   poll.failures = () => failures;
+  return poll;
+}
+
+// ---- Codex rollout usage (usa-101) ----------------------------------------------------------------------------------
+const CODEX_USAGE_POLL_INTERVAL_MS = 30 * 60_000;
+const CODEX_USAGE_STATE_FILE = 'codex-usage.json';
+export const CODEX_LIMITS_PROVIDER = providerOfRouteName('openai');
+// Codex's rollout protocol identifies the subscription bucket with this wire id.
+const CODEX_SUBSCRIPTION_LIMIT_ID = /^codex$/;
+const codexPlanType = (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/.test(v) ? v : null;
+
+async function newestCodexRollouts(dir) {
+  let entries;
+  try { entries = await readdir(dir, { withFileTypes: true, recursive: true }); } catch { return []; }
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^rollout-.*\.jsonl$/.test(entry.name)) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    try { files.push({ file, mtimeMs: (await stat(file)).mtimeMs }); } catch { /* deleted during scan */ }
+  }
+  return files.sort((a, b) => b.mtimeMs - a.mtimeMs || b.file.localeCompare(a.file));
+}
+
+async function readCodexRollout(file) {
+  let handle;
+  let sample = null;
+  try {
+    handle = await open(file, 'r');
+    for await (const line of handle.readLines()) {
+      if (!line.includes('"token_count"') || !line.includes('"rate_limits"')) continue;
+      try {
+        const event = JSON.parse(line);
+        const rateLimits = event?.payload?.rate_limits;
+        const at = Date.parse(event?.timestamp);
+        if (event?.type === 'event_msg' && event.payload.type === 'token_count'
+          && typeof rateLimits?.limit_id === 'string' && CODEX_SUBSCRIPTION_LIMIT_ID.test(rateLimits.limit_id)
+          && Number.isFinite(at)) {
+          sample = { at, rateLimits };
+        }
+      } catch { /* malformed or partially written JSONL line */ }
+    }
+  } catch { /* unreadable or rotated rollout */ }
+  finally { await handle?.close().catch(() => {}); }
+  return sample;
+}
+
+/** Read the latest Codex sample from locally modified rollouts, including resumed sessions. No writes. */
+export async function readCodexRolloutUsage({ env = process.env, realHome = os.homedir(), now = Date.now() } = {}) {
+  const codexHome = env.CODEX_HOME || path.join(realHome, '.codex');
+  if (path.resolve(codexHome) === path.resolve(os.homedir(), '.codex') && isForbiddenRealUserHome(realHome)) return null;
+  for (const { file, mtimeMs } of await newestCodexRollouts(path.join(codexHome, 'sessions'))) {
+    const sample = await readCodexRollout(file);
+    if (!sample) continue;
+    // A fresh write to a resumed rollout may contain a much older quota event.
+    const age = now - Math.min(sample.at, mtimeMs);
+    const windows = new Map();
+    for (const slot of [sample.rateLimits.primary, sample.rateLimits.secondary]) {
+      const minutes = slot?.window_minutes;
+      const usedPct = slot?.used_percent;
+      if (!Number.isSafeInteger(minutes) || minutes <= 0 || age > minutes * 60_000) continue;
+      if (!Number.isFinite(usedPct) || usedPct < 0 || usedPct > 100) continue;
+      const window = minutes === 300 ? '5h' : minutes === 10080 ? 'weekly' : `${minutes}m`;
+      const resetsAt = Number.isFinite(slot.resets_at) ? normalizeResetsAt(slot.resets_at * 1000) : null;
+      if (!windows.has(window)) windows.set(window, { window, usedPct, resetsAt });
+    }
+    if (windows.size) return { plan_type: codexPlanType(sample.rateLimits.plan_type), windows: [...windows.values()] };
+  }
+  return null;
+}
+
+/** Periodic checks share a persisted throttle. A completed turn can bring in fresh quota immediately. */
+export function createCodexUsagePoller({ limitStore, env, realHome, now = Date.now, watch = false } = {}) {
+  const file = path.join(path.dirname(limitStore.file), CODEX_USAGE_STATE_FILE);
+  const canPersist = !isForbiddenRealHome(file);
+  let lastAt = -Infinity;
+  let planType = null;
+  if (canPersist) {
+    try {
+      const state = JSON.parse(readFileSync(file, 'utf8'));
+      const checkedAt = Date.parse(state?.checkedAt);
+      if (Number.isFinite(checkedAt)) lastAt = Math.min(checkedAt, now());
+      planType = codexPlanType(state?.plan_type);
+    } catch { /* no previous check */ }
+  }
+
+  let stopped = false;
+  let timer;
+  let inflight;
+  let turnEnded = false;
+  const schedule = () => {
+    if (!watch || stopped) return;
+    clearTimeout(timer);
+    timer = setTimeout(poll, Math.max(0, lastAt + CODEX_USAGE_POLL_INTERVAL_MS - now()));
+    timer.unref?.();
+  };
+  const check = async () => {
+    do {
+      turnEnded = false;
+      const at = now();
+      lastAt = at;
+      const sample = await readCodexRolloutUsage({ env, realHome, now: at }).catch(() => null);
+      if (stopped) return;
+      for (const window of sample?.windows ?? []) {
+        try { limitStore.record({ provider: CODEX_LIMITS_PROVIDER, ...window, source: 'provider' }, at); } catch { /* best effort */ }
+      }
+      if (sample) planType = sample.plan_type;
+      if (canPersist) {
+        try {
+          mkdirSync(path.dirname(file), { recursive: true });
+          const tmp = `${file}.${process.pid}.tmp`;
+          writeFileSync(tmp, JSON.stringify({ plan_type: planType, checkedAt: new Date(at).toISOString() }) + '\n');
+          renameSync(tmp, file);
+        } catch { /* best effort */ }
+      }
+    } while (turnEnded);
+  };
+  function poll() {
+    if (stopped) return;
+    if (inflight) return inflight;
+    if (!turnEnded && now() - lastAt < CODEX_USAGE_POLL_INTERVAL_MS) {
+      schedule();
+      return;
+    }
+    inflight = check().finally(() => {
+      inflight = null;
+      schedule();
+    });
+    return inflight;
+  }
+  poll.onTurnEnd = () => {
+    turnEnded = true;
+    return poll();
+  };
+  poll.shutdown = () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+  if (watch) void poll();
   return poll;
 }
