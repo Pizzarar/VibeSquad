@@ -157,7 +157,7 @@ function bootEnv(brief) {
   mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
   mkdirSync(vsHome, { recursive: true });
   writeFileSync(join(dir, "docs", "brainstorm", "pay.md"), brief, "utf8");
-  writeFileSync(join(dir, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", paths: ["vibesquad"], lanes: [{ id: "pay", name: "Pay", lastProfile: "Brainstorm - Claude" }] }] }), "utf8");
+  writeFileSync(join(dir, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", paths: ["vibesquad"], lanes: [{ id: "pay", name: "Pay", lastProfile: "Brainstorm" }] }] }), "utf8");
   const profilesPath = join(vsHome, "profiles.json");
   seedDefaultPack(profilesPath);
   return { dir, vsHome, profilesPath };

@@ -90,7 +90,7 @@ const oneLive = (w, role, msg) => {
   return r.winner;
 };
 
-const lead = (w, over = {}) => w.seed({ id: "rn-lead1", title: "Lead 1", status: "idle", labels: { role: "lead", lead: "feat", ord: "1", profile: "Lead - Claude" }, ...over });
+const lead = (w, over = {}) => w.seed({ id: "rn-lead1", title: "Lead 1", status: "idle", labels: { role: "lead", lead: "feat", ord: "1", profile: "Lead" }, ...over });
 const buddy = (w, over = {}) => w.seed({ id: "rn-bud1", title: "Buddy", status: "idle", labels: { role: "brainstorm", lead: "feat" }, ...over });
 
 function coordinator(w, over = {}) {

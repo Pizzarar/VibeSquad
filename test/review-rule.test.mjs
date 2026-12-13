@@ -8,7 +8,7 @@ import { MODEL_FAMILIES, PROVIDERS, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, fam
 import { familyOfRoute, hasOwnRung, planningDocsReviewText, renderReviewRule, reviewRuleFor, reviewerDutyText, runnableReviewLines, selfReviewCapable, unrunnableReviewLines, writerTokensOf } from "../server/review-rule.mjs";
 import { formatReviewWaits, invalidWriterTokens, invalidWriterTokensOf, parseWriterFamilies, reviewFamilyOf } from "../server/review-writer.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
-import { DEFAULT_PACK_PROFILES, LEAD_NOTE_BODY } from "../server/profiles.mjs";
+import { DEFAULT_PACK_PROFILES, LEAD_NOTE_BODY, findProfile } from "../server/profiles.mjs";
 
 const CHAIN = ROLE_PROVIDER_CHAINS.review;
 const capsOf = (fams) => [...new Set(fams.flatMap(routesOfFamily))];
@@ -155,7 +155,7 @@ test("baked notes describe the review rule and point to the live order", () => {
   }
   assert.ok(notes("Review - Sonnet").includes(reviewerDutyText("claude")));
   assert.ok(notes("Review - Gemini").includes(reviewerDutyText("gemini")));
-  assert.ok(notes("Lead - Gemini").includes(planningDocsReviewText("gemini")));
+  assert.ok(findProfile("Lead", DEFAULT_PACK_PROFILES).notes.includes(planningDocsReviewText("gemini")));
   assert.match(rule, /no own ladder rung can review its own work only through an eligible model pin/);
   assert.match(rule, /pin into the writer's family is refused while another eligible family is up/);
 });
