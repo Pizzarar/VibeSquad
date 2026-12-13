@@ -1,7 +1,7 @@
 // Pure helpers for UsageDashboard (.ts so node tests can import them).
 
 // @ts-expect-error The shared JS module has no declarations.
-import { lineageOfModel, poolOfKey, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { canonicalFamily, customProviders, lineageOfModel, modelRowByKey, modelLineOf, poolOfKey, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { registryLabel } from "../server/coordinator-profiles.mjs";
@@ -579,12 +579,18 @@ export function filterInbox(cards: InboxCard[], f: InboxFilter): InboxCard[] {
   return f === "all" ? cards : cards.filter((c) => inboxBucket(c) === f);
 }
 
-export type InboxFromKey = "opus" | "gemini" | "bug" | "perfection" | "other";
 /** Mail-style sender for the CRT row: usage-review cards name the reviewing model, the rest name their lane. */
-export function inboxFrom(c: Pick<InboxCard, "laneId" | "source">): { key: InboxFromKey; label: string } {
-  const s = (c.source ?? "").toLowerCase();
-  if (s === "usage-review:opus") return { key: "opus", label: "OPUS" };
-  if (s === "usage-review:gemini") return { key: "gemini", label: "GEM" };
+export function inboxFrom(c: Pick<InboxCard, "laneId" | "source">): { key: string; label: string } {
+  const source = (c.source ?? "").toLowerCase();
+  if (source.startsWith("usage-review:")) {
+    const key = source.slice("usage-review:".length).trim();
+    if (/^[a-z0-9_-]+$/.test(key)) {
+      const family = canonicalFamily(key) || lineageOfModel(key);
+      const line = family && modelLineOf(family, key);
+      const label = customProviders().get(key)?.label ?? (line || registryLabel(family, true)?.slice(0, 3) || key);
+      return { key, label: label.toUpperCase() };
+    }
+  }
   const lane = inboxLaneBadge(c.laneId);
   if (lane.key === "bug") return { key: "bug", label: "BUG" };
   if (lane.key === "perfection") return { key: "perfection", label: "PERF" };
@@ -1480,11 +1486,9 @@ export type ProviderBox = {
   /** usa-93 r1: a flat-plan sub-account at or near its cap, as a suffix next to the parent chip ("Go capped"). The chip itself keeps the usa-87 rule. */
   subNote?: { text: string; status: "capped" | "near cap"; title: string };
 };
-/** Sub-account display names, keyed by pool / credit provider id. Unknown ids fall back to their own id. Billing sub-accounts (usa-93) bring their own label. */
-const SUB_LABEL: Record<string, string> = {
-  deepseek: "DeepSeek credit",
-  qwen: "Qwen",
-  llama: "Llama",
+const creditLabel = (id: string) => {
+  const key = id.toLowerCase();
+  return `${registryLabel(key, true) ?? customProviders().get(key)?.label ?? id} credit`;
 };
 const WINDOW_ORDER: Record<string, number> = { "5h": 0, weekly: 1 };
 const NEAR_CAP_PCT = 90;
@@ -1551,9 +1555,9 @@ export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pi
   const hasData = r.limits.length > 0 || (r.credits ?? []).some((c) => c.status !== "no-key") || (r.subCaps ?? []).length > 0;
   return hasData ? "ok" : "no data";
 }
-/** Why a billing sub-account has no limit bars (Go usage endpoint outcome): [short visible reason, full hover reason]. */
-const GO_LIMIT_WHY: Record<string, [string, string]> = {
-  "no-key": ["no key", "no stored OpenCode Go auth"],
+/** Why a billing sub-account has no limit bars: [short visible reason, full hover reason]. */
+const ACCOUNT_LIMIT_WHY: Record<string, [string, string]> = {
+  "no-key": ["no key", "no stored account credentials"],
   "not-found": ["endpoint 404", "usage endpoint returned 404"],
   "bad-shape": ["bad response", "usage endpoint returned an unexpected shape"],
   "http-error": ["endpoint error", "usage endpoint returned an error"],
@@ -1561,7 +1565,11 @@ const GO_LIMIT_WHY: Record<string, [string, string]> = {
   error: ["call failed", "usage endpoint call failed"],
 };
 /** Short sub-account names for the parent chip suffix ("Go capped"). */
-const SUB_SHORT: Record<string, string> = { "opencode-go": "Go" };
+function shortAccountLabel(key: string, label: string): string {
+  const pool = routePool(key);
+  const prefix = pool?.runner ? `${registryLabel(pool.runner)} ` : "";
+  return prefix && label.startsWith(prefix) ? label.slice(prefix.length) : label;
+}
 /** usa-93: one billing sub-account -> an `account` sub-row (own chip, bars, spend). A plan account's spend is API-equivalent. */
 export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 10): BoxSub {
   const limits = [...(sa.limits ?? [])].sort((a, b) => windowRank(a.window) - windowRank(b.window));
@@ -1575,9 +1583,9 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
   const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : stale ? "stale" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
   const plan = sa.billing === "plan";
   const why = sa.status === "capped" ? (sa.statusDetail || "capped") : "";
-  const [noLimitShort, noLimitWhy] = limits.length ? ["", ""] : GO_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
+  const [noLimitShort, noLimitWhy] = limits.length ? ["", ""] : ACCOUNT_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
   return {
-    key: `account|${sa.id}`, label: sa.label || poolLabel(sa.id) || SUB_LABEL[sa.id] || sa.id,
+    key: `account|${sa.id}`, label: sa.label || poolLabel(sa.id) || registryLabel(sa.id, true) || sa.id,
     title: `Runs whose model id starts with ${sa.prefix} are billed here (the route prefix decides, not the model name).`,
     bars,
     account: {
@@ -1629,28 +1637,27 @@ export function providerBoxes(rows: readonly ProviderRow[] | null | undefined, n
       subs.push({ key: `pool|${k}`, label: poolLabel(key) ?? k, title: poolTitle(key), bars: ls.sort((a, b) => windowRank(a.window) - windowRank(b.window)).map((l) => limitBar(l, now)) });
     }
     for (const c of (r.credits ?? []).filter((x) => x.status !== "no-key" && !claimedCredits.has(String(x.provider).toLowerCase()))) {
-      const key = String(c.provider).toLowerCase();
-      subs.push({ key: `credit|${c.provider}`, label: SUB_LABEL[key] ?? `${c.provider} credit`, bars: [creditBar(c, thresholdUsd, now)] });
+      subs.push({ key: `credit|${c.provider}`, label: creditLabel(c.provider), bars: [creditBar(c, thresholdUsd, now)] });
     }
     // pool caps (opencode-qwen / opencode-llama): only the matching sub-line reads capped; never the provider box
     for (const sc of r.subCaps ?? []) {
       if (claimedPools.has(sc.id)) continue; // usa-93: a billing sub-account's own cap is its chip, not an extra line
       const have = subs.find((x) => x.key === `pool|${sc.sub}` || x.key === `credit|${sc.sub}`);
       if (have) have.capReason = sc.reason;
-      else subs.push({ key: `cap|${sc.id}`, label: poolLabel(sc.id) ?? SUB_LABEL[sc.sub] ?? sc.sub, bars: [], capReason: sc.reason });
+      else subs.push({ key: `cap|${sc.id}`, label: poolLabel(sc.id) ?? registryLabel(sc.sub, true) ?? sc.sub, bars: [], capReason: sc.reason });
     }
     const status = boxStatus(r, now);
     const capCredit = (r.credits ?? []).find((c) => c.capped && typeof c.balance === "number" && Number.isFinite(c.balance));
     // the server's why-line, unless it only restates a bar already in the box ("weekly window at 100%" next to "0% left"); near cap needs none.
     // A capped credit is stated once, on its sub-line; the why-line only names it ("DeepSeek credit exhausted").
     const why = status === "near cap" || status === "ok" || status === "no data" ? ""
-      : status === "capped" && capCredit ? `${SUB_LABEL[String(capCredit.provider).toLowerCase()] ?? `${capCredit.provider} credit`} ${(capCredit.balance as number) <= 0 ? "exhausted" : "capped"}`
+      : status === "capped" && capCredit ? `${creditLabel(capCredit.provider)} ${(capCredit.balance as number) <= 0 ? "exhausted" : "capped"}`
       : providerWhyText(r);
     // r1 (owner lean): a capped / near-cap flat-plan account keeps the parent chip (usa-87 rule) and sort, but is named next to it
     const hot = subs.filter((x) => x.account?.plan && (x.account.status === "capped" || x.account.status === "near cap"));
     const worst = hot.find((x) => x.account!.status === "capped") ?? hot[0];
     const subNote = worst ? {
-      text: hot.map((x) => `${SUB_SHORT[x.key.slice("account|".length)] ?? x.label} ${x.account!.status === "capped" ? "capped" : "near cap"}`).join(" · "),
+      text: hot.map((x) => `${shortAccountLabel(x.key.slice("account|".length), x.label)} ${x.account!.status === "capped" ? "capped" : "near cap"}`).join(" · "),
       status: worst.account!.status as "capped" | "near cap",
       title: hot.map((x) => `${x.label} ${x.account!.status}${x.account!.why ? `: ${x.account!.why}` : ""}`).join("; ") + `. Only runs billed to ${hot.length > 1 ? "those accounts" : "that account"} are affected.`,
     } : undefined;
@@ -1749,7 +1756,9 @@ export function familyLabel(key: string, providers?: readonly { id: string; labe
   const k = String(key ?? "").trim();
   const id = k.toLowerCase();
   if (id === "unknown") return "Unknown";
-  return registryLabel(id === "dsp" ? "deepseek" : id, true) ?? providers?.find(p => p.id === k)?.label ?? k;
+  // Older review matrices stored the Pro model nickname in place of its family.
+  const family = id === "dsp" ? modelRowByKey("DEEPSEEK_TOP_MODEL")?.family : id;
+  return registryLabel(family, true) ?? providers?.find(p => p.id === id)?.label ?? customProviders().get(id)?.label ?? k;
 }
 /** Failover header: "Showing N of TOTAL (7d) · K all capped" (never presents the list length as the total or as "newest N"). */
 export function failoverHeaderText(listLen: number, totals: FailoverTotals | undefined, shown: number = listLen): string {

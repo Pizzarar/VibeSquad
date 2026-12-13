@@ -82,8 +82,9 @@ export function spawnChipTitle(opts: { role?: string; model?: string; reason: st
 export const PROVIDER_NAME: Record<string, string> = PROVIDER_DISPLAY_NAME;
 export const providerName = (id: string) => PROVIDER_NAME[id] ?? registryLabel(id) ?? id;
 
-const AGY_CLAUDE_FAMILY = "agy-claude";
-const AGY_CLAUDE_EXCLUDED_ROLES = new Set(["lead", "brainstorm"]);
+const COORDINATOR_ROLES = new Set(["lead", "brainstorm"]);
+const indirectRoutes = Object.entries<{ direct?: string }>(ROUTE_POOLS)
+  .flatMap(([pool, { direct }]) => direct ? [{ pool, direct }] : []);
 
 /** C fu1 L1: the server's own isInterruptibleWork (server/interruptible-work.mjs, pure), no longer a hand copy: one
  *  definition, so legacy names (Check - Haiku, Scout - Flash, Audit - DSF) count the same on the badge and the route. */
@@ -117,26 +118,24 @@ export function walkOrder(role: RoleLike, stakes: string): string[] {
   return [...role.providers].sort((a, b) => rank(a) - rank(b));
 }
 
-/** Effective walk order (R10): worker roles try agy-claude just before direct claude when the ladder has a rung for this tier. */
+/** Worker roles can try a registered indirect pool before its direct route. */
 export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): string[] {
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
   const order = walkOrder(role, stakes).filter(pool => !ladder || automaticRung(pool, tier, key, ladder[pool]?.[tier]?.model));
-  const ci = order.indexOf("claude");
-  if (
-    !AGY_CLAUDE_EXCLUDED_ROLES.has(key) &&
-    ci >= 0 &&
-    !order.includes(AGY_CLAUDE_FAMILY) &&
-    automaticRung(AGY_CLAUDE_FAMILY, tier, key, ladder?.[AGY_CLAUDE_FAMILY]?.[tier]?.model)
-  ) {
-    order.splice(ci, 0, AGY_CLAUDE_FAMILY);
+  if (COORDINATOR_ROLES.has(key)) return order;
+  for (const { pool, direct } of indirectRoutes) {
+    const index = order.indexOf(direct);
+    if (index >= 0 && !order.includes(pool) && automaticRung(pool, tier, key, ladder?.[pool]?.[tier]?.model)) {
+      order.splice(index, 0, pool);
+    }
   }
   return order;
 }
 
 /** The provider + model the ladder would pick (the first provider of the stakes' walk order x tier for these stakes). */
 export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stakes: string, roleKey?: string): { provider: string; model: string } {
-  const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "claude";
+  const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "";
   return { provider, model: ladder?.[provider]?.[tierFor(role, stakes)]?.model ?? "" };
 }
 
@@ -180,9 +179,9 @@ export function landingPick(
   const capped = opts.capped ?? [];
   const tier = tierFor(role, stakes);
   const roleKey = (opts.roleKey ?? role.key ?? role.name).trim().toLowerCase();
-  const sonnetDefault = stakes !== "tierA-security" && stakes !== "tierA-invariant" && tier === "top"
-    && (roleKey === "lead" || roleKey === "brainstorm") && !isOpusCoordinatorLane(opts.lane);
-  const modelOf = (provider: string) => ladder?.[provider]?.[provider === "claude" && sonnetDefault ? "mid" : tier]?.model ?? "";
+  const coordinatorMid = stakes !== "tierA-security" && stakes !== "tierA-invariant" && tier === "top"
+    && COORDINATOR_ROLES.has(roleKey) && !isOpusCoordinatorLane(opts.lane);
+  const modelOf = (provider: string) => ladder?.[provider]?.[coordinatorMid && indirectRoutes.some(({ direct }) => direct === provider) ? "mid" : tier]?.model ?? "";
   if (ov && !capped.includes(ov.provider)) {
     return { provider: ov.provider, model: ov.model ?? modelOf(ov.provider), via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
   }
@@ -199,6 +198,9 @@ export function landingPick(
   const providers = effectiveWalkOrder(role, ladder, stakes, opts.roleKey).filter(p => !disabled.has(p));
   if (!providers.length && !ov && disabled.size) {
     return { provider: "", model: "", via: "refused (provider disabled)", allCapped: false, refused: true };
+  }
+  if (!providers.length && !ov) {
+    return { provider: "", model: "", via: "", allCapped: false };
   }
   const interruptible = isInterruptibleRole({ stakes, kind: opts.kind, role: opts.roleKey ?? role.key ?? role.name });
   const softMap = interruptible ? new Map<string, string>() : normalizeSoftCapped(opts.softCapped);
@@ -247,10 +249,10 @@ export function landingPick(
     }
   }
 
-  // R10 fu2/fu3: mirror server/role-route.mjs all-capped fallback — when every family is capped and agy-claude is first,
-  // fall back to direct claude when it is in the walk instead of agy-claude.
-  const allCappedFallback = providers[0] === AGY_CLAUDE_FAMILY && providers.includes("claude") ? "claude" : (providers[0] ?? "claude");
-  const stay = ov?.provider ?? allCappedFallback;
+  // When all are capped, an indirect pool yields to its direct route if that route is in the walk.
+  const first = providers[0] ?? "";
+  const direct = ROUTE_POOLS[first]?.direct;
+  const stay = ov?.provider ?? (direct && providers.includes(direct) ? direct : first);
   const skipped = [...(ov ? [`${providerName(ov.provider)} capped`] : []), ...walk.filter((p) => capped.includes(p)).map((p) => `${providerName(p)} capped`)];
   return { provider: stay, model: ov?.model ?? modelOf(stay), via: `all capped (${skipped.join(", ")})`, allCapped: true };
 }

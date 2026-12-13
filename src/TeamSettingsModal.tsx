@@ -1,3 +1,6 @@
+import { defaultSpawnConfigFor } from "./antigravity";
+// @ts-expect-error The shared JS module has no declarations.
+import { DEFAULT_TIER_LADDER, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 import { coordinatorChoices } from "./coordinatorChoices";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
@@ -36,6 +39,7 @@ import {
   profileRoleName,
   useProfiles,
   type Profile,
+  type ProfilesState,
   type Role,
 } from "./profiles";
 import {
@@ -54,18 +58,47 @@ const slug = (s: string) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 
-export const ARCHETYPES: { type: AgentType; desc: string; sampleProv: string }[] = [
-  { type: "lead", desc: "Big round grinning head, goofy mismatched eyes", sampleProv: "gemini" },
-  { type: "retired-lead", desc: "Bucket hat, shades up, hawaiian shirt & a drink", sampleProv: "claude" },
-  { type: "brainstorm", desc: "Big headphones & starry eyes", sampleProv: "claude" },
-  { type: "implement", desc: "Bandana, tank top & taped fists", sampleProv: "claude" },
-  { type: "mechanical", desc: "Ball cap, big mustache & coveralls with a tool", sampleProv: "codex" },
-  { type: "review", desc: "Fedora investigator in a trench coat & tie", sampleProv: "gemini" },
-  { type: "audit", desc: "Night-vision scouts: hood, goggles, backwards cap, helmet", sampleProv: "deepseek" },
-  { type: "spec", desc: "CRT monitor head, suit & brick phone", sampleProv: "gemini" },
-  { type: "art", desc: "Beret artists & people drenched in paint", sampleProv: "gemini" },
-  { type: "unknown", desc: "Shadow silhouette, violet rim light & glowing eyes", sampleProv: "codex" },
+export const ARCHETYPES: { type: AgentType; desc: string; role: string }[] = [
+  { type: "lead", desc: "Big round grinning head, goofy mismatched eyes", role: "lead" },
+  { type: "retired-lead", desc: "Bucket hat, shades up, hawaiian shirt & a drink", role: "lead" },
+  { type: "brainstorm", desc: "Big headphones & starry eyes", role: "brainstorm" },
+  { type: "implement", desc: "Bandana, tank top & taped fists", role: "implement" },
+  { type: "mechanical", desc: "Ball cap, big mustache & coveralls with a tool", role: "mechanical" },
+  { type: "review", desc: "Fedora investigator in a trench coat & tie", role: "review" },
+  { type: "audit", desc: "Night-vision scouts: hood, goggles, backwards cap, helmet", role: "pre-check" },
+  { type: "spec", desc: "CRT monitor head, suit & brick phone", role: "work-order" },
+  { type: "art", desc: "Beret artists & people drenched in paint", role: "art-director" },
+  { type: "unknown", desc: "Shadow silhouette, violet rim light & glowing eyes", role: "implement" },
 ];
+
+export function settingsProviderFor(
+  state: Pick<ProfilesState, "providers" | "installedProviders" | "roles" | "disabled">,
+  role: string,
+) {
+  const chain: readonly string[] = role === "mechanical"
+    ? TIER_PROVIDER_CHAINS.cheap
+    : state.roles?.[role]?.providers ?? ROLE_PROVIDER_CHAINS[role] ?? [];
+  const enabled = state.providers.filter(p => p.status === "active" && !p.disabled && !state.disabled?.includes(p.id));
+  const installed = enabled.filter(p => state.installedProviders.includes(p.id));
+  const choices = installed.length ? installed : enabled;
+  return chain.map(id => choices.find(provider => provider.id === id)).find(Boolean) ?? choices[0];
+}
+
+export function newWorkerProfileDefaults(state: Pick<ProfilesState, "providers" | "installedProviders" | "roles" | "disabled" | "ladder">) {
+  const choice = settingsProviderFor(state, "implement");
+  if (!choice) return { provider: "", model: "" };
+  const provider = choice.id;
+  const role = state.roles?.implement;
+  const rung = (state.ladder ?? DEFAULT_TIER_LADDER)[provider]?.[role?.tier ?? "mid"];
+  const mode = role?.modes?.[provider];
+  return {
+    provider,
+    model: rung?.model ?? choice.model,
+    modeId: mode?.modeId ?? defaultSpawnConfigFor(provider).modeId,
+    thinkingOptionId: rung?.effort ?? mode?.effort ?? undefined,
+  };
+}
+
 
 /** First-run profile setup: seed the project-neutral default pack into ~/.vibesquad/profiles.json. */
 export function ProfileImportModal({ onClose }: { onClose: () => void }) {
@@ -214,7 +247,8 @@ export function TeamSettingsModal({
   // Settings search "Crunch mode" lands on the current Squad's checkbox (first Squad when the current one is not listed).
   const crunchTargetId = (teams.some((x) => x.id === getCurrentSquadId()) ? getCurrentSquadId() : teams[0]?.id) ?? null;
   const [msg, setMsg] = useDraft("settings:msg");
-  const { profiles, providers, installedProviders, schemaVersion } = useProfiles();
+  const profileState = useProfiles();
+  const { profiles, providers, installedProviders, schemaVersion } = profileState;
   // P5d C2: once profiles.json is v2 (a role was saved), the legacy editor is read-only: the server 409s role-changing writes.
   const legacyReadOnly = (schemaVersion ?? 0) >= 2;
   const [profileSaveError, setProfileSaveError] = useState<string | null>(null);
@@ -284,10 +318,7 @@ export function TeamSettingsModal({
     const fresh: Profile = {
       name: candidateName,
       role: "worker",
-      provider: "claude",
-      model: "claude-sonnet-5-5",
-      modeId: "auto",
-      thinkingOptionId: "medium",
+      ...newWorkerProfileDefaults(profileState),
       notes: `${SHARED_NOTE_PREFIX}\n\nCustom worker profile.`,
       brief: defaultBriefFor(candidateName, "worker"),
     };
@@ -1001,7 +1032,7 @@ export function TeamSettingsModal({
         <div className="cast-grid">
           {ARCHETYPES.map((a) => (
             <div key={a.type} className="cast-item">
-              <Avatar id={`cast-${a.type}`} provider={a.sampleProv} agentType={a.type} size={32} />
+              <Avatar id={`cast-${a.type}`} provider={settingsProviderFor(profileState, a.role)?.id ?? ""} agentType={a.type} size={32} />
               <div className="cast-meta">
                 <div className="cast-name">{AGENT_TYPE_NAME[a.type]}</div>
                 <div className="muted small">{a.desc}</div>

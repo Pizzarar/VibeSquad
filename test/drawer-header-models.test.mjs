@@ -4,34 +4,35 @@ import { stripTypeScriptTypes } from "node:module";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
+import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
+
+import { CODEX_LISTED_FALLBACK, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
 
 async function loadDrawerModelHelpers() {
   const drawerSrc = readFileSync(resolve(ROOT, "src", "DrawerHeader.tsx"), "utf8");
-  const startIdx = drawerSrc.indexOf("export const PROVIDER_MODEL_HINTS");
+  const startIdx = drawerSrc.indexOf("export function normalizeProviderId");
   const endIdx = drawerSrc.indexOf("export const providerModelsCache");
-  assert.ok(startIdx >= 0 && endIdx > startIdx, "Could not locate PROVIDER_MODEL_HINTS and buildProviderModelOptions in DrawerHeader.tsx");
+  assert.ok(startIdx >= 0 && endIdx > startIdx, "Could not locate buildProviderModelOptions in DrawerHeader.tsx");
   const tsSnippet = drawerSrc.slice(startIdx, endIdx);
-  // src imports GEMINI_TOP_MODEL from server/model-ids.mjs; the extracted snippet gets the same value inline.
-  const jsSnippet = `import { CODEX_LISTED_FALLBACK } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
+  const jsSnippet = `import { customProviders, lineageOfModel, PROVIDERS, registryRow, ROUTE_POOLS } from ${JSON.stringify(new URL("../server/provider-registry.mjs", import.meta.url).href)};
 import { coordinatorProviderId } from ${JSON.stringify(new URL("../src/coordinatorChoices.ts", import.meta.url).href)};
-const GEMINI_TOP_MODEL = ${JSON.stringify(GEMINI_TOP_MODEL)};
-const GEMINI_CHEAP_MODEL = ${JSON.stringify(GEMINI_CHEAP_MODEL)};
 ${stripTypeScriptTypes(tsSnippet)}`;
   const mod = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(jsSnippet)}`);
   return { mod, drawerSrc };
 }
 
-test("1. PROVIDER_MODEL_HINTS includes claude, antigravity-cli, antigravity, gemini, codex, openai, opencode, codewhale", async () => {
+test("fallback options follow the registry for aliases and newly registered providers", async (t) => {
   const { mod } = await loadDrawerModelHelpers();
-  const hints = mod.PROVIDER_MODEL_HINTS;
-  assert.deepEqual(hints.openai, hints.codex);
-  for (const key of ["claude", "antigravity-cli", "antigravity", "gemini", "codex", "openai", "opencode", "codewhale"]) {
-    assert.ok(Array.isArray(hints[key]) && hints[key].length >= 2, `Expected multiple hints for provider ${key}`);
-  }
+  const { buildProviderModelOptions } = mod;
+  assert.deepEqual(buildProviderModelOptions("openai"), CODEX_LISTED_FALLBACK);
+  assert.deepEqual(buildProviderModelOptions("acme"), []);
+  registerCustomProvider({ id: "acme", label: "Acme", models: ["acme-preview", "acme-small"] });
+  t.after(clearCustomProviders);
+  assert.deepEqual(buildProviderModelOptions("acme", "acme-current", [{ id: "acme-preview" }]),
+    ["acme-current", "acme-preview", "acme-small"]);
 });
 
 test("2. buildProviderModelOptions returns multiple options for claude, antigravity-cli, codex, opencode even when currentModel is set", async () => {
@@ -39,7 +40,7 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
   const { buildProviderModelOptions } = mod;
 
   const claudeOpts = buildProviderModelOptions("claude", "claude-opus-5-5");
-  assert.ok(claudeOpts.length >= 5, `Expected >= 5 claude options, got ${claudeOpts.length}`);
+  assert.ok(claudeOpts.length >= 3, `Expected >= 3 claude options, got ${claudeOpts.length}`);
   assert.equal(claudeOpts[0], "claude-opus-5-5");
   assert.ok(claudeOpts.includes("claude-sonnet-5-5"));
   assert.ok(claudeOpts.includes("claude-haiku-5-5"));
@@ -56,10 +57,11 @@ test("2. buildProviderModelOptions returns multiple options for claude, antigrav
 
   const opencodeOpts = buildProviderModelOptions("opencode", "deepseek/deepseek-v4-pro");
   assert.ok(opencodeOpts.length >= 2, `Expected >= 2 opencode options, got ${opencodeOpts.length}`);
-  assert.ok(opencodeOpts.includes("deepseek/deepseek-flash"));
+  assert.ok(!opencodeOpts.includes("deepseek/deepseek-flash"), "off rows are not suggested");
+  assert.ok(opencodeOpts.includes("opencode-go/deepseek-v4.1-flash"));
 });
 
-test("3. buildProviderModelOptions merges and deduplicates currentModel, liveModels, and PROVIDER_MODEL_HINTS in order", async () => {
+test("3. buildProviderModelOptions merges and deduplicates currentModel, liveModels, and registry models in order", async () => {
   const { mod } = await loadDrawerModelHelpers();
   const { buildProviderModelOptions } = mod;
 
