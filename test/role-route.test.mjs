@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES } from "../server/profiles.mjs";
 import { COUNTERPART_PROFILES, ROLE_FAILOVER_CHAINS, ROLE_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
 import { LEGACY_HOP_PROFILES, LEGACY_ROUTES, ROLE_TABLE, lookupRole, resolveRoute } from "../server/role-route.mjs";
@@ -182,9 +183,9 @@ test("done check: capped claude + Lead -> antigravity top rung", () => {
 test("role failover only walks providers with an active rung for that role and tier", () => {
   const normal = resolveRoute({ role: "Implement" });
   assert.deepEqual(pick(normal), row("codex", "gpt-6.2-sol", "medium", "default"));
-  assert.deepEqual(normal.walk, ["codex", AGY, C, A]);
+  assert.deepEqual(normal.walk, ["codex", OPENCODE_GO_POOL, AGY, C, A]);
   for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
-    const r = resolveRoute({ role, caps: [AGY, A, C, "codex"] });
+    const r = resolveRoute({ role, caps: [AGY, A, C, "codex", OPENCODE_GO_POOL] });
     assert.equal(r.capped, true, role);
     assert.ok(!r.walk.includes(O), role);
   }
@@ -258,7 +259,7 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
       assert.ok(r.modes[p === "opencode-go" ? O : p]?.modeId, `${k}/${p} mode`);
     }
   }
-  assert.deepEqual(ROLE_TABLE.review.providers, [A, C, "codex"]);
+  assert.deepEqual(ROLE_TABLE.review.providers, [A, C, "codex", OPENCODE_GO_POOL]);
   for (const n of ["Work Order", "work-order", "WORK_ORDER", " work order "]) assert.equal(lookupRole(n)?.key, "work-order", n);
   assert.equal(lookupRole("review - gemini")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("Art Painter")?.key, "art-painter");
@@ -288,7 +289,7 @@ test("unknown role -> null; unknown role with an explicit provider still routes"
 });
 
 test("all providers capped -> first preference kept, reason all-capped, capped=true", () => {
-  const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex"] });
+  const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex", OPENCODE_GO_POOL] });
   assert.deepEqual([r.provider, r.model, r.reason, r.capped], [A, "gemini-4-neon", "all-capped", true]);
   const l = resolveRoute({ role: "Lead - Gemini", caps: [A, C, O] });
   assert.deepEqual([pick(l), l.reasons, l.capped], [NEON_AE, ["legacy-name", "all-capped"], true]);
@@ -298,7 +299,7 @@ test("ladder inputs are honoured and the resolver never mutates them", () => {
   const ladder = loadTierLadder(join(tmpdir(), "vs-role-route-missing.json"));
   ladder.claude.mid = { model: "claude-x", effort: "max" };
   const snapshot = JSON.stringify(ladder);
-  const r = resolveRoute({ role: "Implement", ladder, caps: [AGY, "codex"] });
+  const r = resolveRoute({ role: "Implement", ladder, caps: [AGY, "codex", OPENCODE_GO_POOL] });
   assert.deepEqual([r.model, r.effort], ["claude-x", "max"]);
   assert.equal(JSON.stringify(ladder), snapshot);
   // the tier ladder does not touch legacy names; the old stakes ladder does

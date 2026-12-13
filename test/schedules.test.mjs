@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_TIER_LADDER, PROVIDER_IDS } from "../server/provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, OPENCODE_GO_POOL, PROVIDER_IDS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { createSchedulesStore, nextCronRun, handleSchedulesApi } from "../server/schedules.mjs";
 
 const tmpDirs = [];
@@ -386,8 +386,8 @@ test("audits seed with Claude disabled and re-resolve the mid-tier route on each
   disabledProviders.push("codex");
   await store.runOnce(id);
   const fallback = backend.calls[1][1].config;
-  assert.equal(fallback.provider, "antigravity-cli");
-  assert.equal(fallback.model, DEFAULT_TIER_LADDER[fallback.provider].mid.model);
+  assert.equal(fallback.provider, ROUTE_POOLS[OPENCODE_GO_POOL].runner);
+  assert.equal(fallback.model, DEFAULT_TIER_LADDER[OPENCODE_GO_POOL].mid.model);
   assert.equal(path.resolve(fallback.cwd), path.resolve(repoDir));
 });
 

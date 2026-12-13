@@ -17,6 +17,7 @@ import {
   resolveSoftQuotaThreshold,
 } from "../server/provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "../server/model-ids.mjs";
+import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
@@ -95,7 +96,7 @@ test("3. normal & tierA-* Implement at 75% claude pool route to next family and 
   assert.equal(softCaps.claude, "claude pool 75% >= soft 70: interruptible only");
   assert.equal(softCaps[AGY_CLAUDE_FAMILY], "agy-claude pool 75% >= soft 70: interruptible only");
 
-  const hit = roleSpawnProfile("Implement", { stakes: "normal", caps: ["codex", ...caps], softCaps });
+  const hit = roleSpawnProfile("Implement", { stakes: "normal", caps: ["codex", OPENCODE_GO_POOL, ...caps], softCaps });
   assert.equal(hit.route.provider, "antigravity-cli");
   assert.equal(hit.route.softFailover, true);
   assert.equal(hit.route.softReason, "agy-claude pool 75% >= soft 70: interruptible only -> antigravity-cli");
@@ -175,10 +176,10 @@ test("4. mechanical, Pre-check, docs, audit, spike at 75% still route to that fa
 });
 
 test("5. all families >= soft -> use first family under hard (never strands)", () => {
-  // All 4 families past soft (70%), all under hard (85/95): stays on first (Codex), no failover.
+  // All eligible pools past soft (70%), all under hard (85/95): stays on first (Codex), no failover.
   const allSoft = roleSpawnConfig("Implement", {
     stakes: "normal",
-    usageList: [row(AGY_CLAUDE_FAMILY, 75), row("claude", 78), row("antigravity-cli", 80), row("codex", 72)],
+    usageList: [row(AGY_CLAUDE_FAMILY, 75), row("claude", 78), row("antigravity-cli", 80), row("codex", 72), row(OPENCODE_GO_POOL, 80)],
   });
   assert.equal(allSoft.route.provider, "codex");
   assert.equal(allSoft.route.softFailover, false);
@@ -187,7 +188,7 @@ test("5. all families >= soft -> use first family under hard (never strands)", (
   // agy-claude is over HARD (90% >= 85%), all others are past soft (under hard): lands on direct claude (first under hard).
   const agyHardRestSoft = roleSpawnConfig("Implement", {
     stakes: "normal",
-    usageList: [row(AGY_CLAUDE_FAMILY, 90), row("claude", 78), row("antigravity-cli", 80), row("codex", 99)],
+    usageList: [row(AGY_CLAUDE_FAMILY, 90), row("claude", 78), row("antigravity-cli", 80), row("codex", 99), row(OPENCODE_GO_POOL, 100)],
   });
   assert.equal(agyHardRestSoft.route.provider, "claude");
   assert.equal(agyHardRestSoft.route.softFailover, false);
@@ -432,7 +433,7 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
       [row(AGY_CLAUDE_FAMILY, 78), row("claude", 78), row("antigravity-cli", 20)], // soft Claude pools -> Gemini
       [row("claude", 75), row("antigravity-cli", 75), row("opencode", 30)], // agy-claude no row: known opencode first (L4)
       [row(AGY_CLAUDE_FAMILY, 50), row("claude", 96), row("antigravity-cli", 20)], // claude past hard
-      [row(AGY_CLAUDE_FAMILY, 75), row("claude", 78), row("antigravity-cli", 80), row("codex", 72)], // all past soft
+      [row(AGY_CLAUDE_FAMILY, 75), row("claude", 78), row("antigravity-cli", 80), row("codex", 72), row(OPENCODE_GO_POOL, 80)], // all past soft
     ];
     for (const usage of cases) {
       const body = getRolesState({ ...paths, usage });
@@ -586,7 +587,7 @@ test("fu1 L4: no-row (or stale) families rank after known-under-soft; capped sta
   assert.equal(unread.route.provider, "codex");
   // A capped family stays skipped (exhausted row = vs cap / disk cap), even when it is the only "known" one.
   const capped = roleSpawnConfig("Implement", { stakes: "normal", usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }, row("claude", 75), row("antigravity-cli", 75)] });
-  assert.equal(capped.route.provider, AGY_CLAUDE_FAMILY);
+  assert.equal(capped.route.provider, OPENCODE_GO_POOL);
   // With no family past soft, use the normal walk order.
   const calm = roleSpawnConfig("Implement", { stakes: "normal", usageList: [row("claude", 20), row("antigravity-cli", 20)] });
   assert.equal(calm.route.provider, "codex");
@@ -830,7 +831,7 @@ test("fu3: spawn_worker result.ab.provider reports the landed provider (soft hop
 
     // 2. Hard-cap failover in hook: the Gemini arm (carbon since E1) lands on claude direct -> ab.provider === "claude" and route shows -> claude.
     const hard = await runScenario({
-      cappedProviders: { codex: { capped: true }, "antigravity-cli": { capped: true }, [AGY_CLAUDE_FAMILY]: { capped: true } },
+      cappedProviders: { codex: { capped: true }, "antigravity-cli": { capped: true }, [AGY_CLAUDE_FAMILY]: { capped: true }, [OPENCODE_GO_POOL]: { capped: true } },
       seedAgents: [{ createdAt: "2026-11-27T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }],
     });
     assert.equal(hard.agent.provider, "claude");

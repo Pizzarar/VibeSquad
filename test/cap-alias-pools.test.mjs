@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { DEEPSEEK_TOP_MODEL, LLAMA_MID_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
 import { capKin, isProviderDisabled, isProviderOverQuota, setProviderCapped } from "../server/provider-failover.mjs";
-import { CAP_KIN_TABLE, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { CAP_KIN_TABLE, MODEL_FAMILIES, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { claudeCrossBlocker, crossLineBlocker, familyCapDetail, familyResetIso } from "../server/review-writer.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
 import { cappedFamilies } from "../server/spawn-route.mjs";
@@ -95,12 +95,12 @@ test("DeepSeek / opencode caps stay independent of qwen / llama caps", () => {
 test("Claude decisions unchanged: qwen / llama caps (either key) never stand in for the Codex review cap", () => {
   const writers = ["claude"];
   for (const extra of [["qwen", "llama"], ["opencode-qwen", "opencode-llama"], ["qwen", "opencode-llama"]]) {
-    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", ...extra] }), "uncapped:codex", String(extra));
-    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", "codex", ...extra] }), "");
-    assert.equal(claudeCrossBlocker({ writers, caps: cappedFamilies(["antigravity-cli", ...extra].map(exhausted)) }), "uncapped:codex");
+    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", OPENCODE_GO_POOL, ...extra] }), "uncapped:codex", String(extra));
+    assert.equal(claudeCrossBlocker({ writers, caps: ["antigravity-cli", "codex", OPENCODE_GO_POOL, ...extra] }), "");
+    assert.equal(claudeCrossBlocker({ writers, caps: cappedFamilies(["antigravity-cli", OPENCODE_GO_POOL, ...extra].map(exhausted)) }), "uncapped:codex");
   }
   // A Qwen writer's cross-line preconditions read the review chain families only, as before.
-  assert.equal(crossLineBlocker({ family: "qwen", writers: ["qwen"], caps: ["qwen", "antigravity-cli", "claude"] }), "uncapped:codex");
+  assert.equal(crossLineBlocker({ family: "qwen", writers: ["qwen"], caps: ["qwen", "antigravity-cli", "claude", OPENCODE_GO_POOL] }), "uncapped:codex");
 });
 
 test("unreadable or expired caps still read as uncapped for the family and its pool", () => {

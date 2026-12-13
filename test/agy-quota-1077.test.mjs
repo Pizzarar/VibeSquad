@@ -6,6 +6,7 @@
 import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -136,8 +137,8 @@ test("1077-5: a capped agy-claude pool routes a ladder Claude spawn to native cl
   const mid = resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY], quota: { claude: { usedPct: 10, hard: 95 } } });
   assert.equal(mid.provider, "claude");
   assert.equal(mid.model, "claude-sonnet-5-5");
-  // Next uncapped rung of the same chain: Codex and both Claude pools out -> agy Gemini.
-  assert.equal(resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY, "claude"] }).provider, "antigravity-cli");
+  // With Go, Codex and both Claude pools capped, Gemini remains available.
+  assert.equal(resolveRoute({ role: "Implement", caps: ["codex", AGY_CLAUDE_FAMILY, "claude", OPENCODE_GO_POOL] }).provider, "antigravity-cli");
 });
 
 // ---- 4. the turn: failed (not completed), upstream_exit hand-off ----

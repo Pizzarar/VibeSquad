@@ -1,3 +1,4 @@
+import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 // P5c (docs/PLAN_PROFILES_ROLE_ONLY.md, idea-77): the spawn hook routes role names through resolveRoute and keeps
 // today's walk for old names/aliases (resolveRoute only as a shadow). Golden end-to-end: every old name and alias, under
@@ -493,7 +494,7 @@ test(
       h.stop?.();
     }
     // Every provider capped, including the requested override.
-    const all = harness({ cappedProviders: capMap([C, A, O, AGY, "codex"]) });
+    const all = harness({ cappedProviders: capMap([C, A, O, AGY, "codex", OPENCODE_GO_POOL]) });
     try {
       await assert.rejects(all.spawn({ provider: C }, { labels: LABELS("Implement", OV(C)) }), { code: "NO_ELIGIBLE_POOL" });
     } finally {
@@ -822,7 +823,7 @@ test(
 test(
   "role spawn with every provider capped refuses dispatch",
   withEnv(async () => {
-    const h = harness({ cappedProviders: capMap([C, A, O, AGY, "codex"]) });
+    const h = harness({ cappedProviders: capMap([C, A, O, AGY, "codex", OPENCODE_GO_POOL]) });
     try {
       await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement") }),
         { code: "NO_ELIGIBLE_POOL", reason: "all-capped", spawnRefused: true });
@@ -918,7 +919,7 @@ test(
   "agent.created consumes before()'s title::cwd keys: a second label-only role spawn with the same title::cwd is still enforced (Sonnet r2 L1)",
   withEnv(async () => {
     // R10: agy-claude capped, so Implement's route is direct claude and the settings (model patch) path below applies.
-    const h = harness({ cappedProviders: capMap([AGY, "codex"]) });
+    const h = harness({ cappedProviders: capMap([AGY, "codex", OPENCODE_GO_POOL]) });
     try {
       // Refusal path: before() routed an env-only Review spawn (beforeConfiguredSpawns title::cwd key set).
       const out = await h.spawn({ provider: "claude", title: "dup review" }, { env: { VS_PROFILE: "Review" } });
@@ -1051,7 +1052,7 @@ test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's 
   // A capped preferred family fails over along the role's own list (agy-claude, then claude), reason says so.
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
   assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], ["codex", "gpt-6.2-sol", "codex", "failover"]);
-  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex"] });
+  const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex", OPENCODE_GO_POOL] });
   assert.deepEqual([capped2.profile.provider, capped2.route.reason], [C, "failover"]);
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
   assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "high");

@@ -10,15 +10,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CLAUDE_CROSS_LABEL, crossLineBlocker, crossLineVerdict, familyReviewLines, formatReviewWaits, parseClaudeCrossLabel, claudeCrossLabelText, reviewFamilyOf, writerFamiliesOfRun } from "../server/review-writer.mjs";
-import { REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, automaticRung, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
 import { roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
-import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
+import { DEFAULT_TIER_LADDER, stakesTier } from "../server/stakes-ladder.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { DEFAULT_PACK_PROFILES, loadProfiles } from "../server/profiles.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 
 // Review-chain families (the ones a Review can run on) and every route a family runs on (claude = claude + agy-claude).
 const CHAIN = ROLE_PROVIDER_CHAINS.review;
+const goFamily = reviewFamilyOf(OPENCODE_GO_POOL, DEFAULT_TIER_LADDER[OPENCODE_GO_POOL].mid.model);
 const CHAIN_FAMS = REVIEW_FAMILY_IDS.filter((f) => routesOfFamily(f).some((r) => CHAIN.includes(r)));
 const capsOf = (fams) => [...new Set(fams.flatMap(routesOfFamily))];
 const subsets = (xs) => xs.reduce((acc, x) => acc.concat(acc.map((s) => [...s, x])), [[]]);
@@ -39,9 +40,9 @@ const route = (writer, capped, stakes, data = oneLine(writer), extra = {}) =>
     ...extra,
   });
 
-test("B3 table: CHAIN_FAMS are the active Review-chain families; Go trial families have no Review-chain route", () => {
-  assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "codex", "gemini"]);
-  for (const family of ["kimi", "glm", "minimax"]) {
+test("B3 table: CHAIN_FAMS are the active Review-chain families; pin-only Go families have no Review-chain route", () => {
+  assert.deepEqual([...CHAIN_FAMS].sort(), ["claude", "codex", "gemini", goFamily].sort());
+  for (const family of ["glm", "minimax"]) {
     assert.ok(REVIEW_FAMILY_IDS.includes(family));
     assert.deepEqual(routesOfFamily(family), []);
   }
@@ -55,7 +56,9 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
         rows++;
         const why = `writer=${writer} capped=${capped.join("+") || "none"} stakes=${stakes || "normal"}`;
         const r = route(writer, capped, stakes);
-        const eligible = stakes === "mechanical" ? CHAIN_FAMS.filter(f => f !== "codex") : CHAIN_FAMS;
+        const tier = stakesTier(stakes) ?? "mid";
+        const eligible = CHAIN_FAMS.filter(f => routesOfFamily(f).some(pool =>
+          automaticRung(pool, tier, "review", DEFAULT_TIER_LADDER[pool]?.[tier]?.model)));
         const up = eligible.filter((f) => f !== writer && !capped.includes(f));
         if (up.length) {
           // (1) a reviewer is found whenever >= 1 other family is up, and it is one of the up families (never the writer's).
@@ -66,7 +69,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
           continue;
         }
         // (2) every other chain family is capped: only the writer's own family, on its own provider, under the cross-line rule.
-        const own = eligible.includes(writer) && !capped.includes(writer);
+        const own = eligible.includes(writer) && !capped.includes(writer) && oneLine(writer);
         if (!own) {
           assert.ok(r.reviewWaits, `${why}: expected wait, got ${r.route?.provider}/${r.profile?.model}`);
           assert.equal(r.route?.crossLine, undefined, why);
@@ -91,7 +94,7 @@ test("B3 table: writer family x capped set x stakes -> another family when one i
       }
     }
   }
-  assert.equal(rows, REVIEW_FAMILY_IDS.length * 8 * STAKES.length);
+  assert.equal(rows, REVIEW_FAMILY_IDS.length * 2 ** CHAIN_FAMS.length * STAKES.length);
 });
 
 test("B3 table: Claude writer under the generic path matches the idea-1798 claudeCross route byte for byte", () => {
@@ -209,7 +212,7 @@ test("B3 formatReviewWaits names the refusing family's lines (Claude text unchan
   assert.match(gem, /pin a Gemini line no writer used \(flash\), or unpin\.$/);
   assert.match(formatReviewWaits({ writer: ["deepseek"], waitingOn: ["claude"], crossReason: "ambiguous-scope: x", family: "deepseek" }), / DeepSeek self-review refused: ambiguous-scope: x\./);
   // The role route carries the refusing family for the hint (claude keeps the idea-2217 shape: no crossFamily key).
-  const pinned = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: { models: ["neon"], records: [["neon"]], modelsKnown: true } }, caps: capsOf(["claude", "codex"]), override: { provider: "antigravity-cli", model: "gemini-4-neon" } });
+  const pinned = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: { models: ["neon"], records: [["neon"]], modelsKnown: true } }, caps: capsOf(["claude", "codex", goFamily]), override: { provider: "antigravity-cli", model: "gemini-4-neon" } });
   assert.equal(pinned.reviewWaits?.kind, "pinned");
   assert.equal(pinned.reviewWaits.crossFamily, "gemini");
   assert.match(pinned.reviewWaits.crossReason, /^same-model:neon free=flash/);
@@ -277,10 +280,11 @@ async function withHook(writer, fn) {
   const usage = [
     { id: "claude", status: "exhausted", usedPct: 100 },
     { id: "agy-claude", status: "exhausted", usedPct: 100 },
+    { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
     { id: "codex", status: "exhausted", usedPct: 100 },
     { id: "antigravity-cli", status: "ok", usedPct: 10, remainingPct: 90 },
   ];
-  const stop = createPlugin({ usageProviders: () => usage, cappedProviders: { claude: { capped: true }, codex: { capped: true } }, log: () => {}, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) })(server);
+  const stop = createPlugin({ usageProviders: () => usage, cappedProviders: { [OPENCODE_GO_POOL]: { capped: true }, claude: { capped: true }, codex: { capped: true } }, log: () => {}, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) })(server);
   // The hook's own log() (legacy-review-* lines) writes "[vibesquad] <msg>" to console.log / console.error.
   const keep = { log: console.log, error: console.error };
   const grab = (orig) => (...a) => {
@@ -347,7 +351,7 @@ async function withHook(writer, fn) {
 const GEM_NEON = { provider: "antigravity-cli", model: "gemini-4-neon" };
 const GEM_FLASH = { provider: "antigravity-cli", model: "gemini-3.8-flash" }; // historical flash-line writer: neon (the cheap tier) is the free line
 
-test("B3 hook: Gemini Flash-written + claude & codex capped -> Gemini neon-line cross-line reviewer, family label, metric, one card", async () => {
+test("B3 hook: Gemini Flash-written + independent reviewers capped -> Gemini neon-line cross-line reviewer, family label, metric, one card", async () => {
   await withHook(GEM_FLASH, async ({ create, created, cards, metrics, repo, tip }) => {
     const out = await create({ provider: "antigravity-cli" }, { profile: "Review" });
     assert.equal(out.config.provider, "antigravity-cli", JSON.stringify(out.config));
@@ -355,7 +359,7 @@ test("B3 hook: Gemini Flash-written + claude & codex capped -> Gemini neon-line 
     const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
     assert.equal(stamp, `reviewer=neon mode=cross model=gemini-4-neon writers=flash scope=branch branch=${UNIT} tip=${tip} family=gemini`);
     const m = metrics();
-    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude,codex branch=${UNIT} tip=${tip}`), m.join("\n"));
+    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude,codex,${OPENCODE_GO_POOL} branch=${UNIT} tip=${tip}`), m.join("\n"));
     const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, title: "Rev", labels: out.labels };
     await created(reviewer);
     await created(reviewer);
@@ -441,7 +445,7 @@ test("Claude-written work uses only eligible review lines after cross-family quo
       for (const writer of ["", "unknown"]) {
         assert.equal(roleSpawnProfile(role, { ...opts, writerFamilies: [writer] }).reviewWaits.kind, "unknown");
       }
-      const capped = { ...opts, caps: ["antigravity-cli", "codex"] };
+      const capped = { ...opts, caps: ["antigravity-cli", "codex", OPENCODE_GO_POOL] };
       const fallback = roleSpawnProfile(role, capped);
       const tierA = stakes.startsWith("tierA");
       assert.equal(fallback.route.crossLine.mode, "cross");

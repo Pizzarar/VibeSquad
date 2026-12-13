@@ -23,6 +23,7 @@ import {
   CAP_KIN_TABLE,
   LOCAL_MODEL_ROUTES,
   MODEL_FAMILIES,
+  OPENCODE_GO_POOL,
   PROVIDERS,
   REVIEW_FAMILY_IDS,
   ROLE_PROVIDER_CHAINS,
@@ -123,7 +124,7 @@ test("B6 lines: tierA refuses the local line (tierA-no-local), allows plus/maver
   for (const [model, fam, line] of ROWS) {
     // The writer used the other line, so this reviewer's line is free; every other chain family is capped.
     const other = familyLines(fam).reviewLines.find((l) => l !== line);
-    const base = { family: fam, reviewerModel: model, writers: [fam], caps: ["claude", "agy-claude", "antigravity-cli", "opencode", "codex"], writerModels: [other], records: [[other]], writerModelsKnown: true };
+    const base = { family: fam, reviewerModel: model, writers: [fam], caps: ["claude", "agy-claude", "antigravity-cli", "opencode", "codex", OPENCODE_GO_POOL], writerModels: [other], records: [[other]], writerModelsKnown: true };
     for (const stakes of ["tierA-invariant", "tierA-security"]) {
       const v = crossLineVerdict({ ...base, stakes });
       if (line === "local") assert.deepEqual([v.ok, v.reason], [false, "tierA-no-local"], `${model} ${stakes}`);

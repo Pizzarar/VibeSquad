@@ -71,6 +71,7 @@ const watchRows = (src, ...groups) => groups.flatMap(([family, ...ids]) => ids.m
 const weekdayPeak = [[1, 4], [6, 10]].map(([startUtcHour, endUtcHour]) =>
   ({ days: [1, 2, 3, 4, 5], startUtcHour, endUtcHour, multiplier: 2 }));
 const GO_RESEARCH = "MODEL_RESEARCH_1213B: Go v1/models";
+const GO_PIN_ONLY = "GO_BAKEOFF_1213: pin-only stopgap until go-multimodel-rungs";
 const goRow = (model, family, status, details) => ({
   id: OPENCODE_GO_PREFIX + model, family, status, pool: OPENCODE_GO_POOL, priceRef: "plan",
   retireDate: null, bestRoles: [], listed: true, source: GO_RESEARCH, ...details,
@@ -212,8 +213,8 @@ export const MODEL_FAMILIES = deepFreeze({
     reviewLines: ["maverick", "local"],
     weakest: "local",
   },
-  // Go trials have a lineage but no automatic review or routing slots.
-  kimi: { label: "Kimi", match: /^kimi-/, routes: [] },
+  // Kimi owns the Go review slot for now. Other Go lineages remain pin-only.
+  kimi: { label: "Kimi", match: /^kimi-/, routes: [OPENCODE_GO_POOL] },
   glm: { label: "GLM", match: /^glm-/, routes: [] },
   minimax: { label: "MiniMax", match: /^minimax-/, routes: [] },
 });
@@ -488,8 +489,8 @@ const providerEntries = {
       { id: "deepseek/deepseek-v4-pro", key: "DEEPSEEK_TOP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-pro", status: "off", retireDate: null, bestRoles: [], source: "Work Order - DSP / Senior Reasoning - DSP; direct API off (owner)" },
       { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: [], source: "R7 2026-11-25 cheap rung; direct API off (owner)" },
       { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
-      // OpenCode Go subscription (opencode-go pool, live `opencode models | grep opencode-go/` 12-12): Flash for cheap text, Pro by pin only.
-      { id: "opencode-go/deepseek-v4-pro", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "trial", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "Go plan (flat); owner 12-12 2:29 PM ET: Go DeepSeek enters as trial" },
+      // OpenCode Go subscription: DeepSeek Flash for cheap text; DeepSeek Pro is region-blocked.
+      { id: "opencode-go/deepseek-v4-pro", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "China-hosted; account region gate off (owner call)" },
       { id: "opencode-go/deepseek-v4.1-flash", goMonthlyCap: 100, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
       // B6: hosted (mid) Qwen and Llama, unverified live, no spend until the plan's Open item is answered: off. Local Ollama: Qwen trial, Llama off.
       { id: "qwen/qwen3-coder-plus", key: "QWEN_MID_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "qwen3-coder-plus", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-qwen pool; no live spend yet" },
@@ -497,10 +498,15 @@ const providerEntries = {
       { id: "meta-llama/llama-4-maverick", key: "LLAMA_MID_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "llama-4-maverick", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-llama pool; no live spend yet" },
       { id: "ollama/llama3.3:70b", key: "LLAMA_LOCAL_MODEL", family: "llama", pool: OPENCODE_LLAMA_POOL, priceRef: "ollama/llama3.3:70b", status: "off", retireDate: null, bestRoles: [], source: "1.3 tok/s, 85% CPU (llama-local-row-decision): off" },
       { id: "opencode-go/gemini-4-argon", goMonthlyCap: 15, family: "gemini", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", listed: true, bestRoles: [], source: "MODEL_RESEARCH_1213: upstream Gemini API routes Argon to Carbon from 2026-12-15" },
-      goRow("kimi-k3.1-pro", "kimi", "trial", { goMonthlyCap: 60, ...GO_PRIVATE }),
-      goRow("glm-5.3", "glm", "trial", { goMonthlyCap: 200, ...GO_PRIVATE }),
-      goRow("glm-5.3-flash", "glm", "trial", { goMonthlyCap: 60, ...GO_PRIVATE }),
-      goRow("minimax-m3", "minimax", "trial", { goMonthlyCap: 60, ...GO_PRIVATE }),
+      goRow("kimi-k3.1-pro", "kimi", "active", {
+        goMonthlyCap: 60, ...GO_PRIVATE,
+        // The normal Review fit reuses the mid rung and follows the existing Review providers.
+        bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"], ["review", "normal", "medium"]),
+        source: "GO_BAKEOFF_1213: shared mid rung for Implement, Pre-check and cross-family Review",
+      }),
+      goRow("glm-5.3", "glm", "active", { goMonthlyCap: 200, ...GO_PRIVATE, source: GO_PIN_ONLY }),
+      goRow("glm-5.3-flash", "glm", "active", { goMonthlyCap: 60, ...GO_PRIVATE, source: GO_PIN_ONLY }),
+      goRow("minimax-m3", "minimax", "active", { goMonthlyCap: 60, ...GO_PRIVATE, source: GO_PIN_ONLY }),
       goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
       goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
       goRow("grok-4.7", "grok", "off", { goMonthlyCap: 15, zdr: false }),

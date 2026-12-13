@@ -3,24 +3,92 @@
 // providers.disabled=["claude"] also blocks `opencode-go/claude-*`.
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { BALANCE_ERROR_RE, capFamilyOf, capProviderOnUpstreamExit, providerFaultOf } from "../server/backend/runner-backend.mjs";
 import { isProfileDisabled, isProviderOverQuota, normalizeProviderFamily, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
-import { familyOfProviderModel, lineageOfModel, poolOfRun } from "../server/provider-registry.mjs";
+import { RETIRED_MODEL_IDS } from "../server/model-ids.mjs";
+import {
+  automaticRung, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER, familyOfProviderModel, HOSTED_POOLS, lineageOfModel,
+  modelRowOf, modelRows, OPENCODE_GO_POOL, OPENCODE_GO_PREFIX, poolOfRun, ROLE_PROVIDER_CHAINS, TIERS,
+} from "../server/provider-registry.mjs";
+import { REVIEW_CHAIN, reviewRuleFor } from "../server/review-rule.mjs";
 import { reviewFamilyOf } from "../server/review-writer.mjs";
-import { resolveRoute } from "../server/role-route.mjs";
-import { cappedFamilies } from "../server/spawn-route.mjs";
+import { resolveRoute, ROLE_TABLE } from "../server/role-route.mjs";
+import { cappedFamilies, roleSpawnProfile } from "../server/spawn-route.mjs";
 
-const GO = "opencode-go";
+const GO = OPENCODE_GO_POOL;
 const FLASH = "opencode-go/deepseek-v4.1-flash";
-const tmp = join(homedir(), ".cache", "vs-test-tmp", "mod-go-pool");
-mkdirSync(tmp, { recursive: true });
-const capPath = join(tmp, "capped-providers.json");
+const capPath = join(tmpdir(), "go-capped-providers.json");
 const disk = { cappedProvidersPath: capPath, useDiskCaps: true };
 const exhausted = (id) => ({ id, status: "exhausted", usedPct: 100 });
+const otherPools = [...new Set([...Object.keys(DEFAULT_TIER_LADDER), ...HOSTED_POOLS.map(([pool]) => pool)])]
+  .filter(pool => pool !== GO);
+
+test("the promoted Go replacement owns the shared mid rung and reviews other families", () => {
+  const model = Object.values(RETIRED_MODEL_IDS).find(id => id.startsWith(OPENCODE_GO_PREFIX));
+  const row = modelRowOf(model);
+  assert.equal(row.pool, GO);
+  assert.equal(row.status, "active");
+  assert.equal(DEFAULT_TIER_LADDER[GO].mid.model, model);
+  assert.equal(DEFAULT_TIER_LADDER[GO].cheap.model, FLASH);
+  for (const role of ["implement", "pre-check", "review"]) {
+    const writerFamilies = role === "review" ? [modelRowOf(FLASH).family] : [];
+    assert.ok(ROLE_PROVIDER_CHAINS[role].includes(GO), role);
+    // Pre-check defaults to cheap. Exercise its mid fit through the supported tier option.
+    const tier = role === "pre-check" ? "mid" : undefined;
+    const { profile, route, reviewWaits } = roleSpawnProfile(role, { stakes: "normal", tier, caps: otherPools, writerFamilies });
+    assert.equal(reviewWaits, undefined, role);
+    assert.deepEqual([route.provider, route.tier, profile.model], [GO, "mid", model], role);
+  }
+  assert.ok(REVIEW_CHAIN.includes(GO));
+  assert.ok(!reviewRuleFor(row.family).order.includes(GO));
+  const sameFamily = roleSpawnProfile("review", {
+    writerFamilies: [model], caps: otherPools,
+  });
+  assert.notEqual(sameFamily.route?.provider, GO);
+  assert.ok(sameFamily.reviewWaits);
+});
+
+test("the three pin-only promotions never enter automatic ladders or Review", () => {
+  const pins = modelRows().filter(row => row.pool === GO && row.source.includes("pin-only stopgap"));
+  assert.equal(pins.length, 3);
+  const automaticModels = [...Object.values(DEFAULT_STAKES_LADDER), ...Object.values(DEFAULT_TIER_LADDER)]
+    .flatMap(pool => Object.values(pool).map(rung => rung.model));
+  for (const row of pins) {
+    assert.equal(row.status, "active", row.id);
+    assert.deepEqual(row.bestRoles, [], row.id);
+    assert.match(row.source, /GO_BAKEOFF_1213/);
+    assert.ok(!automaticModels.includes(row.id), row.id);
+    for (const role of Object.keys(ROLE_TABLE)) {
+      assert.ok(TIERS.every(tier => !automaticRung(GO, tier, role, row.id)), `${row.id}/${role}`);
+    }
+    assert.ok(!reviewRuleFor([]).reviewers.includes(row.family), row.id);
+    const review = roleSpawnProfile("review", { stakes: "normal", caps: otherPools, writerFamilies: [row.id] });
+    assert.equal(review.reviewWaits, undefined, row.id);
+    assert.equal(review.profile?.model, DEFAULT_TIER_LADDER[GO].mid.model, row.id);
+    const pinned = roleSpawnProfile("implement", { override: { provider: row.provider, model: row.id } });
+    assert.equal(pinned.profile?.model, row.id);
+  }
+});
+
+test("automatic Tier A and coordinator routes exclude Go even when competing pools are disabled", () => {
+  const disabled = new Set(otherPools);
+  for (const role of Object.keys(ROLE_TABLE)) {
+    const stakesList = role === "lead" || role === "brainstorm"
+      ? ["normal", "mechanical", "tierA-security", "tierA-invariant"]
+      : ["tierA-security", "tierA-invariant"];
+    for (const stakes of stakesList) {
+      for (const limits of [{}, { disabled }, { caps: otherPools }]) {
+        const hit = resolveRoute({ role, stakes, ...limits });
+        assert.ok(!hit.walk.includes(GO), `${role}/${stakes}`);
+        assert.notEqual(hit.provider, GO, `${role}/${stakes}`);
+        assert.ok(!hit.model?.startsWith(OPENCODE_GO_PREFIX), `${role}/${stakes}`);
+      }
+    }
+  }
+});
 
 test("spawnFamily / poolOfRun / capFamilyOf of an opencode-go id = opencode-go; direct ids stay opencode", () => {
   for (const m of [FLASH, "opencode-go/claude-opus-5-5", "opencode-go/gpt-5.5", "opencode-go/qwen3-coder"]) {

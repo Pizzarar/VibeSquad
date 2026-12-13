@@ -15,7 +15,7 @@ import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
 import { LLAMA_MID_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
-import { clearCustomProviders } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, clearCustomProviders } from "../server/provider-registry.mjs";
 import { disabledFamilies, isProviderDisabled, resetDisabledCache } from "../server/provider-failover.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
 import { reviewFamilyOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
@@ -176,7 +176,7 @@ const CAP_SETS = [
   { name: "gemini capped", caps: ["antigravity-cli"] },
   { name: "deepseek capped", caps: ["opencode"] },
   { name: "gemini+deepseek capped", caps: ["antigravity-cli", "opencode"] },
-  { name: "gemini+codex capped", caps: ["antigravity-cli", "codex"] },
+  { name: "gemini+codex+go capped", caps: ["antigravity-cli", "codex", OPENCODE_GO_POOL] },
 ];
 
 test("B7 Review routing: every writer family gets a non-Claude reviewer from another family, or a reasoned wait", proofEnv((e) => {
@@ -206,28 +206,28 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
       assert.ok(r?.profile, `${cell}: neither a reviewer nor a wait (dead end)`);
       const rev = r.profile;
       const revFamily = assertNonClaude(rev, cell);
-      assert.equal(set.caps.includes(rev.provider), false, `${cell}: reviewer ${rev.provider} is capped`);
+      assert.equal(set.caps.includes(r.route.provider), false, `${cell}: reviewer pool ${r.route.provider} is capped`);
       assert.notEqual(revFamily, family, `${cell}: reviewer family must differ from the writer`);
-      matrix.push(`${cell} -> ${rev.provider}/${revFamily}`);
+      matrix.push(`${cell} -> ${r.route.provider}/${revFamily}`);
     }
   }
   // Each family that can be reviewed with at least one chain family up is reviewed (no wait) in the "none" column.
   for (const [family] of WRITERS) assert.ok(matrix.find((m) => m.startsWith(`${family} / none -> `) && !m.includes("WAIT")), `${family} / none reviews`);
   // With every active reviewer down even writers with a separate trial/off pool must wait.
   for (const [family] of WRITERS) {
-    const cell = matrix.find((m) => m.startsWith(`${family} / gemini+codex capped -> `));
+    const cell = matrix.find((m) => m.startsWith(`${family} / gemini+codex+go capped -> `));
     assert.match(cell, /WAIT\(/, cell);
   }
-  // Codex can review DeepSeek work when Gemini is capped. Codex writers must wait in that case.
+  // Codex can review DeepSeek work when Gemini is capped. Codex work falls back to the Go review pool.
   assert.match(matrix.find((m) => m.startsWith("deepseek / gemini capped")), /-> codex\/codex/);
-  assert.match(matrix.find((m) => m.startsWith("codex / gemini capped")), /WAIT\(.*antigravity-cli/);
+  assert.ok(matrix.some((m) => m.startsWith(`codex / gemini capped -> ${OPENCODE_GO_POOL}/`)));
   // Echo work is never reviewed by the echo provider, and echo is no reviewer in any chain.
   assert.equal(matrix.some((m) => m.includes("-> echo-acp")), false);
   if (process.env.B7_PRINT) console.log(matrix.join("\n"));
 }));
 
 test("B7 Qwen/Llama review requires a pin when the active chain is down, including tierA", proofEnv((e) => {
-  const caps = ["antigravity-cli", "codex"];
+  const caps = ["antigravity-cli", "codex", OPENCODE_GO_POOL];
   for (const [family, , mid] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
     const lines = (models, records) => ({ [family]: { models, records, modelsKnown: true } });
     const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], caps, override: { provider: "opencode", model: mid }, ...opts });

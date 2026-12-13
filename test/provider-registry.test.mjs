@@ -10,7 +10,7 @@ import {
   capAliasRoute,
   providerModelRows,
 } from "../server/providers-catalog.mjs";
-import { modelRows, validateModelRegistry, providerOfAlias } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, modelRows, validateModelRegistry, providerOfAlias } from "../server/provider-registry.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { REVIEW_FAMILIES, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { capKin, normalizeProviderFamily, pickRoleProfile } from "../server/provider-failover.mjs";
@@ -131,7 +131,7 @@ test("a GPT-written branch has writer family codex (census 2b)", () => {
 test("registry tables feed the catalog, chains and cap kin unchanged", () => {
   assert.deepEqual(REVIEW_FAMILIES, Object.keys(MODEL_FAMILIES));
   assert.deepEqual(PROBE_COMMANDS, { claude: "claude", codex: "codex-acp", "antigravity-cli": "agy", opencode: "opencode" });
-  assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", "codex"]);
+  assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", "codex", OPENCODE_GO_POOL]);
   assert.deepEqual(capKin("opencode"), ["opencode", "deepseek"]);
   assert.deepEqual(capKin("deepseek"), ["deepseek", "opencode"]);
   assert.equal(capAliasRoute("deepseek/deepseek-v4-pro"), "opencode");
