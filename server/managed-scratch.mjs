@@ -796,6 +796,7 @@ export function sweepScratch({
         }
         r.path = real;
         Object.assign(r, sizeOf(real));
+        if (existsSync(join(real, SCRATCH_KEEP_MARKER))) return keep("pinned");
         if (liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       }
       // idea-2040 fix H4: the unit is live while a live agent's cwd is in its sanctuary worktree path, whatever branch
@@ -824,7 +825,6 @@ export function sweepScratch({
         remote.push({ ...rec });
         return;
       }
-      if (existsSync(join(real, SCRATCH_KEEP_MARKER))) return keep("pinned");
       const dirt = scratchDirt(real, { git });
       if (dirt.dirty) return keep(dirt.reason);
       if (!apply) {
