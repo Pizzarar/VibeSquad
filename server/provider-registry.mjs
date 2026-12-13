@@ -11,6 +11,7 @@
 // model-ids.mjs re-exports these under the names every caller already uses.
 /** Routing family id for Claude on agy. Never "claude" (direct) and never "antigravity-cli" (Gemini). */
 export const AGY_CLAUDE_FAMILY = "agy-claude";
+const AGY_SHARED_USAGE_KEY = "antigravity-cli/claude-gpt";
 /** Route pool for Qwen on opencode: its own ladder slots and cap key. */
 export const OPENCODE_QWEN_POOL = "opencode-qwen";
 /** Route pool for Llama on opencode. */
@@ -166,6 +167,9 @@ export const MODEL_FAMILIES = deepFreeze({
  * roleMode / roleModes: default and per-role runner modes (including unlisted ACP modes).
  * roleEffort / cheapEffort apply only to rungs without effort. turnCap limits concurrent turns
  * for this family; legacyTurnCap keeps old queue overrides readable.
+ * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
+ * credentialStore describes vendor credential paths and integration IDs independently of model routing.
+ * nativePermissionConfig opts into native permission modes and CLI effort validation.
  * Order = probe order in the catalog.
  */
 export const PROVIDERS = deepFreeze({
@@ -174,7 +178,12 @@ export const PROVIDERS = deepFreeze({
     roleMode: "auto",
     cli: "claude",
     adapter: "claude",
+    nativePermissionConfig: true,
     commandHook: "drain",
+    process: {
+      wrapped: /(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i,
+      requiredArgs: /--(?:input-format|output-format)\s+stream-json\b|--strict-mcp-config\b|\s-p(?:\s|$)/i,
+    },
     label: "Claude",
     family: "claude",
     routeNames: ["anthropic", "sonnet", "opus", "haiku"],
@@ -200,6 +209,9 @@ export const PROVIDERS = deepFreeze({
     legacyTurnCap: "other",
     cli: "codex-acp", // B5 7a: probe the ACP adapter we launch (Zed codex-acp bin), not the bare `codex` CLI
     adapter: "acp",
+    process: {
+      wrapped: /@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i,
+    },
     label: "Codex",
     family: "codex",
     routeNames: ["openai"],
@@ -227,6 +239,18 @@ export const PROVIDERS = deepFreeze({
     roleModes: { review: "default", "pre-check": "default" },
     cli: "agy",
     adapter: "acp",
+    process: {
+      aliases: ["antigravity-cli"],
+      requiredArgs: /\bacp\b/i,
+      wrapped: /(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i,
+    },
+    usageTable: {
+      default: true,
+      args: ["-p", "/usage"],
+      stateDirectory: [".gemini", "antigravity-cli"],
+      signInFiles: ["antigravity-oauth-token", "settings.json", "installation_id"],
+      pools: { "Gemini Models": "antigravity-cli", "Claude and GPT models": AGY_SHARED_USAGE_KEY },
+    },
     label: "Antigravity (Gemini)",
     family: "gemini",
     routeNames: ["agy", "antigravity", "gemini"],
@@ -264,6 +288,12 @@ export const PROVIDERS = deepFreeze({
     cheapEffort: "default",
     cli: "opencode",
     adapter: "acp",
+    process: { wrapped: /(?:^|[\s"'\\/])opencode(?:\.(?:m?js|cjs))?["']?\s+(?:acp|serve)\b/i },
+    credentialStore: {
+      directory: "opencode",
+      deepseekBalance: { integrationId: "deepseek", envVar: "DEEPSEEK_API_KEY", url: "https://api.deepseek.com/user/balance" },
+      goUsage: { integrationId: OPENCODE_GO_POOL, envVar: "OPENCODE_GO_API_KEY" },
+    },
     label: "OpenCode",
     family: "deepseek",
     // B6: opencode now serves three families; a model id of no known lineage still reads as DeepSeek, as before B6.
@@ -310,7 +340,7 @@ export const PROVIDERS = deepFreeze({
  * just before in a worker walk (and yields to when every family is capped), `keys` = cap/pool keys read as this pool.
  */
 export const ROUTE_POOLS = deepFreeze({
-  [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: ["antigravity-cli/claude-gpt"] },
+  [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: [AGY_SHARED_USAGE_KEY] },
   // B6: Qwen / Llama on the opencode runner. Separate cap keys, no automatic rungs. No role
   // chain walks them (no live spend until the plan's Open item is answered): a spawn reaches them only by a pin.
   // lineageStrict: a GPT / Claude / ... id named on the pool is not a Qwen / Llama run (familyOfProviderModel fails closed).

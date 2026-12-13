@@ -91,7 +91,7 @@ test('Runner persists claude limit events to limits.jsonl beside the agents dir,
 test('Runner writes no limits file when nothing reports a limit (and never polls agy by default)', () => {
   const home = tmp();
   const runner = new Runner({ dir: path.join(home, 'agents'), adapters: {} });
-  assert.equal(runner._pollAgy, null);
+  assert.equal(runner._usagePolls.size, 0);
   assert.equal(existsSync(path.join(home, 'limits.jsonl')), false);
 });
 

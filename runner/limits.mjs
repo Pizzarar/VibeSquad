@@ -11,12 +11,15 @@ import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
 import { redactSecrets } from './log.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
-import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS, modelRowByKey } from '../server/provider-registry.mjs';
+import { OPENCODE_GO_POOL, PROVIDERS } from '../server/provider-registry.mjs';
 
-const agyPool = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
-const agyCli = PROVIDERS[agyPool.runner].cli;
-const opencodeCli = PROVIDERS[ROUTE_POOLS[OPENCODE_GO_POOL].runner].cli;
-const deepseekProvider = modelRowByKey('DEEPSEEK_TOP_MODEL').family;
+export const usageTableProviders = Object.entries(PROVIDERS).filter(([, provider]) => provider.usageTable);
+const defaultUsageProvider = usageTableProviders.find(([, provider]) => provider.usageTable.default)?.[1];
+const { directory: credentialDirectory, deepseekBalance, goUsage } =
+  Object.values(PROVIDERS).find((provider) => provider.credentialStore?.deepseekBalance).credentialStore;
+
+// Balance records are keyed by the credential integration ID.
+const deepseekProvider = deepseekBalance.integrationId;
 
 // Claude's unifiedWindows keys -> our window ids. Add 'five_hour' here is already mapped, so a plan with a 5h window just works.
 const CLAUDE_WINDOWS = { five_hour: '5h', seven_day: 'weekly' };
@@ -51,13 +54,13 @@ export function parseClaudeRateLimit(m) {
 
 // `agy -p /usage` table. Remaining% -> usedPct. The Gemini pool is provider "antigravity-cli"; the Claude/GPT pool is a
 // separate quota on the Google plan (not the Anthropic account), recorded under its own provider id.
-const AGY_POOLS = { 'Gemini Models': agyPool.runner, 'Claude and GPT models': agyPool.keys[0] };
 const AGY_WINDOWS = { 'Five Hour Limit Remaining': '5h', 'Weekly Limit Remaining': 'weekly' };
-export function parseAgyUsage(text) {
+export function parseAgyUsage(text, usageProvider = defaultUsageProvider) {
+  const pools = usageProvider?.usageTable.pools ?? {};
   const out = [];
   for (const line of String(text ?? '').split(/\r?\n/)) {
     const [pool, label, pct, reset] = line.split('\t').map((s) => s.trim());
-    const provider = AGY_POOLS[pool];
+    const provider = Object.hasOwn(pools, pool) ? pools[pool] : null;
     const window = AGY_WINDOWS[label];
     const remaining = /^(\d+(?:\.\d+)?)%$/.exec(pct ?? '');
     if (!provider || !window || !remaining) continue;
@@ -109,12 +112,13 @@ export class LimitStore {
 
 // Runs `agy -p /usage` and resolves to stdout. Refuses to spawn the real agy under a test runner (no spawnImpl injected).
 // onChild gets the live child so the owner can kill it on shutdown; the timeout kills the whole tree (win32 leaks otherwise).
-export function runAgyUsage({ spawnImpl, timeoutMs = 30_000, onChild, env = process.env } = {}) {
+export function runAgyUsage({ usageProvider = defaultUsageProvider, spawnImpl, timeoutMs = 30_000, onChild, env = process.env } = {}) {
   return new Promise((resolve, reject) => {
     if (!spawnImpl && underTestRunner()) return reject(new Error('refusing to spawn the real agy under a test runner'));
+    const { cli, usageTable } = usageProvider;
     let child;
     try {
-      child = spawnNoShell(agyCli, ['-p', '/usage'], { env, ...(spawnImpl ? { resolved: { file: agyCli, args: [] } } : {}) }, spawnImpl);
+      child = spawnNoShell(cli, usageTable.args, { env, ...(spawnImpl ? { resolved: { file: cli, args: [] } } : {}) }, spawnImpl);
     } catch (e) { return reject(e); }
     onChild?.(child);
     let out = '';
@@ -132,8 +136,6 @@ export function runAgyUsage({ spawnImpl, timeoutMs = 30_000, onChild, env = proc
 // idea-701 spike: `agy -p /usage` under its own HOME/XDG dirs starts its own backend (own ports, own ~/.gemini/antigravity-cli state)
 // and leaves live agy sessions alone (verified: live agy pids, listening ports and state-file hashes unchanged), so it needs no
 // "no agy agent mid-turn" guard. Only the sign-in files are copied in (fresh each poll); the scratch home is removed afterwards.
-const AGY_STATE_REL = path.join('.gemini', agyPool.runner);
-const AGY_AUTH_FILES = ['antigravity-oauth-token', 'settings.json', 'installation_id'];
 // The token is copied byte-for-byte and discarded: safe while Google does not rotate refresh tokens (a rotation would stale the real file).
 //
 // idea-1217 / idea-1387 (Windows ACL): mode bits do nothing on win32; a new dir just inherits its parent's DACL. The default
@@ -199,23 +201,24 @@ export function winPrivateParent(tmpBase, { sid = winCurrentUserSid(), run = exe
   if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`${dir} is not a plain directory`);
   return dir;
 }
-export function makeAgyIsolatedHome({ realHome = os.homedir(), tmpBase = os.tmpdir(), platform = process.platform, privateParent = winPrivateParent } = {}) {
+export function makeAgyIsolatedHome({ usageProvider = defaultUsageProvider, realHome = os.homedir(), tmpBase = os.tmpdir(), platform = process.platform, privateParent = winPrivateParent } = {}) {
   if (isForbiddenRealUserHome(realHome)) return null; // a test must never copy the developer's real sign-in into /tmp
-  const src = path.join(realHome, AGY_STATE_REL);
-  if (!existsSync(path.join(src, AGY_AUTH_FILES[0]))) return null; // not signed in: nothing to poll
+  const { stateDirectory, signInFiles } = usageProvider.usageTable;
+  const src = path.join(realHome, ...stateDirectory);
+  if (!existsSync(path.join(src, signInFiles[0]))) return null; // not signed in: nothing to poll
   let root;
   try { root = mkdtempSync(path.join(platform === 'win32' ? privateParent(tmpBase) : tmpBase, 'vs-agy-usage-')); }
   catch { return null; } // win32: no verified owner-only parent, no scratch root
   const cleanup = () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } };
   const home = path.join(root, 'home');
-  const dst = path.join(home, AGY_STATE_REL);
+  const dst = path.join(home, ...stateDirectory);
   try {
     if (readdirSync(root).length) throw new Error('scratch root is not empty');
     mkdirSync(home, { mode: 0o700 }); // not recursive: an entry planted under this name fails the call
     mkdirSync(dst, { recursive: true, mode: 0o700 });
-    for (const f of AGY_AUTH_FILES) {
+    for (const f of signInFiles) {
       try { copyFileSync(path.join(src, f), path.join(dst, f)); chmodSync(path.join(dst, f), 0o600); }
-      catch (e) { if (f === AGY_AUTH_FILES[0]) throw e; /* settings/installation_id are optional */ }
+      catch (e) { if (f === signInFiles[0]) throw e; /* settings/installation_id are optional */ }
     }
   } catch { cleanup(); return null; } // no half-built scratch home (and no token copy) is left behind
   return {
@@ -226,11 +229,11 @@ export function makeAgyIsolatedHome({ realHome = os.homedir(), tmpBase = os.tmpd
 }
 
 // runAgyUsage in an isolated home. Under a test runner without spawnImpl it refuses BEFORE touching the real home.
-export async function runAgyUsageIsolated({ spawnImpl, makeHome = makeAgyIsolatedHome, ...opts } = {}) {
+export async function runAgyUsageIsolated({ usageProvider = defaultUsageProvider, spawnImpl, makeHome = makeAgyIsolatedHome, ...opts } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error('refusing to spawn the real agy under a test runner');
-  const iso = makeHome();
+  const iso = makeHome({ usageProvider });
   if (!iso) throw new Error('agy not signed in: no antigravity-oauth-token to poll with');
-  try { return await runAgyUsage({ ...opts, spawnImpl, env: iso.env }); } finally { iso.cleanup(); }
+  try { return await runAgyUsage({ ...opts, usageProvider, spawnImpl, env: iso.env }); } finally { iso.cleanup(); }
 }
 
 // R10 fu4 (adaptive agy poll): a 30 min gap let the Claude/GPT 5h row go 73% -> 100% (burn ~1 pt/min) before the 85%
@@ -276,7 +279,7 @@ export function agyNextPollMs(rows, prev, { at, slowMs = AGY_POLL_SLOW_MS, fastM
 
 // Polls at most once per floor (minIntervalMs, or fastIntervalMs while a pool is hot: agyNextPollMs), one in flight
 // (concurrent calls return []). poll.shutdown() kills an in-flight agy.
-export function createAgyUsagePoller({ store, run = runAgyUsageIsolated, minIntervalMs = AGY_POLL_SLOW_MS, fastIntervalMs = AGY_POLL_FAST_MS, fastAtPct = AGY_POLL_FAST_AT_PCT, projectPct = AGY_POLL_PROJECT_PCT, now = Date.now, canRun = () => true } = {}) {
+export function createAgyUsagePoller({ store, usageProvider = defaultUsageProvider, run = runAgyUsageIsolated, minIntervalMs = AGY_POLL_SLOW_MS, fastIntervalMs = AGY_POLL_FAST_MS, fastAtPct = AGY_POLL_FAST_AT_PCT, projectPct = AGY_POLL_PROJECT_PCT, now = Date.now, canRun = () => true } = {}) {
   let busy = false;
   let lastAt = 0;
   let floorMs = minIntervalMs;
@@ -291,9 +294,9 @@ export function createAgyUsagePoller({ store, run = runAgyUsageIsolated, minInte
     busy = true;
     lastAt = now();
     try {
-      const text = await run({ onChild: (c) => { current = c; } });
+      const text = await run({ usageProvider, onChild: (c) => { current = c; } });
       if (stopped) return [];
-      const rows = parseAgyUsage(text);
+      const rows = parseAgyUsage(text, usageProvider);
       const at = now();
       // Empty/unparseable output keeps the current floor (like a rejected run): no reading is not a cool reading.
       if (rows.length) floorMs = agyNextPollMs(rows, readings, { at, slowMs: minIntervalMs, fastMs: fastIntervalMs, fastAtPct, projectPct });
@@ -310,7 +313,7 @@ export function createAgyUsagePoller({ store, run = runAgyUsageIsolated, minInte
 // Polls prepaid balance APIs (starting with DeepSeek) at most once per 30 min and persists latest readings to
 // <runner home>/credits.json. Keys are read from existing provider config/env only (never stored or logged).
 
-export const DEEPSEEK_BALANCE_URL = 'https://api.deepseek.com/user/balance';
+export const DEEPSEEK_BALANCE_URL = deepseekBalance.url;
 export const CREDIT_POLL_INTERVAL_MS = 30 * 60_000;
 const CREDIT_FETCH_TIMEOUT_MS = 15_000;
 
@@ -369,12 +372,12 @@ function extractKeyFromJsonValue(raw) {
  * Under a test runner, never reads the developer's real home (isForbiddenRealUserHome).
  */
 export function findDeepSeekApiKey(opts = {}) {
-  return findOpencodeCredential(deepseekProvider, { envVar: 'DEEPSEEK_API_KEY', ...opts });
+  return findOpencodeCredential(deepseekProvider, { envVar: deepseekBalance.envVar, ...opts });
 }
 
 /** usa-93: the stored OpenCode Go auth (`opencode auth` integration `opencode-go`), same lookup order as findDeepSeekApiKey. */
 export function findOpencodeGoAuth(opts = {}) {
-  return findOpencodeCredential(OPENCODE_GO_POOL, { envVar: 'OPENCODE_GO_API_KEY', ...opts });
+  return findOpencodeCredential(goUsage.integrationId, { envVar: goUsage.envVar, ...opts });
 }
 
 /** A key opencode already stores for `integration` (env var first, then opencode.db, then legacy auth.json / opencode.json). */
@@ -386,9 +389,9 @@ export async function findOpencodeCredential(integration, { envVar, env = proces
   if (!realHome || isForbiddenRealUserHome(realHome)) return null;
 
   const dataRoots = [
-    env?.XDG_DATA_HOME ? path.join(env.XDG_DATA_HOME, opencodeCli) : null,
-    path.join(realHome, '.local', 'share', opencodeCli),
-    env?.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, opencodeCli) : null,
+    env?.XDG_DATA_HOME ? path.join(env.XDG_DATA_HOME, credentialDirectory) : null,
+    path.join(realHome, '.local', 'share', credentialDirectory),
+    env?.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, credentialDirectory) : null,
   ].filter(Boolean);
 
   for (const root of [...new Set(dataRoots)]) {
@@ -414,8 +417,8 @@ export async function findOpencodeCredential(integration, { envVar, env = proces
 
   const configRoots = [
     ...dataRoots,
-    env?.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, opencodeCli) : null,
-    path.join(realHome, '.config', opencodeCli),
+    env?.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, credentialDirectory) : null,
+    path.join(realHome, '.config', credentialDirectory),
   ].filter(Boolean);
 
   for (const root of [...new Set(configRoots)]) {

@@ -1,3 +1,4 @@
+import { clearCustomProviders, registerCustomProvider } from '../server/provider-registry.mjs';
 // idea-909 (O3 follow-up, idea-896): runner GET /health live breakdown by provider × state,
 // per-agent rows with process count, and read-only orphan provider process reporting.
 import './helpers/clean-env.mjs';
@@ -114,6 +115,16 @@ test('matchProviderProcess: matches supported provider launchers and ignores unr
   assert.equal(matchProviderProcess({ name: 'npx', cmd: 'npx -y @agentclientprotocol/codex-acp' }), 'codex');
   assert.equal(matchProviderProcess({ name: 'bash', cmd: 'bash -c "rg opencode runner/"' }), null);
   assert.equal(matchProviderProcess({ name: 'node', cmd: 'node test/runner-health-live.test.mjs' }), null);
+});
+
+test('matchProviderProcess recognizes a unique custom executable from its launch configuration', (t) => {
+  t.after(clearCustomProviders);
+  registerCustomProvider({ id: 'orbital-test', command: '/usr/local/bin/orbital-cli' });
+  const process = { name: 'orbital-cli', cmd: '/usr/local/bin/orbital-cli acp' };
+  assert.equal(matchProviderProcess(process), 'orbital-test');
+  assert.equal(matchProviderProcess({ ...process, cmd: '/usr/bin/orbital-cli acp' }), null);
+  registerCustomProvider({ id: 'orbital-secondary', command: '/usr/local/bin/orbital-cli' });
+  assert.equal(matchProviderProcess(process), null);
 });
 
 test('buildHealthLiveDiag: degrades cleanly when process snapshot is unavailable (procs=null)', () => {

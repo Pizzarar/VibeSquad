@@ -2,8 +2,8 @@
 // Pure breakdown from runner.live + held state (idea-631 _bgHeldNow / heldSince / heldWork) + an on-demand cached process
 // snapshot (no polling loop, never kills anything).
 import { snapshotProcesses, shellCmdTail } from './background.mjs';
-import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS } from '../server/provider-registry.mjs';
-import { CODEX_ACP_PACKAGE, PROVIDER_ALIASES } from './adapters/acp.mjs';
+import { customProviders, PROVIDERS } from '../server/provider-registry.mjs';
+import { PROVIDER_ALIASES } from './adapters/acp.mjs';
 
 export const HEALTH_SNAPSHOT_TTL_MS = 15_000;
 export const HEALTH_SNAPSHOT_FAIL_TTL_MS = 5_000;
@@ -13,11 +13,7 @@ export const ORPHAN_CMD_MAX = 160;
 
 const BUSY_STATUSES = new Set(['running', 'starting', 'initializing', 'working']);
 const JS_RUNTIMES = new Set(['node', 'bun', 'deno', 'npx']);
-const agyProvider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner;
-const opencodeProvider = ROUTE_POOLS[OPENCODE_GO_POOL].runner;
-const claudeProvider = ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct;
-const codexCli = CODEX_ACP_PACKAGE.split('/').at(-1);
-const codexProvider = Object.keys(PROVIDERS).find((id) => PROVIDERS[id].cli === codexCli);
+const providerProcesses = Object.entries(PROVIDERS);
 const LINK_SLACK_MS = 50;
 const MAX_DEPTH = 64;
 
@@ -80,26 +76,25 @@ export function matchProviderProcess(proc) {
   if (!proc || typeof proc !== 'object') return null;
   const img = imageOf(proc.name);
   const cmd = String(proc.cmd ?? '');
-  const exe = imageOf(firstToken(cmd));
+  const executable = firstToken(cmd);
+  const exe = imageOf(executable);
 
-  const hasImage = (...names) => names.includes(img) || names.includes(exe);
-  const isClaudeBatch = /--(?:input-format|output-format)\s+stream-json\b/i.test(cmd) ||
-    /--strict-mcp-config\b/i.test(cmd) || /\s-p(?:\s|$)/.test(cmd);
-
-  if (hasImage(PROVIDERS[opencodeProvider].cli)) return opencodeProvider;
-  if (JS_RUNTIMES.has(img) || JS_RUNTIMES.has(exe)) {
-    if (/(?:^|[\s"'\\/])opencode(?:\.(?:m?js|cjs))?["']?\s+(?:acp|serve)\b/i.test(cmd)) return opencodeProvider;
-    if (/(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i.test(cmd) &&
-        isClaudeBatch) {
-      return claudeProvider;
-    }
-    if (/(?:^|[\s"'\\/])(?:agy|antigravity-cli)(?:\.(?:m?js|cjs))?["']?\s+acp\b/i.test(cmd)) return agyProvider;
-    if (/@(?:zed-industries|agentclientprotocol)[\\/]codex-acp\b|(?:^|[\s"'\\/])codex-acp(?:\.(?:m?js|cjs))?["']?(?:\s|$)/i.test(cmd)) return codexProvider ?? null;
+  const runtime = JS_RUNTIMES.has(img) || JS_RUNTIMES.has(exe);
+  for (const [id, { cli, process }] of providerProcesses) {
+    if (process?.requiredArgs && !process.requiredArgs.test(cmd)) continue;
+    const images = [cli, ...(process?.aliases ?? [])];
+    if (images.includes(img) || images.includes(exe)) return id;
+    if (runtime && process?.wrapped?.test(cmd)) return id;
   }
 
-  if (hasImage(PROVIDERS[claudeProvider].cli)) return isClaudeBatch ? claudeProvider : null;
-  if (hasImage(PROVIDERS[agyProvider].cli, agyProvider)) return /\bacp\b/i.test(cmd) ? agyProvider : null;
-  if (hasImage(codexCli)) return codexProvider ?? null;
+  // Custom commands have no wrapper signatures. Attribute only a unique, direct executable.
+  if (runtime || !exe || (img && img !== exe)) return null;
+  if (providerProcesses.some(([, { cli, process }]) => cli === exe || process?.aliases?.includes(exe))) return null;
+  const direct = [...customProviders().values()].filter(({ launch }) => {
+    if (!launch || imageOf(launch.command) !== exe) return false;
+    return !/[\\/]/.test(launch.command) || launch.command === executable;
+  });
+  if (direct.length === 1) return direct[0].id;
 
   return null;
 }
