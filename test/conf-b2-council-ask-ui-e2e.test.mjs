@@ -164,7 +164,28 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       assert.equal(await send.isEnabled(), true);
       // Over the cap: a huge message (the list's one live entry is padded through the question-independent packet by editing a tick's text is not possible,
       // so drive the cap through the meter's own packet: inject an oversized owner message into the thread and reopen).
-      if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}.png`) });
+      // Layout: header / scrolling body / footer never overlap or clip; the meter text can be scrolled fully into view above the footer.
+      await modal.locator('[data-testid="council-meter-text"]').scrollIntoViewIfNeeded();
+      const lay = await page.evaluate(() => {
+        const r = (s) => document.querySelector(s).getBoundingClientRect();
+        const m = document.querySelector('[data-testid="council-ask-modal"]');
+        const meter = document.querySelector('[data-testid="council-meter"]');
+        const mt = r('[data-testid="council-meter-text"]'), body = r(".council-body"), foot = r(".council-foot"), head = r(".council-head"), mb = r('[data-testid="council-ask-modal"]');
+        return { headBottom: head.bottom, bodyTop: body.top, bodyBottom: body.bottom, footTop: foot.top, footBottom: foot.bottom, modalTop: mb.top, modalBottom: mb.bottom, mtTop: mt.top, mtBottom: mt.bottom,
+          meterShrunk: meter.getBoundingClientRect().height + 0.5 < meter.scrollHeight, meterOverflow: meter.scrollHeight > meter.clientHeight + 1, vh: innerHeight, modalClip: m.scrollHeight > m.clientHeight + 1 };
+      });
+      assert.ok(lay.headBottom <= lay.bodyTop + 0.5, `header overlaps body ${JSON.stringify(lay)}`);
+      assert.ok(lay.bodyBottom <= lay.footTop + 0.5, `body overlaps footer ${JSON.stringify(lay)}`);
+      assert.ok(lay.mtTop >= lay.bodyTop - 0.5 && lay.mtBottom <= lay.bodyBottom + 0.5, `meter text clipped by body ${JSON.stringify(lay)}`);
+      assert.ok(lay.mtBottom <= lay.footTop + 0.5, `meter text under footer ${JSON.stringify(lay)}`);
+      assert.ok(lay.modalTop >= -0.5 && lay.modalBottom <= lay.vh + 0.5 && lay.footBottom <= lay.modalBottom + 0.5, `modal exceeds viewport ${JSON.stringify(lay)}`);
+      assert.equal(lay.meterShrunk || lay.meterOverflow, false, "meter not squashed");
+      assert.equal(lay.modalClip, false, "modal itself does not clip its children");
+      if (SHOTS) {
+        await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}-scrolled.png`) }); // body scrolled to the meter
+        await page.evaluate(() => { document.querySelector(".council-body").scrollTop = 0; });
+        await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}.png`) }); // body at the top (the rest scrolls)
+      }
       // Escape closes.
       await page.keyboard.press("Escape");
       await modal.waitFor({ state: "detached" });
@@ -223,14 +244,17 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       assert.equal(await card.count(), 1);
       await card.scrollIntoViewIfNeeded();
       assert.equal((await card.locator('[data-testid="tl-guest-label"]').innerText()).trim(), "Claude Sonnet 5.5 · guest");
-      // Face: a distinct tinted guest variant (no guest-claude art registered yet), not RiffBot's own bust.
+      // Face: the guest-claude bust (registered art), not RiffBot's own bust.
       const face = card.locator('[data-testid="tl-guest-face"]');
       assert.equal(await face.count(), 1);
+      await page.waitForFunction(() => document.querySelector('[data-testid="tl-guest-face"]')?.getAttribute("data-bust") === "guest-claude", null, { timeout: 10000 }); // registry fetch is async
       const img = face.locator("img");
       const src = await img.getAttribute("src");
       assert.ok(!/riffbot/.test(src), `guest face must not be RiffBot's bust (${src})`);
-      assert.match(src, /\/ui\/busts\/(buddy|guest-[a-z]+)(-light)?\.png/);
-      if ((await face.getAttribute("data-tinted")) === "true") assert.match(await img.evaluate((e) => e.style.filter), /hue-rotate\(\d+deg\)/);
+      // Real art is registered (busts.json guest-claude): no CSS-tint fallback.
+      assert.equal(src.split("?")[0], theme === "light" ? "/ui/busts/guest-claude-light.png" : "/ui/busts/guest-claude.png", `guest face uses real guest-claude art (${src})`);
+      assert.notEqual(await face.getAttribute("data-tinted"), "true", "no tint when real art exists");
+      assert.equal(await img.evaluate((e) => e.style.filter || ""), "", "no hue-rotate filter on real art");
       assert.ok((await img.evaluate((e) => e.naturalWidth)) > 0, "face image loads");
       // Visually distinct from RiffBot's bubble.
       const deco = await card.evaluate((e) => { const cs = getComputedStyle(e); return { style: cs.borderTopStyle, width: parseFloat(cs.borderTopWidth) }; });

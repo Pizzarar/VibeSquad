@@ -2,6 +2,7 @@
 // thread messages that go in the packet, watches the char/token meter, and sends. The server (council-ask.mjs) is the authority
 // on who may run; this modal only mirrors its limits so a refusal is explained before the wait.
 import { useEffect, useMemo, useRef, useState } from "react";
+import "./CouncilAsk.css";
 import {
   COUNCIL_ASK_EVENT, buildPacket, fetchCouncilSeats, lastOwnerMessage, packetMeter, postCouncilAsk, sendBlocker,
   type ContextMsg, type CouncilSeatsReply,

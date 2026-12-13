@@ -3,6 +3,7 @@
 // looks-done, decision, riff, ...), link, file chip, citation or image can ever become a live control. Fenced blocks are shown
 // as plain code, everything else as text with **bold** and `code` only.
 import { Fragment, useEffect, useState, type ReactNode } from "react";
+import "./CouncilAsk.css";
 import type { CouncilAsk } from "./councilAsk";
 import { guestBust, loadBustRegistry } from "./boringBusts";
 import { useTheme } from "./useBotFace";
