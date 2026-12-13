@@ -588,7 +588,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
-  if (path === "/__vibesquad/council/seats" || path === "/__vibesquad/council/asks") return true; // Conference B1: owner-only seat list + ask history
+  if (String(path).startsWith("/__vibesquad/council/")) return true; // Conference B1: owner-only seat list + ask history (every council read route)
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
   if (String(path).startsWith("/__vibesquad/remote-gui/")) return true; // idea-1395 B4: approval state is POST-only, never an open GET
   if (isTerminalsPath(path)) return true; // live shells and script logs
