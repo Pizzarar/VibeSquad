@@ -1582,3 +1582,63 @@ test("rn-3a89ae2c810d M1: a record covering every line still self-reviews, unles
   assert.equal(judge([["opus"], ["sonnet"]], "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
   assert.deepEqual([judge([["opus"], ["sonnet"]], "claude-haiku-5-5", "normal").mode], ["cross"]);
 });
+
+// ---- r2 rn-919b2d98d937 H2 (U4 fail closed): the live hook used to drop unknown writer labels before the gate saw them
+// (probe: resolved "mistral" [] false antigravity-cli). An invalid explicit token now refuses the spawn before the role route,
+// the legacy old-name path and the final invariant; legacy spellings keep routing.
+const UNKNOWN_WRITER = (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer family unknown/.test(e.message);
+
+test(
+  "r2 H2 hook: a mistral, mixed known+unknown or empty writer label refuses Review (role, legacy name, pinned, stamp, env twin)",
+  withEnv(async () => {
+    const h = harness();
+    try {
+      const cases = [
+        ["mistral", { labels: LABELS("Review", { writer: "mistral" }) }],
+        ["claude+mistral", { labels: LABELS("Review", { writer: "claude+mistral" }) }],
+        ["empty writer", { labels: LABELS("Review", { writer: "" }) }],
+        ["whitespace writerFamily", { labels: LABELS("Review", { writerFamily: "  " }) }],
+        ["pinned gemini, empty writer", { labels: LABELS("Review", { "writer-family": "", [ROUTE_OVERRIDE_LABEL]: "provider=antigravity-cli" }) }],
+        ["legacy old name", { labels: LABELS("Review - Gemini", { writer: "mistral" }) }],
+        ["legacy old name, mixed", { labels: LABELS("Review - Sonnet", { writer: "gemini+mistral" }) }],
+        ["stamp", { labels: LABELS("Review", { [WRITER_FAMILY_LABEL]: "mistral" }) }],
+        ["env twin", { labels: LABELS("Review"), env: { [WRITER_FAMILY_ENV]: "claude+mistral" } }],
+        ["env twin empty", { labels: LABELS("Review"), env: { [WRITER_FAMILY_ENV]: "" } }],
+      ];
+      for (const [why, extra] of cases) {
+        await assert.rejects(() => h.spawn({ provider: "antigravity-cli", model: "gemini-4-neon" }, extra), UNKNOWN_WRITER, why);
+      }
+      // The refusal names the unknown token ("?" for an empty one) and keeps the known writer.
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: "claude+mistral" }) }), (e) => /writer family unknown \(mistral\)/.test(e.message));
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: "" }) }), (e) => /writer family unknown \(\?\)/.test(e.message));
+      // Legacy stored writer spellings still parse and route (never the writer's family).
+      for (const [legacy, fam] of [["claude-cross", "claude"], ["opencode", "deepseek"], ["agy-claude", "claude"], ["fable", "claude"]]) {
+        const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: legacy }) });
+        assert.notEqual(reviewFamilyOf(out.config.provider, out.config.model), fam, legacy);
+      }
+      // No writer label at all: today's chain, no refusal.
+      const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") });
+      assert.ok(out.config.provider);
+      // A non-Review spawn ignores writer labels.
+      await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Implement", { writer: "mistral" }) });
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "r2 H2 spawn_worker: an invalid explicit writer token stays in the stamp (never dropped before the hook)",
+  withEnv(async ({ vsHome }) => {
+    for (const [labels, stamp] of [
+      [{ [WRITER_FAMILY_LABEL]: "mistral" }, "mistral"],
+      [{ writer: "claude+mistral" }, "claude+mistral"],
+      [{ writer: "" }, "?"],
+    ]) {
+      const { ctx, creates } = swCtx({ vsHome });
+      await callTool(ctx, "spawn_worker", { title: "Rev", profile: "Review", prompt: "review", cwd: CWD, labels });
+      assert.equal(creates[0].labels[WRITER_FAMILY_LABEL], stamp, JSON.stringify(labels));
+      assert.equal(creates[0].env[WRITER_FAMILY_ENV], stamp, JSON.stringify(labels));
+    }
+  }),
+);
