@@ -16,6 +16,12 @@ let pw, exe, server, baseUrl, browser, unavailable;
 const LOOP = Math.max(1, Number(process.env.U2_LOOP) || 3);
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 
+let launched, tearingDown = false;
+// Bounded steps (I2b2 r2): every browser-test has a per-test timeout; context/page creation and close are step-bounded, defaults capped.
+const T = { timeout: 120_000 };
+const newCtx = async (opts) => { const c = await withStepTimeout("browser.newContext", () => browser.newContext(opts), 15_000); c.setDefaultTimeout(30_000); c.setDefaultNavigationTimeout(30_000); return c; };
+const newPg = (c) => withStepTimeout("context.newPage", () => c.newPage(), 15_000);
+const closeCtx = (c) => withStepTimeout("context.close", () => c.close(), 5_000).catch(() => {});
 before(async () => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
@@ -33,13 +39,13 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
-  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
-  let abandoned = false;
-  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
-  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
+  // Whenever the launch settles (even after its step timed out or after() ran) the browser is recorded and, once teardown began, force-closed.
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
 });
 after(async () => {
-  await closeBrowser(browser);
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
 });
 
@@ -55,11 +61,11 @@ const HISTORY_WRAP = `(() => {
 const withStorybook = (context) => context.route("**/api/storybook/**", (r) => (r.request().method() === "HEAD" ? r.fulfill({ status: 200, body: "" }) : r.fulfill({ status: 404, body: "nf" })));
 
 async function open(q = "team=vibesquad", { storybook = false } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+  const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   if (storybook) await withStorybook(context);
   await context.addInitScript(HISTORY_WRAP);
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   await page.goto(`${baseUrl}/?demo=${q ? `&${q}` : ""}`, { waitUntil: "domcontentloaded" });
@@ -109,7 +115,7 @@ async function buildTrail(page) {
 // idea-983: Back ×2 / Forward ×2 with no gap (Playwright goBack()/goForward() twice: each waits for its own commit, neither for a React
 // render). The screen must land on the 2nd target, and no write during the pops may name another screen: a transient pre-landing write
 // into the popped entry is what a second press, landing between it and its heal, turned into a permanently overwritten entry.
-test(`U2 e2e (idea-983): goBack() ×2 / goForward() ×2 with no gap land on the 2nd target and never write another screen into an entry (×${LOOP})`, async (t) => {
+test(`U2 e2e (idea-983): goBack() ×2 / goForward() ×2 with no gap land on the 2nd target and never write another screen into an entry (×${LOOP})`, T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   let pass = 0;
   const fails = [];
@@ -136,7 +142,7 @@ test(`U2 e2e (idea-983): goBack() ×2 / goForward() ×2 with no gap land on the 
     } catch (e) {
       fails.push(String(e.message).split("\n")[0]);
     } finally {
-      await context.close();
+      await closeCtx(context);
     }
   }
   t.diagnostic(`idea-983 goBack()/goForward() ×2 race: ${pass}/${LOOP} passed`);
@@ -147,7 +153,7 @@ test(`U2 e2e (idea-983): goBack() ×2 / goForward() ×2 with no gap land on the 
 // and every press after it is live. Two kinds, planted like R28's sbkbd step 18: an entry openStorybook pushed ({sb} state) and one a cold
 // link left (null state). Either way Esc goes Back, as right after opening (stripping in place left two identical entries: a dead Back).
 for (const kind of ["pushed", "cold"]) {
-  test(`U2 e2e (idea-971): Back into a stale ?sb= entry (${kind}) reopens Storybook; URL = screen; Esc and Back stay live`, async (t) => {
+  test(`U2 e2e (idea-971): Back into a stale ?sb= entry (${kind}) reopens Storybook; URL = screen; Esc and Back stay live`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page, errs } = await open("team=vibesquad", { storybook: true });
     await needsRow(page, "Audit - token scout"); await page.waitForTimeout(800);
@@ -185,14 +191,14 @@ for (const kind of ["pushed", "cold"]) {
     const after = await snap(page);
     assert.notDeepEqual({ url: after.url, screen: after.screen }, { url: esc.url, screen: esc.screen }, `Back after Esc is live :: ${after.h.join(" | ")}`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   });
 }
 
 // UX R33 m2 + r2 m3: a pasted / bookmarked URL that the app canonicalizes on first load is rewritten with replaceState (history.length
 // stays 2: about:blank + the load), so there is no stale raw entry behind it and the first Back leaves the app. And m3: Back into a
 // ?team=<gone> entry with a slot/tab never applies them to the fallback project, and heals the URL to the screen.
-test("U2 e2e (R33 m2): a non-canonical or invalid URL is canonicalized on first load with replaceState, never a push", async (t) => {
+test("U2 e2e (R33 m2): a non-canonical or invalid URL is canonicalized on first load with replaceState, never a push", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const cases = [
     ["team=vibesquad&tab=bogus", "?demo=&team=vibesquad", "overview:overview"],
@@ -220,11 +226,11 @@ test("U2 e2e (R33 m2): a non-canonical or invalid URL is canonicalized on first 
     assert.deepEqual({ url: back.url, screen: back.screen }, { url: s.url, screen: s.screen }, `${q}: Back = the canonical load entry :: ${back.h.join(" | ")}`);
     assert.deepEqual(writes(back), [], `${q}: Back writes nothing :: ${back.h.join(" | ")}`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
-test("U2 e2e (R33 r2 m3): Back into a ?team=<gone> entry never applies its slot/tab to the fallback project; the URL heals to the screen", async (t) => {
+test("U2 e2e (R33 r2 m3): Back into a ?team=<gone> entry never applies its slot/tab to the fallback project; the URL heals to the screen", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const q of ["team=gone&slot=overlord", "team=gone&tab=inbox"]) {
     const { context, page, errs } = await open();
@@ -244,7 +250,7 @@ test("U2 e2e (R33 r2 m3): Back into a ?team=<gone> entry never applies its slot/
     const f = await snap(page);
     assert.deepEqual({ url: f.url, screen: f.screen }, { url: top.url, screen: "overview:inbox" }, `${q}: Forward intact`);
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
 
@@ -252,7 +258,7 @@ test("U2 e2e (R33 r2 m3): Back into a ?team=<gone> entry never applies its slot/
 // URL sync stuck. After each kind of pop the next click pushes exactly ONE entry naming the clicked screen, and Back returns to the popped
 // entry. Kinds: (a) a pop BoringApp routes nowhere (?demo= alone: boringLandingFromUrl null, the screen does not change), (b) a pop into a
 // ?sb= entry (BoringApp unmounted under Storybook: gate off) and back out (BoringApp remounts mid-pop), (c) Back ×2 then an immediate click.
-test("U2 e2e (landedGen safety): after a no-route pop, a Storybook pop (BoringApp unmounted / remounted) or Back ×2, the next click pushes once", async (t) => {
+test("U2 e2e (landedGen safety): after a no-route pop, a Storybook pop (BoringApp unmounted / remounted) or Back ×2, the next click pushes once", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const clickPushesOnce = async (page, label, row, want) => {
     const before = await snap(page);
@@ -278,7 +284,7 @@ test("U2 e2e (landedGen safety): after a no-route pop, a Storybook pop (BoringAp
     assert.deepEqual({ url: b.url, screen: b.screen, hlen: b.hlen }, { url: top.url, screen: "overview:inbox", hlen: top.hlen }, `(a) the no-route entry heals to the screen in place :: ${b.h.join(" | ")}`);
     await clickPushesOnce(page, "(a)", "Main Game Project", "?demo=&team=efi");
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
   // (b) Storybook: Back into a ?sb= entry unmounts BoringApp (gate off, landed undefined); leaving it (Esc's history.back(), or Back)
   // remounts BoringApp while the pop is still active.
@@ -295,7 +301,7 @@ test("U2 e2e (landedGen safety): after a no-route pop, a Storybook pop (BoringAp
     assert.deepEqual({ url: out.url, screen: out.screen }, { url: "?demo=&team=vibesquad", screen: "overview:overview" }, `(b) ${leave} out of Storybook :: ${out.h.join(" | ")}`);
     await clickPushesOnce(page, `(b) after ${leave}`, "Main Game Project", "?demo=&team=efi");
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
   // (c) Back ×2 with no gap, then a click right away (no settle wait): the click still pushes exactly one entry.
   {
@@ -307,6 +313,6 @@ test("U2 e2e (landedGen safety): after a no-route pop, a Storybook pop (BoringAp
     assert.equal(mid.url, trail.at(-3).url, `(c) Back ×2 landed :: ${mid.h.join(" | ")}`);
     await clickPushesOnce(page, "(c)", "Main Game Project", "?demo=&team=efi");
     assert.deepEqual(errs, [], "no page errors");
-    await context.close();
+    await closeCtx(context);
   }
 });
