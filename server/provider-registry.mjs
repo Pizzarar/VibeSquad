@@ -242,6 +242,9 @@ export const MODEL_FAMILIES = deepFreeze({
  * quotaMatchers names the upstream error classifiers that may cap this route.
  * implementExperiment declares arm configs and the raw cap aliases / prefixes shared by those arms.
  * legacyApprovalPolicies lists stored approval policies that the spawn hook replaces with the provider default.
+ * setup describes the first-run checklist: the CLI binary, its aliases, the install URL, the login hint, the
+ * credential files (under the home dir; credentialHome names an env dir that holds them instead), an
+ * installation marker, and launchFallback: a package runner that can fetch the adapter when the CLI is not on PATH.
  * Order = probe order in the catalog.
  */
 const providerEntries = {
@@ -324,8 +327,14 @@ const providerEntries = {
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
       installUrl: "https://github.com/agentclientprotocol/codex-acp",
-      credentials: [".codex/auth.json"],
       loginHint: "Run 'codex login'",
+      // The CLI is not required: the runner launches the ACP adapter through a package runner when the bin
+      // is not on PATH (runner/adapters/acp.mjs codexAcpLaunch), so first run counts this provider as
+      // available when the runner is on PATH and the provider is logged in (idea-2469).
+      launchFallback: { runner: "npx", package: "@agentclientprotocol/codex-acp" },
+      // Codex keeps its login file in CODEX_HOME when that is set, else in ~/.codex: the env var replaces
+      // that directory, so the file sits directly in it (not under a .codex subdir).
+      credentialHome: { env: "CODEX_HOME", dir: ".codex", files: ["auth.json"] },
     },
     spawnDefaults: { approvalPolicy: "never", sandbox: "danger-full-access", shareMcp: true },
     contextFiles: ["AGENTS.md"],

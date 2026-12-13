@@ -5,6 +5,10 @@ import { Modal } from "./TeamActions";
 export type FirstRunStatus = {
   providers: {
     id: string; label: string; cli: string; status?: "active" | "trial"; installed: boolean;
+    /** How the provider became available: its CLI on PATH, or the package runner that fetches it. */
+    installedVia?: "cli" | "runner" | null;
+    /** The package runner that fetches the adapter when the CLI is not on PATH. */
+    launchRunner?: string | null;
     loggedIn: boolean; version: string | null; installUrl?: string; loginHint?: string;
   }[];
   git: { installed: boolean; version: string | null; installUrl: string };
@@ -221,7 +225,7 @@ export function FirstRunModal({ initial, onClose }: { initial?: FirstRunStatus |
               <Row key={p.id} id={p.id} name={p.label}>
                 {p.status === "trial" && <small>trial · </small>}
                 {p.installed ? (
-                  <span>✓ Installed{p.version ? ` (${p.version})` : ""}{p.loggedIn ? " · Logged in" : p.loginHint ? ` · ${p.loginHint}` : ""}</span>
+                  <span>✓ Installed{p.version ? ` (${p.version})` : ""}{p.installedVia === "runner" && p.launchRunner ? ` · available via ${p.launchRunner}` : ""}{p.loggedIn ? " · Logged in" : p.loginHint ? ` · ${p.loginHint}` : ""}</span>
                 ) : (
                   <span>Not detected{p.installUrl && <> · <Ext href={p.installUrl}>Install {p.label} ↗</Ext></>}</span>
                 )}

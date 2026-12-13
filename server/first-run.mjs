@@ -15,6 +15,26 @@ function onPath(names, env = process.env, has = existsSync, delim = delimiter, p
   return null;
 }
 
+// The provider's login files: under the home dir, or under the dir the provider names in its own env var
+// (Codex keeps them in CODEX_HOME when it is set, else in ~/.codex; the env var replaces that directory).
+function credentialFiles(setup, env, join, home) {
+  const { credentials = [], credentialHome } = setup;
+  if (!credentialHome) return credentials.map((file) => join(home, ...file.split("/")));
+  const root = (credentialHome.env && env[credentialHome.env]) || join(home, ...(credentialHome.dir ?? "").split("/").filter(Boolean));
+  return (credentialHome.files ?? []).map((file) => join(root, ...file.split("/")));
+}
+
+// A provider whose CLI is not on PATH can still be launched through a package runner (the runner's own
+// fallback: npx fetches the ACP adapter on demand). It counts as available when the runner resolves on PATH
+// and the provider is logged in (its login file exists) — a codex-only user is not blocked on first run.
+function fallbackAvailable(setup, env, win, has, delim, join, logins) {
+  const { launchFallback } = setup;
+  if (!launchFallback?.runner) return false;
+  const runner = launchFallback.runner;
+  if (!onPath(win ? [runner + ".cmd", runner + ".exe", runner] : [runner], env, has, delim, join)) return false;
+  return logins.some((file) => has(file));
+}
+
 function versionOf(cmd, args) {
   return new Promise((ok) => {
     try {
@@ -68,15 +88,21 @@ export async function inspectFirstRunStatus(opts = {}) {
   const gitBin = onPath(win ? ["git.exe", "git.cmd"] : ["git"], env, has, delim, join);
   const [providers, gitVersion] = await Promise.all([
     Promise.all(Object.entries(registry).map(async ([id, { cli, label, setup = {} }]) => {
-      const { aliases = [], installUrl, loginHint, credentials = [], dataCredentials, installationMarker } = setup;
+      const { aliases = [], installUrl, loginHint, dataCredentials, installationMarker } = setup;
       const bin = findCli(cli, aliases, env, win, has, delim, join, home);
+      const logins = credentialFiles(setup, env, join, home);
       const hasHomeFile = (file) => has(join(home, ...file.split("/")));
+      const viaFallback = !bin && fallbackAvailable(setup, env, win, has, delim, join, logins);
       return {
         id, label, cli, status: statusByProvider.get(id),
-        installed: Boolean(bin || (installationMarker && hasHomeFile(installationMarker))),
+        installed: Boolean(bin || (installationMarker && hasHomeFile(installationMarker)) || viaFallback),
+        // The launch path that made it available: the CLI on PATH, or the package runner that fetches it.
+        installedVia: bin ? "cli" : viaFallback ? "runner" : null,
+        // The package runner that fetches the adapter when the CLI is not on PATH (npx for Codex).
+        launchRunner: viaFallback ? setup.launchFallback.runner : null,
         loggedIn: dataCredentials && env.XDG_DATA_HOME
           ? has(join(env.XDG_DATA_HOME, ...dataCredentials.split("/")))
-          : credentials.some(hasHomeFile),
+          : logins.some(has),
         version: probe && bin ? await versionOf(bin, ["--version"]) : null,
         installUrl, loginHint,
       };
