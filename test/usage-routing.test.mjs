@@ -123,6 +123,12 @@ test("usa-84 n3/n5: sparkline caption shows total + peak without hover; fixture 
 // ---- real-app e2e ----
 let pw, exe, server, baseUrl, browser, unavailable;
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+let launched, tearingDown = false;
+// Bounded steps (I2b2 r2): every browser-test has a per-test timeout; context/page creation and close are step-bounded, defaults capped.
+const T = { timeout: 120_000 };
+const newCtx = async (opts) => { const c = await withStepTimeout("browser.newContext", () => browser.newContext(opts), 15_000); c.setDefaultTimeout(30_000); c.setDefaultNavigationTimeout(30_000); return c; };
+const newPg = (c) => withStepTimeout("context.newPage", () => c.newPage(), 15_000);
+const closeCtx = (c) => withStepTimeout("context.close", () => c.close(), 5_000).catch(() => {});
 before(async () => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
@@ -140,13 +146,13 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
-  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
-  let abandoned = false;
-  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
-  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
+  // Whenever the launch settles (even after its step timed out or after() ran) the browser is recorded and, once teardown began, force-closed.
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
 });
 after(async () => {
-  await closeBrowser(browser);
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
 });
 
@@ -154,14 +160,14 @@ async function newPage({ phone = false, mutate, scheme = "dark" } = {}) {
   const data = structuredClone(BASE);
   mutate?.(data);
   const body = JSON.stringify(data);
-  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone, colorScheme: scheme });
+  const context = await newCtx({ viewport: phone ? { width: 390, height: 844 } : { width: 1920, height: 1080 }, isMobile: phone, hasTouch: phone, colorScheme: scheme });
   await context.route("**/__vibesquad/**", (r) => {
     const u = r.request().url();
     if (u.includes("/providers/usage") && !u.includes("review") && !u.includes("export")) return r.fulfill({ contentType: "application/json", body });
     return r.fulfill({ contentType: "application/json", body: "{}" });
   });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
-  const page = await context.newPage();
+  const page = await newPg(context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   return { context, page, errs };
@@ -175,7 +181,7 @@ async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) 
 const rowStatus = (page, tid = "usage-provider-box") => page.locator(`[data-testid="${tid}"]`).evaluateAll((els) => Object.fromEntries(els.map((e) => [e.getAttribute("data-provider"), e.getAttribute("data-status")])));
 const routingTab = async (page) => { await page.locator('[data-testid="usage-tab-routing"]').click(); await page.waitForSelector('[data-testid="usage-routing-grid"]'); };
 
-test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix with self-review cells", async (t) => {
+test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix with self-review cells", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage();
   try {
@@ -229,10 +235,10 @@ test("usa-84 e2e: Routing tab grid, failover log (collapsed after 20), matrix wi
     await page.locator('[data-testid="usage-tab-overview"]').click();
     assert.equal(await page.locator('[data-testid="usage-storms"], [data-testid="usage-ready-time"], [data-testid="usage-routing-grid"]').count(), 0);
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-84 e2e: every Routing section has an empty state that says why", async (t) => {
+test("usa-84 e2e: every Routing section has an empty state that says why", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: (d) => { d.routing = { ...d.routing, roleProvider7d: [], failovers: [], reviewMatrix: {}, reviewMatrix7d: {} }; } });
   try {
@@ -243,7 +249,7 @@ test("usa-84 e2e: every Routing section has an empty state that says why", async
     assert.match(await page.locator('[data-testid="usage-routing-matrix-empty"]').innerText(), /No reviewed merged units/);
     assert.equal(await page.locator('[data-testid="usage-routing-grid-table"], [data-testid="usage-routing-failover-row"], [data-testid="usage-routing-matrix-table"]').count(), 0, "no empty grid");
     assert.deepEqual(errs, []);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
   // older server: routing keys missing entirely reads differently from "nothing happened"
   const old = await newPage({ mutate: (d) => { d.routing = { routeChangedAt: d.routing.routeChangedAt }; } });
   try {
@@ -252,10 +258,10 @@ test("usa-84 e2e: every Routing section has an empty state that says why", async
     assert.match(await old.page.locator('[data-testid="usage-routing-grid-empty"]').innerText(), /did not send routing data/);
     assert.match(await old.page.locator('[data-testid="usage-routing-failovers-empty"]').innerText(), /did not send a failover log/);
     assert.match(await old.page.locator('[data-testid="usage-routing-matrix-empty"]').innerText(), /did not send the review matrix/);
-  } finally { await old.context.close(); }
+  } finally { await closeCtx(old.context); }
 });
 
-test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, nothing overflows the page", async (t) => {
+test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, nothing overflows the page", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ phone: true });
   try {
@@ -272,10 +278,10 @@ test("usa-84 e2e (phone 390): Routing tab fits, tables scroll inside their box, 
     assert.ok(lh.length > 0);
     const minH = Math.min(...lh.map((l) => l.h)); // the shortest label is a one-word, one-line row
     for (const l of lh) assert.ok(l.h <= minH + 1, `grid label "${l.t}" is one line tall like the shortest label (${l.h}px vs ${minH}px)`);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-84 e2e: usa-83 R2 leftovers: n1 focus return, m3 stale age, n4 why line, n3 caption", async (t) => {
+test("usa-84 e2e: usa-83 R2 leftovers: n1 focus return, m3 stale age, n4 why line, n3 caption", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage();
   try {
@@ -300,10 +306,10 @@ test("usa-84 e2e: usa-83 R2 leftovers: n1 focus return, m3 stale age, n4 why lin
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.activeElement?.classList.contains("usage-prov-pick"));
     assert.equal(await page.evaluate(() => document.activeElement.closest("[data-provider]").getAttribute("data-provider")), "codex");
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-84 shots: Routing tab, 1080p + 390px, dark + light (USA84_SHOTS=<existing dir>)", async (t) => {
+test("usa-84 shots: Routing tab, 1080p + 390px, dark + light (USA84_SHOTS=<existing dir>)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   if (!SHOTS) return t.skip("set USA84_SHOTS to an existing directory to write screenshots");
   for (const scheme of ["dark", "light"]) {
@@ -325,7 +331,7 @@ test("usa-84 shots: Routing tab, 1080p + 390px, dark + light (USA84_SHOTS=<exist
             const m = await page.evaluate(() => { const w = document.querySelector('[data-testid="usage-routing-matrix-table"]')?.closest(".usage-table-wrap"); return w ? { sw: w.scrollWidth, cw: w.clientWidth } : null; });
             if (phone) assert.ok(m && m.sw <= m.cw, `usa-86 r1 m2: phone matrix fits (${JSON.stringify(m)})`);
           }
-        } finally { await context.close(); }
+        } finally { await closeCtx(context); }
       }
     }
   }
@@ -345,7 +351,7 @@ test("usa-86 r3 m3: failoverSeams marks where a truncated kind runs out of rows 
 // ---- usa-86 r2: default-suite browser checks (no env gate) ----
 const withUnknownReviewer = (d) => { d.routing.reviewMatrix7d.claude.unknown = 2; d.routing.reviewMatrix.claude.unknown = 3; };
 
-test("usa-86 r2 m3/m2: unknown reviewer family shows the 'N reviewer unknown' header, an Unknown column and the legend text (7d and all time)", async (t) => {
+test("usa-86 r2 m3/m2: unknown reviewer family shows the 'N reviewer unknown' header, an Unknown column and the legend text (7d and all time)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ mutate: withUnknownReviewer });
   try {
@@ -358,10 +364,10 @@ test("usa-86 r2 m3/m2: unknown reviewer family shows the 'N reviewer unknown' he
     assert.equal(await page.locator('[data-testid="usage-routing-matrix-table"] td[data-self="true"]').count(), 1, "unknown is never flagged self-review");
     await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
     assert.match(await head(), /3 reviewer unknown/);
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-86 r2 m2: phone 390 matrix (7d and all time, with an Unknown column) fits without scrolling", async (t) => {
+test("usa-86 r2 m2: phone 390 matrix (7d and all time, with an Unknown column) fits without scrolling", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page } = await newPage({ phone: true, mutate: withUnknownReviewer });
   try {
@@ -373,10 +379,10 @@ test("usa-86 r2 m2: phone 390 matrix (7d and all time, with an Unknown column) f
       const m = await fit();
       assert.ok(m && m.sw <= m.cw, `${win} matrix fits at 390 (${JSON.stringify(m)})`);
     }
-  } finally { await context.close(); }
+  } finally { await closeCtx(context); }
 });
 
-test("usa-86 r2 M1: phone sticky cells are painted the colour of the surface behind them (Boring + Fun, light + dark)", async (t) => {
+test("usa-86 r2 M1: phone sticky cells are painted the colour of the surface behind them (Boring + Fun, light + dark)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const scheme of ["light", "dark"]) {
     const { context, page } = await newPage({ phone: true, scheme });
@@ -408,11 +414,11 @@ test("usa-86 r2 M1: phone sticky cells are painted the colour of the surface beh
           for (const o of r.others) assert.equal(o.sticky, o.behind, `${scheme} ${vibe} ${tab}: ${o.sel} matches its surface`);
         }
       }
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
 
-test("usa-86 r3 shots: phone 390 Routing grid + both matrices, Boring/Fun x light/dark (USA84_SHOTS=<existing dir>)", async (t) => {
+test("usa-86 r3 shots: phone 390 Routing grid + both matrices, Boring/Fun x light/dark (USA84_SHOTS=<existing dir>)", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   if (!SHOTS) return t.skip("set USA84_SHOTS to an existing directory to write screenshots");
   for (const [vibe, scheme] of [["boring", "light"], ["fun", "dark"]]) {
@@ -428,6 +434,6 @@ test("usa-86 r3 shots: phone 390 Routing grid + both matrices, Boring/Fun x ligh
       await mx.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-matrix-7d.png`) });
       await page.locator('[data-testid="usage-routing-matrix-window-toggle"]').click();
       await mx.screenshot({ path: path.join(SHOTS, `r3-${vibe}-${scheme}-matrix-all.png`) });
-    } finally { await context.close(); }
+    } finally { await closeCtx(context); }
   }
 });
