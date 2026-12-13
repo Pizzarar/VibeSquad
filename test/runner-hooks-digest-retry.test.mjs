@@ -41,7 +41,7 @@ const until = async (fn, ms, what) => {
 /**
  * A fake runner backend for driving agent-duties hooks (inline digesting + watch pings + waitForFinish tests).
  */
-function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · thing', workerLabels = {}, workerFinal = 'PASS: built thing', workerStatus = 'idle' } = {}) {
+function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · thing', workerProfile = undefined, workerRole = undefined, workerModel = undefined, workerLabels = {}, workerFinal = 'PASS: built thing', workerStatus = 'idle' } = {}) {
   const agents = new Map();
   const timelines = new Map();
   const archived = [];
@@ -120,6 +120,9 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
     title: workerTitle,
     cwd: CWD,
     provider: 'claude',
+    ...(workerModel !== undefined ? { model: workerModel } : {}),
+    ...(workerProfile !== undefined ? { profile: workerProfile } : {}),
+    ...(workerRole !== undefined ? { role: workerRole } : {}),
     status: workerStatus,
     labels: { team: 'vibesquad', lane: 'bug-chaser', role: 'worker', job: 'j', ...workerLabels },
     archivedAt: null,
@@ -144,27 +147,83 @@ function fakeRunner(turns, workerId, { extraAgents = [], workerTitle = 'Bug1 · 
 
 // --- Pure unit tests for formatInlineDigest ---
 
-test('formatInlineDigest: normal non-reviewer worker messages', () => {
-  assert.equal(formatInlineDigest('PASS: built thing', { labels: { profile: 'Implement' } }), 'PASS: built thing');
-  assert.equal(formatInlineDigest('FAIL: 2 tests red', { labels: { profile: 'Implement' } }), 'FAIL: 2 tests red');
-  assert.equal(formatInlineDigest('Summary:\nPASS: 12/12 green', { labels: { profile: 'Implement' } }), 'PASS: 12/12 green');
-  assert.equal(formatInlineDigest('Updated config.ts, 0 errors, 14 tests passing.', { labels: { profile: 'Implement' } }), 'PASS: Updated config.ts, 0 errors, 14 tests passing.');
-  assert.equal(formatInlineDigest('TypeError: cannot read property x\nTests failed.', { labels: { profile: 'Implement' } }), 'FAIL: TypeError: cannot read property x');
-  assert.equal(formatInlineDigest('', { labels: { profile: 'Implement' } }), null);
-  assert.equal(formatInlineDigest('   \n  ', { labels: { profile: 'Implement' } }), null);
-  assert.equal(formatInlineDigest('still running tests...', { labels: { profile: 'Implement' } }), null);
-  assert.equal(formatInlineDigest('working on it', { labels: { profile: 'Implement' } }), null);
+test('formatInlineDigest: normal non-reviewer worker messages (M2 heuristic & markdown heading skip)', () => {
+  const impl = { labels: { profile: 'Implement' } };
+  assert.equal(formatInlineDigest('PASS: built thing', impl), 'PASS: built thing');
+  assert.equal(formatInlineDigest('FAIL: 2 tests red', impl), 'FAIL: 2 tests red');
+  assert.equal(formatInlineDigest('Summary:\nPASS: 12/12 green', impl), 'PASS: 12/12 green');
+  assert.equal(formatInlineDigest('Updated config.ts, 0 errors, 14 tests passing.', impl), 'PASS: Updated config.ts, 0 errors, 14 tests passing.');
+  // M2: success reports mentioning "error handling" or "Previously-failing" / "0 failures" must never get FAIL:
+  assert.equal(
+    formatInlineDigest('Fixed the error handling in foo.ts; all 12 tests pass.', impl),
+    'PASS: Fixed the error handling in foo.ts; all 12 tests pass.',
+  );
+  assert.equal(
+    formatInlineDigest('Previously-failing test now passes; 0 failures.', impl),
+    'PASS: Previously-failing test now passes; 0 failures.',
+  );
+  // M2: skip pure markdown headings (## Summary, # Report) to pick the first substantive line
+  assert.equal(
+    formatInlineDigest('## Summary\nFixed the error handling in foo.ts; all 12 tests pass.', impl),
+    'PASS: Fixed the error handling in foo.ts; all 12 tests pass.',
+  );
+  assert.equal(
+    formatInlineDigest('# Report\n## Summary\nPreviously-failing test now passes; 0 failures.', impl),
+    'PASS: Previously-failing test now passes; 0 failures.',
+  );
+  // M2: explicit FAIL / BLOCKED start or explicit non-zero failure counts (1 failed / 3 failing / fail 2) -> FAIL:
+  assert.equal(formatInlineDigest('BLOCKED: missing staging credentials', impl), 'FAIL: BLOCKED: missing staging credentials');
+  assert.equal(formatInlineDigest('## Summary\nBLOCKED: waiting on schema migration', impl), 'FAIL: BLOCKED: waiting on schema migration');
+  assert.equal(formatInlineDigest('Failed to compile server/hooks/agent-duties.ts', impl), 'FAIL: Failed to compile server/hooks/agent-duties.ts');
+  assert.equal(formatInlineDigest('TypeError: cannot read property x\n1 failed, 11 passed.', impl), 'FAIL: TypeError: cannot read property x');
+  assert.equal(formatInlineDigest('Mocha suite finished: 3 failing', impl), 'FAIL: Mocha suite finished: 3 failing');
+  assert.equal(formatInlineDigest('node --test output:\nℹ pass 10\nℹ fail 2', impl), 'FAIL: node --test output:');
+  assert.equal(formatInlineDigest('node --test output:\nℹ pass 12\nℹ fail 0', impl), 'PASS: node --test output:');
+  assert.equal(formatInlineDigest('', impl), null);
+  assert.equal(formatInlineDigest('   \n  ', impl), null);
+  assert.equal(formatInlineDigest('still running tests...', impl), null);
+  assert.equal(formatInlineDigest('working on it', impl), null);
   const longLine = 'PASS: ' + 'a'.repeat(300);
-  const capped = formatInlineDigest(longLine, { labels: { profile: 'Implement' } });
+  const capped = formatInlineDigest(longLine, impl);
   assert.ok(capped && capped.length <= INLINE_DIGEST_MAX, `capped to <= ${INLINE_DIGEST_MAX} chars (got ${capped?.length})`);
 });
 
-test('formatInlineDigest: reviewer verdicts preserved byte-for-byte, NO-VERDICT when missing', () => {
+test('formatInlineDigest: reviewer verdicts preserved byte-for-byte with R2 reviewer= stamp, NO-VERDICT when missing', () => {
   const rev = { title: 'Review - Gemini', labels: { profile: 'Review - Gemini' } };
-  assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', rev), 'PASS 0/0/1 abc1234');
-  assert.equal(formatInlineDigest('Summary first\nPASS 0/0/1 abc1234\nLooks good', rev), 'PASS 0/0/1 abc1234 — Summary first');
-  assert.equal(formatInlineDigest('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md', rev), 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md');
-  assert.equal(formatInlineDigest('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md\nMissing cost table', rev), 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md — Missing cost table');
+  assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', rev), 'PASS 0/0/1 abc1234 reviewer=Review - Gemini');
+  assert.equal(
+    formatInlineDigest('Summary first\nPASS 0/0/1 abc1234\nLooks good', rev),
+    'PASS 0/0/1 abc1234 reviewer=Review - Gemini — Summary first',
+  );
+  assert.equal(
+    formatInlineDigest('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md', rev),
+    'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md reviewer=Review - Gemini',
+  );
+  assert.equal(
+    formatInlineDigest('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md\nMissing cost table', rev),
+    'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md reviewer=Review - Gemini — Missing cost table',
+  );
+  // M1: R2 role-name reviewer stamp includes actual model (`reviewer=<profile> · <model>`), with live worker.model winning over vs.model
+  const r2Rev = { title: 'Review', model: 'gemini-4-pro', labels: { profile: 'Review', 'vs.model': 'gemini-4-pro' } };
+  assert.equal(
+    formatInlineDigest('PASS 0/0/1 abc1234\nClean.', r2Rev),
+    'PASS 0/0/1 abc1234 reviewer=Review · gemini-4-pro — Clean.',
+  );
+  const switchedRev = { title: 'Review', model: 'claude-opus-5-5', labels: { profile: 'Review', 'vs.model': 'gemini-4-pro' } };
+  assert.equal(
+    formatInlineDigest('PASS 0/0/0 abc1234', switchedRev),
+    'PASS 0/0/0 abc1234 reviewer=Review · claude-opus-5-5',
+  );
+  const labelModelRev = { profile: 'Review', labels: { 'vs.model': 'gemini-4-pro' } };
+  assert.equal(
+    formatInlineDigest('PASS 0/0/0 abc1234', labelModelRev),
+    'PASS 0/0/0 abc1234 reviewer=Review · gemini-4-pro',
+  );
+  // Title-only reviewer with no profile gets no reviewer= stamp; 200-char cap respected cleanly with stamp + long extra line
+  assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', { title: 'Review' }), 'PASS 0/0/1 abc1234');
+  const longRev = formatInlineDigest('PASS 0/0/1 abc1234\n' + 'x'.repeat(250), r2Rev);
+  assert.ok(longRev && longRev.length <= INLINE_DIGEST_MAX, `reviewer line capped to <= ${INLINE_DIGEST_MAX} (got ${longRev?.length})`);
+  assert.match(longRev, /^PASS 0\/0\/1 abc1234 reviewer=Review · gemini-4-pro — x+…$/);
   const noV = formatInlineDigest('PASS looks fine to me', rev);
   assert.equal(noV, 'NO-VERDICT: PASS looks fine to me');
   assert.ok(!noV.startsWith('PASS'), 'reviewer without verdict line never logs PASS');
@@ -188,11 +247,12 @@ test('(a) normal worker completion -> inline [done] logged, 0 agents.create call
   }
 });
 
-test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line preserved + attested verdict, 0 agents.create calls', async () => {
+test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= stamp + attested verdict, 0 agents.create calls', async () => {
   const workerId = 'rn-w-rev-pass';
   const f = fakeRunner([], workerId, {
-    workerTitle: 'Review - Gemini',
-    workerLabels: { profile: 'Review - Gemini' },
+    workerTitle: 'Review',
+    workerModel: 'gemini-4-pro',
+    workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro' },
     workerFinal: 'PASS 0/0/1 abc1234\nMinor nit on docs.',
   });
   const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
@@ -202,10 +262,51 @@ test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line preserved + att
     const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
     assert.equal(f.created.length, 0, 'zero digest agents created');
     assert.equal(entries.length, 1);
-    assert.ok(entries[0].text.startsWith('PASS 0/0/1 abc1234'), `got: ${entries[0].text}`);
-    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review - Gemini', line: 'PASS 0/0/1 abc1234' });
+    assert.equal(entries[0].text, 'PASS 0/0/1 abc1234 reviewer=Review · gemini-4-pro — Minor nit on docs.');
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line: 'PASS 0/0/1 abc1234' });
   } finally {
     host.dispose();
+  }
+});
+
+test('(b2) L1: formatInlineDigest and attestedVerdict share the full worker descriptor (top-level profile/role never disagree)', async () => {
+  // Top-level profile='Implement' overrides reviewer-shaped title for BOTH formatInlineDigest and attestedVerdict
+  const implId = 'rn-w-l1-impl';
+  const fImpl = fakeRunner([], implId, {
+    workerTitle: 'Review - Gemini',
+    workerProfile: 'Implement',
+    workerFinal: 'Fixed the error handling in foo.ts; all 12 tests pass.',
+  });
+  const host1 = await createRunnerHookHost(fImpl.backend, { startWatcher: false, pollMs: 20 });
+  fImpl.setHost(host1);
+  try {
+    await host1.emit('agent.turn_ended', { agent: await fImpl.backend.getAgent(implId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(implId));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, 'PASS: Fixed the error handling in foo.ts; all 12 tests pass.');
+    assert.equal(entries[0].verdict, undefined);
+  } finally {
+    host1.dispose();
+  }
+
+  // Top-level profile='Review' with non-reviewer title is detected as a reviewer by BOTH formatInlineDigest and attestedVerdict
+  const revId = 'rn-w-l1-rev';
+  const fRev = fakeRunner([], revId, {
+    workerTitle: 'check unit',
+    workerProfile: 'Review',
+    workerModel: 'claude-opus-5-5',
+    workerFinal: 'PASS 0/0/0 abc1234\nAll clean.',
+  });
+  const host2 = await createRunnerHookHost(fRev.backend, { startWatcher: false, pollMs: 20 });
+  fRev.setHost(host2);
+  try {
+    await host2.emit('agent.turn_ended', { agent: await fRev.backend.getAgent(revId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(revId));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, 'PASS 0/0/0 abc1234 reviewer=Review · claude-opus-5-5 — All clean.');
+    assert.deepEqual(entries[0].verdict, { reviewer: revId, profile: 'Review', line: 'PASS 0/0/0 abc1234' });
+  } finally {
+    host2.dispose();
   }
 });
 

@@ -114,7 +114,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, extractVerdictLine, isReviewerAgent, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -990,10 +990,24 @@ export function unverifiedDigestText(why: string, last: string, worker?: { title
 /** Max length for deterministic 1-line inline digest entries (SPAWN_LEAKS_1213 #5). */
 export const INLINE_DIGEST_MAX = 200;
 
+export interface InlineDigestWorker {
+  id?: string;
+  title?: string | null;
+  profile?: string | null;
+  role?: string | null;
+  model?: string | null;
+  labels?: Labels;
+}
+
 const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
+const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
 const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL)(?:\s*[:—\-]\s*|\s+|$)/;
-const INLINE_ZERO_ERRORS_RE = /\b(?:0|no|zero|without)\s+(?:errors?|failures?|failed|failing|issues?|regressions?)\b/gi;
-const INLINE_EXPLICIT_FAIL_RE = /\b(?:FAIL(?:ED|URE|ING)?|ERROR|BLOCKED|ABORTED|CRASHED|UNCAUGHT|EXCEPTION)\b/i;
+const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
+const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
+const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
+const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
+const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired)\s+(?:the\s+)?$/i;
+const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w.-])/i;
 
 function capDigestLine(s: string, max = INLINE_DIGEST_MAX): string {
   const clean = s.replace(/\s+/g, " ").trim();
@@ -1001,16 +1015,35 @@ function capDigestLine(s: string, max = INLINE_DIGEST_MAX): string {
   return clean.slice(0, max - 1).trimEnd() + "…";
 }
 
+/** R2 reviewer stamp (`<profile> · <model>` or `<profile>`), matching digestLogRecord in server/vibesquad-api.mjs. */
+function reviewerStampOf(worker?: InlineDigestWorker | null): string | null {
+  const profile = [worker?.labels?.profile, worker?.profile].map((v) => String(v ?? "").trim()).find(Boolean) || null;
+  const actualModel = [worker?.model, worker?.labels?.["vs.model"], worker?.labels?.model]
+    .map((v) => String(v ?? "").trim())
+    .find(Boolean) ?? "";
+  return profile && actualModel ? `${profile} · ${actualModel}` : profile;
+}
+
+function hasExplicitFailureCount(text: string): boolean {
+  if (INLINE_FAIL_BEFORE_COUNT_RE.test(text)) return true;
+  for (const m of text.matchAll(INLINE_COUNT_BEFORE_FAIL_RE)) {
+    const before = text.slice(Math.max(0, (m.index ?? 0) - 24), m.index ?? 0);
+    if (!INLINE_FIXED_PREFIX_RE.test(before)) return true;
+  }
+  return false;
+}
+
 /**
  * Deterministic 1-line inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
  * - Reviewers: copies the exact `PASS|FAIL H/M/L <sha|docs:...>` line byte-for-byte at the front
- *   (with a brief 1-line snippet if room remains, capped at 200 chars), or `NO-VERDICT: <snippet>`
- *   when no verdict line exists (never `PASS`).
+ *   with the R2 `reviewer=<profile> · <model>` stamp (and a brief 1-line snippet if room remains,
+ *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
- *   otherwise returns a clean 1-line summary (<= 200 chars), preserving leading `PASS:` / `FAIL:`
- *   or deriving `FAIL:` on explicit error/failure and `PASS:` otherwise.
+ *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
+ *   preserving leading `PASS:` / `FAIL:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
+ *   or carrying an explicit non-zero failure count (`1 failed`, `3 failing`, `fail 2`).
  */
-export function formatInlineDigest(last: string, worker?: { title?: string | null; labels?: Labels } | null): string | null {
+export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
   const lines = raw
@@ -1022,27 +1055,53 @@ export function formatInlineDigest(last: string, worker?: { title?: string | nul
   if (isReviewerAgent(worker)) {
     const verdictLine = extractVerdictLine(raw);
     if (verdictLine) {
+      const stamp = reviewerStampOf(worker);
+      const stamped = digestVerdictText({
+        workerText: verdictLine,
+        digestText: verdictLine,
+        reviewer: true,
+        profile: stamp,
+      }).text;
+      if (stamped.length > INLINE_DIGEST_MAX) {
+        return stamped.slice(0, INLINE_DIGEST_MAX - 1).trimEnd() + "…";
+      }
       const verdictTrimmed = verdictLine.trim();
-      const extra = lines.find((l) => l !== verdictTrimmed && !/^[-=*_#]{3,}$/.test(l));
-      if (!extra || verdictLine.length + 12 >= INLINE_DIGEST_MAX) return verdictLine;
-      const room = INLINE_DIGEST_MAX - verdictLine.length - 3; // " — "
+      const extra = lines.find((l) => l !== verdictTrimmed && !INLINE_PURE_HEADING_RE.test(l));
+      if (!extra || stamped.length + 12 >= INLINE_DIGEST_MAX) return stamped;
+      const room = INLINE_DIGEST_MAX - stamped.length - 3; // " — "
       const snippet = capDigestLine(extra, room);
-      return snippet ? `${verdictLine} — ${snippet}` : verdictLine;
+      return snippet ? `${stamped} — ${snippet}` : stamped;
     }
-    return capDigestLine(`NO-VERDICT: ${lines[0]}`);
+    const firstRev = lines.find((l) => !INLINE_PURE_HEADING_RE.test(l)) ?? lines[0];
+    return capDigestLine(`NO-VERDICT: ${firstRev}`);
   }
 
   // Non-reviewer: skip messages that look like mid-turn status with no final report or verdict.
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(lines[0]) && lines.length === 1) return null;
 
-  // Prefer an explicit leading PASS/FAIL line if present.
-  const verdictHit = lines.find((l) => INLINE_LEADING_VERDICT_RE.test(l));
-  if (verdictHit) return capDigestLine(verdictHit);
+  const substantive = lines.filter((l) => !INLINE_PURE_HEADING_RE.test(l));
+  const bodyLines = substantive.length
+    ? substantive
+    : [lines[0].replace(/^#{1,6}\s*/, "").trim() || lines[0]];
+  const first = bodyLines[0];
 
-  const first = lines[0];
-  const scrubbed = raw.replace(INLINE_ZERO_ERRORS_RE, "");
-  const prefix = INLINE_EXPLICIT_FAIL_RE.test(scrubbed) ? "FAIL: " : "PASS: ";
-  return capDigestLine(`${prefix}${first}`);
+  if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
+
+  // Prefer an explicit leading PASS/FAIL line if present.
+  if (INLINE_LEADING_VERDICT_RE.test(first)) return capDigestLine(first);
+  const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
+  if (explicitFailLine) return capDigestLine(explicitFailLine);
+  const explicitFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first) || hasExplicitFailureCount(raw);
+  if (!explicitFail) {
+    const explicitPassLine = bodyLines.find((l) => INLINE_EXPLICIT_PASS_LINE_RE.test(l));
+    if (explicitPassLine) return capDigestLine(explicitPassLine);
+  }
+
+  const cleanedFirst = explicitFail
+    ? first.replace(/^[*_\s]*fail[*_\s]*[:—\-]\s*/i, "")
+    : first.replace(/^[*_\s]*pass[*_\s]*[:—\-]\s*/i, "");
+  const prefix = explicitFail ? "FAIL: " : "PASS: ";
+  return capDigestLine(`${prefix}${cleanedFirst}`);
 }
 
 /** Role label to stamp on a spawn: a digest is labelled `worker` (digestFor/profile mark it), never `digest`. */
@@ -1927,6 +1986,8 @@ interface AgentSnap {
   labels: Labels;
   provider?: string;
   model?: string | null;
+  profile?: string | null;
+  role?: string | null;
   lastUsage?: { contextWindowUsedTokens?: number; inputTokens?: number } | null;
 }
 
@@ -4327,14 +4388,22 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           return;
         }
         const last = await lastAssistantText(paseo, workerId);
-        const text = formatInlineDigest(last, { title: worker.title, labels });
+        const workerDesc: InlineDigestWorker = {
+          id: workerId,
+          title: fresh?.title ?? worker.title ?? null,
+          profile: fresh?.profile ?? worker.profile ?? null,
+          role: fresh?.role ?? worker.role ?? null,
+          model: fresh?.model ?? worker.model ?? null,
+          labels,
+        };
+        const text = formatInlineDigest(last, workerDesc);
         if (!text) return;
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
         // skip writing a duplicate [done] for work it already saw. Only that lead's own delivery counts (idea-450 H1).
         if (await laneLeadHasFinal(paseo, teamId, lane, workerId, last)) return;
         // Re-check after awaits: a new turn or an already-logged verdict for this turn wins.
         if ((turnEpoch.get(workerId) ?? 0) !== epoch || verdictLogged()) return;
-        const verdict = attestedVerdict({ worker: { ...worker, id: workerId, labels }, workerText: last });
+        const verdict = attestedVerdict({ worker: workerDesc, workerText: last });
         appendLog(teamId, {
           agent: workerId,
           lane,

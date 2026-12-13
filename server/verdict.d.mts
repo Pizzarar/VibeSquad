@@ -5,7 +5,7 @@ export function extractVerdictLine(text: unknown): string | null;
 export function parseVerdictLine(line: unknown): { verdict: "PASS" | "FAIL"; high: number | null; medium: number | null; low: number | null; severity: "H" | "M" | "L" | null; hash: string } | null;
 export function isDocsTarget(token: unknown): boolean;
 export function firstLine(text: unknown): string;
-export function isReviewerAgent(agent: { id?: string; title?: string | null; profile?: string; labels?: Record<string, unknown> } | null | undefined): boolean;
+export function isReviewerAgent(agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined): boolean;
 export function digestVerdictText(args: { workerText: unknown; digestText: unknown; reviewer?: boolean; profile?: string | null }): {
   text: string;
   verdictLine: string | null;
@@ -13,12 +13,12 @@ export function digestVerdictText(args: { workerText: unknown; digestText: unkno
   noVerdict: boolean;
 };
 export function attestedVerdict(args: {
-  worker: { id?: string; title?: string | null; profile?: string; labels?: Record<string, unknown> } | null | undefined;
+  worker: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
   workerText: unknown;
 }): { reviewer: string; profile: string | null; line: string } | null;
 export const GATE_EXIT: { pass: 0; fail: 1; noVerdict: 2; staleHash: 3; notReviewer: 4; noBranch: 5 };
 export function evaluateVerdictGate(args: {
-  agent: { id?: string; title?: string | null; labels?: Record<string, unknown> } | null | undefined;
+  agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
   lastMessage: unknown;
   tip: unknown;
   branch?: string;
