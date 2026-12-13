@@ -164,8 +164,8 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       assert.equal(await send.isEnabled(), true);
       // Over the cap: a huge message (the list's one live entry is padded through the question-independent packet by editing a tick's text is not possible,
       // so drive the cap through the meter's own packet: inject an oversized owner message into the thread and reopen).
-      // Layout: header / scrolling body / footer never overlap or clip; the meter text can be scrolled fully into view above the footer.
-      await modal.locator('[data-testid="council-meter-text"]').scrollIntoViewIfNeeded();
+      // Layout: header / scrolling body / fixed meter row / footer never overlap or clip; the meter is visible without scrolling.
+      await page.evaluate(() => { document.querySelector(".council-body").scrollTop = 0; });
       const lay = await page.evaluate(() => {
         const r = (s) => document.querySelector(s).getBoundingClientRect();
         const m = document.querySelector('[data-testid="council-ask-modal"]');
@@ -176,15 +176,15 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       });
       assert.ok(lay.headBottom <= lay.bodyTop + 0.5, `header overlaps body ${JSON.stringify(lay)}`);
       assert.ok(lay.bodyBottom <= lay.footTop + 0.5, `body overlaps footer ${JSON.stringify(lay)}`);
-      assert.ok(lay.mtTop >= lay.bodyTop - 0.5 && lay.mtBottom <= lay.bodyBottom + 0.5, `meter text clipped by body ${JSON.stringify(lay)}`);
+      assert.ok(lay.mtTop >= lay.bodyBottom - 0.5, `meter row must sit below the scrolling body, not inside it ${JSON.stringify(lay)}`);
       assert.ok(lay.mtBottom <= lay.footTop + 0.5, `meter text under footer ${JSON.stringify(lay)}`);
       assert.ok(lay.modalTop >= -0.5 && lay.modalBottom <= lay.vh + 0.5 && lay.footBottom <= lay.modalBottom + 0.5, `modal exceeds viewport ${JSON.stringify(lay)}`);
       assert.equal(lay.meterShrunk || lay.meterOverflow, false, "meter not squashed");
       assert.equal(lay.modalClip, false, "modal itself does not clip its children");
       if (SHOTS) {
-        await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}-scrolled.png`) }); // body scrolled to the meter
-        await page.evaluate(() => { document.querySelector(".council-body").scrollTop = 0; });
-        await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}.png`) }); // body at the top (the rest scrolls)
+        await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}.png`) }); // body at the top, meter + footer fixed below
+        await page.evaluate(() => { const b = document.querySelector(".council-body"); b.scrollTop = b.scrollHeight; });
+        await page.screenshot({ path: path.join(SHOTS, `modal-${name}-${theme}-scrolled.png`) }); // body scrolled to its end
       }
       // Escape closes.
       await page.keyboard.press("Escape");

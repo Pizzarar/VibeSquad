@@ -140,15 +140,15 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
             </ul>
           </section>
 
-          <div className={`council-meter${meter.over ? " over" : ""}`} data-testid="council-meter" data-over={meter.over ? "true" : "false"} role="status">
-            <div className="council-meter-bar" aria-hidden="true"><i style={{ width: `${meter.pct}%` }} /></div>
-            <span data-testid="council-meter-text">
-              {meter.chars.toLocaleString()} / {meter.cap.toLocaleString()} chars · ~{meter.tokens.toLocaleString()} / ~{meter.capTokens.toLocaleString()} tokens{meter.over ? " · over the cap" : ""}
-            </span>
-          </div>
-
           {busy && <div className="council-busy" data-testid="council-busy" role="status"><span className="council-spin" aria-hidden="true" />Asking {seat?.label ?? "the guest"}… this can take up to 90 seconds.</div>}
           {sendErr && <div role="alert" className="council-err" data-testid="council-send-error">{sendErr}</div>}
+        </div>
+
+        <div className={`council-meter${meter.over ? " over" : ""}`} data-testid="council-meter" data-over={meter.over ? "true" : "false"} role="status">
+          <div className="council-meter-bar" aria-hidden="true"><i style={{ width: `${meter.pct}%` }} /></div>
+          <span data-testid="council-meter-text">
+            {meter.chars.toLocaleString()} / {meter.cap.toLocaleString()} chars · ~{meter.tokens.toLocaleString()} / ~{meter.capTokens.toLocaleString()} tokens{meter.over ? " · over the cap" : ""}
+          </span>
         </div>
 
         <div className="council-foot">
