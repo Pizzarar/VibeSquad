@@ -23,6 +23,7 @@ export const OPENCODE_GO_POOL = "opencode-go";
 /** The model-id prefix that routes a run to the Go pool. */
 export const OPENCODE_GO_PREFIX = "opencode-go/";
 
+/** @template T @param {T} o @returns {T} */
 function deepFreeze(o) {
   if (o && typeof o === "object" && !(o instanceof RegExp) && !Object.isFrozen(o)) {
     for (const v of Object.values(o)) deepFreeze(v);
@@ -523,6 +524,16 @@ export const PROVIDERS = deepFreeze(Object.fromEntries(
  * Route families that are a pool, not a provider id (R10): a runner provider serving another family's models under its
  * own cap key. `runner` = the provider that runs it, `family` = its model family, `direct` = the provider route it sits
  * just before in a worker walk (and yields to when every family is capped), `keys` = cap/pool keys read as this pool.
+ * @type {Readonly<Record<string, {
+ *   runner: string,
+ *   family: string,
+ *   keys: string[],
+ *   direct?: string,
+ *   label?: string,
+ *   quotaMatchers?: string[],
+ *   lineageStrict?: boolean,
+ *   modelPrefix?: string,
+ * }>>}
  */
 export const ROUTE_POOLS = deepFreeze({
   [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: [AGY_SHARED_USAGE_KEY], quotaMatchers: ["third-party"] },
