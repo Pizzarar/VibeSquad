@@ -12,8 +12,11 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   REPO_ROOT,
+  browserSkipReason,
   closeBrowser,
   closeServer,
+  findBrowser,
+  resolvePlaywright,
   withBrowserSession,
   withStepTimeout,
 } from "../scripts/ui-overlap/env.mjs";
@@ -313,6 +316,86 @@ test("subprocess exit proof: a timed-out browser test (both step timeout and t.s
       if (pidAlive(pid)) {
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
+    }
+  }
+});
+
+const realPw = resolvePlaywright({ npx: false });
+const realExe = findBrowser();
+const realSkip = browserSkipReason({ pw: realPw, exe: realExe });
+
+test("real Playwright + Chromium: a hung renderer evaluate under t.signal timeout kills Chromium and exits subprocess promptly", { skip: realSkip, timeout: 45000 }, async () => {
+  const script = `
+    import { test } from "node:test";
+    import { createServer } from "node:http";
+    import { findBrowser, resolvePlaywright, withBrowserSession } from ${JSON.stringify(ENV_URL)};
+
+    const pw = resolvePlaywright({ npx: false });
+    const exe = findBrowser();
+
+    async function tinyServe() {
+      const server = createServer((req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", connection: "keep-alive" });
+        res.end("<!doctype html><html><body>hang-probe</body></html>");
+      });
+      await new Promise((r) => server.listen(0, "127.0.0.1", r));
+      return { server, baseUrl: "http://127.0.0.1:" + server.address().port };
+    }
+
+    test("hung renderer evaluate", { timeout: 15000 }, async (t) => {
+      await withBrowserSession(
+        {
+          signal: t.signal,
+          chromium: pw.chromium,
+          exe,
+          ensure: false,
+          serve: tinyServe,
+          stepTimeoutMs: 12000,
+          closeTimeoutMs: 1000,
+        },
+        async ({ browser, baseUrl, step, openPage }) => {
+          const bpPid = browser?._connection?.toImpl?.(browser)?.options?.browserProcess?.process?.pid;
+          if (bpPid) console.log("REAL_BROWSER_PID:" + bpPid);
+          const { page } = await openPage({ label: "probe", routes: false, url: baseUrl + "/" });
+          await step("renderer-never-resolves", () => page.evaluate(() => new Promise(() => {})), 200);
+        },
+      );
+    });
+  `;
+
+  const t0 = Date.now();
+  const res = await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    proc.stdout.on("data", (d) => (out += String(d)));
+    proc.stderr.on("data", (d) => (err += String(d)));
+    const guard = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+      reject(new Error(`real Playwright subprocess hung past 25000ms!\nstdout:\n${out}\nstderr:\n${err}`));
+    }, 25000);
+    guard.unref();
+    proc.on("error", (e) => { clearTimeout(guard); reject(e); });
+    proc.on("close", (code, signal) => {
+      clearTimeout(guard);
+      resolve({ code, signal, out, err, elapsedMs: Date.now() - t0 });
+    });
+  });
+
+  const browserPid = Number(res.out.match(/REAL_BROWSER_PID:(\d+)/)?.[1] ?? 0);
+  try {
+    assert.notEqual(res.code, 0, "hung real browser test exits non-zero");
+    assert.ok(res.elapsedMs < 20000, `real browser subprocess exited promptly in ${res.elapsedMs}ms`);
+    assert.match(`${res.out}\n${res.err}`, /renderer-never-resolves timed out after 200ms/);
+    if (browserPid > 0) {
+      assert.equal(await waitPidDead(browserPid), true, `real Chromium pid ${browserPid} must not linger`);
+    }
+  } finally {
+    if (browserPid > 0 && pidAlive(browserPid)) {
+      try { process.kill(browserPid, "SIGKILL"); } catch {}
     }
   }
 });

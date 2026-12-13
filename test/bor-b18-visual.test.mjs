@@ -9,7 +9,13 @@ import { after, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "rolldown/utils";
-import { resolvePlaywright, findBrowser, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
+import {
+  TEAMS_REGISTRY,
+  browserSkipReason,
+  findBrowser,
+  resolvePlaywright,
+  withBrowserSession,
+} from "../scripts/ui-overlap/env.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
@@ -105,111 +111,153 @@ test("B18c: filter q auto-opening is wired to the same needle, filters other lan
 const chromium = resolvePlaywright({ npx: false })?.chromium ?? null;
 const exe = findBrowser();
 const skip = browserSkipReason({ pw: chromium, exe });
+const STEP_MS = 30_000;
 const initScript = (theme) => `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"${theme}"}))}catch(e){}`;
-async function openPicker(b, E, baseUrl, w, h, dpr, theme) {
-  const ctx = await b.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: dpr, colorScheme: theme });
-  await ctx.addInitScript(initScript(theme));
-  await E.installRoutes(ctx);
+async function openPicker({ openPage, step }, baseUrl, w, h, dpr, theme) {
   // ui-overlap's registry has ONE project; add the demo cast's other teams (efi, plugins, site) so the disclosure has something to list.
-  const mk = (id, name, lanes) => ({ ...E.TEAMS_REGISTRY.teams[0], id, name, lanes: lanes.map((l) => ({ id: l, name: l })), paths: [name] });
-  const registry = { ...E.TEAMS_REGISTRY, teams: [...E.TEAMS_REGISTRY.teams, mk("efi", "Main Game", ["main-game", "ui-lab"]), mk("plugins", "Plugins", ["plugins", "empty-p"]), mk("site", "Site", ["site-polish", "docs"])] };
-  await ctx.route("**/api/teams", (route) => (route.request().method() === "GET" ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(registry) }) : route.fallback()));
-  const page = await ctx.newPage();
-  await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "domcontentloaded" });
+  const mk = (id, name, lanes) => ({ ...TEAMS_REGISTRY.teams[0], id, name, lanes: lanes.map((l) => ({ id: l, name: l })), paths: [name] });
+  const registry = { ...TEAMS_REGISTRY, teams: [...TEAMS_REGISTRY.teams, mk("efi", "Main Game", ["main-game", "ui-lab"]), mk("plugins", "Plugins", ["plugins", "empty-p"]), mk("site", "Site", ["site-polish", "docs"])] };
+  const { context: ctx, page } = await openPage({
+    label: "b18c-picker",
+    contextOptions: { viewport: { width: w, height: h }, deviceScaleFactor: dpr, colorScheme: theme },
+    initScript: initScript(theme),
+    routeHandlers: [
+      ["**/api/teams", (route) => (route.request().method() === "GET" ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(registry) }) : route.fallback())],
+    ],
+    url: `${baseUrl}/?demo=1`,
+    defaultTimeout: STEP_MS,
+  });
+  // Wait for GET /api/teams (4-project registry: Plugins is only a project row once /api/teams replaces teams.example.json).
+  await step("wait for 4-project /api/teams registry", () =>
+    page.locator('[data-testid="boring-project-header-plugins"]').waitFor({ state: "visible", timeout: STEP_MS }),
+  );
   const aud = page.locator('[data-testid="boring-worker-demo-aud"]');
-  if (!(await aud.count())) await page.locator('[data-testid="boring-project-header-vibesquad"]').click({ timeout: 15000 });
-  await aud.click({ timeout: 15000 });
-  await page.locator('[data-testid="boring-chat-column"]').waitFor();
-  await page.waitForTimeout(500);
-  await page.locator('[data-testid="boring-split-toggle"]').click();
-  await page.locator('[data-testid="boring-split-empty"]').waitFor();
+  if (!(await step("check demo-aud mounted", () => aud.count()))) {
+    await step("select vibesquad project", () =>
+      page.locator('[data-testid="boring-project-header-vibesquad"]').click({ timeout: STEP_MS }),
+    );
+  }
+  await step("open demo-aud chat", async () => {
+    await aud.click({ timeout: STEP_MS });
+    await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
+    await page.waitForFunction(
+      () => {
+        const hdr = document.querySelector('[data-testid="boring-agent-header"]');
+        const splitBtn = document.querySelector('[data-testid="boring-split-toggle"]');
+        return !!hdr?.getAttribute("data-agent-id") && !!splitBtn;
+      },
+      null,
+      { timeout: STEP_MS },
+    );
+  });
+  await step("open split pane picker", async () => {
+    await page.locator('[data-testid="boring-split-toggle"]').click({ timeout: STEP_MS });
+    await page.locator('[data-testid="boring-split-empty"]').waitFor({ timeout: STEP_MS });
+    await page.locator('[data-testid="boring-pp-others"]').waitFor({ timeout: STEP_MS });
+  });
   return { ctx, page };
 }
 
-test("browser: Other projects disclosure is live in the real app (collapsed, filter auto-opens, filtered badge, Enter-on-others, dormant Buddy/Lead + live pills keep split)", { skip, timeout: 300000 }, async () => {
-  const E = await import(pathToFileURL(join(root, "scripts", "ui-overlap", "env.mjs")).href);
-  await E.ensureDist();
-  const { server, baseUrl } = await E.serveDist();
-  const b = await chromium.launch({ executablePath: exe, args: ["--no-sandbox"] });
-  try {
-    const { ctx, page } = await openPicker(b, E, baseUrl, 1600, 900, 1, "dark");
-    const others = page.locator('[data-testid="boring-pp-others"]');
-    assert.equal(await others.count(), 1, "disclosure renders with more than one demo project");
-    assert.equal(await others.evaluate((e) => e.open), false, "collapsed by default");
-    assert.match(await page.locator('[data-testid="boring-pp-others-sum"]').innerText(), /^Other projects \(3\)/i);
-    assert.match(await page.locator('[data-testid="boring-pp-others-badge"]').innerText(), /1 needs you/i);
+test("browser: Other projects disclosure is live in the real app (collapsed, filter auto-opens, filtered badge, Enter-on-others, dormant Buddy/Lead + live pills keep split)", { skip, timeout: 300000 }, async (t) => {
+  await withBrowserSession(
+    { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
+    async ({ baseUrl, step, openPage }) => {
+      const { ctx, page } = await openPicker({ openPage, step }, baseUrl, 1600, 900, 1, "dark");
+      const others = page.locator('[data-testid="boring-pp-others"]');
+      const filter = page.locator('[data-testid="boring-pp-filter"]');
 
-    // Filtered badge: matching a calm lane in Main Game (ui-lab) hides the needs-you badge; matching main-game keeps it
-    const filter = page.locator('[data-testid="boring-pp-filter"]');
-    await filter.fill("ui-lab");
-    assert.equal(await others.evaluate((e) => e.open), true, "auto-opens on a filter match");
-    assert.equal(await page.locator('[data-testid="boring-pp-others-badge"]').count(), 0, "calm filtered lane shows no needs-you badge");
-    await filter.fill("main-game");
-    assert.match(await page.locator('[data-testid="boring-pp-others-badge"]').innerText(), /1 needs you/i, "needs-you filtered lane keeps badge");
-    await filter.fill("");
+      await step("initial Other projects disclosure state", async () => {
+        assert.equal(await others.count(), 1, "disclosure renders with more than one demo project");
+        assert.equal(await others.evaluate((e) => e.open), false, "collapsed by default");
+        assert.match(await page.locator('[data-testid="boring-pp-others-sum"]').innerText(), /^Other projects \(3\)/i);
+        assert.match(await page.locator('[data-testid="boring-pp-others-badge"]').innerText(), /1 needs you/i);
+      });
 
-    // UX R41 L2: dormant Trinity rows are hidden in Other projects, while live Plugins Overlord stays
-    await others.evaluate((e) => { e.open = true; });
-    assert.equal(await page.locator('[data-testid="boring-pp-other-lane-efi-_overlord"]').count(), 0, "dormant Main Game Overlord hidden");
-    assert.equal(await page.locator('[data-testid="boring-pp-other-lane-efi-_bugs"]').count(), 0, "dormant Main Game Bugs hidden");
-    assert.equal(await page.locator('[data-testid="boring-pp-other-lane-plugins-_overlord"]').count(), 1, "live Plugins Overlord kept");
+      // Filtered badge: matching a calm lane in Main Game (ui-lab) hides the needs-you badge; matching main-game keeps it
+      await step("filter auto-opens disclosure and updates needs-you badge", async () => {
+        await filter.fill("ui-lab");
+        assert.equal(await others.evaluate((e) => e.open), true, "auto-opens on a filter match");
+        assert.equal(await page.locator('[data-testid="boring-pp-others-badge"]').count(), 0, "calm filtered lane shows no needs-you badge");
+        await filter.fill("main-game");
+        assert.match(await page.locator('[data-testid="boring-pp-others-badge"]').innerText(), /1 needs you/i, "needs-you filtered lane keeps badge");
+        await filter.fill("");
+      });
 
-    // Dormant other-project Buddy click (Main Game · ui-lab · Buddy): keeps split, switches project, shows Buddy empty card on right, left unchanged
-    await page.locator('[data-testid="boring-pp-other-open-efi-ui-lab-brainstorm"]').click();
-    await page.locator('[data-testid="boring-empty-card"]').waitFor();
-    assert.equal(await page.locator('[data-testid="boring-pane-left"]').count(), 1, "split left pane stays after dormant Buddy click");
-    assert.equal(await page.locator('[data-testid="boring-pane-right"]').count(), 1, "split right pane stays after dormant Buddy click");
-    assert.match(await page.locator('[data-testid="boring-pane-left"]').innerText(), /Audit - token scout/, "left pane unchanged after dormant Buddy click");
-    assert.match(await page.locator('[data-testid="boring-empty-lane"]').innerText(), /^ui-lab$/i, "right card names ui-lab");
-    assert.match(await page.locator('[data-testid="boring-empty-cta"]').innerText(), /Start Brainstorm/, "right card is for Brainstorm role");
-    assert.match(await page.locator('[data-testid="boring-breadcrumb"]').innerText(), /Main Game/, "breadcrumb reflects switched project Main Game");
-    assert.match(page.url(), /agent=demo-aud/, "URL keeps left pane agent");
+      // UX R41 L2: dormant Trinity rows are hidden in Other projects, while live Plugins Overlord stays
+      await step("dormant Trinity rows hidden while live Plugins Overlord kept", async () => {
+        await others.evaluate((e) => { e.open = true; });
+        assert.equal(await page.locator('[data-testid="boring-pp-other-lane-efi-_overlord"]').count(), 0, "dormant Main Game Overlord hidden");
+        assert.equal(await page.locator('[data-testid="boring-pp-other-lane-efi-_bugs"]').count(), 0, "dormant Main Game Bugs hidden");
+        assert.equal(await page.locator('[data-testid="boring-pp-other-lane-plugins-_overlord"]').count(), 1, "live Plugins Overlord kept");
+      });
 
-    // Back to picker -> now on Main Game, so Site is under Other projects
-    await page.locator('[data-testid="boring-pp-back"]').click();
-    await others.waitFor();
-    await others.evaluate((e) => { e.open = true; });
+      // Dormant other-project Buddy click (Main Game · ui-lab · Buddy): keeps split, switches project, shows Buddy empty card on right, left unchanged
+      await step("dormant other-project Buddy click keeps split", async () => {
+        await page.locator('[data-testid="boring-pp-other-open-efi-ui-lab-brainstorm"]').click();
+        await page.locator('[data-testid="boring-empty-card"]').waitFor();
+        assert.equal(await page.locator('[data-testid="boring-pane-left"]').count(), 1, "split left pane stays after dormant Buddy click");
+        assert.equal(await page.locator('[data-testid="boring-pane-right"]').count(), 1, "split right pane stays after dormant Buddy click");
+        assert.match(await page.locator('[data-testid="boring-pane-left"]').innerText(), /Audit - token scout/, "left pane unchanged after dormant Buddy click");
+        assert.match(await page.locator('[data-testid="boring-empty-lane"]').innerText(), /^ui-lab$/i, "right card names ui-lab");
+        assert.match(await page.locator('[data-testid="boring-empty-cta"]').innerText(), /Start Brainstorm/, "right card is for Brainstorm role");
+        assert.match(await page.locator('[data-testid="boring-breadcrumb"]').innerText(), /Main Game/, "breadcrumb reflects switched project Main Game");
+        assert.match(page.url(), /agent=demo-aud/, "URL keeps left pane agent");
+      });
 
-    // Dormant other-project Lead click on a fully dormant feature lane (Site · docs · Lead): keeps split, switches to Site, shows Lead empty card on right
-    await page.locator('[data-testid="boring-pp-other-open-site-docs-lead"]').click();
-    await page.locator('[data-testid="boring-empty-card"]').waitFor();
-    assert.equal(await page.locator('[data-testid="boring-pane-left"]').count(), 1, "split stays after dormant Lead click");
-    assert.match(await page.locator('[data-testid="boring-pane-left"]').innerText(), /Audit - token scout/, "left pane unchanged after dormant Lead click");
-    assert.match(await page.locator('[data-testid="boring-empty-lane"]').innerText(), /^docs$/i, "right card names docs");
-    assert.match(await page.locator('[data-testid="boring-empty-cta"]').innerText(), /Switch to Brainstorm/, "right card is for Lead role");
-    assert.match(await page.locator('[data-testid="boring-breadcrumb"]').innerText(), /Site/, "breadcrumb reflects switched project Site");
+      // Back to picker -> now on Main Game, so Site is under Other projects
+      // Dormant other-project Lead click on a fully dormant feature lane (Site · docs · Lead): keeps split, switches to Site, shows Lead empty card on right
+      await step("dormant other-project Lead click keeps split", async () => {
+        await page.locator('[data-testid="boring-pp-back"]').click();
+        await others.waitFor();
+        await others.evaluate((e) => { e.open = true; });
+        await page.locator('[data-testid="boring-pp-other-open-site-docs-lead"]').click();
+        await page.locator('[data-testid="boring-empty-card"]').waitFor();
+        assert.equal(await page.locator('[data-testid="boring-pane-left"]').count(), 1, "split stays after dormant Lead click");
+        assert.match(await page.locator('[data-testid="boring-pane-left"]').innerText(), /Audit - token scout/, "left pane unchanged after dormant Lead click");
+        assert.match(await page.locator('[data-testid="boring-empty-lane"]').innerText(), /^docs$/i, "right card names docs");
+        assert.match(await page.locator('[data-testid="boring-empty-cta"]').innerText(), /Switch to Brainstorm/, "right card is for Lead role");
+        assert.match(await page.locator('[data-testid="boring-breadcrumb"]').innerText(), /Site/, "breadcrumb reflects switched project Site");
+      });
 
-    // Back to picker -> Enter on a query that only matches Other projects (empty-p in Plugins)
-    await page.locator('[data-testid="boring-pp-back"]').click();
-    await filter.waitFor();
-    await filter.fill("empty-p");
-    await filter.press("Enter");
-    await page.locator('[data-testid="boring-empty-card"]').waitFor();
-    assert.match(await page.locator('[data-testid="boring-empty-lane"]').innerText(), /^empty-p$/i, "Enter-on-others opens matching other-project lane");
-    assert.match(await page.locator('[data-testid="boring-breadcrumb"]').innerText(), /Plugins/, "Enter-on-others switched to Plugins");
-    assert.equal(await page.locator('[data-testid="boring-pane-right"]').count(), 1, "split stays after Enter-on-others");
+      // Back to picker -> Enter on a query that only matches Other projects (empty-p in Plugins)
+      await step("Enter-on-others opens matching other-project lane", async () => {
+        await page.locator('[data-testid="boring-pp-back"]').click();
+        await filter.waitFor();
+        await filter.fill("empty-p");
+        await filter.press("Enter");
+        await page.locator('[data-testid="boring-empty-card"]').waitFor();
+        assert.match(await page.locator('[data-testid="boring-empty-lane"]').innerText(), /^empty-p$/i, "Enter-on-others opens matching other-project lane");
+        assert.match(await page.locator('[data-testid="boring-breadcrumb"]').innerText(), /Plugins/, "Enter-on-others switched to Plugins");
+        assert.equal(await page.locator('[data-testid="boring-pane-right"]').count(), 1, "split stays after Enter-on-others");
+      });
 
-    // Back to picker -> LIVE other-project pill opens the agent in the right pane and the split stays
-    await page.locator('[data-testid="boring-pp-back"]').click();
-    await others.waitFor();
-    await others.evaluate((e) => { e.open = true; });
-    const pill = page.locator('[data-testid^="boring-pp-other-open-"].live').first();
-    if (await pill.count()) {
-      await pill.click();
-      await page.waitForTimeout(400);
-      assert.equal(await page.locator('[data-testid="boring-pane-right"]').count(), 1, "split stays open");
-      assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "right pane now shows the agent, not the picker");
-    } else assert.fail("no live other-project pill in the demo cast");
+      // Back to picker -> LIVE other-project pill opens the agent in the right pane and the split stays
+      await step("live other-project pill opens agent in right pane", async () => {
+        await page.locator('[data-testid="boring-pp-back"]').click();
+        await others.waitFor();
+        await others.evaluate((e) => { e.open = true; });
+        const pill = page.locator('[data-testid^="boring-pp-other-open-"].live').first();
+        if (await pill.count()) {
+          await pill.click();
+          await page.locator('[data-testid="boring-split-empty"]').waitFor({ state: "detached", timeout: STEP_MS });
+          assert.equal(await page.locator('[data-testid="boring-pane-right"]').count(), 1, "split stays open");
+          assert.equal(await page.locator('[data-testid="boring-split-empty"]').count(), 0, "right pane now shows the agent, not the picker");
+        } else assert.fail("no live other-project pill in the demo cast");
+      });
 
-    // idea-1062: Overlord, RiffBot and Bugs tile labels fit without ellipsis at 1920x1080 and 1280x720
-    for (const [w, h] of [[1920, 1080], [1280, 720]]) {
-      await page.setViewportSize({ width: w, height: h });
-      await page.waitForTimeout(100);
-      for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) {
-        const m = await page.locator(`[data-testid="${id}"] .boring-mate-name`).first().evaluate((el) => ({ text: el.textContent, sw: el.scrollWidth, cw: el.clientWidth }));
-        assert.ok(m.sw <= m.cw, `${id} ("${m.text}") truncated at ${w}x${h}: scrollWidth ${m.sw} > clientWidth ${m.cw}`);
-      }
-    }
-    await ctx.close();
-  } finally { await b.close(); server.close(); }
+      // idea-1062: Overlord, RiffBot and Bugs tile labels fit without ellipsis at 1920x1080 and 1280x720
+      await step("core tile labels fit without ellipsis across viewports", async () => {
+        for (const [w, h] of [[1920, 1080], [1280, 720]]) {
+          await page.setViewportSize({ width: w, height: h });
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+          for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) {
+            const m = await page.locator(`[data-testid="${id}"] .boring-mate-name`).first().evaluate((el) => ({ text: el.textContent, sw: el.scrollWidth, cw: el.clientWidth }));
+            assert.ok(m.sw <= m.cw, `${id} ("${m.text}") truncated at ${w}x${h}: scrollWidth ${m.sw} > clientWidth ${m.cw}`);
+          }
+        }
+      });
+
+      await step("close browser context", () => ctx.close());
+    },
+  );
 });

@@ -19,17 +19,10 @@
 // PLAYWRIGHT_DIR, local, the durable ~/.vibesquad/tools/playwright dir, or the npx cache), launches the system Edge/Chrome with `playwright-core` (no browser
 // download required), and serves the prebuilt `dist/` bundle over a loopback static server.
 
-import { test, before, after } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { ensureDist, findBrowser, PLAYWRIGHT_MISSING, resolvePlaywrightInfo } from "../scripts/ui-overlap/env.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
-
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TEST_DIR, "..");
 
 // ── Deterministic teams registry ─────────────────────────────────────────────
 // The demo cast (`src/demo.tsx`) maps its VibeSquad agents to the `vibesquad` team/lane
@@ -63,15 +56,10 @@ const BUDDY_ID = "demo-bs-vs"; // the demo Brainstorm: a character on the Office
 const WORKER_ID = "demo-art-o"; // claude worker, status running
 
 // ── Playwright / browser resolution ──────────────────────────────────────────
-// ── Shared state (populated in `before`) ─────────────────────────────────────
-let pw = null;
-let executablePath = null;
-let server = null;
-let browser = null;
-let context = null;
-let page = null;
-let baseUrl = "";
-let unavailable = null;
+const pw = resolvePlaywright({ npx: false });
+const executablePath = findBrowser();
+const skip = browserSkipReason({ pw, exe: executablePath });
+const STEP_MS = 30_000;
 
 const pageErrors = [];
 const consoleErrors = [];
@@ -82,7 +70,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(fn, timeoutMs = 15000, label = "condition") {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (fn()) return;
+    if (await fn()) return;
     await sleep(120);
   }
   throw new Error(`Timed out waiting for ${label}`);
@@ -100,68 +88,7 @@ function resetErrors() {
   consoleErrors.length = 0;
 }
 
-// ── Lifecycle ────────────────────────────────────────────────────────────────
-before(async () => {
-  pw = resolvePlaywrightInfo({ npx: false });
-  if (!pw) {
-    unavailable = PLAYWRIGHT_MISSING;
-    return;
-  }
-  executablePath = findBrowser();
-  if (!executablePath) {
-    unavailable = "No Chromium/Chrome/Edge executable found (set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH).";
-    return;
-  }
-
-  // Serve the prebuilt `dist/` bundle with a tiny node:http static server on an ephemeral
-  // 127.0.0.1 port. This sidesteps Vite's slow optimizeDeps pre-bundle (which stalled
-  // domcontentloaded) and is immune to port 5211 collisions. We build `dist/` once only if
-  // `dist/index.html` is missing, or stale (a source newer than it). Playwright still mocks /api/teams and /__vibesquad/*.
-  await ensureDist();
-  const distDir = path.join(REPO_ROOT, "dist");
-  const MIME = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript",
-    ".css": "text/css",
-    ".json": "application/json",
-    ".png": "image/png",
-    ".ico": "image/x-icon",
-    ".svg": "image/svg+xml",
-    ".webmanifest": "application/manifest+json",
-    ".txt": "text/plain",
-    ".woff": "font/woff",
-    ".woff2": "font/woff2",
-  };
-  server = createServer((req, res) => {
-    const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
-    let filePath = path.join(distDir, pathname === "/" ? "index.html" : pathname);
-    // SPA fallback: unknown routes (and directories) serve index.html.
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      filePath = path.join(distDir, "index.html");
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    res.setHeader("content-type", MIME[ext] ?? "application/octet-stream");
-    fs.createReadStream(filePath)
-      .on("error", () => {
-        res.statusCode = 404;
-        res.end("Not found");
-      })
-      .pipe(res);
-  });
-  await new Promise((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
-  baseUrl = `http://127.0.0.1:${server.address().port}`;
-
-  // Launch headless Chromium (system Edge) and install route mocks.
-  browser = await pw.mod.chromium.launch({ executablePath, headless: true });
-  context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  await context.addInitScript(`try { localStorage.setItem("vs.vibeMigratedNormal", "1"); const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.vibe": "fun" })); } catch {}`); // B9: Normal is the default; this smoke targets Psycho
-  page = await context.newPage();
-
-  page.on("pageerror", (e) => pageErrors.push(String(e?.message ?? e)));
-  page.on("console", (m) => {
-    if (m.type() === "error") consoleErrors.push(m.text());
-  });
-
+async function installU11Routes(context) {
   await context.route("**/*", async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -192,16 +119,7 @@ before(async () => {
     }
     return route.continue();
   });
-
-  await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "domcontentloaded", timeout: 30000 });
-});
-
-after(async () => {
-  try {
-    await browser?.close();
-  } catch {}
-  if (server) server.close();
-});
+}
 
 // ── The 5 core flows ─────────────────────────────────────────────────────────
 // The pin rail starts collapsed under 1600 css px (src/railCollapse.ts); open it the way a user would before reading the Active Buddy card.
@@ -211,173 +129,210 @@ async function expandPinRail(page) {
   if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
 }
 
-test("U11: live click-through of the 5 core UI flows", { timeout: 180000 }, async (t) => {
-  if (unavailable) {
-    t.skip(unavailable);
-    return;
-  }
+test("U11: live click-through of the 5 core UI flows", { skip, timeout: 180000 }, async (t) => {
+  await withBrowserSession(
+    {
+      signal: t.signal,
+      chromium: pw.chromium,
+      exe: executablePath,
+      stepTimeoutMs: STEP_MS,
+    },
+    async ({ baseUrl, step, openPage }) => {
+      resetErrors();
+      restartBodies.length = 0;
+      const { context, page } = await openPage({
+        label: "u11-boot",
+        contextOptions: { viewport: { width: 1280, height: 800 } },
+        initScript: `try { localStorage.setItem("vs.vibeMigratedNormal", "1"); const p = JSON.parse(localStorage.getItem("vs.prefs.v1") || "{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({ ...p, "app.vibe": "fun" })); } catch {}`, // B9: Normal is the default; this smoke targets Psycho
+        routes: installU11Routes,
+        url: null,
+        defaultTimeout: STEP_MS,
+      });
 
-  // ── Flow 1 ────────────────────────────────────────────────────────────────
-  await t.test("flow 1: Squad → Pinned Team → compact top bar + Active Buddy Card", async () => {
-    resetErrors();
+      page.on("pageerror", (e) => pageErrors.push(String(e?.message ?? e)));
+      page.on("console", (m) => {
+        if (m.type() === "error") consoleErrors.push(m.text());
+      });
 
-    // Land on Squads Home deterministically.
-    await page.getByRole("button", { name: "SQUADS", exact: true }).waitFor({ timeout: 20000 });
-    await page.getByRole("button", { name: "SQUADS", exact: true }).click();
-    await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).waitFor({ timeout: 15000 });
+      await step("u11-boot: page.goto", () =>
+        page.goto(`${baseUrl}/?demo=1`, { waitUntil: "domcontentloaded", timeout: STEP_MS }),
+      );
 
-    // Click the Squad → its pinned teams grid.
-    await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).click();
-    // PLAN_PSYCHO_SIDEBAR_HUB U1: the Squad home is the hub page (TVs over the Office Tower), not the PinGrid, and it has no PinRail.
-    await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
-    assert.equal(await page.locator('[data-testid="pin-rail"]').count(), 0, "the hub home must not mount the PinRail");
+      // ── Flow 1 ──────────────────────────────────────────────────────────────
+      await t.test("flow 1: Squad → Pinned Team → compact top bar + Active Buddy Card", () =>
+        step("flow 1: Squad → Pinned Team → compact top bar + Active Buddy Card", async () => {
+          resetErrors();
 
-    // Click the lane's Buddy on the Office Tower → pin-focus view (center drawer + right rail). (Was the PinGrid tile.)
-    await page.locator(`[data-testid="sq-floor-char-${BUDDY_ID}"]`).click();
+          // Land on Squads Home deterministically.
+          await page.getByRole("button", { name: "SQUADS", exact: true }).waitFor({ timeout: 20000 });
+          await page.getByRole("button", { name: "SQUADS", exact: true }).click();
+          await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).waitFor({ timeout: 15000 });
 
-    await page.locator('[data-testid="drawer-head-compact"]').waitFor({ timeout: 15000 });
-    await expandPinRail(page);
-    await page.locator('[data-testid="pin-rail-active-buddy"]').waitFor({ timeout: 15000 });
-    assert.ok(
-      await page.locator('[data-testid="drawer-head-compact"]').count(),
-      "compact top bar (drawer-head-compact) should render",
-    );
-    assert.ok(
-      await page.locator('[data-testid="pin-rail-active-buddy"]').count(),
-      "Active Buddy Card (pin-rail-active-buddy) should render",
-    );
-    assertNoErrors();
-  });
+          // Click the Squad → its pinned teams grid.
+          await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).click();
+          // PLAN_PSYCHO_SIDEBAR_HUB U1: the Squad home is the hub page (TVs over the Office Tower), not the PinGrid, and it has no PinRail.
+          await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
+          assert.equal(await page.locator('[data-testid="pin-rail"]').count(), 0, "the hub home must not mount the PinRail");
 
-  // ── Flow 2 ────────────────────────────────────────────────────────────────
-  await t.test("flow 2: Provider ▾ Claude → ◆ Gemini stages in place, then sends a seamless switch", async () => {
-    resetErrors();
+          // Click the lane's Buddy on the Office Tower → pin-focus view (center drawer + right rail). (Was the PinGrid tile.)
+          await page.locator(`[data-testid="sq-floor-char-${BUDDY_ID}"]`).click();
 
-    const provider = page.locator('[data-testid="drawer-provider-select"]');
-    await provider.waitFor({ timeout: 15000 });
-    // The demo Brainstorm is Claude.
-    assert.equal(await provider.inputValue(), "claude", "demo Brainstorm should start on Claude");
+          await page.locator('[data-testid="drawer-head-compact"]').waitFor({ timeout: 15000 });
+          await expandPinRail(page);
+          await page.locator('[data-testid="pin-rail-active-buddy"]').waitFor({ timeout: 15000 });
+          assert.ok(
+            await page.locator('[data-testid="drawer-head-compact"]').count(),
+            "compact top bar (drawer-head-compact) should render",
+          );
+          assert.ok(
+            await page.locator('[data-testid="pin-rail-active-buddy"]').count(),
+            "Active Buddy Card (pin-rail-active-buddy) should render",
+          );
+          assertNoErrors();
+        }, 45_000),
+      );
 
-    const restartCountBefore = restartBodies.length;
+      // ── Flow 2 ──────────────────────────────────────────────────────────────
+      await t.test("flow 2: Provider ▾ Claude → ◆ Gemini stages in place, then sends a seamless switch", () =>
+        step("flow 2: Provider switch staging + send", async () => {
+          resetErrors();
 
-    // Stage the switch: pick ◆ Gemini.
-    await provider.selectOption("antigravity-cli");
-    await waitFor(async () => (await provider.inputValue()) === "antigravity-cli", 10000, "provider to stage Gemini");
+          const provider = page.locator('[data-testid="drawer-provider-select"]');
+          await provider.waitFor({ timeout: 15000 });
+          // The demo Brainstorm is Claude.
+          assert.equal(await provider.inputValue(), "claude", "demo Brainstorm should start on Claude");
 
-    // The provider + model options update in place, without a restart and without wiping the timeline.
-    assert.equal(restartBodies.length, restartCountBefore, "staging must not fire /__vibesquad/brainstorm-restart");
-    const modelOptions = await page
-      .locator('[data-testid="drawer-model-select"] option')
-      .evaluateAll((opts) => opts.map((o) => o.value));
-    assert.ok(modelOptions.some((v) => v === "gemini-4-neon"), "Model options should show Gemini models");
-    const timelineStillThere = await page
-      .locator(".timeline")
-      .first()
-      .textContent()
-      .catch(() => "");
-    assert.ok(timelineStillThere && timelineStillThere.length > 0, "staging must not wipe the chat timeline");
+          const restartCountBefore = restartBodies.length;
 
-    // Type a message and press Enter → seamless provider switch.
-    const msg = "smoke-test-gemini-switch-42";
-    const composer = page.locator('textarea[placeholder^="Message"]');
-    await composer.waitFor({ timeout: 15000 });
-    await composer.fill(msg);
-    await composer.press("Enter");
+          // Stage the switch: pick ◆ Gemini.
+          await provider.selectOption("antigravity-cli");
+          await waitFor(async () => (await provider.inputValue()) === "antigravity-cli", 10000, "provider to stage Gemini");
 
-    // The restart request must carry the provider-switch payload.
-    await waitFor(() => restartBodies.length > restartCountBefore, 15000, "/__vibesquad/brainstorm-restart");
-    const body = restartBodies[restartBodies.length - 1];
-    assert.equal(body.reason, "provider-switch");
-    assert.equal(body.profileName, "Brainstorm - Gemini");
-    assert.equal(typeof body.pendingPrompt, "string", "pendingPrompt should be a string carrying the typed message");
-    assert.ok(
-      body.pendingPrompt.includes(msg),
-      `pendingPrompt should contain the typed message; got: ${JSON.stringify(body.pendingPrompt)}`,
-    );
+          // The provider + model options update in place, without a restart and without wiping the timeline.
+          assert.equal(restartBodies.length, restartCountBefore, "staging must not fire /__vibesquad/brainstorm-restart");
+          const modelOptions = await page
+            .locator('[data-testid="drawer-model-select"] option')
+            .evaluateAll((opts) => opts.map((o) => o.value));
+          assert.ok(modelOptions.some((v) => v === "gemini-4-neon"), "Model options should show Gemini models");
+          const timelineStillThere = await page
+            .locator(".timeline")
+            .first()
+            .textContent()
+            .catch(() => "");
+          assert.ok(timelineStillThere && timelineStillThere.length > 0, "staging must not wipe the chat timeline");
 
-    // The mock returns no `agent`, so the synthetic successor (`demo-bs-restart`) swaps into the
-    // drawer asynchronously right after the request is intercepted. Give it a beat to settle so
-    // flow 3 stages its provider switch on the settled agent instead of the outgoing one.
-    await sleep(400);
-    assertNoErrors();
-  });
+          // Type a message and press Enter → seamless provider switch.
+          const msg = "smoke-test-gemini-switch-42";
+          const composer = page.locator('textarea[placeholder^="Message"]');
+          await composer.waitFor({ timeout: 15000 });
+          await composer.fill(msg);
+          await composer.press("Enter");
 
-  // ── Flow 3 ────────────────────────────────────────────────────────────────
-  await t.test("flow 3: Model ▾ changes while staged on Gemini", async () => {
-    resetErrors();
+          // The restart request must carry the provider-switch payload.
+          await waitFor(() => restartBodies.length > restartCountBefore, 15000, "/__vibesquad/brainstorm-restart");
+          const body = restartBodies[restartBodies.length - 1];
+          assert.equal(body.reason, "provider-switch");
+          assert.equal(body.profileName, "Brainstorm - Gemini");
+          assert.equal(typeof body.pendingPrompt, "string", "pendingPrompt should be a string carrying the typed message");
+          assert.ok(
+            body.pendingPrompt.includes(msg),
+            `pendingPrompt should contain the typed message; got: ${JSON.stringify(body.pendingPrompt)}`,
+          );
 
-    // Re-stage Gemini (flow 2 already committed its switch, so stage again).
-    const provider = page.locator('[data-testid="drawer-provider-select"]');
-    await provider.waitFor({ timeout: 15000 });
-    await provider.selectOption("antigravity-cli");
-    await waitFor(async () => (await provider.inputValue()) === "antigravity-cli", 10000, "re-stage Gemini");
+          // The mock returns no `agent`, so the synthetic successor (`demo-bs-restart`) swaps into the
+          // drawer asynchronously right after the request is intercepted. Give it a beat to settle so
+          // flow 3 stages its provider switch on the settled agent instead of the outgoing one.
+          await sleep(400);
+          assertNoErrors();
+        }, 45_000),
+      );
 
-    const model = page.locator('[data-testid="drawer-model-select"]');
-    await model.waitFor({ timeout: 15000 });
-    assert.equal(await model.inputValue(), "gemini-4-neon", "staged model should default to gemini-4-neon");
+      // ── Flow 3 ──────────────────────────────────────────────────────────────
+      await t.test("flow 3: Model ▾ changes while staged on Gemini", () =>
+        step("flow 3: Model changes while staged on Gemini", async () => {
+          resetErrors();
 
-    await model.selectOption(GEMINI_CHEAP_MODEL);
-    await waitFor(async () => (await model.inputValue()) === GEMINI_CHEAP_MODEL, 10000, "model to update");
-    assert.equal(await model.inputValue(), GEMINI_CHEAP_MODEL, "selected model should update in place");
-    assertNoErrors();
-  });
+          // Re-stage Gemini (flow 2 already committed its switch, so stage again).
+          const provider = page.locator('[data-testid="drawer-provider-select"]');
+          await provider.waitFor({ timeout: 15000 });
+          await provider.selectOption("antigravity-cli");
+          await waitFor(async () => (await provider.inputValue()) === "antigravity-cli", 10000, "re-stage Gemini");
 
-  // ── Flow 4 ────────────────────────────────────────────────────────────────
-  await t.test("flow 4: click ★ Lead and a worker while keeping pinFocus", async () => {
-    resetErrors();
+          const model = page.locator('[data-testid="drawer-model-select"]');
+          await model.waitFor({ timeout: 15000 });
+          assert.equal(await model.inputValue(), "gemini-4-neon", "staged model should default to gemini-4-neon");
 
-    await expandPinRail(page);
-    const activeBuddy = page.locator('[data-testid="pin-rail-active-buddy"]');
-    await activeBuddy.waitFor({ timeout: 15000 });
+          await model.selectOption(GEMINI_CHEAP_MODEL);
+          await waitFor(async () => (await model.inputValue()) === GEMINI_CHEAP_MODEL, 10000, "model to update");
+          assert.equal(await model.inputValue(), GEMINI_CHEAP_MODEL, "selected model should update in place");
+          assertNoErrors();
+        }, 45_000),
+      );
 
-    // Click the Lead (★).
-    const leadRow = page.locator('[data-testid="pin-team-lead"]');
-    await leadRow.waitFor({ timeout: 15000 });
-    await leadRow.click();
-    await waitFor(
-      async () => (await page.locator(".drawer-head-compact-title").first().textContent().catch(() => ""))?.includes("VIBESQUAD"),
-      10000,
-      "center chat to switch to the Lead",
-    );
-    assert.ok(await page.locator('[data-testid="pin-rail"]').count(), "pin rail must stay visible");
-    assert.ok(await activeBuddy.count(), "Active Buddy Card must stay visible");
+      // ── Flow 4 ──────────────────────────────────────────────────────────────
+      await t.test("flow 4: click ★ Lead and a worker while keeping pinFocus", () =>
+        step("flow 4: click Lead and worker while keeping pinFocus", async () => {
+          resetErrors();
 
-    // Click a worker.
-    const workerRow = page.locator(`[data-testid="pin-team-worker-${WORKER_ID}"]`);
-    await workerRow.waitFor({ timeout: 15000 });
-    await workerRow.click();
-    await waitFor(
-      async () => (await page.locator(".drawer-head-compact-title").first().textContent().catch(() => ""))?.includes("Art Painter"),
-      10000,
-      "center chat to switch to the worker",
-    );
-    assert.ok(await page.locator('[data-testid="pin-rail"]').count(), "pin rail must stay visible");
-    assert.ok(await activeBuddy.count(), "Active Buddy Card must stay visible");
-    assertNoErrors();
-  });
+          await expandPinRail(page);
+          const activeBuddy = page.locator('[data-testid="pin-rail-active-buddy"]');
+          await activeBuddy.waitFor({ timeout: 15000 });
 
-  // ── Flow 5 ────────────────────────────────────────────────────────────────
-  await t.test("flow 5: one-click return to the Squad hub home and Squads Home", async () => {
-    resetErrors();
+          // Click the Lead (★).
+          const leadRow = page.locator('[data-testid="pin-team-lead"]');
+          await leadRow.waitFor({ timeout: 15000 });
+          await leadRow.click();
+          await waitFor(
+            async () => (await page.locator(".drawer-head-compact-title").first().textContent().catch(() => ""))?.includes("VIBESQUAD"),
+            10000,
+            "center chat to switch to the Lead",
+          );
+          assert.ok(await page.locator('[data-testid="pin-rail"]').count(), "pin rail must stay visible");
+          assert.ok(await activeBuddy.count(), "Active Buddy Card must stay visible");
 
-    // ⊞ (pin-focus home) from a feature lane → the Squad hub page (the one Squad home; no PinGrid, no PinRail).
-    const homeBtn = page.locator('[data-testid="pin-focus-home"]');
-    await homeBtn.waitFor({ timeout: 15000 });
-    await homeBtn.click();
-    await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
-    assert.equal(await page.locator('[data-testid="pin-rail"]').count(), 0, "the hub home must not mount the PinRail");
+          // Click a worker.
+          const workerRow = page.locator(`[data-testid="pin-team-worker-${WORKER_ID}"]`);
+          await workerRow.waitFor({ timeout: 15000 });
+          await workerRow.click();
+          await waitFor(
+            async () => (await page.locator(".drawer-head-compact-title").first().textContent().catch(() => ""))?.includes("Art Painter"),
+            10000,
+            "center chat to switch to the worker",
+          );
+          assert.ok(await page.locator('[data-testid="pin-rail"]').count(), "pin rail must stay visible");
+          assert.ok(await activeBuddy.count(), "Active Buddy Card must stay visible");
+          assertNoErrors();
+        }, 45_000),
+      );
 
-    // ⊞ again from the hub page → Squads Home. (The SQUADS toolbar button is not mounted while a lane/hub is pin-focused.)
-    await page.locator('[data-testid="pin-focus-home"]').click();
-    await page.locator('[data-testid="squads-home"]').waitFor({ timeout: 15000 });
-    assert.ok(await page.locator('[data-testid="squads-home"]').count(), "should return to Squads Home");
+      // ── Flow 5 ──────────────────────────────────────────────────────────────
+      await t.test("flow 5: one-click return to the Squad hub home and Squads Home", () =>
+        step("flow 5: return to Squad hub home and Squads Home", async () => {
+          resetErrors();
 
-    // Re-enter the Squad (lands on the hub page, which has the same top bar) and use the breadcrumb Squads crumb as the second path.
-    await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).click();
-    await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
-    await page.locator('[data-testid="breadcrumb-squads"]').click();
-    await page.locator('[data-testid="squads-home"]').waitFor({ timeout: 15000 });
-    assert.ok(await page.locator('[data-testid="squads-home"]').count(), "breadcrumb Squads should land on Squads Home");
-    assertNoErrors();
-  });
+          // ⊞ (pin-focus home) from a feature lane → the Squad hub page (the one Squad home; no PinGrid, no PinRail).
+          const homeBtn = page.locator('[data-testid="pin-focus-home"]');
+          await homeBtn.waitFor({ timeout: 15000 });
+          await homeBtn.click();
+          await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
+          assert.equal(await page.locator('[data-testid="pin-rail"]').count(), 0, "the hub home must not mount the PinRail");
+
+          // ⊞ again from the hub page → Squads Home. (The SQUADS toolbar button is not mounted while a lane/hub is pin-focused.)
+          await page.locator('[data-testid="pin-focus-home"]').click();
+          await page.locator('[data-testid="squads-home"]').waitFor({ timeout: 15000 });
+          assert.ok(await page.locator('[data-testid="squads-home"]').count(), "should return to Squads Home");
+
+          // Re-enter the Squad (lands on the hub page, which has the same top bar) and use the breadcrumb Squads crumb as the second path.
+          await page.locator(`[data-testid="squad-home-tile-${SQUAD_ID}"]`).click();
+          await page.locator('[data-testid="hub-pages"]').waitFor({ timeout: 15000 });
+          await page.locator('[data-testid="breadcrumb-squads"]').click();
+          await page.locator('[data-testid="squads-home"]').waitFor({ timeout: 15000 });
+          assert.ok(await page.locator('[data-testid="squads-home"]').count(), "breadcrumb Squads should land on Squads Home");
+          assertNoErrors();
+        }, 45_000),
+      );
+
+      await step("u11-close: context.close", () => context.close());
+    },
+  );
 });
