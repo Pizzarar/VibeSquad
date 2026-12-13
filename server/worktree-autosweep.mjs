@@ -12,7 +12,8 @@
 // idea-2040 (PLAN_INBOX_1211A A): the same tick sweeps managed scratch (server/managed-scratch.mjs) of the units the moved
 // merges name, inside the same lock and after their worktrees: forge dirs in the heavy step, remote-host dirs afterwards
 // through sweepRemoteScratchPhase (re-takes the lock, re-judges on forge in the worker, then the host checks and removes).
-// idea-518: a quiet tick spawns no git at all. Each repo's default-branch tips are read from .git with async fs (git-refs-fs.mjs),
+// idea-2537: retry pending merged scratch through the same checks on later ticks.
+// idea-518: a tick with no merge or scratch retry spawns no git. Each repo's default-branch tips are read from .git with async fs (git-refs-fs.mjs),
 // yielding to the event loop between repos; `git for-each-ref` is only the fallback when .git cannot be parsed. On Windows every
 // git child costs a synchronous CreateProcess on the server loop (11-21: one per sanctuary repo every 2 min, ~5% of stall
 // time), and a sweep is not latency-critical, so ticks are every 10 min and repo discovery is refreshed hourly.
@@ -37,6 +38,15 @@ export const AUTOSWEEP_TICK_MS = 10 * 60_000;
 export const AUTOSWEEP_REPO_CACHE_TTL_MS = 60 * 60_000;
 const CACHE_TTL_MS = AUTOSWEEP_REPO_CACHE_TTL_MS;
 const MAX_MERGES_PER_TICK = 200;
+
+// Retain the newest merge candidates if a lane leaves a large backlog for manual sweep.
+const MAX_PENDING_SCRATCH = 256;
+const RETRYABLE_SCRATCH_REASONS = new Set([
+  "worktree-present", "live-cwd", "fresh", "open-handle",
+  "live-cwd-unknown", "worktrees-unknown", "open-handle-unknown",
+  "sweep-lock-lost", "sweep-busy", "remote-busy", "remote-unreachable", "rejudge-failed",
+]);
+const scratchKey = ({ host, project, unit, branch }) => JSON.stringify([host, project, unit, branch]);
 
 /** Async git: resolves stdout, or null on any failure. */
 function defaultGitAsync(args, cwd) {
@@ -90,8 +100,8 @@ export function mergesBetween(repoRoot, prev, tip, { git = defaultGit } = {}) {
  */
 export const AUTOSWEEP_HEAVY = {
   /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
-  scratchJudge({ scratchRoot, keys, liveCwds, now, git = defaultGit }) {
-    return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git });
+  scratchJudge({ root, scratchRoot, keys, liveCwds, now, git = defaultGit }) {
+    return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git, worktreeRoot: root });
   },
   /** Sanctuary repos and their default branch: [{ repo: { name, repoRoot }, def: { name, refs } }]. */
   repos({ root, git = defaultGit, discover = discoverSanctuaryRepos }) {
@@ -106,7 +116,7 @@ export const AUTOSWEEP_HEAVY = {
    * (throttledLiveCwds over `readRoster`, the sync runner roster: the worker injects listRunnerAgentsSync); a missing reader
    * or an unreadable roster keeps the dir (live-cwd-unknown).
    */
-  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, refreshRoster = false, readRoster = null }) {
+  sweep({ root, groups, liveCwds, holdCwds, apply, now, git = defaultGit, scratchRoot = null, pendingScratch = [], refreshRoster = false, readRoster = null }) {
     const release = apply ? acquireSweepLock(root) : () => {};
     if (!release) return { busy: true, results: [] };
     try {
@@ -144,7 +154,8 @@ export const AUTOSWEEP_HEAVY = {
           results.push({ repo: repo.name, via, refs: moves.map((m) => m.ref).join(","), ...r });
         }
       }
-      if (!scratchRoot || !scratchFilters.length) return { results };
+      if (!scratchRoot || (!scratchFilters.length && !pendingScratch.length)) return { results };
+      const retry = new Set(pendingScratch);
       let scratch;
       try {
         const s = sweepScratch({
@@ -155,7 +166,7 @@ export const AUTOSWEEP_HEAVY = {
           now,
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
-          only: (rec) => scratchFilters.some((f) => f(rec)),
+          only: (rec) => (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
           worktreeRoot: root,
           generatedRepos,
           dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),
@@ -220,6 +231,7 @@ export function createWorktreeAutoSweep({
   // path loads listRunnerAgentsSync itself (worktree-autosweep-worker.mjs).
   const heavy = runHeavy ?? (async (name, args) => AUTOSWEEP_HEAVY[name]({ ...args, git, discover, readRoster }));
   const tips = new Map(); // `${repoRoot}|${ref}` -> last seen sha
+  const pendingScratch = new Map(); // key -> last reported keep reason
   let repoCache = { at: -Infinity, repos: [] }; // discovery + default branch, refreshed every CACHE_TTL_MS
   const say = (text) => {
     try {
@@ -262,7 +274,7 @@ export function createWorktreeAutoSweep({
         byRepo.get(repo.repoRoot).moves.push({ ref, prev, tip });
       }
     }
-    if (!byRepo.size) return { apply, removed: 0, wouldRemove: 0, kept: 0, results: [] };
+    if (!byRepo.size && !pendingScratch.size) return { apply, removed: 0, wouldRemove: 0, kept: 0, results: [] };
 
     let agents;
     try {
@@ -275,12 +287,14 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, refreshRoster: apply });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };
     }
-    for (const [key, tip] of pending) tips.set(key, tip);
+    if (!res.scratch?.error) {
+      for (const [key, tip] of pending) tips.set(key, tip);
+    }
     for (const r of res.results) {
       const unit = r.branch ?? r.head?.slice(0, 8) ?? "?";
       say(
@@ -293,13 +307,11 @@ export function createWorktreeAutoSweep({
     const wouldRemove = res.results.filter((r) => r.action === "would-remove").length;
     const out = { apply, removed, wouldRemove, kept: res.results.length - removed - wouldRemove, results: res.results };
     if (!res.scratch) return out;
-    // idea-2040: scratch of the same units. Forge dirs were judged in the heavy step; remote ones go to their host now.
-    // Known limit (fix round 1, L4): scratch is judged only on the tick that sees its unit's merge. A unit whose worktree
-    // is still there on that tick is kept (worktree-present, also fresh / live-cwd) and this sweep never retries it: it
-    // waits for a manual `vs worktree sweep` (without --here it judges every scratch record) or stays. Fails closed (kept, never removed early).
-    // A retry would need a pending-key set judged on later ticks under the lock, with a roster read and the remote phase.
-    let scratch = [...(res.scratch.results ?? []).filter((r) => r.action !== "remote-check")];
     if (res.scratch.error) say(`scratch-autosweep error: ${res.scratch.error}`);
+    if (res.scratch.error || res.scratch.skipped) return { ...out, scratch: [] };
+
+    const judged = res.scratch.results ?? [];
+    let scratch = judged.filter((r) => r.action !== "remote-check");
     if (res.scratch.remote?.length) {
       try {
         // H4: the forge re-judge keeps a unit whose sanctuary worktree holds a live cwd; re-read the roster for it (an
@@ -317,17 +329,32 @@ export function createWorktreeAutoSweep({
           runPs,
           now: now(),
           liveCwds: remoteLiveCwds,
-          judge: (keys, cwds) => heavy("scratchJudge", { scratchRoot, keys, liveCwds: cwds, now: now() }),
+          judge: (keys, cwds) => heavy("scratchJudge", { root, scratchRoot, keys, liveCwds: cwds, now: now() }),
         });
         scratch = scratch.concat(remote.results);
       } catch (e) {
         say(`scratch-autosweep remote error: ${e?.message ?? e}`);
       }
     }
+    // Rebuild from this pass: absent records and terminal outcomes leave the queue.
+    // A remote candidate without a final result stays queued for its next host check.
+    const next = new Map();
+    for (const r of judged) {
+      if (r.action !== "remote-check") continue;
+      const key = scratchKey(r);
+      next.set(key, pendingScratch.get(key));
+    }
     for (const r of scratch) {
       if (r.lane !== undefined) {
         say(`generated-autosweep ${r.action} unit=${r.project}/${r.lane}/${r.unit}${r.files ? ` files=${r.files}` : ""}${r.reason ? ` reason=${r.reason}` : ""}`);
         continue;
+      }
+      const key = scratchKey(r);
+      if (r.action === "kept" && RETRYABLE_SCRATCH_REASONS.has(r.reason)) {
+        next.set(key, r.reason);
+        if (pendingScratch.has(key) && pendingScratch.get(key) === r.reason) continue;
+      } else {
+        next.delete(key);
       }
       const what = `host=${r.host} unit=${r.project}/${r.unit} branch=${r.branch ?? "?"}`;
       say(
@@ -335,6 +362,17 @@ export function createWorktreeAutoSweep({
           ? `scratch-autosweep ${r.action} ${what}${r.bytes ? ` bytes=${r.bytes}${r.capped ? "+" : ""}` : ""}`
           : `scratch-autosweep ${r.action} ${what}${r.reason ? ` reason=${r.reason}` : ""}`,
       );
+    }
+    // Preserve queue age across scans so overflow drops the oldest, not registry sort order.
+    for (const key of pendingScratch.keys()) {
+      if (!next.has(key)) pendingScratch.delete(key);
+    }
+    for (const [key, reason] of next) pendingScratch.set(key, reason);
+    const overflow = pendingScratch.size - MAX_PENDING_SCRATCH;
+    if (overflow > 0) {
+      const oldest = pendingScratch.keys();
+      for (let i = 0; i < overflow; i++) pendingScratch.delete(oldest.next().value);
+      say(`scratch-autosweep retry limit: ${overflow} unit(s) left for vs worktree sweep`);
     }
     return { ...out, scratch };
   }
@@ -345,7 +383,7 @@ export function createWorktreeAutoSweep({
 /**
  * Server wiring: one tick every AUTOSWEEP_TICK_MS against the runner roster, git work in a worker. Returns { stop, tick }.
  * The roster includes archived records (idea-1043): a recently archived worker still holds its zero-commit worktree.
- * listAgents() is only called on a tick that saw a default-branch move.
+ * listAgents() is called only for a default-branch move or pending scratch.
  */
 export function startWorktreeAutoSweep({ runner, tickMs = AUTOSWEEP_TICK_MS, ...rest } = {}) {
   const sweep = createWorktreeAutoSweep({ listAgents: () => runner.listAgents({ filter: { includeArchived: true } }), runHeavy: runHeavyInWorker, ...rest });

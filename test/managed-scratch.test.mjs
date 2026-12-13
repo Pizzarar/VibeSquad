@@ -431,6 +431,96 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     assert.ok(logs.some((t) => /^scratch-autosweep removed host=mediapp unit=repo\/u-auto branch=u-auto bytes=7$/.test(t)), logs.join("\n"));
   }));
 
+test("auto-sweep retries merged scratch without a ref move and drops removed, gone, pinned and dry-run results", () =>
+  withTmp(async (tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    const units = ["retry", "pin", "gone"];
+    const wts = {};
+    const dirs = {};
+    for (const unit of units) {
+      wts[unit] = unitBranch(repo, join(sanct, "repo"), unit, { merge: false, keepWt: true });
+      writeFileSync(join(wts[unit], "README.md"), "dirty\n");
+      dirs[unit] = createLocalScratch({ root, project: "repo", unit, branch: unit, repoRoot: repo, now: OLD }).path;
+    }
+    recordScratch(root, { host: "mediapp", project: "repo", unit: "retry", branch: "retry", repoRoot: repo, now: OLD });
+    const runs = [];
+    const runPs = async (host, script) => {
+      const action = /\$vsApply=\$true/.test(script) ? "removed" : "would-remove";
+      runs.push({ host, action });
+      return { exitCode: 0, stdout: `VS-SCRATCH ${JSON.stringify({ project: "repo", unit: "retry", action })}\n` };
+    };
+    const idle = { id: "w", cwd: tmp, status: "idle" };
+    let agents = [idle];
+    const opts = { root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, readRoster: () => agents, log: () => {}, now: () => NOW };
+    const sweep = createWorktreeAutoSweep({ ...opts, apply: true });
+    const dry = createWorktreeAutoSweep(opts);
+    await sweep.tick();
+    await dry.tick();
+    for (const unit of units) git(["merge", "-q", "--no-ff", "-m", `Merge branch '${unit}'`, unit], repo);
+    const first = await sweep.tick();
+    assert.equal(first.scratch.length, 4);
+    assert.ok(first.scratch.every((r) => r.reason === "worktree-present"));
+    assert.ok((await dry.tick()).scratch.every((r) => r.reason === "worktree-present"));
+    assert.deepEqual(runs, []);
+
+    git(["worktree", "remove", "--force", wts.retry], repo);
+    writeFileSync(join(dirs.pin, SCRATCH_KEEP_MARKER), "");
+    rmSync(dirs.gone, { recursive: true });
+    agents = [];
+    assert.equal((await sweep.tick()).skipped, "agents-unreadable");
+    agents = [idle];
+    const preview = await dry.tick();
+    assert.equal(preview.apply, false);
+    assert.equal(preview.scratch.find((r) => r.host === "local" && r.unit === "retry").action, "would-remove");
+    assert.ok(existsSync(dirs.retry));
+    assert.equal((await dry.tick()).scratch, undefined);
+
+    const retry = await sweep.tick();
+    assert.equal(retry.results.length, 0);
+    assert.deepEqual(Object.fromEntries(retry.scratch.map((r) => [`${r.host}/${r.unit}`, r.reason ?? r.action])), {
+      "local/retry": "removed", "local/pin": "pinned", "local/gone": "gone", "mediapp/retry": "removed",
+    });
+    assert.deepEqual(runs, [{ host: "mediapp", action: "would-remove" }, { host: "mediapp", action: "removed" }]);
+    assert.ok(!existsSync(dirs.retry) && existsSync(dirs.pin) && existsSync(wts.pin));
+    assert.equal((await sweep.tick()).scratch, undefined);
+  }));
+
+test("auto-sweep leaves dirty merged scratch for manual cleanup without retrying it", () =>
+  withTmp(async (tmp) => {
+    const repo = join(tmp, "repo");
+    const sanct = join(tmp, "sanct");
+    const root = join(tmp, "scratch");
+    initRepo(repo);
+    unitBranch(repo, join(sanct, "repo"), "dirty", { merge: false, keepWt: true });
+    const { path } = createLocalScratch({ root, project: "repo", unit: "dirty", branch: "dirty", repoRoot: repo, now: OLD });
+    const clone = join(path, "clone");
+    initRepo(clone);
+    writeFileSync(join(clone, "README.md"), "dirty\n");
+    const badAge = createLocalScratch({ root, project: "repo", unit: "bad-age", branch: "dirty", repoRoot: repo, now: OLD });
+    const recordFile = join(root, ".registry", "local", "repo", "bad-age.json");
+    writeFileSync(recordFile, JSON.stringify({ ...JSON.parse(readFileSync(recordFile, "utf8")), createdAt: "invalid" }));
+
+    let rosterReads = 0;
+    const sweep = createWorktreeAutoSweep({
+      root: sanct, scratchRoot: root, apply: true, log: () => {}, now: () => NOW,
+      listAgents: async () => { rosterReads++; return [{ id: "w", cwd: tmp, status: "idle" }]; },
+    });
+    await sweep.tick();
+    git(["merge", "-q", "--no-ff", "-m", "Merge branch 'dirty'", "dirty"], repo);
+    const merged = await sweep.tick();
+    assert.deepEqual(Object.fromEntries(merged.scratch.map(({ unit, action, reason }) => [unit, [action, reason]])), {
+      dirty: ["kept", "dirty"], "bad-age": ["kept", "record-unreadable"],
+    });
+    assert.ok(existsSync(clone));
+    assert.ok(existsSync(badAge.path));
+    assert.equal((await sweep.tick()).scratch, undefined);
+    assert.equal((await sweep.tick()).scratch, undefined);
+    assert.equal(rosterReads, 1);
+  }));
+
 test("merge tick prunes generated renders without a scratch registry and preserves the manifest", () =>
   withTmp(async (tmp) => {
     const repo = join(tmp, "repo");
@@ -571,6 +661,7 @@ test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u1'", "u1"], repo);
     const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: join(tmp, "sanct"), VIBESQUAD_SCRATCH_DIR: join(tmp, "scratch") };
     const run = (args, cwd) => execFileSync(process.execPath, [vs, ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    assert.match(run(["--help"], tmp), /\.vs-keep.*each lane owns cleanup/);
     assert.equal(run(["scratch", "root"], tmp).trim(), join(tmp, "scratch"));
     const made = JSON.parse(run(["scratch", "create", "--json"], wt));
     assert.deepEqual([made.project, made.unit, made.branch, made.path], ["repo", "u1", "u1", join(tmp, "scratch", "repo", "u1")]);

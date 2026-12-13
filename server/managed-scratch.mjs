@@ -919,13 +919,18 @@ export function sweepScratch({
         r.path = real;
         Object.assign(r, sizeOf(real));
       }
+      const pinned = () => lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false });
+      if (real && !generated && pinned()) return keep("pinned");
       if (real && liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       // idea-2040 fix H4: the unit is live while a live agent's cwd is in its sanctuary worktree path, whatever branch
       // that worktree is on now (local and remote records alike).
       const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
       if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
       const t = createdAtMs(rec);
-      if (!generated && (!Number.isFinite(t) || now - t < freshGraceMs)) return keep("fresh");
+      if (!generated) {
+        if (!Number.isFinite(t)) return keep("record-unreadable");
+        if (now - t < freshGraceMs) return keep("fresh");
+      }
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
       if (m.merged !== true) return keep(m.reason ?? "unmerged");
@@ -946,7 +951,6 @@ export function sweepScratch({
         remote.push({ ...rec });
         return;
       }
-      const pinned = () => lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false });
       if (pinned()) return keep("pinned");
       if (!generated) {
         const dirt = scratchDirt(real, { git });
