@@ -198,10 +198,17 @@ test("failed canaries stay unavailable with their own reason, including on direc
   assert.equal(spawns.length, 0);
 });
 
-test("injected acme requires recorded proof and a guest adapter, including on a local route", async () => {
+test("injected acme requires recorded proof and a guest adapter, including on a local route", async t => {
   const guest = { provider: "acme", model: "forge-one" };
   const proof = { probedAt: "2026-12-13", transcriptRef: "test/acme" };
-  const oneShotGuest = { kind: "cli", args: ["--tools-off", "{model}"], envKeys: ["VS_TEST_SECRET", "MCP_SECRET", "VIBESQUAD_HOME"] };
+  const oneShotGuest = { kind: "cli", args: ["--tools-off", "{model}"], envKeys: ["VS_TEST_SECRET", "MCP_SECRET", "VIBESQUAD_HOME", "USERPROFILE"] };
+  const oldProfile = process.env.USERPROFILE;
+  const profile = tmp("vs-userprofile-");
+  process.env.USERPROFILE = profile;
+  t.after(() => {
+    if (oldProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = oldProfile;
+  });
   const acme = { cli: "forge", oneShotGuest, models: [{ id: guest.model, status: "active", family: "forge" }] };
   const opts = { ...capOpts, providers: { acme }, localRoutes: {} };
   for (const value of [true, undefined, {}, { ...proof, probedAt: 1 }, { ...proof, transcriptRef: "  " }, proof]) {
@@ -214,7 +221,10 @@ test("injected acme requires recorded proof and a guest adapter, including on a 
   assert.equal(res.ok, true);
   assert.equal(spawns[0].file, "forge");
   assert.deepEqual(spawns[0].args, ["--tools-off", guest.model]);
-  assert.deepEqual(Object.keys(spawns[0].options.env).sort(), ["HOME", "PATH", "TERM"]);
+  const { env } = spawns[0].options;
+  assert.deepEqual(Object.keys(env).sort(), ["HOME", "PATH", "TERM", "USERPROFILE"]);
+  assert.equal(env.USERPROFILE, env.HOME);
+  assert.notEqual(env.USERPROFILE, profile);
   delete acme.oneShotGuest;
   assert.equal(council.findSeat(guest, opts).available, false);
   acme.models[0].id = "local/forge-one";
@@ -249,7 +259,7 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
       "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-"]);
     assert.ok(stdin.includes("Is the plan sound?"));
     const { env, cwd } = options;
-    assert.deepEqual(env, { PATH: process.env.PATH, HOME: env.HOME, TERM: "dumb" });
+    assert.deepEqual(env, { PATH: process.env.PATH, HOME: env.HOME, USERPROFILE: env.HOME, TERM: "dumb" });
     assert.notEqual(env.HOME, source);
     assert.deepEqual(readdirSync(cwd), []);
     assert.deepEqual(readdirSync(env.HOME), [".codex"]);
@@ -296,6 +306,33 @@ test("Ollama uses the local native chat route without tools or a CLI and records
   const parsed = council.parseGuestOutput(JSON.stringify(chat), "ollama-chat");
   assert.deepEqual(parsed, { text: "local", costUsd: 0, inputTokens: 32, freshInputTokens: 32, outputTokens: 9, isError: false });
   assert.deepEqual(council.parseGuestOutput(JSON.stringify(chat)), parsed);
+});
+
+test("CLI rejects stdout beyond 256 KiB and cleans up", async () => {
+  behave = child => {
+    child.stdout.emit("data", Buffer.alloc(262_143, 0x20));
+    child.stdout.emit("data", "é");
+  };
+  const result = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "guest output exceeded 262144 bytes");
+  assert.equal(existsSync(spawns[0].options.cwd), false);
+});
+
+test("HTTP rejects and cancels a body beyond 256 KiB", async () => {
+  const guest = council.findSeat({ provider: "opencode", model: "ollama/qwen3-coder:30b" }, capOpts);
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(262_144));
+      controller.enqueue(new Uint8Array(1));
+    },
+    cancel() { cancelled = true; },
+  });
+  const result = await council.runGuestSeat(guest, { capOpts, fetchImpl: async () => new Response(body) });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "guest output exceeded 262144 bytes");
+  assert.equal(cancelled, true);
 });
 
 test("HTTP timeout aborts fetch and caller cancellation stops a CLI and cleans up", async () => {

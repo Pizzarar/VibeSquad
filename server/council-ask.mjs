@@ -27,6 +27,8 @@ import { isProfileDisabled, isProviderOverQuota, spawnFamily } from "./provider-
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
 export const MAX_OUTPUT_CHARS = 2_500; // ~500 tokens
+const MAX_RAW_OUTPUT_BYTES = 262_144;
+const RAW_OUTPUT_LIMIT_ERROR = `guest output exceeded ${MAX_RAW_OUTPUT_BYTES} bytes`;
 export const MAX_QUESTION_CHARS = 2_000;
 export const GUEST_TIMEOUT_MS = 90_000;
 export const COUNCIL_ASKS_KEEP = 200;
@@ -154,9 +156,9 @@ export function parseGuestOutput(raw, parserKind) {
 }
 
 function guestEnv(spec, home) {
-  const env = { PATH: process.env.PATH, HOME: home, TERM: "dumb" };
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const key of spec.envKeys ?? []) {
-    if (/^(?:VIBESQUAD_|VS_|MCP_|HOME$|PATH$|TERM$)/i.test(key)) continue;
+    if (/^(?:VIBESQUAD_|VS_|MCP_|HOME$|USERPROFILE$|PATH$|TERM$)/i.test(key)) continue;
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
   return env;
@@ -193,15 +195,25 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
       ...(spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
     }, spawnImpl);
     return await new Promise((resolve, reject) => {
-      let out = "", err = "";
+      const out = Buffer.alloc(MAX_RAW_OUTPUT_BYTES);
+      let bytes = 0, err = "";
       abort = () => { reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
-      child.stdout?.on("data", d => { out += d; });
+      child.stdout?.on("data", chunk => {
+        const size = Buffer.byteLength(chunk);
+        if (size > out.length - bytes) {
+          reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
+          return;
+        }
+        if (typeof chunk === "string") out.write(chunk, bytes);
+        else out.set(chunk, bytes);
+        bytes += size;
+      });
       child.stderr?.on("data", d => { err = (err + d).slice(-2000); });
       child.once("error", reject);
       // Wait for stdout to drain on real processes. Test doubles can emit just exit.
       child.once(child.stdout?.readable === undefined ? "exit" : "close", code => {
-        if (code === 0) resolve(out.trim());
+        if (code === 0) resolve(out.toString("utf8", 0, bytes).trim());
         else reject(new Error(err || `exit ${code}`));
       });
       child.stdin.on?.("error", reject);
@@ -233,7 +245,24 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal }) {
     body: JSON.stringify({ model: model.slice(model.indexOf("/") + 1), stream: false, messages: [{ role: "user", content: prompt }] }),
   });
   if (!response.ok) throw new Error(`guest HTTP ${response.status}`);
-  return response.text();
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const out = Buffer.alloc(MAX_RAW_OUTPUT_BYTES);
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return new TextDecoder().decode(out.subarray(0, bytes));
+      if (value.byteLength > out.length - bytes) {
+        void reader.cancel().catch(() => {});
+        throw new Error(RAW_OUTPUT_LIMIT_ERROR);
+      }
+      out.set(value, bytes);
+      bytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
