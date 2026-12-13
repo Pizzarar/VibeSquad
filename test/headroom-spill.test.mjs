@@ -7,7 +7,7 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { poolIds, rankSpill, spillCost } from "../server/headroom-spill.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { usageFromLimits, QUOTA_READING_MAX_AGE_MS } from "../server/limits-read.mjs";
-import { clearCustomProviders, DEFAULT_TIER_LADDER, modelRows, registerCustomProvider, validateModelRegistry } from "../server/provider-registry.mjs";
+import { clearCustomProviders, DEFAULT_TIER_LADDER, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
 import { poolQuota, resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -296,16 +296,17 @@ test("an unread spill puts spill-last models last and excludes invalid measured 
   }
 });
 
-test("a profileless worker is refused at hard cap and binds a lease below hard cap", async () => {
+test("a profileless worker requesting a model pool prefix uses that pool's quota and lease", async () => {
+  const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([, pool]) => pool.modelPrefix);
   const slots = createDispatchSlots();
-  const usage = sample(primary, 100);
+  const usage = sample(pool, 100);
   let create;
-  const stop = createPlugin({ startWatcher: false, usageProviders: [usage], dispatchSlots: slots, cappedProviders: {} })({
+  const stop = createPlugin({ startWatcher: false, usageProviders: [sample(runner, 10), usage], dispatchSlots: slots, cappedProviders: {} })({
     before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
     on() { return () => {}; },
   });
   const request = () => ({
-    config: { cwd: dir, provider: primary, model: route.model, title: "Profileless worker" },
+    config: { cwd: dir, provider: runner, model: modelPrefix.replace(/\/$/, ""), title: "Profileless worker" },
     labels: { role: "worker" },
   });
   try {
@@ -315,26 +316,30 @@ test("a profileless worker is refused at hard cap and binds a lease below hard c
     await create({ request: request(), onDispatch: (callback, id) => { settle = callback; token = id; } });
     assert.ok(token);
     await settle("profileless-worker");
-    assert.equal(slots.state(primary, "worker", true).count, 1);
+    assert.equal(slots.state(pool, "worker", true).count, 1);
     await slots.finish("profileless-worker");
-    assert.equal(slots.state(primary, "worker", true).count, 0);
+    assert.equal(slots.state(pool, "worker", true).count, 0);
   } finally { stop(); }
 });
 
-test("profile-override checks image support on the caller's final model", async () => {
-  const row = modelRows().find(row => row.status === "active" && row.pool !== primary && row.modalities?.length === 1 && row.modalities.includes("text"));
+test("profile-override refuses images for exact, abbreviated and unknown text model requests", async () => {
+  const row = modelRows().find(row => row.status === "active" && ROUTE_POOLS[row.pool]?.modelPrefix && row.modalities?.length === 1 && row.modalities.includes("text"));
+  const modelPrefix = row.id.slice(0, row.id.lastIndexOf("-"));
+  const unknownModel = `${ROUTE_POOLS[row.pool].modelPrefix}unknown-model`;
   let create;
   const stop = createPlugin({ startWatcher: false, usageProviders: poolIds().map(id => sample(id, 10)), cappedProviders: {} })({
     before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
     on() { return () => {}; },
   });
   try {
-    const request = {
-      config: { cwd: dir, provider: row.pool, model: row.id, modality: "image" },
-      labels: { role: "worker", profile: "Implement", "profile-override": "1" },
-    };
-    await assert.rejects(create({ request }), {
-      code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [row.pool]: "modality" },
-    });
+    for (const model of [row.id, modelPrefix, unknownModel]) {
+      const request = {
+        config: { cwd: dir, provider: row.provider, model, modality: "image" },
+        labels: { role: "worker", profile: "Implement", "profile-override": "1" },
+      };
+      await assert.rejects(create({ request }), {
+        code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [row.pool]: "modality" },
+      }, model);
+    }
   } finally { stop(); }
 });

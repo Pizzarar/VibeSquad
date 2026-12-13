@@ -110,7 +110,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, registryRow } from "../provider-registry.mjs";
+import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, registryRowForRequest, supportsRequestModality } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -3785,11 +3785,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // Check and reserve against the finalized config, including caller overrides.
         const final = splitProviderModel(next.provider ?? provider, next.model);
-        const pool = spawnFamily(final.provider, final.model);
+        const row = registryRowForRequest(final.provider, final.model);
+        const pool = spawnFamily(final.provider, row?.routeId ?? row?.id ?? final.model);
         const key = roleRoute?.route.role || routeRoleKeyOf(requestedProfileName) || role;
         const modality = config.modality ?? reqLabels.modality;
-        const modalities = registryRow(final.model)?.modalities;
-        if (modality && modalities && !modalities.includes(modality)) {
+        if (!supportsRequestModality(row, modality)) {
           throw spillRefusal(key, { [pool]: "modality" });
         }
         if (pool && (role === "worker" || (matchedProfile && (wasExplicit || legacySpill)))) {

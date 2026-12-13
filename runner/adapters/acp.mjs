@@ -9,7 +9,7 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
-import { localRouteOf, localRouteOpencodeConfig, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
+import { localRouteOf, localRouteOpencodeConfig, isModelVariant, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -180,7 +180,7 @@ export const acpProviderIds = () => Object.keys(ACP_PROVIDERS);
 export function pickModel(want, available = [], effort = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
-  const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
+  const variants = ids.filter((i) => isModelVariant(want, i));
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
 }

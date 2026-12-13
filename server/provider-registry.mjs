@@ -601,6 +601,29 @@ export function registryRow(model) {
   return rowsById.get(id) ?? rowsById.get(id.replace(/\[[a-z]+\]$/, "")) ?? rowsById.get(id.replace(/-(?:low|medium|high|xhigh)$/, ""));
 }
 
+/** An ACP catalog id that extends a request with a variant suffix. */
+export function isModelVariant(request, id) {
+  return id.startsWith(`${request}-`) || id.startsWith(`${request}/`) || id.startsWith(`${request}[`);
+}
+
+/** Resolve a request against its runner's registry. The live catalog decides ambiguous prefixes. */
+export function registryRowForRequest(provider, model) {
+  const request = String(model ?? "").trim().toLowerCase();
+  if (!request) return undefined;
+  const route = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[route]?.runner ?? route;
+  const exact = registryRow(request);
+  if (exact?.provider === runner) return exact;
+
+  const variants = registry.filter(row => row.provider === runner
+    && [row.id, routeId(row)].some(id => isModelVariant(request, id.toLowerCase())));
+  return variants.length === 1 ? variants[0] : undefined;
+}
+
+export function supportsRequestModality(row, modality) {
+  return !modality || (row?.modalities?.includes(modality) ?? modality === "text");
+}
+
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
 export function automaticRung(pool, tier, role, model, requestedTier = tier) {
@@ -896,8 +919,12 @@ export function crossLineProviderOf(family) {
  */
 export function poolOfRun(provider, model) {
   const runner = String(provider ?? "").trim().toLowerCase();
-  // opencode-go: the model prefix decides, before lineage (a Go-served Qwen id is still the Go pool, not opencode-qwen).
-  if (runner) for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.modelPrefix && pool.runner === runner && String(model ?? "").trim().toLowerCase().startsWith(pool.modelPrefix)) return id;
+  // A bare pool prefix can expand to a model on that pool in the ACP catalog.
+  const id = String(model ?? "").trim().toLowerCase();
+  for (const [poolId, pool] of Object.entries(ROUTE_POOLS)) {
+    const prefix = pool.modelPrefix;
+    if (prefix && pool.runner === runner && (id === prefix.replace(/\/$/, "") || id.startsWith(prefix))) return poolId;
+  }
   const lin = runner ? lineageOfModel(model) : "";
   if (!lin) return "";
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.lineageStrict && pool.runner === runner && pool.family === lin) return id;
