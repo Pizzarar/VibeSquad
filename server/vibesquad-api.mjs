@@ -1,7 +1,7 @@
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
-import { PROVIDER_IDS } from "./provider-registry.mjs";
+import { PROVIDER_IDS, providerSwitchIds } from "./provider-registry.mjs";
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
@@ -111,7 +111,7 @@ import {
   writePushSubscriptions,
 } from "./push.mjs";
 import { removeTeamWorktrees, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
-import { extractManagedWorktreeRepoName, findLaneInRegistry, loadTeamsRegistry } from "./identity.mjs";
+import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, loadTeamsRegistry } from "./identity.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   DEFAULT_PROFILES,
@@ -372,6 +372,7 @@ const testerAllowedTeams = (dev) => (Array.isArray(dev?.allowedTeams) ? dev.allo
 // re-checks the agent's role for what it asks (attribution on the logs, lane roles on the brief/handoff/triage routes, the
 // runner's own scope rules on the forwarded runner calls). Everything else is owner-only by construction: no list to maintain.
 export const AGENT_WRITE_ALLOWLIST = Object.freeze([
+  "/__vibesquad/providers/disabled",
   "/__vibesquad/log",
   "/__vibesquad/vs-log",
   "/__vibesquad/inbox",
@@ -1421,9 +1422,9 @@ export function resolveRestartTip({ repoRoot = syncRepoRoot(), timeoutMs = 5000 
   });
 }
 /** Where restart-feedback lines for an owner request are logged: the vibesquad Squad's hub lane, else the first hub lane (cli ownerHubLane). */
-function ownerHubLaneOf(rootDir) {
+function ownerHubLaneOf(rootDirOrTeams) {
   let teams = [];
-  try { teams = loadTeamsRegistry(rootDir); } catch { teams = []; }
+  try { teams = loadTeamsRegistry(rootDirOrTeams); } catch { teams = []; }
   const order = [...(Array.isArray(teams) ? teams : [])].sort((a, b) => (a.id === "vibesquad" ? -1 : b.id === "vibesquad" ? 1 : 0));
   for (const t of order) {
     const hub = (t.lanes ?? []).find((l) => isHubLane(t, l));
@@ -1700,16 +1701,47 @@ async function handlePushTest(req, res) {
   }
 }
 
-async function handleProvidersDisabled(req, res) {
+async function handleProvidersDisabled(req, res, caller, rootDir) {
   try {
     if (req.method === "GET") return sendFor(req, res, 200, { ok: true, disabled: readDisabledProviders() });
+    let seat;
+    if (caller.kind !== "owner") {
+      const teams = loadTeamsRegistry(rootDir);
+      seat = caller.kind === "agent" && hubLeadSeat(caller, teams);
+      const hub = ownerHubLaneOf(teams);
+      if (!seat || seat.team.id !== hub.team || seat.lane.id !== hub.lane) {
+        return sendJson(res, 403, { error: "only the owner or Overlord may change disabled providers" });
+      }
+    }
     if (req.method !== "POST" && req.method !== "PUT") return sendJson(res, 405, { error: "method not allowed" });
     const body = await readCleanBody(req);
-    if (!Array.isArray(body.disabled)) return sendJson(res, 400, { error: "disabled must be an array of provider ids" });
-    const wanted = new Set(body.disabled.map((x) => String(x ?? "").trim().toLowerCase()));
-    if (PROVIDER_IDS.length && PROVIDER_IDS.every((id) => wanted.has(id))) return sendJson(res, 400, { error: "cannot disable every provider: nothing would be left to route to; leave at least one enabled" });
-    const saved = await withFileLock(getProfilesPath(), () => writeDisabledProviders(body.disabled));
-    return sendFor(req, res, 200, { ok: true, disabled: saved });
+    const patch = body.disabled === undefined && ["disable", "enable"].includes(body.action);
+    const patchId = typeof body.id === "string" ? body.id.trim().toLowerCase() : "";
+    if (patch && !providerSwitchIds().includes(patchId)) return sendJson(res, 400, { error: "unknown provider or route pool" });
+    if (!patch && !Array.isArray(body.disabled)) return sendJson(res, 400, { error: "disabled must be an array of provider ids" });
+    const result = await withFileLock(getProfilesPath(), () => {
+      const before = readDisabledProviders();
+      const wanted = new Set((patch ? before : body.disabled).map((x) => String(x ?? "").trim().toLowerCase()));
+      if (patch) {
+        if (body.action === "disable") wanted.add(patchId);
+        else wanted.delete(patchId);
+      }
+      if (PROVIDER_IDS.length && PROVIDER_IDS.every((id) => wanted.has(id))) return null;
+      const after = writeDisabledProviders([...wanted]);
+      if (JSON.stringify(before) !== JSON.stringify(after)) {
+        const who = seat ? caller.id : "owner";
+        const hub = seat ? { team: seat.team.id, lane: seat.lane.id } : ownerHubLaneOf(rootDir);
+        const text = `providers.disabled ${JSON.stringify({ who, before, after })}`;
+        try {
+          appendVsLogEntry({ teamId: hub.team, laneId: hub.lane, agent: who, type: "metric", text });
+        } catch (err) {
+          console.warn("[vibesquad] audit log write failed", text, err);
+        }
+      }
+      return after;
+    });
+    if (!result) return sendJson(res, 400, { error: "cannot disable every provider: nothing would be left to route to; leave at least one enabled" });
+    return sendFor(req, res, 200, { ok: true, disabled: result });
   } catch (e) {
     if (sendServerFsError(res, e, "providers.disabled")) return;
     return sendJson(res, 500, { error: e instanceof Error ? e.message : String(e) });
@@ -2801,7 +2833,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
-    if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res); // B2: owner-only (not in the agent write allowlist)
+    if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
     if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)
     if (path === "/__vibesquad/local-image") return handleLocalImage(req, res);

@@ -238,6 +238,13 @@ export function findLaneInRegistry(laneQuery, teams = loadTeamsRegistry(), prefe
   return res && !res.ambiguous ? { team: res.team, lane: res.lane } : null;
 }
 
+/** Resolve a verified runner identity to its Squad's hub lead (vs restart and global provider settings). */
+export function hubLeadSeat({ role, team: teamId, lane: laneId }, teams) {
+  const team = teams.find((t) => String(t.id).toLowerCase() === String(teamId ?? "").toLowerCase());
+  const lane = team ? findLaneInRegistry(laneId, [team], team.id)?.lane : null;
+  return role === "lead" && team && lane && !isRemovedLane(lane) && isHubLane(team, lane) ? { team, lane } : null;
+}
+
 /** A lane `vs pin remove` retired (state removed). It keeps its stored code, but never shadows a live lane's handle (idea-1215). */
 // Intentionally not state "done": a done lane may still have merges to push, so it keeps its code reserved like a live lane.
 export function isRemovedLane(lane) {
