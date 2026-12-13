@@ -1,7 +1,7 @@
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { mkdtempSync, readFileSync, existsSync, mkdirSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import os from 'node:os';
@@ -312,6 +312,60 @@ test('acp park prefers session/resume over session/load when advertised', async 
   assert.ok(state.calls.includes('session/resume') && !state.calls.includes('session/load'));
   assert.equal(runner.timeline(id).filter((e) => e.type === 'output').at(-1).text, 'S1 remembers [a]');
 });
+
+for (const { label, activeWriterFailures, expectedAttempts, fallsBack } of [
+  { label: 'after a clean process exit', activeWriterFailures: 0, expectedAttempts: 1 },
+  { label: 'after a transient active writer', activeWriterFailures: 1, expectedAttempts: 2 },
+  { label: 'with a persistent active writer', activeWriterFailures: Infinity, expectedAttempts: 5, fallsBack: true },
+]) {
+  test(`codex ACP resume ${label}`, async (t) => {
+    let sessionCount = 0;
+    const attemptedSessions = [];
+    const spawnImpl = fakeSpawn((m, child) => {
+      const reply = (result) => child.push({ jsonrpc: '2.0', id: m.id, result });
+      if (m.method === 'initialize') {
+        child.stdin.once('end', () => child.emit('exit', 0, null));
+        reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+      } else if (m.method === 'session/new') {
+        reply({ sessionId: `S${++sessionCount}` });
+      } else if (m.method === 'session/resume') {
+        attemptedSessions.push(m.params.sessionId);
+        if (attemptedSessions.length > activeWriterFailures) return reply({});
+        const details = `thread ${m.params.sessionId} already has an active writer`;
+        const error = fallsBack
+          ? { code: -32600, message: 'Session in use', data: { reason: 'thread_active_writer', details } }
+          : { code: -32600, message: details };
+        child.push({ jsonrpc: '2.0', id: m.id, error });
+      }
+    });
+    const adapter = fakeAdapter(spawnImpl, 'codex');
+    const events = [];
+    const start = (options) => adapter.start({
+      cwd: '.', emit: (type, data) => events.push({ type, ...data }), onExit() {}, ...options,
+    });
+    const first = start();
+    t.after(() => first.kill());
+    await first.ready;
+    const firstExit = once(spawnImpl.last, 'exit');
+    first.kill();
+    assert.deepEqual(await firstExit, [0, null]);
+
+    let historyReads = 0;
+    const next = start({ resume: 'S1', history: () => { historyReads++; return 'recap'; } });
+    t.after(() => next.kill());
+    await next.ready;
+    assert.deepEqual(attemptedSessions, Array(expectedAttempts).fill('S1'));
+    assert.equal(sessionCount, fallsBack ? 2 : 1);
+    assert.equal(historyReads, fallsBack ? 1 : 0);
+    assert.equal(events.at(-1).sessionId, fallsBack ? 'S2' : 'S1');
+    const fallbacks = events.filter((event) => event.type === 'resume_fallback');
+    assert.equal(fallbacks.length, fallsBack ? 1 : 0);
+    if (fallsBack) {
+      assert.equal(fallbacks[0].sessionId, 'S1');
+      assert.match(fallbacks[0].reason, /session\/resume failed after 5 attempts: .*thread S1 already has an active writer/);
+    }
+  });
+}
 
 for (const [label, opts] of [['no load advertised', { caps: {} }], ['load fails', { caps: { loadSession: true }, failLoad: true }]]) {
   test(`acp park, ${label}: falls back to a primed session/new and logs resume_fallback`, async () => {

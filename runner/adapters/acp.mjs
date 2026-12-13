@@ -2,6 +2,7 @@
 // command + args (ACP_PROVIDERS) and in how its model ids are spelled (pickModel).
 import path from 'node:path';
 import os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
@@ -105,6 +106,10 @@ export function parseAcpUsage(u) {
 const COMPACT_PROMPT_RE = /^\s*\/compact\b/i;
 const BARE_COMPACT_RE = /^\s*\/compact\s*$/i;
 const SYNTH_COMPACT_PROVIDERS = new Set(['antigravity-cli']);
+const ACTIVE_WRITER_RE = /\bthread \S+ already has an active writer\b/i;
+const RESUME_RETRY_DELAYS_MS = [150, 350, 750, 1750];
+// Leave room for codex-acp's own app-server shutdown timers before forcing the process tree down.
+const STDIO_SHUTDOWN_GRACE_MS = 10000;
 export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 
 // Provider ids are the ones profiles use (server/profiles.mjs). Codex has no ACP mode of its own: codex-acp wraps it
@@ -118,7 +123,7 @@ export const CODEX_FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-s
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
-  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch },
+  codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch, gracefulStdioShutdown: true },
 };
 
 // npx is a .cmd shim that cannot be spawned without a shell; run npm's own npx-cli.js with the current node instead.
@@ -293,15 +298,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const child = spawnNoShell(command, spawnArgs, { cwd, ...(resolved ? { resolved } : {}), ...(env ? { env } : {}) }, spawnImpl);
       let nextId = 1;
       const pending = new Map();
+      const lifetime = new AbortController();
+      let shutdownTimer;
       const stderrTail = []; // last agent stderr lines: codex-acp reports the real failure there and answers the RPC with a bare "Internal error"
       child.stdin.on('error', () => {}); // EPIPE from a write racing child exit: the 'exit' handler already reports it
       const write = (o) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
       const request = (method, params) => new Promise((resolve, reject) => {
+        lifetime.signal.throwIfAborted();
         const id = nextId++;
         pending.set(id, { resolve, reject });
         write({ id, method, params });
       });
       let sessionId = null;
+      let sessionReady = false;
       let promptInFlight = false;
       let imageCapable = false;
       let cancelling = false; // cancel() sent: the aborted prompt's rejection and a following exit are ours, never an upstream failure
@@ -328,7 +337,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (m.id !== undefined && m.id !== null && !m.method) {
           const p = pending.get(m.id);
           pending.delete(m.id);
-          if (p) { if (m.error) p.reject(new Error(rpcErrorText(m.error, stderrTail))); else p.resolve(m.result); }
+          if (p && m.error) {
+            const error = new Error(rpcErrorText(m.error, stderrTail));
+            // Match this response only. Stderr can still contain an error from an earlier attempt.
+            error.activeWriter = m.error.data?.reason === 'thread_active_writer' || ACTIVE_WRITER_RE.test(rpcErrorText(m.error));
+            p.reject(error);
+          } else if (p) p.resolve(m.result);
         } else if (m.method === 'session/update') {
           if (replaying) return;
           const u = m.params?.update ?? {};
@@ -376,9 +390,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
       });
       lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
-      child.on('error', (err) => onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) }));
+      const endRequests = (error) => {
+        clearTimeout(shutdownTimer);
+        lifetime.abort(error);
+        for (const p of pending.values()) p.reject(error);
+        pending.clear();
+      };
+      child.on('error', (err) => {
+        endRequests(err);
+        onExit({ code: null, error: spawnErrorMessage(command, err, { cwd }) });
+      });
       child.on('exit', (code, signal) => {
-        for (const p of pending.values()) p.reject(new Error('process exited'));
+        endRequests(new Error('process exited'));
         // idea-442: opencode answers a prompt with "Internal error: Internal service failure" (upstream model API) and exits 1 with
         // empty stderr. Say why on the exit so the status is loud and the server can cap the provider briefly.
         // modelUnavailable: our own killTree of a session that could not start ends with code null, so it counts without a non-zero code.
@@ -399,9 +422,27 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           let reason = via ? null : 'agent advertises neither session/resume nor session/load';
           if (via) {
             replaying = via === 'session/load';
-            try { s = (await request(via, { sessionId: resume, ...sessionParams })) ?? {}; sessionId = resume; }
-            catch (e) { reason = `${via} failed: ${e.message}`; }
-            replaying = false;
+            try {
+              const params = { sessionId: resume, ...sessionParams };
+              for (let attempt = 0; ; attempt++) {
+                try {
+                  s = (await request(via, params)) ?? {};
+                  sessionId = resume;
+                  break;
+                } catch (e) {
+                  lifetime.signal.throwIfAborted();
+                  if (!e.activeWriter || attempt === RESUME_RETRY_DELAYS_MS.length) {
+                    const attempts = attempt ? ` after ${attempt + 1} attempts` : '';
+                    reason = `${via} failed${attempts}: ${e.message}`;
+                    break;
+                  }
+                  // Park frees the runner slot while the previous process is still shutting down.
+                  await delay(RESUME_RETRY_DELAYS_MS[attempt], undefined, { signal: lifetime.signal });
+                }
+              }
+            } finally {
+              replaying = false;
+            }
           }
           if (s) pendingSystem = ''; // the restored session already has its system prompt
           else {
@@ -481,10 +522,12 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
+        sessionReady = true;
         emit('session', { sessionId, model: current, mode: s.modes?.currentModeId, modes: (s.modes?.availableModes ?? []).map((m) => m.id), models: (s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }))).map((m) => m.modelId ?? m.id).filter(Boolean) });
       })();
       let failed = null;
       ready.catch((e) => {
+        if (lifetime.signal.aborted) return; // kill or process exit already owns teardown
         // A session that never came up is dead: surface it and end the process so the agent reads as exited, not "starting".
         failed = e;
         lastError = e.message;
@@ -616,9 +659,19 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         cancel() {
           for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
           if (promptInFlight) cancelling = true;
-          if (sessionId) write({ method: 'session/cancel', params: { sessionId } });
+          if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
         },
-        kill() { stopped = true; killTree(child); },
+        kill() {
+          if (lifetime.signal.aborted) return;
+          stopped = true;
+          lifetime.abort(new Error('process stopped'));
+          if (def?.gracefulStdioShutdown && sessionReady && !promptInFlight) {
+            // codex-acp handles EOF by shutting down app-server, which releases the thread writer.
+            shutdownTimer = setTimeout(() => killTree(child), STDIO_SHUTDOWN_GRACE_MS);
+            shutdownTimer.unref();
+            child.stdin.end();
+          } else killTree(child);
+        },
       };
     },
   };
