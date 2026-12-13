@@ -567,9 +567,9 @@ test("L2r2: evaluateLead releases its once-only claim when setLabels fails, so t
     const old = lead(w);
     let fail = true;
     const c = coordinator(w, { setLabels: async (id, labels, name) => { if (fail) throw new Error("label boom"); return w.updateAgent(id, { name, labels }); } });
-    await assert.rejects(c.evaluateLead(old, { usedTokens: 150_000 }), /label boom/);
+    await assert.rejects(c.evaluateLead(old, { usedTokens: 100_000 }), /label boom/);
     fail = false;
-    const r = await c.evaluateLead(w.agents.get("rn-lead1"), { usedTokens: 150_000 });
+    const r = await c.evaluateLead(w.agents.get("rn-lead1"), { usedTokens: 100_000 });
     assert.equal(r.stage, "flag-150");
     assert.equal(r.triggered, true, "retried instead of being stuck as already-flagged");
   } finally { w.cleanup(); }

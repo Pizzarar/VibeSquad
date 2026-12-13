@@ -12,7 +12,7 @@ export const TEMPLATE_DEFAULTS = {
   color: "#00f0ff",
   brainstormWarnTokens: 80_000,
   brainstormRestartTokens: 150_000,
-  leadFlagTokens: 150_000,
+  leadFlagTokens: 100_000,
   leadAutoHandoffTokens: 250_000,
   leadHardCapTokens: 300_000,
 };

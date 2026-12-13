@@ -6,7 +6,7 @@ import test from "node:test";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createCompactor, compactSpendFromLog, canCompact, compactCommand, COMPACTED_AT_LABEL, COMPACT_TIMEOUT_MS, BUDDY_COMPACT_FOCUS, LEAD_COMPACT_FOCUS } from "../server/compact-step.mjs";
-import { compactNotAttempted } from "../server/compact-crossing.mjs";
+import { compactNotAttempted, createCrossingTracker } from "../server/compact-crossing.mjs";
 import { LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
@@ -69,7 +69,7 @@ function setup(mode) {
     log: ({ agent, text, teamId, laneId }) => appendVsLogEntry({ teamId, laneId, agent, type: "metric", text }),
   });
   const restarts = [];
-  const watch = () => startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor, restartBuddy: async (b) => { restarts.push(b); } });
+  const watch = () => startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor, compactCrossing: createCrossingTracker(), restartBuddy: async (b) => { restarts.push(b); } });
   const laneLog = () => { const p = join(dir, "home", "logs", "t--l.jsonl"); return existsSync(p) ? readFileSync(p, "utf8") : ""; };
   return { dir, r, compactor, restarts, watch, laneLog };
 }
@@ -325,7 +325,7 @@ for (const [label, extra] of [["errored", { status: "error" }], ["lost", { statu
     assert.equal(compacts(r).length, 0);
     const l = r.agents.get("rn-le").labels;
     assert.equal(l["vs.compacted-at"], undefined);
-    assert.equal(l["handoff-nudged"] ?? l["handoff-flagged"], "1", "the 150k soft stage ran");
+    assert.equal(l["handoff-nudged"] ?? l["handoff-flagged"], "1", "the 100k soft stage ran");
     w.stop();
   });
 }
