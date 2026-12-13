@@ -57,7 +57,8 @@ const restartSet = (owner, extra = {}) => ({
   lane: "vibesquad",
   createdAt: new Date(T0).toISOString(),
   stallMin: 15,
-  items: [{ kind: "restart", ref: "next", state: "pending", since: new Date(T0).toISOString() }],
+  // A no-ref `vs watch --restart` item armed with no request open (unbound); H1b cases set `request`/`ref` explicitly.
+  items: [{ kind: "restart", ref: "", state: "waiting", since: new Date(T0).toISOString() }],
   pings: [],
   ...extra,
 });
@@ -112,7 +113,8 @@ async function runToDone(w, home, result = {}) {
 
 test("idea-1856 (a): requesterHasRestartWatch: armed or fired-since-request restart sets count; old, cancelled, other-owner and non-restart sets do not", () => {
   const home = tmp();
-  const req = { requestedBy: "rn-ove", createdAt: new Date(T0).toISOString() };
+  // The request as notifyClosed sees it: done, with its restart record (finished after the watch was armed).
+  const req = { id: "rr-20261211100000-aaaa", requestedBy: "rn-ove", createdAt: new Date(T0).toISOString(), state: "done", firedAt: new Date(T0 + MIN).toISOString(), result: { file: "/h/restart-x.json", ok: true, finishedAt: new Date(T0 + 4 * MIN).toISOString() } };
   assert.equal(requesterHasRestartWatch(req, { home }), false, "no watches.json");
 
   writeWatches(home, [restartSet("rn-ove")]);
@@ -170,6 +172,69 @@ test("idea-1856 (a) control: with no restart watch the requester gets its own ou
   assert.match(closes[1][2], /^restart-done: the VS restart finished .*You requested it; there is no hold to lift\.$/);
   assert.doesNotMatch(closes[1][2], /Lift your/i);
   assert.equal(readRestartRequest(home).wake.requester, "rn-ove");
+});
+
+// ---- H1b (PLAN_INBOX_1212H, idea-2268, Gemini rn-c5c368a94b2a M1): only a watch that will report THIS request counts ---
+
+const RID = "rr-20261211100000-aaaa";
+const iso = (ms) => new Date(ms).toISOString();
+const doneReq = (over = {}) => ({ id: RID, requestedBy: "rn-ove", createdAt: iso(T0), state: "done", firedAt: iso(T0 + 10 * MIN), result: { file: "/h/restart-r.json", ok: true, finishedAt: iso(T0 + 14 * MIN) }, ...over });
+const restartItem = (over = {}) => ({ kind: "restart", ref: "", state: "waiting", since: iso(T0), ...over });
+
+test("H1b (1): a restart item bound to another request, or with an explicit ref, never reports this request", () => {
+  const home = tmp();
+  writeWatches(home, [restartSet("rn-ove", { items: [restartItem({ request: "rr-20261211090000-bbbb", requestAt: iso(T0 - 60 * MIN) })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), false, "bound to an older request");
+  writeWatches(home, [restartSet("rn-ove", { items: [restartItem({ ref: "restart-2026-12-11T09-00-00-000Z.json" })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), false, "an explicit ref to another restart record");
+  writeWatches(home, [restartSet("rn-ove", { items: [restartItem({ request: RID, requestAt: iso(T0) })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), true, "bound to this request");
+});
+
+test("H1b (2): a watch that fired after the request was queued but before it fired reported something else", () => {
+  const home = tmp();
+  // Queued at T0 for a window; an unrelated restart watch fired at T0+5m; the request fired at T0+10m.
+  writeWatches(home, [restartSet("rn-ove", { firedAt: iso(T0 + 5 * MIN), items: [restartItem({ state: "done", doneAt: iso(T0 + 5 * MIN) })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), false);
+  writeWatches(home, [restartSet("rn-ove", { firedAt: iso(T0 + 14 * MIN), items: [restartItem({ state: "done", doneAt: iso(T0 + 14 * MIN) })] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), true, "fired after this request fired: its record");
+});
+
+test("H1b (3): an unbound restart watch never reports an abort with no restart record, nor a build-stamp abort it reads as ok", () => {
+  const home = tmp();
+  writeWatches(home, [restartSet("rn-ove")]);
+  const noResult = doneReq({ state: "aborted", abortReason: "no restart result within 3h of the fire", result: undefined });
+  assert.equal(requesterHasRestartWatch(noResult, { home }), false, "aborted with no restart record: the unbound item waits on");
+  const preFire = doneReq({ state: "aborted", abortReason: "aborted by owner", firedAt: undefined, result: undefined });
+  assert.equal(requesterHasRestartWatch(preFire, { home }), false, "aborted before firing");
+  const stamp = doneReq({ state: "aborted", abortReason: "restart-done FAILED (build-stamp mismatch; runtime 9ca3c0c != tip 10351c0)", result: { file: "/h/restart-r.json", ok: false, degraded: true, finishedAt: iso(T0 + 14 * MIN) } });
+  assert.equal(requesterHasRestartWatch(stamp, { home }), false, "the unbound item reads the ok:true record as restart ok");
+  const failed = doneReq({ state: "aborted", abortReason: "the restart failed: boom", result: { file: "/h/restart-r.json", ok: false, finishedAt: iso(T0 + 14 * MIN) } });
+  assert.equal(requesterHasRestartWatch(failed, { home }), true, "a failed record: the unbound item reports restart-failed");
+  // A watch bound to this request reports every outcome (H1: request-aborted / restart-failed / restart ok).
+  writeWatches(home, [restartSet("rn-ove", { items: [restartItem({ request: RID, requestAt: iso(T0) })] })]);
+  for (const r of [noResult, preFire, stamp, failed]) assert.equal(requesterHasRestartWatch(r, { home }), true, r.abortReason);
+  // An unbound item that already finished on an earlier restart (set still armed on other items) reports nothing new.
+  writeWatches(home, [restartSet("rn-ove", { items: [restartItem({ state: "done", doneAt: iso(T0 - MIN) }), { kind: "agent", ref: "rn-x", state: "waiting", since: iso(T0) }] })]);
+  assert.equal(requesterHasRestartWatch(doneReq(), { home }), false);
+});
+
+test("H1b (3) loop: a request that aborts with no restart record still tells a requester whose only watch is an unbound --restart", async () => {
+  const home = tmp();
+  writeWatches(home, [restartSet("rn-ove", { createdAt: iso(T0 - MIN), items: [restartItem({ since: iso(T0 - MIN) })] })]);
+  const w = world(home);
+  request(home);
+  const loop = w.loop();
+  assert.equal((await loop.tick()).state, "draining");
+  w.held = NO_HELD();
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "firing");
+  const asks = w.sends().length;
+  w.now += 3 * 3600_000 + MIN; // no restart record ever lands: the firing timeout aborts it
+  assert.equal((await loop.tick()).state, "aborted");
+  const closes = w.sends().slice(asks);
+  assert.deepEqual(closes.map((c) => c[1]), ["rn-bug", "rn-ove"], closes.map((c) => c.join(" ")).join("\n"));
+  assert.match(closes[1][2], /which you requested, (?:FAILED|was aborted).*no restart result within 3h/);
 });
 
 // ---- (b) doneBroadcastLeads dedupe ------------------------------------------------------------------------------------
