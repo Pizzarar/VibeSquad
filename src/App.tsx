@@ -1561,7 +1561,7 @@ export function App() {
     perfEndPainted("switch-team", teamId, `agents=${agents.size}`);
   }, [teamId, agents.size]);
 
-  // Lead 150k flag + nudge: server/token-watch.mjs owns it (it must also message the lead). The browser used to pre-set
+  // Lead 100k flag + nudge: server/token-watch.mjs owns it (it must also message the lead). The browser used to pre-set
   // handoff-flagged here, which made the coordinator think the nudge had gone out.
 
   useEffect(() => {

@@ -72,28 +72,33 @@ const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: 
 const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
 
-test("lead: one soft nudge + needs-you at 150k, none again after a restarted watcher", async () => {
+test("lead: one soft nudge + needs-you at 100k without compacting, none again after restart", async () => {
   const rootDir = makeRoot();
   const r = makeRunner();
-  r.agents.set("rn-lead", lead("rn-lead"));
-  let w = startTokenWatcher({ runner: r, rootDir });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT - 1);
+  const attempts = [];
+  const compactor = { run: async (...args) => { attempts.push(args); } };
+  r.agents.set("rn-lead", { ...lead("rn-lead"), provider: "claude" });
+  let w = startTokenWatcher({ runner: r, rootDir, compactor });
+  r.usage("rn-lead", 99_999);
   await tick();
   assert.equal(r.sent.length, 0);
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 20);
+  r.usage("rn-lead", 100_000);
+  await tick();
+  r.usage("rn-lead", 100_020);
   await tick();
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
-  assert.equal(r.sent[0].steerOnly, true, "idea-353: the 150k wrap-up first tries a steer (joins an open turn, no new turn)");
+  assert.equal(r.sent[0].steerOnly, true, "idea-353: the 100k wrap-up first tries a steer (joins an open turn, no new turn)");
   assert.equal(r.agents.get("rn-lead").labels["handoff-flagged"], "1");
-  assert.ok(r.agents.get("rn-lead").labels["needs-you"]);
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "Lead at 100k+ tokens: wrap up and hand off at a good stopping point");
   // server restart: new watcher over the same labels, roster replay + more usage
   w.stop();
-  w = startTokenWatcher({ runner: r, rootDir });
+  w = startTokenWatcher({ runner: r, rootDir, compactor });
   r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }] });
-  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 30);
+  r.usage("rn-lead", 100_030);
   await tick();
   assert.equal(r.sent.length, 1);
+  assert.deepEqual(attempts, []);
+  assert.equal(r.agents.get("rn-lead").labels["vs.compact-stage"], undefined);
   w.stop();
 });
 
@@ -561,17 +566,12 @@ test("G2: an agy lead is measured in working tokens (meter minus the fixed pream
   const rootDir = makeRoot();
   const r = makeRunner();
   r.agents.set("rn-agy-lead", { ...lead("rn-agy-lead"), provider: "antigravity-cli" });
-  // K2b: agy compacts first now; a failed compaction falls through to the nudge, so the stub pins the working-token gate.
-  const tries = [];
-  const compactor = { run: async (a, o) => { tries.push(o.cap); return { outcome: "failed", reason: "test" }; } };
-  const w = startTokenWatcher({ runner: r, rootDir, compactor });
+  const w = startTokenWatcher({ runner: r, rootDir });
   r.usage("rn-agy-lead", LEAD_FLAG_DEFAULT + 10); // raw over the flag, working tokens under it: no nudge
   await tick();
   assert.equal(r.sent.length, 0, "agy lead under the preamble-adjusted flag is not nudged");
-  assert.equal(tries.length, 0, "nor compacted");
   r.usage("rn-agy-lead", LEAD_FLAG_DEFAULT + PROVIDER_PREAMBLE_TOKENS["antigravity-cli"] + 10);
   await tick();
-  assert.deepEqual(tries, [LEAD_FLAG_DEFAULT]);
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE], "nudged once working tokens pass the flag");
   w.stop();
 });

@@ -132,10 +132,10 @@ export const ROLE_TABLE = deepFreeze({
   },
   "art-painter": {
     name: "Art Painter",
-    tier: "top",
+    tier: "mid", // Tier A stakes select the top rung.
     providers: roleChain("art-painter"),
     modes: {
-      claude: { modeId: "auto", effort: "medium" }, // Art Painter - Opus
+      claude: { modeId: "auto", effort: "medium" }, // Art Painter defaults to Sonnet.
       "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Art Director - Gemini
       opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
     },

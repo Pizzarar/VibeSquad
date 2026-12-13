@@ -96,6 +96,9 @@ test("vs profiles roles carry their ladder rung per provider; --roles --json has
   const j = JSON.parse(run(["--roles", "--json"]).stdout);
   const impl = j.roles.find((x) => x.key === "implement");
   assert.equal(impl.rungs.claude, j.ladder.claude[impl.tier].model + "/" + j.ladder.claude[impl.tier].effort);
+  const painter = j.roles.find((x) => x.key === "art-painter");
+  assert.equal(painter.tier, "mid");
+  assert.equal(painter.rungs.claude, "claude-sonnet-5-5/medium");
   const out = run([]).stdout;
   assert.doesNotMatch(out, /^(Implement|Lead|Planner|Review) - \w+ · /m);
 });

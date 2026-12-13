@@ -2,7 +2,7 @@
 // except the sub-account labels.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { providerBoxes, boxStatus, providerLimitText, overviewMeter, fillBarTone, drainBarTone } from "../src/usageHelpers.ts";
+import { providerBoxes, boxStatus, boxPlanStatusLines, providerLimitText, overviewMeter, fillBarTone, drainBarTone } from "../src/usageHelpers.ts";
 
 const NOW = Date.parse("2026-12-12T16:00:00Z");
 const iso = (ms) => new Date(ms).toISOString();
@@ -192,4 +192,22 @@ test("usa-87 f1: a bar is stale by the server's rule (5h; a weekly with its rese
 test("usa-87 f1: Providers tab / box share the same status function; squad tag is a UI string (see e2e)", () => {
   const rows = [row("a", { limits: [lim("a", "weekly", 95)] }), row("b", { limits: [lim("b", "weekly", 10)] })];
   for (const b of providerBoxes(rows, NOW)) assert.equal(boxStatus(b.row, NOW), b.status);
+});
+
+test("OpenCode Go keeps its own status and activity when DeepSeek API is capped", () => {
+  const limits = ["5h", "weekly", "monthly"].map((window) => lim("opencode-go", window, 0, { pool: "opencode-go" }));
+  const [box] = providerBoxes([row("opencode", {
+    status: "capped", limits,
+    subAccounts: [
+      { id: "deepseek", label: "DeepSeek API", billing: "api", status: "capped", limits: [], spendTodayUsd: 0, spend7dUsd: 0 },
+      { id: "opencode-go", label: "OpenCode Go", billing: "plan", status: "ok", limits, spendTodayUsd: 0, spend7dUsd: 0, tokensToday: 31_452 },
+    ],
+  })], NOW);
+  assert.equal(box.status, "capped");
+  assert.equal(box.statusScope, "DeepSeek API");
+  assert.deepEqual(boxPlanStatusLines(box.subs).map((line) => line.text), ["OpenCode Go · ok"]);
+  const go = box.subs.find((sub) => sub.key === "account|opencode-go");
+  assert.equal(go.account.spendTodayText, "$0 · 31.5k tokens");
+  assert.deepEqual(go.bars.map((bar) => bar.leftPct), [100, 100, 100]);
+  assert.deepEqual(box.bars, []);
 });
