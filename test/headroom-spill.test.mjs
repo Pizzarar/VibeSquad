@@ -7,7 +7,7 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { poolIds, rankSpill, spillCost } from "../server/headroom-spill.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { usageFromLimits, QUOTA_READING_MAX_AGE_MS } from "../server/limits-read.mjs";
-import { clearCustomProviders, DEFAULT_TIER_LADDER, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
+import { clearCustomProviders, DEFAULT_TIER_LADDER, LOCAL_MODEL_ROUTES, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
 import { poolQuota, resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
@@ -269,6 +269,36 @@ test("legacy automatic fallback excludes a top-only candidate on normal and mech
   const mechanical = resolveProfileWithFailover(source, [source, top], usage, { stakes: "mechanical" });
   assert.equal(mechanical.profile.model, DEFAULT_TIER_LADDER[opus.pool].cheap.model);
   assert.equal(resolveProfileWithFailover(source, [source, top], usage, { stakes: "tierA-invariant" }).profile.model, top.model);
+});
+
+test("a role pin to an unrestricted active model admits an image request", () => {
+  const row = modelRows().find(row => row.status === "active" && !row.modalities);
+  const override = { provider: row.pool, model: row.id };
+  const hit = roleSpawnProfile(role, { override, modality: "image" });
+  assert.equal(hit.profile?.model, row.id);
+});
+
+test("a local model prefix is pinned to the canonical model reserved for its lineage pool", async () => {
+  const [model, { runner }] = Object.entries(LOCAL_MODEL_ROUTES)[0];
+  const row = modelRows().find(row => row.id.startsWith(`${model}/`));
+  assert.equal(ROUTE_POOLS[row.pool].modelPrefix, undefined);
+  const slots = createDispatchSlots();
+  let create;
+  const stop = createPlugin({
+    startWatcher: false, usageProviders: [sample(row.pool, 10)], dispatchSlots: slots, cappedProviders: {},
+  })({
+    before(name, fn) { if (name === "agent.create") create = fn; return () => {}; },
+    on() { return () => {}; },
+  });
+  try {
+    let settle;
+    const request = { config: { cwd: dir, provider: runner, model, title: "Local caller model" }, labels: { role: "worker" } };
+    const output = await create({ request, onDispatch: callback => { settle = callback; } });
+    assert.equal(output?.config.model, row.id);
+    await settle("local-caller");
+    assert.equal(slots.state(row.pool, "worker", true).count, 1);
+    await slots.finish("local-caller");
+  } finally { stop(); }
 });
 
 test("a role pin to a text-only model refuses an image request", () => {

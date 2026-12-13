@@ -9,7 +9,7 @@ import path from 'node:path';
 import { Runner, defaultAdapters } from '../runner/runner.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { RunnerBackend, providerFaultOf, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
-import { ACP_PROVIDERS, CODEX_FALLBACK_MODELS, codexAcpLaunch, createAcpAdapter, modelUnavailableMessage, pickModel, redactStderr, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
+import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, modelUnavailableMessage, pickModel, redactStderr, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
@@ -85,6 +85,43 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
   });
 }
 
+test('ACP does not send a queued prompt when the requested model cannot be set', async t => {
+  const provider = Object.keys(ACP_PROVIDERS).find(provider => ACP_PROVIDERS[provider].allowsUnlistedModel);
+  const model = 'requested';
+  const current = 'default';
+  const modelOption = value => ({ id: 'model', currentValue: value, options: [current, model].map(value => ({ value })) });
+
+  for (const [label, session, error, result, message] of [
+    ['set_model rejects', { models: { currentModelId: current, availableModels: [current, model].map(modelId => ({ modelId })) } },
+      { code: -32602, message: 'rejected' }, undefined, /set model requested failed:.*rejected/],
+    ['set_config_option reports the default', { configOptions: [modelOption(current)] },
+      undefined, { configOptions: [modelOption(current)] }, /agent reported model default/],
+    ['no model selector', {}, undefined, undefined, /does not offer "requested"/],
+  ]) {
+    await t.test(label, async () => {
+      const spawnImpl = fakeSpawn((m, child) => {
+        const reply = result => child.push({ jsonrpc: '2.0', id: m.id, result });
+        if (m.method === 'initialize') reply({});
+        if (m.method === 'session/new') reply({ sessionId: 'S', ...session });
+        if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, error });
+        if (m.method === 'session/set_config_option') reply(result);
+      });
+      const adapter = createAcpAdapter({ spawnImpl, provider, mcp: false, resolved: { file: '/bin/fake', args: [] } });
+      const events = [];
+      let exited;
+      const exit = new Promise(resolve => { exited = resolve; });
+      const handle = adapter.start({
+        model, cwd: '.', meta: {}, emit: (type, data) => events.push({ type, ...data }), onExit: exited,
+      });
+      handle.send('first prompt');
+      await assert.rejects(handle.ready, message);
+      assert.equal((await exit).modelUnavailable, true);
+      assert.ok(!spawnImpl.last.written.some(m => m.method === 'session/prompt'));
+      assert.ok(!events.some(e => e.type === 'session'));
+    });
+  }
+});
+
 test('Antigravity prefers Hydrogen Low and falls back to advertised Neon Low', async () => {
   for (const hasHydrogen of [true, false]) {
     const models = ['gemini-4-neon-medium', 'gemini-4-neon-low'];
@@ -131,7 +168,7 @@ test('antigravity-cli spawn with profile modeId "default" gets approvals and set
   const calls = [];
   const rc = { requireRunning: async () => {}, request: async (method, route, body) => { if (method === 'POST') { calls.push(body); return { id: runner.create(body) }; } return runner.status(route.split('/')[2]); } };
   const backend = new RunnerBackend({ client: rc, buildPrefix: async () => '' });
-  await backend.createAgent({ config: { provider: 'antigravity-cli', model: 'gemini-4-argon', modeId: 'default', cwd: '.' }, prompt: 'x', labels: { role: 'worker' } });
+  await backend.createAgent({ config: { provider: 'antigravity-cli', modeId: 'default', cwd: '.' }, prompt: 'x', labels: { role: 'worker' } });
   await tick(); await tick(); await tick();
   assert.equal(calls[0].meta.permissionMode, undefined);
   assert.equal(calls[0].meta.acpMode, 'default');
@@ -170,19 +207,20 @@ test('acp cancel drops prompts queued behind the cancelled one', async () => {
   assert.equal(runner.status(id).status, 'idle');
 });
 
-test('codex-style agent (model as a configOption): model set via session/set_config_option, unlisted id falls back to a catalog model', async () => {
+test('an advertised model is set via session/set_config_option', async () => {
+  const model = 'requested';
+  const provider = Object.keys(ACP_PROVIDERS).find(provider => ACP_PROVIDERS[provider].allowsUnlistedModel);
   const spawnImpl = fakeSpawn((m, child) => {
     if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
-    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'gpt-5.5', options: [{ value: 'gpt-5.4' }, { value: 'gpt-5.3-codex' }] }] } });
+    if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', configOptions: [{ id: 'model', category: 'model', currentValue: 'default', options: [{ value: model }] }] } });
     if (m.method === 'session/set_config_option') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
   });
-  const runner = new Runner({ dir: tmp(), adapters: { codex: fakeAdapter(spawnImpl, 'codex') } });
-  const id = runner.create({ provider: 'codex', model: 'gpt-5.6-sol', cwd: '.' });
+  const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+  const id = runner.create({ provider, model, cwd: '.' });
   await tick(); await tick(); await tick();
   const set = spawnImpl.last.written.find((m) => m.method === 'session/set_config_option');
-  assert.deepEqual(set.params, { sessionId: 'S', configId: 'model', value: 'gpt-5.4' });
-  assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, 'gpt-5.4');
-  assert.ok(runner.timeline(id).some((e) => e.type === 'stderr' && /"gpt-5.6-sol" not in .*catalog; using gpt-5.4/.test(e.line)));
+  assert.deepEqual(set.params, { sessionId: 'S', configId: 'model', value: model });
+  assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, model);
 });
 
 test('rpcErrorText: data detail wins, else stderr tail, else bare message', () => {
@@ -555,7 +593,7 @@ test('fix1: resumed session skips the context-delta estimate on its first turn (
     if (m.method === 'session/prompt') { upd(child, { sessionUpdate: 'usage_update', used: 90000, size: 1000000 }); child.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); }
   });
   const events = [];
-  fakeAdapter(spawnImpl, 'opencode').start({ cwd: '.', model: 'deepseek/deepseek-v4-pro', resume: 'S0', emit: (type, d) => events.push({ type, ...d }), onExit() {} }).send('hi');
+  fakeAdapter(spawnImpl, 'opencode').start({ cwd: '.', resume: 'S0', emit: (type, d) => events.push({ type, ...d }), onExit() {} }).send('hi');
   await tick(); await tick(); await tick();
   assert.equal(events.filter((e) => e.type === 'turn_done').length, 1);
   assert.equal(events.some((e) => e.type === 'usage' && e.estimated), false);
@@ -1089,37 +1127,17 @@ test('codex without a requested model keeps the session default even when the ol
   assert.equal(r.set, undefined);
   assert.equal(r.tl.find((e) => e.type === 'session').model, 'gpt-6.2-sol');
 });
-test('codex fallback: no catalog id advertised -> the session current model (when advertised), else the first advertised; log names the provider', async () => {
-  // flash-gone r1 (Review-Opus rn-191d29dea869 finding 1): the session's own working default beats advertised[0]
-  const r = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2', 'cur']);
-  assert.equal(r.set, undefined, 'already the session model: no set_config_option');
-  assert.equal(r.tl.find((e) => e.type === 'session').model, 'cur');
-  assert.ok(r.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using cur/.test(e.line)));
-  // current not advertised -> advertised[0]
-  const r2 = await cfgModelRun('codex', 'gpt-5.5', ['zeta-1', 'zeta-2']);
-  assert.equal(r2.set, 'zeta-1');
-  assert.ok(r2.tl.some((e) => e.type === 'stderr' && /"gpt-5.5" not in codex's catalog; using zeta-1/.test(e.line)));
-});
-test('codex fallback: the advertised current model wins; else GPT-6.x census ids (CODEX_FALLBACK_MODELS order); else advertised[0]', async () => {
-  assert.deepEqual(CODEX_FALLBACK_MODELS.slice(0, 3), ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-sol']);
-  // r2: current model first when advertised (the new package's list is the account's real catalog), even over a catalog id
-  const cur = await cfgModelRun('codex', 'gpt-5.5', ['cur', 'gpt-6.1-sol', 'gpt-6.3-astra']);
-  assert.equal(cur.set, undefined);
-  assert.equal(cur.tl.find((e) => e.type === 'session').model, 'cur');
-  // current not advertised -> catalog order
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.1-sol', 'gpt-6.3-astra'])).set, 'gpt-6.3-astra');
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['x', 'gpt-6.2-sol[medium]'])).set, 'gpt-6.2-sol[medium]');
+test('an explicit model missing from the catalog cannot fall back to its current model', async () => {
+  const r = await cfgModelRun(Object.keys(ACP_PROVIDERS).find(provider => ACP_PROVIDERS[provider].allowsUnlistedModel), 'missing', ['cur', 'other']);
+  assert.equal(r.set, undefined);
+  assert.ok(r.tl.some(e => e.type === 'error' && e.message.includes('does not offer "missing"')));
+  assert.ok(!r.tl.some(e => e.type === 'session'));
 });
 test('codex cannot substitute a trial for an unavailable automatic Sol rung', async () => {
   const r = await cfgModelRun('codex', 'gpt-6.2-sol', ['gpt-6.3-astra'], 'gpt-6.3-astra');
   assert.equal(r.set, undefined);
   assert.ok(r.tl.some(e => e.type === 'stderr' && e.line.includes('gpt-6.2-sol')));
   assert.ok(!r.tl.some(e => e.type === 'session'));
-});
-test('codex fallback: bracketed catalog ids match (gpt-5.4[medium]); gpt-5.3-codex is second choice', async () => {
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.4[low]', 'gpt-5.4[medium]'])).set, 'gpt-5.4[medium]');
-  assert.equal((await cfgModelRun('codex', 'gpt-5.5', ['a', 'gpt-5.3-codex'])).set, 'gpt-5.3-codex');
-  assert.equal(pickModel('gpt-5.4', [{ modelId: 'gpt-5.4[high]' }]), 'gpt-5.4[high]');
 });
 test('config-option agent with an empty list trusts the profile; a non-codex provider with a list that misses hits the model-unavailable guard', async () => {
   assert.equal((await cfgModelRun('codex', 'gpt-5.6-sol', [])).set, 'gpt-5.6-sol');
@@ -1170,8 +1188,10 @@ test('model guard: a hit is unchanged (exact id, bare family -> -medium variant,
   assert.equal(cur.set, undefined);
   assert.ok(!cur.tl.some((e) => e.type === 'error'));
 });
-test('model guard: an empty advertised list trusts the profile (no guard, no failover)', async () => {
-  const r = await modelsRun('antigravity-cli', 'gemini-3.8-flash', [], 'gemini-4-neon-high');
+test('model guard: an empty advertised list with a selector still applies the requested model', async () => {
+  const provider = Object.keys(ACP_PROVIDERS)[0];
+  const r = await modelsRun(provider, 'requested', [], 'default');
+  assert.equal(r.set, 'requested');
   assert.ok(!r.tl.some((e) => e.type === 'error' || e.type === 'exit' || (e.type === 'stderr' && /model unavailable/.test(e.line))));
 });
 test('redactStderr / rpcErrorText: token-like strings never reach the error text', () => {

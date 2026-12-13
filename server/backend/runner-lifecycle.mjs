@@ -8,6 +8,7 @@ import { isRunnerId, logHooksUnavailable } from "./runner-backend.mjs";
 const HOOK_FOR = {
   created: "agent.created",
   archived: "agent.archived",
+  closed: "agent.closed",
   abandoned: "agent.abandoned",
   turn_started: "agent.turn_started",
   turn_ended: "agent.turn_ended",

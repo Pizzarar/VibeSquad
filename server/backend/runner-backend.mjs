@@ -566,7 +566,7 @@ export function markQuotaTurn(t, msg) {
  * session-new errors in that window while its log status is still unknown), and an error/exit there is a failed turn.
  */
 export function reduceTurn(t, e) {
-  const inTurn = t.status === "running" || t.status === "initializing" || !!t.awaiting;
+  const inTurn = t.status === "running" || !!t.awaiting;
   // A fresh prompt opens a new awaited turn. `errored` stays (the shown status keeps "error" until that turn runs); only
   // `errSinceInput` (idea-868: did THIS prompt's wait see an error) starts over.
   if (e.type === "input") { if (!inTurn) t.errSinceInput = false; t.awaiting = true; return null; }
@@ -1127,22 +1127,16 @@ export class RunnerBackend {
           prompt: initialPrompt || prompt || undefined,
           ...(Object.keys(labels).length ? { labels: { ...labels } } : {}),
         };
-        let hookFailed = false;
         let out;
         try {
-          out = await host.before("agent.create", { request, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } }).catch((err) => {
-            if (err?.spawnRefused) throw err;
-            hookFailed = true;
-            console.warn(`[vibesquad] runner spawn hook failed: ${err}`);
-            return undefined;
-          });
+          out = await host.before("agent.create", { request, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } });
         } finally { mark("hk"); }
         const next = out ?? request;
         config = next.config ?? config;
         env = next.env ?? env;
         labels = next.labels ?? labels;
         // Tell agent.created (another process: the VS server) that this spawn already had its profile enforced here.
-        if (!hookFailed) labels = { ...labels, "vs.spawn-configured": "1" };
+        labels = { ...labels, "vs.spawn-configured": "1" };
       }
       if (dispatchToken) labels = { ...labels, "vs.dispatch-lease": dispatchToken };
       const meta = { title: config.title, labels: {} };
@@ -1580,6 +1574,7 @@ export class RunnerBackend {
    *   { kind: 'created' | 'turn_started', agentId, agent }
    *   { kind: 'turn_ended', agentId, agent, turnId, outcome }   outcome: { kind: 'completed' | 'cancelled' } | { kind: 'failed', error: { message } }
    *   { kind: 'abandoned', agentId, agent }   an unwedge closed a stuck resume
+   *   { kind: 'closed', agentId, agent }   the agent exited cleanly outside a turn
    *   { kind: 'upstream_exit', agentId, agent, error, ts }   the agent exited on an upstream model-API failure (idea-442/504)
    *     (+ quota: true: its turn ended on agy's quota notice instead, the agent is parked, not exited; idea-1077)
    * Returns the unsubscribe.
@@ -2042,6 +2037,8 @@ export class RunnerBackend {
       if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
       if (!emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
+      } else if (!emittedUpstream && !lifecycle && e.code === 0 && !e.error) {
+        this.emitEvent({ kind: "closed", agentId: id, agent: shown });
       }
     }
     if (e.type === "exit") await this.refreshLaneWhosHere(agent.labels?.lane);

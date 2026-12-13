@@ -435,7 +435,8 @@ function teamLogAll() {
 async function bootCtl({ delayStream = 0 } = {}) {
   const ctl = { held: null, runner: null };
   const adapter = {
-    start({ emit, id }) {
+    start({ emit, id, onExit }) {
+      ctl.exit = onExit;
       return {
         send(text) {
           if (text.startsWith('ERR:')) { emit('error', { message: 'init failed' }); return; } // fails before any "running"
@@ -903,6 +904,55 @@ test("an idle runner archive releases the dispatch lease without a turn ending",
       slots.refresh();
       return slots.state(pool, "worker", true).count === 0;
     }, 6000, "dispatch lease release on idle archive");
+  } finally { await b.close(); }
+});
+
+test("a clean promptless exit releases the dispatch lease without ending a turn", async () => {
+  const b = await bootCtl();
+  const slots = createDispatchSlots();
+  try {
+    const lc = await startRunnerLifecycle({ runner: b.backend, startWatcher: false, deps: { dispatchSlots: slots } });
+    b.tap(lc);
+    const { provider, model } = req().config;
+    const id = b.runner.create({ provider, model, cwd: b.home });
+    await until(async () => b.count("agent.created", id) === 1 && (await b.backend.getAgent(id)).status === "idle");
+    await slots.reserve(provider, "worker", { usedPct: 10, hard: 95 }, id);
+    assert.equal(slots.state(provider, "worker", true).count, 1);
+
+    b.ctl.exit({ code: 0 });
+    await until(() => slots.state(provider, "worker", true).count === 0, 6000, "dispatch lease release on clean exit");
+    assert.equal(b.count("agent.closed", id), 1);
+    assert.equal(b.count("agent.turn_ended", id), 0);
+    assert.equal(b.count("agent.archived", id), 0);
+    assert.equal(b.count("agent.upstream_exit", id), 0);
+  } finally { await b.close(); }
+});
+
+test("an attached spawn hook error refuses creation while a bare backend can create", async () => {
+  const b = await bootCtl();
+  try {
+    const error = new Error("spawn admission unavailable");
+    let released = false;
+    const opts = { client: b.backend.rc, rootDir: ROOT };
+    const attached = new RunnerBackend({
+      ...opts,
+      hooks: {
+        async before(name, { onDispatch }) {
+          assert.equal(name, "agent.create");
+          onDispatch(async id => { assert.equal(id, undefined); released = true; }, "test-lease");
+          throw error;
+        },
+      },
+    });
+    const request = req({}, { initialPrompt: undefined });
+    await assert.rejects(attached.createAgent(request), err => err === error);
+    assert.equal(released, true);
+    assert.deepEqual(await b.backend.listAgents(), []);
+
+    const bare = new RunnerBackend({ ...opts, hooks: false });
+    const agent = await bare.createAgent(request);
+    assert.ok(agent.id);
+    assert.equal((await bare.listAgents()).length, 1);
   } finally { await b.close(); }
 });
 

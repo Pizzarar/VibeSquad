@@ -347,7 +347,7 @@ test("agy spawn overrides keep Gemini and R10 Claude models and drop GPT models"
   try {
     for (const [model, expectedModel, dropped] of [
       ["gemini-4-carbon-high", "gemini-4-carbon-high", false],
-      ["claude-opus-5-5", "claude-opus-5-5", false],
+      ["claude-opus-5-5", DEFAULT_TIER_LADDER[AGY].top.model, false],
       ["gpt-6.2-sol", DEFAULT_TIER_LADDER[A].top.model, true],
     ]) {
       const override = { provider: "agy", model };

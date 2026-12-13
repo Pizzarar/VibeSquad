@@ -110,7 +110,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, resolveRegisteredModel, supportsRequestModality } from "../provider-registry.mjs";
+import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun, registryRow, resolveRegisteredModel, supportsRequestModality } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -3797,9 +3797,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
         }
-        // Keep the checked id for model-scoped constraints. Runner-native effort aliases
-        // can still select their advertised variant when quota and modality are unchanged.
-        if (resolved.model !== final.model && (ROUTE_POOLS[pool]?.modelPrefix || resolved.row?.modalities)) {
+        // Keep the admitted id unless the caller already named the same row and pool via an effort alias.
+        if (resolved.model !== final.model &&
+            (registryRow(final.model) !== resolved.row || spawnFamily(final.provider, final.model) !== pool)) {
           next.model = resolved.model;
           changed = true;
         }
@@ -3814,9 +3814,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           : undefined;
     };
 
-    stops.push(server.on("agent.archived" as any, async ({ agentId }: { agentId: string }) => {
+    const releaseDispatch = async ({ agentId }: { agentId: string }) => {
       await slots.finish(agentId).catch(e => log(`dispatch release failed: ${e}`));
-    }));
+    };
+    stops.push(server.on("agent.archived" as any, releaseDispatch));
+    stops.push(server.on("agent.closed" as any, releaseDispatch));
 
     // ---- agent.created: auto-label, antigravity everyone-layer, first dispatch
 

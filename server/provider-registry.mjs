@@ -627,7 +627,7 @@ export function resolveRegisteredModel(provider, model, effort) {
 }
 
 export function supportsRequestModality(row, modality) {
-  return !modality || (row?.modalities?.includes(modality) ?? modality === "text");
+  return !modality || (row ? (!row.modalities || row.modalities.includes(modality)) : modality === "text");
 }
 
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
