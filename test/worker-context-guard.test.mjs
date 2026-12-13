@@ -120,9 +120,9 @@ const metrics = (home) => {
   return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric") : [];
 };
 
-test("thresholds: wip 120k + same constant family as the lead ladder (soft 150k / hard 250k), team and top-level overridable", () => {
+test("thresholds: worker wip 120k (soft 150k / hard 250k), team and top-level overridable", () => {
   assert.equal(WORKER_WIP_DEFAULT, 120_000);
-  assert.equal(WORKER_SOFT_DEFAULT, LEAD_FLAG_DEFAULT);
+  assert.equal(WORKER_SOFT_DEFAULT, 150_000);
   assert.equal(WORKER_HARD_DEFAULT, LEAD_AUTO_HANDOFF_DEFAULT);
   const { rootDir } = makeEnv({ workerWipTokens: 100_000, workerSoftTokens: 120_000 });
   assert.deepEqual(loadWorkerThresholds(worker("w"), rootDir), { wipTokens: 100_000, softTokens: 120_000, hardTokens: 250_000 });
@@ -673,7 +673,7 @@ test("idea-1069: WIP nudge never fires for lead or brainstorm (Buddy) roles at 1
   await tick();
   w.stop();
   assert.ok(!r.sent.some((s) => s.text === WORKER_WIP_NUDGE), "neither lead nor Buddy ever gets WORKER_WIP_NUDGE");
-  assert.equal(to(r, "rn-lead").length, 0, "lead below 150k gets no nudge");
+  assert.deepEqual(to(r, "rn-lead").map((s) => s.text), [SOFT_FLAG_NUDGE], "lead gets its own soft nudge");
   assert.deepEqual(to(r, "rn-buddy").map((s) => s.text), [BRAINSTORM_WARN_NUDGE], "Buddy keeps its own warn nudge");
   assert.equal(existsSync(workerGuardMarksPath(home)), false);
 });

@@ -25,7 +25,7 @@ VibeSquad owns its portable 20-profile store in `~/.vibesquad/profiles.json` (`s
 - **Prior-Art Check Rule** (included in both Brainstorm and Lead profile notes):
   - Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section.
 - **Lead Context Management (`Lead - Sonnet`, `Lead - Claude`, `Lead - Gemini`)**:
-  - Context management: at ~150k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k.
+  - Context management: at ~100k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k.
 - **`"Spin up a buddy (for X)"` Trigger Rule** (included in both Brainstorm and Lead profile notes):
   - When the user says `"spin up a buddy"`, `"spin up another buddy"`, or `"get me a buddy for X"`, spawn a new Buddy (`role=brainstorm`, title `BRAINSTORM · <LANE> · <topic X>`) in a new feature lane (`lane=<slug from X>`) under the same Squad (`team=<product>`).
   - First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if `X` overlaps an existing Buddy, flag the overlap and suggest using that Buddy instead.

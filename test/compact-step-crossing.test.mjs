@@ -32,7 +32,7 @@ const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 const FLAG = LEAD_FLAG_DEFAULT;
 const AUTO = LEAD_AUTO_HANDOFF_DEFAULT;
 const BUDDY_CAP = 150_000; // BRAINSTORM_RESTART_DEFAULT
-const REARM_LINE = 135_000; // 90% of 150k
+const REARM_LINE = 90_000; // 90% of 100k
 
 const tmpDirs = [];
 test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
@@ -99,7 +99,7 @@ function setup(mode = "ok", { compactor } = {}) {
     },
   });
   const restarts = [];
-  const w = startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor: c, restartBuddy: async (b) => { restarts.push(b); } });
+  const w = startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor: c, compactCrossing: createCrossingTracker(), restartBuddy: async (b) => { restarts.push(b); } });
   const laneLog = () => { const p = join(dir, "home", "logs", "t--l.jsonl"); return existsSync(p) ? readFileSync(p, "utf8") : ""; };
   return { r, w, restarts, laneLog, compactLogs: () => compactLogCount };
 }
@@ -131,7 +131,7 @@ test("tracker: armed -> compact; same stage again -> none; higher stage -> compa
   assert.deepEqual(p1.labels, { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1" }); // a patch: compact-step adds vs.compacted-at
   t.record("x", p1.cap, p1.count);
   assert.equal(t.decide(a, FLAG + 9, [FLAG, AUTO]).action, "none"); // mem covers a snapshot without the label yet
-  assert.equal(t.decide(a, 140_000, [FLAG, AUTO]).action, "none"); // inside the hysteresis band
+  assert.equal(t.decide(a, 90_000, [FLAG, AUTO]).action, "none"); // inside the hysteresis band
   const p2 = t.decide(a, AUTO + 1, [FLAG, AUTO]);
   assert.deepEqual([p2.action, p2.cap, p2.count], ["compact", AUTO, 2]);
   t.record("x", p2.cap, p2.count);
@@ -182,16 +182,16 @@ test("lead: re-armed after the meter drops; the second crossing compacts again (
 
 test("lead: a compaction that lands inside the hysteresis band is not re-armed: the next crossing nudges", async () => {
   const { r, w, compactLogs } = setup("ok");
-  r.okAfter = 140_000;
+  r.okAfter = 90_000;
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
-  await step(r, "rn-l", 140_000);
+  await step(r, "rn-l", 90_000);
   await step(r, "rn-l", FLAG + 7, () => texts(r).at(-1) === "nudge");
   assert.deepEqual(texts(r), ["/compact", "nudge"]);
   w.stop();
 });
 
-test("lead: a compaction attempt comes before each soft stage (150k nudge, 250k packet); each stage tried once per crossing", async () => {
+test("lead: a compaction attempt comes before each soft stage (100k nudge, 250k packet); each stage tried once per crossing", async () => {
   const { r, w } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l"));
@@ -382,6 +382,7 @@ test("buddy: a failed compaction falls through to the restart; not retried", asy
 });
 
 test("buddy: life cap -> restart, logged reason=life-cap", async () => {
+  assert.equal(COMPACT_LIFE_CAP, 5);
   const { r, w, restarts, laneLog } = setup("ok");
   r.agents.set("rn-b", buddy("rn-b", { [COMPACT_COUNT_LABEL]: String(COMPACT_LIFE_CAP) }));
   await step(r, "rn-b", BUDDY_CAP + 1, () => restarts.length === 1);
@@ -412,14 +413,14 @@ test("tracker: re-arm needs a real drop -- 25% under the tried stage as well as 
   const t = createCrossingTracker();
   const a = { id: "x", labels: {} };
   t.record("x", FLAG, 1);
-  assert.equal(t.decide(a, 130_000, [FLAG, AUTO]).action, "none"); // 150k -> 130k: under 135k but not a 25% drop
-  assert.equal(t.decide(a, 113_000, [FLAG, AUTO]).action, "none");
-  assert.equal(t.decide(a, 112_000, [FLAG, AUTO]).action, "rearm"); // < 112.5k
+  assert.equal(t.decide(a, 80_000, [FLAG, AUTO]).action, "none"); // under 90k, but less than a 25% drop from 100k
+  assert.equal(t.decide(a, 75_000, [FLAG, AUTO]).action, "none");
+  assert.equal(t.decide(a, 74_999, [FLAG, AUTO]).action, "rearm");
   t.record("y", AUTO, 2);
-  assert.equal(t.decide({ id: "y", labels: {} }, 134_000, [FLAG, AUTO]).action, "rearm"); // 250k stage: the 135k line binds
+  assert.equal(t.decide({ id: "y", labels: {} }, 89_999, [FLAG, AUTO]).action, "rearm"); // 250k stage: the 90k line binds
 });
 
-test("lead: an ok compaction clears the stale 150k soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
+test("lead: an ok compaction clears the stale 100k soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
   const { r, w, compactLogs } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge + needs-you

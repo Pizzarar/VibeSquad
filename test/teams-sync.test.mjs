@@ -112,6 +112,7 @@ test(
     serverEdit[0].lanes.push({ id: "audio", name: "Audio", code: "Aud", state: "pinned" });
     const srvRes = writeTeamsRegistry({ teams: serverEdit, revision: rev1 }, root);
     assert.equal(srvRes.status, 200);
+    assert.equal(JSON.parse(readFileSync(teamsFile, "utf8")).leadFlagTokens, 100_000);
     const rev2 = teamsRevision(teamsFile);
     assert.notEqual(rev2, rev1);
     const snapshotAfterServer = readFileSync(teamsFile, "utf8");
