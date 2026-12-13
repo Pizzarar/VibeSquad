@@ -29,6 +29,7 @@ import {
   readWriterValue,
   writerStampOf,
   familyResetIso,
+  familyReviewLines,
   formatReviewWaits,
   parseClaudeCrossLabel,
   parseWriterFamilies,
@@ -68,6 +69,11 @@ const reviewRun = (provider, model) => ({
 const core = ({ writerModels, records, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
 
 // ---- pure helpers
+
+test("review line eligibility canonicalizes the family before applying tier-A restrictions", () => {
+  assert.deepEqual(familyReviewLines(" CLAUDE ", "normal"), ["sonnet", "haiku"]);
+  assert.deepEqual(familyReviewLines(" CLAUDE ", "tierA-invariant"), ["opus", "sonnet"]);
+});
 
 test("reviewFamilyOf maps providers, route families and model ids to review families", () => {
   assert.equal(reviewFamilyOf("claude"), "claude");

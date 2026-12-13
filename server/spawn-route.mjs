@@ -207,9 +207,9 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
+export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath } = {}) {
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -265,7 +265,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   }
   const found = roleNameHit(hint, table);
   const rungs = ladder ?? loadTierLadder();
-  const base = { role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude) };
+  const base = { role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
   const ovModelRaw = String(override?.model ?? "").trim();
   const tierAPin = isReviewRole(found.key) && [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes));
   const tierAWait = (model) => ({

@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
-import { PROVIDERS } from "../server/provider-registry.mjs";
 import * as firstRun from "../server/first-run.mjs";
+import { PROVIDERS } from "../server/provider-registry.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
 const ROOT = join(fileURLToPath(import.meta.url), "../../");
@@ -44,8 +44,8 @@ test("GET /__vibesquad/first-run/status has the agent-CLI shape and no Paseo blo
 });
 
 test("first run requires the Codex ACP adapter to count Codex as installed", async () => {
-  for (const bin of ["codex", PROVIDERS.codex.cli]) {
-    const hasAdapter = bin === PROVIDERS.codex.cli;
+  for (const bin of ["codex", "codex-acp"]) {
+    const hasAdapter = bin === "codex-acp";
     const st = await firstRun.inspectFirstRunStatus({
       env: { PATH: "/agent-bin" },
       platform: "linux",

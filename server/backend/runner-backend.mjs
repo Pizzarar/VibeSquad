@@ -20,7 +20,7 @@ import { createRunnerHookHost } from "./runner-hooks.mjs";
 import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY, ANTIGRAVITY_PROVIDER, OPENCODE_GO_POOL, PROVIDERS } from "../provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
@@ -665,7 +665,7 @@ export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api
 // a bare HTTP 429. Only ever read for a run in the opencode-go pool (quotaFault family), so it never touches another family.
 const OPENCODE_GO_QUOTA_CORE = /(?:usage limit reached\b|subscription_sharing_usage_limit_exceeded|\brate-limited\b|\b429\b|opencode go usage is unavailable)/i;
 /** The families an opencode-go limit notice may cap (the pool only: never claude, opencode or deepseek). */
-export const OPENCODE_GO_QUOTA_FAMILIES = Object.freeze([OPENCODE_GO_POOL]);
+export const OPENCODE_GO_QUOTA_FAMILIES = quotaMatcherFamilies("opencode-go");
 /** Workaround: opencode-go limit notice in `text`, or null: { msg, resetInMs }. Pure. */
 export function opencodeGoQuotaOf(text) {
   const msg = String(text ?? "").trim();
@@ -774,13 +774,13 @@ function quotaFault(text, { agyOnly = false, family } = {}) {
 }
 
 /** idea-1077: the families an agy quota notice may cap: agy-claude (a Claude id on agy) or antigravity-cli (agy Gemini). */
-export const AGY_QUOTA_FAMILIES = Object.freeze([AGY_CLAUDE_FAMILY, ANTIGRAVITY_PROVIDER.id]);
+export const AGY_QUOTA_FAMILIES = quotaMatcherFamilies("third-party");
 /** idea-1101: the families a Claude 5h/weekly limit notice may cap. */
-export const CLAUDE_QUOTA_FAMILIES = Object.freeze([PROVIDERS.claude.id]);
+export const CLAUDE_QUOTA_FAMILIES = quotaMatcherFamilies("claude-plan-limit");
 /** idea-2233: the families a ChatGPT/Codex plan-limit notice may cap. */
-export const CODEX_QUOTA_FAMILIES = Object.freeze([PROVIDERS.codex.id]);
+export const CODEX_QUOTA_FAMILIES = quotaMatcherFamilies("chatgpt-plan-limit");
 /** idea-1101: the families a Gemini quota notice may cap. */
-export const GEMINI_QUOTA_FAMILIES = Object.freeze([ANTIGRAVITY_PROVIDER.id, ANTIGRAVITY_PROVIDER.family]);
+export const GEMINI_QUOTA_FAMILIES = quotaMatcherFamilies("gemini-quota");
 
 /** True when `fault` applies to the given normalized provider `family`. */
 function faultMatchesFamily(fault, family) {

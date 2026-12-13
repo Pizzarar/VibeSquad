@@ -100,6 +100,7 @@ export const MODEL_FAMILIES = deepFreeze({
     tierAArms: ["fable"],
     tierAOnlyReviewLines: ["opus", "fable"],
     // Compatibility strings for existing cross-review verdicts and telemetry.
+    legacyCrossReview: true,
     tierAOnlyReviewReason: "opus-review-tierA-only",
     legacyCrossMetricCaps: ["gemini", "opencode"],
     explicitOnlyModel: /fable/i, // also exclude unregistered versions from ladder overrides
@@ -110,6 +111,7 @@ export const MODEL_FAMILIES = deepFreeze({
     match: /^gemini(?:$|-)/,
     routes: ["antigravity-cli"],
     aliases: ["google"],
+    quotaMatchers: ["gemini-quota"],
     // Carbon is an arm, not a ladder rung (like Fable); argon = the retired top line (records before N1).
     lines: ["neon", "flash", "carbon", "argon"],
     linePatterns: [["flash", /-hydrogen(?:-|$)/]],
@@ -184,7 +186,8 @@ export const MODEL_FAMILIES = deepFreeze({
  * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
- * implementArmCapAliases narrows the raw alias keys that block the provider's Implement arm.
+ * quotaMatchers names the upstream error classifiers that may cap this route.
+ * implementExperiment declares arm configs and the raw cap aliases / prefixes shared by those arms.
  * legacyApprovalPolicies lists stored approval policies that the spawn hook replaces with the provider default.
  * Order = probe order in the catalog.
  */
@@ -200,7 +203,11 @@ const providerEntries = {
     cli: "claude",
     adapter: "claude",
     nativePermissionConfig: true,
-    implementArmCapAliases: ["anthropic"],
+    quotaMatchers: ["claude-plan-limit"],
+    implementExperiment: {
+      arms: { sonnet: { profile: "Implement - Sonnet" } },
+      capAliases: ["anthropic"],
+    },
     commandHook: "drain",
     process: {
       wrapped: /(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i,
@@ -240,6 +247,7 @@ const providerEntries = {
     ],
   },
   codex: {
+    quotaMatchers: ["chatgpt-plan-limit"],
     commandHook: "config",
     coordinator: { negotiateModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
@@ -276,6 +284,17 @@ const providerEntries = {
     modes: [["default", "Default", ""]],
   },
   "antigravity-cli": {
+    quotaMatchers: ["third-party", "gemini-quota"],
+    implementExperiment: {
+      arms: {
+        neon: { profile: "Implement - Gemini (trial)" },
+        // Flash follows the cheap rung. Carbon pins its trial model and folds into Neon on legacy profile spawns.
+        flash: { profile: null, tier: "cheap", optIn: true },
+        carbon: { profile: null, modelKey: "GEMINI_CARBON_MODEL", legacyAs: "neon" },
+      },
+      capAliases: ["antigravity", "agy", "gemini"],
+      capPrefixes: ["gemini-"],
+    },
     commandHook: "add-dir",
     // G2 (idea-358): 35,339 tokens on Art33's first call and 35,089 on Art32's.
     preambleTokens: 35_000,
@@ -371,6 +390,7 @@ const providerEntries = {
     // B6: opencode now serves three families; a model id of no known lineage still reads as DeepSeek, as before B6.
     unknownModelFamily: "deepseek",
     capAliases: ["deepseek"],
+    implementExperiment: { capOnlyArms: ["dsp"] },
     models: [
       // Direct DeepSeek API rows: OFF (owner: the direct API stays off).
       { id: "deepseek/deepseek-v4-pro", key: "DEEPSEEK_TOP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-pro", status: "off", retireDate: null, bestRoles: [], source: "Work Order - DSP / Senior Reasoning - DSP; direct API off (owner)" },
@@ -408,7 +428,6 @@ const providerEntries = {
 export const PROVIDERS = deepFreeze(Object.fromEntries(
   Object.entries(providerEntries).map(([id, provider]) => [id, { ...provider, id }]),
 ));
-export const ANTIGRAVITY_PROVIDER = PROVIDERS["antigravity-cli"];
 
 /**
  * Route families that are a pool, not a provider id (R10): a runner provider serving another family's models under its
@@ -416,7 +435,7 @@ export const ANTIGRAVITY_PROVIDER = PROVIDERS["antigravity-cli"];
  * just before in a worker walk (and yields to when every family is capped), `keys` = cap/pool keys read as this pool.
  */
 export const ROUTE_POOLS = deepFreeze({
-  [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: [AGY_SHARED_USAGE_KEY] },
+  [AGY_CLAUDE_FAMILY]: { label: "Claude (AGY)", runner: "antigravity-cli", family: "claude", direct: "claude", keys: [AGY_SHARED_USAGE_KEY], quotaMatchers: ["third-party"] },
   // B6: Qwen / Llama on the opencode runner. Separate cap keys, no automatic rungs. No role
   // chain walks them (no live spend until the plan's Open item is answered): a spawn reaches them only by a pin.
   // lineageStrict: a GPT / Claude / ... id named on the pool is not a Qwen / Llama run (familyOfProviderModel fails closed).
@@ -426,8 +445,20 @@ export const ROUTE_POOLS = deepFreeze({
   // pool and cap key for every model id under the prefix; the model family is the id's own lineage (deepseek / claude /
   // codex / gemini ..., lineageOfModel strips the prefix), so the pool has no family of its own. A Go cap never stops the
   // direct DeepSeek key (`opencode` / `deepseek`) and the reverse: it has no cap kin.
-  [OPENCODE_GO_POOL]: { label: "OpenCode Go", runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [] },
+  [OPENCODE_GO_POOL]: { label: "OpenCode Go", runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [], quotaMatchers: ["opencode-go"] },
 });
+
+export const HOSTED_POOLS = deepFreeze(Object.entries(ROUTE_POOLS).filter(([, pool]) => pool.direct));
+
+// Pool keys precede provider IDs and lineage aliases in a quota fault's scope.
+export function quotaMatcherFamilies(matcher) {
+  return Object.freeze([...new Set(
+    [ROUTE_POOLS, PROVIDERS, MODEL_FAMILIES].flatMap((rows) =>
+      Object.entries(rows).filter(([, row]) => row.quotaMatchers?.includes(matcher)).map(([id]) => id)),
+  )]);
+}
+
+export const DEFAULT_REVIEW_FAMILY = Object.keys(MODEL_FAMILIES).find((id) => MODEL_FAMILIES[id].legacyCrossReview);
 
 export const REVIEW_FAMILY_IDS = Object.freeze(Object.keys(MODEL_FAMILIES));
 export const PROVIDER_IDS = Object.freeze(Object.keys(PROVIDERS));

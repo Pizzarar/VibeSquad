@@ -54,7 +54,7 @@ import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung } from "../role-route.mjs";
 import { normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
-import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
@@ -109,7 +109,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { ANTIGRAVITY_PROVIDER, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
+import { DEFAULT_REVIEW_FAMILY, HOSTED_POOLS, MODEL_FAMILIES, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -2232,9 +2232,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (reviewFamilyOf(agent?.provider ?? (me as any)?.provider, agent?.model ?? labels["vs.model"] ?? labels.model) !== info.family) return;
       claudeCrossQueued.add(id);
       const where = teamOf(labels, cwd);
-      const claude = info.family === PROVIDERS.claude.family;
+      const legacyCross = MODEL_FAMILIES[info.family]?.legacyCrossReview;
       const text = claudeCrossSpotCheckText({ family: info.family, branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers });
-      const head = claude ? "review-writer: claude-cross" : `review-writer: cross-line family=${info.family}`;
+      const head = legacyCross ? "review-writer: claude-cross" : `review-writer: cross-line family=${info.family}`;
       const card = { branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers };
       try {
         const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
@@ -2243,13 +2243,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           {
             ...(where?.team ? { teamId: where.team } : {}),
             ...(where?.lane ? { laneId: where.lane } : {}),
-            source: claude ? "claude-cross" : "cross-line",
-            meta: claude ? { claudeCross: card } : { crossLine: { family: info.family, ...card } },
+            source: legacyCross ? "claude-cross" : "cross-line",
+            meta: legacyCross ? { claudeCross: card } : { crossLine: { family: info.family, ...card } },
           },
         );
         logProfileMetric(labels, cwd, `${head} spot-check queued reviewer=${id} mode=${info.mode} branch=${info.branch} tip=${info.tip || "unknown"}`, [id]);
       } catch (err) {
-        log(`${claude ? "claude-cross" : `cross-line family=${info.family}`} spot-check queue failed for ${id}: ${err}`);
+        log(`${legacyCross ? "claude-cross" : `cross-line family=${info.family}`} spot-check queue failed for ${id}: ${err}`);
         logProfileMetric(labels, cwd, `${head} spot-check NOT queued reviewer=${id} branch=${info.branch} tip=${info.tip || "unknown"}: ${String((err as any)?.message ?? err).slice(0, 160)}`, [id]);
       }
     };
@@ -2655,18 +2655,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           explicitCapped: boolean;
           override: { provider: string; model: string; hopped: boolean; modelDropped: boolean; refused?: boolean } | null;
         } | null = null;
-        // R10 (@per): agy-claude takes routed spawns only. A caller's own (not spawn_worker-derived) Claude model or effort
-        // that differs from the agy rung, on a spawn that would have kept it before R10 (claude caller provider), pins
-        // direct claude: the route is then exactly the pre-R10 one, so "explicit beats the ladder" is unchanged.
+        // Explicit caller models and effort on a direct route retain their pre-hosted-pool behavior.
         const callerEffortRaw = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
-        const pinDirectClaude = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
-          if (!hit || hit.override || !hit.profile || (hit.route?.provider !== AGY_CLAUDE_FAMILY && hit.route?.role !== "implement")) return hit;
-          if (spawnFamily(provider, rawCallerModel) !== PROVIDERS.claude.id) return hit;
+        const pinDirectRoute = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
+          if (!hit || hit.override || !hit.profile) return hit;
+          const callerRoute = spawnFamily(provider, rawCallerModel);
+          const hosted = HOSTED_POOLS.find(([id, pool]) =>
+            pool.direct === callerRoute && (hit.route?.provider === id || hit.route?.role === "implement"));
+          if (!hosted) return hit;
+          const [poolId, { direct }] = hosted;
           const rungBase = String(hit.profile?.model ?? "").replace(/-(?:low|medium|high)$/i, "");
-          const exModel = Boolean(rawCallerModel) && normalizeProviderFamily(rawCallerModel) === PROVIDERS.claude.id && rawCallerModel !== rungBase;
+          const exModel = Boolean(rawCallerModel) && normalizeProviderFamily(rawCallerModel) === direct && rawCallerModel !== rungBase;
           const exEffort = Boolean(callerEffortRaw) && callerEffortRaw !== String(hit.profile?.thinkingOptionId ?? "");
           if (!exModel && !exEffort) return hit;
-          return ((roleSpawnProfile(name, { ...args, prefer: PROVIDERS.claude.id, directClaude: true }) as T) ?? hit);
+          return ((roleSpawnProfile(name, { ...args, prefer: direct, skipHostedPool: poolId }) as T) ?? hit);
         };
         // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
         // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
@@ -2760,7 +2762,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
         const crossDisabled = reviewWriter ? disabledRoutes() : new Set<string>();
         const crossData = (family: string) =>
-          family === PROVIDERS.claude.family
+          MODEL_FAMILIES[family]?.legacyCrossReview
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
             : (reviewWriter?.lines?.[family] ?? { writerModels: [], records: [], writerModelsKnown: false });
         const crossJudge = (family: string, model: string) => {
@@ -2782,7 +2784,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossLinesArg = () => {
           if (!reviewWriter) return null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
-          for (const f of new Set([PROVIDERS.claude.family, ...Object.keys(reviewWriter.lines ?? {})])) {
+          for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
             const d = crossData(f);
             out[f] = { models: d.writerModels, records: d.records, modelsKnown: d.writerModelsKnown };
           }
@@ -2813,7 +2815,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
-            roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
+            roleRoute = pinDirectRoute(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
               if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
@@ -2824,7 +2826,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 resets[f] = familyResetIso(f, { usageList, capMap });
                 details[f] = familyCapDetail(f, { usageList, capMap });
               }
-              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || PROVIDERS.claude.family });
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || DEFAULT_REVIEW_FAMILY });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
@@ -2869,7 +2871,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               roles: liveRoles(loadStoredProfiles()),
               explicitModel: rawCallerModel,
             };
-            roleRoute = pinDirectClaude(roleSpawnProfile(reroute.role, args), reroute.role, args);
+            roleRoute = pinDirectRoute(roleSpawnProfile(reroute.role, args), reroute.role, args);
             if (roleRoute) {
               legacyRerouted = true;
               // As a failover relabel: a label-less spawn still carries the old name at agent.created, so
@@ -3030,7 +3032,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             failoverSpawns.set(`${title}::${cwd}`, { profile: label, at });
             if (reqAgentId) failoverSpawns.set(reqAgentId, { profile: label, at });
             const lc = legacyCross.route.crossLine;
-            log(`${lc.family === PROVIDERS.claude.family ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
+            log(`${MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
           } else if (onWriter || legacyReviewHardCapped) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
             const ownOver = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
@@ -3057,7 +3059,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               details[f] = familyCapDetail(f, { usageList, capMap });
             }
             const crossReason = !capped && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
-            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || PROVIDERS.claude.family });
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || DEFAULT_REVIEW_FAMILY });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${[...waitingOn, ...disabledOn].join("+") || "none"}` : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3289,17 +3291,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const rawModel = rawCallerModel;
           const modelFamily = normalizeProviderFamily(rawModel);
           const finalFamily = spawnFamily(String(next.provider ?? provider), next.model ?? rawModel);
-          // Bare Claude ids inherited by an antigravity-cli (Gemini) spawn are foreign (dropped below), not agy-claude:
-          // only a suffixed agy-claude id (modelFamily === "agy-claude") marks the caller itself as agy-claude.
-          // qwen-llama-pool-caps: a caller's opencode + Qwen / Llama id is that pool (finalFamily reads it so too).
+          const callerRoute = normalizeProviderFamily(provider);
           const callerFamily =
-            modelFamily === AGY_CLAUDE_FAMILY || poolOfRun(normalizeProviderFamily(provider), rawModel) ? spawnFamily(provider, rawModel) : normalizeProviderFamily(provider);
+            ROUTE_POOLS[modelFamily]?.direct || poolOfRun(callerRoute, rawModel) ? spawnFamily(provider, rawModel) : callerRoute;
           const sameProvider = finalFamily === callerFamily;
-          // R10: the resolved profile distinguishes Gemini, agy-claude, and direct Claude even where their model IDs overlap.
-          const crossesClaudeRoute =
-            (finalFamily === ANTIGRAVITY_PROVIDER.id && modelFamily === PROVIDERS.claude.id) ||
-            (finalFamily === PROVIDERS.claude.id && modelFamily === AGY_CLAUDE_FAMILY);
-          const callerModel = isForeignModel(finalFamily, rawModel) || crossesClaudeRoute ? "" : rawModel;
+          // Direct, hosted and runner-native routes can share model IDs without sharing model overrides.
+          const crossesHostedRoute = HOSTED_POOLS.some(([id, { runner, direct }]) =>
+            (finalFamily === runner && modelFamily === direct) || (finalFamily === direct && modelFamily === id));
+          const callerModel = isForeignModel(finalFamily, rawModel) || crossesHostedRoute ? "" : rawModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
           // caller model/effort beats it at normal too (Decided "explicit beats everything", resolveRoute). A caller value
@@ -3407,6 +3406,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             routedTiers.set(`${title}::${cwd}`, { tier: routeTier, at });
             if (reqAgentId) routedTiers.set(reqAgentId, { tier: routeTier, at });
           }
+          const landedRoute = spawnFamily(String(next.provider ?? provider), next.model);
+          const directRoute = normalizeProviderFamily(String(next.provider ?? provider));
+          const skippedHostedPool = HOSTED_POOLS.some(([id, pool]) =>
+            pool.direct === directRoute && roleRoute?.route?.skipped?.includes(id));
           const routeText = routeMetricText({
             stakes: route.stakes,
             model: next.model,
@@ -3418,13 +3421,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             explicitCapped,
             modelDropped: Boolean(roleRoute?.override?.modelDropped),
             shadow,
-            // R10: name the quota family when the spawn runs on agy-claude, or `claude` when agy-claude was walked past capped.
-            family:
-              spawnFamily(String(next.provider ?? provider), next.model) === AGY_CLAUDE_FAMILY
-                ? AGY_CLAUDE_FAMILY
-                : roleRoute?.route?.skipped?.includes(AGY_CLAUDE_FAMILY) && normalizeProviderFamily(String(next.provider ?? provider)) === PROVIDERS.claude.id
-                  ? PROVIDERS.claude.id
-                  : "",
+            family: ROUTE_POOLS[landedRoute]?.direct ? landedRoute : skippedHostedPool ? directRoute : "",
             softReason: roleRoute?.route?.softReason || softFailoverReason || "",
             writerSkip: roleRoute?.route?.writerSkip || "",
             reviewWriter: reviewWriter
