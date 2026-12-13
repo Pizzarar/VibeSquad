@@ -10,5 +10,30 @@ for d in $PATH; do
   if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ]; then real=$d/$cmd; break; fi
 done
 if [ -z "$real" ]; then echo "vs source-guard: missing $cmd on PATH" >&2; exit 127; fi
+# Only known builtin reads can skip the checker. Leave aliases and unfamiliar
+# global options to classifyGit, including for the checker's own alias lookups.
+case "$cmd" in
+  git)
+    skip=
+    for arg in "$@"; do
+      if [ -n "$skip" ]; then skip=; continue; fi
+      case "$arg" in
+        -C|-c|--git-dir|--work-tree) skip=1 ;;
+        --no-pager|--no-optional-locks|--git-dir=*|--work-tree=*) ;;
+        status|diff|log) exec "$real" "$@" ;;
+        *) break ;;
+      esac
+    done ;;
+  sed)
+    inplace=
+    for arg in "$@"; do
+      case "$arg" in
+        --in-place*) inplace=1; break ;;
+        --*) ;;
+        -*i*) inplace=1; break ;;
+      esac
+    done
+    [ -n "$inplace" ] || exec "$real" "$@" ;;
+esac
 NODE_OPTIONS= "${VS_SOURCE_NODE:-node}" "$dir/../cmd-guard-check.mjs" --source-guard "$cmd" "$@" || exit 77
 exec "$real" "$@"

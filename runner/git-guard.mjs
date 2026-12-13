@@ -267,7 +267,7 @@ const hasLongExact = (opts, ...names) => opts.some((a) => names.some((n) => a ==
  * operands before `--`, after = the words after it, or null). Only the allowing tests use it; destructive flags are matched
  * on every word (over-matching only refuses).
  */
-function scanArgs(args, { short = '', long = [] } = {}) {
+export function scanArgs(args, { short = '', long = [] } = {}) {
   const opts = [];
   const pos = [];
   let after = null;
@@ -277,7 +277,11 @@ function scanArgs(args, { short = '', long = [] } = {}) {
     if (a.startsWith('--')) { opts.push(a); if (!a.includes('=') && long.some((n) => longIs(a, n))) k++; continue; }
     if (a.startsWith('-') && a.length > 1) {
       opts.push(a);
-      for (let j = 1; j < a.length; j++) if (short.includes(a[j])) { if (j === a.length - 1) k++; break; }
+      for (let j = 1; j < a.length; j++) if (short.includes(a[j])) {
+        opts[opts.length - 1] = a.slice(0, j + 1); // -en excludes "n", it isn't a dry run
+        if (j === a.length - 1) k++;
+        break;
+      }
       continue;
     }
     pos.push(a);
@@ -428,7 +432,7 @@ export const GIT_SAFE_BUILTINS = [
   'version', 'init', 'clone', 'add', 'rm', 'mv', 'notes', 'show-branch', 'cherry', 'archive', 'bundle', 'verify-commit',
   'verify-tag', 'submodule', 'bisect', 'difftool', 'mergetool',
 ];
-const BUILTIN = new Set([...GIT_SAFE_BUILTINS, ...GIT_WRITE_VERBS]);
+const BUILTIN = new Set([...GIT_SAFE_BUILTINS, ...GIT_WRITE_VERBS, 'apply', 'checkout-index']);
 const ALIAS_DEPTH = 8;
 
 /** git's split_cmdline for an alias value: whitespace-separated words, '...' / "..." quoting, backslash escapes; null on an open quote. */
@@ -488,10 +492,10 @@ export function classifyGit(words, cwd, gitEnv, { appended = false, lookup = () 
     const globals = g.globalWords.map((w) => (w.dynamic ? UNKNOWN : w.text));
     const value = depth >= ALIAS_DEPTH ? UNKNOWN : lookup(globals, g.sub);
     if (value === null) return { label: null, g };
-    if (value === UNKNOWN) return { label: `git ${g.sub} (an alias that could not be resolved)`, g };
-    if (value.trimStart().startsWith('!')) return { label: `git ${g.sub} (a !shell alias)`, g };
+    if (value === UNKNOWN) return { unsafeAlias: true, label: `git ${g.sub} (an alias that could not be resolved)`, g };
+    if (value.trimStart().startsWith('!')) return { unsafeAlias: true, label: `git ${g.sub} (a !shell alias)`, g };
     const expanded = splitAlias(value);
-    if (!expanded || !expanded.length) return { label: `git ${g.sub} (an alias that could not be resolved)`, g };
+    if (!expanded || !expanded.length) return { unsafeAlias: true, label: `git ${g.sub} (an alias that could not be resolved)`, g };
     ws = [...g.globalWords, ...expanded.map((text) => ({ text, dynamic: false, quoted: true })), ...g.restWords];
   }
 }

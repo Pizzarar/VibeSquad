@@ -209,3 +209,46 @@ for (const command of [
   assert.match(sourceArgvRefusal(cmd, args, { cwd: main }), /R17/);
   assert.equal(sourceArgvRefusal(cmd, args, { cwd: linked }), null);
 });
+
+for (const command of [
+  "git -c alias.w='!echo x > src/x' w", "git -c alias.w='checkout -f' w",
+  'git checkout -f', 'git checkout -f HEAD', 'git checkout-index -a', 'git checkout-index -af',
+  'git checkout --pathspec-from-file=docs/paths', 'git restore --pathspec-from-file docs/list',
+  'git rm -f --ignore-unmatch -- --cached src/x', 'git clean -fd -e -n', 'git clean -fd -en',
+  'git rm --pathspec-from-file --cached', 'git apply --exclude --cached docs/missing.patch',
+  'git checkout-index --all', 'git checkout-index --stdin',
+  'git stash pop', 'git stash apply', 'git cherry-pick topic', 'git revert HEAD', 'git rebase main', 'git am docs/patch',
+  'git apply -- --cached src/patch', 'git restore -- :/server/x', 'git restore -- ":(top)src/x"',
+  'git restore -- src/x', 'git restore -- .', 'git restore -- "*"',
+]) test('H4 ' + command, () => {
+  assert.match(sourceCommandRefusal(command, { cwd: main }), /R17/);
+  assert.equal(sourceCommandRefusal(command, { cwd: linked }), null);
+});
+
+test('H4 main merge, docs and read-only Git operations', () => {
+  for (const command of ['git merge --ff-only topic', 'git clean -fdn', 'git rm --cached src/x',
+    'git clean -fd docs', 'git restore -- "docs/*"', 'git checkout -- docs/a', 'git restore docs/a', 'git stash list', 'git stash show']) {
+    assert.equal(sourceCommandRefusal(command, { cwd: main }), null, command);
+  }
+});
+
+test('H4 Git work tree set by a command wrapper', () => {
+  assert.match(sourceCommandRefusal(`env GIT_WORK_TREE="${main}" git checkout -f`, { cwd: linked }), /R17/);
+  assert.equal(sourceCommandRefusal(`env GIT_WORK_TREE="${linked}" git checkout -f`, { cwd: main }), null);
+});
+
+test('H4 git shim checks inline aliases', { skip: !posix }, () => {
+  const env = agentEnv('fixture', { role: 'lead' }, base);
+  const result = spawnSync('git', ['-c', 'alias.w=checkout -f', 'w'], { cwd: main, env, encoding: 'utf8' });
+  assert.match(result.stderr, /R17/);
+});
+
+for (const [cmd, ...args] of [['git', 'status', '--short'], ['git', 'diff', '--stat'], ['git', 'log', '-1'], ['sed', 's/a/b/']]) {
+  test('L2 no Node for ' + [cmd, ...args].join(' '), { skip: !posix }, () => {
+    const env = agentEnv('fixture', { role: 'lead' }, { ...base });
+    env.VS_SOURCE_NODE = join(root, 'missing');
+    const run = argv => spawnSync(cmd, argv, { env, encoding: 'utf8', input: 'a\n' });
+    assert.equal(run(args).status, 0);
+    assert.equal(run(cmd === 'git' ? ['restore', '--help'] : ['-i', 's/a/b/']).status, 77);
+  });
+}

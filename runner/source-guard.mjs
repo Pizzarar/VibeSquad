@@ -3,7 +3,7 @@
 // Hook entry points fail open on a broken checker. The PATH shim fails closed.
 import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { destructiveGit, msysToWin, parseGitArgv, repoKind, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { classifyGit, gitAliasLookup, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -66,9 +66,12 @@ function patchPaths(text) {
 // Only allow a file-backed git apply in main when its standard patch headers
 // identify the destinations. Stdin and custom path rewriting need a worktree.
 function applyRefusal(root, dir, args, files) {
-  if (!args.includes('--apply') && args.some(a => ['--check', '--stat', '--numstat', '--summary', '--cached'].includes(a))) return null;
   const unknown = 'vs source-guard R17: apply patches with unknown destinations in a linked worktree.';
-  if (!files.length || args.some(a => a === '-' || a.startsWith('-p') || a.startsWith('--directory'))) return unknown;
+  const checks = ['--check', '--stat', '--numstat', '--summary', '--cached'];
+  const known = [...checks, '--apply', '--index', '--3way', '-3', '-R', '--reverse', '--verbose', '-v'];
+  if (args.some(a => !known.includes(a))) return unknown;
+  if (!args.includes('--apply') && args.some(a => checks.includes(a))) return null;
+  if (!files.length || files.includes('-')) return unknown;
   for (const name of files) {
     const file = path.resolve(dir, name);
     try {
@@ -96,31 +99,49 @@ function applyRefusal(root, dir, args, files) {
   return null;
 }
 
+function gitRefusal(args, cwd, env) {
+  const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
+    { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
+    { lookup: (globals, sub) => gitAliasLookup(globals, sub, { cwd, env }) });
+  // A lead can merge in a clean main checkout they own. Check the rest of
+  // the shell command (including redirects) independently of this exemption.
+  if (typeof g.dir !== 'string' || g.sub === 'merge') return null;
+  const dir = physical(g.dir);
+  const { root, kind } = repoKind(dir);
+  if (kind !== 'main') return null;
+  const rewrite = 'vs source-guard R17: use a linked worktree for operations that rewrite the main checkout.';
+  if (unsafeAlias || ['cherry-pick', 'revert', 'rebase', 'am'].includes(g.sub) ||
+      (g.sub === 'stash' && label) || (g.sub === 'switch' && label) ||
+      (g.sub === 'reset' && /^git reset --(hard|merge|keep)/.test(label))) return rewrite;
+
+  const { opts, pos, after } = scanArgs(g.args, g.sub === 'clean'
+    ? { short: 'e', long: ['exclude'] }
+    : { long: ['pathspec-from-file'] });
+  const files = [...pos, ...(after ?? [])];
+  if (g.sub === 'apply') return applyRefusal(root, dir, opts, files);
+  if (!['rm', 'mv', 'restore', 'checkout', 'checkout-index', 'clean'].includes(g.sub)) return null;
+  if (label === 'git checkout -f' || opts.some(o => o.startsWith('--p') &&
+      '--pathspec-from-file'.startsWith(o.split('=')[0]))) return rewrite;
+  if (g.sub === 'rm' && opts.includes('--cached') && !opts.includes('--no-cached')) return null;
+  if (['clean', 'rm', 'mv'].includes(g.sub) && !opts.includes('--no-dry-run') &&
+      opts.some(o => o === '--dry-run' || /^-[A-Za-z]*n/.test(o))) return null;
+  if (g.sub === 'checkout-index' && opts.some(o => /^-[A-Za-z]*a/.test(o) || o === '--all' || o === '--stdin')) return rewrite;
+  if (g.sub === 'clean' && !files.length) return rewrite;
+
+  // Magic and globs in the first component can reach any tree. A literal
+  // prefix such as docs/ still scopes a wildcard to that directory.
+  const targets = files.map(a => a.startsWith(':/') ? path.join(root, a.slice(2)) : a);
+  for (const target of targets) {
+    const top = path.relative(root, path.resolve(dir, target)).split(path.sep)[0];
+    if (!top || target.startsWith(':') || /[*?\[]/.test(top)) return rewrite;
+  }
+  return check(dir, targets);
+}
+
 export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env } = {}) {
   const operands = args.filter(a => !a.startsWith('-'));
   switch (cmd) {
-    case 'git': {
-      const g = parseGitArgv(args.map(text => ({ text })), cwd, { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR });
-      // A merge updates the checkout through git. No exemption for the surrounding
-      // shell command or its redirections. Ownership/cleanliness remain R17's concern.
-      if (typeof g.dir !== 'string' || g.sub === 'merge') return null;
-      const files = g.args.filter(a => !a.startsWith('-'));
-      const { root, kind } = repoKind(g.dir);
-      if (kind !== 'main') return null;
-      if (['rm', 'mv', 'restore', 'checkout', 'checkout-index', 'clean'].includes(g.sub)) {
-        if (g.args.includes('--cached') || g.args.includes('--dry-run') || g.args.includes('-n')) return null;
-        const targets = files.map(a => a.startsWith(':/') ? path.join(root, a.slice(2)) : a);
-        if (targets.some(a => path.resolve(g.dir, a) === root) || g.args.includes('--all') ||
-            (g.sub === 'clean' && !files.length)) return check(root, SOURCE_DIRS);
-        return check(g.dir, targets);
-      }
-      if (g.sub === 'apply') return applyRefusal(root, g.dir, g.args, files);
-      if ((g.sub === 'reset' && /^git reset --(hard|merge|keep)/.test(destructiveGit(g.sub, g.args, g.dir))) ||
-          (g.sub === 'switch' && destructiveGit(g.sub, g.args, g.dir))) {
-        return 'vs source-guard R17: use a linked worktree for operations that rewrite the main checkout.';
-      }
-      return null;
-    }
+    case 'git': return gitRefusal(args, msysToWin(cwd), env);
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
       let target;
       let directories = false;
@@ -176,7 +197,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
-    const { ws, segDir } = unwrapCommand(words, cwd, { env, powershell });
+    const { ws, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
     const at = typeof segDir === 'string' ? segDir : cwd;
     const args = ws.map(w => w.text);
     words = [];
@@ -193,6 +214,14 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     } else if (/^(node|python(?:\d+(?:\.\d+)?)?)$/.test(cmd)) {
       const i = args.findIndex(a => ['-c', '-e', '--eval'].includes(a));
       const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
+      if (why) return why;
+    } else if (cmd === 'git') {
+      const gitEnv = { ...env };
+      for (const key of ['GIT_WORK_TREE', 'GIT_DIR']) {
+        if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
+        else delete gitEnv[key];
+      }
+      const why = gitRefusal(args, at, gitEnv);
       if (why) return why;
     } else {
       const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env });
