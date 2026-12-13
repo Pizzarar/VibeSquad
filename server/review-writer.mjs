@@ -648,6 +648,15 @@ function win32ShellDrivePath(target) {
   return drive[2].toUpperCase() + ":/" + normalized.slice(drive[0].length);
 }
 
+// Without a cwd drive, a failed shell mapping is ambiguous. Reject climbs and multiple
+// leading separators before resolution can erase them, and check for drives hidden by ".".
+function win32PlainDriveless(value) {
+  if (/^[A-Za-z]:|^[\\/]{2}/.test(value)) return false;
+  const slash = value.replace(/\\/g, "/");
+  if (slash.split("/").includes("..")) return false;
+  return !WIN32_POSIX_DRIVE_RE.test(slash) && !WIN32_POSIX_DRIVE_RE.test(path.posix.normalize(slash));
+}
+
 /**
  * win32 rules. A target rooted without a drive (/x, \x) names a different place per writer (native tool: <cwd drive>:\x,
  * Git Bash: <Git root>\x, WSL: the distro's /x), so it is judged outside only when every reading is: a drive path
@@ -655,16 +664,18 @@ function win32ShellDrivePath(target) {
  * With no drive letter on the cwd, only two plain driveless paths can safely be compared on the current drive.
  */
 function win32PathOutsideCwd(t, c, p) {
+  const driveless = !/^[A-Za-z]:/.test(c);
+  if (driveless && (!win32PlainDriveless(c) || !win32PlainDriveless(t))) return false;
   const cwd = p.resolve(c);
-  const hasDrive = /^[A-Za-z]:/;
-  if (!hasDrive.test(c)) {
-    if (hasDrive.test(t) || win32ShellDrivePath(t) || win32ShellDrivePath(c)) return false;
+  const abs = p.resolve(cwd, t);
+  if (driveless) {
+    // On Windows resolve may supply the process drive.
+    if (!win32PlainDriveless(win32ScratchForm(abs))) return false;
   } else if (/^[\\/]/.test(t)) {
     const mapped = win32ShellDrivePath(t);
-    if (!mapped) return false;
-    return win32JudgeOutside(p.resolve(cwd, mapped), cwd, p) && win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+    if (!mapped || !win32JudgeOutside(p.resolve(cwd, mapped), cwd, p)) return false;
   }
-  return win32JudgeOutside(p.resolve(cwd, t), cwd, p);
+  return win32JudgeOutside(abs, cwd, p);
 }
 
 /**

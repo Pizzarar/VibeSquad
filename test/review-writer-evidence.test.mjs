@@ -652,6 +652,26 @@ for (const [cwd, target] of [
   ["/c/wt/repo", "C:\\wt\\repo\\a.js"],
   ["/c/wt/repo", "/mnt/c/wt/repo/a.js"],
   ["/c/wt/repo", "/wt/repo/a.js"], // Only the cwd has a shell drive.
+  ["/./mnt//c/wt/repo", "/other/a.js"],
+  ["/wt/repo", "/./cygdrive//x/other/a.js"],
+  ["/wt/repo", "..\\other\\a.js"],
+  ["/wt/../repo", "/other/a.js"],
+  // H1: a climb can remove a shell drive or expose one after resolution.
+  ["\\wt\\repo", "/c/../c/wt/repo/a.js"],
+  ["/wt/repo", "/x/../c/wt/repo/a.js"],
+  ["/wt/repo", "/mnt/c/../c/wt/repo/a.js"],
+  ["/wt/repo", "/cygdrive/x/../c/wt/repo/a.js"],
+  ["/wt/repo", "/c/a/../../c/wt/repo/a.js"],
+  ["/x/../c/wt/repo", "/wt/repo/a.js"],
+  ["/c/../c/wt/repo", "\\wt\\repo\\a.js"],
+  ["/mnt/x/../c/wt/repo", "/wt/repo/a.js"],
+  ["/wt/repo", "../../c/wt/repo/a.js"],
+  ["/wt/repo", "../../../mnt/c/wt/repo/a.js"],
+  // M1: resolve can collapse incomplete UNC or device roots to one separator.
+  ["\\\\wt", "/other/a.js"],
+  ["//?/", "/other/a.js"],
+  ["/wt/repo", "\\\\other"],
+  ["/wt/repo", "///other/a.js"],
 ]) {
   test("idea-2455: win32 fails closed for driveless cwd " + cwd + " and target " + target, () => {
     assert.equal(pathOutsideCwd(target, cwd, path.win32), false);
