@@ -292,13 +292,10 @@ const exactProviderIds = new Set([
   ...Object.entries(production.MODEL_FAMILIES).flatMap(([id, family]) =>
     [id, family.workflow?.usageFamily ?? id].map(name => `${name}-review`)),
 ]);
-const legacyProfileLabel = /\b(?:Lead|Brainstorm|Implement|Review|Pre-check|Check|Mechanical|Plan|Art Director|Art Painter) - (?:Claude|Gemini|Sonnet|Opus|Haiku|Flash|DSP|DSF)\b/gi;
-const providerAuditExemptFiles = new Set([
-  "server/provider-registry.mjs",
-  // Model IDs and pricing keys intentionally name providers and pools.
-  "server/model-ids.mjs",
-  "server/pricing.mjs",
-]);
+const legacyProfileRoles = "Lead|Brainstorm|Implement|Review|Pre-check|Check|Mechanical|Plan|Art Director|Art Painter"
+  + "|Spec|Planner|Senior Reasoning|Work Order|Audit|Scout|UX Reviewer";
+const legacyProfileSuffixes = "Claude|Gemini|Sonnet|Opus|Haiku|Flash|DSP|DSF|Codex|GPT|Qwen|Llama|Cursor|Copilot";
+const legacyProfileLabel = new RegExp(`\\b(?:${legacyProfileRoles}) - (?:${legacyProfileSuffixes})\\b`, "gi");
 const providerName = new RegExp("\\b(?:" + names.join("|") + ")\\b", "i");
 
 function stringLiterals(code, file) {
@@ -349,10 +346,15 @@ test("P3 recognizes pool keys, review buckets and legacy profile labels", () => 
     "agy-claude", "agy-gpt", "antigravity-cli/claude-gpt", "opencode-go", "opencode-qwen", "opencode-llama",
     "gemini-review", "claude-review", "dsp-review", "codex-review",
   ];
-  const code = `const pools = { ${ids.map(id => `"${id}": true`).join(", ")} }; const profile = \`Implement - Gemini (trial)\`;`;
+  const labels = [
+    "Spec - Opus", "Planner - Sonnet", "Senior Reasoning - DSP", "Work Order - DSP",
+    "Audit - DSF", "Scout - Flash", "UX Reviewer - Opus",
+    "Lead - Codex", "Brainstorm - GPT", "Implement - Qwen", "Review - Llama", "Plan - Cursor", "Check - Copilot",
+  ];
+  const code = `const labels = ${JSON.stringify(labels)}; const pools = { ${ids.map(id => `"${id}": true`).join(", ")} }; const profile = \`Implement - Gemini (trial)\`;`;
   const strings = stringLiterals(code, "router.mjs");
   assert.deepEqual(strings.filter(value => exactProviderIds.has(value)), ids);
-  assert.deepEqual(strings.flatMap(value => [...value.matchAll(legacyProfileLabel)].map(([label]) => label)), ["Implement - Gemini"]);
+  assert.deepEqual(strings.flatMap(value => [...value.matchAll(legacyProfileLabel)].map(([label]) => label)), [...labels, "Implement - Gemini"]);
 });
 
 test("workflow and spawn consumers use the shared registry lookups", async () => {
@@ -380,7 +382,7 @@ function routingLiteralCounts() {
     for (const entry of readdirSync(new URL(dir, root), { recursive: true })) {
       const file = dir + "/" + entry.replaceAll("\\", "/");
       if (!/\.[cm]?[jt]sx?$/.test(file) || file.includes("/node_modules/") || file.includes(".test.")) continue;
-      if (providerAuditExemptFiles.has(file) || file.startsWith("runner/adapters/")) continue;
+      if (file === "server/provider-registry.mjs" || file.startsWith("runner/adapters/")) continue;
       const code = readFileSync(new URL(file, root), "utf8");
       for (const value of stringLiterals(code, file)) {
         const id = value.trim().toLowerCase();
@@ -399,7 +401,6 @@ function routingLiteralCounts() {
 }
 
 test("routing literals outside the registry and adapters stay within the P3 allowlists", () => {
-  // The model-ID declaration preserves the exact public TypeScript type of the registry export.
   const allowed = JSON.parse(readFileSync(new URL("./fixtures/provider-literals.json", import.meta.url), "utf8"));
   const { providerIds, profileLabels } = routingLiteralCounts();
   const allowedProfiles = JSON.parse(readFileSync(new URL("./fixtures/legacy-profile-labels.json", import.meta.url), "utf8"));

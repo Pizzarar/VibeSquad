@@ -49,7 +49,14 @@
       "Pre-check - Flash": 1,
       "Check - Haiku": 1,
       "Art Director - Gemini": 1,
-      "Art Painter - Opus": 1
+      "Art Painter - Opus": 1,
+      "Spec - Opus": 1,
+      "Planner - Sonnet": 1,
+      "Senior Reasoning - DSP": 1,
+      "Work Order - DSP": 1,
+      "Audit - DSF": 1,
+      "Scout - Flash": 1,
+      "UX Reviewer - Opus": 1
     }
   },
   "server/profile-aliases.mjs": {
@@ -64,7 +71,8 @@
       "Lead - Gemini": 1,
       "Review - Gemini": 2,
       "Implement - Sonnet": 1,
-      "Pre-check - Flash": 1
+      "Pre-check - Flash": 1,
+      "Work Order - DSP": 1
     }
   },
   "server/profiles.mjs": {
@@ -78,7 +86,14 @@
       "Check - Haiku": 1,
       "Pre-check - Flash": 1,
       "Art Director - Gemini": 1,
-      "Art Painter - Opus": 1
+      "Art Painter - Opus": 1,
+      "Spec - Opus": 1,
+      "Planner - Sonnet": 1,
+      "Senior Reasoning - DSP": 1,
+      "Work Order - DSP": 1,
+      "Audit - DSF": 1,
+      "Scout - Flash": 1,
+      "UX Reviewer - Opus": 1
     }
   },
   "server/provider-failover.mjs": {
@@ -98,21 +113,31 @@
       "Art Director - Gemini": 2,
       "Implement - Sonnet": 4,
       "Implement - Opus": 2,
-      "Mechanical - DSF": 2
+      "Mechanical - DSF": 2,
+      "Spec - Opus": 2,
+      "Planner - Sonnet": 2,
+      "Senior Reasoning - DSP": 10,
+      "Work Order - DSP": 4,
+      "Audit - DSF": 3,
+      "Scout - Flash": 1
     }
   },
   "server/role-route.mjs": {
-    "reason": "Migrates stored profile pins and the legacy mechanical name.",
+    "reason": "Migrates stored profile pins, legacy digest names, and the legacy mechanical name.",
     "counts": {
       "Implement - Gemini": 1,
       "Lead - Gemini": 1,
-      "Mechanical - DSF": 1
+      "Mechanical - DSF": 1,
+      "Senior Reasoning - DSP": 1,
+      "Audit - DSF": 2,
+      "Scout - Flash": 2
     }
   },
   "server/spawn-route.mjs": {
-    "reason": "Routes the legacy mechanical profile name to the current role and stakes.",
+    "reason": "Routes legacy work-order and mechanical profile names to the current role and stakes.",
     "counts": {
-      "Mechanical - DSF": 1
+      "Mechanical - DSF": 1,
+      "Work Order - DSP": 1
     }
   },
   "src/identity.ts": {
@@ -143,7 +168,14 @@
       "Lead - Claude": 1,
       "Brainstorm - Opus": 1,
       "Brainstorm - Claude": 1,
-      "Lead - Gemini": 1
+      "Lead - Gemini": 1,
+      "Spec - Opus": 2,
+      "Planner - Sonnet": 2,
+      "Senior Reasoning - DSP": 2,
+      "Work Order - DSP": 3,
+      "Audit - DSF": 2,
+      "Scout - Flash": 2,
+      "UX Reviewer - Opus": 1
     }
   }
 }

@@ -90,8 +90,8 @@ const CAST: Spec[] = [
   { id: "demo-unk", who: "dsf", title: "helper", labels: vs(), used: 9_000, ago: 40 },
   { id: "demo-rev-2", who: "neon", title: "Review · art", status: "closed", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 92_000, ago: 200 },
   // One worker per provider row so ?demo=1 shows all 8 dedicated icons plus the generic fallback.
-  { id: "demo-prov-cursor", who: "cursor", title: "Implement - Cursor · settings", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 30_000, ago: 3 },
-  { id: "demo-prov-copilot", who: "copilot", title: "Review - Copilot · diff", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 26_000, ago: 5 },
+  { id: "demo-prov-cursor", who: "cursor", title: "Implement - settings", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 30_000, ago: 3 },
+  { id: "demo-prov-copilot", who: "copilot", title: "Review · diff", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 26_000, ago: 5 },
   { id: "demo-prov-codewhale", who: "codewhale", title: "Audit - CodeWhale · logs", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 44_000, ago: 4 },
   { id: "demo-prov-pi", who: "pi", title: "Mechanical - Pi · rename", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 12_000, ago: 6 },
   { id: "demo-prov-opencode", who: "dsp", title: "Implement - OpenCode · hooks", status: "running", labels: vs({ role: "worker", "vs.parent": DEMO_LEAD_ID }), used: 52_000, ago: 2 },
@@ -157,7 +157,7 @@ if (typeof location !== "undefined" && new URLSearchParams(location.search).has(
 
 const ARCHIVED: Spec[] = [
   { id: "demo-arc-1", who: "opus", title: "Implement - step 1 scaffold", status: "closed", labels: vs({ role: "worker" }), used: 90_000, ago: 3000, extra: { archivedAt: new Date(Date.now() - 2 * 86_400_000).toISOString() } },
-  { id: "demo-arc-2", who: "neon", title: "Audit - DSF", status: "closed", labels: vs({ role: "worker" }), used: 120_000, ago: 4000, extra: { archivedAt: new Date(Date.now() - 5 * 3_600_000).toISOString() } },
+  { id: "demo-arc-2", who: "neon", title: "Audit - token usage", status: "closed", labels: vs({ role: "worker" }), used: 120_000, ago: 4000, extra: { archivedAt: new Date(Date.now() - 5 * 3_600_000).toISOString() } },
   { id: "demo-arc-3", who: "gpt", title: "Mechanical - lint sweep", status: "closed", labels: { team: "efi", role: "worker" }, used: 15_000, ago: 5000, extra: { archivedAt: new Date(Date.now() - 9 * 86_400_000).toISOString() } },
 ];
 
