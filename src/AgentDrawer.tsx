@@ -547,6 +547,7 @@ ${draft}`);
     <TimelineErrorBoundary fallbackLabel="timeline">
       <Timeline
         agentId={agent.id}
+        backstageEnabled={isBs || bustRoleForAgent(agent) === "overlord"}
         agentStatus={agent.status}
         queuedAhead={(agent as { queued?: { ahead: number } }).queued?.ahead}
         agentTitle={agent.title}

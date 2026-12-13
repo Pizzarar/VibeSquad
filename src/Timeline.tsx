@@ -69,7 +69,7 @@ export class TimelineErrorBoundary extends Component<
   }
 }
 
-export type Entry = { item: any; timestamp?: string; seqStart?: number };
+export type Entry = { item: any; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean };
 
 const MD_IMAGE = /!\[([^\]]*)\]\(((?:file:\/\/|[A-Za-z]:[\\/])[^)\s]+)\)/g;
 const FILE_LINK_RE = /(?<![`"'\w@.\/\x5c:#~-])([a-zA-Z0-9_.\-\/\x5c]+\.[a-zA-Z]{1,6})(?::(\d+)(?:-\d+)?|#L(\d+)(?:-L?\d+)?)(?![a-zA-Z0-9_])/g;
@@ -1330,8 +1330,52 @@ function ToolRunRow({
 
 // ─── Timeline ─────────────────────────────────────────────────────────────────
 
+type BackstageRun = { key: string; count: number };
+
+function hasOwnerCallout({ item }: Entry): boolean {
+  if (["needs-you", "needs_you", "decision"].includes(item?.type)) return true;
+  if (item?.type === "tool_call") {
+    const { input, command } = item.detail ?? {};
+    const commands = [command, typeof input === "string" ? input : input?.command, input?.cmd, input?.CommandLine];
+    if (commands.some((value) => typeof value === "string" && /\bvs\s+log\s+(?:needs-you|decision)\b/.test(value))) return true;
+  }
+  const text = item?.text;
+  return typeof text === "string" && /vs:/i.test(text) && tokenizeMarkdown(text).some(
+    (token) => token.type === "code_block" && (
+      /^\s*vs:/i.test(token.lang) || /^\s*vs:/im.test(token.code) || hasLooksDone(token.code)
+    ),
+  );
+}
+
+function backstageRuns(entries: Entry[]): Map<Entry, BackstageRun> {
+  const runs = new Map<Entry, BackstageRun>();
+  let run: BackstageRun | undefined;
+  const providerSwitch = entries.findIndex((entry) => entry.item?.type === "provider_switch");
+  for (let start = 0; start < entries.length;) {
+    const first = entries[start];
+    let end = start + 1;
+    while (end < entries.length && !entries[end - 1].turnEnd &&
+      entries[end].item?.type !== "user_message" && entries[end].turnOwner === first.turnOwner) end++;
+    if (!first.turnOwner || first.turnOwner === "owner") {
+      run = undefined;
+    } else {
+      const turn = entries.slice(start, end);
+      if (turn.some(hasOwnerCallout)) {
+        run = undefined;
+      } else {
+        run ??= { key: `${start < providerSwitch ? "previous" : "current"}:${first.seqStart ?? start}`, count: 0 };
+        run.count++;
+        for (const entry of turn) runs.set(entry, run);
+      }
+    }
+    start = end;
+  }
+  return runs;
+}
+
 type TimelineProps = {
   agentId: string;
+  backstageEnabled?: boolean;
   entries: Entry[];
   error: string | null;
   onParkText?: (text: string) => void;
@@ -1361,6 +1405,7 @@ export function Timeline({
   agentTitle,
   queuedAhead,
   guestAsks,
+  backstageEnabled = false,
 }: TimelineProps) {
   const timelineRef = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -1376,6 +1421,8 @@ export function Timeline({
   }, [agentId]);
   const [selectedEntryKey, setSelectedEntryKey] = useState<string | null>(null);
   const [expandedRunKeys, setExpandedRunKeys] = useState<Set<string>>(() => new Set());
+  const [expandedBackstage, setExpandedBackstage] = useState<Set<string>>(() => new Set());
+  useEffect(() => setExpandedBackstage(new Set()), [agentId]);
   const [filter, setFilter] = useState<TimelineFilter>("all");
   const [barOpen, setBarOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -1391,7 +1438,18 @@ export function Timeline({
   const [collapseTools] = usePref("chat.collapseToolCalls");
   const base = cut ? truncateAfter(entries, cut) : entries;
   const filtered = filterEntries(base, filter);
-  const shown = useMemo(() => groupToolRuns(filtered, collapseTools), [filtered, collapseTools]);
+  const backstage = useMemo(() => backstageEnabled ? backstageRuns(base) : null, [backstageEnabled, base]);
+  const shown = useMemo(() => groupToolRuns(filtered, collapseTools, undefined,
+    backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
+  ), [filtered, collapseTools, backstage]);
+  const backstageRows = new Map<BackstageRun, { first: number; last: number }>();
+  shown.forEach((row, index) => {
+    const run = backstage?.get(row.kind === "run" ? row.entries[0] : row.entry);
+    if (!run) return;
+    const rows = backstageRows.get(run);
+    if (rows) rows.last = index;
+    else backstageRows.set(run, { first: index, last: index });
+  });
   const blips = useMemo(() => recoveredBlips(base, agentStatus, formatToolError), [base, agentStatus]);
   const guestSlots = useMemo(
     () => placeGuests(shown.map((r) => Date.parse((r.kind === "run" ? r.entries[0]?.timestamp : r.entry.timestamp) ?? "")), guestAsks ?? []),
@@ -1481,6 +1539,8 @@ export function Timeline({
     const idx = entryIndexForSeq(base, seq);
     if (idx < 0) { setBarMsg("Older than the loaded history - load older messages first"); return; }
     setBarMsg("");
+    const run = backstage?.get(base[idx]);
+    if (run) setExpandedBackstage((prev) => new Set(prev).add(run.key));
     if (!matchesFilter(base[idx].item, filter)) setFilter("all");
     setPendingJump((j) => ({ seq: base[idx].seqStart ?? seq, n: (j?.n ?? 0) + 1 }));
   };
@@ -1573,6 +1633,77 @@ export function Timeline({
     });
   };
 
+  const renderShownRow = (e: (typeof shown)[number], i: number) => {
+    const run = backstage?.get(e.kind === "run" ? e.entries[0] : e.entry);
+    const expanded = run ? expandedBackstage.has(run.key) : true;
+    const rows = run ? backstageRows.get(run) : undefined;
+    const content = expanded && (e.kind === "run" ? (
+      <ToolRunRow
+        key={`run-${e.entries[0]?.seqStart ?? e.startIndex}`}
+        run={e}
+        agentId={agentId}
+        entries={base}
+        hasMore={hasMore}
+        onParkText={onParkText}
+        onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
+        latestReasoningEntry={entries[latestReasoningIndex(entries)]}
+        blips={blips}
+        selectedEntryKey={selectedEntryKey}
+        onSelectEntryKey={(key) => setSelectedEntryKey((k) => (k === key ? null : key))}
+        pendingJumpSeq={pendingJump?.seq ?? null}
+        expanded={isRunExpanded(e, expandedRunKeys)}
+        onToggle={() => {
+          pinned.current = false;
+          setExpandedRunKeys((prev) => toggleRunExpanded(e, prev));
+        }}
+        onExpandForJump={() => setExpandedRunKeys((prev) => (isRunExpanded(e, prev) ? prev : toggleRunExpanded(e, prev, true)))}
+      />
+    ) : (
+      <Fragment key={e.entry.seqStart ?? e.index}>
+        <i hidden data-tl-seq={e.entry.seqStart ?? e.index} />
+        <TimelineErrorBoundary fallbackLabel={`item #${e.index}`}>
+          <TimelineItem
+            e={e.entry}
+            agentId={agentId}
+            entries={base}
+            hasMore={hasMore}
+            onParkText={onParkText}
+            onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
+            latestReasoning={e.entry === entries[latestReasoningIndex(entries)]}
+            blip={blips.get(e.entry) ?? null}
+            selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
+            onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
+          />
+        </TimelineErrorBoundary>
+      </Fragment>
+    ));
+    return (
+      <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
+        {guestSlots.before[i]?.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
+        {run && rows?.first === i && (
+          <div className="tl tl-compaction tl-backstage">
+            <button type="button" className="tl-backstage-toggle" aria-expanded={expanded} onClick={() => {
+              pinned.current = false;
+              setExpandedBackstage((prev) => {
+                const next = new Set(prev);
+                if (next.has(run.key)) next.delete(run.key);
+                else next.add(run.key);
+                return next;
+              });
+            }}>
+              ⚙ {run.count} backstage {run.count === 1 ? "check-in" : "check-ins"} handled · {expanded ? "click to collapse" : "click to inspect"}
+            </button>
+          </div>
+        )}
+        {run && expanded ? (
+          <div className={rows?.last === i ? "tl-backstage-item tl-backstage-item-last" : "tl-backstage-item"}>
+            {content}
+          </div>
+        ) : content}
+      </Fragment>
+    );
+  };
+
   return (
     <div className="timeline-col">
       {(barOpen || pinnedTodo) && <div className="tl-head">
@@ -1661,51 +1792,7 @@ export function Timeline({
           </div>
         )
       )}
-      {shown.map((e, i) => (
-        <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
-        {guestSlots.before[i]?.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
-        {e.kind === "run" ? (
-          <ToolRunRow
-            key={`run-${e.entries[0]?.seqStart ?? e.startIndex}`}
-            run={e}
-            agentId={agentId}
-            entries={base}
-            hasMore={hasMore}
-            onParkText={onParkText}
-            onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
-            latestReasoningEntry={entries[latestReasoningIndex(entries)]}
-            blips={blips}
-            selectedEntryKey={selectedEntryKey}
-            onSelectEntryKey={(key) => setSelectedEntryKey((k) => (k === key ? null : key))}
-            pendingJumpSeq={pendingJump?.seq ?? null}
-            expanded={isRunExpanded(e, expandedRunKeys)}
-            onToggle={() => {
-              pinned.current = false;
-              setExpandedRunKeys((prev) => toggleRunExpanded(e, prev));
-            }}
-            onExpandForJump={() => setExpandedRunKeys((prev) => (isRunExpanded(e, prev) ? prev : toggleRunExpanded(e, prev, true)))}
-          />
-        ) : (
-        <Fragment key={e.entry.seqStart ?? e.index}>
-        <i hidden data-tl-seq={e.entry.seqStart ?? e.index} />
-        <TimelineErrorBoundary fallbackLabel={`item #${e.index}`}>
-          <TimelineItem
-            e={e.entry}
-            agentId={agentId}
-            entries={base}
-            hasMore={hasMore}
-            onParkText={onParkText}
-            onRewound={(x) => { cutLen.current = entries.length; setCut(x); }}
-            latestReasoning={e.entry === entries[latestReasoningIndex(entries)]}
-            blip={blips.get(e.entry) ?? null}
-            selected={selectedEntryKey === String(e.entry.seqStart ?? e.index)}
-            onSelect={() => setSelectedEntryKey((k) => (k === String(e.entry.seqStart ?? e.index) ? null : String(e.entry.seqStart ?? e.index)))}
-          />
-        </TimelineErrorBoundary>
-        </Fragment>
-        )}
-        </Fragment>
-      ))}
+      {shown.map((e, i) => (renderShownRow(e, i)))}
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {queuedAhead !== undefined && (
         <div className="tl tl-note info" data-testid="tl-queued">
