@@ -317,7 +317,8 @@ test("snap-back source guards: optimistic helpers, staged map, offered models, p
   assert.match(drawerSrc, /applyConfigOptimistically\(agent, \{ model: modelId \}/);
   assert.match(drawerSrc, /applyConfigOptimistically\(agent, \{ currentModeId: modeId \}/);
   assert.match(drawerSrc, /applyConfigOptimistically\(agent, \{ thinkingOptionId: optionId \}/);
-  assert.match(drawerSrc, /"antigravity-cli": \[GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL\]/);
+  assert.match(drawerSrc, /const metadata = PROVIDERS\[providerId\];/);
+  assert.match(drawerSrc, /for \(const row of metadata\?\.models \?\? \[\]\) \{\s*if \(\(row\.status === "active" \|\| row\.status === "trial"\) && row\.listed !== false\) add\(row\.routeId \?\? row\.id\);/);
   assert.match(drawerSrc, /if \(modelBusy\) return;/);
   assert.match(drawerSrc, /\{effectiveProv\.symbol\} \{effectiveProv\.name\}/);
   assert.doesNotMatch(drawerSrc, /\{prov\.symbol\} \{prov\.name\}/);

@@ -1559,7 +1559,6 @@ export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pi
 }
 /** Why a billing sub-account has no limit bars: [short visible reason, full hover reason]. */
 const ACCOUNT_LIMIT_WHY: Record<string, [string, string]> = {
-  "no-key": ["no key", "no stored account credentials"],
   "not-found": ["endpoint 404", "usage endpoint returned 404"],
   "bad-shape": ["bad response", "usage endpoint returned an unexpected shape"],
   "http-error": ["endpoint error", "usage endpoint returned an error"],
@@ -1585,9 +1584,12 @@ export function accountSub(sa: ProviderSubAccount, now: number, thresholdUsd = 1
   const status: BoxStatus = sa.status === "capped" ? "capped" : near ? "near cap" : stale ? "stale" : sa.status === "no data" && bars.length === 0 ? "no data" : "ok";
   const plan = sa.billing === "plan";
   const why = sa.status === "capped" ? (sa.statusDetail || "capped") : "";
-  const [noLimitShort, noLimitWhy] = limits.length ? ["", ""] : ACCOUNT_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
+  const label = sa.label || poolLabel(sa.id) || registryLabel(sa.id, true) || sa.id;
+  const [noLimitShort, noLimitWhy] = limits.length ? ["", ""]
+    : sa.limitStatus === "no-key" ? ["no key", `no stored ${label} auth`]
+    : ACCOUNT_LIMIT_WHY[sa.limitStatus ?? ""] ?? (sa.limitStatus ? ["", ""] : plan ? ["not polled yet", "not polled yet"] : ["", ""]);
   return {
-    key: `account|${sa.id}`, label: sa.label || poolLabel(sa.id) || registryLabel(sa.id, true) || sa.id,
+    key: `account|${sa.id}`, label,
     title: `Runs whose model id starts with ${sa.prefix} are billed here (the route prefix decides, not the model name).`,
     bars,
     account: {
