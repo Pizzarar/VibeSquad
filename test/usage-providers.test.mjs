@@ -969,3 +969,32 @@ test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA9
     } finally { await closeCtx(context); }
   }
 });
+
+test("usa-103 r1 e2e: an unpriced Codex row charts seven token days at 1080px", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: (data) => {
+    const codex = data.providers.find((row) => row.id === "codex");
+    Object.assign(codex, { spendTodayUsd: 0, spend7dUsd: 0, tokensToday: 2_450_000, tokens7d: 22_460_000 });
+    codex.spendByDay = Array.from({ length: 7 }, (_, i) => ({
+      day: `2026-12-${i + 7}`, costUsd: 0, tokens: i === 5 ? 20_010_000 : i === 6 ? 2_450_000 : 0,
+    }));
+    codex.limits = [{ provider: "codex", window: "weekly", usedPct: 28 }];
+  } });
+  try {
+    await page.setViewportSize({ width: 1080, height: 900 });
+    await openDesktopUsage(page);
+    const row = page.locator('[data-testid="usage-provider-box"][data-provider="codex"]');
+    await row.waitFor();
+    const layout = await row.evaluate((el) => {
+      const [identity, bars, spend] = [".usage-pbox-identity", ".usage-pbox-body", ".usage-pbox-spend"]
+        .map((selector) => el.querySelector(selector).getBoundingClientRect());
+      return { width: el.clientWidth, aligned: identity.right <= bars.left && bars.right <= spend.left };
+    });
+    assert.ok(layout.aligned, `three columns at 1080px, row width ${layout.width}px`);
+    assert.equal(await row.getByTestId("usage-overview-spark").locator("[data-day]").count(), 7);
+    assert.match(await row.locator(".usage-pbox-spend").innerText(), /peak 20\.0M tok \(12-12\)/);
+    await row.getByTestId("usage-provider-open").click();
+    assert.match(await page.getByTestId("usage-provider-spark-caption").innerText(), /total 22\.5M tok · peak/);
+    assert.deepEqual(errs, []);
+  } finally { await closeCtx(context); }
+});

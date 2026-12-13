@@ -16,7 +16,7 @@ function fixture(t) {
   mkdirSync(scratch, { recursive: true });
   const home = mkdtempSync(join(scratch, "home-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  mkdirSync(join(home, "runner"), { recursive: true });
+  mkdirSync(join(home, "runner", "agents"), { recursive: true });
   return {
     write(name, text) { writeFileSync(join(home, "runner", name), text); },
     providers() {
@@ -65,4 +65,23 @@ test("provider spend formats priced and unpriced volume, including a known zero"
   assert.equal(providerUsageText(6, 31_452, true), "~$6.00 · 31.5k tok");
   assert.equal(providerUsageText(0, 0), "$0 · 0 tok");
   assert.equal(providerUsageText(0, undefined), "$0");
+});
+
+test("Codex provider history retains unpriced tokens and one recorded cost in UTC day buckets", (t) => {
+  const f = fixture(t);
+  const day = 24 * hour;
+  const events = [
+    { type: "created", ts: iso(now - 7 * day - hour), provider: "codex", model: "gpt-6.2-sol" },
+    { type: "usage", ts: iso(now - 7 * day), inputTokens: 1000, outputTokens: 0 },
+    { type: "usage", ts: iso(now - day), inputTokens: 20_000_000, outputTokens: 10_000 },
+    { type: "turn_done", ts: iso(now - day) },
+    { type: "usage", ts: iso(now - hour), inputTokens: 2_400_000, outputTokens: 50_000 },
+    { type: "turn_done", ts: iso(now - hour), costUsd: 3.25 },
+  ];
+  f.write("agents/codex-priced.jsonl", events.map((event) => JSON.stringify(event)).join("\n") + "\n");
+  const codex = f.providers().find((row) => row.id === "codex");
+  assert.equal(providerUsageText(codex.spendTodayUsd, codex.tokensToday), "$3.25 · 2.5M tok");
+  assert.equal(providerUsageText(codex.spend7dUsd, codex.tokens7d), "$3.25 · 22.5M tok");
+  assert.deepEqual(codex.spendByDay.map((day) => day.costUsd), [0, 0, 0, 0, 0, 0, 3.25]);
+  assert.deepEqual(codex.spendByDay.map((day) => day.tokens), [0, 0, 0, 0, 0, 20_010_000, 2_450_000]);
 });
