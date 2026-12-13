@@ -21,6 +21,12 @@ const WIDTH_CASES = [
   { label: 307, viewport: { width: 1920, height: 1080 }, expectedSidebarW: 307.2 },
 ];
 
+let launched, tearingDown = false;
+// Bounded steps (I2b2 r2): every browser-test has a per-test timeout; context/page creation and close are step-bounded, defaults capped.
+const T = { timeout: 120_000 };
+const newCtx = async (opts) => { const c = await withStepTimeout("browser.newContext", () => browser.newContext(opts), 15_000); c.setDefaultTimeout(30_000); c.setDefaultNavigationTimeout(30_000); return c; };
+const newPg = (c) => withStepTimeout("context.newPage", () => c.newPage(), 15_000);
+const closeCtx = (c) => withStepTimeout("context.close", () => c.close(), 5_000).catch(() => {});
 before(async () => {
   pw = resolvePlaywright({ npx: false });
   exe = findBrowser();
@@ -38,14 +44,14 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
-  // A launch that settles after its step timed out must still be closed, or Chromium outlives the file.
-  let abandoned = false;
-  launching.then((b) => { if (abandoned) void closeBrowser(b, { force: true }); }, () => {});
-  try { browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000); } catch (e) { abandoned = true; throw e; }
+  // Whenever the launch settles (even after its step timed out or after() ran) the browser is recorded and, once teardown began, force-closed.
+  launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
   if (WRITE_SHOTS) mkdirSync(SHOTS, { recursive: true });
 });
 after(async () => {
-  await closeBrowser(browser);
+  tearingDown = true;
+  await closeBrowser(browser ?? launched, { force: !browser });
   await closeServer(server);
 });
 
@@ -53,11 +59,11 @@ const measuredSidebarWidths = new Map();
 
 for (const theme of ["light", "dark"]) {
   for (const { label: width, viewport, expectedSidebarW } of WIDTH_CASES) {
-    test(`U3: Needs-you rows at ${width}px (${theme}): real sidebar width, stock geometry, long-name elision + project floor, empty-lane separator`, async (t) => {
+    test(`U3: Needs-you rows at ${width}px (${theme}): real sidebar width, stock geometry, long-name elision + project floor, empty-lane separator`, T, async (t) => {
       if (unavailable) return t.skip(unavailable);
-      const context = await browser.newContext({ viewport, colorScheme: theme });
+      const context = await newCtx({ viewport, colorScheme: theme });
       await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
-      const page = await context.newPage();
+      const page = await newPg(context);
       try {
         await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
         await page.waitForSelector('[data-testid="boring-needs-you-item"]', { timeout: 20000 });
@@ -168,7 +174,7 @@ for (const theme of ["light", "dark"]) {
         assert.ok(emptyLane.sep === "none" || emptyLane.sep === "normal", `${emptyLane.name}: no ::before separator when lane is empty (got ${emptyLane.sep})`);
         assert.ok(emptyLane.laneW <= 0.5, `${emptyLane.name}: empty lane has 0px width (got ${emptyLane.laneW}px)`);
         assert.ok(Math.abs(emptyLane.projL - emptyLane.whereL) <= 1, `${emptyLane.name}: project starts flush at location left (${emptyLane.projL} vs ${emptyLane.whereL})`);
-      } finally { await context.close(); }
+      } finally { await closeCtx(context); }
     });
   }
 }
