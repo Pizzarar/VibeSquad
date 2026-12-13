@@ -1,0 +1,167 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  checkBurnAlerts, checkWowAlerts, burnCrossings, wowCrossings, activeTripwireAlerts, isoWeek, startQuotaAlertWatcher,
+  BURN_ALERT_PCT_PER_HOUR, BURN_ALERT_EARLY_PCT, BURN_ALERT_EARLY_HOURS, WOW_ALERT_INCREASE, WOW_MIN_UNITS,
+} from "../server/quota-alert.mjs";
+
+const TMP = process.env.VS_TEST_TMPDIR || os.tmpdir();
+const T = Date.parse("2026-12-13T12:00:00Z"); // Sunday, ISO week 2026-W50
+const DAY = 86400_000;
+
+function rig({ pushEnabled = true, overlord = "rn-aaa111" } = {}) {
+  const home = fs.mkdtempSync(path.join(TMP, "vs-tripwire-"));
+  const r = { home, pushes: [], calls: [], limits: [], ledger: [] };
+  const deps = () => ({
+    home, readLimits: () => r.limits, readLedger: () => r.ledger, now: () => T, pushEnabled: () => pushEnabled,
+    push: async (p) => { r.pushes.push(p); },
+    runVs: async (a) => { r.calls.push(a); return a[0] === "who" ? (overlord ? { ok: true, out: `Overlord · ${overlord} · idle · 143k` } : { ok: false, error: "NONE" }) : { ok: true }; },
+  });
+  r.burn = () => checkBurnAlerts(deps());
+  r.wow = () => checkWowAlerts(deps());
+  r.deps = deps;
+  return r;
+}
+const wk = (usedPct, burnPctPerHour, resetsAt, provider = "gemini", window = "weekly") => ({ provider, window, usedPct, burnPctPerHour, resetsAt });
+const inDays = (d) => new Date(T + d * DAY).toISOString();
+
+// ledger fixture: n units + tokens/runs spread over the 7 complete days of a window starting `from` days before today
+function fill(ledger, fromDays, units, tokens, runs) {
+  const today = Math.floor(T / DAY);
+  for (let i = 0; i < units; i++) ledger.push({ kind: "unit", sha: `s${fromDays}-${i}`, ts: new Date((today - fromDays) * DAY + 3600_000 * (i + 1)).toISOString() });
+  ledger.push({ kind: "day", day: new Date((today - fromDays) * DAY).toISOString().slice(0, 10), totalTokens: tokens, byPool: { claude: { runs: Math.floor(runs / 2) }, gemini: { runs: runs - Math.floor(runs / 2) } } });
+}
+
+test("constants are exported with the spec thresholds", () => {
+  assert.equal(BURN_ALERT_PCT_PER_HOUR, 5);
+  assert.equal(BURN_ALERT_EARLY_PCT, 15);
+  assert.equal(BURN_ALERT_EARLY_HOURS, 6);
+  assert.equal(WOW_ALERT_INCREASE, 0.35);
+  assert.equal(WOW_MIN_UNITS, 5);
+});
+
+test("burn: >5%/hr fires on any pool's weekly window; exactly 5 and non-weekly do not", () => {
+  const far = inDays(3); // 4d into the window, so the early rule is off
+  assert.equal(burnCrossings([wk(40, 5.01, far, "codex")], { now: T }).length, 1);
+  assert.equal(burnCrossings([wk(40, 5, far)], { now: T }).length, 0);
+  assert.equal(burnCrossings([wk(40, 9, far, "gemini", "5h")], { now: T }).length, 0);
+  assert.equal(burnCrossings([wk(40, 9, "2026-12-01T00:00:00Z")], { now: T }).length, 0, "past resetsAt");
+});
+
+test("burn: >15% within 6h of rollover fires; 15% or later than 6h does not", () => {
+  const rolledHoursAgo = (h) => new Date(T - h * 3600_000 + 7 * DAY).toISOString(); // resetsAt for a window that began h hours ago
+  assert.equal(burnCrossings([wk(15.5, 0, rolledHoursAgo(3))], { now: T })[0]?.reason, "early");
+  assert.equal(burnCrossings([wk(15, 0, rolledHoursAgo(3))], { now: T }).length, 0);
+  assert.equal(burnCrossings([wk(30, 0, rolledHoursAgo(7))], { now: T }).length, 0);
+});
+
+test("burn: dedupe once per pool|window|resetsAt, a new resetsAt fires again", async () => {
+  const r = rig();
+  r.limits = [wk(40, 8, inDays(3))];
+  assert.equal((await r.burn()).length, 1);
+  assert.equal((await r.burn()).length, 0);
+  r.limits = [wk(40, 8, inDays(10))];
+  assert.equal((await r.burn()).length, 1);
+});
+
+test("burn delivery: push (kind usage-alert), Overlord send, one log metric, no needs-you", async () => {
+  const r = rig();
+  r.limits = [wk(40, 8, inDays(3))];
+  await r.burn();
+  assert.equal(r.pushes.length, 1);
+  assert.equal(r.pushes[0].kind, "usage-alert");
+  assert.deepEqual(r.calls[0], ["who", "lead", "--lane", "vibesquad"]);
+  const send = r.calls.filter((c) => c[0] === "send");
+  assert.equal(send.length, 1);
+  assert.equal(send[0][1], "rn-aaa111");
+  const metric = r.calls.filter((c) => c[0] === "log");
+  assert.equal(metric.length, 1);
+  assert.equal(metric[0][1], "metric");
+  assert.ok(!r.calls.some((c) => c.includes("needs-you")));
+  assert.ok(!r.pushes.some((p) => p.kind === "needs-you"));
+  const banner = activeTripwireAlerts(r.home, { now: T });
+  assert.equal(banner.length, 1);
+  assert.equal(banner[0].kind, "burn");
+});
+
+test("delivery: push disabled skips only the push; no Overlord skips only the send", async () => {
+  const r = rig({ pushEnabled: false, overlord: null });
+  r.limits = [wk(40, 8, inDays(3))];
+  await r.burn();
+  assert.equal(r.pushes.length, 0);
+  assert.equal(r.calls.filter((c) => c[0] === "send").length, 0);
+  assert.equal(r.calls.filter((c) => c[0] === "log").length, 1);
+});
+
+test("12-12 replay: Gemini weekly 21% in <4h after reset fires burn exactly once across polls", async () => {
+  const r = rig();
+  const resetsAt = new Date(T - 3.5 * 3600_000 + 7 * DAY).toISOString();
+  r.limits = [wk(21, 6, resetsAt)];
+  for (let i = 0; i < 4; i++) await r.burn();
+  assert.equal(r.pushes.length, 1);
+  assert.equal(r.calls.filter((c) => c[0] === "log" && c[1] === "metric").length, 1);
+  assert.match(r.pushes[0].title, /Gemini weekly burn: 21% used/);
+});
+
+test("wow: tokens/unit and runs/unit >35% above prior 7d trigger", () => {
+  const ledger = [];
+  fill(ledger, 3, 6, 600, 12); // current: 100 tok/unit, 2 runs/unit
+  fill(ledger, 10, 6, 360, 6); // prior: 60 tok/unit, 1 run/unit
+  const hits = wowCrossings(ledger, { now: T });
+  assert.deepEqual(hits.map((h) => h.metric).sort(), ["runsPerUnit", "tokensPerUnit"]);
+  assert.equal(hits.find((h) => h.metric === "tokensPerUnit").pct, 67);
+});
+
+test("wow: exactly +35% or less does not trigger", () => {
+  const ledger = [];
+  fill(ledger, 3, 5, 135, 5);
+  fill(ledger, 10, 5, 100, 10);
+  assert.deepEqual(wowCrossings(ledger, { now: T }), []);
+});
+
+test("wow: fewer than 5 merged units in either window skips", () => {
+  const a = []; fill(a, 3, 4, 9000, 40); fill(a, 10, 6, 100, 6);
+  assert.deepEqual(wowCrossings(a, { now: T }), [], "current has 4");
+  const b = []; fill(b, 3, 6, 9000, 40); fill(b, 10, 4, 100, 6);
+  assert.deepEqual(wowCrossings(b, { now: T }), [], "prior has 4");
+});
+
+test("wow: dedupe once per ISO week per metric, fires again next week", async () => {
+  const r = rig();
+  fill(r.ledger, 3, 6, 600, 6); fill(r.ledger, 10, 6, 360, 6); // tokens only (runs flat)
+  assert.equal((await r.wow()).length, 1);
+  assert.equal((await r.wow()).length, 0);
+  assert.equal(isoWeek(T), "2026-W50");
+  assert.notEqual(isoWeek(T + 2 * DAY), isoWeek(T));
+  const later = { ...r.deps(), now: () => T + 8 * DAY };
+  r.ledger = []; fill(r.ledger, -5, 6, 600, 6); fill(r.ledger, 2, 6, 360, 6);
+  assert.equal((await checkWowAlerts(later)).length, 1);
+});
+
+test("wow delivery: push, Overlord send, one log metric, no needs-you", async () => {
+  const r = rig();
+  fill(r.ledger, 3, 6, 600, 6); fill(r.ledger, 10, 6, 360, 6);
+  await r.wow();
+  assert.equal(r.pushes.length, 1);
+  assert.equal(r.pushes[0].kind, "usage-alert");
+  assert.equal(r.calls.filter((c) => c[0] === "send" && c[1] === "rn-aaa111").length, 1);
+  assert.equal(r.calls.filter((c) => c[0] === "log" && c[1] === "metric").length, 1);
+  assert.ok(!r.calls.some((c) => c.includes("needs-you")));
+  assert.equal(activeTripwireAlerts(r.home, { now: T })[0].kind, "wow");
+});
+
+test("watcher: wow runs at most once per wowIntervalMs, not every tick", async () => {
+  const r = rig();
+  fill(r.ledger, 3, 6, 600, 6); fill(r.ledger, 10, 6, 360, 6);
+  let reads = 0; let now = T;
+  const w = startQuotaAlertWatcher({ ...r.deps(), now: () => now, readLedger: () => { reads++; return r.ledger; }, stat: () => { throw new Error("none"); }, setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {} });
+  await new Promise((res) => setImmediate(res)); // let the constructor's first tick finish
+  await w.tick(); await w.tick();
+  assert.equal(reads, 1);
+  now += 3600_000; await w.tick();
+  assert.equal(reads, 2);
+  w.stop();
+});

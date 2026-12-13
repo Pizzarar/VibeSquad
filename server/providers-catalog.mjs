@@ -2,7 +2,7 @@
 // /__vibesquad/providers[/models|/modes|/usage|/settings]. Shapes match what src/paseoProviders.ts got from the
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
 // Probing: `<cli> --version` on the resolved executable, no shell, cached with a TTL. No background timers.
-import { activeQuotaAlerts } from "./quota-alert.mjs";
+import { activeQuotaAlerts, activeTripwireAlerts } from "./quota-alert.mjs";
 import { readCredits, readGoUsageState, readLimits } from "./limits-read.mjs";
 import { DEFAULT_CREDIT_THRESHOLD_USD, isProviderDeliberatelyCapped, readLiveCreditCaps } from "./credit-guard.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL } from "./exp6-arm.mjs";
@@ -5309,7 +5309,7 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
     if (sub === "models") return sendJson(res, 200, await getModels(url.searchParams.get("provider") ?? "", opts));
     if (sub === "modes") return sendJson(res, 200, await getModes(url.searchParams.get("provider") ?? "", opts));
     // Light route for the banner poll: limits.jsonl + the alert state only, no usage fold.
-    if (sub === "quota-alerts") return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(readLimits(home), home) });
+    if (sub === "quota-alerts") { const tripwires = activeTripwireAlerts(home); return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(readLimits(home), home), ...(tripwires.length ? { tripwireAlerts: tripwires } : {}) }); }
     if (sub === "usage") return sendJson(res, 200, await getUsageAsync({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview }));
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
