@@ -1,7 +1,7 @@
 // X2 (@per PLAN_PER_CRUNCH_1127, idea-1118): Gemini Carbon is a third Implement arm next to Neon (EXP13 quality trial).
 // Weights sonnet 1 : neon 1 : carbon 1 keep G1's Claude:Gemini split (1:2); Carbon shares Neon's family, so one
 // antigravity-cli cap (or soft line) caps both; tierA stakes never get an arm; wf=carbon is stamped; tierA-security
-// Implement with no override lands on Opus (idea-1191 regression).
+// Implement with no override lands on Astra (idea-1191 regression).
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -168,14 +168,14 @@ test("X2 tierA: tierA-invariant / tierA-security Implement never gets the carbon
   assert.equal(ov.profile.model, "gemini-4-neon");
 });
 
-test("idea-1191 regression: tierA-security Implement with no override lands on Opus", async () => {
+test("idea-1191 regression: tierA-security Implement with no override lands on Astra", async () => {
   const hit = roleSpawnProfile("Implement", { stakes: "tierA-security" });
-  assert.match(hit.profile.model, /^claude-opus-/);
+  assert.equal(hit.profile.model, "gpt-6.3-astra");
   assert.equal(hit.route.tier, "top");
   assert.equal(hit.override, null);
   const { ctx, creates } = ctxWith([]);
   await go(ctx, { profile: "Implement", stakes: "tierA-security", stakesReason: "auth relay token check" });
-  assert.match(String(creates[0].config.model), /^claude-opus-/);
+  assert.equal(creates[0].config.model, "gpt-6.3-astra");
   assert.doesNotMatch(String(creates[0].config.model), /fable/);
 });
 

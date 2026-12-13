@@ -145,7 +145,6 @@ test(
   withEnv(async () => {
     const h = harness({ cappedProviders: {} });
     try {
-      // R10: a worker Claude mid/top rung runs on agy-claude first (the antigravity-cli runner, exact suffixed id).
       const impl = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
       assert.deepEqual(landed(impl), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
       assert.equal(impl.labels.profile, "Implement");
@@ -157,9 +156,9 @@ test(
       assert.doesNotMatch(impl.labels[ROUTE_LABEL], /legacy-name/);
 
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(top), { provider: A, model: "claude-opus-5-5-high", effort: "high", modeId: "accept-edits" });
+      assert.deepEqual(landed(top), row("codex", "gpt-6.3-astra", "high", "default"));
       assert.deepEqual([top.labels.tier, top.labels.stakes], ["top", "tierA-invariant"]);
-      assert.match(top.labels[ROUTE_LABEL], /reason=ladder tier=top role=implement family=agy-claude/);
+      assert.equal(top.labels[ROUTE_LABEL], "stakes=tierA-invariant model=gpt-6.3-astra effort=high reason=ladder tier=top role=implement why=ladder");
 
       // config.provider alone is a filled-in default (every spawn carries one), not the caller's choice: the role routes.
       // A caller-given provider comes with spawn_worker's ROUTE_OVERRIDE_LABEL (H1): see the "H1 override" tests below.
@@ -220,10 +219,9 @@ test(
         await h.onCreated({ agent }, { paseo });
         assert.deepEqual(h.calls.refused, [], name);
       }
-      // A Tier A request through a DeepSeek name keeps tierA (lead ruling 11-25): Opus high, never the cheap rung.
-      // R10: it runs as the Implement role, so its top rung is agy-claude first.
+      // A Tier A request through a DeepSeek name keeps tierA and takes the top Implement rung.
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Work Order - DSP", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(top), row(A, "claude-opus-5-5-high", "high", "accept-edits"));
+      assert.deepEqual(landed(top), row("codex", "gpt-6.3-astra", "high", "default"));
       assert.deepEqual([top.labels.profile, top.labels.stakes, top.labels.tier], ["Implement", "tierA-invariant", "top"]);
       assert.match(top.labels[ROUTE_LABEL], /legacy-name/);
     } finally {
@@ -474,7 +472,7 @@ test(
         { provider: "claude", model: "claude-sonnet-5-5" },
         { labels: LABELS("Implement", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) },
       );
-      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], [A, "gemini-4-neon", "high"]);
+      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], ["codex", "gpt-6.3-astra", "high"]);
       assert.match(out.labels[ROUTE_LABEL], /reason=override\+failover tier=top role=implement explicit-capped=dropped why=failover$/);
     } finally {
       h.stop?.();
@@ -763,9 +761,8 @@ test(
         id: "impl-lbl-1",
         title: "impl label only",
         cwd: CWD,
-        // R10: the tierA Implement route is agy-claude top (a direct-claude agent here is off-route and refused).
-        provider: A,
-        model: "claude-opus-5-5-high",
+        provider: "codex",
+        model: "gpt-6.3-astra",
         labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Implement", stakes: "tierA-invariant" },
       };
       await h.onCreated({ agent }, { paseo: paseoFor(agent) });

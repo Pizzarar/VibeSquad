@@ -102,7 +102,7 @@ test("3. normal & tierA-* Implement at 75% claude pool route to next family and 
   assert.ok(hit.route.reasons.includes("failover"));
 
   // tierA-invariant also skips soft-capped pools.
-  const tierA = roleSpawnProfile("Implement", { stakes: "tierA-invariant", caps, softCaps });
+  const tierA = roleSpawnProfile("Implement", { stakes: "tierA-invariant", caps: ["codex", ...caps], softCaps });
   assert.equal(tierA.route.provider, "antigravity-cli");
   assert.equal(tierA.route.softFailover, true);
   assert.equal(tierA.route.softReason, "agy-claude pool 75% >= soft 70: interruptible only -> antigravity-cli");
@@ -572,13 +572,13 @@ test("fu1 L4: no-row (or stale) families rank after known-under-soft; capped sta
   assert.equal(known.route.provider, "claude");
   assert.equal(known.route.softFailover, true);
   assert.equal(known.route.softReason, "codex pool 75% >= soft 70: interruptible only -> claude");
-  // Same with opencode unread too: no known family under soft, so the first unread one in walk order (agy-claude).
+  // With no known family under soft, take the first unread one in walk order (Codex for Tier A).
   const unread = roleSpawnConfig("Implement", { stakes: "tierA-invariant", usageList: [row("claude", 75), row("antigravity-cli", 75)] });
-  assert.equal(unread.route.provider, AGY_CLAUDE_FAMILY);
+  assert.equal(unread.route.provider, "codex");
   // A capped family stays skipped (exhausted row = vs cap / disk cap), even when it is the only "known" one.
   const capped = roleSpawnConfig("Implement", { stakes: "normal", usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }, row("claude", 75), row("antigravity-cli", 75)] });
   assert.equal(capped.route.provider, AGY_CLAUDE_FAMILY);
-  // No family past soft: walk order exactly as before C (an unread agy-claude is still first).
+  // With no family past soft, use the normal walk order.
   const calm = roleSpawnConfig("Implement", { stakes: "normal", usageList: [row("claude", 20), row("antigravity-cli", 20)] });
   assert.equal(calm.route.provider, "codex");
   assert.equal(calm.route.softFailover, false);

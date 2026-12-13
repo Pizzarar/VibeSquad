@@ -107,11 +107,11 @@ test("role: every role row routes by ladder through the hook (no legacy-name, pr
   }
 }));
 
-test("role+stakes: Implement tierA-invariant lands on Opus, mechanical on the cheap rung", withEnv(async () => {
+test("role+stakes: Implement tierA-invariant lands on Astra, mechanical on the cheap rung", withEnv(async () => {
   const h = harness();
   try {
     const top = await h.spawn(send("implement", { stakes: "tierA-invariant" }));
-    assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "claude-opus-5-5-high"]);
+    assert.deepEqual([top.config.provider, top.config.model], ["codex", "gpt-6.3-astra"]);
     assert.match(metric(top), /reason=ladder tier=top role=implement/);
     // A2 (idea-986): Go Flash runs on the OpenCode runner.
     const cheapReq = send("implement", { stakes: "mechanical" });
@@ -206,7 +206,7 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
     assert.deepEqual([role.config.provider, role.config.model], ["codex", "gpt-6.2-sol"]);
 
     const top = await h.spawnEnvOnly(send("implement", { stakes: "tierA-invariant" }));
-    assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "claude-opus-5-5-high"]);
+    assert.deepEqual([top.config.provider, top.config.model], ["codex", "gpt-6.3-astra"]);
     const cheap = await h.spawnEnvOnly(send("implement", { stakes: "mechanical" }));
     assert.deepEqual([cheap.config.provider, cheap.config.model], ["opencode", DEFAULT_TIER_LADDER["opencode-go"].cheap.model]); // A2
 

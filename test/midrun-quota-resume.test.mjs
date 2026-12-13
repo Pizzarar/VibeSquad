@@ -214,7 +214,7 @@ test("1101-1: agy third-party quota mid-run -> resumes on native claude in SAME 
     model: "claude-opus-5-5-high",
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
-  await emitQuotaWall(f, "rn-mid-agy", AGY_NOTICE, { cappedProviders: [AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-agy", AGY_NOTICE, { cappedProviders: ["codex", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   const n = f.created[0];
   assert.equal(spawnFamily(n.provider, n.model), "claude", n.provider);
@@ -267,14 +267,14 @@ test("1101-2: Claude 5h/weekly limit -> classified, caps claude (auto), emits up
   assert.deepEqual(Object.keys(caps), ["claude"]);
   assert.equal(isDeliberateCap(caps.claude), false, "auto cap, not deliberate owner cap");
 
-  // Mid-run resume on next uncapped chain provider (antigravity-cli Gemini, since agy-claude is also capped here).
+  // Mid-run resume reaches Gemini with Codex and both Claude pools capped.
   const f = fakeRunner({
     id: "rn-mid-claude",
     provider: "claude",
     model: "claude-opus-5-5",
     timeline: MIDRUN_TIMELINE(CLAUDE_LIMIT),
   });
-  await emitQuotaWall(f, "rn-mid-claude", CLAUDE_LIMIT, { cappedProviders: ["claude", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-claude", CLAUDE_LIMIT, { cappedProviders: ["codex", "claude", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   assert.equal(spawnFamily(f.created[0].provider, f.created[0].model), "antigravity-cli");
   assert.equal(f.created[0].cwd, LINKED_WT);
@@ -499,7 +499,7 @@ test("1101-8: Invariant 2 — capped next provider skipped; indefinite No-DeepSe
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
   await emitQuotaWall(f1, "rn-cap-skip", AGY_NOTICE, {
-    cappedProviders: { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs },
+    cappedProviders: { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs },
   });
   assert.equal(f1.created.length, 1);
   assert.equal(spawnFamily(f1.created[0].provider, f1.created[0].model), "antigravity-cli", "skips capped claude -> agy Gemini");
@@ -511,7 +511,7 @@ test("1101-8: Invariant 2 — capped next provider skipped; indefinite No-DeepSe
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
   await emitQuotaWall(f2, "rn-cap-all", AGY_NOTICE, {
-    cappedProviders: { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs },
+    cappedProviders: { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs },
   });
   assert.equal(f2.created.length, 0, "never lands on capped opencode");
   assert.match(metricsFor("rn-cap-all").at(-1).text, /reason=no-alternate/);

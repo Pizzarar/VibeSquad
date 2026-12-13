@@ -120,7 +120,7 @@ test(
     });
     assert.equal(creates[0].labels.stakes, "tierA-invariant");
     assert.equal(creates[0].labels.stakesReason, "state-machine lock handoff");
-    assert.match(String(creates[0].config.model), /^claude-opus-/);
+    assert.equal(creates[0].config.model, "gpt-6.3-astra");
 
     await callTool(ctx, "create_agent", {
       title: "Auth unit",
@@ -164,7 +164,7 @@ test(
       const req = creates[i];
       assert.equal(req.labels.stakes, "normal", JSON.stringify(extra));
       assert.equal(req.labels.stakesReason, undefined, JSON.stringify(extra));
-      assert.doesNotMatch(String(req.config.model), /^claude-opus-/, `downgraded rework must not pre-fill Opus: ${JSON.stringify(extra)}`);
+      assert.equal(req.config.model, "gpt-6.2-sol", JSON.stringify(extra));
     }
   }),
 );
@@ -191,7 +191,7 @@ test(
     });
     assert.equal(creates[1].labels.stakes, "tierA-security");
     assert.equal(creates[1].labels.stakesReason, "auth relay token check");
-    assert.match(String(creates[1].config.model), /^claude-opus-/);
+    assert.equal(creates[1].config.model, "gpt-6.3-astra");
 
     // Explicit too-short stakesReason on rework -> rejected rather than silently downgraded.
     await assert.rejects(
