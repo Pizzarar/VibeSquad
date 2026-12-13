@@ -16,7 +16,7 @@ import {
 } from "../src/teams.ts";
 
 // ── Mirrored from src/PinIdeas.tsx ────────────────────────────────────────────
-const DEFAULT_PIN_PROFILE = "Brainstorm - Claude";
+const DEFAULT_PIN_PROFILE = "Brainstorm";
 
 function describeIdeaAction(opts) {
   if (opts.mode === "new") {
@@ -75,20 +75,20 @@ function buildNewSquadTeamDef(opts) {
 
 // ── Tests: describeIdeaAction ─────────────────────────────────────────────────
 test("describeIdeaAction – new mode with profile", () => {
-  const msg = describeIdeaAction({ mode: "new", teamName: "Dark mode toggle", profile: "Brainstorm - Gemini" });
-  assert.equal(msg, `Creates "Dark mode toggle", puts your idea in its brief, and starts Brainstorm - Gemini. No lead until you approve a plan.`);
+  const msg = describeIdeaAction({ mode: "new", teamName: "Dark mode toggle", profile: "Brainstorm" });
+  assert.equal(msg, `Creates "Dark mode toggle", puts your idea in its brief, and starts Brainstorm. No lead until you approve a plan.`);
 });
 
 test("describeIdeaAction – new mode trims and uses fallback profile", () => {
   const msg = describeIdeaAction({ mode: "new", teamName: "  ", profile: "" });
-  assert.equal(msg, `Creates "New team", puts your idea in its brief, and starts Brainstorm - Claude. No lead until you approve a plan.`);
+  assert.equal(msg, `Creates "New team", puts your idea in its brief, and starts Brainstorm. No lead until you approve a plan.`);
 });
 
 test("describeIdeaAction – existing with live Buddy", () => {
   const msg = describeIdeaAction({
     mode: "existing",
     teamName: "",
-    profile: "Brainstorm - Claude",
+    profile: "Brainstorm",
     targetPin: { lane: { name: "Dark mode" }, brainstorm: {} },
   });
   assert.equal(msg, "Goes to Dark mode's Buddy.");
@@ -98,14 +98,14 @@ test("describeIdeaAction – existing with no Buddy", () => {
   const msg = describeIdeaAction({
     mode: "existing",
     teamName: "",
-    profile: "Brainstorm - Claude",
+    profile: "Brainstorm",
     targetPin: { lane: { name: "Dark mode" }, brainstorm: null },
   });
   assert.equal(msg, "Goes to Dark mode's inbox (no Buddy live).");
 });
 
 test("describeIdeaAction – existing with no targetPin", () => {
-  const msg = describeIdeaAction({ mode: "existing", teamName: "", profile: "Brainstorm - Claude", targetPin: null });
+  const msg = describeIdeaAction({ mode: "existing", teamName: "", profile: "Brainstorm", targetPin: null });
   assert.equal(msg, "Goes to team's inbox (no Buddy live).");
 });
 
@@ -171,12 +171,12 @@ test("buildNewSquadTeamDef – initial lane with lastProfile", () => {
     name: "My Cool App",
     folderPath: "C:\\projects\\my-cool-app",
     existingTeams: [],
-    lastProfile: "Brainstorm - Gemini",
+    lastProfile: "Brainstorm",
   });
   assert.equal(team.lanes.length, 1);
   assert.equal(team.lanes[0].name, "My Cool App");
   assert.equal(team.lanes[0].state, "pinned");
-  assert.equal(team.lanes[0].lastProfile, "Brainstorm - Gemini");
+  assert.equal(team.lanes[0].lastProfile, "Brainstorm");
 });
 
 test("buildNewSquadTeamDef – no lastProfile when not provided", () => {
@@ -215,7 +215,7 @@ test("buildNewSquadTeamDef – lane id deduped against existing teams", () => {
 test("resolvePin returns lane.lastProfile as the profile", () => {
   const pin = {
     squad: { id: "squad-1", name: "Squad 1", lanes: [], paths: [], color: "#fff" },
-    lane: { id: "dark-mode", name: "Dark mode", state: "pinned", lastProfile: "Brainstorm - Gemini" },
+    lane: { id: "dark-mode", name: "Dark mode", state: "pinned", lastProfile: "Brainstorm" },
     state: "pinned",
     order: 0,
     brainstorm: null,
@@ -228,7 +228,7 @@ test("resolvePin returns lane.lastProfile as the profile", () => {
   };
   const r = resolvePin(pin);
   assert.equal(r.kind, "quick-start");
-  assert.equal(r.profile, "Brainstorm - Gemini");
+  assert.equal(r.profile, "Brainstorm");
 });
 
 test("resolvePin falls back to null when no lastProfile", () => {
