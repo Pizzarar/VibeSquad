@@ -99,6 +99,9 @@ export const MODEL_FAMILIES = deepFreeze({
     weakest: "haiku",
     tierAArms: ["fable"],
     tierAOnlyReviewLines: ["opus", "fable"],
+    // Compatibility strings for existing cross-review verdicts and telemetry.
+    tierAOnlyReviewReason: "opus-review-tierA-only",
+    legacyCrossMetricCaps: ["gemini", "opencode"],
     explicitOnlyModel: /fable/i, // also exclude unregistered versions from ladder overrides
   },
   gemini: {
@@ -181,6 +184,8 @@ export const MODEL_FAMILIES = deepFreeze({
  * process overrides orphan detection for CLI aliases and runtime wrappers. usageTable describes a CLI quota poll.
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
+ * implementArmCapAliases narrows the raw alias keys that block the provider's Implement arm.
+ * legacyApprovalPolicies lists stored approval policies that the spawn hook replaces with the provider default.
  * Order = probe order in the catalog.
  */
 const providerEntries = {
@@ -195,6 +200,7 @@ const providerEntries = {
     cli: "claude",
     adapter: "claude",
     nativePermissionConfig: true,
+    implementArmCapAliases: ["anthropic"],
     commandHook: "drain",
     process: {
       wrapped: /(?:@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.(?:m?js|cjs))\b/i,
@@ -310,11 +316,12 @@ const providerEntries = {
     },
     label: "Antigravity (Gemini)",
     family: "gemini",
-    routeNames: ["agy", "antigravity", "gemini"],
+    routeNames: ["antigravity", "agy", "gemini"],
     routePrefixes: ["gemini-"],
     listModels: ["models"],
     // A1: Antigravity must never wait on a permission prompt.
     featureValues: { approvalPolicy: "skip" },
+    legacyApprovalPolicies: ["agy"],
     // agy-gpt-codex-family (Bug13 ok 12-11): agy also serves GPT ids (its claude-gpt pool) with no fixed row: a GPT id
     // on agy is codex by lineage (`lineages`), so a run on it resolves to codex like one on the codex provider.
     lineages: ["codex"],
@@ -401,6 +408,7 @@ const providerEntries = {
 export const PROVIDERS = deepFreeze(Object.fromEntries(
   Object.entries(providerEntries).map(([id, provider]) => [id, { ...provider, id }]),
 ));
+export const ANTIGRAVITY_PROVIDER = PROVIDERS["antigravity-cli"];
 
 /**
  * Route families that are a pool, not a provider id (R10): a runner provider serving another family's models under its

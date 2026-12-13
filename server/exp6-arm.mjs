@@ -15,6 +15,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { GEMINI_CARBON_MODEL } from "./model-ids.mjs";
+import { AGY_CLAUDE_FAMILY, ANTIGRAVITY_PROVIDER, PROVIDERS } from "./provider-registry.mjs";
 import { isInterruptibleWork, normalizeProviderFamily } from "./provider-failover.mjs";
 
 // EXP6 (Sonnet vs DSP, 11-19..11-23) is closed; these stay for the history readers (verdict probe, EXP6.md re-reads).
@@ -26,15 +27,15 @@ export const EXP6_DEFAULT_END = "2026-11-27T00:00:00Z";
  * (`Implement`) is routed onto (its model then comes from the tier ladder rung, never named here).
  */
 export const ARMS = {
-  sonnet: { profile: "Implement - Sonnet", wf: "sonnet", provider: "claude" },
-  neon: { profile: "Implement - Gemini (trial)", wf: "neon", provider: "antigravity-cli" },
+  sonnet: { profile: "Implement - Sonnet", wf: "sonnet", provider: PROVIDERS.claude.id },
+  neon: { profile: "Implement - Gemini (trial)", wf: "neon", provider: ANTIGRAVITY_PROVIDER.id },
   // R8 (PLAN_PER_ROLES_LADDER_1125 Amend 11-25): opt-in cheap-tier arm on Gemini; model comes from the ladder, never named here.
-  flash: { profile: null, wf: "flash", provider: "antigravity-cli", tier: "cheap", optIn: true },
+  flash: { profile: null, wf: "flash", provider: ANTIGRAVITY_PROVIDER.id, tier: "cheap", optIn: true },
   // X2 (@per PLAN_PER_CRUNCH_1127, idea-1118): Gemini Carbon as a third Implement arm, a quality trial next to Neon (EXP13),
   // not a quota shift. Same provider as Neon, so the arm names its own model (`model`, applied by spawn-route
   // roleSpawnProfile `armModel` only while the route stays on antigravity-cli at stakes=normal). No old profile runs Carbon:
   // an old-name spawn (`Implement - Sonnet`, `Worker`) folds this arm into `legacyAs` (weight + picks), see decideArm.
-  carbon: { profile: null, wf: "carbon", provider: "antigravity-cli", model: GEMINI_CARBON_MODEL, legacyAs: "neon" },
+  carbon: { profile: null, wf: "carbon", provider: ANTIGRAVITY_PROVIDER.id, model: GEMINI_CARBON_MODEL, legacyAs: "neon" },
 };
 /** The live arm set for stakes=normal implementer spawns (order = tie-break order). [] turns the alternation off. */
 export const IMPLEMENTER_ARMS = ["sonnet", "neon", "carbon"];
@@ -72,8 +73,14 @@ const ROLE_ARM_SOURCES = { implement: "sonnet" };
 const roleArmKey = (name) => String(name ?? "").trim().toLowerCase().replace(/[\s_]+/g, "-");
 // Provider families whose cap blocks picking that arm. Keys as readCappedProviders normalizes them (claude,
 // antigravity-cli) plus the raw spellings a hand-written cap map may use. The `wf` arms of other spawns are unaffected.
-const AGY_CAP_FAMILIES = ["antigravity-cli", "antigravity", "agy", "gemini"];
-export const ARM_CAP_FAMILIES = { sonnet: ["claude", "anthropic"], neon: AGY_CAP_FAMILIES, carbon: AGY_CAP_FAMILIES, flash: AGY_CAP_FAMILIES, dsp: ["opencode", "deepseek"] };
+const AGY_CAP_FAMILIES = [ANTIGRAVITY_PROVIDER.id, ...ANTIGRAVITY_PROVIDER.routeNames];
+export const ARM_CAP_FAMILIES = {
+  sonnet: [PROVIDERS.claude.id, ...PROVIDERS.claude.implementArmCapAliases],
+  neon: AGY_CAP_FAMILIES,
+  carbon: AGY_CAP_FAMILIES,
+  flash: AGY_CAP_FAMILIES,
+  dsp: [PROVIDERS.opencode.id, ...PROVIDERS.opencode.capAliases],
+};
 // Arms on the Gemini family: a `gemini-*` cap key (a model-spelled cap) caps all of them. Neon and Carbon share one family and
 // one quota, so a capped / past-soft-line antigravity-cli caps both at once (X2).
 const GEMINI_ARMS = new Set(["neon", "carbon", "flash"]);
@@ -117,10 +124,10 @@ export function armCapKey(wf, capped, { role = false } = {}) {
   const keys = Array.isArray(capped) ? capped : Object.keys(capped ?? {});
   for (const k of keys) {
     const fam = String(k ?? "").trim().toLowerCase().split("/")[0];
-    if (fams.includes(fam) || (GEMINI_ARMS.has(wf) && fam.startsWith("gemini-"))) {
+    if (fams.includes(fam) || (GEMINI_ARMS.has(wf) && ANTIGRAVITY_PROVIDER.routePrefixes.some((prefix) => fam.startsWith(prefix)))) {
       // R10 fu2/fu3: a role-spawn (`Implement`) sonnet arm lands on agy-claude first and falls back to direct claude, so it
       // is capped only when BOTH are. Legacy `Implement - Sonnet` does not walk agy-claude, so direct claude alone caps it.
-      if (role && wf === "sonnet" && !keys.some((x) => String(x ?? "").trim().toLowerCase().split("/")[0] === "agy-claude")) continue;
+      if (role && wf === "sonnet" && !keys.some((x) => String(x ?? "").trim().toLowerCase().split("/")[0] === AGY_CLAUDE_FAMILY)) continue;
       return fam;
     }
   }
@@ -265,16 +272,16 @@ function softReasonForArm(wf, caps, { role = false } = {}) {
   };
   if (role && wf === "sonnet") {
     for (const k of Object.keys(caps)) {
-      if (String(k ?? "").trim().toLowerCase().split("/")[0] === "agy-claude") {
-        const r = check(k, "agy-claude");
+      if (String(k ?? "").trim().toLowerCase().split("/")[0] === AGY_CLAUDE_FAMILY) {
+        const r = check(k, AGY_CLAUDE_FAMILY);
         if (r) return r;
       }
     }
   }
   for (const k of Object.keys(caps)) {
     const fam = String(k ?? "").trim().toLowerCase().split("/")[0];
-    if (fams.includes(fam) || (GEMINI_ARMS.has(wf) && fam.startsWith("gemini-"))) {
-      const normFam = fam === "agy" ? "antigravity-cli" : normalizeProviderFamily(k);
+    if (fams.includes(fam) || (GEMINI_ARMS.has(wf) && ANTIGRAVITY_PROVIDER.routePrefixes.some((prefix) => fam.startsWith(prefix)))) {
+      const normFam = normalizeProviderFamily(k);
       const r = check(k, normFam);
       if (r) return r;
     }
@@ -320,7 +327,7 @@ export async function decideArm({ profile, stakes, asLead, labels = {}, lane, te
     }
     if (hardKey) return keep(`capped:${hardKey}`, { capped: true });
     if (allKey && !armCapKey(requested.wf, rawCaps, { role: roleSpawn })) {
-      const skippedFam = allKey === "agy" ? "antigravity-cli" : normalizeProviderFamily(allKey) || optInArm.provider;
+      const skippedFam = normalizeProviderFamily(allKey) || optInArm.provider;
       const sr = softReasonForArm(optInKey, rawCaps, { role: roleSpawn }) || `${skippedFam} soft quota: interruptible only`;
       // C fu1 L3: a soft-line skip is not a cap: report soft (spawn_worker result.ab.soft), never capped.
       return keep(`${sr} -> ${requested.provider}`, { soft: true, softFailover: true });
@@ -385,7 +392,7 @@ export async function decideArm({ profile, stakes, asLead, labels = {}, lane, te
       reason = `capped:${hardCapped.get(free.wf)}`;
     } else {
       const rawKey = allCapped.get(free.wf);
-      const skippedFam = rawKey ? (rawKey === "agy" ? "antigravity-cli" : normalizeProviderFamily(rawKey)) : (ARMS[free.wf]?.provider ?? "");
+      const skippedFam = rawKey ? normalizeProviderFamily(rawKey) : (ARMS[free.wf]?.provider ?? "");
       const sr = softReasonForArm(free.wf, rawCaps, { role: roleSpawn }) || (skippedFam ? `${skippedFam} soft quota: interruptible only` : "soft quota: interruptible only");
       reason = `${sr} -> ${arm.provider}`;
       softFailover = true;

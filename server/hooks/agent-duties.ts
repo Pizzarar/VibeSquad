@@ -109,7 +109,7 @@ import {
   routeFamiliesOf,
   writerFamiliesOfRun,
 } from "../review-writer.mjs";
-import { ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
+import { ANTIGRAVITY_PROVIDER, PROVIDERS, ROUTE_POOLS, crossLineProviderOf, poolOfRun } from "../provider-registry.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -214,12 +214,9 @@ export function digestAlternateConfig(alt: StoredProfile): DigestSpawnConfig {
 /** The digest create config for `p` (null: the built-in digest defaults), labelled `profile`. */
 export function digestSpawnConfig(p: StoredProfile | null, profile: string): DigestSpawnConfig {
   const provider = p ? `${p.provider}/${p.model}` : DIGEST_PROVIDER;
-  // Antigravity must never wait on a permission prompt (A1); other providers get the profile's own feature values only.
-  const featureValues = p?.featureValues
-    ? { ...p.featureValues }
-    : normalizeProviderFamily(provider) === "antigravity-cli"
-      ? { approvalPolicy: "skip" }
-      : undefined;
+  // A1: use the provider's defaults when the digest profile supplies no feature values.
+  const defaults = PROVIDERS[normalizeProviderFamily(provider)]?.featureValues;
+  const featureValues = p?.featureValues ? { ...p.featureValues } : defaults ? { ...defaults } : undefined;
   return {
     profile,
     provider,
@@ -2235,7 +2232,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       if (reviewFamilyOf(agent?.provider ?? (me as any)?.provider, agent?.model ?? labels["vs.model"] ?? labels.model) !== info.family) return;
       claudeCrossQueued.add(id);
       const where = teamOf(labels, cwd);
-      const claude = info.family === "claude";
+      const claude = info.family === PROVIDERS.claude.family;
       const text = claudeCrossSpotCheckText({ family: info.family, branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers });
       const head = claude ? "review-writer: claude-cross" : `review-writer: cross-line family=${info.family}`;
       const card = { branch: info.branch, tip: info.tip, reviewerId: id, reviewer: info.reviewer, mode: info.mode, writers: info.writers };
@@ -2664,12 +2661,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const callerEffortRaw = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
         const pinDirectClaude = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
           if (!hit || hit.override || !hit.profile || (hit.route?.provider !== AGY_CLAUDE_FAMILY && hit.route?.role !== "implement")) return hit;
-          if (spawnFamily(provider, rawCallerModel) !== "claude") return hit;
+          if (spawnFamily(provider, rawCallerModel) !== PROVIDERS.claude.id) return hit;
           const rungBase = String(hit.profile?.model ?? "").replace(/-(?:low|medium|high)$/i, "");
-          const exModel = Boolean(rawCallerModel) && normalizeProviderFamily(rawCallerModel) === "claude" && rawCallerModel !== rungBase;
+          const exModel = Boolean(rawCallerModel) && normalizeProviderFamily(rawCallerModel) === PROVIDERS.claude.id && rawCallerModel !== rungBase;
           const exEffort = Boolean(callerEffortRaw) && callerEffortRaw !== String(hit.profile?.thinkingOptionId ?? "");
           if (!exModel && !exEffort) return hit;
-          return ((roleSpawnProfile(name, { ...args, prefer: "claude", directClaude: true }) as T) ?? hit);
+          return ((roleSpawnProfile(name, { ...args, prefer: PROVIDERS.claude.id, directClaude: true }) as T) ?? hit);
         };
         // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
         // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
@@ -2763,7 +2760,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
         const crossDisabled = reviewWriter ? disabledRoutes() : new Set<string>();
         const crossData = (family: string) =>
-          family === "claude"
+          family === PROVIDERS.claude.family
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
             : (reviewWriter?.lines?.[family] ?? { writerModels: [], records: [], writerModelsKnown: false });
         const crossJudge = (family: string, model: string) => {
@@ -2785,7 +2782,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossLinesArg = () => {
           if (!reviewWriter) return null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
-          for (const f of new Set(["claude", ...Object.keys(reviewWriter.lines ?? {})])) {
+          for (const f of new Set([PROVIDERS.claude.family, ...Object.keys(reviewWriter.lines ?? {})])) {
             const d = crossData(f);
             out[f] = { models: d.writerModels, records: d.records, modelsKnown: d.writerModelsKnown };
           }
@@ -2827,7 +2824,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 resets[f] = familyResetIso(f, { usageList, capMap });
                 details[f] = familyCapDetail(f, { usageList, capMap });
               }
-              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || "claude" });
+              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || PROVIDERS.claude.family });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
@@ -3033,7 +3030,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             failoverSpawns.set(`${title}::${cwd}`, { profile: label, at });
             if (reqAgentId) failoverSpawns.set(reqAgentId, { profile: label, at });
             const lc = legacyCross.route.crossLine;
-            log(`${lc.family === "claude" ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
+            log(`${lc.family === PROVIDERS.claude.family ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
           } else if (onWriter || legacyReviewHardCapped) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
             const ownOver = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
@@ -3060,7 +3057,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               details[f] = familyCapDetail(f, { usageList, capMap });
             }
             const crossReason = !capped && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
-            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || "claude" });
+            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || PROVIDERS.claude.family });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${[...waitingOn, ...disabledOn].join("+") || "none"}` : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3300,8 +3297,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const sameProvider = finalFamily === callerFamily;
           // R10: the resolved profile distinguishes Gemini, agy-claude, and direct Claude even where their model IDs overlap.
           const crossesClaudeRoute =
-            (finalFamily === "antigravity-cli" && modelFamily === "claude") ||
-            (finalFamily === "claude" && modelFamily === AGY_CLAUDE_FAMILY);
+            (finalFamily === ANTIGRAVITY_PROVIDER.id && modelFamily === PROVIDERS.claude.id) ||
+            (finalFamily === PROVIDERS.claude.id && modelFamily === AGY_CLAUDE_FAMILY);
           const callerModel = isForeignModel(finalFamily, rawModel) || crossesClaudeRoute ? "" : rawModel;
           const callerEffort = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
           // Role routes: the tier ladder applies at every stakes value (normal = the role's default tier), so an explicit
@@ -3423,10 +3420,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             shadow,
             // R10: name the quota family when the spawn runs on agy-claude, or `claude` when agy-claude was walked past capped.
             family:
-              spawnFamily(String(next.provider ?? provider), next.model) === "agy-claude"
-                ? "agy-claude"
-                : roleRoute?.route?.skipped?.includes("agy-claude") && normalizeProviderFamily(String(next.provider ?? provider)) === "claude"
-                  ? "claude"
+              spawnFamily(String(next.provider ?? provider), next.model) === AGY_CLAUDE_FAMILY
+                ? AGY_CLAUDE_FAMILY
+                : roleRoute?.route?.skipped?.includes(AGY_CLAUDE_FAMILY) && normalizeProviderFamily(String(next.provider ?? provider)) === PROVIDERS.claude.id
+                  ? PROVIDERS.claude.id
                   : "",
             softReason: roleRoute?.route?.softReason || softFailoverReason || "",
             writerSkip: roleRoute?.route?.writerSkip || "",
@@ -3500,10 +3497,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // A1: Antigravity must never hang on an unsurfaced permission prompt. Keyed on the
         // final provider, after any profile override.
-        const finalProvider = String(next.provider ?? provider);
-        if (finalProvider.startsWith("antigravity-cli")) {
+        const finalProvider = String(next.provider ?? provider).split("/")[0];
+        const { featureValues: providerDefaults, legacyApprovalPolicies } = PROVIDERS[finalProvider] ?? {};
+        if (legacyApprovalPolicies && providerDefaults?.approvalPolicy) {
           const fv = { ...(next.featureValues ?? {}) };
-          if (!fv.approvalPolicy || fv.approvalPolicy === "agy") fv.approvalPolicy = "skip";
+          if (!fv.approvalPolicy || legacyApprovalPolicies.includes(fv.approvalPolicy)) {
+            fv.approvalPolicy = providerDefaults.approvalPolicy;
+          }
           if (fv.approvalPolicy !== config.featureValues?.approvalPolicy) {
             next.featureValues = fv;
             changed = true;

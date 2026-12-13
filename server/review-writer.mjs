@@ -882,17 +882,19 @@ export function writerFamiliesFromAgents(branch, agents, evidence = null) {
 // one: its review waits. claude-cross is this rule with family "claude"; every claude* helper below is a thin wrapper and
 // keeps its exact output. A writer run whose family is unknown ("" family: writerFamiliesOfRun) blocks it for every family.
 
+const CLAUDE_FAMILY = PROVIDERS.claude.family;
+
 /** Claude model lines claude-cross tells apart. */
-export const CLAUDE_MODEL_LINES = Object.freeze(familyLines("claude").lines);
+export const CLAUDE_MODEL_LINES = Object.freeze(familyLines(CLAUDE_FAMILY).lines);
 /** idea-2217: the lines a self-review needs all of as known writers before a known writer line may review (Fable never
  * rides a ladder rung, so it is never the free line a self-review must yield to). */
-export const CLAUDE_REVIEW_LINES = Object.freeze(familyLines("claude").reviewLines);
+export const CLAUDE_REVIEW_LINES = Object.freeze(familyLines(CLAUDE_FAMILY).reviewLines);
 
 /** B3: the review lines of `family` a Review at these stakes may land on (tierA never lands on the family's weakest line). */
 export function familyReviewLines(family, stakes) {
   const { reviewLines, weakest } = familyLines(family);
   if (isTierAStakes(stakes)) return reviewLines.filter((l) => l !== weakest);
-  return family === "claude" ? reviewLines.filter((l) => !reviewModelRequiresTierA(l, stakes)) : reviewLines;
+  return reviewLines.filter((line) => !MODEL_FAMILIES[family]?.tierAOnlyReviewLines?.includes(line));
 }
 function isTierAStakes(stakes) {
   const s = normalizeStakes(stakes);
@@ -900,7 +902,7 @@ function isTierAStakes(stakes) {
 }
 /** idea-2217 L3: the Claude lines a Review at these stakes may land on (tierA never lands on Haiku). */
 export function claudeReviewLines(stakes) {
-  return familyReviewLines("claude", stakes);
+  return familyReviewLines(CLAUDE_FAMILY, stakes);
 }
 
 /** B3: route families that must all be hard-capped (or unavailable) before `family` may review its own work: the Review
@@ -908,7 +910,7 @@ export function claudeReviewLines(stakes) {
 export const crossCapFamilies = ruleCrossCapFamilies;
 /** Route families that must both be hard-capped before a Claude reviewer may review Claude-written work. */
 // B1: the Review chain's route families outside the claude family (registry order: antigravity-cli, opencode).
-export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(crossCapFamilies("claude"));
+export const CLAUDE_CROSS_CAP_FAMILIES = Object.freeze(crossCapFamilies(CLAUDE_FAMILY));
 
 /** B3: the model line of a model id within `family` ("" when the id is not of that family or names no line). */
 export function familyModelKeyOf(family, model) {
@@ -918,7 +920,7 @@ export function familyModelKeyOf(family, model) {
 }
 /** The Claude model line of a model id ("claude-opus-5-5" -> "opus", "sonnet-5-5-medium" -> "sonnet"); "" when unknown. */
 export function claudeModelKeyOf(model) {
-  return familyModelKeyOf("claude", model);
+  return familyModelKeyOf(CLAUDE_FAMILY, model);
 }
 
 const modelOfRun = (a) => clean(a?.model) || clean(a?.labels?.["vs.model"]);
@@ -942,7 +944,7 @@ export function familyWriterModelsOfRuns(family, runs) {
  * known). Non-Claude runs are ignored.
  */
 export function claudeWriterModelsOfRuns(runs) {
-  const { models, familyRuns, unknown } = familyWriterModelsOfRuns("claude", runs);
+  const { models, familyRuns, unknown } = familyWriterModelsOfRuns(CLAUDE_FAMILY, runs);
   return { models, claudeRuns: familyRuns, unknown };
 }
 
@@ -959,7 +961,7 @@ export function explicitWriterLines(family, labels) {
 }
 /** Claude model lines every explicit writer label names (a bare family such as "claude" names no line). */
 export function explicitWriterModels(labels) {
-  return explicitWriterLines("claude", labels);
+  return explicitWriterLines(CLAUDE_FAMILY, labels);
 }
 
 /** Route families from a caps list (route families, providers or model ids; registry cap aliases: deepseek = opencode). */
@@ -995,7 +997,7 @@ export function crossLineBlocker({ family = "", writers = [], writersUnresolved 
  * @param {{writers?: string[], writersUnresolved?: boolean, writerModels?: string[], writerModelsKnown?: boolean, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
 export function claudeCrossBlocker({ writers = [], writersUnresolved = false, caps = [] } = {}) {
-  return crossLineBlocker({ family: "claude", writers, writersUnresolved, caps });
+  return crossLineBlocker({ family: CLAUDE_FAMILY, writers, writersUnresolved, caps });
 }
 
 /** B3: whether every `family` writer model line of the scope is known (the cross test needs it; else self only). */
@@ -1005,7 +1007,7 @@ export function familyWriterModelsKnown(family, { writerModels = [], writerModel
 }
 /** Whether every Claude writer model line of the scope is known (the idea-1798 cross test needs it; else self only). */
 export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown = false } = {}) {
-  return familyWriterModelsKnown("claude", { writerModels, writerModelsKnown });
+  return familyWriterModelsKnown(CLAUDE_FAMILY, { writerModels, writerModelsKnown });
 }
 
 /**
@@ -1024,7 +1026,9 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
   const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });
   if (blocker) return no(blocker);
   if (!reviewer) return no("reviewer-model-unknown");
-  if (fam === "claude" && reviewModelRequiresTierA(reviewerModel, stakes)) return no("opus-review-tierA-only");
+  if (MODEL_FAMILIES[fam]?.tierAOnlyReviewLines && reviewModelRequiresTierA(reviewerModel, stakes)) {
+    return no(MODEL_FAMILIES[fam].tierAOnlyReviewReason ?? "reviewer-model-tierA-only");
+  }
   const { lines: familyLineIds, tierAArms } = familyLines(fam);
   const lines = familyReviewLines(fam, stakes);
   if (!lines.length) return no("reviewer-model-unknown"); // a family with no review lines never reviews itself
@@ -1075,7 +1079,7 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
  * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self"}}
  */
 export function claudeCrossVerdict(opts = {}) {
-  const { ok, reason, reviewer, mode } = crossLineVerdict({ ...opts, family: "claude" });
+  const { ok, reason, reviewer, mode } = crossLineVerdict({ ...opts, family: CLAUDE_FAMILY });
   return { ok, reason, reviewer, mode };
 }
 
@@ -1090,17 +1094,17 @@ export const CLAUDE_CROSS_LABEL = "vs.claude-cross";
 const crossMode = (mode) => (mode === "self" ? "self" : "cross");
 
 /** B3: a cross-line family token ("" / unknown = claude, the idea-1798 label had none). */
-const crossFamily = (family) => canonicalFamily(family) || "claude";
+const crossFamily = (family) => canonicalFamily(family) || CLAUDE_FAMILY;
 
 /**
  * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`,
  * plus ` family=<f>` for a non-Claude cross-line review (B3; a Claude one keeps the idea-1798 text byte for byte).
  * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
-export function claudeCrossLabelText({ family = "claude", reviewer = "", mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+export function claudeCrossLabelText({ family = CLAUDE_FAMILY, reviewer = "", mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
   const v = (x) => String(x ?? "").replace(/\s+/g, "") || "?";
   const fam = crossFamily(family);
-  return `reviewer=${v(reviewer)} mode=${crossMode(mode)} model=${v(model)} writers=${v(writers.join("+"))} scope=${v(scope || "branch")} branch=${v(branch)} tip=${v(tip || "unknown")}${fam === "claude" ? "" : ` family=${fam}`}`;
+  return `reviewer=${v(reviewer)} mode=${crossMode(mode)} model=${v(model)} writers=${v(writers.join("+"))} scope=${v(scope || "branch")} branch=${v(branch)} tip=${v(tip || "unknown")}${fam === CLAUDE_FAMILY ? "" : ` family=${fam}`}`;
 }
 
 /** Parse a CLAUDE_CROSS_LABEL value; null when it is not one. `family` = "claude" when the label names none (idea-1798). */
@@ -1126,16 +1130,16 @@ export function parseClaudeCrossLabel(raw) {
 }
 
 /** B3: the families named in a cross-line metric's caps= (the claude one keeps the idea-1798 "gemini,opencode"). */
-const capsText = (fam) => (fam === "claude" ? "gemini,opencode" : crossCapFamilies(fam).join(","));
+const capsText = (fam) => (MODEL_FAMILIES[fam]?.legacyCrossMetricCaps ?? crossCapFamilies(fam)).join(",");
 
 /**
  * The `review-writer: claude-cross mode=<cross|self> ...` metric line (idea-2217: mode=self = a same-model review).
  * B3: a non-Claude family reads `review-writer: cross-line family=<f> mode=...` with that family's caps.
  * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
-export function claudeCrossMetricText({ family = "claude", reviewer, mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
+export function claudeCrossMetricText({ family = CLAUDE_FAMILY, reviewer, mode = "cross", model = "", writers = [], scope = "", branch = "", tip = "" } = {}) {
   const fam = crossFamily(family);
-  const head = fam === "claude" ? "review-writer: claude-cross" : `review-writer: cross-line family=${fam}`;
+  const head = fam === CLAUDE_FAMILY ? "review-writer: claude-cross" : `review-writer: cross-line family=${fam}`;
   return (
     `${head} mode=${crossMode(mode)} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
     ` scope=${scope || "branch"} caps=${capsText(fam)} branch=${branch || "?"} tip=${tip || "unknown"}`
@@ -1147,10 +1151,10 @@ export function claudeCrossMetricText({ family = "claude", reviewer, mode = "cro
  * B3: a non-Claude family's card asks for a spot-check by any other review family once one's cap clears.
  * @param {{family?: string, branch?: string, tip?: string, reviewerId?: string, reviewer?: string, mode?: string, writers?: string[]}} [info]
  */
-export function claudeCrossSpotCheckText({ family = "claude", branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
+export function claudeCrossSpotCheckText({ family = CLAUDE_FAMILY, branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
   const self = crossMode(mode) === "self";
   const fam = crossFamily(family);
-  if (fam !== "claude") {
+  if (fam !== CLAUDE_FAMILY) {
     const label = familyLabel(fam);
     const others = reviewRuleFor([fam]).reviewers; // U4: the families the rule would have picked, chain order
     const otherText = others.map(familyLabel).join(" or ") || "another family";
@@ -1402,7 +1406,7 @@ export function splitDisabledWaits(families, opts = {}) {
  * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
  * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
  */
-export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = "claude" } = {}) {
+export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = CLAUDE_FAMILY } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   // U4 (review-rule.mjs reviewRuleFor): a writer token naming no known family fails closed, pinned or not.
   const toks = (Array.isArray(writer) ? writer : [writer]).flatMap((x) => String(x ?? "").split("+")).map((x) => x.trim());
@@ -1411,7 +1415,7 @@ export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], res
     return `review waits: writer family unknown (${unknownWriters.map((x) => x || "?").join("+")}); a writer the server cannot resolve to a known family never gets a review that might be its own family. Fix the writer label (or the provider's family row), then retry the Review spawn.`;
   }
   // B3: the family whose cross-line verdict gave crossReason ("claude" = the idea-2217 text, byte for byte).
-  const fam = familyLabel(canonicalFamily(family) || "claude");
+  const fam = familyLabel(canonicalFamily(family) || CLAUDE_FAMILY);
   // idea-2217: same-family Claude review is allowed only once gemini and opencode are both capped (claude-cross / self).
   const rule = `the same family reviews its own work only when every other review family is capped (writer=${w}; profiles.mjs Review rule)`;
   // rn-3a89ae2c810d M1: the looked-up writer records disagree (claudeCrossVerdict ambiguous-scope).
