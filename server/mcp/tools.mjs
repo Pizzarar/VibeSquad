@@ -439,6 +439,53 @@ async function refuseOnQuietHours(ctx, { team, asLead }) {
   throw Object.assign(new Error(text), { spawnRefused: true, code: "QUIET_HOURS", status: 409 });
 }
 
+const REWORK_SPAWN_RE = /\b(rework|fixer|review[- ]?fix|delta[- ]?fix)\b/i;
+export const MIN_STAKES_REASON_LEN = 8;
+
+/** True when spawn args/labels/title identify a fixer or rework respawn. */
+export function isReworkSpawn(args = {}, labels = args?.labels ?? {}, title = args?.title) {
+  if (args?.rework === true) return true;
+  const rw = clean(labels?.rework);
+  if (rw === "1" || rw.toLowerCase() === "true") return true;
+  if (Boolean(clean(labels?.respawnOf))) return true;
+  if (REWORK_SPAWN_RE.test(clean(title)) || REWORK_SPAWN_RE.test(clean(labels?.job))) return true;
+  return false;
+}
+
+/**
+ * Normalize `labels.stakes` + `labels.stakesReason` on a spawn:
+ * - tierA-security / tierA-invariant require a `stakesReason` (>= 8 chars), unless this is a rework/fixer respawn
+ *   with no `stakesReason`, which downgrades `labels.stakes` to `"normal"`.
+ * - Rework/fixer respawns with no explicit `stakes` also default `labels.stakes` to `"normal"`.
+ */
+export function normalizeSpawnStakes(args = {}, labels = { ...(args?.labels ?? {}) }, title = args?.title) {
+  const stakesArg = clean(args?.stakes);
+  if (stakesArg) {
+    if (!STAKES_VALUES.includes(stakesArg)) throw new Error(`unknown stakes "${stakesArg}". Known: ${STAKES_VALUES.join(", ")}`);
+    if (!clean(labels.stakes)) labels.stakes = stakesArg;
+  }
+  const stakesReason = clean(labels.stakesReason) || clean(args?.stakesReason);
+  if (stakesReason) labels.stakesReason = stakesReason;
+  else if ("stakesReason" in labels) delete labels.stakesReason;
+
+  const rework = isReworkSpawn(args, labels, title);
+  const effectiveStakes = clean(labels.stakes);
+  if (effectiveStakes === "tierA-security" || effectiveStakes === "tierA-invariant") {
+    if (rework && !stakesReason) {
+      labels.stakes = "normal";
+    } else if (!stakesReason || stakesReason.length < MIN_STAKES_REASON_LEN) {
+      throw new Error(
+        `${effectiveStakes} spawns require stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant (min ${MIN_STAKES_REASON_LEN} chars), or use stakes="normal"`,
+      );
+    } else {
+      labels.stakes = effectiveStakes;
+    }
+  } else if (!effectiveStakes && rework) {
+    labels.stakes = "normal";
+  }
+  return { stakes: clean(labels.stakes), stakesReason, rework, labels };
+}
+
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   await verifyCaller(ctx); // X1b: role/lane/team below are the runner's record, not the env claim (403 propagates)
   const prompt = need(args, "prompt", "initialPrompt");
@@ -448,11 +495,8 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const title = clean(args.title) || `Worker ${new Date().toISOString().slice(11, 19)}`;
   const labels = { ...(args.labels ?? {}) };
   // Convenience for labels.stakes (the ladder reads the label); an explicit labels.stakes wins.
-  const stakesArg = clean(args.stakes);
-  if (stakesArg) {
-    if (!STAKES_VALUES.includes(stakesArg)) throw new Error(`unknown stakes "${stakesArg}". Known: ${STAKES_VALUES.join(", ")}`);
-    if (!clean(labels.stakes)) labels.stakes = stakesArg;
-  }
+  // SPAWN_LEAKS_1213 #3: tierA-* requires stakesReason; rework/fixer respawns default to normal.
+  normalizeSpawnStakes(args, labels, title);
   const requestedRole = clean(labels.role).toLowerCase();
   const requestedTeam = clean(labels.team);
   const requestedLane = clean(labels.lane);
@@ -512,7 +556,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // route tries first (ab.provider -> resolveProfile prefer; the hook re-reads it from vs.arm), the ladder names the model.
   let ab = null;
   let pickedProfile = profileName;
-  const stakesNow = clean(args.labels?.stakes) || clean(args.stakes);
+  const stakesNow = clean(labels.stakes);
   // C fu1 L5: kind (docs | audit | spike | pre-check = interruptible past the soft line), like stakes: labels.kind wins.
   const kindNow = clean(args.labels?.kind) || clean(args.kind);
   if (kindNow && !clean(labels.kind)) labels.kind = kindNow;
@@ -527,7 +571,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     const abLane = clean(labels.lane);
     const abTeam = clean(labels.team);
     ab = await decideArm({
-      profile: profileName, stakes: stakesNow, asLead, labels: { ...(args.labels ?? {}), ...(kindNow ? { kind: kindNow } : {}) }, lane: abLane, team: abTeam,
+      profile: profileName, stakes: stakesNow, asLead, labels: { ...(args.labels ?? {}), ...(stakesNow ? { stakes: stakesNow } : {}), ...(kindNow ? { kind: kindNow } : {}) }, lane: abLane, team: abTeam,
       arms: ctx.implementerArms,
       capProbe: () => (ctx.readCaps ? ctx.readCaps() : readArmCaps({ env: ctx.env, stakes: stakesNow, kind: kindNow, role: profileName })),
       listAgents: async () => entriesOf(await ctx.withBackend({ lane: abLane }, (b) => (b.fetchAgents ?? b.listAgents).call(b, { filter: { includeArchived: true } }))).map((e) => e?.agent ?? e),
@@ -538,7 +582,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     const profiles = await ctx.loadProfiles();
     const stk = {
       lane: clean(labels.lane),
-      stakes: clean(args.labels?.stakes) || clean(args.stakes),
+      stakes: stakesNow,
       ...(kindNow ? { kind: kindNow } : {}),
       ...(ab?.role && ab.provider ? { prefer: ab.provider } : {}),
       ...(ab?.role && ab.tier ? { tier: ab.tier } : {}),
@@ -1331,12 +1375,14 @@ const obj = (properties, required = []) => ({ type: "object", properties, requir
 const S = { type: "string" };
 const KIND_PARAM = { type: "string", description: "Work kind; sets labels.kind (an explicit labels.kind wins). docs | audit | spike | pre-check are interruptible: they may still run on a pool past its soft quota line." };
 const STAKES_PARAM = { type: "string", enum: STAKES_VALUES, description: "Routes the spawn's model + effort by stakes; sets labels.stakes (an explicit labels.stakes wins)." };
+const STAKES_REASON_PARAM = { type: "string", description: "Required when stakes is tierA-security or tierA-invariant: short reason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant; sets labels.stakesReason." };
+const REWORK_PARAM = { type: "boolean", description: "True for fixer/rework respawns; defaults stakes to normal unless an explicit tierA stakesReason is supplied." };
 
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both); pass provider/model only to override. Returns {id, title}.",
-    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, labels: { type: "object" }, stakes: STAKES_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Returns {id, title}.",
+    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, labels: { type: "object" }, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
   send: { description: "Send a follow-up message to an agent.", inputSchema: obj({ id: S, text: S }, ["id", "text"]), run: sendTool },
@@ -1389,7 +1435,7 @@ const aliasResult = (name, r) => {
 // Paseo-shaped inputs per alias (agentId, prompt/initialPrompt, mode/modeId); the canonical schemas stay VS-shaped.
 const AGENT_ID = { agentId: S, id: S };
 const ALIAS_SCHEMAS = {
-  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: { type: "object" }, profile: S, thinkingOptionId: S, thinking: S, stakes: STAKES_PARAM, kind: KIND_PARAM }),
+  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: { type: "object" }, profile: S, thinkingOptionId: S, thinking: S, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
   send_agent_prompt: obj({ ...AGENT_ID, prompt: S, text: S }),
   get_agent_status: obj({ ...AGENT_ID, full: { type: "boolean" } }),
   list_agents: obj({}),

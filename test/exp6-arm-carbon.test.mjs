@@ -149,7 +149,7 @@ test("X2 tierA: tierA-invariant / tierA-security Implement never gets the carbon
     assert.notEqual(hit.profile.model, "gemini-4-carbon", stakes);
     assert.equal(hit.route.tier, "top", stakes);
     const { ctx, creates } = ctxWith([ag("sonnet"), ag("neon")]);
-    const res = await go(ctx, { profile: "Implement", stakes });
+    const res = await go(ctx, { profile: "Implement", stakes, stakesReason: "auth relay token check" });
     assert.equal(res.ab, undefined, stakes);
     assert.equal(creates[0].labels["vs.arm"], undefined, stakes);
     assert.doesNotMatch(String(creates[0].config.model), /carbon/, stakes);
@@ -173,7 +173,7 @@ test("idea-1191 regression: tierA-security Implement with no override lands on O
   assert.equal(hit.route.tier, "top");
   assert.equal(hit.override, null);
   const { ctx, creates } = ctxWith([]);
-  await go(ctx, { profile: "Implement", stakes: "tierA-security" });
+  await go(ctx, { profile: "Implement", stakes: "tierA-security", stakesReason: "auth relay token check" });
   assert.match(String(creates[0].config.model), /^claude-opus-/);
   assert.doesNotMatch(String(creates[0].config.model), /fable/);
 });

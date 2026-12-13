@@ -156,7 +156,7 @@ test(
   withEnv(async () => {
     const { go, creates, logs, stop } = rig();
     try {
-      const res = await go({ profile: "Implement", stakes: "tierA-invariant" });
+      const res = await go({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
       assert.equal(res.spawned, "Implement · claude-opus-5-5-high · ladder");
       assertNoLabelDrift(res, last(creates), "ladder");
       assert.equal(res.ab, undefined);
@@ -175,7 +175,7 @@ test(
   withEnv(async () => {
     const { go, creates, stop } = rig();
     try {
-      const p = await go({ profile: "Review", provider: "antigravity-cli", stakes: "tierA-invariant" });
+      const p = await go({ profile: "Review", provider: "antigravity-cli", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
       const c = last(creates);
       assert.equal(c.out.config.provider, "antigravity-cli");
       assert.match(p.spawned, /^Review · gemini-\S+ · override$/);
@@ -219,7 +219,7 @@ test(
   withEnv(async () => {
     const { go, creates, stop } = rig();
     try {
-      const res = await go({ profile: "Implement - Sonnet", stakes: "tierA-security" });
+      const res = await go({ profile: "Implement - Sonnet", stakes: "tierA-security", stakesReason: "auth relay token check" });
       assert.equal(res.spawned, "Implement · claude-opus-5-5 · legacy-name");
       assertNoLabelDrift(res, last(creates), "legacy-name");
     } finally {
@@ -360,19 +360,19 @@ test(
       const { ["vs.model"]: _m, ...rest } = labels;
       return { provider: "codex", labels: { ...rest, [ROUTE_LABEL]: "stakes=tierA-invariant reason=failover tier=top role=implement why=failover" } };
     });
-    const a = await ran({ profile: "Implement", stakes: "tierA-invariant" });
+    const a = await ran({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     assert.equal(a.spawned, "Implement · failover", "no stale pre-hook model after the hook ran");
     // Hook did not run (no why=): the pre-hook pick stands in, and a provider change still reads as a failover.
     const none = fixedRig(({ labels }) => ({ provider: "codex", labels: { ...labels } }));
-    const b = await none({ profile: "Implement", stakes: "tierA-invariant" });
+    const b = await none({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     assert.match(b.spawned, /^Implement · claude-\S+ · failover$/);
     // A pre-R2 hook ran (reason= but no why=), same provider: its reason=failover still shows as failover (tools.mjs hookReason).
     const preR2 = fixedRig(({ config, labels }) => ({ provider: config.provider, labels: { ...labels, [ROUTE_LABEL]: "stakes=tierA-invariant model=m reason=failover tier=top role=implement" } }));
-    const d = await preR2({ profile: "Implement", stakes: "tierA-invariant" });
+    const d = await preR2({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     assert.match(d.spawned, /^Implement · claude-\S+ · failover$/);
     // Hook did not run, same provider: the local ladder reason (not failover).
     const same = fixedRig(({ config, labels }) => ({ provider: config.provider, labels: { ...labels } }));
-    const c = await same({ profile: "Implement", stakes: "tierA-invariant" });
+    const c = await same({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     assert.match(c.spawned, /^Implement · claude-\S+ · ladder$/);
   }),
 );

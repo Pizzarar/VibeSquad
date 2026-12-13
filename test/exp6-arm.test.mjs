@@ -242,11 +242,11 @@ test("spawn_worker: DSP never comes from the pick; a DSP request runs DSP, unlab
 
 test("spawn_worker: tierA/mechanical/lead-less/planning/role-name spawns keep today's route, no arm", async () => {
   for (const [args, want] of [
-    [{ profile: SONNET, stakes: "tierA-invariant" }, SONNET],
-    [{ profile: "Implement - Opus", stakes: "tierA-security" }, "Implement - Opus"],
+    [{ profile: SONNET, stakes: "tierA-invariant", stakesReason: "state-machine lock check" }, SONNET],
+    [{ profile: "Implement - Opus", stakes: "tierA-security", stakesReason: "auth relay token check" }, "Implement - Opus"],
     [{ profile: "Mechanical - DSF", stakes: "mechanical" }, "Mechanical - DSF"],
     [{ profile: SONNET, stakes: "mechanical" }, SONNET],
-    [{ profile: "implement", stakes: "tierA-invariant" }, "Implement"],
+    [{ profile: "implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" }, "Implement"],
     [{ profile: "Implement", stakes: "mechanical" }, "Implement"],
     ...PLANNING.map((p) => [{ profile: p.name, stakes: "normal" }, p.name]),
   ]) {
