@@ -15,7 +15,7 @@
 // links (removeTreeNoFollow).
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -35,6 +35,7 @@ import {
   resolveManagedWorktreeRoot,
   worktreeDirt,
 } from "./team-worktrees.mjs";
+import { vibesquadHome } from "./teams-file.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 
 export { resolveManagedScratchRoot, SCRATCH_MANAGED_MARKER, scratchNameOf };
@@ -43,6 +44,15 @@ export const SCRATCH_REGISTRY_DIR = ".registry";
 export const SCRATCH_TRASH_DIR = ".trash";
 /** A unit dir holding this file is never swept ("pinned"). */
 export const SCRATCH_KEEP_MARKER = ".vs-keep";
+export function generatedRoot() {
+  return join(vibesquadHome(), "generated");
+}
+
+/** The canonical render directory. Components use the same safe names as managed scratch. */
+export function generatedUnitDir(project, lane, unit) {
+  return join(generatedRoot(), scratchNameOf(project, "project"), scratchNameOf(lane, "lane"), scratchNameOf(unit));
+}
+
 export const LOCAL_HOST = "local";
 /** Size walk caps (list + sweep): a 300 GB cargo target/ is reported as ">= N" instead of walked to the end. */
 export const SCRATCH_SIZE_MAX_ENTRIES = 200_000;
@@ -724,11 +734,91 @@ function removeLocalUnit(real, rootR, project, unit) {
   return { action: "removed", reason: null };
 }
 
+// Use only real directories under generated/. In particular a linked lane, unit or round is never walked.
+function generatedDir(dir) {
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  return stat?.isDirectory() && !stat.isSymbolicLink() && realpathSync.native(dir) === dir;
+}
+
+function* generatedRecords(repos, scratchRecords) {
+  const root = generatedRoot();
+  if (isForbiddenRealHome(root) || !generatedDir(root)) return;
+  for (const { project, repoRoot } of repos) {
+    const projectDir = join(root, scratchNameOf(project, "project"));
+    if (!generatedDir(projectDir)) continue;
+    const branchesByUnit = new Map();
+    for (const rec of scratchRecords) {
+      if (rec.error || rec.project !== project || !rec.repoRoot || keyOf(rec.repoRoot) !== keyOf(repoRoot)) continue;
+      if (!branchesByUnit.has(rec.unit)) branchesByUnit.set(rec.unit, new Set());
+      branchesByUnit.get(rec.unit).add(rec.branch);
+    }
+    for (const lane of readdirSync(projectDir, { withFileTypes: true })) {
+      if (!lane.isDirectory() || lane.name.startsWith(".")) continue;
+      const laneDir = join(projectDir, lane.name);
+      if (!generatedDir(laneDir)) continue;
+      for (const unit of readdirSync(laneDir, { withFileTypes: true })) {
+        if (!unit.isDirectory() || unit.name.startsWith(".")) continue;
+        const branches = branchesByUnit.get(unit.name);
+        if (branches?.size > 1) continue;
+        const branch = branches ? branches.values().next().value : unit.name;
+        yield { host: LOCAL_HOST, project, lane: lane.name, unit: unit.name, branch, repoRoot, path: join(laneDir, unit.name) };
+      }
+    }
+  }
+}
+
+function pruneGeneratedUnit(dir, apply) {
+  const manifestPath = join(dir, "manifest.json");
+  const stat = lstatSync(manifestPath, { throwIfNoEntry: false });
+  let manifest = null;
+  if (stat) {
+    if (!stat.isFile()) return { action: "kept", reason: "manifest-unreadable" };
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch {
+      return { action: "kept", reason: "manifest-unreadable" };
+    }
+    if (!Array.isArray(manifest?.entries)) return { action: "kept", reason: "manifest-unreadable" };
+  }
+  const protectedFiles = new Set(
+    (manifest?.entries ?? []).filter((e) => e?.promotedTo || e?.canonPath || e?.pinned === true).map((e) => e.file),
+  );
+  const pruned = new Set();
+  const pruneFile = (file, rel) => {
+    if (protectedFiles.has(rel) || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    if (apply) unlinkSync(file);
+    pruned.add(rel);
+  };
+  try {
+    pruneFile(join(dir, "gallery.png"), "gallery.png");
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !/^r\d+$/.test(ent.name)) continue;
+      const round = join(dir, ent.name);
+      if (!generatedDir(round)) continue;
+      for (const entFile of readdirSync(round, { withFileTypes: true })) {
+        if (entFile.isFile()) pruneFile(join(round, entFile.name), `${ent.name}/${entFile.name}`);
+      }
+      if (apply && !readdirSync(round).length) rmdirSync(round);
+    }
+  } finally {
+    if (apply && manifest) {
+      const entries = manifest.entries.filter((e) => e && pruned.has(e.file) && e.pruned !== true);
+      if (entries.length) {
+        for (const e of entries) e.pruned = true;
+        writeJsonAtomic(manifestPath, manifest);
+      }
+    }
+  }
+  if (!pruned.size) return { action: "kept", reason: "no-prunable-files" };
+  return { action: apply ? "pruned" : "would-prune", reason: null, files: pruned.size };
+}
+
 /**
  * Sweep managed scratch (idea-2040). The caller holds the sanctuary sweep lock on apply. Options:
  *   root            scratch root (resolveManagedScratchRoot()).
  *   apply           false (default): report only.
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
+ *   generatedRepos  repositories whose generated units are considered by the same merge filter.
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
  *   refreshLiveCwds optional () => cwds | null, re-read right before each removal (null/throw keeps it). The repo's
  *                   worktree list and the unit's sanctuary path are re-checked there too, with or without it.
@@ -754,25 +844,32 @@ export function sweepScratch({
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
   dryRunGoneBranches = null,
+  generatedRepos = [],
   worktreeRoot = resolveManagedWorktreeRoot(),
 } = {}) {
   const wtRootAbs = worktreeRoot ? resolve(worktreeRoot) : null;
   const assumeGone = !apply && dryRunGoneBranches instanceof Set ? dryRunGoneBranches : null;
   const rootAbs = resolve(root);
   if (isForbiddenRealHome(rootAbs)) return { root: rootAbs, apply, skipped: "test-real-home", results: [], remote: [], trashPurged: 0 };
-  if (!existsSync(rootAbs)) return { root: rootAbs, apply, results: [], remote: [], trashPurged: 0 };
-  const rootR = realpathSync.native(rootAbs);
+  const rootR = existsSync(rootAbs) ? realpathSync.native(rootAbs) : null;
   const liveKnown = Array.isArray(liveCwds);
   const cache = new Map();
   const results = [];
   const remote = [];
-  const trashPurged = apply && liveKnown ? purgeTrash(rootR) : 0;
-  let records = readScratchRecords(rootR);
+  const trashPurged = rootR && apply && liveKnown ? purgeTrash(rootR) : 0;
+  const records = rootR ? readScratchRecords(rootR) : [];
   const collisions = remoteCaseCollisions(records); // over every record, before `only` narrows them
-  if (only) records = records.filter((r) => !r.error && only(r));
-  for (const rec of records) {
+  function* candidates() {
+    for (const rec of records) yield [rec, false];
+    if (generatedRepos.length) {
+      for (const rec of generatedRecords(generatedRepos, records)) yield [rec, true];
+    }
+  }
+  for (const [rec, generated] of candidates()) {
+    if (only && (rec.error || !only(rec))) continue;
     if (heartbeat) heartbeat();
     const r = { host: rec.host, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, path: rec.path ?? null };
+    if (generated) r.lane = rec.lane;
     results.push(r);
     const keep = (reason) => Object.assign(r, { action: "kept", reason });
     judge();
@@ -781,7 +878,10 @@ export function sweepScratch({
       const isLocal = rec.host === LOCAL_HOST;
       if (!isLocal && collisions.has(`${rec.host}/${rec.project}/${rec.unit}`.toLowerCase())) return keep("case-collision");
       let real = null;
-      if (isLocal) {
+      if (generated) {
+        if (!generatedDir(rec.path)) return keep("escape");
+        real = rec.path;
+      } else if (isLocal) {
         const expect = join(rootR, rec.project, rec.unit);
         try {
           real = assertManagedScratchPath(expect, rootR).real;
@@ -796,14 +896,14 @@ export function sweepScratch({
         }
         r.path = real;
         Object.assign(r, sizeOf(real));
-        if (liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       }
+      if (real && liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       // idea-2040 fix H4: the unit is live while a live agent's cwd is in its sanctuary worktree path, whatever branch
       // that worktree is on now (local and remote records alike).
       const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
       if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
       const t = createdAtMs(rec);
-      if (!Number.isFinite(t) || now - t < freshGraceMs) return keep("fresh");
+      if (!generated && (!Number.isFinite(t) || now - t < freshGraceMs)) return keep("fresh");
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
       if (m.merged !== true) return keep(m.reason ?? "unmerged");
@@ -824,10 +924,14 @@ export function sweepScratch({
         remote.push({ ...rec });
         return;
       }
-      if (existsSync(join(real, SCRATCH_KEEP_MARKER))) return keep("pinned");
-      const dirt = scratchDirt(real, { git });
-      if (dirt.dirty) return keep(dirt.reason);
+      const pinned = () => lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false });
+      if (pinned()) return keep("pinned");
+      if (!generated) {
+        const dirt = scratchDirt(real, { git });
+        if (dirt.dirty) return keep(dirt.reason);
+      }
       if (!apply) {
+        if (generated) return Object.assign(r, pruneGeneratedUnit(real, false));
         r.action = "would-remove";
         if (!liveKnown) r.liveCheck = "unknown";
         return;
@@ -865,6 +969,15 @@ export function sweepScratch({
         r.holders = holders.slice(0, 5);
         return keep("open-handle");
       }
+      if (generated) {
+        try {
+          if (!generatedDir(real)) return keep("escape");
+          if (pinned()) return keep("pinned");
+          return Object.assign(r, pruneGeneratedUnit(real, true));
+        } catch (e) {
+          return keep(`prune-failed (${errCode(e)})`);
+        }
+      }
       // Re-check the path right before the rename: a link swapped in since the first check refuses the removal.
       try {
         assertManagedScratchPath(real, rootR);
@@ -876,7 +989,7 @@ export function sweepScratch({
       if (res.action !== "kept") dropRecord(rec);
     }
   }
-  return { root: rootR, apply, results, remote, trashPurged };
+  return { root: rootR ?? rootAbs, apply, results, remote, trashPurged };
 }
 
 // The PowerShell size walk (list + sweep): `Measure-VsSize <dir>` returns @(bytes, capped); links are never entered.

@@ -112,6 +112,7 @@ export const AUTOSWEEP_HEAVY = {
     try {
       const results = [];
       const scratchFilters = [];
+      const generatedRepos = [];
       for (const { repo, def, moves } of groups) {
         const heads = new Map();
         const names = new Map();
@@ -122,7 +123,10 @@ export const AUTOSWEEP_HEAVY = {
           }
         }
         if (!heads.size && !names.size) continue;
-        if (scratchRoot) scratchFilters.push(scratchCandidateFilter({ repoRoot: repo.repoRoot, heads, names, git }));
+        if (scratchRoot) {
+          scratchFilters.push(scratchCandidateFilter({ repoRoot: repo.repoRoot, heads, names, git }));
+          generatedRepos.push({ project: repo.name, repoRoot: repo.repoRoot });
+        }
         const res = sweepMergedWorktrees(repo.repoRoot, {
           apply,
           liveCwds,
@@ -152,6 +156,8 @@ export const AUTOSWEEP_HEAVY = {
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
           only: (rec) => scratchFilters.some((f) => f(rec)),
+          worktreeRoot: root,
+          generatedRepos,
           dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),
         });
         scratch = { results: s.results, remote: s.remote, ...(s.skipped ? { skipped: s.skipped } : {}) };
@@ -319,6 +325,10 @@ export function createWorktreeAutoSweep({
       }
     }
     for (const r of scratch) {
+      if (r.lane !== undefined) {
+        say(`generated-autosweep ${r.action} unit=${r.project}/${r.lane}/${r.unit}${r.files ? ` files=${r.files}` : ""}${r.reason ? ` reason=${r.reason}` : ""}`);
+        continue;
+      }
       const what = `host=${r.host} unit=${r.project}/${r.unit} branch=${r.branch ?? "?"}`;
       say(
         r.action === "removed" || r.action === "would-remove" || r.action === "trashed"
