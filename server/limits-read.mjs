@@ -208,3 +208,12 @@ export function readGoUsageState(home) {
     rateLimited: (Array.isArray(doc.rateLimited) ? doc.rateLimited : []).filter((w) => w && typeof w.window === "string").map((w) => ({ window: w.window, resetsAt: typeof w.resetsAt === "string" ? w.resetsAt : null })),
   };
 }
+
+/** Codex plan from the runner sidecar. Quota readings and their freshness still come from readLimits. */
+export function readCodexPlanType(home) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return null;
+  let planType;
+  try { planType = JSON.parse(readFileSync(join(dir, "runner", "codex-usage.json"), "utf8"))?.plan_type; } catch { return null; }
+  return typeof planType === "string" && /^[a-z0-9_-]{1,32}$/.test(planType) ? planType : null;
+}

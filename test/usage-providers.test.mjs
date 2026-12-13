@@ -929,13 +929,13 @@ test("zero-spend tokens and an independent Go status are visible in Usage", T, a
   try {
     await openDesktopUsage(page);
     const codex = page.locator('[data-testid="usage-provider-box"][data-provider="codex"]');
-    assert.match(await codex.getByTestId("usage-provider-spend").innerText(), /\$0 · 22\.5M tokens/);
+    assert.match(await codex.getByTestId("usage-provider-spend").innerText(), /\$0 · 22\.5M tok/);
     assert.doesNotMatch(await codex.innerText(), /no spend in 7d/);
     const oc = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
     assert.equal(await oc.getByTestId("usage-provider-status").innerText(), "DeepSeek API capped");
     const go = oc.locator('[data-sub="account|opencode-go"]');
     assert.equal(await go.getByTestId("usage-pbox-sub-status").innerText(), "ok");
-    assert.match(await go.getByTestId("usage-pbox-sub-spend").innerText(), /\$0 · 31\.5k tokens/);
+    assert.match(await go.getByTestId("usage-pbox-sub-spend").innerText(), /\$0 · 31\.5k tok/);
     await oc.getByTestId("usage-provider-open").click();
     const row = page.locator('[data-testid="usage-provider-row"][data-provider="opencode"]');
     assert.equal(await row.getByTestId("usage-provider-row-plan-status").innerText(), "OpenCode Go · ok");

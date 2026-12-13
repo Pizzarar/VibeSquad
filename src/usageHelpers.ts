@@ -240,7 +240,7 @@ export type ProviderSubAccount = {
 };
 export type ProviderRow = {
   id: string; label: string; family?: string; custom?: boolean; status: ProviderStatus; statusDetail?: string;
-  limits: ProviderLimit[]; credits?: CreditRow[];
+  limits: ProviderLimit[]; credits?: CreditRow[]; planType?: string;
   /** usa-87 f1: pool caps of this provider (opencode-qwen / opencode-llama); never part of its status. */
   subCaps?: { id: string; sub: string; reason: string }[];
   /** usa-93: billing sub-accounts keyed by route prefix (OpenCode: DeepSeek API vs OpenCode Go), each with its own chip. */
@@ -1400,10 +1400,10 @@ export function providerWhyText(r: Pick<ProviderRow, "status" | "statusDetail" |
   return d;
 }
 export const providerSpendText = (usd: number): string => (usd > 0 ? usdText(usd) : "$0");
-/** Keep token activity visible when the recorded spend is zero. */
+/** Display recorded token volume alongside spend, including for unpriced runs. */
 export function providerUsageText(usd: number, tokens: number | undefined, estimated = false): string {
   const spend = `${estimated && usd > 0 ? "~" : ""}${providerSpendText(usd)}`;
-  return tokens && tokens > 0 ? `${spend} · ${tokText(tokens)} tokens` : spend;
+  return tokens !== undefined && Number.isFinite(tokens) ? `${spend} · ${tokText(tokens)} tok` : spend;
 }
 /** Live agents by role as "2 implement · 1 review", biggest first. */
 export function providerRolesText(byRole: Record<string, number> | undefined): string {
