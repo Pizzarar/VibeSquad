@@ -178,7 +178,8 @@ export function reviewTierARefusal(name, model) {
  *     id) is ignored here, as before (the hook's caller-model rule decides it).
  *   - the caller's provider is capped/over quota: failover still hops along the role's list (the caller's model is kept
  *     only when it belongs to the hop's family). `override.hopped` + `explicitCapped` report it. Every provider capped =
- *     the caller's provider is kept.
+ *     the caller's provider is kept. A configuration disable always wins, including for review pins:
+ *     use the enabled walk even if capped, or return null when it has no provider.
  *   - provider + a model of ANOTHER family (provider=claude model=gemini-4-neon; isForeignModel): the model is dropped,
  *     the provider is kept and its ladder rung applies, as the hook does for a caller model (r2, rn-a5cd265243b5 L1).
  *   Returned `override` = {provider, model, hopped, modelDropped} (null when no override applied): the hook stamps
@@ -293,7 +294,15 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   let applied = null;
   if (explicit) {
     applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: false };
-    if (route.reasons.includes("explicit-capped")) {
+    if (disabled.has(route.provider)) {
+      // Discard the disabled pin entirely. The ordinary walk excludes disabled runners and pools.
+      const walk = resolveRoute(base, { roles: table });
+      if (!walk?.provider) return null;
+      route = walk;
+      applied.hopped = true;
+      explicitCapped = true;
+      explicit = null; // apply ordinary writer-family waits to the replacement review
+    } else if (route.reasons.includes("explicit-capped")) {
       if (isReviewRole(found.key)) {
         // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider families;
         // keep route.capped = true and signal refusal so the caller returns a clear error.
@@ -359,7 +368,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (!route.provider) return { profile: null, route: null, explicitCapped, override: applied, reviewWaits };
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
-  if (armModelId && registryRow(armModelId)?.status === "active" && !explicit && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
+  if (armModelId && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);

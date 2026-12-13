@@ -75,7 +75,7 @@ for (const provider of providers) {
       row.events = tl.events.length;
       const out = tl.events.filter((e) => e.type === 'output').map((e) => e.text).join('');
       row.reply = out.slice(0, 40);
-      row.model = tl.events.find((e) => e.type === 'session')?.model ?? models[provider] ?? '(opencode default)';
+      row.model = tl.events.find((e) => e.type === 'session')?.model ?? models[provider] ?? '(default)';
       runner.kill(id);
     } catch (err) {
       row.error = err.message;

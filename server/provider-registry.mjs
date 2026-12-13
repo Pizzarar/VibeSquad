@@ -95,6 +95,8 @@ export const MODEL_FAMILIES = deepFreeze({
     reviewLines: ["opus", "sonnet", "haiku"],
     weakest: "haiku",
     tierAArms: ["fable"],
+    tierAOnlyReviewLines: ["opus", "fable"],
+    explicitOnlyModel: /fable/i, // also exclude unregistered versions from ladder overrides
   },
   gemini: {
     label: "Gemini",
@@ -640,6 +642,19 @@ export function modelLineOf(family, model) {
   const hit = new RegExp(`(?:^|[^a-z])(${f.lines.join("|")})(?=$|[^a-z])`).exec(m);
   if (hit) return hit[1];
   return f.defaultLine ?? "";
+}
+
+/** Review restrictions follow the model line, including ids prefixed by a hosting provider. */
+export function isTierAOnlyReviewModel(model) {
+  const raw = String(model ?? "").trim();
+  return [raw, raw.slice(raw.lastIndexOf("/") + 1)].some(id => {
+    const family = lineageOfModel(id);
+    return MODEL_FAMILIES[family]?.tierAOnlyReviewLines?.includes(modelLineOf(family, id));
+  });
+}
+
+export function isExplicitOnlyModel(model) {
+  return Boolean(model && Object.values(MODEL_FAMILIES).some(f => f.explicitOnlyModel?.test(model)));
 }
 
 /** B3: { lines, reviewLines, weakest, tierAArms } of a family (empty when it has none: no cross-line review). */
