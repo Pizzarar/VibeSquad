@@ -208,7 +208,7 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
     implement: "mid",
     "work-order": "mid",
     review: "mid",
-    "ux-review": "top",
+    "ux-review": "mid",
     "pre-check": "cheap",
     "art-director": "mid",
     "art-painter": "top",
@@ -379,23 +379,28 @@ test("R1: planner role (mid, claude first) and work-order hidden from listings b
   assert.equal(isHiddenRole("work-order", { "work-order": { name: "Work Order" } }), true, "a stored role keeps the shipped flag");
 });
 
-test("UX Review role (R1 fu): top tier, Opus first then Gemini Neon high, no DeepSeek; not interruptible", () => {
-  assert.deepEqual([ROLE_TABLE["ux-review"].name, ROLE_TABLE["ux-review"].tier, ROLE_TABLE["ux-review"].providers], ["UX Review", "top", [C, A]]);
+test("UX Review role (R1 fu): mid tier, Sonnet first then Gemini Neon, no DeepSeek; not interruptible", () => {
+  assert.deepEqual([ROLE_TABLE["ux-review"].name, ROLE_TABLE["ux-review"].tier, ROLE_TABLE["ux-review"].providers], ["UX Review", "mid", [C, A]]);
   assert.deepEqual(ROLE_PROVIDER_CHAINS["ux-review"], [C, A]);
   for (const n of ["UX Review", "ux-review", "ux review", "UX_REVIEW"]) assert.equal(lookupRole(n)?.key, "ux-review", n);
   assert.equal(lookupRole("UX Review").legacy, null);
-  // R10: a worker role tries Claude on agy first; both are Opus top.
+  // R10: a worker role tries Claude on agy first; both are Sonnet mid.
   const d = resolveRoute({ role: "UX Review" });
-  assert.deepEqual([d.provider, d.model, d.effort, d.tier, d.reason, d.interruptible], [AGY, "claude-opus-5-5-high", "high", "top", "default", false]);
+  assert.deepEqual([d.provider, d.model, d.effort, d.tier, d.reason, d.interruptible], [AGY, "claude-sonnet-5-5-medium", "medium", "mid", "default", false]);
   assert.deepEqual(d.walk, [AGY, C, A]);
   const direct = resolveRoute({ role: "UX Review", caps: [AGY] });
-  assert.deepEqual(pick(direct), row(C, "claude-opus-5-5", "high", "auto"));
+  assert.deepEqual(pick(direct), row(C, "claude-sonnet-5-5", "medium", "auto"));
   assert.deepEqual(direct.reasons, ["failover"]);
-  // Claude hard-capped (direct + agy): Gemini Neon at the top rung (high), accept-edits so it can write its review doc.
+  // Claude hard-capped (direct + agy): Gemini Neon at the mid rung, accept-edits so it can write its review doc.
   const gem = resolveRoute({ role: "UX Review", caps: [AGY, "anthropic"] });
-  assert.deepEqual(pick(gem), row(A, "gemini-4-neon", "high", "accept-edits"));
+  assert.deepEqual(pick(gem), row(A, "gemini-4-neon", "medium", "accept-edits"));
   assert.deepEqual(gem.reasons, ["failover"]);
   assert.deepEqual(gem.skipped, [AGY, C]);
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const top = resolveRoute({ role: "UX Review", stakes });
+    const topGemini = resolveRoute({ role: "UX Review", stakes, caps: [AGY, C] });
+    assert.deepEqual([top.tier, top.model, topGemini.tier, topGemini.effort], ["top", "claude-opus-5-5-high", "top", "high"]);
+  }
   // Every family capped: never DeepSeek; keeps direct claude (R10 fu2).
   const all = resolveRoute({ role: "UX Review", caps: [AGY, C, A, O] });
   assert.deepEqual([all.provider, all.reason, all.capped], [C, "all-capped", true]);
@@ -404,12 +409,15 @@ test("UX Review role (R1 fu): top tier, Opus first then Gemini Neon high, no Dee
   assert.deepEqual([soft.provider, soft.softFailover, soft.interruptible], [A, true, false]);
 });
 
-test("UX Reviewer - Opus stays a hidden legacy alias of UX Review (reason=legacy-name, today's routing replayed)", () => {
+test("UX Reviewer - Opus stays a hidden legacy alias of UX Review (Sonnet at normal and mechanical stakes)", () => {
   const hit = lookupRole("UX Reviewer - Opus");
   assert.deepEqual([hit.key, hit.legacy?.name], ["ux-review", "UX Reviewer - Opus"]);
   assert.equal(LEGACY_ROUTES["UX Reviewer - Opus"].role, "ux-review");
-  const r = resolveRoute({ role: "UX Reviewer - Opus" });
-  assert.deepEqual([r.role, r.legacy, r.reason, r.hop, r.tier], ["ux-review", "UX Reviewer - Opus", "legacy-name", "UX Reviewer - Opus", "top"]);
-  assert.deepEqual(pick(r), OPUS_MED);
+  for (const stakes of ["normal", "mechanical", "tierA-security", "tierA-invariant"]) {
+    const top = stakes.startsWith("tierA");
+    const r = resolveRoute({ role: "UX Reviewer - Opus", stakes });
+    assert.deepEqual([r.role, r.legacy, r.reason, r.hop, r.tier], ["ux-review", "UX Reviewer - Opus", "legacy-name", "UX Reviewer - Opus", top ? "top" : "mid"]);
+    assert.deepEqual(pick(r), row(C, top ? "claude-opus-5-5" : "claude-sonnet-5-5", top ? "high" : "medium", "auto"));
+  }
   assert.equal(lookupRole("ux reviewer - opus")?.key, "ux-review");
 });

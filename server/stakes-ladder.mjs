@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { modelLineOf } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_MID_MODEL, AGY_CLAUDE_TOP_MODEL, DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL, LLAMA_LOCAL_MODEL, LLAMA_MID_MODEL, OPENCODE_LLAMA_POOL, OPENCODE_QWEN_POOL, QWEN_LOCAL_MODEL, QWEN_MID_MODEL, migrateModelId } from "./model-ids.mjs";
 
@@ -35,6 +36,13 @@ export function stakesLadderPath() {
 export function normalizeStakes(raw) {
   const s = String(raw ?? "").trim();
   return STAKES_VALUES.includes(s) ? s : "normal";
+}
+
+/** Opus and Fable may review only at Tier A stakes, regardless of the serving provider. */
+export function reviewModelRequiresTierA(model, stakes) {
+  const s = normalizeStakes(stakes);
+  return s !== "tierA-security" && s !== "tierA-invariant"
+    && ["opus", "fable"].includes(modelLineOf("claude", model));
 }
 
 /** Defaults with per-provider/per-stakes rungs from ~/.vibesquad/stakes-ladder.json merged on top. Bad file = defaults. */

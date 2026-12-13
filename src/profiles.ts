@@ -570,7 +570,7 @@ export const DEMO_ROLES: RolesMap = {
   planner: demoRole("Planner", "mid", CAO, "Turn one block into an exact work order: file scopes, quoted lines, done-checks. Never edit source."),
   "work-order": demoRole("Work Order", "mid", ["opencode", "claude", "antigravity-cli"], "Clean work order in, small diff out."),
   review: demoRole("Review", "mid", ACO, "Review the diff only; report findings, do not edit."),
-  "ux-review": demoRole("UX Review", "top", ["claude", "antigravity-cli"], "Judge the whole window after UI merges; write docs/UX_REVIEW_<lane>_R<n>.md only.", ["playwright"]),
+  "ux-review": demoRole("UX Review", "mid", ["claude", "antigravity-cli"], "Judge the whole window after UI merges; write docs/UX_REVIEW_<lane>_R<n>.md only.", ["playwright"]),
   "pre-check": demoRole("Pre-check", "cheap", ACO, "Cheap mechanical checks before a human looks."),
   "art-director": demoRole("Art Director", "mid", ACO, "Palette, references, 1440x900 screenshots.", ["playwright"]),
   "art-painter": demoRole("Art Painter", "top", CAO, "Paint the approved direction.", ["playwright"]),

@@ -18,7 +18,7 @@ import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, PROVIDERS, REVIEW_FAM
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
-import { normalizeStakes } from "./stakes-ladder.mjs";
+import { normalizeStakes, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
 
 /** Spawn label + env twin carrying the resolved writer family (written by spawn_worker only; Paseo hands the hook env). */
 export const WRITER_FAMILY_LABEL = "vs.writer-family";
@@ -856,7 +856,8 @@ export const CLAUDE_REVIEW_LINES = Object.freeze(familyLines("claude").reviewLin
 /** B3: the review lines of `family` a Review at these stakes may land on (tierA never lands on the family's weakest line). */
 export function familyReviewLines(family, stakes) {
   const { reviewLines, weakest } = familyLines(family);
-  return isTierAStakes(stakes) ? reviewLines.filter((l) => l !== weakest) : reviewLines;
+  if (isTierAStakes(stakes)) return reviewLines.filter((l) => l !== weakest);
+  return family === "claude" ? reviewLines.filter((l) => !reviewModelRequiresTierA(l, stakes)) : reviewLines;
 }
 function isTierAStakes(stakes) {
   const s = normalizeStakes(stakes);
@@ -988,6 +989,7 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
   const yes = (mode) => ({ ok: true, reason: "", reviewer, mode, family: fam });
   if (blocker) return no(blocker);
   if (!reviewer) return no("reviewer-model-unknown");
+  if (fam === "claude" && reviewModelRequiresTierA(reviewerModel, stakes)) return no("opus-review-tierA-only");
   const { lines: familyLineIds, tierAArms } = familyLines(fam);
   const lines = familyReviewLines(fam, stakes);
   if (!lines.length) return no("reviewer-model-unknown"); // a family with no review lines never reviews itself

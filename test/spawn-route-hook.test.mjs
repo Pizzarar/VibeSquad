@@ -431,7 +431,7 @@ test(
       const same = await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) });
       assert.equal(same.config.model, "claude-sonnet-5-5");
       assert.doesNotMatch(same.labels[ROUTE_LABEL], /model-dropped/);
-      const vendor = await h.spawn({ provider: "opencode", model: "anthropic/claude-opus-5-5" }, { labels: LABELS("Review", OV("opencode", "anthropic/claude-opus-5-5")) });
+      const vendor = await h.spawn({ provider: "opencode", model: "anthropic/claude-opus-5-5" }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("opencode", "anthropic/claude-opus-5-5") }) });
       assert.deepEqual([vendor.config.provider, vendor.config.model], [O, "anthropic/claude-opus-5-5"]);
       assert.doesNotMatch(vendor.labels[ROUTE_LABEL], /model-dropped/);
     } finally {
@@ -1136,5 +1136,46 @@ test("lead handoff migrates inherited Claude labels and honors named Opus overri
     assert.equal(resolveLeadProfile(old, profilesPath, opts).profileName, expected);
     assert.equal(resolveLeadProfile(failedOver, profilesPath, opts).profileName, expected);
     assert.equal(resolveLeadProfile(old, profilesPath, { ...opts, requestedProfile: "Lead - Claude" }).profileName, "Lead - Claude");
+  }
+}));
+
+test("Review ceiling refuses explicit model pins and preserves Tier A overrides", withEnv(async () => {
+  const h = harness({ cappedProviders: {} });
+  const refused = { code: "OPUS_REVIEW_TIERA_ONLY", message: /requires stakes=tierA-security or tierA-invariant/ };
+  try {
+    for (const name of ["Review", "UX Review", "UX Reviewer - Opus"]) {
+      for (const stakes of ["normal", "mechanical"]) {
+        for (const [provider, model] of [[C, "opus"], [A, "claude-opus-5-5-high"], [C, "claude-fable-5-2"]]) {
+          await assert.rejects(() => h.spawn({ provider, model }, { labels: LABELS(name, { stakes }) }), refused);
+          await assert.rejects(() => h.spawn({ provider }, {
+            env: { VS_PROFILE: name, VS_STAKES: stakes, [ROUTE_OVERRIDE_ENV]: `provider=${provider} model=${model}` },
+          }), refused);
+        }
+      }
+    }
+    for (const stakes of ["tierA-security", "tierA-invariant"]) {
+      const model = "claude-fable-5-2";
+      const out = await h.spawn({ provider: C, model }, { labels: LABELS("UX Review", { stakes, ...OV(C, model) }) });
+      assert.equal(out.config.model, model);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
+test("legacy UX Opus profile lowers to Sonnet and retains the Tier A Opus route", withEnv(async () => {
+  const h = harness({ cappedProviders: {} });
+  try {
+    for (const stakes of STAKES_VALUES) {
+      const out = await h.spawn({ provider: C, model: "claude-opus-5-5" }, {
+        labels: LABELS("UX Reviewer - Opus", { stakes, "vs.profile-derived": "model" }),
+      });
+      const tierA = stakes.startsWith("tierA");
+      assert.equal(out.config.model, tierA ? "claude-opus-5-5" : "claude-sonnet-5-5", stakes);
+      assert.match(out.labels[ROUTE_LABEL], new RegExp(`tier=${tierA ? "top" : "mid"} role=ux-review`));
+      assert.doesNotMatch(out.labels[ROUTE_LABEL], /shadow=/);
+    }
+  } finally {
+    h.stop();
   }
 }));

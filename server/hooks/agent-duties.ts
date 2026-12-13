@@ -52,7 +52,8 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
-import { normalizeStakes, resolveStakesRoute, routeProviderFamily } from "../stakes-ladder.mjs";
+import { legacyReviewMidRung } from "../role-route.mjs";
+import { normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -74,6 +75,7 @@ import {
   legacyShadowMismatch,
   liveRoles,
   parseRouteOverride,
+  reviewTierARefusal,
   roleNameHit,
   roleSpawnProfile,
   routeMetricText,
@@ -687,7 +689,9 @@ export function matchStoredProfile(
     if (exact) return { profile: exact, explicit: true };
     const sonnetCoordinator = (["lead", "brainstorm"] as const).some((role) =>
       defaultClaudeCoordinatorProfile(role).toLowerCase() === mappedHint.toLowerCase());
-    if (!customProfilesPassed && (!process.env.VIBESQUAD_PROFILES_PATH || sonnetCoordinator)) {
+    // spawn_worker can resolve a legacy review from the pack even when a stored profile list omits it.
+    const legacyReview = Boolean(legacyProfileRole(mappedHint)) && isReviewRole(mappedHint);
+    if (!customProfilesPassed && (!process.env.VIBESQUAD_PROFILES_PATH || sonnetCoordinator || legacyReview)) {
       const fallback = (DEFAULT_PACK_PROFILES as any[]).find(
         (p) => p.name === mappedHint || p.name.toLowerCase() === mappedHint.toLowerCase() || (p.id && p.id === mappedHint),
       );
@@ -2186,6 +2190,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       beforeConfiguredSpawns.delete(spawnKey0);
       ladderSpawns.delete(spawnKey0);
+      const s: any = me ?? {};
+      const actual = {
+        provider: s.provider ?? agent.provider ?? s.config?.provider,
+        model: s.model ?? agent.model ?? s.config?.model ?? null,
+        modeId: s.currentModeId ?? s.modeId ?? agent.currentModeId ?? agent.modeId ?? s.config?.modeId ?? null,
+        thinkingOptionId: s.thinkingOptionId ?? agent.thinkingOptionId ?? s.config?.thinkingOptionId ?? null,
+      };
+      if (!routedByBefore && labels["vs.spawn-configured"] !== "1" && (isReviewRole(hint) || isReviewRole(match?.profile.name ?? ""))) {
+        const model = splitProviderModel(actual.provider, actual.model).model;
+        const pinned = parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL])?.model;
+        const blocked = [pinned, model].find((m) => reviewModelRequiresTierA(m, labels.stakes));
+        if (blocked) {
+          log(reviewTierARefusal(hint, blocked).message);
+          await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
+          return "refused";
+        }
+      }
       if (!match?.explicit && !routedByBefore && !String(labels.tier ?? "").trim() && labels["vs.spawn-configured"] !== "1") {
         const roles = liveRoles(loadStoredProfiles());
         if (roleNameHit(hint, roles)) {
@@ -2203,18 +2224,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...armRouteFor(hint, labels["vs.arm"]),
             override: parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL]), // H1: the caller's provider/model still win here
           });
-          if (hit) match = { profile: hit.profile as StoredProfile, explicit: true };
+          if (hit?.profile) match = { profile: hit.profile as StoredProfile, explicit: true };
         }
       }
       if (!match?.explicit) return;
-      const profile = match.profile;
-      const s: any = me ?? {};
-      const actual = {
-        provider: s.provider ?? agent.provider ?? s.config?.provider,
-        model: s.model ?? agent.model ?? s.config?.model ?? null,
-        modeId: s.currentModeId ?? s.modeId ?? agent.currentModeId ?? agent.modeId ?? s.config?.modeId ?? null,
-        thinkingOptionId: s.thinkingOptionId ?? agent.thinkingOptionId ?? s.config?.thinkingOptionId ?? null,
-      };
+      let profile = match.profile;
+      if (isReviewRole(hint) || isReviewRole(profile.name)) {
+        const mid = legacyReviewMidRung(profile.provider, profile.model, labels.stakes);
+        if (mid) profile = { ...profile, model: mid.model, thinkingOptionId: mid.effort };
+      }
       let diffs = profileFieldDiffs(actual, profile);
       // R10: one runner provider, two quota families (antigravity-cli runs Gemini and agy-claude): a family clash is a
       // provider clash (refuse, as for any off-route provider), never a model patch that silently swaps the quota family.
@@ -2560,7 +2578,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           unresolved?: boolean;
         } | null = null;
         const reviewSpawn = [requestedProfileName, matchedProfile?.name].some((n) => Boolean(n) && isReviewRole(String(n)));
+        const refuseTierAReviewModel = (model: string) => {
+          throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
+        };
         if (reviewSpawn) {
+          const callerModel = splitProviderModel(provider, rawCallerModel).model;
+          const blocked = [routeOverride?.model, rawCallerModel, callerModel].find((model) => reviewModelRequiresTierA(model, stakesRaw));
+          if (blocked) refuseTierAReviewModel(blocked);
           const stamped = [
             ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
             ...parseWriterFamilies(env?.[WRITER_FAMILY_ENV] || ""),
@@ -2678,6 +2702,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
+              if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
               const capMap = readCappedProviderMap();
               const resets: Record<string, string> = {};
               const details: Record<string, string> = {};
@@ -2838,6 +2863,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             }
           }
+        }
+
+        const legacyReviewMid = !roleRoute && matchedProfile && isReviewRole(matchedProfile.name)
+          ? legacyReviewMidRung(matchedProfile.provider, matchedProfile.model, stakesRaw)
+          : null;
+        if (legacyReviewMid && matchedProfile && profileMatch) {
+          matchedProfile = { ...matchedProfile, model: legacyReviewMid.model, thinkingOptionId: legacyReviewMid.effort };
+          profileMatch = { ...profileMatch, profile: matchedProfile };
         }
 
         // idea-1517: an old review name (Review - Gemini / Review - Sonnet) on the writer's own family, or whose non-writer
@@ -3189,8 +3222,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (reqAgentId) ladderSpawns.set(reqAgentId, at);
           }
           if (route.apply) {
-            if (route.model && route.model !== next.model) next.model = route.model;
-            if (route.effort && route.effort !== next.thinkingOptionId) next.thinkingOptionId = route.effort;
+            const model = legacyReviewMid && !keepModel ? legacyReviewMid.model : route.model;
+            const effort = legacyReviewMid && !keepEffort ? legacyReviewMid.effort : route.effort;
+            if (model && model !== next.model) next.model = model;
+            if (effort && effort !== next.thinkingOptionId) next.thinkingOptionId = effort;
             changed = true;
             const at = Date.now();
             ladderSpawns.set(`${title}::${cwd}`, at);
@@ -3237,6 +3272,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               }
             }
           }
+          if (!roleRoute && legacyReviewMid) routeTier = "mid";
           if (!routeTier) routeTier = routeTierOf(requestedProfileName || matchedProfile?.name || "", stakesRaw);
           if (!routeRole) routeRole = routeRoleKeyOf(requestedProfileName || matchedProfile?.name || "");
           stampTier = routeTier;
@@ -3529,6 +3565,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (nextReqLabels && CLAUDE_CROSS_LABEL in nextReqLabels) {
           delete nextReqLabels[CLAUDE_CROSS_LABEL];
           changed = true;
+        }
+        if (reviewSpawn) {
+          const finalModel = splitProviderModel(String(next.provider ?? provider), String(next.model ?? "")).model;
+          if (reviewModelRequiresTierA(finalModel, stakesRaw)) refuseTierAReviewModel(finalModel);
         }
         if (reviewWriter?.families.length) {
           const finalPm = splitProviderModel(String(next.provider ?? provider ?? ""), String(next.model ?? ""));
