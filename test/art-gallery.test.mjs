@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -115,6 +115,27 @@ test("MCP art_gallery supports custom output and returns batch errors", async ()
   assert.match(bad.result.content[0].text, /batches of ≤3/);
 });
 
+test("rejected MCP sprite inputs leave the managed gallery directory absent", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "gallery-invalid-project-"));
+  const home = mkdtempSync(join(tmpdir(), "gallery-invalid-home-"));
+  const ctx = createContext({ cwd, env: { VS_LANE: "art-direction", VIBESQUAD_HOME: home } });
+  const valid = sprite(cwd, "red.png", 1, RED);
+  writeFileSync(join(cwd, "corrupt.png"), "invalid PNG");
+
+  for (const [sprites, error] of [
+    [[], /requires 1–3 sprite PNGs/],
+    [Array(4).fill(valid), /batches of ≤3/],
+    [[" "], /Each sprite must be a PNG file path/],
+    [["missing.png"], /ENOENT/],
+    [["corrupt.png"], /Cannot read sprite/],
+  ]) {
+    const result = await mcpGallery(ctx, { unit: "faces", sprites });
+    assert.equal(result.result.isError, true);
+    assert.match(result.result.content[0].text, error);
+    assert.equal(existsSync(join(home, "generated")), false);
+  }
+});
+
 test("routine Painter routes at mid tier and the note documents the batch and round limits", () => {
   assert.equal(ROLE_TABLE["art-painter"].tier, "mid");
   assert.match(ART_PAINTER_NOTE_BODY, /at most 3 sprites per spawn/);
@@ -122,5 +143,7 @@ test("routine Painter routes at mid tier and the note documents the batch and ro
   assert.match(ART_PAINTER_NOTE_BODY, /`vs art gallery <unit> <sprite\.\.\.>` or the `art_gallery` MCP tool/);
   assert.match(ART_PAINTER_NOTE_BODY, /~\/\.vibesquad\/generated\/<project>\/<lane>\/<unit>\//);
   assert.match(ART_PAINTER_NOTE_BODY, /overwrite `gallery\.png`\. Never re-open old round PNGs/);
-  assert.match(ART_PAINTER_NOTE_BODY, /promotedTo.*pinned: true.*\.vs-keep.*manifest\.json/);
+  assert.match(ART_PAINTER_NOTE_BODY, /r<N>\/<sprite>\.png.*manifest\.json entries\[\].*Append only/);
+  assert.match(ART_PAINTER_NOTE_BODY, /promotedTo.*pinned: true.*manifest\.json/);
+  assert.doesNotMatch(ART_PAINTER_NOTE_BODY, /\.vs-keep/);
 });

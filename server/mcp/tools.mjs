@@ -8,7 +8,6 @@ import { activeCoordinatorProviderIds, coordinatorProfileForProvider } from "../
 // a claim until then. Calls to the VS server carry x-vs-agent-id + x-vs-agent-token and never the owner's local token.
 // X1d: an agent id without its token is a 403 before any request leaves the process; there is no fallback to the env
 // identity, the disk record or the owner header (the X1a-X1b rollout flag VS_AGENT_TOKEN_REQUIRED is gone).
-import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { isRunnerId } from "../backend/runner-backend.mjs";
 import { vibesquadHome } from "../teams-file.mjs";
@@ -1412,6 +1411,7 @@ const REWORK_PARAM = { type: "boolean", description: "True for fixer/rework resp
 /** Shared by the CLI and MCP. Ad hoc calls without a lane keep the renderer's local default. */
 export async function renderUnitArtGallery({ lane, env = process.env, cwd = process.cwd(), unit, sprites, out, outDir }) {
   const segment = /^[a-z0-9][a-z0-9._-]*$/i;
+  let createOutputDir = false;
   if (out === undefined && outDir === undefined &&
       lane && lane !== "unassigned" && segment.test(lane) && unit && segment.test(unit)) {
     const { repoRoot } = await gitCheckoutKind(cwd);
@@ -1419,12 +1419,11 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
     if (project && !project.startsWith(".") && !project.includes("..") &&
         !/[/\\:\p{Cc}]/u.test(project) && !/[. ]$/.test(project) && project === project.trim()) {
       const home = path.resolve(env.VIBESQUAD_HOME || vibesquadHome());
-      const dir = path.join(home, "generated", project, lane, unit);
-      await mkdir(dir, { recursive: true });
-      out = path.join(dir, "gallery.png");
+      out = path.join(home, "generated", project, lane, unit, "gallery.png");
+      createOutputDir = true;
     }
   }
-  return renderArtGallery({ unit, sprites, out, outDir, cwd });
+  return renderArtGallery({ unit, sprites, out, outDir, cwd, createOutputDir });
 }
 
 /** Canonical VS tools. */

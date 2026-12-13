@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const MAX_ART_SPRITES = 3;
@@ -23,7 +23,7 @@ async function readSprite(file, PNG) {
 }
 
 /** Compose a transparent, horizontal gallery with nearest-neighbor sampling. */
-export async function renderArtGallery({ unit, sprites, out, outDir, cwd = process.cwd() } = {}) {
+export async function renderArtGallery({ unit, sprites, out, outDir, cwd = process.cwd(), createOutputDir = false } = {}) {
   if (!Array.isArray(sprites) || !sprites.length || sprites.length > MAX_ART_SPRITES) {
     throw new Error(`Art gallery requires 1–${MAX_ART_SPRITES} sprite PNGs. Split larger sets into batches of ≤${MAX_ART_SPRITES}.`);
   }
@@ -36,10 +36,6 @@ export async function renderArtGallery({ unit, sprites, out, outDir, cwd = proce
     ? path.resolve(cwd, outDir ?? ".", `gallery-${unit}.png`)
     : path.resolve(cwd, out);
   const files = await Promise.all(sprites.map((file) => realpath(path.resolve(cwd, file))));
-  const outputDir = await realpath(path.dirname(output));
-  if (files.includes(path.join(outputDir, path.basename(output)))) {
-    throw new Error("The gallery output must be separate from its input sprites.");
-  }
 
   const { PNG } = (await import("pngjs")).default;
   const images = await Promise.all(files.map((file) => readSprite(file, PNG)));
@@ -71,9 +67,15 @@ export async function renderArtGallery({ unit, sprites, out, outDir, cwd = proce
     }
   }
 
+  const png = PNG.sync.write({ width, height, data });
+  if (createOutputDir) await mkdir(path.dirname(output), { recursive: true });
+  const outputDir = await realpath(path.dirname(output));
+  if (files.includes(path.join(outputDir, path.basename(output)))) {
+    throw new Error("The gallery output must be separate from its input sprites.");
+  }
   const temp = path.join(outputDir, `.gallery-${randomUUID()}.tmp`);
   try {
-    await writeFile(temp, PNG.sync.write({ width, height, data }), { flag: "wx" });
+    await writeFile(temp, png, { flag: "wx" });
     await rename(temp, output);
   } finally {
     await rm(temp, { force: true });
