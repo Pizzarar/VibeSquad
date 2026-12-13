@@ -2,7 +2,7 @@
 // /__vibesquad/providers[/models|/modes|/usage|/settings]. Shapes match what src/paseoProviders.ts got from the
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
 // Probing: `<cli> --version` on the resolved executable, no shell, cached with a TTL. No background timers.
-import { activeQuotaAlerts } from "./quota-alert.mjs";
+import { activeQuotaAlerts, activeTripwireAlerts } from "./quota-alert.mjs";
 import { readCredits, readGoUsageState, readLimits } from "./limits-read.mjs";
 import { DEFAULT_CREDIT_THRESHOLD_USD, isProviderDeliberatelyCapped, readLiveCreditCaps } from "./credit-guard.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL } from "./exp6-arm.mjs";
@@ -4353,6 +4353,18 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d };
 }
 
+function providerUsageTotals() {
+  return { today: 0, week: 0, total: 0, byDay: new Map(), tokensToday: 0, tokens7d: 0, tokens: 0 };
+}
+
+function providerUsageFields(acc, dayList) {
+  return {
+    spendTodayUsd: round4(acc.today), spend7dUsd: round4(acc.week), spendUsd: round4(acc.total),
+    spendByDay: dayList.map((day) => ({ day, costUsd: round4(acc.byDay.get(day) ?? 0) })),
+    tokensToday: acc.tokensToday, tokens7d: acc.tokens7d, tokens: acc.tokens,
+  };
+}
+
 /**
  * usa-93: a row's billing sub-accounts. Each has its own status chip (a Go cap or a Go `rate-limited` meter never caps the
  * DeepSeek API sub-row, and the reverse), its own limits / credits and its own spend:
@@ -4363,7 +4375,7 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
  */
 function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage, now }) {
   return PROVIDER_SUB_ACCOUNTS[id].map((s) => {
-    const acc = subAcc.get(`${id}|${s.id}`) ?? { today: 0, week: 0, total: 0, byDay: new Map(), live: 0, byRole: {} };
+    const acc = subAcc.get(`${id}|${s.id}`) ?? { ...providerUsageTotals(), live: 0, byRole: {} };
     const limits = r.limits.filter((l) => l.pool === s.id);
     const credits = s.credit ? r.credits.filter((c) => String(c.provider).toLowerCase() === s.credit) : [];
     const poll = s.pool === OPENCODE_GO_POOL ? goUsage : null;
@@ -4383,8 +4395,7 @@ function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage,
       id: s.id, prefix: s.prefix, label: s.label, billing: s.billing, status, statusDetail, limits, credits,
       limitStatus: poll?.status ?? null, limitCheckedAt: poll?.checkedAt ?? null,
       agents: { live: acc.live, byRole: acc.byRole },
-      spendTodayUsd: round4(acc.today), spend7dUsd: round4(acc.week), spendUsd: round4(acc.total),
-      spendByDay: dayList.map((day) => ({ day, costUsd: round4(acc.byDay.get(day) ?? 0) })),
+      ...providerUsageFields(acc, dayList),
     };
   });
 }
@@ -4425,8 +4436,8 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     if (owner && !(subCapsOf.get(owner) ?? []).some((x) => x.sub === pool.slice(owner.length + 1))) subCapsOf.set(owner, [...(subCapsOf.get(owner) ?? []), { id: pool, sub: pool.slice(owner.length + 1), reason: String((v && typeof v === "object" ? v.reason : v) ?? "capped") || "capped" }]);
   }
   const by = new Map(defs.map((d) => [d.id, {
-    ...d, limits: [], credits: [], live: 0, byRole: {}, today: 0, week: 0, total: 0, units: 0, implCost: 0, costUnits: 0, ftPass: 0, ftKnown: 0,
-    given: 0, received: 0, fin: 0, fout: 0, allCapped: 0, byDay: new Map(),
+    ...d, limits: [], credits: [], live: 0, byRole: {}, ...providerUsageTotals(), units: 0, implCost: 0, costUnits: 0, ftPass: 0, ftKnown: 0,
+    given: 0, received: 0, fin: 0, fout: 0, allCapped: 0,
   }]));
   const at = (raw) => by.get(providerRowId(raw, ids));
   // usa-93: per-row sub-account accumulators (spend / live agents by route prefix); a sub-account's limit rows (opencode-go)
@@ -4434,7 +4445,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
   const subAcc = new Map();
   const subOf = (rowId, provider, model) => {
     const s = subAccountOfRun(rowId, provider, model);
-    return s ? getOrSet(subAcc, `${rowId}|${s.id}`, () => ({ today: 0, week: 0, total: 0, byDay: new Map(), live: 0, byRole: {} })) : null;
+    return s ? getOrSet(subAcc, `${rowId}|${s.id}`, () => ({ ...providerUsageTotals(), live: 0, byRole: {} })) : null;
   };
   for (const l of limits) { const sa = subAccountOfLimit(l.provider); const r = sa ? by.get(sa.rowId) : at(l.provider); if (r) r.limits.push({ provider: l.provider, pool: sa ? sa.sub.id : String(l.provider).includes("/") ? String(l.provider).split("/").slice(1).join("/") : undefined, window: l.window, usedPct: l.usedPct, resetsAt: l.resetsAt, burnPctPerHour: l.burnPctPerHour, etaToCap: l.etaToCap, checkedAt: l.checkedAt }); }
   for (const c of credits) { const r = at(c.provider); if (r) r.credits.push(c); }
@@ -4445,10 +4456,19 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
     // usa-93 (lead 12-12): a flat-plan account's API-equivalent $ (OpenCode Go) is not real spend, so it stays off the
     // parent row's today / 7d $ and only shows on its own sub-row as "~$X API-equivalent · plan".
     const planOnly = sub && subAccountOfRun(r.id, w.provider, w.model)?.billing === "plan";
+    const tokens = w.inputTokens + w.outputTokens;
     for (const t of sub ? (planOnly ? [sub] : [r, sub]) : [r]) {
       t.total += w.costUsd;
-      if (w.day === today) t.today += w.costUsd;
-      if (w.day >= weekAgo && w.day <= today) { t.week += w.costUsd; t.byDay.set(w.day, (t.byDay.get(w.day) ?? 0) + w.costUsd); }
+      t.tokens += tokens;
+      if (w.day === today) {
+        t.today += w.costUsd;
+        t.tokensToday += tokens;
+      }
+      if (w.day >= weekAgo && w.day <= today) {
+        t.week += w.costUsd;
+        t.tokens7d += tokens;
+        t.byDay.set(w.day, (t.byDay.get(w.day) ?? 0) + w.costUsd);
+      }
     }
   }
   // usa-83 r1: last PROVIDER_ROW_WINDOW_DAYS days oldest first (zero days kept so the sparkline has a fixed width)
@@ -4518,8 +4538,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       limits: r.limits, credits: r.credits, subCaps: subCapsOf.get(id) ?? [],
       ...(PROVIDER_SUB_ACCOUNTS[id] ? { subAccounts: buildSubAccounts({ id, r, rowCapped: cappedIds.has(id), subCaps: subCapsOf.get(id) ?? [], subAcc, dayList, goUsage, now }) } : {}),
       agents: { live: r.live, byRole: r.byRole },
-      spendTodayUsd: round4(r.today), spend7dUsd: round4(r.week), spendUsd: round4(r.total),
-      spendByDay: dayList.map((day) => ({ day, costUsd: round4(r.byDay.get(day) ?? 0) })),
+      ...providerUsageFields(r, dayList),
       units: Math.round(r.units * 1e6) / 1e6,
       costPerUnit: r.costUnits ? round4(r.implCost / r.costUnits) : null,
       firstTryPassRate: r.ftKnown ? Math.round((r.ftPass / r.ftKnown) * 1000) / 1000 : null,
@@ -5309,7 +5328,7 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
     if (sub === "models") return sendJson(res, 200, await getModels(url.searchParams.get("provider") ?? "", opts));
     if (sub === "modes") return sendJson(res, 200, await getModes(url.searchParams.get("provider") ?? "", opts));
     // Light route for the banner poll: limits.jsonl + the alert state only, no usage fold.
-    if (sub === "quota-alerts") return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(readLimits(home), home) });
+    if (sub === "quota-alerts") { const tripwires = activeTripwireAlerts(home); return sendJson(res, 200, { quotaAlerts: activeQuotaAlerts(readLimits(home), home), tripwireAlerts: tripwires }); }
     if (sub === "usage") return sendJson(res, 200, await getUsageAsync({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview }));
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {

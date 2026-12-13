@@ -4,11 +4,11 @@
 // user override) and the capped providers. Wired into the spawn hook by P5c (server/spawn-route.mjs). Stored roles (profiles.json schema
 // v2, P5b) come in as opts.roles from server/profiles-v2.mjs loadRoles(); ROLE_TABLE is the default.
 // Legacy profile names (Workaround, removed in P5f) do NOT use the tier ladder: they replay today's routing exactly
-// (failover hop profiles + the old per-stakes ladder), so existing callers see no change during the window.
+// (failover hop profiles + the old per-stakes ladder), with the Review ceiling applied to legacy model defaults.
 import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "./model-ids.mjs";
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork } from "./provider-failover.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { ROUTE_POOLS, poolOfRun } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
@@ -16,6 +16,7 @@ import {
   TIERS,
   normalizeStakes,
   resolveStakesRoute,
+  reviewModelRequiresTierA,
   routeProviderFamily,
   stakesTier,
 } from "./stakes-ladder.mjs";
@@ -100,9 +101,9 @@ export const ROLE_TABLE = deepFreeze({
   },
   "ux-review": {
     // R1 fu (UX_REVIEW_PER_R1A owner decision 2): the old "UX Reviewer - Opus" profile as its own visible role. Judges the
-    // whole window after UI merges, so top tier; not interruptible (soft line applies, same as Review).
+    // whole window after UI merges. The soft line applies, same as Review.
     name: "UX Review",
-    tier: "top",
+    tier: "mid",
     providers: roleChain("ux-review"),
     modes: {
       claude: { modeId: "auto", effort: "medium" }, // UX Reviewer - Opus
@@ -131,10 +132,10 @@ export const ROLE_TABLE = deepFreeze({
   },
   "art-painter": {
     name: "Art Painter",
-    tier: "top",
+    tier: "mid", // Tier A stakes select the top rung.
     providers: roleChain("art-painter"),
     modes: {
-      claude: { modeId: "auto", effort: "medium" }, // Art Painter - Opus
+      claude: { modeId: "auto", effort: "medium" }, // Art Painter defaults to Sonnet.
       "antigravity-cli": { modeId: "accept-edits", effort: "medium" }, // Art Director - Gemini
       opencode: { modeId: "build", effort: "high" }, // Work Order - DSP
     },
@@ -320,6 +321,13 @@ export function isReviewRole(nameOrKey, opts) {
   return REVIEW_ROLES.has(k);
 }
 
+/** Legacy review profiles keep their provider and mode when an Opus/Fable default is lowered to Sonnet. */
+export function legacyReviewMidRung(provider, model, stakes) {
+  if (!reviewModelRequiresTierA(model, stakes)) return null;
+  const agy = spawnFamily(provider, model) === AGY_CLAUDE_FAMILY;
+  return DEFAULT_TIER_LADDER[agy ? AGY_CLAUDE_FAMILY : "claude"].mid;
+}
+
 /** idea-1331: worker roles that commit code/assets and must run in a linked worktree, never a repo's shared main checkout. */
 export const WRITER_ROLES = Object.freeze(new Set(["implement", "work-order", "art-painter"]));
 export const ALLOW_MAIN_CHECKOUT_LABEL = "vs.allow-main-checkout";
@@ -394,6 +402,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
   const forced = stakesTier(s);
   const tierRaw = forced ?? roleDef?.tier ?? "mid";
   let tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
+  if (REVIEW_ROLES.has(found?.key) && !forced && tier === "top") tier = "mid";
   if (forced) reasons.push("stakes");
 
   // Walk order: a legacy name's hop profiles (first hop per provider), else the role's provider list.
@@ -496,8 +505,10 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, softCap
     const sr = resolveStakesRoute(provider, { model: hop.model, thinkingOptionId: hop.effort }, s, false, {
       ladder: stakesLadder && typeof stakesLadder === "object" ? stakesLadder : DEFAULT_STAKES_LADDER,
     });
-    model = (sr.apply && sr.model) || hop.model;
-    effort = (sr.apply && sr.effort) || hop.effort;
+    const reviewMid = REVIEW_ROLES.has(found?.key) && legacyReviewMidRung(hop.provider, hop.model, s);
+    model = reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model;
+    effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
+    if (reviewMid) tier = "mid";
     modeId = hop.modeId;
   } else {
     const rung = rungs[provider]?.[tier] ?? {};

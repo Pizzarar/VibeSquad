@@ -9,9 +9,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLAUDE_CROSS_LABEL, crossLineBlocker, crossLineVerdict, formatReviewWaits, parseClaudeCrossLabel, claudeCrossLabelText, reviewFamilyOf, writerFamiliesOfRun } from "../server/review-writer.mjs";
+import { CLAUDE_CROSS_LABEL, crossLineBlocker, crossLineVerdict, familyReviewLines, formatReviewWaits, parseClaudeCrossLabel, claudeCrossLabelText, reviewFamilyOf, writerFamiliesOfRun } from "../server/review-writer.mjs";
 import { REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
-import { roleSpawnProfile } from "../server/spawn-route.mjs";
+import { roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { DEFAULT_TIER_LADDER } from "../server/stakes-ladder.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
@@ -108,7 +109,7 @@ test("B3 table: Claude writer under the generic path matches the idea-1798 claud
 
 test("B3 self-review rules (idea-2217) hold for every family with lines", () => {
   for (const fam of ["claude", "gemini", "deepseek", "codex"]) {
-    const { reviewLines } = familyLines(fam);
+    const reviewLines = familyReviewLines(fam, "normal");
     const [x, y] = reviewLines;
     const caps = capsOf(CHAIN_FAMS.filter((f) => f !== fam));
     const v = (reviewer, opts) => crossLineVerdict({ family: fam, writers: [fam], caps, reviewerModel: reviewer, ...opts });
@@ -148,7 +149,7 @@ test("B3 tierA never lands on the weakest line for gemini, deepseek and codex (a
 });
 
 test("B3 tierA: only a tierA review line (or a tierAArms line) reviews; codex nano, gemini carbon/argon refused (rn-f91a6592780e M1)", () => {
-  // [family, reviewer model, writer lines, tierA ok?]; normal stakes grant every row as before (cross: no writer used the line).
+  // [family, reviewer model, writer lines, tierA ok?]. Opus and Fable require Tier A.
   const rows = [
     ["codex", "gpt-5.4-nano", ["pro"], false],
     ["codex", "gpt-5.4-mini", ["pro"], false],
@@ -172,7 +173,8 @@ test("B3 tierA: only a tierA review line (or a tierAArms line) reviews; codex na
     }
     for (const stakes of ["", "mechanical"]) {
       const v = crossLineVerdict({ ...base, stakes });
-      assert.deepEqual([v.ok, v.mode], [true, "cross"], `${fam} ${model} ${stakes || "normal"}`);
+      const restricted = fam === "claude" && tierAOk;
+      assert.deepEqual([v.ok, v.reason, v.mode], restricted ? [false, "opus-review-tierA-only", ""] : [true, "", "cross"], `${fam} ${model} ${stakes || "normal"}`);
     }
   }
 });
@@ -425,4 +427,31 @@ test("B3 hook (flash-gone r2): Gemini Neon-written + claude & opencode capped ->
     assert.ok(out.refused, JSON.stringify(out.config ?? out));
     assert.equal(out.refused.code, "REVIEW_WAITS_WRITER_FAMILY");
   });
+});
+
+test("Claude-written work uses only eligible review lines after cross-family quotas are exhausted", () => {
+  const data = { models: ["sonnet"], records: [["sonnet"]], modelsKnown: true };
+  const ladder = { ...DEFAULT_TIER_LADDER, claude: { ...DEFAULT_TIER_LADDER.claude, cheap: {} } };
+  for (const role of ["Review", "UX Review"]) {
+    for (const stakes of ["normal", "mechanical", "tierA-security", "tierA-invariant"]) {
+      const opts = { stakes, writerFamilies: ["claude"], claudeCross: data };
+      const up = roleSpawnProfile(role, { ...opts, caps: ["opencode"] });
+      assert.equal(reviewFamilyOf(up.route.provider, up.profile.model), "gemini");
+      assert.equal(up.route.crossLine, undefined);
+      for (const writer of ["", "unknown"]) {
+        assert.equal(roleSpawnProfile(role, { ...opts, writerFamilies: [writer] }).reviewWaits.kind, "unknown");
+      }
+      const capped = { ...opts, caps: ["antigravity-cli", "opencode"] };
+      const fallback = roleSpawnProfile(role, capped);
+      const tierA = stakes.startsWith("tierA");
+      assert.equal(fallback.route.crossLine.mode, "cross");
+      assert.equal(fallback.profile.model, tierA ? "claude-opus-5-5" : "claude-haiku-5-5");
+      if (!tierA) {
+        assert.equal(roleSpawnProfile(role, { ...capped, ladder }).reviewWaits.kind, "capped");
+        assert.throws(() => roleSpawnConfig(role, { stakes, override: { model: "opus" } }), {
+          code: "OPUS_REVIEW_TIERA_ONLY",
+        });
+      }
+    }
+  }
 });

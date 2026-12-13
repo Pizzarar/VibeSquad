@@ -171,6 +171,8 @@ type ComposerProps = {
   onCancelQueued?: () => void;
   /** B16: Normal mode only. When set, the two-row composer bar replaces ComposerMore. */
   boringConfig?: ReturnType<typeof useAgentConfig>;
+  /** Conference B2: set only on the Squad's RiffBot; opens the "Ask a second model" modal. */
+  onAskSecondModel?: () => void;
 };
 
 export function Composer({
@@ -191,6 +193,7 @@ export function Composer({
   onSendQueuedNow,
   onCancelQueued,
   boringConfig,
+  onAskSecondModel,
 }: ComposerProps) {
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -714,6 +717,7 @@ export function Composer({
             onAttach={() => fileInput.current?.click()}
             onSecret={() => setSecretOpen((v) => !v)}
             onPark={() => (draft.trim() ? onParkToInbox(draft, true) : onToggleInboxPopover())}
+            onAskSecondModel={onAskSecondModel}
             onStop={() => stopAgent(agent.id).catch((e) => atts.setNotice(`Couldn't stop: ${e instanceof Error ? e.message : String(e)}`))}
             onInterrupt={onInterrupt}
             onSend={send}
@@ -731,6 +735,9 @@ export function Composer({
               testid: "composer-secret-btn",
               onSelect: () => setSecretOpen((v) => !v),
             },
+            ...(onAskSecondModel
+              ? [{ key: "ask-guest", label: "🧑‍⚖️ Ask a second model", title: "Ask one guest model a question about this riff (read-only, shown in this thread)", ariaLabel: "Ask a second model", testid: "composer-ask-guest-btn", onSelect: onAskSecondModel }]
+              : []),
             ...(isBs
               ? [
                   {

@@ -32,6 +32,8 @@ import { Spinner, Stamp, TimelineSkeleton, useDelayedBusy } from "./QuickWinsUi"
 import { MermaidView } from "./MermaidView";
 import { noteTimelineOffers, useLooksDoneId } from "./PinGrid";
 import { refreshDismissedCards } from "./pinActions";
+import { CouncilGuestCard } from "./CouncilGuestCard";
+import { placeGuests, type CouncilAsk } from "./councilAsk";
 import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } from "./PinIdeas";
 import { LooksDoneCard } from "./PinDone";
 import { DecisionCard } from "./DecisionCard";
@@ -1342,6 +1344,8 @@ type TimelineProps = {
   agentTitle?: string | null;
   /** Set while the runner holds this agent's prompt for a free turn slot: how many same-provider prompts are in front. */
   queuedAhead?: number;
+  /** Conference B2: the RiffBot's guest answers; each card sits in the thread by its time. */
+  guestAsks?: CouncilAsk[];
 };
 
 export function Timeline({
@@ -1356,6 +1360,7 @@ export function Timeline({
   agentStatus,
   agentTitle,
   queuedAhead,
+  guestAsks,
 }: TimelineProps) {
   const timelineRef = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -1388,6 +1393,10 @@ export function Timeline({
   const filtered = filterEntries(base, filter);
   const shown = useMemo(() => groupToolRuns(filtered, collapseTools), [filtered, collapseTools]);
   const blips = useMemo(() => recoveredBlips(base, agentStatus, formatToolError), [base, agentStatus]);
+  const guestSlots = useMemo(
+    () => placeGuests(shown.map((r) => Date.parse((r.kind === "run" ? r.entries[0]?.timestamp : r.entry.timestamp) ?? "")), guestAsks ?? []),
+    [shown, guestAsks],
+  );
   const slowFirstLoad = useDelayedBusy(!loaded && entries.length === 0);
   const slowMore = useDelayedBusy(loadingMore);
   const slowSearch = useDelayedBusy(searching);
@@ -1416,6 +1425,7 @@ export function Timeline({
     JSON.stringify(lastEntry?.item?.detail ?? "").length,
     pendingHere.length,
     queuedAhead,
+    guestAsks?.length ?? 0,
   ].join("|");
   const stickToBottom = () => {
     const el = timelineRef.current;
@@ -1652,7 +1662,9 @@ export function Timeline({
         )
       )}
       {shown.map((e, i) => (
-        e.kind === "run" ? (
+        <Fragment key={e.kind === "run" ? `g-run-${e.entries[0]?.seqStart ?? e.startIndex}` : `g-${e.entry.seqStart ?? e.index}`}>
+        {guestSlots.before[i]?.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
+        {e.kind === "run" ? (
           <ToolRunRow
             key={`run-${e.entries[0]?.seqStart ?? e.startIndex}`}
             run={e}
@@ -1691,8 +1703,10 @@ export function Timeline({
           />
         </TimelineErrorBoundary>
         </Fragment>
-        )
+        )}
+        </Fragment>
       ))}
+      {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {queuedAhead !== undefined && (
         <div className="tl tl-note info" data-testid="tl-queued">
           <Spinner label={`Queued, ${queuedAhead} ahead — starts when a slot frees`} />

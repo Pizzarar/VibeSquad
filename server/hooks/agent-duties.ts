@@ -52,7 +52,8 @@ import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
-import { normalizeStakes, resolveStakesRoute, routeProviderFamily } from "../stakes-ladder.mjs";
+import { legacyReviewMidRung } from "../role-route.mjs";
+import { normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
 import { AGY_CLAUDE_FAMILY, GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -74,6 +75,7 @@ import {
   legacyShadowMismatch,
   liveRoles,
   parseRouteOverride,
+  reviewTierARefusal,
   roleNameHit,
   roleSpawnProfile,
   routeMetricText,
@@ -589,7 +591,7 @@ export const LEAD_FALLBACK_PACK = [
   "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
   "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
   "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
-  "- Context management: at ~150k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k. Run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
+  "- Context management: at ~100k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k. Run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
   "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project creator in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
   "- \"Spin up a buddy (for X)\" / \"spin up another buddy\" / \"get me a buddy for X\": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING lane's Buddy instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason \"<why>\"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.",
   "- Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).",
@@ -687,7 +689,9 @@ export function matchStoredProfile(
     if (exact) return { profile: exact, explicit: true };
     const sonnetCoordinator = (["lead", "brainstorm"] as const).some((role) =>
       defaultClaudeCoordinatorProfile(role).toLowerCase() === mappedHint.toLowerCase());
-    if (!customProfilesPassed && (!process.env.VIBESQUAD_PROFILES_PATH || sonnetCoordinator)) {
+    // spawn_worker can resolve a legacy review from the pack even when a stored profile list omits it.
+    const legacyReview = Boolean(legacyProfileRole(mappedHint)) && isReviewRole(mappedHint);
+    if (!customProfilesPassed && (!process.env.VIBESQUAD_PROFILES_PATH || sonnetCoordinator || legacyReview)) {
       const fallback = (DEFAULT_PACK_PROFILES as any[]).find(
         (p) => p.name === mappedHint || p.name.toLowerCase() === mappedHint.toLowerCase() || (p.id && p.id === mappedHint),
       );
@@ -2186,6 +2190,23 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       beforeConfiguredSpawns.delete(spawnKey0);
       ladderSpawns.delete(spawnKey0);
+      const s: any = me ?? {};
+      const actual = {
+        provider: s.provider ?? agent.provider ?? s.config?.provider,
+        model: s.model ?? agent.model ?? s.config?.model ?? null,
+        modeId: s.currentModeId ?? s.modeId ?? agent.currentModeId ?? agent.modeId ?? s.config?.modeId ?? null,
+        thinkingOptionId: s.thinkingOptionId ?? agent.thinkingOptionId ?? s.config?.thinkingOptionId ?? null,
+      };
+      if (!routedByBefore && labels["vs.spawn-configured"] !== "1" && (isReviewRole(hint) || isReviewRole(match?.profile.name ?? ""))) {
+        const model = splitProviderModel(actual.provider, actual.model).model;
+        const pinned = parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL])?.model;
+        const blocked = [pinned, model].find((m) => reviewModelRequiresTierA(m, labels.stakes));
+        if (blocked) {
+          log(reviewTierARefusal(hint, blocked).message);
+          await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
+          return "refused";
+        }
+      }
       if (!match?.explicit && !routedByBefore && !String(labels.tier ?? "").trim() && labels["vs.spawn-configured"] !== "1") {
         const roles = liveRoles(loadStoredProfiles());
         if (roleNameHit(hint, roles)) {
@@ -2203,18 +2224,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...armRouteFor(hint, labels["vs.arm"]),
             override: parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL]), // H1: the caller's provider/model still win here
           });
-          if (hit) match = { profile: hit.profile as StoredProfile, explicit: true };
+          if (hit?.profile) match = { profile: hit.profile as StoredProfile, explicit: true };
         }
       }
       if (!match?.explicit) return;
-      const profile = match.profile;
-      const s: any = me ?? {};
-      const actual = {
-        provider: s.provider ?? agent.provider ?? s.config?.provider,
-        model: s.model ?? agent.model ?? s.config?.model ?? null,
-        modeId: s.currentModeId ?? s.modeId ?? agent.currentModeId ?? agent.modeId ?? s.config?.modeId ?? null,
-        thinkingOptionId: s.thinkingOptionId ?? agent.thinkingOptionId ?? s.config?.thinkingOptionId ?? null,
-      };
+      let profile = match.profile;
+      if (isReviewRole(hint) || isReviewRole(profile.name)) {
+        const mid = legacyReviewMidRung(profile.provider, profile.model, labels.stakes);
+        if (mid) profile = { ...profile, model: mid.model, thinkingOptionId: mid.effort };
+      }
       let diffs = profileFieldDiffs(actual, profile);
       // R10: one runner provider, two quota families (antigravity-cli runs Gemini and agy-claude): a family clash is a
       // provider clash (refuse, as for any off-route provider), never a model patch that silently swaps the quota family.
@@ -2560,7 +2578,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           unresolved?: boolean;
         } | null = null;
         const reviewSpawn = [requestedProfileName, matchedProfile?.name].some((n) => Boolean(n) && isReviewRole(String(n)));
+        const refuseTierAReviewModel = (model: string) => {
+          throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
+        };
         if (reviewSpawn) {
+          const callerModel = splitProviderModel(provider, rawCallerModel).model;
+          const blocked = [routeOverride?.model, rawCallerModel, callerModel].find((model) => reviewModelRequiresTierA(model, stakesRaw));
+          if (blocked) refuseTierAReviewModel(blocked);
           const stamped = [
             ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
             ...parseWriterFamilies(env?.[WRITER_FAMILY_ENV] || ""),
@@ -2678,6 +2702,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             roleRoute = pinDirectClaude(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
+              if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
               const capMap = readCappedProviderMap();
               const resets: Record<string, string> = {};
               const details: Record<string, string> = {};
@@ -2838,6 +2863,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             }
           }
+        }
+
+        const legacyReviewMid = !roleRoute && matchedProfile && isReviewRole(matchedProfile.name)
+          ? legacyReviewMidRung(matchedProfile.provider, matchedProfile.model, stakesRaw)
+          : null;
+        if (legacyReviewMid && matchedProfile && profileMatch) {
+          matchedProfile = { ...matchedProfile, model: legacyReviewMid.model, thinkingOptionId: legacyReviewMid.effort };
+          profileMatch = { ...profileMatch, profile: matchedProfile };
         }
 
         // idea-1517: an old review name (Review - Gemini / Review - Sonnet) on the writer's own family, or whose non-writer
@@ -3189,8 +3222,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (reqAgentId) ladderSpawns.set(reqAgentId, at);
           }
           if (route.apply) {
-            if (route.model && route.model !== next.model) next.model = route.model;
-            if (route.effort && route.effort !== next.thinkingOptionId) next.thinkingOptionId = route.effort;
+            const model = legacyReviewMid && !keepModel ? legacyReviewMid.model : route.model;
+            const effort = legacyReviewMid && !keepEffort ? legacyReviewMid.effort : route.effort;
+            if (model && model !== next.model) next.model = model;
+            if (effort && effort !== next.thinkingOptionId) next.thinkingOptionId = effort;
             changed = true;
             const at = Date.now();
             ladderSpawns.set(`${title}::${cwd}`, at);
@@ -3237,6 +3272,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               }
             }
           }
+          if (!roleRoute && legacyReviewMid) routeTier = "mid";
           if (!routeTier) routeTier = routeTierOf(requestedProfileName || matchedProfile?.name || "", stakesRaw);
           if (!routeRole) routeRole = routeRoleKeyOf(requestedProfileName || matchedProfile?.name || "");
           stampTier = routeTier;
@@ -3529,6 +3565,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (nextReqLabels && CLAUDE_CROSS_LABEL in nextReqLabels) {
           delete nextReqLabels[CLAUDE_CROSS_LABEL];
           changed = true;
+        }
+        if (reviewSpawn) {
+          const finalModel = splitProviderModel(String(next.provider ?? provider), String(next.model ?? "")).model;
+          if (reviewModelRequiresTierA(finalModel, stakesRaw)) refuseTierAReviewModel(finalModel);
         }
         if (reviewWriter?.families.length) {
           const finalPm = splitProviderModel(String(next.provider ?? provider ?? ""), String(next.model ?? ""));
@@ -4428,7 +4468,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    // The lead context check (150k nudge, 250k/300k handoff) moved to server/token-watch.mjs (one owner: it fires mid-turn on usage,
+    // The lead context check (100k nudge, 250k/300k handoff) moved to server/token-watch.mjs (one owner: it fires mid-turn on usage,
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.
@@ -5840,6 +5880,14 @@ ${detail}` : text, refs: [d.setId] };
           weekly: !boot,
           probe: driftCfg.probe ?? (() => liveLists({ probeModelLists, codexListedModels })),
           log: (entry: any) => appendLog(team, { agent: "model-drift", lane: "model-agnostic-ops", type: "needs-you", ...entry }),
+          queueResearch: async (ideas: string[]) => {
+            try {
+              const add = deps.queueInboxCard ?? ((body: any, scope: any) => addInboxCardsAsync(body, undefined, scope));
+              await add({ ideas }, { teamId: team, laneId: "usage", source: "model-drift" });
+            } catch (err) {
+              log(`model drift research inbox add failed: ${err}`);
+            }
+          },
         });
       } catch (err) {
         log(`model drift check failed: ${err}`);

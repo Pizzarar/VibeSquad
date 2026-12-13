@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CODEX_LISTED_FALLBACK, codexListedModels, parseCodexModelsCache } from '../server/codex-models.mjs';
 import { buildCatalog } from '../server/providers-catalog.mjs';
-import { estimateCostUsd, priceFor } from '../runner/adapters/pricing.mjs';
+import { estimateCostUsd, normalizeModelId, priceFor } from '../runner/adapters/pricing.mjs';
 
 const CACHE = JSON.stringify({ models: [
   { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list' },
@@ -86,4 +86,26 @@ test('pricing: gpt-6 rows only where census priced; gpt-5 prefix never prices ot
   for (const id of ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-sol']) assert.equal(priceFor(id), null, id);
   assert.equal(estimateCostUsd('gpt-6.1-terra', { inputTokens: 1 }), null);
   assert.equal(priceFor('gpt-5.4').input, 1.25);
+});
+
+test('pricing resolves Codex effort variants and keeps unknown models unpriced', () => {
+  assert.deepEqual(priceFor('gpt-6.2-sol[medium]'), priceFor('gpt-6.2-sol'));
+  for (const effort of ['minimal', 'low', 'medium', 'high', 'max', 'xhigh']) {
+    for (const suffix of [`[${effort}]`, `-${effort}`]) {
+      const id = `gpt-6.3-astra${suffix}`;
+      assert.equal(normalizeModelId(id), 'gpt-6.3-astra');
+      assert.deepEqual(priceFor(id), priceFor('gpt-6.3-astra'));
+    }
+  }
+  assert.equal(estimateCostUsd('gpt-6.3-astra[max]', { inputTokens: 1e6 }), 8);
+  assert.equal(priceFor('gpt-6.2-terra[medium]'), null);
+  assert.equal(estimateCostUsd('gpt-6.2-terra[medium]', { inputTokens: 1e6 }), null);
+});
+
+test('pricing resolves Gemini Hydrogen low and xhigh to the same rates', () => {
+  const expected = { input: 1.5, output: 7.5, cachedRead: 0.075 };
+  for (const id of ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-xhigh']) {
+    assert.equal(normalizeModelId(id), 'gemini-4-hydrogen');
+    assert.deepEqual(priceFor(id), expected);
+  }
 });

@@ -102,7 +102,7 @@ export type Override = { provider: string; model?: string };
 export function tierFor(role: RoleLike, stakes: string): string {
   if (stakes === "tierA-security" || stakes === "tierA-invariant") return "top";
   if (stakes === "mechanical") return "cheap";
-  return role.tier;
+  return role.tier === "top" && isReviewRoleKey(role) ? "mid" : role.tier;
 }
 
 /** Mirror of server/provider-failover.mjs TIER_PROVIDER_CHAINS (A2 idea-986; test/r1-fix-ui-r2-spawn.test.mjs pins parity):

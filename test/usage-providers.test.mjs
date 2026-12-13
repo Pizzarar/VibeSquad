@@ -477,7 +477,7 @@ test("usa-92 e2e: Overview rows share status order, with fill and drain meters, 
   } finally { await closeCtx(context); }
 });
 
-test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, not in every box", T, async (t) => {
+test("usa-88 e2e: with a Squad filter the Overview identifies the Squad filter once, not in every box", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, errs } = await newPage({ mutate: (d) => { d.squad = "vibesquad"; d.squads = ["vibesquad"]; allProviders87(d); } });
   try {
@@ -485,7 +485,7 @@ test("usa-88 e2e: with a Squad filter the Overview says 'spend: squad X' once, n
     await openDesktopUsage(page);
     await page.waitForSelector('[data-testid="usage-provider-box"]');
     assert.equal(await page.locator('[data-testid="usage-limits-squad"]').count(), 1);
-    assert.match(await page.locator('[data-testid="usage-limits-squad"]').innerText(), /spend: squad Vibesquad/);
+    assert.match(await page.locator('[data-testid="usage-limits-squad"]').innerText(), /usage for squad Vibesquad/);
     assert.doesNotMatch(await page.locator('[data-testid="usage-provider-spend"]').first().innerText(), /squad/);
     assert.deepEqual(errs, []);
   } finally { await closeCtx(context); }
@@ -911,6 +911,38 @@ test("usa-93 r1 e2e: no-data Go shows its reason inline; a capped Go adds a 'Go 
       assert.deepEqual(errs, []);
     } finally { await closeCtx(context); }
   }
+});
+
+test("zero-spend tokens and an independent Go status are visible in Usage", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, errs } = await newPage({ mutate: (d) => {
+    opencode93(d);
+    const codex = d.providers.find((p) => p.id === "codex");
+    Object.assign(codex, { spendTodayUsd: 0, spend7dUsd: 0, spendUsd: 0, tokensToday: 22_460_000, tokens7d: 22_460_000, tokens: 22_460_000 });
+    codex.spendByDay = (codex.spendByDay ?? []).map(({ day }) => ({ day, costUsd: 0 }));
+    const oc = d.providers.find((p) => p.id === "opencode");
+    oc.status = "capped";
+    oc.subAccounts[0].status = "capped";
+    Object.assign(oc.subAccounts[1], { spendTodayUsd: 0, spend7dUsd: 0, tokensToday: 31_452, tokens7d: 31_452 });
+    oc.limits.forEach((limit) => { limit.usedPct = 0; });
+  } });
+  try {
+    await openDesktopUsage(page);
+    const codex = page.locator('[data-testid="usage-provider-box"][data-provider="codex"]');
+    assert.match(await codex.getByTestId("usage-provider-spend").innerText(), /\$0 · 22\.5M tokens/);
+    assert.doesNotMatch(await codex.innerText(), /no spend in 7d/);
+    const oc = page.locator('[data-testid="usage-provider-box"][data-provider="opencode"]');
+    assert.equal(await oc.getByTestId("usage-provider-status").innerText(), "DeepSeek API capped");
+    const go = oc.locator('[data-sub="account|opencode-go"]');
+    assert.equal(await go.getByTestId("usage-pbox-sub-status").innerText(), "ok");
+    assert.match(await go.getByTestId("usage-pbox-sub-spend").innerText(), /\$0 · 31\.5k tokens/);
+    await oc.getByTestId("usage-provider-open").click();
+    const row = page.locator('[data-testid="usage-provider-row"][data-provider="opencode"]');
+    assert.equal(await row.getByTestId("usage-provider-row-plan-status").innerText(), "OpenCode Go · ok");
+    const detail = page.getByTestId("usage-provider-detail");
+    assert.match(await detail.innerText(), /OpenCode Go · ok/);
+    assert.deepEqual(errs, []);
+  } finally { await closeCtx(context); }
 });
 
 test("usa-93 shots: OpenCode row sub-accounts, Boring dark at 1080 and 390 (USA93_SHOTS=<existing dir>)", T, async (t) => {

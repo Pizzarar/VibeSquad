@@ -84,7 +84,7 @@ test("vs profiles: built-ins missing from a stored profiles.json still resolve; 
   assert.equal(r.status, 0, r.stderr);
   // R1 fu: UX Reviewer - Opus is now a hidden alias of the UX Review role, listed as a role instead.
   assert.doesNotMatch(r.stdout, /^UX Reviewer - Opus · /m);
-  assert.match(r.stdout, /^UX Review · label=UX Review · tier=top · claude=claude-opus-5-5\/high > antigravity-cli=gemini-4-neon\/high$/m);
+  assert.match(r.stdout, /^UX Review · label=UX Review · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon$/m);
   assert.doesNotMatch(r.stdout, /^My Custom .*\[built-in\]/m, "custom profiles are not marked");
   assert.match(r.stdout, /^Implement · label=Implement/m, "role names still listed as routing labels");
   const j = JSON.parse(run(["--name", "UX Reviewer", "--json"]).stdout);
@@ -96,6 +96,9 @@ test("vs profiles roles carry their ladder rung per provider; --roles --json has
   const j = JSON.parse(run(["--roles", "--json"]).stdout);
   const impl = j.roles.find((x) => x.key === "implement");
   assert.equal(impl.rungs.claude, j.ladder.claude[impl.tier].model + "/" + j.ladder.claude[impl.tier].effort);
+  const painter = j.roles.find((x) => x.key === "art-painter");
+  assert.equal(painter.tier, "mid");
+  assert.equal(painter.rungs.claude, "claude-sonnet-5-5/medium");
   const out = run([]).stdout;
   assert.doesNotMatch(out, /^(Implement|Lead|Planner|Review) - \w+ · /m);
 });

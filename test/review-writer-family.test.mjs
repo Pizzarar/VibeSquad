@@ -283,7 +283,7 @@ test("writer unknown -> today's chain exactly; routeMetricText shows review-writ
 });
 
 test("pin to the writer's family -> reviewWaits.kind === 'pinned' (provider, model, short alias); other-family pin ok", () => {
-  for (const override of [{ provider: "claude" }, { model: "claude-opus-5-5" }, { provider: "claude", model: "sonnet" }]) {
+  for (const override of [{ provider: "claude" }, { model: "claude-sonnet-5-5" }, { provider: "claude", model: "sonnet" }]) {
     const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], override });
     assert.equal(hit?.reviewWaits?.kind, "pinned", JSON.stringify(override));
   }
@@ -439,12 +439,12 @@ test(
   "hook: branch record via agent list (Opus+Sonnet or unknown-model Claude implementers) + agy and opencode capped -> idea-2217 self-review",
   withEnv(async () => {
     // No git evidence here, so the writer models are unknown: idea-2217 lets a Claude line review (mode=self), preferring
-    // a line no recorded writer used (Opus for Sonnet+unknown; rn-db2035b45de2 M2: Haiku for Opus+Sonnet+unknown at normal
+    // a line no recorded writer used (Haiku for Sonnet+unknown; rn-db2035b45de2 M2: Haiku for Opus+Sonnet+unknown at normal
     // stakes, since a recorded writer line yields to the free line), else the stakes' rung (L3: tierA = Opus, never Haiku).
     for (const [writers, line, stakes] of [
       [[implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")], "haiku", undefined],
       [[implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")], "opus", "tierA-security"],
-      [[implRun("claude", "claude-sonnet-5-5"), { ...implRun("claude", ""), id: "rn-claude-nomodel" }], "opus", undefined],
+      [[implRun("claude", "claude-sonnet-5-5"), { ...implRun("claude", ""), id: "rn-claude-nomodel" }], "haiku", undefined],
     ]) {
       const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
       try {
@@ -542,8 +542,8 @@ test(
         // create_agent with the role name and a profile-override label.
         [{ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { "profile-override": "1" }) }],
         // Paseo direct: env only (VS_PROFILE + VS_PROFILE_OVERRIDE), no labels.
-        [{ provider: "claude", model: "claude-opus-5-5" }, { env: { VS_PROFILE: "Review", VS_PROFILE_OVERRIDE: "1" } }],
-        [{ provider: "claude", model: "claude-opus-5-5" }, { env: { VS_PROFILE: "Review - Gemini", VS_PROFILE_OVERRIDE: "1" } }],
+        [{ provider: "claude", model: "claude-sonnet-5-5" }, { env: { VS_PROFILE: "Review", VS_PROFILE_OVERRIDE: "1" } }],
+        [{ provider: "claude", model: "claude-sonnet-5-5" }, { env: { VS_PROFILE: "Review - Gemini", VS_PROFILE_OVERRIDE: "1" } }],
         // agy serving a Claude model is the claude family too.
         [{ provider: "antigravity-cli", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { "profile-override": "1" }) }],
       ];
@@ -617,7 +617,7 @@ test(
       [opusSonnet, undefined, "haiku"],
       [opusSonnet, "tierA-security", "opus"],
       [opusSonnet, "tierA-invariant", "opus"],
-      [sonnetUnknown, undefined, "opus"],
+      [sonnetUnknown, undefined, "haiku"],
       [sonnetUnknown, "tierA-security", "opus"],
     ]) {
       const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, opencode: { capped: true } } });
@@ -890,28 +890,28 @@ test("1798 claudeModelKeyOf: Claude model lines; non-Claude and unknown ids are 
   for (const id of ["", "claude", "gemini-4-neon", "deepseek-v4", "opusx", "claude-next"]) assert.equal(claudeModelKeyOf(id), "", id);
 });
 
-test("1798 claudeCrossVerdict: Opus on Sonnet-written ok when both capped; refused uncapped, same model, mixed, unknown", () => {
-  assert.deepEqual(crossV(["sonnet"], "claude-opus-5-5"), { ok: true, reason: "", reviewer: "opus", mode: "cross" });
+test("1798 claudeCrossVerdict: Haiku on Sonnet-written ok when both capped; refused uncapped, same model, mixed, unknown", () => {
+  assert.deepEqual(crossV(["sonnet"], "claude-haiku-5-5"), { ok: true, reason: "", reviewer: "haiku", mode: "cross" });
   assert.equal(crossV(["opus"], "claude-sonnet-5-5").ok, true);
   // deepseek ids count as the opencode family; a Set or a cap map works too.
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: new Set(["antigravity-cli", "deepseek-v4-flash"]) }).ok, true);
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: { "antigravity-cli": true, opencode: true } }).ok, true);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: new Set(["antigravity-cli", "deepseek-v4-flash"]) }).ok, true);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: { "antigravity-cli": true, opencode: true } }).ok, true);
   // Either family uncapped -> refused.
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: ["antigravity-cli"] }).reason, "uncapped:opencode");
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { caps: [] }).reason, "uncapped:antigravity-cli+opencode");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["opencode"] }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli"] }).reason, "uncapped:opencode");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, "uncapped:antigravity-cli+opencode");
   // Same model line while another review line is free (idea-2217: the free lines are named).
-  assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=opus+haiku");
-  assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet free=opus+haiku");
+  assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=haiku");
+  assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet free=haiku");
   // Mixed writers: neither Opus nor Sonnet qualifies while Haiku is free; Haiku is a cross reviewer (idea-2217).
-  for (const r of ["claude-opus-5-5", "claude-sonnet-5-5"]) assert.equal(crossV(["opus", "sonnet"], r).reason, `same-model:${claudeModelKeyOf(r)} free=haiku`, r);
+  assert.equal(crossV(["opus", "sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=haiku");
   assert.equal(crossV(["opus", "sonnet"], "claude-haiku-5-5").mode, "cross");
   // Unknown writer model: never a cross grant; at caps a self-review (idea-2217). Unknown reviewer model, no Claude writer.
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { known: false }).mode, "self");
-  assert.equal(crossV([], "claude-opus-5-5").mode, "self");
-  assert.equal(crossV(["sonnet", "claude"], "claude-opus-5-5").mode, "self");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { known: false }).mode, "self");
+  assert.equal(crossV([], "claude-haiku-5-5").mode, "self");
+  assert.equal(crossV(["sonnet", "claude"], "claude-haiku-5-5").mode, "self");
   assert.equal(crossV(["sonnet"], "claude").reason, "reviewer-model-unknown");
-  assert.equal(crossV(["sonnet"], "claude-opus-5-5", { writers: ["gemini"] }).reason, "writer-not-claude");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { writers: ["gemini"] }).reason, "writer-not-claude");
 });
 
 /** rn-e943b4657995 M1: an evidence loader whose one commit falls inside every candidate run's lifetime (the scope is explained). */
@@ -941,7 +941,7 @@ test("1798 resolveWriterFamilies: writer models from the branch record; labels o
   // at caps it is a self-review, as an unlabelled unknown writer already routes to claude).
   const forged = await resolveWriterFamilies({ labels: { writer: "claude-sonnet-5-5" }, cwd: CWD, agents: [] });
   assert.deepEqual([forged.families, forged.writerModels, forged.writerModelsKnown], [["claude"], ["sonnet"], false]);
-  assert.equal(crossV(forged.writerModels, "claude-opus-5-5", { known: forged.writerModelsKnown }).mode, "self");
+  assert.equal(crossV(forged.writerModels, "claude-haiku-5-5", { known: forged.writerModelsKnown }).mode, "self");
 });
 
 test("1798 rn-3420d9683a8e M5: a label naming another branch cannot lend its Claude writer models; the spot-check targets the worktree", async () => {
@@ -951,7 +951,7 @@ test("1798 rn-3420d9683a8e M5: a label naming another branch cannot lend its Cla
   // The worktree under review has no recorded run at all; a branch label points at a Sonnet-written branch.
   const none = await resolveWriterFamilies({ labels: { writer: "claude", branch: OTHER }, cwd: CWD, agents: [borrowed] });
   assert.deepEqual([none.families, none.writerModels, none.writerModelsKnown], [["claude"], ["sonnet"], false]);
-  assert.equal(crossV(none.writerModels, "claude-opus-5-5", { known: none.writerModelsKnown }).mode, "self");
+  assert.equal(crossV(none.writerModels, "claude-haiku-5-5", { known: none.writerModelsKnown }).mode, "self");
   assert.equal(none.tipBranch, UNIT);
   // The worktree has only Gemini runs (a Claude writer of it is unrecorded): still not known.
   const gem = await resolveWriterFamilies({ labels: { writer: "claude", unit: OTHER }, cwd: CWD, agents: [borrowed, implRun("antigravity-cli", "gemini-4-neon")] });
@@ -975,14 +975,14 @@ test("1798 rn-e943b4657995 M1: an unexplained in-scope commit (or any evidence f
   // Control: the Sonnet worker's own commit C1 explains the branch -> Sonnet known, an Opus claude-cross reviewer is allowed.
   const ok = await resolve(async () => ({ commits: [commit("c1", T + 5 * M)], activity, range: false }));
   assert.deepEqual([ok.writerModels, ok.writerModelsKnown, ok.scope], [["sonnet"], true, "branch"]);
-  assert.equal(crossV(ok.writerModels, "claude-opus-5-5", { known: ok.writerModelsKnown }).ok, true);
+  assert.equal(crossV(ok.writerModels, "claude-haiku-5-5", { known: ok.writerModelsKnown }).ok, true);
   // The reviewer's scenario: a later commit C2 (an Opus lead's fix, a cherry-pick, a run past the agents.list cap) falls in no
   // recorded run's lifetime. Its model is unknown, so no Claude line may review: Opus must not be unlocked.
   const leadFix = async () => ({ commits: [commit("c2", T + 3 * 60 * M), commit("c1", T + 5 * M)], activity, range: false });
   assert.deepEqual(writerRunsByEvidence([sonnet], await leadFix()), { runs: [sonnet], fallback: true, unexplained: true });
   const lead = await resolve(leadFix);
   assert.deepEqual([lead.families, lead.writerModels, lead.writerModelsKnown, lead.scope], [["claude"], ["sonnet"], false, "fallback"]);
-  assert.equal(crossV(lead.writerModels, "claude-opus-5-5", { known: lead.writerModelsKnown }).mode, "self");
+  assert.equal(crossV(lead.writerModels, "claude-haiku-5-5", { known: lead.writerModelsKnown }).mode, "self");
   // Every other fallback is unknown too: no evidence (loader null / throws: unreadable, truncated, another repo), no commit
   // list, a scope with only merges (nothing to explain), and no evidence loader at all.
   const fallbacks = {
@@ -998,7 +998,7 @@ test("1798 rn-e943b4657995 M1: an unexplained in-scope commit (or any evidence f
     const got = await resolve(ev);
     assert.equal(got.writerModelsKnown, false, why);
     assert.equal(got.scope, "fallback", why);
-    assert.equal(crossV(got.writerModels, "claude-opus-5-5", { known: got.writerModelsKnown }).mode, "self", why);
+    assert.equal(crossV(got.writerModels, "claude-haiku-5-5", { known: got.writerModelsKnown }).mode, "self", why);
   }
   const noLoader = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [sonnet] });
   assert.deepEqual([noLoader.families, noLoader.writerModels, noLoader.writerModelsKnown], [["claude"], ["sonnet"], false]);
@@ -1019,8 +1019,8 @@ test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other C
   const route = (models, opts = {}) => roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models, records: [models], modelsKnown: opts.known ?? true }, caps: opts.caps ?? BOTH, ...(opts.override ? { override: opts.override } : {}), ...(opts.stakes ? { stakes: opts.stakes } : {}) });
   const s = route(["sonnet"]);
   assert.equal(s.route.provider, "claude");
-  assert.equal(s.profile.model, "claude-opus-5-5");
-  assert.deepEqual(s.route.claudeCross, { reviewer: "opus", mode: "cross", model: "claude-opus-5-5", writers: ["sonnet"] });
+  assert.equal(s.profile.model, "claude-haiku-5-5");
+  assert.deepEqual(s.route.claudeCross, { reviewer: "haiku", mode: "cross", model: "claude-haiku-5-5", writers: ["sonnet"] });
   assert.equal(s.reviewWaits, undefined);
   assert.equal(route(["sonnet"], { stakes: "tierA-security" }).profile.model, "claude-opus-5-5");
   assert.equal(route(["opus"]).profile.model, "claude-sonnet-5-5");
@@ -1032,12 +1032,11 @@ test("1798 roleSpawnProfile: claude-cross routes a waiting Review to the other C
   const g = route(["sonnet"], { caps: ["opencode"] });
   assert.equal(g.route.provider, "antigravity-cli");
   assert.equal(g.route.claudeCross, undefined);
-  // Pins: a Sonnet pin on Sonnet-written work still waits while Opus/Haiku are free (pinned, the free lines named); an Opus
-  // pin is a claude-cross reviewer.
+  // Pins: a Sonnet pin on Sonnet-written work still waits while Haiku is free. An Opus pin requires Tier A.
   const sp = route(["sonnet"], { override: { provider: "claude", model: "claude-sonnet-5-5" } });
   assert.equal(sp.reviewWaits?.kind, "pinned");
-  assert.equal(sp.reviewWaits?.crossReason, "same-model:sonnet free=opus+haiku");
-  assert.equal(route(["sonnet"], { override: { provider: "claude", model: "claude-opus-5-5" } }).route.claudeCross?.reviewer, "opus");
+  assert.equal(sp.reviewWaits?.crossReason, "same-model:sonnet free=haiku");
+  assert.equal(route(["sonnet"], { override: { provider: "claude", model: "claude-opus-5-5" } }).reviewWaits?.kind, "tierA-only");
   // No claudeCross argument (callers before idea-1798) = never.
   assert.equal(roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: BOTH }).reviewWaits?.kind, "capped");
 });
@@ -1154,7 +1153,7 @@ test("2217 agy weekly window over the line counts as gemini capped (idea-2074 a)
   ];
   const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true });
   assert.ok(caps.includes("antigravity-cli") && caps.includes("opencode"), caps.join(","));
-  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps }).mode, "self");
+  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-sonnet-5-5", { caps }).mode, "self");
 });
 
 test("2217 non-Claude writer never gets a same-family review: Gemini/DeepSeek writers stay writer-not-claude", () => {
@@ -1196,7 +1195,7 @@ test(
     const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) });
     try {
       await h.attachPaseo(agents);
-      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { stakes: "tierA-security" }) });
       assert.equal(out.config.provider, "claude");
       assert.equal(out.config.model, "claude-opus-5-5");
       const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
@@ -1236,9 +1235,9 @@ test(
       const out = await h1.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini");
       assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined);
-      // Even an explicit Opus pin is refused while gemini is uncapped.
+      // A Tier A Opus pin still hits the writer-family gate while Gemini is uncapped.
       await assert.rejects(
-        () => h1.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) }),
+        () => h1.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1", stakes: "tierA-security" }) }),
         REFUSED,
       );
     } finally {
@@ -1253,22 +1252,22 @@ test(
         [{ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review - Sonnet") }],
         [{ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review", { [ROUTE_OVERRIDE_LABEL]: "provider=claude model=claude-sonnet-5-5" }) }],
       ]) {
-        await assert.rejects(() => h2.spawn(config, extra), (e) => REFUSED(e) && /pin a Claude line no writer used \(opus or haiku\)/.test(e.message), JSON.stringify(extra));
+        await assert.rejects(() => h2.spawn(config, extra), (e) => REFUSED(e) && /pin a Claude line no writer used \(haiku\)/.test(e.message), JSON.stringify(extra));
       }
-      // The Opus pin is allowed (and stamped) under the same caps.
-      const ok = await h2.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) });
+      // The Opus pin is allowed at Tier A under the same caps.
+      const ok = await h2.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1", stakes: "tierA-security" }) });
       assert.equal(ok.config.model, "claude-opus-5-5");
       assert.match(String(ok.labels[CLAUDE_CROSS_LABEL]), /^reviewer=opus /);
     } finally {
       h2.stop?.();
     }
-    // Opus+Sonnet writers (known): idea-2217 Haiku is the free line (cross); an Opus pin is refused naming Haiku.
+    // Opus+Sonnet writers (known): idea-2217 Haiku is the free line (cross); an Opus pin requires Tier A.
     const h3 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard });
     try {
       await h3.attachPaseo([...agents, { ...implRun("claude", "claude-opus-5-5"), id: "rn-ev-opus", cwd: repo, status: "running" }]);
       await assert.rejects(
         () => h3.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1" }) }),
-        (e) => REFUSED(e) && /pin a Claude line no writer used \(haiku\)/.test(e.message),
+        { code: "OPUS_REVIEW_TIERA_ONLY" },
       );
       const hk = await h3.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(hk.config.provider, "claude");
@@ -1344,11 +1343,11 @@ test("rn-db2035b45de2 M1: an Opus-only branch + label writer=sonnet+haiku -> pin
   const w = await rnResolve({ writer: "claude-sonnet-5-5+claude-haiku-5-5" }, [rnRun("w1", "claude-opus-5-5")]);
   assert.deepEqual([w.writerModels, w.records, w.writerModelsKnown], [["opus", "sonnet", "haiku"], [["opus"]], true]);
   for (const stakes of ["tierA-security", "tierA-invariant", "normal"]) {
-    const free = stakes === "normal" ? "sonnet+haiku" : "sonnet";
-    assert.deepEqual([rnJudge(w, "claude-opus-5-5", stakes).ok, rnJudge(w, "claude-opus-5-5", stakes).reason], [false, `same-model:opus free=${free}`], stakes);
+    const reason = stakes === "normal" ? "opus-review-tierA-only" : "same-model:opus free=sonnet";
+    assert.deepEqual([rnJudge(w, "claude-opus-5-5", stakes).ok, rnJudge(w, "claude-opus-5-5", stakes).reason], [false, reason], stakes);
     const pinned = rnRoute(w, stakes, OPUS_PIN);
-    assert.equal(pinned.reviewWaits?.kind, "pinned", stakes);
-    assert.equal(pinned.reviewWaits?.crossReason, `same-model:opus free=${free}`, stakes);
+    assert.equal(pinned.reviewWaits?.kind, stakes === "normal" ? "tierA-only" : "pinned", stakes);
+    assert.equal(pinned.reviewWaits?.crossReason, reason, stakes);
     const r = rnRoute(w, stakes);
     assert.equal(r.reviewWaits, undefined, stakes);
     assert.notEqual(r.route.claudeCross.reviewer, "opus", stakes);
@@ -1413,7 +1412,7 @@ test("rn-db2035b45de2 M2 + L3: Opus + Sonnet + an unknown-model run never waits;
     assert.deepEqual([r.route.provider, r.route.claudeCross.reviewer, r.route.claudeCross.mode], ["claude", line, "self"], stakes);
   }
   // Normal: the recorded writer lines yield to Haiku; tierA: no free tierA line, so either may self-review.
-  assert.equal(rnJudge(w, "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
+  assert.equal(rnJudge(w, "claude-opus-5-5", "normal").reason, "opus-review-tierA-only");
   assert.equal(rnJudge(w, "claude-opus-5-5").mode, "self");
 });
 
@@ -1484,15 +1483,15 @@ test("rn-fc0f1eebfb29 M1: a recorded line judges by records only, never by label
   const sonnetRun = { ...rnRun("w-s", "claude-sonnet-5-5"), cwd: REV_CWD, labels: { role: "worker", profile: "Implement", unit: "rev-x" } };
   const w = await rnResolveAt(REV_CWD, { unit: UNIT, writer: "claude-haiku-5-5" }, [rnRun("w1", "claude-opus-5-5"), sonnetRun]);
   assert.deepEqual(w.records, [["opus"], ["sonnet"]]);
-  assert.equal(rnJudge(w, "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
+  assert.equal(rnJudge(w, "claude-opus-5-5", "normal").reason, "opus-review-tierA-only");
   assert.equal(rnJudge(w, "claude-sonnet-5-5", "normal").reason, "same-model:sonnet free=haiku");
-  assert.equal(rnRoute(w, "normal", OPUS_PIN).reviewWaits?.kind, "pinned");
+  assert.equal(rnRoute(w, "normal", OPUS_PIN).reviewWaits?.kind, "tierA-only");
   const r = rnRoute(w, "normal");
   assert.deepEqual([r.reviewWaits, r.route.claudeCross.reviewer, r.route.claudeCross.mode], [undefined, "haiku", "self"]);
   // Without the label (unknown-writer behaviour unchanged when no record has a Claude run): any line self-reviews.
   const none = await rnResolveAt(REV_CWD, { unit: UNIT, writer: "claude-sonnet-5-5" }, []);
   assert.deepEqual(none.records, []);
-  assert.deepEqual([rnJudge(none, "claude-opus-5-5").ok, rnJudge(none, "claude-opus-5-5").mode], [true, "self"]);
+  assert.deepEqual([rnJudge(none, "claude-haiku-5-5", "normal").ok, rnJudge(none, "claude-haiku-5-5", "normal").mode], [true, "self"]);
 });
 
 // ---- rn-3a89ae2c810d M1 (Tier A re-review r2 of idea-2217): an unrelated branch's record, pulled in by a `branch` /
@@ -1582,7 +1581,7 @@ test("rn-3a89ae2c810d M1: a record covering every line still self-reviews, unles
   // A second record with only Opus: Opus refused (that record leaves Sonnet out, and Sonnet is in the other one).
   assert.match(judge([["opus", "sonnet"], ["opus"]], "claude-opus-5-5").reason, AMBIG);
   // Normal stakes: Haiku is free of every record, so the reason names it (no ambiguity to report).
-  assert.equal(judge([["opus"], ["sonnet"]], "claude-opus-5-5", "normal").reason, "same-model:opus free=haiku");
+  assert.equal(judge([["opus"], ["sonnet"]], "claude-opus-5-5", "normal").reason, "opus-review-tierA-only");
   assert.deepEqual([judge([["opus"], ["sonnet"]], "claude-haiku-5-5", "normal").mode], ["cross"]);
 });
 

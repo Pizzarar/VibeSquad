@@ -1,4 +1,5 @@
 export const LEAD_FLAG_DEFAULT: number;
+export const LEAD_COMPACT_LIFE_CAP: number;
 export const LEAD_AUTO_HANDOFF_DEFAULT: number;
 export const LEAD_HARD_CAP_DEFAULT: number;
 export const STALE_PREDECESSOR_MS: number;
