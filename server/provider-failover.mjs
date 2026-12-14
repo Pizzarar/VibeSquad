@@ -9,7 +9,7 @@ import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
-import { providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 
@@ -192,7 +192,7 @@ export function pickRoleProfile(profiles, role, provider = "", opts = {}) {
     return n === role || n.startsWith(`${role} `) || n.startsWith(`${role}-`) ? role : "";
   };
   // B2: a disabled provider (providers.disabled) is skipped like a capped one: no profile of it is picked.
-  const ofRole = profiles.filter((p) => p && typeof p === "object" && roleOf(p) === role && !isProfileDisabled(p, opts));
+  const ofRole = profiles.filter((p) => p && typeof p === "object" && roleOf(p) === role && !isRegionGated(p.model) && !isProfileDisabled(p, opts));
   if (!ofRole.length) return null;
   const fam = normalizeProviderFamily(String(provider ?? "").split("/")[0]);
   const caller = ROUTE_POOLS[fam]?.runner ?? fam;
@@ -972,7 +972,11 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   };
   const primary = spawnFamily(profile.provider, targetModel(profile));
   const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
-  let check = poolQuota(primary, usageProviders, checkOpts);
+  const regionBlockedModel = [profile.model, targetModel(profile)].find(isRegionGated);
+  const regionBlocked = Boolean(regionBlockedModel);
+  let check = regionBlocked
+    ? { overQuota: true, reason: `region-blocked: ${regionBlockedModel}` }
+    : poolQuota(primary, usageProviders, checkOpts);
   if (!check.overQuota && blocked(profile)) {
     check = { ...check, overQuota: true, reason: `${profile.name} is disabled for automatic routing`, disabled: true };
   }
@@ -1001,8 +1005,8 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     const chain = ROLE_PROVIDER_CHAINS[profile.role];
     const next = chain.indexOf(curFamily) + 1;
     for (const provider of [...chain.slice(next), ...chain.slice(0, next)]) {
-      // A disabled model family can leave the coordinator's route available to another family.
-      if (provider === curFamily && !check.disabled) continue;
+      // A model-level block can leave the same runner available to another model.
+      if (provider === curFamily && !check.disabled && !regionBlocked) continue;
       const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
       if (!candidate) continue;
       const stored = lookup(candidate.name);
@@ -1012,7 +1016,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     push(lookup(counterpartProfileName(profile.name)));
     for (const name of ROLE_FAILOVER_CHAINS[profile.name] || []) push(lookup(name));
     for (const p of effectiveProfiles) {
-      if (p?.role === profile.role && (LEGACY_PROFILE_ROLES[p.name] ?? p.role) === legacyProfileRoleKey && (normalizeProviderFamily(p.provider) !== curFamily || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
+      if (p?.role === profile.role && (LEGACY_PROFILE_ROLES[p.name] ?? p.role) === legacyProfileRoleKey && (normalizeProviderFamily(p.provider) !== curFamily || regionBlocked || (check.disabled && !isProfileDisabled(p, checkOpts)))) {
         push(lookup(p.name));
       }
     }
@@ -1028,7 +1032,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const mechanicalLadder = forcedTier === "cheap" ? stakesLadder : null;
   const cheapOnly = forcedTier === "cheap"
     || (!forcedTier && !coordinator && sourceFits?.length && sourceFits.every(cheapFit));
-  const choices = [{ pool: primary, model: profile.model, quota: check, profile }];
+  const choices = [{ pool: primary, model: regionBlockedModel ?? profile.model, quota: check, profile }];
   const exclusions = {};
   for (const cand of candidates) {
     if (!cand.provider || manualOnly.has(cand.name)) continue;
@@ -1036,6 +1040,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     const routed = mechanicalLadder && resolveStakesRoute(cand.provider, cand, opts.stakes, false, { ladder: mechanicalLadder });
     const model = routed?.model ?? cand.model;
     const modelRow = registryRow(model);
+    if (isRegionGated(row) || isRegionGated(modelRow)) {
+      exclusions[cand.name] = "region-blocked";
+      continue;
+    }
     const fits = modelRow?.bestRoles.filter(model === cand.model ? roleFit : () => true);
     const eligible = !modelRow || (modelRow.status === "active" && (cheapOnly ? fits.some(cheapFit)
       : coordinator || forcedTier === "top" || fits.some(allowedBelowTop)));
@@ -1053,9 +1061,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   }
   const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
   if (!pick) {
-    // Keep the requested profile for diagnostics and the review wait path.
-    return { profile, failedOver: false, fromProfile: profile.name, toProfile: null, reason: check.reason,
-      refusal: spillRefusal(legacyProfileRoleKey, exclusions), spill };
+    // Keep quota-blocked profiles for the review wait path.
+    const refusal = spillRefusal(legacyProfileRoleKey, exclusions, regionBlocked ? "region-blocked" : undefined);
+    return { profile: regionBlocked ? null : profile, failedOver: false, fromProfile: profile.name, toProfile: null,
+      reason: check.reason, refusal, spill };
   }
   if (pick.profile === profile) return { profile, failedOver: false, fromProfile: null, toProfile: null, reason: null, spill };
   const softOnly = !check.overQuota && check.softOverQuota;

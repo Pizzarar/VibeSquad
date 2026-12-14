@@ -51,6 +51,7 @@ function deepFreeze(o) {
  *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
+ *   regionGated  optional account region gate. Blocks routing and explicit pins.
  *   training, zdr  optional booleans from the provider catalog when published. Training or non-ZDR rows must be off.
  *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
  *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
@@ -490,7 +491,7 @@ const providerEntries = {
       { id: "deepseek/deepseek-flash", key: "DEEPSEEK_CHEAP_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-flash", status: "off", retireDate: null, bestRoles: [], source: "R7 2026-11-25 cheap rung; direct API off (owner)" },
       { id: "deepseek/deepseek-v4-flash", key: "DEEPSEEK_V4_FLASH_MODEL", family: "deepseek", pool: "opencode", priceRef: "deepseek-v4-flash", status: "off", retireDate: null, bestRoles: [], source: "direct API, no ladder slot; off (owner)" },
       // OpenCode Go subscription: DeepSeek Flash for cheap text; DeepSeek Pro is region-blocked.
-      { id: "opencode-go/deepseek-v4-pro", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "China-hosted; account region gate off (owner call)" },
+      { id: "opencode-go/deepseek-v4-pro", regionGated: "china", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "China-hosted; account region gate off (owner call)" },
       { id: "opencode-go/deepseek-v4.1-flash", goMonthlyCap: 100, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null, bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
       // B6: hosted (mid) Qwen and Llama, unverified live, no spend until the plan's Open item is answered: off. Local Ollama: Qwen trial, Llama off.
       { id: "qwen/qwen3-coder-plus", key: "QWEN_MID_MODEL", family: "qwen", pool: OPENCODE_QWEN_POOL, priceRef: "qwen3-coder-plus", status: "off", retireDate: null, bestRoles: [], source: "B6 mid slot of the opencode-qwen pool; no live spend yet" },
@@ -611,7 +612,7 @@ function routingTables(rows, custom = false) {
   const stakes = {};
   const slots = [];
   for (const row of rows) {
-    if (row.status !== "active") continue;
+    if (isRegionGated(row) || row.status !== "active") continue;
     for (const fit of row.bestRoles) {
       const tier = TIERS.includes(fit.stakes);
       if (fit.stakes === "normal") {
@@ -651,7 +652,7 @@ const registry = deepFreeze(modelRows());
 
 /** The listed, usable Codex fallback models in account catalog order. */
 export const CODEX_LISTED_FALLBACK = Object.freeze(
-  PROVIDERS.codex.models.filter((r) => ["active", "trial"].includes(r.status) && r.listed !== false).map((r) => r.id),
+  PROVIDERS.codex.models.filter((r) => !isRegionGated(r) && ["active", "trial"].includes(r.status) && r.listed !== false).map((r) => r.id),
 );
 
 const routing = routingTables(registry);
@@ -688,6 +689,7 @@ function strictest(...values) {
 }
 
 export function registryModeCeiling(row) {
+  if (isRegionGated(row)) return "off";
   return row?.status === "trial" ? "manual-only" : row && row.status !== "active" ? "off" : "active";
 }
 
@@ -703,6 +705,12 @@ export function routingMode(provider, model, { modes = {}, modelModes = {} } = {
   const family = lineageOfModel(model);
   return strictest(registryModeCeiling(row), modes[id], modes[runner], modes[pool], modes[direct],
     modes[providerModeKey(family) || family], modelModes[row?.id], modelModes[bare?.id]);
+}
+
+/** Whether a model is blocked by an account region setting. */
+export function isRegionGated(rowOrModelId) {
+  const row = typeof rowOrModelId === "string" ? modeRow(rowOrModelId) : rowOrModelId;
+  return Boolean(row?.regionGated);
 }
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids
@@ -723,7 +731,8 @@ export function resolveRegisteredModel(provider, model, effort) {
   const request = String(model ?? "").trim();
   const route = normalizeProviderFamily(provider);
   const runner = ROUTE_POOLS[route]?.runner ?? route;
-  const catalog = registry.filter(row => row.provider === runner);
+  // Keep explicit region-gated pins visible to admission, but skip them for prefix requests.
+  const catalog = registry.filter(row => row.provider === runner && (!isRegionGated(row) || routeId(row) === request));
   const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
   const resolved = id || request;
   const row = registryRow(resolved);
@@ -754,13 +763,14 @@ export function rungFit(row, tier, role, requestedTier = tier) {
 // but never let a registered model cross a role boundary or enter via an inactive row.
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
-  if (row) return row.status === "active" && row.pool === pool && !!rungFit(row, tier, role, requestedTier);
+  if (row) return !isRegionGated(row) && row.status === "active" && row.pool === pool && !!rungFit(row, tier, role, requestedTier);
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
 }
 
 // Shared pools enforce the requested role and tier even for explicit pins.
 // A profileless worker with no requested tier has no role fit to check.
 export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_LADDER) {
+  if (isRegionGated(model)) return false;
   if (!tier && role === "worker") return true;
   const levels = ladder[pool];
   const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r => r.alternatives || r.customRows);
@@ -1572,6 +1582,9 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
     if (Object.hasOwn(r, "workaround") && !Number.isFinite(workaroundStart(r.workaround))) {
       bad.push(`${at}: workaround needs a non-empty for and a valid ISO since timestamp`);
     }
+    if (isRegionGated(r) && (r.status === "active" || r.status === "trial" || r.bestRoles?.length)) {
+      bad.push(`${at}: region-gated row cannot be active, trial, or have a ladder slot (bestRoles)`);
+    }
     if (r.status === "watch") { // owner 12-12 2:48 PM ET: a model we track but don't subscribe to; never spawned, never routed
       if (!r.family) bad.push(`${at}: watch row needs a family`);
       if (r.bestRoles?.length) bad.push(`${at}: watch row has a ladder slot (bestRoles)`);
@@ -1600,7 +1613,7 @@ export function validateModelRegistry({ priceFor, rows = modelRows(), ladder = D
   for (const [pool, rungs] of Object.entries(ladder)) {
     for (const [tier, head] of Object.entries(rungs)) for (const rung of rungModels(head)) {
       const row = rows.find(r => routeId(r) === rung.model && r.pool === pool);
-      const eligible = row?.status === "active" && Array.isArray(row.bestRoles) && row.bestRoles.filter(b => b && fitsTier(row, b, tier));
+      const eligible = !isRegionGated(row) && row?.status === "active" && Array.isArray(row.bestRoles) && row.bestRoles.filter(b => b && fitsTier(row, b, tier));
       if (!eligible?.length) bad.push(pool + "/" + tier + ": no active ladder slot for " + rung.model);
       else slots.set(pool, [...(slots.get(pool) ?? []), ...eligible]);
     }

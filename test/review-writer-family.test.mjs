@@ -43,7 +43,7 @@ import {
   writerFamiliesOfRun,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
-import { modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
@@ -579,14 +579,16 @@ test("final admission crosses model spelling with role identity and profile key"
   const rows = modelRows().filter(r => r.pool === pool);
   const reviewers = rows.filter(r => r.status === "active" && r.bestRoles.some(b => b.role === "review"));
   assert.equal(reviewers.length, 2);
+  const gated = rows.find(isRegionGated);
+  const bare = modelPrefix.slice(0, -1);
   const forms = [
     ...reviewers.flatMap(row => [
       { model: modelPrefix + row.family, row },
       { model: row.id, row },
     ]),
-    { model: modelPrefix.slice(0, -1), row: rows[0] },
+    { model: bare, row: rows.find(row => !isRegionGated(row)) },
+    { model: gated.id, row: gated },
   ];
-  assert.equal(rows[0].status, "off");
   const h = harness({ capGo: false });
   try {
     for (const { model, row } of forms) {
@@ -601,8 +603,10 @@ test("final admission crosses model spelling with role identity and profile key"
               ...(profile === "UX Review" ? { "vs.profile-derived": "model" } : {}),
             }),
           });
-          if (row.status === "off") {
-            await assert.rejects(spawn(other.family), { code: "MODEL_DISABLED", reason: "model-disabled", spawnRefused: true }, at);
+          if (isRegionGated(row)) {
+            await assert.rejects(spawn(other.family), { code: "NO_ELIGIBLE_POOL", reason: "region-blocked", spawnRefused: true }, at);
+          } else if (model === bare) {
+            await assert.rejects(spawn(other.family), { code: "NO_ELIGIBLE_POOL", spawnRefused: true }, at);
           } else if (role !== "worker" || profile === "UX Review") {
             const expected = { code: "NO_ELIGIBLE_POOL", spawnRefused: true };
             if (role !== "worker") expected.role = role;
@@ -612,7 +616,7 @@ test("final admission crosses model spelling with role identity and profile key"
             assert.equal(out.config.model, row.id, at);
             assert.equal(reviewFamilyOf(out.config.provider, out.config.model), row.family, at);
           }
-          if (profile === "Review" && row.status === "active") {
+          if (profile === "Review" && model !== bare && row.status === "active") {
             await assert.rejects(spawn(row.family), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true }, at);
           }
         }

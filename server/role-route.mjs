@@ -10,7 +10,7 @@ import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinator
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
+import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -272,18 +272,27 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   const exMode = nonEmpty(ex.modeId);
   const s = normalizeStakes(stakes);
   const found = lookupRole(role, { ...opts, lane });
-  if (!found && !exProvider) return null;
+  if (!found && !exProvider && !isRegionGated(exModel)) return null;
   const roleDef = found?.role ?? null;
   const legacy = found?.legacy ?? null;
   const hopProfiles = opts.hops ?? LEGACY_HOP_PROFILES;
   const rungs = ladder && typeof ladder === "object" ? ladder : DEFAULT_TIER_LADDER;
   const reasons = [];
+  const regionRefusal = model => ({
+    provider: undefined, model: undefined, effort: undefined, modeId: undefined,
+    tier, reason: "region-blocked", reasons: ["region-blocked"],
+    spill: { exclusions: { [model]: "region-blocked" } },
+    capped: false, softFailover: false, softReason: null, interruptible: false,
+    stakes: s, role: found?.key ?? null, legacy: legacy?.name ?? null, alias: legacy?.alias ?? null,
+    hop: null, walk: [], skipped: [], disabledOverride: false,
+  });
 
   const forced = stakesTier(s);
   const tierRaw = forced ?? roleDef?.tier ?? "mid";
   let tier = TIERS.includes(tierRaw) ? tierRaw : "mid";
   if (REVIEW_ROLES.has(found?.key) && !forced && tier === "top") tier = "mid";
   if (forced) reasons.push("stakes");
+  if (isRegionGated(exModel)) return regionRefusal(exModel);
 
   // Walk order: a legacy name's hop profiles (first hop per provider), else the role's provider list.
   const coordinator = COORDINATOR_ROLES.has(found?.key);
@@ -292,7 +301,8 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       ? inheritedCoordinatorProfile(found.key, lane, name)
       : name,
   ) ?? [];
-  const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name }).filter((h) => h?.provider);
+  const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name })
+    .filter((h) => h?.provider && !isRegionGated(h.model));
   const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
   const choices = new Map();
@@ -441,6 +451,8 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     if (exModel) model = candidate.model;
     if (!supportsRequestModality(candidate.row, modality)) reasons.push("modality");
   }
+
+  if (isRegionGated(model)) return regionRefusal(model);
 
   if (provider && !disabledOverride && (exProvider || exModel) && routingMode(provider, model, routingModes) === "off") {
     reasons.unshift(routingMode(provider, "", routingModes) === "off" ? "provider-disabled" : "model-disabled");

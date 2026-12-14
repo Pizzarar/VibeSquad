@@ -51,6 +51,7 @@ import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
+import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
@@ -119,6 +120,7 @@ import {
   ROUTE_POOLS,
   automaticRung,
   crossLineProviderOf,
+  isRegionGated,
   poolOfRun,
   registryRow,
   resolveRegisteredModel,
@@ -2743,6 +2745,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        const blockedPin = [routeOverride?.model, rawCallerModel].find(isRegionGated);
+        if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
         let legacySpill: any;
         let legacyFailedOver = false;
         let roleRoute: {
@@ -3058,7 +3062,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 : {}),
             });
             legacySpill = fo.spill;
-            if (fo.refusal && !writerFams.length) throw fo.refusal;
+            if (fo.refusal && (!writerFams.length || fo.refusal.reason === "region-blocked")) throw fo.refusal;
             if (writerFams.length && !fo.failedOver && fo.reason) legacyReviewHardCapped = String(fo.reason);
             if (fo.failedOver && fo.profile) {
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
@@ -3800,6 +3804,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
+        if (isRegionGated(finalModel)) {
+          throw spillRefusal(requestedProfileName || "spawn", { [finalModel]: "region-blocked" }, "region-blocked");
+        }
         if (admission.review && reviewModelRequiresTierA(finalModel, admission.stakes)) refuseTierAReviewModel(finalModel);
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
@@ -4223,7 +4230,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
-              return await handleFailure(paseo, agent, String(outcome.error?.message ?? ""), { quota: outcome.error?.quota === true });
+              return await handleFailure(paseo, agent, String(outcome.error?.message ?? ""), { quota: outcome.error?.quota === true, regionBlocked: outcome.error?.regionBlocked === true });
             }
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
@@ -4573,7 +4580,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.
-    async function handleFailure(paseo: Paseo, agent: any, message: string, { quota = false }: { quota?: boolean } = {}) {
+    async function handleFailure(paseo: Paseo, agent: any, message: string, { quota = false, regionBlocked = false }: { quota?: boolean; regionBlocked?: boolean } = {}) {
+      if (regionBlocked || REGION_BLOCKED_RE.test(message)) return;
       if (!TRANSIENT_ERROR.test(message)) return;
       // idea-1101 M1: a provider quota wall is never transient, even when it names its googleapis service: the upstream-respawn
       // hook (upstream_exit quota) routes it past the now-capped provider; a resend would only hit the cap again.

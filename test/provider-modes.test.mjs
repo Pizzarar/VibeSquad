@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { DEFAULT_TIER_LADDER, HOSTED_POOLS, PROVIDER_IDS, modelRows, registryRow, rungModels } from "../server/provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, HOSTED_POOLS, PROVIDER_IDS, modelRows, registryModeCeiling, registryRow, rungModels } from "../server/provider-registry.mjs";
 import { effectiveModelMode, isModelAutoDisabled, isModelHardDisabled, resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { readProviderModes, writeProviderModes, readDisabledProviders, writeDisabledProviders } from "../server/profiles.mjs";
 import { findSeat } from "../server/council-ask.mjs";
@@ -23,6 +23,17 @@ function fixture(t) {
   writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: [direct], other: 1 }, profiles: [] }));
   return { profilesPath, ignoreDiskCaps: true };
 }
+
+test("region gates cap model modes and refuse explicit pins despite active overrides", () => {
+  const model = "opencode-go/deepseek-v4-pro";
+  const routingModes = { modes: { opencode: "active", "opencode-go": "active" }, modelModes: { [model]: "active" } };
+  for (const status of ["active", "trial", "off"]) {
+    assert.equal(registryModeCeiling({ ...registryRow(model), status }), "off");
+  }
+  assert.equal(effectiveModelMode("opencode", model, routingModes), "off");
+  const route = resolveRoute({ role: "implement", explicit: { provider: "opencode", model }, routingModes });
+  assert.equal(route.reason, "region-blocked");
+});
 
 test("minimal and max effort suffixes inherit the registered model mode", () => {
   for (const suffix of ["minimal", "max"]) {

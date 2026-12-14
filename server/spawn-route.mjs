@@ -16,7 +16,7 @@ import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
 import { readRoutingModes, isModelAutoDisabled, disabledFamilies, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -199,6 +199,12 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
+  const blockedModel = [override?.model, explicitModel].find(isRegionGated);
+  if (blockedModel) {
+    const route = resolveRoute({ role: found0.key, lane, stakes, explicit: { model: blockedModel } }, { roles: table });
+    return { profile: null, route, explicitCapped: false, override: null,
+      refusal: spillRefusal(found0.key, route.spill.exclusions, "region-blocked") };
+  }
   const fam = routeProviderFamily(prefer);
   // Filter whole routes only when no independent Review lineage remains.
   // The walk also filters individual models in surviving shared pools.
@@ -271,9 +277,9 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
-  if (route.reason === "inactive-or-role-tier") {
+  if (route.reason === "inactive-or-role-tier" || route.reason === "region-blocked") {
     return { profile: null, route, explicitCapped: false, override: null,
-      refusal: spillRefusal(found.key, route.spill.exclusions) };
+      refusal: spillRefusal(found.key, route.spill.exclusions, route.reason === "region-blocked" ? route.reason : undefined) };
   }
   const callerPool = registryRow(explicitModel)?.pool;
   if (callerPool && !sharedPoolAllows(callerPool, route.tier, found.key, explicitModel, rungs)) {

@@ -770,6 +770,17 @@ test('opencode: a clean exit or an unrelated error carries no upstream flag', as
   assert.equal(exit.upstream, false);
 });
 
+test('opencode: region-blocked prompt error marks a non-upstream exit', async () => {
+  const message = 'Internal error: This OpenCode Go model is hosted outside Europe and the United States.';
+  const { runner, id } = usageHarness('opencode', 'opencode-go/deepseek-v4-pro', [
+    (c, m) => { c.push({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message } }); setTimeout(() => c.emit('exit', 1, null), 5); },
+  ]);
+  await tick(); await tick(); await tick();
+  const exit = runner.timeline(id).find(e => e.type === 'exit');
+  assert.equal(exit?.regionBlocked, true);
+  assert.equal(exit?.upstream, false);
+});
+
 // idea-442 review: only an exit caused by the agent's own last failed turn is an upstream failure.
 function exitAfter(promptReplies, then) {
   const { runner, id, spawnImpl } = usageHarness('opencode', 'deepseek/deepseek-v4-pro', promptReplies);

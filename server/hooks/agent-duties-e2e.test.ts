@@ -873,6 +873,41 @@ test(
   }),
 );
 
+test("the spawn hook refuses explicit region-blocked model pins", withEnv(async ({ briefRoot }) => {
+  const h = harness(new Map(), { briefRoot });
+  const model = "opencode-go/deepseek-v4-pro";
+  const config = { cwd: CWD, provider: "opencode", title: "Region pin" };
+  try {
+    for (const req of [
+      { config: { ...config, model } },
+      { config, env: { VS_PROFILE: "implement", VS_ROUTE_OVERRIDE: `model=${model}` } },
+    ]) await assert.rejects(h.beforeCreate(req), { reason: "region-blocked", message: /region-blocked/ });
+  } finally {
+    h.stop?.();
+  }
+}));
+
+test("region-blocked failures never schedule a transient retry", withEnv(async ({ briefRoot }) => {
+  const worker = {
+    id: "worker-region",
+    title: "★ Bug10 · region worker",
+    cwd: CWD,
+    status: "error",
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+  };
+  const h = harness(new Map([[worker.id, worker]]), { briefRoot });
+  try {
+    for (const error of [
+      { message: "stream was interrupted: model hosted outside Europe and the United States" },
+      { message: "stream was interrupted", regionBlocked: true },
+    ]) await h.onTurnEnded(worker, { kind: "failed", error });
+    await wait(30);
+    assert.ok(!h.sent.some(s => s.to === worker.id && s.text.includes("transient network error")));
+  } finally {
+    h.stop?.();
+  }
+}));
+
 // ---------------------------------------------------------------------------
 // Stage 7 — A fuzzy profile match never clobbers a caller-specified provider/model
 // ---------------------------------------------------------------------------

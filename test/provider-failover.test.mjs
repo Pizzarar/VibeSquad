@@ -385,3 +385,22 @@ test("Sonnet coordinator profiles fail over to their Gemini counterparts", () =>
     assert.equal(result.profile.name, `${role} - Gemini`);
   }
 });
+
+test("region-blocked primary fails over to a healthy model on the same runner", () => {
+  const primary = { name: "Region primary", role: "implement", provider: "opencode", model: "opencode-go/deepseek-v4-pro" };
+  const blocked = { ...primary, name: "Region candidate" };
+  const healthy = { ...primary, name: "Go Flash candidate", model: "opencode-go/deepseek-v4.1-flash" };
+  const opts = { ignoreDiskCaps: true };
+  const result = resolveProfileWithFailover(primary.name, [primary, blocked, healthy], [], opts);
+  assert.equal(result.profile, healthy);
+  assert.equal(result.failedOver, true);
+  assert.match(result.reason, /region-blocked/);
+  assert.equal(result.spill.exclusions[blocked.name], "region-blocked");
+  assert.equal(result.spill.exclusions[primary.name], "region-blocked");
+  assert.equal(result.spill.exclusions["opencode-go"], undefined);
+
+  const refused = resolveProfileWithFailover(primary, [blocked], [], opts);
+  assert.equal(refused.profile, null);
+  assert.equal(refused.refusal.reason, "region-blocked");
+  assert.match(refused.refusal.message, /region-blocked/);
+});
