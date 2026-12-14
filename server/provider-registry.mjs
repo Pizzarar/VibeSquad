@@ -663,7 +663,46 @@ export const TIER_PROVIDER_CHAINS = routing.tiers;
 const rowsById = new Map(registry.flatMap(row => [row.id, routeId(row)].map(id => [id.toLowerCase(), row])));
 export function registryRow(model) {
   const id = String(model ?? "").trim().toLowerCase();
-  return rowsById.get(id) ?? rowsById.get(id.replace(/\[[a-z]+\]$/, "")) ?? rowsById.get(id.replace(/-(?:low|medium|high|xhigh)$/, ""));
+  return rowsById.get(id) ?? rowsById.get(id.replace(/\[[a-z]+\]$/, "")) ?? rowsById.get(id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, ""));
+}
+
+/** Exact switches only. Model prefixes must never turn a typo into a provider-wide switch. */
+export function providerModeKey(value) {
+  const id = String(value ?? "").trim().toLowerCase();
+  return poolOfKey(id) || providerOfAlias(id) || CAP_KIN_TABLE[id]?.find(k => PROVIDERS[k] || ROUTE_POOLS[k]) || "";
+}
+
+export function modeRow(model) {
+  const id = String(model ?? "").trim().toLowerCase();
+  const row = registryRow(id);
+  if (row || !id) return row;
+  const slash = id.indexOf("/");
+  if (slash > 0 && providerOfAlias(id.slice(0, slash))) return modeRow(id.slice(slash + 1));
+  // Short line aliases advertised as provider route names.
+  const provider = providerOfAlias(id);
+  return provider ? registry.find(r => r.provider === provider && modelLineOf(r.family, r.id) === id) : undefined;
+}
+
+function strictest(...values) {
+  return values.includes("off") ? "off" : values.includes("manual-only") ? "manual-only" : "active";
+}
+
+export function registryModeCeiling(row) {
+  return row?.status === "trial" ? "manual-only" : row && row.status !== "active" ? "off" : "active";
+}
+
+/** Pure, so the browser and server can filter the same ladder. A hosted
+ * variant also inherits restrictions on its direct model and family. */
+export function routingMode(provider, model, { modes = {}, modelModes = {} } = {}) {
+  const id = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[id]?.runner ?? id;
+  const row = modeRow(model);
+  const pool = poolOfRun(runner, model) || row?.pool || id;
+  const direct = ROUTE_POOLS[pool]?.direct;
+  const bare = direct && registryRow(String(row?.id ?? model).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
+  const family = lineageOfModel(model);
+  return strictest(registryModeCeiling(row), modes[id], modes[runner], modes[pool], modes[direct],
+    modes[providerModeKey(family) || family], modelModes[row?.id], modelModes[bare?.id]);
 }
 
 // Profiles name models loosely ("gemini-4-neon", "deepseek/deepseek-flash"); ACP agents advertise exact ids

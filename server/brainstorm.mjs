@@ -9,7 +9,7 @@ import { validateNeedsYouFields } from "./needs-you-fields.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { assertBuddyRestartAllowed } from "./buddy-restart-auth.mjs";
 import { DEFAULT_PACK_PROFILES, findProfileOrFallback, loadProfiles, readCappedProviders, resolveProfileWithFailover, toPaseoSpawnConfig } from "./profiles.mjs";
-import { FAILOVER_FROM_LABEL, isProfileDisabled, defaultCoordinatorProfile, customCoordinatorProfiles } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, isModelHardDisabled, isProfileDisabled, defaultCoordinatorProfile, customCoordinatorProfiles } from "./provider-failover.mjs";
 import { liveRoles, roleNameHit, roleSpawnConfig } from "./spawn-route.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { briefRootFor, laneWorkingDir } from "./brief-path.mjs";
@@ -955,13 +955,16 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       }
     }
 
-    if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Brainstorm provider is available");
+    if (!profile || (body.forceProvider
+      ? isModelHardDisabled(profile.provider, profile.model, profileOpts)
+      : isProfileDisabled(profile, profileOpts))) throw new Error("no enabled Brainstorm provider is available");
     const spawnCfg = roleCfg?.spawnCfg ?? toPaseoSpawnConfig(profile);
 
     const provider = spawnCfg.provider;
     // A staged provider switch can override the profile's default model / mode / thinking with the values the
     // user picked in the top bar. Empty strings fall back to the profile's defaults so a bare profileName still works.
     const model = (typeof body.model === "string" && body.model.trim()) ? body.model.trim() : spawnCfg.model;
+    if (isModelHardDisabled(provider, model, profileOpts)) throw new Error("Brainstorm model is disabled");
     const modeId = (typeof body.modeId === "string" && body.modeId.trim()) ? body.modeId.trim() : spawnCfg.modeId;
     const thinkingOptionId = (typeof body.thinkingOptionId === "string" && body.thinkingOptionId.trim()) ? body.thinkingOptionId.trim() : spawnCfg.thinkingOptionId;
     // When the caller staged an explicit model/mode/thinking override, the plugin's before("agent.create") and

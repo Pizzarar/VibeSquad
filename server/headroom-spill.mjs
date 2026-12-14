@@ -1,5 +1,5 @@
 import { priceFor } from "../runner/adapters/pricing.mjs";
-import { automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, registryRow } from "./provider-registry.mjs";
+import { routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, registryRow } from "./provider-registry.mjs";
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -26,13 +26,15 @@ export function spillCost(row, now = Date.now(), lookup = priceFor) {
 // Resolve a pool before ranking quota. The same meter gets one reservation,
 // one margin and one spill position regardless of the number of models.
 export function roleRungs(pool, tier, role, rung, {
-  requestedTier = tier, writers = [], modality, now = Date.now(), lookup,
+  requestedTier = tier, routingModes, explicit = false, writers = [], modality, now = Date.now(), lookup,
 } = {}) {
   const eligible = [];
   for (const candidate of rungModels(rung)) {
     const { model } = candidate;
     const row = routingRow(pool, model) ?? candidate.customRow;
     if (!automaticRung(pool, tier, role, model, requestedTier, row)) continue;
+    const mode = routingMode(pool, model, routingModes);
+    if (mode === "off" || (!explicit && mode === "manual-only")) continue;
     if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
     const fit = row && rungFit(row, tier, role, requestedTier);
     eligible.push({

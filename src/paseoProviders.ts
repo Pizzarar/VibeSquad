@@ -22,6 +22,63 @@ export const loadOfferedModels = (refresh = false) => catalogGet<{ ok: boolean; 
 export const listProviderModels = (provider: string) => catalogGet<ProviderModelsPayload>(`/models?provider=${encodeURIComponent(provider)}`);
 export const listProviderModes = (provider: string) => catalogGet<ProviderModesPayload>(`/modes?provider=${encodeURIComponent(provider)}`);
 
+export type RoutingMode = "active" | "manual-only" | "off";
+
+export interface RoutingModel {
+  id: string;
+  label: string;
+  registryStatus: string;
+  registryCeiling: RoutingMode;
+  configuredMode: RoutingMode;
+  effectiveMode: RoutingMode;
+  tiers: string[];
+  bestRoles: { role: string; stakes: string; thinking: string | null }[];
+  guestCapable: boolean;
+}
+
+export interface RoutingProvider {
+  id: string;
+  label: string;
+  kind: "provider" | "pool";
+  runner?: string;
+  family?: string;
+  mode: RoutingMode;
+  effectiveMode: RoutingMode;
+  models: RoutingModel[];
+}
+
+export interface ProviderRoutingModes {
+  ok: true;
+  providers: RoutingProvider[];
+  modes: Record<string, RoutingMode>;
+  modelModes: Record<string, RoutingMode>;
+  disabled: string[];
+}
+
+export interface RoutingModeUpdate {
+  target: "provider" | "model";
+  id: string;
+  mode: RoutingMode;
+}
+
+function checkedRoutingModes(body: ProviderRoutingModes): ProviderRoutingModes {
+  if (!Array.isArray(body?.providers)) throw new Error("Invalid routing modes response");
+  return body;
+}
+
+export const fetchProviderModes = () => catalogGet<ProviderRoutingModes>("/modes").then(checkedRoutingModes);
+
+export async function updateProviderMode(update: RoutingModeUpdate): Promise<ProviderRoutingModes> {
+  const res = await fetch(`${BASE}/modes`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(update),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((body as { error?: string }).error ?? `Routing modes HTTP ${res.status}`);
+  return checkedRoutingModes(body as ProviderRoutingModes);
+}
+
 export interface RunnerProviderSettings {
   enabled?: boolean;
   models?: string[];

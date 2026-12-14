@@ -51,7 +51,7 @@ import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
-import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
+import { effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
@@ -67,7 +67,7 @@ import {
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
   cappedFamilies,
-  disabledRoutes,
+  disabledReviewRoutes,
   formatMainCheckoutWriterRefusal,
   hasMainCheckoutOptOut,
   isForeignModel,
@@ -79,6 +79,7 @@ import {
   liveRoles,
   parseRouteOverride,
   reviewTierARefusal,
+  routingModeRefusal,
   roleNameHit,
   roleSpawnProfile,
   routeMetricText,
@@ -2584,7 +2585,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // L1: a plan/read-only profile (Audit - DSF) can't execute `vs log done --digest`: use an executing worker profile
         // on the same provider instead (same model first: Audit - DSF -> Mechanical - DSF), else try the next provider.
         const runnable = !executes || digestCanExecute(alt) ? alt : executingDigestProfileOn(fam, alt.model, stored);
-        if (runnable) return runnable;
+        if (runnable && effectiveModelMode(runnable.provider, runnable.model) === "active") return runnable;
         skipped.add(fam);
       }
     };
@@ -2856,7 +2857,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // every other review-chain family is capped; a writer run of unknown family (unresolved) refuses every grant.
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
-        const crossDisabled = reviewWriter ? disabledRoutes() : new Set<string>();
+        const crossDisabled = reviewWriter ? disabledReviewRoutes(stakesRaw) : new Set<string>();
         const crossData = (family: string) =>
           MODEL_FAMILIES[family]?.legacyCrossReview
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
@@ -2928,11 +2929,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
+              if (roleRoute.refusal) throw roleRoute.refusal;
               if (roleRoute.route?.reason === "provider-disabled") {
-                throw Object.assign(
-                  new Error(`refused ${requestedProfileName} spawn: "${fam}" is disabled and no enabled provider remains`),
-                  { spawnRefused: true, code: "PROVIDER_DISABLED", reason: "provider-disabled" },
-                );
+                throw routingModeRefusal(requestedProfileName, fam, roleRoute.route.reason);
               }
               // idea-1660: say why (quota window vs manual cap vs cli cap), not just "hard-capped".
               const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true, cappedProviders: readCappedProviderMap() });
@@ -3850,6 +3849,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // Check the canonical launch target again after every override and
+        // stakes rewrite. Profile-derived fields and failover hops are automatic.
+        const routingMode = effectiveModelMode(admission.provider, finalModel);
+        const directPick = !wasExplicit && Boolean(rawCallerModel || routeOverride || provider.includes("/"));
+        const explicitPick = !reqLabels.schedule && (keepCaller ||
+          (!legacyFailedOver && !roleRoute?.override?.hopped && (roleRoute?.override || directPick)));
+        if (routingMode === "off" || (routingMode === "manual-only" && !explicitPick)) {
+          const reason = effectiveProviderMode(pool) === routingMode ? "provider-disabled" : "model-disabled";
+          throw routingModeRefusal(key, `${pool}/${finalModel}`, reason, routingMode);
+        }
         if (!admissionRoleFits(admission)) {
           throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
         }

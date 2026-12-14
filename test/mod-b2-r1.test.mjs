@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
 import test, { after } from "node:test";
+import { DEFAULT_TIER_LADDER, HOSTED_POOLS, modelRows, providerSwitchIds, registryRow } from "../server/provider-registry.mjs";
 
 const BASE = tmpdir();
 mkdirSync(BASE, { recursive: true });
@@ -45,12 +46,12 @@ const port = await listen(createVibesquadMiddleware(ROOT, {
 }));
 const tester = await redeemPairCode({ rawCode: createPairCode(undefined, null, { role: "bug-tester", allowedTeams: ["sq"] }) });
 assert.equal(tester.state, "paired");
-async function as(who, method, body, token = "t0k") {
+async function as(who, method, body, token = "t0k", resource = "disabled") {
   const headers = who === "owner" ? { "x-vibesquad-token": getLocalToken() }
     : who === "tester" ? { authorization: `Bearer ${tester.token}` }
     : agents[who] ? { [AGENT_ID_HEADER]: who, [AGENT_TOKEN_HEADER]: token } : {};
   if (body !== undefined) headers["content-type"] = "application/json";
-  const r = await fetch(`http://127.0.0.1:${port}/__vibesquad/providers/disabled`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const r = await fetch(`http://127.0.0.1:${port}/__vibesquad/providers/${resource}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
   const text = await r.text();
   let json = null; try { json = JSON.parse(text); } catch {}
   return { status: r.status, text, json };
@@ -101,7 +102,7 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   assert.equal(ok.status, 200, ok.text);
   assert.deepEqual(ok.json.disabled, ["claude"]);
   const doc = JSON.parse(readFileSync(PROFILES, "utf8"));
-  assert.deepEqual(doc.providers, { other: 1, disabled: ["claude"] });
+  assert.deepEqual(doc.providers, { other: 1, disabled: ["claude"], modes: { claude: "off" } });
   assert.equal(doc.keep, "me");
   assert.equal(doc.profiles.length, 1);
   assert.deepEqual((await as("read-only", "GET")).json.disabled, ["claude"]);
@@ -140,16 +141,15 @@ test("vs provider validates registry IDs and applies only the requested switch a
     return output;
   };
   await assert.rejects(run("worker", "disable", PROVIDER_IDS[0]), /403/);
-  await assert.rejects(run("hub", "disable", "missing-provider"), /unknown provider/);
+  await assert.rejects(run("hub", "disable", "missing-provider"), /unknown provider/i);
   await Promise.all([PROVIDER_IDS[0], AGY_CLAUDE_FAMILY].map(id => run("hub", "disable", id)));
   assert.deepEqual(new Set((await as("read-only", "GET")).json.disabled), new Set([PROVIDER_IDS[0], AGY_CLAUDE_FAMILY]));
-  assert.equal(await run("worker", "list", AGY_CLAUDE_FAMILY), `${AGY_CLAUDE_FAMILY}: disabled\n`);
+  assert.match(await run("worker", "list", AGY_CLAUDE_FAMILY), new RegExp(`^${AGY_CLAUDE_FAMILY}: off\n`));
   await run("hub", "enable", AGY_CLAUDE_FAMILY);
   assert.deepEqual((await as("read-only", "GET")).json.disabled, [PROVIDER_IDS[0]]);
 });
 
 test("vs provider list reads the selected server when CLI and server profiles disagree", async () => {
-  const { providerSwitchIds } = await import("../server/provider-registry.mjs");
   const [serverDisabled, localDisabled] = providerSwitchIds();
   const cliProfiles = join(ROOT, "cli-profiles.json");
   writeFileSync(PROFILES, JSON.stringify({ profiles: [], providers: { disabled: [serverDisabled] } }));
@@ -166,13 +166,12 @@ test("vs provider list reads the selected server when CLI and server profiles di
       VS_AGENT_TOKEN: "t0k",
     },
   });
-  assert.ok(stdout.split("\n").includes(`${serverDisabled}: disabled`), stdout);
-  assert.ok(stdout.split("\n").includes(`${localDisabled}: enabled`), stdout);
+  assert.ok(stdout.split("\n").includes(`${serverDisabled}: off`), stdout);
+  assert.ok(stdout.split("\n").includes(`${localDisabled}: active`), stdout);
 });
 
 test("vs provider list falls back on connection failure and surfaces HTTP errors", async () => {
   const { commandProvider } = await import("../cli/vs.mjs");
-  const { providerSwitchIds } = await import("../server/provider-registry.mjs");
   const [id] = providerSwitchIds();
   writeFileSync(PROFILES, JSON.stringify({ profiles: [], providers: { disabled: [id] } }));
   resetDisabledCache();
@@ -185,7 +184,7 @@ test("vs provider list falls back on connection failure and surfaces HTTP errors
     ...ctx,
     fetch: async () => { throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }); },
   }, out);
-  assert.equal(output, `${id}: disabled\n`);
+  assert.match(output, new RegExp(`^${id}: off\n`));
 
   output = "";
   await assert.rejects(commandProvider(flags, {
@@ -193,4 +192,153 @@ test("vs provider list falls back on connection failure and surfaces HTTP errors
     fetch: async () => new Response(null, { status: 403 }),
   }, out), { status: 403 });
   assert.equal(output, "");
+});
+
+const [, { direct }] = HOSTED_POOLS[0];
+const hostedPool = HOSTED_POOLS[0][0];
+const top = registryRow(DEFAULT_TIER_LADDER[direct].top.model);
+const modelTarget = (id, mode) => ({ target: "model", id, mode });
+const providerTarget = (id, mode) => ({ target: "provider", id, mode });
+const modesAs = (who, method = "GET", body, token) => as(who, method, body, token, "modes");
+const providerView = (state, id) => state.providers.find(p => p.id === id);
+const modelView = (state, row) => providerView(state, row.pool ?? row.provider).models.find(m => m.id === row.id);
+
+test("provider modes shares disabled-read and owner/Overlord-write permissions, with attributed metric entries", async () => {
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [] }));
+  const logPath = join(HOME, "logs", "sq--sq.jsonl");
+  const oldLog = readFileSync(logPath, "utf8");
+  for (const who of ["owner", "hub", "worker", "lead", "read-only"]) {
+    assert.equal((await modesAs(who)).status, 200, who);
+  }
+  assert.equal((await modesAs("tester")).status, 403);
+  for (const method of ["POST", "PUT"]) {
+    for (const who of ["worker", "buddy", "lead", "tester", "read-only"]) {
+      assert.equal((await modesAs(who, method, providerTarget(direct, "off"))).status, 403, who);
+    }
+    assert.equal((await modesAs("hub", method, providerTarget(direct, "off"), "invalid")).status, 403);
+  }
+
+  const owner = await modesAs("owner", "POST", providerTarget(direct.toUpperCase(), "manual-only"));
+  assert.equal(owner.status, 200, owner.text);
+  assert.deepEqual(owner.json.modes, { [direct]: "manual-only" });
+  assert.deepEqual(owner.json.disabled, []);
+  assert.equal(providerView(owner.json, direct).mode, "manual-only");
+  assert.equal(providerView(owner.json, hostedPool).effectiveMode, "manual-only");
+  assert.equal(modelView(owner.json, top).effectiveMode, "manual-only");
+
+  const hub = await modesAs("hub", "PUT", modelTarget(top.id + "[high]", "off"));
+  assert.equal(hub.status, 200, hub.text);
+  assert.deepEqual(hub.json.modelModes, { [top.id]: "off" });
+  assert.equal(modelView(hub.json, top).configuredMode, "off");
+  assert.equal(modelView(hub.json, top).effectiveMode, "off");
+  assert.equal(modelView(hub.json, top).guestCapable, true);
+  assert.deepEqual((await modesAs("worker")).json, hub.json);
+  assert.equal((await modesAs("hub", "POST", modelTarget(top.id, "off"))).status, 200);
+
+  const log = readFileSync(logPath, "utf8").slice(oldLog.length).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(log.map(entry => [entry.type, entry.agent]), [["metric", "owner"], ["metric", "hub"]]);
+  assert.ok(log.every(entry => entry.text.startsWith("providers.modes ")));
+  const [ownerAudit, hubAudit] = log.map(entry => JSON.parse(entry.text.slice("providers.modes ".length)));
+  assert.deepEqual(ownerAudit, {
+    who: "owner", before: { modes: {}, modelModes: {} }, after: { modes: owner.json.modes, modelModes: {} },
+  });
+  assert.deepEqual(hubAudit, {
+    who: "hub", before: ownerAudit.after, after: { modes: hub.json.modes, modelModes: hub.json.modelModes },
+  });
+});
+
+test("registry mode payload includes pool metadata, role fits, proof and status ceilings", async () => {
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [] }));
+  const { status, json } = await modesAs("owner");
+  assert.equal(status, 200);
+  assert.deepEqual(json.providers.map(p => p.id), providerSwitchIds());
+  assert.deepEqual(json.providers.flatMap(p => p.models.map(m => m.id)).sort(), modelRows().map(r => r.id).sort());
+  assert.equal(providerView(json, hostedPool).kind, "pool");
+  assert.equal(providerView(json, hostedPool).runner, HOSTED_POOLS[0][1].runner);
+  assert.deepEqual(modelView(json, top), {
+    id: top.id, label: top.label, registryStatus: "active", registryCeiling: "active",
+    configuredMode: "active", effectiveMode: "active", tiers: ["top"], bestRoles: top.bestRoles, guestCapable: true,
+  });
+  const trial = modelRows().find(r => r.provider === direct && r.status === "trial");
+  const watch = modelRows().find(r => r.status === "watch");
+  const unproved = modelRows().find(r => r.pool === hostedPool && r.status === "active");
+  assert.equal(modelView(json, trial).registryCeiling, "manual-only");
+  assert.equal(modelView(json, trial).effectiveMode, "manual-only");
+  assert.equal(modelView(json, trial).guestCapable, true);
+  assert.equal(modelView(json, watch).registryCeiling, "off");
+  assert.equal(modelView(json, watch).effectiveMode, "off");
+  assert.equal(modelView(json, watch).guestCapable, false);
+  assert.equal(modelView(json, unproved).guestCapable, false);
+});
+
+test("mode API validates patches, serializes single updates and preserves legacy disabled behavior", async () => {
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [], providers: { other: 1, disabled: [direct] } }));
+  let res = await modesAs("owner");
+  assert.deepEqual(res.json.modes, { [direct]: "off" });
+  const initial = readFileSync(PROFILES, "utf8");
+  for (const [body, error] of [
+    [{}, /Supply/], [{ ...providerTarget(direct, "off"), modelModes: {} }, /Supply/],
+    [{ target: "missing", id: direct, mode: "off" }, /target/], [{ target: "provider", mode: "off" }, /Unknown provider/],
+    [providerTarget("missing", "off"), /Unknown provider/], [modelTarget("missing", "off"), /Unknown model/],
+    [modelTarget(top.id, "typo"), /Invalid routing mode/],
+    [{ modes: { missing: "off" } }, /Unknown provider/], [{ modelModes: { missing: "off" } }, /Unknown model/],
+    [{ modes: { [direct]: "typo" } }, /Invalid routing mode/], [{ modelModes: [] }, /mode map/],
+  ]) {
+    res = await modesAs("owner", "POST", body);
+    assert.equal(res.status, 400, res.text);
+    assert.match(res.json.error, error);
+    assert.equal(readFileSync(PROFILES, "utf8"), initial);
+  }
+
+  const modelModes = { [top.id]: "manual-only" };
+  res = await modesAs("owner", "POST", { modes: {}, modelModes });
+  assert.equal(res.status, 200, res.text);
+  assert.deepEqual(res.json.disabled, []);
+  const updates = await Promise.all([
+    modesAs("hub", "POST", providerTarget(direct, "manual-only")),
+    modesAs("owner", "POST", providerTarget(hostedPool, "off")),
+  ]);
+  assert.ok(updates.every(r => r.status === 200));
+  res = await modesAs("owner");
+  assert.deepEqual(res.json.modes, { [direct]: "manual-only", [hostedPool]: "off" });
+  assert.deepEqual(res.json.modelModes, modelModes);
+  assert.deepEqual((await as("worker", "GET")).json, { ok: true, disabled: [hostedPool] });
+  assert.deepEqual((await as("hub", "POST", { action: "enable", id: hostedPool })).json.disabled, []);
+  assert.deepEqual((await as("owner", "PUT", { disabled: [hostedPool] })).json.disabled, [hostedPool]);
+  res = await modesAs("owner");
+  assert.deepEqual(res.json.modes, { [direct]: "manual-only", [hostedPool]: "off" });
+  assert.deepEqual(res.json.modelModes, modelModes);
+  assert.equal(JSON.parse(readFileSync(PROFILES, "utf8")).providers.other, 1);
+
+  const lastRung = Object.fromEntries(modelRows().map(r => [r.id, r.id === top.id ? "active" : "manual-only"]));
+  assert.equal((await modesAs("owner", "POST", { modes: {}, modelModes: lastRung })).status, 200);
+  const saved = readFileSync(PROFILES, "utf8");
+  res = await modesAs("owner", "POST", modelTarget(top.id, "off"));
+  assert.equal(res.status, 400, res.text);
+  assert.match(res.json.error, /At least one auto-routable model must remain active/);
+  assert.equal(readFileSync(PROFILES, "utf8"), saved);
+  for (const method of ["POST", "PUT"]) {
+    const legacy = await as("owner", method, { disabled: [direct] });
+    assert.equal(legacy.status, 400, legacy.text);
+    assert.match(legacy.json.error, /At least one auto-routable model must remain active/);
+    assert.equal(readFileSync(PROFILES, "utf8"), saved);
+  }
+});
+
+test("vs provider mode, list and binary aliases show configured and effective routing state", async () => {
+  writeFileSync(PROFILES, JSON.stringify({ profiles: [] }));
+  const cli = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
+  const run = async (...args) => (await promisify(execFile)(process.execPath, [cli, "provider", ...args], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port), VS_AGENT_ID: "hub", VS_AGENT_TOKEN: "t0k" },
+  })).stdout;
+  assert.equal(await run("mode", direct, "manual-only"), direct + ": manual-only\n");
+  assert.equal(await run("mode", top.id, "active"), top.id + ": active (effective: manual-only)\n");
+  assert.ok((await run("list")).includes("  " + top.id + ": active (effective: manual-only)\n"));
+  assert.ok((await run("list", direct)).startsWith(direct + ": manual-only\n  "));
+  assert.equal(await run("mode", top.id, "off"), top.id + ": off\n");
+  assert.equal(await run("enable", direct), direct + ": active\n");
+  assert.equal(await run("disable", direct), direct + ": off\n");
+  assert.deepEqual((await as("worker", "GET")).json.disabled, [direct]);
+  await assert.rejects(run("mode", direct, "trial"), /active, manual-only or off/);
+  await assert.rejects(run("mode", "missing", "active"), /Unknown provider/);
 });

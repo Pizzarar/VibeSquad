@@ -451,3 +451,17 @@ test("G0: a fresh audit seed is paused (no nextRunAt); an existing active seeded
   assert.equal(createSchedulesStore({ home, backend }).seedAuditSchedules([auditTeams[0], second], rootDir).length, 0);
   assert.equal(createSchedulesStore({ home, backend }).get(freshId).status, "active");
 });
+
+test("scheduled runs recheck manual-only settings for stored targets and seeded audits", async () => {
+  const { home, backend } = mk();
+  const modes = {};
+  const store = createSchedulesStore({ home, backend, providerOptions: { modes } });
+  const [id] = store.seedAuditSchedules(auditTeams, rootDir);
+  const config = store.get(id).target.config;
+  const fixed = store.create({ prompt: "hi", cadence: every, target: { type: "new-agent", config } });
+  modes[config.provider] = "manual-only";
+  assert.match((await store.runOnce(fixed.id)).result.error, /disabled for automatic/);
+  await store.runOnce(id);
+  assert.equal(backend.calls.length, 1);
+  assert.notEqual(backend.calls[0][1].config.provider, config.provider);
+});

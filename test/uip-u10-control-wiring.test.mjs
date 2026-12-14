@@ -166,7 +166,7 @@ test("performBrainstormRestart spawns the staged model/modeId/thinkingOptionId i
       laneId: "art-direction",
       laneName: "Art Direction",
       profileName: "Brainstorm - Gemini",
-      model: "gemini-3.8-flash",
+      model: "gemini-4-carbon",
       modeId: "default",
       thinkingOptionId: "high",
     },
@@ -182,7 +182,7 @@ test("performBrainstormRestart spawns the staged model/modeId/thinkingOptionId i
     assert.equal(created.length, 1);
     assert.equal(created[0].config.provider, "antigravity-cli");
     // The profile's default is gemini-4-neon / accept-edits / medium; the staged values must win.
-    assert.equal(created[0].config.model, "gemini-3.8-flash");
+    assert.equal(created[0].config.model, "gemini-4-carbon");
     assert.equal(created[0].config.modeId, "default");
     assert.equal(created[0].config.thinkingOptionId, "high");
     // The plugin's profile enforcement must preserve the caller's staged values (not rewrite them back).
@@ -229,13 +229,13 @@ test("triggerBrainstormRestart forwards model/modeId/thinkingOptionId in the HTT
       reason: "provider-switch",
       usedTokens: 1000,
       profileName: "Brainstorm - Gemini",
-      model: "gemini-3.8-flash",
+      model: "gemini-4-carbon",
       modeId: "default",
       thinkingOptionId: "high",
     });
     assert.equal(captured.url, "/__vibesquad/brainstorm-restart");
     assert.equal(captured.body.profileName, "Brainstorm - Gemini");
-    assert.equal(captured.body.model, "gemini-3.8-flash");
+    assert.equal(captured.body.model, "gemini-4-carbon");
     assert.equal(captured.body.modeId, "default");
     assert.equal(captured.body.thinkingOptionId, "high");
     assert.equal(r.newAgentId, "bs-new");

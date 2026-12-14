@@ -197,3 +197,12 @@ test("B2: write/read round-trip of providers.disabled keeps the other profiles.j
   assert.deepEqual(readDisabledProviders(e.profilesPath), []);
   assert.equal(isProviderDisabled("claude"), false);
 }));
+
+test("manual-only skips inherited Lead and Buddy profiles", env(async e => {
+  const { writeProviderModes } = await import("../server/profiles.mjs");
+  writeProviderModes({ modes: { claude: "manual-only" } }, e.profilesPath);
+  assert.notEqual((await runHandoff(e)).config.provider, "claude");
+  const created = [];
+  await restartBuddy(e, created);
+  assert.notEqual(created[0].config.provider, "claude");
+}));

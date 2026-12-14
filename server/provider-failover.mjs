@@ -9,7 +9,7 @@ import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
-import { PACK_FALLBACK_PROFILES, registryRow, lineageOfModel, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 
@@ -254,7 +254,7 @@ export const capKin = (family) => CAP_KIN[family] ?? [family];
  * walk and cap check (role route, handoff, restart, inbox, failover, pre-check) skips a disabled provider exactly like a capped one.
  * Entries read as routes ("claude" also covers agy-claude: the family's routes) and cap kin.
  */
-const disabledCache = new Map(); // path -> { sig, list }
+const disabledCache = new Map(); // path -> { sig, settings }
 function profilesFilePath(opts = {}) {
   if (opts.profilesPath) return opts.profilesPath;
   if (process.env.VIBESQUAD_PROFILES_PATH) return process.env.VIBESQUAD_PROFILES_PATH;
@@ -264,34 +264,67 @@ export function resetDisabledCache() {
   disabledCache.clear();
   customCache.clear();
 }
-export function readDisabledList(opts = {}) {
-  if (Array.isArray(opts.disabledProviders)) return opts.disabledProviders.map((x) => String(x));
-  // Test isolation (like the disk caps): under a test runner providers.disabled is read only when the test names the file
-  // (opts.profilesPath / VIBESQUAD_PROFILES_PATH), never from an implicit HOME / VIBESQUAD_HOME profiles.json, and an
-  // ignoreDiskCaps caller needs an explicit opts.profilesPath. Production reads the default path (the Claude-off switch).
-  if (underTestRunner() && (!(opts.profilesPath || process.env.VIBESQUAD_PROFILES_PATH) || (opts.ignoreDiskCaps === true && !opts.profilesPath))) return [];
+export function normalizeRoutingModes({ disabled, modes, modelModes } = {}) {
+  const providers = new Map();
+  const models = new Map();
+  const valid = mode => ["active", "manual-only", "off"].includes(mode);
+  for (const id of Array.isArray(disabled) ? disabled : []) {
+    const key = providerModeKey(id) || String(id ?? "").trim().toLowerCase();
+    if (key) providers.set(key, "off");
+  }
+  for (const [key, mode] of Object.entries(modes ?? {})) {
+    const id = providerModeKey(key);
+    if (id && valid(mode)) providers.set(id, mode);
+  }
+  for (const [key, mode] of Object.entries(modelModes ?? {})) {
+    const row = modeRow(key);
+    if (row && valid(mode)) models.set(row.id, mode);
+  }
+  return { modes: Object.freeze(Object.fromEntries(providers)), modelModes: Object.freeze(Object.fromEntries(models)) };
+}
+
+const emptyModes = Object.freeze(normalizeRoutingModes());
+export function readRoutingModes(opts = {}) {
+  if (opts.routingModes) return opts.routingModes;
+  if (opts.modes || opts.modelModes || Array.isArray(opts.disabledProviders)) {
+    return normalizeRoutingModes({ ...opts, disabled: opts.disabledProviders });
+  }
+  // Under tests never inherit the real user's settings.
+  if (underTestRunner() && (!(opts.profilesPath || process.env.VIBESQUAD_PROFILES_PATH) || (opts.ignoreDiskCaps === true && !opts.profilesPath))) return emptyModes;
   const path = profilesFilePath(opts);
-  if (isForbiddenRealHome(dirname(path))) return [];
-  let sig;
+  if (isForbiddenRealHome(dirname(path))) return emptyModes;
   try {
     const st = statSync(path);
-    sig = `${st.mtimeMs}:${st.size}`;
-  } catch {
-    return [];
-  }
-  const hit = disabledCache.get(path);
-  if (hit && hit.sig === sig) return hit.list;
-  let list = [];
-  try {
+    const sig = `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+    const hit = disabledCache.get(path);
+    if (hit?.sig === sig) return hit.settings;
     const raw = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
-    const d = raw && !Array.isArray(raw) ? raw.providers?.disabled : null;
-    if (Array.isArray(d)) list = d.map((x) => String(x ?? "").trim().toLowerCase()).filter(Boolean);
+    const settings = Object.freeze({
+      ...normalizeRoutingModes(raw?.providers ?? {}),
+      // P2 retained failover for pins in legacy binary-only settings.
+      legacyDisabled: !raw?.providers?.modes && Array.isArray(raw?.providers?.disabled),
+    });
+    disabledCache.set(path, { sig, settings });
+    return settings;
   } catch {
-    list = [];
+    return emptyModes;
   }
-  disabledCache.set(path, { sig, list });
-  return list;
 }
+
+export function readDisabledList(opts = {}) {
+  return Object.entries(readRoutingModes(opts).modes).filter(([, mode]) => mode === "off").map(([id]) => id);
+}
+
+export function effectiveProviderMode(provider, opts = {}) {
+  return routingMode(provider, "", readRoutingModes(opts));
+}
+
+export function effectiveModelMode(provider, model, opts = {}) {
+  return routingMode(spawnFamily(provider, model), model, readRoutingModes(opts));
+}
+
+export const isModelAutoDisabled = (provider, model, opts) => effectiveModelMode(provider, model, opts) !== "active";
+export const isModelHardDisabled = (provider, model, opts) => effectiveModelMode(provider, model, opts) === "off";
 
 /**
  * custom-provider-family-rows: `providers.custom: [{ id, family?, label?, models? }]` in profiles.json, the custom / fake ACP
@@ -370,7 +403,7 @@ export function activeCoordinatorProviderIds(opts = {}) {
   return [
     ...COORDINATOR_PROVIDERS.filter(p => p.status === "active").map(p => p.id),
     ...coordinatorCustomProviders(opts).keys(),
-  ].filter(id => !isProviderDisabled(id, opts));
+  ].filter(id => effectiveProviderMode(id, opts) === "active");
 }
 
 export function customCoordinatorProfiles(role, opts = {}) {
@@ -387,7 +420,7 @@ export function customCoordinatorProfiles(role, opts = {}) {
 
 export function coordinatorProfileForProvider(role, provider, opts = {}) {
   const id = normalizeProviderFamily(provider);
-  if (!id || isProviderDisabled(id, opts)) return null;
+  if (!id || effectiveProviderMode(id, opts) !== "active") return null;
   const known = COORDINATOR_PROVIDERS.find(p => p.id === id);
   if (!known) return customCoordinatorProfiles(role, opts).find(p => p.provider === id) ?? null;
   if (known.status !== "active") return null;
@@ -404,15 +437,9 @@ export function defaultCoordinatorProfile(role, preferred, opts) {
   return null;
 }
 
-/** L1: a profile is disabled by its provider OR its model family (antigravity-cli + a Claude model is Claude). */
+/** Automatic profile selection, including coordinator restarts and legacy hops. */
 export function isProfileDisabled(p, opts = {}) {
-  if (!p || typeof p !== "object") return false;
-  if (isProviderDisabled(p.provider, opts)) return true;
-  // opencode-go: a Go-routed run (opencode + "opencode-go/<model>") is disabled by its own pool key too.
-  const run = spawnFamily(p.provider, p.model);
-  if (run && run !== normalizeProviderFamily(p.provider) && isProviderDisabled(run, opts)) return true;
-  const mf = lineageOfModel(p.model); // by lineage alone: antigravity-cli serves Claude ids it has no model row for
-  return !!mf && isProviderDisabled(mf, opts);
+  return !!p && isModelAutoDisabled(p.provider, p.model, opts);
 }
 
 function matchesProvider(entry, targetFamily) {
@@ -936,12 +963,18 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   }
 
   const { skipCandidate, ...restOpts } = opts ?? {};
-  const checkOpts = { ...restOpts, role: opts?.role ?? profile.name };
-  const primary = spawnFamily(profile.provider, profile.model);
+  const checkOpts = { ...restOpts, routingModes: readRoutingModes(restOpts), role: opts?.role ?? profile.name };
+  const stakesLadder = stakesTier(opts.stakes) ? loadStakesLadder() : null;
+  const targetModel = p => (stakesLadder && resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder }).model) || p.model;
+  const blocked = p => {
+    const model = targetModel(p);
+    return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
+  };
+  const primary = spawnFamily(profile.provider, targetModel(profile));
   const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   let check = poolQuota(primary, usageProviders, checkOpts);
-  if (!check.overQuota && isProfileDisabled(profile, checkOpts)) {
-    check = { ...check, overQuota: true, reason: `${profile.name} is disabled (providers.disabled)`, disabled: true };
+  if (!check.overQuota && blocked(profile)) {
+    check = { ...check, overQuota: true, reason: `${profile.name} is disabled for automatic routing`, disabled: true };
   }
   if (!check.overQuota && !check.softOverQuota && !opts.slots && !opts.modality) {
     return {
@@ -992,7 +1025,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   // Coordinator defaults can be top-tier. A legacy worker fallback must honor
   // the source's cheap-only fit and the mechanical stakes ceiling.
   const sourceFits = registryRow(profile.model)?.bestRoles.filter(roleFit);
-  const mechanicalLadder = forcedTier === "cheap" ? loadStakesLadder() : null;
+  const mechanicalLadder = forcedTier === "cheap" ? stakesLadder : null;
   const cheapOnly = forcedTier === "cheap"
     || (!forcedTier && !coordinator && sourceFits?.length && sourceFits.every(cheapFit));
   const choices = [{ pool: primary, model: profile.model, quota: check, profile }];
@@ -1011,7 +1044,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       continue;
     }
     const target = model === cand.model ? cand : { ...cand, model, thinkingOptionId: routed?.effort ?? cand.thinkingOptionId };
-    if (skipCandidate?.(target) || isProfileDisabled(target, checkOpts)) {
+    if (skipCandidate?.(target) || blocked(target)) {
       exclusions[cand.name] = "excluded-or-disabled";
       continue;
     }

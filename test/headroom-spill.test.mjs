@@ -424,6 +424,16 @@ test("every caller model form uses the canonical model for final admission and m
           labels,
         });
         try {
+          if (expectedModel === rows[0].id) {
+            // The bare prefix resolves to a retired model, including on profileless requests.
+            for (const modality of ["text", "image"]) {
+              await assert.rejects(create({ request: request(modality) }), {
+                code: "MODEL_DISABLED", reason: "model-disabled", spawnRefused: true,
+              });
+              usage.usedPct = 10;
+            }
+            return;
+          }
           await assert.rejects(create({ request: request("text") }), error => {
             assert.equal(error.code, "NO_ELIGIBLE_POOL");
             assert.equal(error.spawnRefused, true);
@@ -439,13 +449,6 @@ test("every caller model form uses the canonical model for final admission and m
             });
           }
 
-          if (profile !== "profileless" && expectedModel !== canonical.id) {
-            // The bare prefix resolves to an inactive model, even for a text request.
-            await assert.rejects(create({ request: request("text") }), {
-              code: "NO_ELIGIBLE_POOL", exclusions: { [pool]: "inactive-or-role-tier" },
-            });
-            return;
-          }
           let settle;
           const textRequest = request("text");
           const output = await create({ request: textRequest, onDispatch: callback => { settle = callback; } });

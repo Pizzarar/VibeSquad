@@ -62,11 +62,11 @@ import {
   whoCandidate,
 } from "../server/identity.mjs";
 import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } from "../server/restart-coord.mjs";
-import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, readDisabledProviders } from "../server/profiles.mjs";
+import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, providerModesView } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
 import { roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
-import { registryRow, modelRows, rungModels, providerSwitchIds } from "../server/provider-registry.mjs";
+import { registryRow, modelRows, rungModels, modeRow, providerModeKey } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { activeCoordinatorProviderIds, capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
@@ -612,7 +612,8 @@ Usage:
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
-  vs provider list [<id>] | vs provider disable <id> | vs provider enable <id>   permanent provider and route pool switches (writes require owner or Overlord)
+  vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
+  vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
@@ -3374,22 +3375,50 @@ result: ${vsHome}/restart-<ts>.json (also check: vs restart --dry-run)
   return 0;
 }
 
+function modeLabel(configured, effective) {
+  return configured === effective ? configured : `${configured} (effective: ${effective})`;
+}
+
 export async function commandProvider(flags, ctx = createContext(), out = (s) => process.stdout.write(s)) {
-  const [action = "list", rawId] = flags._;
+  const [action = "list", rawId, rawMode] = flags._;
   const id = String(rawId ?? "").trim().toLowerCase();
-  if (!["list", "disable", "enable"].includes(action) || flags._.length > 2 || (action !== "list" && !id)) {
-    throw new Error("usage: vs provider list [<id>] | disable <id> | enable <id>");
+  const mode = action === "disable" ? "off" : action === "enable" ? "active" : rawMode;
+  const list = action === "list";
+  if (!["list", "mode", "disable", "enable"].includes(action)
+    || flags._.length > (action === "mode" ? 3 : 2) || (!list && !id)) {
+    throw new Error("usage: vs provider list [<id>] | mode <id> <active|manual-only|off> | disable <id> | enable <id>");
   }
-  const ids = providerSwitchIds();
-  if (id && !ids.includes(id)) throw new Error(`unknown provider or route pool "${id}". See vs provider list`);
-  const route = "/__vibesquad/providers/disabled";
-  const { disabled } = action === "list"
-    ? await getFromVsServer(ctx, route).catch((err) => {
+  if (!list && !["active", "manual-only", "off"].includes(mode)) {
+    throw new Error("routing mode must be active, manual-only or off");
+  }
+  const route = "/__vibesquad/providers/modes";
+  if (action === "mode" && !providerModeKey(id)) {
+    const row = modeRow(id);
+    if (row) {
+      const { providers } = await postToVsServer(ctx, route, { target: "model", id: row.id, mode });
+      const model = providers.find(p => p.id === (row.pool ?? row.provider))?.models.find(m => m.id === row.id);
+      out(`${row.id}: ${modeLabel(model.configuredMode, model.effectiveMode)}\n`);
+      return 0;
+    }
+  }
+  const key = providerModeKey(id) || id;
+  const state = list
+    ? await getFromVsServer(ctx, route).catch(err => {
       if (!err?.unreachable) throw err;
-      return { disabled: readDisabledProviders() };
+      return providerModesView();
     })
-    : await postToVsServer(ctx, route, { action, id });
-  for (const key of id ? [id] : ids) out(`${key}: ${disabled.includes(key) ? "disabled" : "enabled"}\n`);
+    : await postToVsServer(ctx, route, { target: "provider", id: key, mode });
+  const providers = id ? state.providers.filter(p => p.id === key) : state.providers;
+  if (!providers.length) throw new Error(`unknown provider or route pool "${id}". See vs provider list`);
+  for (const provider of providers) {
+    out(`${provider.id}: ${modeLabel(provider.mode, provider.effectiveMode)}\n`);
+    if (!list) continue;
+    for (const model of provider.models) {
+      if (id || Object.hasOwn(state.modelModes, model.id)) {
+        out(`  ${model.id}: ${modeLabel(model.configuredMode, model.effectiveMode)}\n`);
+      }
+    }
+  }
   return 0;
 }
 

@@ -294,7 +294,7 @@ export function RoleEditorSection() {
               const effort = modeFor(fam)?.effort ?? "";
               const provider = providerById.get(fam);
               const disabledHint = provider?.disabled
-                ? `${provider.label} is disabled in Settings → Runner & Providers and skipped on spawn.`
+                ? `${provider.label} is disabled in Settings → Models & Providers and skipped on spawn.`
                 : undefined;
               return (
                 <tr key={fam} data-testid={`role-mode-row-${fam}`} data-provider-disabled={provider?.disabled || undefined} title={disabledHint}>

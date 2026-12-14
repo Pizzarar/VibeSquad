@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
-import { seedDefaultPack } from "../server/profiles.mjs";
+import { loadProfiles, seedDefaultPack, writeProviderModes } from "../server/profiles.mjs";
 
 // Mock-Paseo-daemon tests: the runner has a single owner and is never lazily started, so pin every lane to Paseo.
 process.env.VS_DEFAULT_BACKEND = "paseo";
@@ -160,6 +160,41 @@ test("performBrainstormRestart surfaces a createAgent timeout instead of adoptin
     else process.env.VIBESQUAD_HOME = prevHome;
     env.cleanup();
   }
+});
+
+test("forceProvider accepts a manual-only Brainstorm profile and refuses the same profile when off", async t => {
+  const env = makeTestEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  resetBrainstormRestartState();
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+  const { profiles } = loadProfiles(env.profilesPath, { autoSeed: false });
+  const profile = profiles.find(row => row.role === "brainstorm");
+  const createAgent = t.mock.fn(async req => ({ id: "bs-forced", labels: req.labels }));
+  const body = {
+    reason: "start-brainstorm",
+    mode: "quick-start",
+    teamId: "vibesquad",
+    laneId: "bug-chaser",
+    profileName: profile.name,
+    forceProvider: true,
+    forceNew: true,
+    profilesPath: env.profilesPath,
+    agentClient: { fetchAgents: async () => [], createAgent },
+    backstopDelayMs: 60000,
+  };
+  writeProviderModes({ modes: { [profile.provider]: "manual-only" } }, env.profilesPath);
+  const result = await performBrainstormRestart(body, env.dir);
+  assert.equal(result.profile, profile.name);
+  assert.equal(createAgent.mock.calls[0].arguments[0].config.provider, profile.provider);
+
+  writeProviderModes({ modes: { [profile.provider]: "off" } }, env.profilesPath);
+  await assert.rejects(performBrainstormRestart(body, env.dir), /no enabled Brainstorm provider/);
+  assert.equal(createAgent.mock.callCount(), 1);
 });
 
 test("performBrainstormRestart accepts profileName for known brainstorm profiles and falls back for unknown/non-brainstorm names", async () => {

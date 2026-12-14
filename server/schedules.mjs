@@ -12,7 +12,7 @@ import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, ROLE_TABLE } from "
 import crypto from "node:crypto";
 import { roleRungs } from "./headroom-spill.mjs";
 import { DEFAULT_TIER_LADDER, PROVIDERS, ROLE_PROVIDER_CHAINS } from "./provider-registry.mjs";
-import { isProfileDisabled } from "./provider-failover.mjs";
+import { readRoutingModes, isProfileDisabled } from "./provider-failover.mjs";
 import { runnerProviderOf } from "./spawn-route.mjs";
 
 export const vsHome = (env = process.env) => env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad");
@@ -150,11 +150,11 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 export const AUDIT_PROMPT = "Read docs/lanes/perfection/AUDIT_BRIEF.md and follow it.";
 /** Audits make judgment calls and report their findings. Keep them on the mid-tier Implement chain. */
 function auditSpawnConfig(providerOptions) {
+  const routingModes = readRoutingModes(providerOptions);
   for (const pool of ROLE_PROVIDER_CHAINS.implement) {
-    const [rung] = roleRungs(pool, "mid", "implement", DEFAULT_TIER_LADDER[pool]?.mid);
+    const [rung] = roleRungs(pool, "mid", "implement", DEFAULT_TIER_LADDER[pool]?.mid, { routingModes });
     if (!rung) continue;
     const provider = runnerProviderOf(pool);
-    if (isProfileDisabled({ provider, model: rung.model }, providerOptions)) continue;
     const mode = ROLE_TABLE.implement.modes[provider];
     return {
       provider,
@@ -235,8 +235,10 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       const isSeededAudit = String(s.seed ?? "").startsWith("audit:");
       const auditConfig = isSeededAudit ? auditSpawnConfig(providerOptions) : null;
       if (isSeededAudit && !auditConfig) throw new Error("No enabled mid-tier Implement provider for audit");
+      const config = { ...tg.config, ...auditConfig };
+      if (isProfileDisabled(config, providerOptions)) throw new Error("Scheduled provider or model is disabled for automatic routing");
       const agent = await backend.createAgent({
-        config: { ...tg.config, ...auditConfig },
+        config,
         initialPrompt: s.prompt,
         ...(isSeededAudit ? { env: { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } } : {}),
         labels: {

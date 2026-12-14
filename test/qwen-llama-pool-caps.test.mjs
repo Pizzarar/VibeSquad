@@ -7,13 +7,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { capFamilyOf, capProviderOnUpstreamExit } from "../server/backend/runner-backend.mjs";
-import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, LLAMA_LOCAL_MODEL, LLAMA_MID_MODEL, QWEN_LOCAL_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
-import { isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
-import { OPENCODE_GO_POOL, crossLineProviderOf, poolOfRun } from "../server/provider-registry.mjs";
-import { crossLineVerdict, reviewFamilyOf } from "../server/review-writer.mjs";
-import { resolveRoute } from "../server/role-route.mjs";
-import { cappedFamilies, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { loadPoolCapRegistry } from "./helpers/pool-cap-registry.mjs";
+
+const { OPENCODE_GO_POOL, crossLineProviderOf, poolOfRun } = await loadPoolCapRegistry();
+const { capFamilyOf, capProviderOnUpstreamExit } = await import("../server/backend/runner-backend.mjs");
+const { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, LLAMA_LOCAL_MODEL, LLAMA_MID_MODEL, QWEN_LOCAL_MODEL, QWEN_MID_MODEL } = await import("../server/model-ids.mjs");
+const { isProviderOverQuota, readCappedProviders, setProviderCapped, spawnFamily } = await import("../server/provider-failover.mjs");
+const { crossLineVerdict, reviewFamilyOf } = await import("../server/review-writer.mjs");
+const { resolveRoute } = await import("../server/role-route.mjs");
+const { cappedFamilies, roleSpawnProfile } = await import("../server/spawn-route.mjs");
 
 const POOLS = [
   { family: "qwen", pool: "opencode-qwen", mid: QWEN_MID_MODEL, local: QWEN_LOCAL_MODEL, midLine: "plus" },

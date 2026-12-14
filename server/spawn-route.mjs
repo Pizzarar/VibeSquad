@@ -14,9 +14,9 @@ import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 //   read-only and the server refuses legacy writes that would change a role (roles-api.mjs legacyProfilesConflict).
 import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
-import { disabledFamilies, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
+import { readRoutingModes, isModelAutoDisabled, disabledFamilies, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROUTE_POOLS, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
+import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
   ALLOW_MAIN_CHECKOUT_LABEL,
@@ -70,6 +70,20 @@ export function disabledRoutes(profilesPath) {
   const disabled = disabledFamilies({ profilesPath });
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
     if (disabled.has(pool.runner)) disabled.add(id);
+  }
+  return disabled;
+}
+
+// Cross-line review may use the writer's family only when no independent
+// automatic review route remains. A single disabled model does not close a
+// pool that still has a suitable alternative.
+export function disabledReviewRoutes(stakes, profilesPath) {
+  const disabled = disabledRoutes(profilesPath);
+  const routingModes = readRoutingModes({ profilesPath });
+  const tier = stakesTier(stakes) ?? "mid";
+  for (const [pool, levels] of Object.entries(DEFAULT_TIER_LADDER)) {
+    const candidates = roleRungs(pool, tier, "review", levels[tier]);
+    if (candidates.length && candidates.every(c => isModelAutoDisabled(pool, c.model, { routingModes }))) disabled.add(pool);
   }
   return disabled;
 }
@@ -129,6 +143,12 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
 export const cappedFamilies = (...args) => quotaSnapshot(...args).caps;
 export const softCappedFamilies = (...args) => quotaSnapshot(...args).softCaps;
 export const unknownQuotaFamilies = (...args) => quotaSnapshot(...args).unknown;
+
+export function routingModeRefusal(role, target, reason, mode = "off") {
+  return Object.assign(new Error(`refused ${role} spawn: "${target}" is ${mode}`), {
+    spawnRefused: true, reason, code: reason === "provider-disabled" ? "PROVIDER_DISABLED" : "MODEL_DISABLED",
+  });
+}
 
 export function reviewTierARefusal(name, model) {
   return Object.assign(
@@ -209,6 +229,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   // Keep disabled routes out of the walk even when every enabled route is
   // capped. Preserve the original order for the review wait explanation.
   const disabled = disabledRoutes(profilesPath);
+  const reviewDisabled = writers.length ? disabledReviewRoutes(stakes, profilesPath) : disabled;
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
   const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => routeProviderFamily(c) === fam)));
@@ -230,7 +251,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
     };
   }
   const found = roleNameHit(hint, table);
-  const base = { writers, now, lookup, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
+  const base = { routingModes: readRoutingModes({ profilesPath }), reviewDisabled, writers, now, lookup, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
   const ovModelRaw = String(override?.model ?? "").trim();
   const tierAPin = isReviewRole(found.key) && [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes));
   const tierAWait = (model) => ({
@@ -248,7 +269,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   /** @type {{provider?: string, model?: string} | null} */
   let explicit = null;
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
-  else if (ovModel && ovModelFam && rungs[ovModelFam]) explicit = { model: ovModel };
+  else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
   if (route.reason === "inactive-or-role-tier") {
     return { profile: null, route, explicitCapped: false, override: null,
@@ -262,15 +283,17 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   if (route?.reason === "modality") {
     return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, { [route.provider]: "modality" }) };
   }
-  if (route?.reason === "provider-disabled") {
+  if (route?.reason === "provider-disabled" || route?.reason === "model-disabled") {
     return {
       profile: null, route, reason: route.reason, explicitCapped: false,
+      // The legacy disabled-list walk returns null when every route is closed.
+      ...(!route.disabledOverride && { refusal: routingModeRefusal(hint, ovModel || ovProvider, route.reason) }),
       override: { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: true, reason: route.reason },
     };
   }
   // A fully disabled independent chain can still qualify for the existing
   // cross-line verdict. Never return a disabled route as the all-capped pick.
-  if (!route?.provider && !(writers.length && order.some(p => disabled.has(routeProviderFamily(p))))) {
+  if (!route?.provider && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
     if (writers.length && !explicit) return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "capped", writer: writers, pinned: "", waitingOn: [] } };
     return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
   }
@@ -316,7 +339,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
     } else if (!explicit && (!order.length || !route.provider || route.capped || writers.includes(landed))) {
       // Every remaining review family is hard-capped (or none is left): wait, never substitute a same-family reviewer.
       // disabled-wait-reason: a providers.disabled family never resets; list it apart (kind "disabled" when nothing else is waited on).
-      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))], { disabledProviders: [...disabled] });
+      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))], { disabledProviders: [...reviewDisabled] });
       reviewWaits = { kind: waitingOn.length || !disabledOn.length ? "capped" : "disabled", writer: writers, pinned: "", waitingOn, ...(disabledOn.length ? { disabledOn } : {}) };
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
@@ -355,7 +378,7 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
   }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
-  if (found.key === "implement" && armModelId && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
+  if (found.key === "implement" && armModelId && !isModelAutoDisabled(fam, armModelId, base) && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
@@ -400,7 +423,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     ...(Array.isArray(data.records) ? { records: data.records } : {}),
     writerModelsKnown: data.modelsKnown === true,
     caps,
-    disabled: base.disabled,
+    disabled: base.reviewDisabled,
     stakes,
   };
   if (crossLineBlocker(pre)) return null;
@@ -414,7 +437,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
     for (const t of [first, "top", "mid", "cheap"]) {
       if (family === LEGACY_CROSS_FAMILY && t === "top" && stakesTier(stakes) !== "top") continue;
-      for (const { model } of roleRungs(provider, t, found.key, rungs?.[provider]?.[t], { requestedTier: first })) {
+      for (const { model } of roleRungs(provider, t, found.key, rungs?.[provider]?.[t], { requestedTier: first, routingModes: base.routingModes, explicit: !!explicit })) {
         if (model && !picks.includes(model)) picks.push(model);
       }
     }
@@ -474,7 +497,7 @@ export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps 
   if (!legacyProfileRole(name)) return null;
   // The hook applies the user's stakes-ladder.json override on top of the landed profile: the replay must too.
   const sl = stakesLadder ?? loadStakesLadder();
-  const base = { role: name, lane, stakes, kind, caps, softCaps, unknown, quota, stakesLadder: sl, disabled: disabledRoutes(profilesPath) };
+  const base = { routingModes: readRoutingModes({ profilesPath }), role: name, lane, stakes, kind, caps, softCaps, unknown, quota, stakesLadder: sl, disabled: disabledRoutes(profilesPath) };
   const route = resolveRoute(base);
   if (!route) return null;
   const exModel = String(explicitModel ?? "").trim();

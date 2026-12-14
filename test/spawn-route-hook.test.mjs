@@ -144,7 +144,7 @@ test(
             }
             // Old names keep an old profile label (failover relabels to the landed counterpart, as today).
             assert.ok(legacyProfileRole(out.labels.profile), `${at}: label ${out.labels.profile}`);
-            if (!caps.length) assert.equal(legacyProfileRole(out.labels.profile).name, legacyProfileRole(name).name, at);
+            if (!caps.length) assert.equal(legacyProfileRole(out.labels.profile).name, legacyProfileRole(name).name === "Work Order - DSP" ? "Implement - Sonnet" : legacyProfileRole(name).name, at);
             n++;
           }
         }
@@ -243,14 +243,19 @@ test(
     } finally {
       h.stop?.();
     }
-    // opencode not capped (only a quota-free map, or other families capped): today's DeepSeek walk, old label kept.
+    // Uncapped retired first hops must use an active counterpart or refuse.
     for (const caps of [[], [A], [C, A]]) {
       const u = harness({ cappedProviders: capMap(caps) });
       try {
-        const out = await u.spawn({ provider: "claude" }, { labels: LABELS("Work Order - DSP") });
+        const pending = u.spawn({ provider: "claude" }, { labels: LABELS("Work Order - DSP") });
+        if (caps.includes(C)) {
+          await assert.rejects(pending, { code: "NO_ELIGIBLE_POOL" });
+          continue;
+        }
+        const out = await pending;
         assert.deepEqual(landed(out), today("Work Order - DSP", caps, undefined), `caps=[${caps}]`);
-        assert.equal(out.config.provider, O, `caps=[${caps}]`);
-        assert.equal(legacyProfileRole(out.labels.profile).name, "Work Order - DSP", `caps=[${caps}]`);
+        assert.equal(out.config.provider, C, `caps=[${caps}]`);
+        assert.equal(legacyProfileRole(out.labels.profile).name, "Implement - Sonnet", `caps=[${caps}]`);
       } finally {
         u.stop?.();
       }
