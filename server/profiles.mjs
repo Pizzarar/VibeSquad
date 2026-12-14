@@ -10,6 +10,8 @@ import {
   QUOTA_FAILOVER_THRESHOLD,
   ROLE_FAILOVER_CHAINS,
   counterpartProfileName,
+  effectiveModelMode,
+  effectiveProviderMode,
   isProviderOverQuota,
   pickRoleProfile,
   readDisabledList,
@@ -25,7 +27,10 @@ import {
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { migrateModelId } from "./model-ids.mjs";
-import { DEFAULT_TIER_LADDER, rungModels, routingMode, providerModeKey, modeRow, PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, rungModels, routingMode, providerModeKey, modeRow, PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS,
+  ROUTE_POOLS, TIERS, customProviders, familyLabel, hasValidToolsOffProof, localRouteOf, modelRows,
+  providerSwitchIds, registryModeCeiling,
+} from "./provider-registry.mjs";
 
 export {
   COUNTERPART_PROFILES,
@@ -375,6 +380,46 @@ export function readDisabledProviders(profilesPath) {
 export function readProviderModes(profilesPath) {
   const { modes, modelModes } = readRoutingModes({ profilesPath: getProfilesPath(profilesPath) });
   return { modes: { ...modes }, modelModes: { ...modelModes } };
+}
+
+/** Shared by the modes API and the CLI's offline list. */
+export function providerModesView(settings = readProviderModes()) {
+  const { modes, modelModes } = settings;
+  const opts = { routingModes: settings };
+  const modelsBySwitch = new Map();
+  for (const row of modelRows()) {
+    const key = row.pool ?? row.provider;
+    const models = modelsBySwitch.get(key) ?? [];
+    const transport = localRouteOf(row.id) ?? PROVIDERS[row.provider];
+    const registryCeiling = registryModeCeiling(row);
+    models.push({
+      id: row.id,
+      label: row.label || row.id,
+      registryStatus: row.status,
+      registryCeiling,
+      configuredMode: modelModes[row.id] ?? "active",
+      effectiveMode: effectiveModelMode(row.provider, row.id, opts),
+      tiers: TIERS.filter(tier => row.bestRoles.some(fit => fit.stakes === tier)),
+      bestRoles: row.bestRoles,
+      guestCapable: registryCeiling !== "off" && hasValidToolsOffProof(transport)
+        && ["cli", "http"].includes(transport.oneShotGuest?.kind),
+    });
+    modelsBySwitch.set(key, models);
+  }
+  const providers = providerSwitchIds().map(id => {
+    const pool = ROUTE_POOLS[id];
+    return {
+      id,
+      label: pool ? pool.label || familyLabel(pool.family) : (PROVIDERS[id] ?? customProviders().get(id)).label,
+      kind: pool ? "pool" : "provider",
+      ...(pool ? { runner: pool.runner, family: pool.family } : {}),
+      mode: modes[id] ?? "active",
+      effectiveMode: effectiveProviderMode(id, opts),
+      models: modelsBySwitch.get(id) ?? [],
+    };
+  });
+  const disabled = Object.keys(modes).filter(id => modes[id] === "off");
+  return { ok: true, providers, modes, modelModes, disabled };
 }
 
 function modeError(message) {

@@ -955,7 +955,9 @@ async function performBrainstormRestartOnce(body, rootDir = REPO_ROOT, { agentsF
       }
     }
 
-    if (!profile || isProfileDisabled(profile, profileOpts)) throw new Error("no enabled Brainstorm provider is available");
+    if (!profile || (body.forceProvider
+      ? isModelHardDisabled(profile.provider, profile.model, profileOpts)
+      : isProfileDisabled(profile, profileOpts))) throw new Error("no enabled Brainstorm provider is available");
     const spawnCfg = roleCfg?.spawnCfg ?? toPaseoSpawnConfig(profile);
 
     const provider = spawnCfg.provider;

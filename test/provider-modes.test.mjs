@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { DEFAULT_TIER_LADDER, HOSTED_POOLS, PROVIDER_IDS, modelRows, rungModels } from "../server/provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, HOSTED_POOLS, PROVIDER_IDS, modelRows, registryRow, rungModels } from "../server/provider-registry.mjs";
 import { effectiveModelMode, isModelAutoDisabled, isModelHardDisabled, resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { readProviderModes, writeProviderModes, readDisabledProviders, writeDisabledProviders } from "../server/profiles.mjs";
 import { findSeat } from "../server/council-ask.mjs";
@@ -23,6 +23,16 @@ function fixture(t) {
   writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: [direct], other: 1 }, profiles: [] }));
   return { profilesPath, ignoreDiskCaps: true };
 }
+
+test("minimal and max effort suffixes inherit the registered model mode", () => {
+  for (const suffix of ["minimal", "max"]) {
+    const variant = top.model + "-" + suffix;
+    assert.equal(registryRow(variant).id, top.model);
+    for (const provider of [direct, runner]) {
+      assert.equal(effectiveModelMode(provider, variant, { modelModes: { [top.model]: manual } }), manual);
+    }
+  }
+});
 
 test("legacy and mode writers synchronize off, preserve manual switches and canonicalize aliases", t => {
   const opts = fixture(t);
