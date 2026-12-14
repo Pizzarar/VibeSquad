@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
@@ -64,7 +64,7 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   if (s === "normal") return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
   const ladder = opts.ladder ?? loadStakesLadder();
   const rung = ladder[normalizeProviderFamily(provider)]?.[s];
-  const model = keep.model ? undefined : rung?.model || undefined;
+  const model = keep.model || isRegionGated(rung?.model) ? undefined : rung?.model || undefined;
   const effort = keep.effort ? undefined : rung?.effort || undefined;
   if (!model && !effort) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
   return { stakes: s, model, effort, reason: keep.model || keep.effort ? "explicit+ladder" : "ladder", apply: true };
@@ -118,7 +118,7 @@ export function cleanRung(rung) {
   if (typeof rung.model === "string" && rung.model.trim()) clean.model = migrateModelId(rung.model.trim());
   if (typeof rung.effort === "string" && rung.effort.trim()) clean.effort = rung.effort.trim();
   const row = registryRow(clean.model);
-  if (row && row.status !== "active") return null;
+  if (row && (isRegionGated(row) || row.status !== "active")) return null;
   if (isExplicitOnlyModel(clean.model)) return null;
   return clean;
 }

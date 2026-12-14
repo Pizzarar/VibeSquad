@@ -1,5 +1,5 @@
 import { priceFor } from "../runner/adapters/pricing.mjs";
-import { automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, registryRow } from "./provider-registry.mjs";
+import { automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow } from "./provider-registry.mjs";
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -54,9 +54,9 @@ export function roleRungs(pool, tier, role, rung, {
   return eligible;
 }
 
-export function spillRefusal(role, exclusions) {
+export function spillRefusal(role, exclusions, reason = "all-capped") {
   return Object.assign(new Error(`No eligible pool for ${role}: ${JSON.stringify(exclusions)}`),
-    { spawnRefused: true, code: "NO_ELIGIBLE_POOL", reason: "all-capped", role, exclusions });
+    { spawnRefused: true, code: "NO_ELIGIBLE_POOL", reason, role, exclusions });
 }
 
 // Candidates are already scoped to the requested role, tier and independent
@@ -68,6 +68,11 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
   for (const c of candidates) {
     const { pool, model, quota = {} } = c;
     const row = c.row ?? registryRow(model);
+    if (isRegionGated(row)) {
+      exclusions[c.profile?.name ?? model] = "region-blocked";
+      pressure = true;
+      continue;
+    }
     const known = Number.isFinite(quota.usedPct) || Number.isFinite(c.margin);
     const slot = slots?.state(pool, role, known && !quota.overQuota);
     // Reserve one percentage point per concurrent dispatch. A second pick

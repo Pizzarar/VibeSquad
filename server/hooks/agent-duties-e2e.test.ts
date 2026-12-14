@@ -873,6 +873,20 @@ test(
   }),
 );
 
+test("the spawn hook refuses explicit region-blocked model pins", withEnv(async ({ briefRoot }) => {
+  const h = harness(new Map(), { briefRoot });
+  const model = "opencode-go/deepseek-v4-pro";
+  const config = { cwd: CWD, provider: "opencode", title: "Region pin" };
+  try {
+    for (const req of [
+      { config: { ...config, model } },
+      { config, env: { VS_PROFILE: "implement", VS_ROUTE_OVERRIDE: `model=${model}` } },
+    ]) await assert.rejects(h.beforeCreate(req), { reason: "region-blocked", message: /region-blocked/ });
+  } finally {
+    h.stop?.();
+  }
+}));
+
 test("region-blocked failures never schedule a transient retry", withEnv(async ({ briefRoot }) => {
   const worker = {
     id: "worker-region",

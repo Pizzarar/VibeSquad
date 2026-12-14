@@ -5,7 +5,7 @@ import test from "node:test";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { CODEX_LISTED_FALLBACK } from "../server/codex-models.mjs";
 import * as ids from "../server/model-ids.mjs";
-import { MODEL_ROW_FIELDS, ROUTE_POOLS, modelRowOf, modelRows, validateModelRegistry } from "../server/provider-registry.mjs";
+import { MODEL_ROW_FIELDS, ROUTE_POOLS, DEFAULT_TIER_LADDER, automaticRung, isRegionGated, rungModels, modelRowOf, modelRows, validateModelRegistry } from "../server/provider-registry.mjs";
 
 test("the shipped registry passes the validator (pool, family, priceRef or plan, unique ids, no trial ladder slot)", () => {
   assert.deepEqual(validateModelRegistry({ priceFor }), []);
@@ -102,5 +102,24 @@ test("real automatic tables are checked independently of bestRoles on inactive r
     const { provider, pool } = modelRowOf(id);
     const r = roleSpawnProfile("Implement", { kind: "spike", override: { provider, model: id } });
     assert.deepEqual([r.route.provider, r.profile.provider, r.profile.model], [pool, provider, id]);
+  }
+});
+
+test("the observed Go China gate excludes the model independently of status", () => {
+  const id = "opencode-go/deepseek-v4-pro";
+  const row = modelRowOf(id);
+  assert.equal(row.regionGated, "china");
+  assert.equal(isRegionGated(row), true);
+  assert.equal(isRegionGated(id), true);
+  assert.equal(isRegionGated("unknown-model"), false);
+  assert.deepEqual(modelRows().filter(isRegionGated).map(r => r.id), [id]);
+  assert.ok(Object.values(DEFAULT_TIER_LADDER[row.pool]).flatMap(rungModels).every(r => r.model !== id));
+
+  const bestRoles = [{ role: "implement", stakes: "mid", thinking: "medium" }];
+  assert.equal(automaticRung(row.pool, "mid", "implement", id, "mid", { ...row, regionGated: undefined, status: "active", bestRoles }), true);
+  assert.equal(automaticRung(row.pool, "mid", "implement", id, "mid", { ...row, status: "active", bestRoles }), false);
+  for (const patch of [{ status: "active" }, { status: "trial" }, { bestRoles }]) {
+    const errors = validateModelRegistry({ rows: [{ ...row, ...patch }], ladder: {}, chains: {}, tiers: {}, modelIdsSource: "" });
+    assert.match(errors.join("\n"), /region-gated row cannot be active, trial, or have a ladder slot/);
   }
 });

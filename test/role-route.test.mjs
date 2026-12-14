@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
+import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES } from "../server/profiles.mjs";
 import { COUNTERPART_PROFILES, ROLE_FAILOVER_CHAINS, ROLE_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
 import { LEGACY_HOP_PROFILES, LEGACY_ROUTES, ROLE_TABLE, lookupRole, resolveRoute } from "../server/role-route.mjs";
@@ -437,4 +438,26 @@ test("legacy first-hop pins survive provider alias normalization", () => {
   const route = resolveRoute({ role }, { hops });
   assert.deepEqual(pick(route), DSP);
   assert.equal(route.walk[0], O);
+});
+
+test("role routing refuses region-blocked pins and skips a stale ladder entry", () => {
+  const model = "opencode-go/deepseek-v4-pro";
+  for (const explicit of [{ model }, { provider: "opencode", model }]) {
+    const route = resolveRoute({ role: "implement", explicit });
+    assert.equal(route.reason, "region-blocked");
+    assert.equal(route.spill.exclusions[model], "region-blocked");
+    assert.equal(route.model, undefined);
+  }
+  for (const pin of [{ explicitModel: model }, { override: { provider: "opencode", model } }]) {
+    const result = roleSpawnProfile("implement", pin);
+    assert.equal(result.profile, null);
+    assert.equal(result.refusal.reason, "region-blocked");
+    assert.equal(result.refusal.exclusions[model], "region-blocked");
+  }
+  const route = resolveRoute({
+    role: "implement",
+    disabled: new Set(ROLE_TABLE.implement.providers.filter(pool => pool !== OPENCODE_GO_POOL)),
+    ladder: { [OPENCODE_GO_POOL]: { mid: { model, alternatives: [{ model: "opencode-go/glm-5.3" }] } } },
+  });
+  assert.equal(route.model, "opencode-go/glm-5.3");
 });
