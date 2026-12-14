@@ -7187,6 +7187,14 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
   overflow-wrap: anywhere;
 }
 .model-modes h3, .model-mode-card h4, .model-mode-hint { margin: 0; }
+.model-modes > div[role="alert"] {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 10px;
+  border: 1px solid var(--pink-t);
+  background: var(--panel);
+}
 .model-modes > div[role="alert"] .btn { margin-inline-start: 8px; min-height: 44px; }
 .model-mode-hint { color: var(--muted); }
 .model-mode-card {
@@ -7221,6 +7229,15 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
   font-size: .85em;
   color: var(--muted);
 }
+.model-mode-constraint {
+  width: fit-content;
+  margin-block-start: 4px;
+  border-radius: 10px;
+  padding: 2px 7px;
+  background: var(--panel-hi);
+  color: var(--muted);
+  font-size: .85em;
+}
 .model-mode-pill {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -7232,7 +7249,8 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .model-mode-pill button {
   min-width: 0;
   min-height: 44px;
-  padding: 2px;
+  padding: 2px 8px;
+  text-align: center;
   border: 1px solid transparent;
   border-radius: 100px;
   background: transparent;
@@ -7245,8 +7263,21 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
   background: var(--cyan-dim);
   font-weight: 700;
 }
+.model-mode-pill[data-constrained] button[aria-pressed="true"] {
+  border-color: var(--line);
+  background: var(--panel-hi);
+  color: var(--muted);
+}
 .model-mode-pill button:hover:not(:disabled) { border-color: var(--cyan); }
 .model-mode-pill button:disabled { color: var(--muted); text-decoration: line-through; cursor: default; }
+.model-mode-pill button:focus:not(:focus-visible),
+.model-mode-card summary:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+  border-color: transparent;
+}
+.model-mode-pill button[aria-pressed="true"]:focus:not(:focus-visible) { border-color: var(--cyan); }
+.model-mode-pill[data-constrained] button[aria-pressed="true"]:focus:not(:focus-visible) { border-color: var(--line); }
 .model-mode-pill button:focus-visible, .model-mode-card summary:focus-visible {
   outline: 2px solid var(--cyan);
   outline-offset: 1px;

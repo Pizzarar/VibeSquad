@@ -148,15 +148,15 @@ test('read-only expiry: an expired cap is gone on read, no second write; other p
   assert.equal(dropExpiredCaps(fresh, now + 700000).opencode, undefined);
 });
 
-test('failover: a capped opencode routes Work Order - DSP to Implement - Sonnet; a quota entry for the same family cannot shadow the cap when capped entries come first', async () => {
+test('failover: a capped OpenCode Go routes Work Order - DSP to Implement - Sonnet; a quota entry for the same family cannot shadow the cap when capped entries come first', async () => {
   const { resolveProfileWithFailover } = await import('../server/provider-failover.mjs');
   const profiles = [
-    { name: 'Work Order - DSP', role: 'worker', provider: 'opencode', model: 'deepseek/deepseek-v4-pro' },
+    { name: 'Work Order - DSP', role: 'worker', provider: 'opencode', model: 'opencode-go/minimax-m3' },
     { name: 'Implement - Sonnet', role: 'worker', provider: 'claude', model: 'claude-sonnet-5-5' },
-    { name: 'Lead - Gemini', role: 'lead', provider: 'antigravity-cli', model: 'gemini-x' },
+    { name: 'Lead - Gemini', role: 'lead', provider: 'antigravity-cli', model: 'gemini-4-neon' },
   ];
-  const capped = { id: 'opencode', status: 'exhausted', usedPct: 100 };
-  const quotaOk = { id: 'opencode', status: 'ok', usedPct: 3 };
+  const capped = { id: 'opencode-go', status: 'exhausted', usedPct: 100 };
+  const quotaOk = { id: 'opencode-go', status: 'ok', usedPct: 3 };
   const r = resolveProfileWithFailover('Work Order - DSP', profiles, [capped, quotaOk]); // currentUsageList order: caps first
   assert.equal(r.failedOver, true);
   assert.equal(r.profile.name, 'Implement - Sonnet');

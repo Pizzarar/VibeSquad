@@ -8,12 +8,14 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { DEEPSEEK_TOP_MODEL, LLAMA_MID_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
-import { capKin, isProviderDisabled, isProviderOverQuota, setProviderCapped } from "../server/provider-failover.mjs";
-import { CAP_KIN_TABLE, MODEL_FAMILIES, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS } from "../server/provider-registry.mjs";
-import { claudeCrossBlocker, crossLineBlocker, familyCapDetail, familyResetIso } from "../server/review-writer.mjs";
-import { resolveRoute } from "../server/role-route.mjs";
-import { cappedFamilies } from "../server/spawn-route.mjs";
+import { loadPoolCapRegistry } from "./helpers/pool-cap-registry.mjs";
+
+const { CAP_KIN_TABLE, MODEL_FAMILIES, OPENCODE_GO_POOL, PROVIDERS, ROUTE_POOLS } = await loadPoolCapRegistry();
+const { DEEPSEEK_TOP_MODEL, LLAMA_MID_MODEL, QWEN_MID_MODEL } = await import("../server/model-ids.mjs");
+const { capKin, isProviderDisabled, isProviderOverQuota, setProviderCapped } = await import("../server/provider-failover.mjs");
+const { claudeCrossBlocker, crossLineBlocker, familyCapDetail, familyResetIso } = await import("../server/review-writer.mjs");
+const { resolveRoute } = await import("../server/role-route.mjs");
+const { cappedFamilies } = await import("../server/spawn-route.mjs");
 
 const PAIRS = [
   { family: "qwen", pool: "opencode-qwen", mid: QWEN_MID_MODEL, other: "opencode-llama" },

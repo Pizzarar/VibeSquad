@@ -30,6 +30,12 @@ html[data-vibe="boring"] body { background: var(--bg); color: var(--text); font-
    same "square unless a rule rounds it" default holds with a normal, lower-specificity reset that explicit radii override. */
 html[data-vibe="boring"] * { border-radius: 0; }
 
+html[data-vibe="boring"] .model-mode-card { border-radius: var(--radius); }
+html[data-vibe="boring"] .model-mode-pill,
+html[data-vibe="boring"] .model-mode-pill button,
+html[data-vibe="boring"] .model-mode-badge,
+html[data-vibe="boring"] .model-mode-constraint { border-radius: 999px; }
+
 /* Flat surfaces: 1px borders, no bevels, glows, filters or image frames. */
 html[data-vibe="boring"] .card,
 html[data-vibe="boring"] .menu,

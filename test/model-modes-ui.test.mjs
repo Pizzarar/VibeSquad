@@ -23,7 +23,10 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
         { ...initialModel, id: "retired-fixture", label: "Retired fixture", registryStatus: "off",
           registryCeiling: "off", effectiveMode: "off", guestCapable: false },
       ],
-    }],
+    }, ...Array.from({ length: 5 }, (_, i) => ({
+      id: `other-provider-${i}`, label: `Other provider ${i}`, kind: "provider",
+      mode: "active", effectiveMode: "active", models: [],
+    }))],
   };
   const gates = Array.from({ length: 4 }, () => Promise.withResolvers());
   const received = Array.from({ length: gates.length }, () => Promise.withResolvers());
@@ -81,6 +84,9 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
       const model = section.getByRole("group", { name: "Fixture model routing mode" });
       const retired = section.getByRole("group", { name: "Retired fixture routing mode" });
       const button = (group, name) => group.getByRole("button", { name });
+      const pressed = (group, name) => group.getByRole("button", { name, pressed: true });
+      const card = section.locator("article").filter({ has: page.getByRole("heading", { name: "Fixture pool" }) });
+      assert.equal(await card.getAttribute("aria-busy"), "false");
       assert.equal(await section.getByText("Conference").isVisible(), true);
       assert.match(await section.innerText(), /mid · review/);
       assert.match(await section.innerText(), /Registry: trial/);
@@ -91,7 +97,13 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
       assert.equal(await button(retired, "Active").isDisabled(), true);
       assert.equal(await button(retired, "Manual").isDisabled(), true);
 
-      for (const width of [320, 640]) {
+      assert.equal(await button(model, "Active").getAttribute("aria-pressed"), "false");
+      assert.equal(await pressed(model, "Manual").isVisible(), true);
+      assert.equal(await button(retired, "Active").getAttribute("aria-pressed"), "false");
+      assert.equal(await button(retired, "Manual").getAttribute("aria-pressed"), "false");
+      assert.equal(await pressed(retired, "Off").isVisible(), true);
+
+      for (const width of [320, 375, 640]) {
         await page.setViewportSize({ width, height: 740 });
         const geometry = await section.evaluate((element) => {
           const pane = element.closest(".settings-pane");
@@ -105,10 +117,12 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
         assert.deepEqual(geometry, { fits: true, minTarget: 44, columns: 1 }, `${width}px`);
       }
 
-      const pressed = (group, name) => group.getByRole("button", { name, pressed: true });
+      await page.setViewportSize({ width: 320, height: 740 });
       await button(pool, "Manual").click();
       assert.deepEqual(await received[0].promise, { target: "provider", id: providerId, mode: "manual-only" });
       await pressed(pool, "Manual").waitFor();
+      assert.equal(await card.getAttribute("aria-busy"), "true");
+      assert.equal(await card.getByText("Saving…").isVisible(), true);
       await button(pool, "Off").click();
       await pressed(pool, "Off").waitFor();
       assert.equal(posts, 1);
@@ -122,11 +136,28 @@ test("remote Phone Cockpit reaches registry modes in two taps, with serialized o
       gates[1].resolve();
       assert.deepEqual(await received[2].promise, { target: "model", id: modelId, mode: "off" });
       assert.equal(await pressed(model, "Off").isVisible(), true);
+      await section.evaluate((element) => { element.closest(".settings-pane").scrollTop = 250; });
       gates[2].resolve();
       const alert = section.getByRole("alert");
       await alert.waitFor();
       assert.equal(await alert.textContent(), barrier);
-      await pressed(model, "Active").waitFor();
+      await pressed(model, "Manual").waitFor();
+      assert.equal(await card.getAttribute("aria-busy"), "false");
+      assert.equal(await card.getByText("Saving…").count(), 0);
+      assert.equal(await model.getAttribute("data-constrained"), "true");
+      for (const width of [320, 375]) {
+        await page.setViewportSize({ width, height: 740 });
+        const sticky = await alert.evaluate((element) => {
+          const pane = element.closest(".settings-pane");
+          const style = getComputedStyle(element);
+          const banner = element.getBoundingClientRect();
+          const bounds = pane.getBoundingClientRect();
+          return style.position === "sticky" && style.borderTopWidth === "1px"
+            && pane.scrollTop >= 200 && banner.top >= bounds.top && banner.top <= bounds.top + 15
+            && banner.bottom <= bounds.bottom;
+        });
+        assert.equal(sticky, true, `Refusal is boxed and visible at ${width}px while scrolled`);
+      }
       assert.equal(await pressed(pool, "Off").isVisible(), true);
       assert.match(await section.innerText(), /Effective: Off \(provider\)/);
 

@@ -102,13 +102,13 @@ const PROFILES: any[] = [
     featureValues: { approvalPolicy: "skip", shareMcp: "on" },
   },
   {
-    name: "Work Order - DSP",
+    name: "Implement - Gemini (trial)",
     role: "worker",
-    provider: "opencode",
-    model: "deepseek/deepseek-v4-pro",
-    modeId: "build",
+    provider: "antigravity-cli",
+    model: "gemini-4-neon",
+    modeId: "accept-edits",
     thinkingOptionId: "high",
-    featureValues: { auto_accept: true },
+    featureValues: { approvalPolicy: "skip" },
   },
   {
     name: "Review - Gemini",
@@ -451,29 +451,29 @@ test(
     const agents = new Map<string, any>([["lead-2", lead2]]);
     const h = harness(agents, { briefRoot });
     try {
-      // 3a: before("agent.create") explicit profile override (antigravity-cli guard not triggered)
-      const wo = PROFILES.find((p) => p.name === "Work Order - DSP");
+      // 3a: before("agent.create") explicit profile override (including feature values)
+      const wo = PROFILES.find((p) => p.name === "Implement - Gemini (trial)");
       const diffs = profileFieldDiffs(
-        { provider: "opencode", model: "wrong-model", modeId: "plan", thinkingOptionId: "low" },
+        { provider: "antigravity-cli", model: "wrong-model", modeId: "plan", thinkingOptionId: "low" },
         wo,
       );
       assert.deepEqual(diffs.map((d) => d.field).sort(), ["mode", "model", "thinking"]);
 
       const out = await h.beforeCreate({
         config: {
-          provider: "opencode",
+          provider: "antigravity-cli",
           model: "wrong-model",
           modeId: "plan",
           thinkingOptionId: "low",
           cwd: CWD,
           title: "Fea2 · build widget",
         },
-        labels: { team: "vibesquad", lane: "feat-alpha", role: "worker", profile: "Work Order - DSP" },
+        labels: { team: "vibesquad", lane: "feat-alpha", role: "worker", profile: "Implement - Gemini (trial)" },
       });
-      assert.equal(out.config.model, "deepseek/deepseek-v4-pro");
-      assert.equal(out.config.modeId, "build");
+      assert.equal(out.config.model, "gemini-4-neon");
+      assert.equal(out.config.modeId, "accept-edits");
       assert.equal(out.config.thinkingOptionId, "high");
-      assert.equal(out.config.featureValues.auto_accept, true);
+      assert.equal(out.config.featureValues.approvalPolicy, "skip");
 
       // 3b: antigravity-cli permission guard when no featureValues/modeId are supplied
       const agy = await h.beforeCreate({
@@ -486,7 +486,7 @@ test(
       const m1 = metricTexts(vsHome);
       for (const field of ["model", "mode", "thinking"]) {
         assert.ok(
-          m1.some((t) => t.includes(`field=${field}`) && t.includes("profile=Work Order - DSP")),
+          m1.some((t) => t.includes(`field=${field}`) && t.includes("profile=Implement - Gemini (trial)")),
           `profile-override metric for ${field}`,
         );
       }
@@ -885,17 +885,17 @@ test(
     // the caller's provider/model. It must now leave them alone.
     const h = harness(new Map(), { briefRoot, cappedProviders: ["claude"] });
     try {
-      const opencode = await h.beforeCreate({
+      const codex = await h.beforeCreate({
         config: {
           cwd: CWD,
-          provider: "opencode",
-          model: "deepseek/deepseek-flash",
+          provider: "codex",
+          model: "gpt-6.3-astra",
           title: "★ Bug9 · mobile spawn",
         },
         labels: { role: "lead", lane: "bug-chaser" },
       });
-      assert.equal(opencode.config.provider, "opencode", "opencode provider preserved on a fuzzy match");
-      assert.equal(opencode.config.model, "deepseek/deepseek-flash", "caller model preserved on a fuzzy match");
+      assert.equal(codex.config.provider, "codex", "codex provider preserved on a fuzzy match");
+      assert.equal(codex.config.model, "gpt-6.3-astra", "caller model preserved on a fuzzy match");
 
       // A caller on antigravity-cli (Gemini) is also left alone: its inferred "Lead - Gemini"
       // is healthy, so claude being capped must not redirect it anywhere.
@@ -903,13 +903,13 @@ test(
         config: {
           cwd: CWD,
           provider: "antigravity-cli",
-          model: "gemini-3.8-flash",
+          model: "gemini-4-carbon",
           title: "★ Bug9 · mobile spawn 2",
         },
         labels: { role: "lead", lane: "bug-chaser" },
       });
       assert.equal(agy.config.provider, "antigravity-cli", "antigravity-cli provider preserved on a fuzzy match");
-      assert.equal(agy.config.model, "gemini-3.8-flash", "caller model preserved on a fuzzy match");
+      assert.equal(agy.config.model, "gemini-4-carbon", "caller model preserved on a fuzzy match");
     } finally {
       h.stop?.();
     }

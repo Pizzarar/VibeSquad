@@ -96,8 +96,8 @@ test("resolveWfLabel: caller label > VS_WF env > derived; caller values are norm
 
 const PROFILES = [
   { name: "Implement - Sonnet", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", thinkingOptionId: "medium" },
-  { name: "Lead", role: "worker", provider: "antigravity-cli", model: "gemini-3.8-flash", modeId: "accept-edits", thinkingOptionId: "medium", featureValues: { approvalPolicy: "skip" } },
-  { name: "Work Order - DSP", role: "worker", provider: "opencode", model: "deepseek/deepseek-v4-pro", modeId: "build", thinkingOptionId: "medium" },
+  { name: "Lead", role: "worker", provider: "antigravity-cli", model: "gemini-4-neon", modeId: "accept-edits", thinkingOptionId: "medium", featureValues: { approvalPolicy: "skip" } },
+  { name: "Pre-check - Flash", role: "worker", provider: "antigravity-cli", model: "gemini-4-hydrogen-low", modeId: "default", thinkingOptionId: "low" },
 ];
 const CWD = "/projects/VibeSquad/.worktrees/wf-test";
 
@@ -154,8 +154,9 @@ test(
       assert.equal(out.config.model, "claude-opus-5-5");
       assert.equal(out.config.thinkingOptionId, "high");
       assert.equal(out.labels.wf, "opus");
-      out = await h.spawn({ provider: "opencode" }, { labels: LABELS({ profile: "Work Order - DSP" }) });
-      assert.equal(out.labels.wf, "dsp");
+      out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS({ profile: "Pre-check - Flash" }) });
+      assert.equal(out.config.model, "gemini-4-hydrogen-low");
+      assert.equal(out.labels.wf, "flash");
     } finally {
       h.stop?.();
     }
