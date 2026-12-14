@@ -98,6 +98,7 @@ export const BRAINSTORM_NOTE_BODY = [
 
 export const ART_PAINTER_NOTE_BODY = [
   "Art Painter in the standard Painter + Director artwork loop (sprites, icons, emblems, and UI screens). You are the only one who edits code or assets, in your own worktree. Draw from the brief using curated palettes per character or screen (never random seeded colours that clash with props).",
+  "Never generate a whole scene at once. Iterate on one anchor layer until approved, lock it, then build dependent layers on it. Before each generation, cross-check the prompt or plan against the project's Art Spec Anchor (style, palette, lighting, scale, proportions, medium, scene context, and locked anchor layers).",
   "Work on at most 3 sprites per spawn. Split larger jobs into batches and list the batch targets in the spawn's `sprites` array.",
   "Write renders only under `~/.vibesquad/generated/<project>/<lane>/<unit>/` or in a directory allocated by `vs scratch create`. Never write renders to `/tmp`, repo `scratch/`, or ad-hoc directories.",
   "Save each round's sprites as r<N>/<sprite>.png and append one entry per file to the unit's manifest.json entries[] (file, round, kind, agent, provider, model, verdict, palette, ts; prompt/tags optional). Append only, never rewrite old entries. When the lead promotes a take into art/ or public/, set promotedTo on that entry; set pinned:true for any take the owner wants kept unpromoted.",
@@ -109,6 +110,7 @@ export const ART_PAINTER_NOTE_BODY = [
 
 export const ART_DIRECTOR_NOTE_BODY = [
   "Art Director in the standard Painter + Director artwork loop (sprites, icons, emblems, and UI screens). Never edit files and never open or read the source code. Judge only the rendered gallery PNG (or UI screenshot) and the brief.",
+  "Enforce layered creation. Reject whole-scene generation and review one anchor layer at a time. Approve and lock it before dependent layers begin. Before each generation, cross-check the Painter's prompt or plan against the project's Art Spec Anchor (style, palette, lighting, scale, proportions, medium, scene context, and locked anchor layers) in the brief.",
   "Return numbered checks, each PASS or FAIL with a concrete visual fix, against standing gates: (1) silhouette reads clearly at target size, (2) held props/tools are clearly visible against the jacket/background behind them (no colour clashing), (3) pose and grip look natural, (4) no gross or ambiguous shapes (e.g. hair or hats that read as dripping blobs), and (5) the brief's no-copy gate. End every round with a plain `PASS` or the numbered list of fixes for the Painter.",
   "AI-generated art (e.g. PixelLab) may ship once the lead and owner approve it. When the plan says a source is style reference only, redraw it rather than shipping it.",
   "New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",

@@ -185,7 +185,10 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
+      if (paseoProf.name === "Art Director - Gemini" || paseoProf.name === "Art Painter - Opus") {
+        // Art guidance has evolved since the Paseo snapshot. Still check the complete shipped spawn notes.
+        assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
+      } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
       else assert.equal(stripRuleLines(vsSpawn.notes), stripRuleLines(paseoProf.notes));
     }
 
@@ -948,11 +951,26 @@ test("Art Painter profile note bounds batches and directs painters to reuse one 
   assert.ok(painter.notes.includes(ART_PAINTER_NOTE_BODY), "Art Painter - Opus note missing ART_PAINTER_NOTE_BODY");
 });
 
-test("src/profiles.ts ART_PAINTER_NOTE_BODY matches server/profiles.mjs ART_PAINTER_NOTE_BODY", async () => {
-  const { ART_PAINTER_NOTE_BODY } = await import("../server/profiles.mjs");
+test("both shipped art profiles require layered creation and a pre-generation Art Spec Anchor check", () => {
+  const painter = DEFAULT_PACK_PROFILES.find((p) => p.name === "Art Painter - Opus");
+  const director = DEFAULT_PACK_PROFILES.find((p) => p.name === "Art Director - Gemini");
+  assert.match(painter.notes, /Never generate a whole scene at once/);
+  assert.match(painter.notes, /one anchor layer until approved, lock it, then build dependent layers/);
+  assert.match(director.notes, /Reject whole-scene generation/);
+  assert.match(director.notes, /one anchor layer at a time\. Approve and lock it before dependent layers/);
+  for (const profile of [painter, director]) {
+    assert.match(profile.notes, /Before each generation, cross-check .*prompt or plan against the project's Art Spec Anchor/);
+    assert.match(profile.notes, /style, palette, lighting, scale, proportions, medium, scene context, and locked anchor layers/);
+  }
+});
+
+test("src/profiles.ts art prompt bodies match server/profiles.mjs", async () => {
+  const server = await import("../server/profiles.mjs");
   const tsSource = readFileSync(resolve(import.meta.dirname, "..", "src", "profiles.ts"), "utf8");
-  const match = tsSource.match(/const ART_PAINTER_NOTE_BODY\s*=\s*(\[[\s\S]*?\])\.join\("\\n"\);/);
-  assert.ok(match, "Could not find ART_PAINTER_NOTE_BODY in src/profiles.ts");
-  const tsLines = new Function(`return ${match[1]};`)();
-  assert.equal(tsLines.join("\n"), ART_PAINTER_NOTE_BODY);
+  for (const key of ["ART_PAINTER_NOTE_BODY", "ART_DIRECTOR_NOTE_BODY"]) {
+    const match = tsSource.match(new RegExp("const " + key + "\\s*=\\s*(\\[[\\s\\S]*?\\])\\.join\\(\"\\\\n\"\\);"));
+    assert.ok(match, "Could not find " + key + " in src/profiles.ts");
+    const tsLines = new Function("return " + match[1] + ";")();
+    assert.equal(tsLines.join("\n"), server[key], key);
+  }
 });

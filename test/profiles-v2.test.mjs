@@ -487,6 +487,7 @@ test("v2 prompt upgrade: an unedited old shipped default (role and per-provider 
   for (const n of ["Lead - Claude", "Lead - Gemini", "Review - Gemini", "Review - Sonnet"]) {
     assert.notEqual(fixtureNote(n), packNote(n), `${n}: fixture holds an older default`);
   }
+  const artProfiles = { "art-painter": "Art Painter - Opus", "art-director": "Art Director - Gemini" };
   const f = migratedFixture(t);
   const stored = JSON.parse(readFileSync(f, "utf8")).roles;
   assert.equal(stored.lead.prompt, fixtureNote("Lead - Claude"), "the migration stored the old text");
@@ -498,6 +499,10 @@ test("v2 prompt upgrade: an unedited old shipped default (role and per-provider 
   assert.equal(roles.review.prompt, packNote("Review - Gemini"));
   assert.equal(roles.review.modes[C].prompt, packNote("Review - Sonnet"));
   assert.equal(roles["work-order"].prompt, packNote("Work Order - DSP"));
+  for (const [role, name] of Object.entries(artProfiles)) {
+    assert.equal(stored[role].prompt, fixtureNote(name), role);
+    assert.equal(roles[role].prompt, packNote(name), role);
+  }
   // only prompts change; everything else is the stored role
   for (const [key, r] of Object.entries(roles)) {
     const strip = (x) => JSON.parse(JSON.stringify(x, (k, v) => (k === "prompt" ? undefined : v)));
