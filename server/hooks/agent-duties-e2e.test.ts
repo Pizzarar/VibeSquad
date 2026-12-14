@@ -873,6 +873,27 @@ test(
   }),
 );
 
+test("region-blocked failures never schedule a transient retry", withEnv(async ({ briefRoot }) => {
+  const worker = {
+    id: "worker-region",
+    title: "★ Bug10 · region worker",
+    cwd: CWD,
+    status: "error",
+    labels: { team: "vibesquad", lane: "bug-chaser", role: "worker" },
+  };
+  const h = harness(new Map([[worker.id, worker]]), { briefRoot });
+  try {
+    for (const error of [
+      { message: "stream was interrupted: model hosted outside Europe and the United States" },
+      { message: "stream was interrupted", regionBlocked: true },
+    ]) await h.onTurnEnded(worker, { kind: "failed", error });
+    await wait(30);
+    assert.ok(!h.sent.some(s => s.to === worker.id && s.text.includes("transient network error")));
+  } finally {
+    h.stop?.();
+  }
+}));
+
 // ---------------------------------------------------------------------------
 // Stage 7 — A fuzzy profile match never clobbers a caller-specified provider/model
 // ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync, openSync, fstatSync, readSync, closeSync, statSync, readFileSync } from 'node:fs';
 import { killTree, spawnNoShell, spawnErrorMessage, resolveExecutable } from '../spawn.mjs';
+import { REGION_BLOCKED_RE } from '../provider-errors.mjs';
 import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
@@ -444,7 +445,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // modelUnavailable: our own killTree of a session that could not start ends with code null, so it counts without a non-zero code.
         const why = !stopped && !cancelling && lastError && ((code !== 0 && code !== null) || modelUnavailable);
         // A model-unavailable start is this spawn's problem, not the provider's: `modelUnavailable` (never `upstream`) makes the backend fail this one spawn over without a provider cap.
-        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...(modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) }) } : {}) });
+        const failureFlags = REGION_BLOCKED_RE.test(lastError ?? '')
+          ? { regionBlocked: true, upstream: false }
+          : modelUnavailable ? { modelUnavailable: true } : { upstream: UPSTREAM_FAILURE_RE.test(lastError) };
+        onExit({ code, signal, ...(why ? { error: `${name} exited (code ${code}) after: ${lastError}`, ...failureFlags } : {}) });
       });
 
       const ready = (async () => {

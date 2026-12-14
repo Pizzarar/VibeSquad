@@ -12,6 +12,7 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runne
 import { HOOK_ONLY_SPAWN_LABELS, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
+import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { pidAlive } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
 import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
@@ -619,7 +620,8 @@ export function reduceTurn(t, e) {
     if (inTurn && (e.error || e.signal || (e.code ?? 0) !== 0)) t.errored = true; // died mid-turn
     if (!inTurn) return null;
     const exitReason = e.signal && e.code == null ? `signal ${e.signal}` : `code ${e.code ?? "?"}`;
-    return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error: { message: String(e.error ?? `agent exited (${exitReason})`) } } };
+    const error = { message: String(e.error ?? `agent exited (${exitReason})`), ...(e.regionBlocked === true ? { regionBlocked: true } : {}) };
+    return { kind: "turn_ended", turnId: String(e.seq), outcome: { kind: "failed", error } };
   }
   return null;
 }
@@ -750,6 +752,7 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
     if (/^error_/i.test(String(e.subtype ?? ""))) return null;
     if (msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
   }
+  if (e.regionBlocked === true || REGION_BLOCKED_RE.test(msg)) return { kind: "region", msg };
   const quota = quotaFault(msg, { family });
   if (quota) return quota;
   if (msg && BALANCE_ERROR_RE.test(msg)) return { kind: "balance", ttlMs: BALANCE_CAP_TTL_MS, msg };
@@ -841,7 +844,7 @@ export function agyClaudePoolHoldMs(now, pool = () => liveQuotaUsage({ now }), t
 
 export function capProviderOnUpstreamExit(provider, e, { cwd, agentId, strikes = balanceStrikes, pool, cap = setProviderCapped, readCaps = cap === setProviderCapped ? () => readLiveCapDoc().capped : null, log = logRunnerMetric, now = Date.now(), exists = fs.existsSync } = {}) {
   const fault = provider ? providerFaultOf(e, { cwd, exists, family: normalizeProviderFamily(provider) }) : null;
-  if (!fault) return null;
+  if (!fault || fault.kind === "region") return null;
   const family = normalizeProviderFamily(provider);
   // idea-1077 / idea-1101: a provider quota notice only caps its own provider families (never native claude on an agy quote).
   if (!faultMatchesFamily(fault, family)) return null;
@@ -1955,7 +1958,7 @@ export class RunnerBackend {
       const knownAgent = this.live.known.get(id);
       const fault = e.type === "error" || e.type === "output" ? providerFaultOf(e, { family: knownAgent ? normalizeProviderFamily(capFamilyOf(knownAgent)) : undefined }) : null;
       if (fault?.kind === "quota" || fault?.kind === "balance") await this.noteQuotaNotice(id, t0, e, fault); // idea-1077 + idea-1101: quota/credit walls across all providers
-      else if (fault) await this.capOnProviderError(id, e); // idea-826: binary-missing on error
+      else if (fault?.kind === "binary-missing") await this.capOnProviderError(id, e); // idea-826: binary-missing on error
       return;
     }
     if (e.type === "unarchive") {
@@ -2010,7 +2013,10 @@ export class RunnerBackend {
     const shown = { ...agentNoQueue, status: to, ...(t.queued ? { queued: t.queued } : {}), ...(toolFields ?? {}) };
     this.emitEvent({ kind: "agent", agent: shown });
     if (e.type === "created") this.emitEvent({ kind: "created", agentId: id, agent: shown });
-    if (lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" && !t.cancelled) {
+    const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;
+    const regionBlocked = failedError?.regionBlocked === true || REGION_BLOCKED_RE.test(failedError?.message ?? "")
+      || (e.type === "exit" && (e.regionBlocked === true || REGION_BLOCKED_RE.test(e.error ?? "")));
+    if (failedError && !regionBlocked && !t.cancelled) {
       // idea-1101 M1: a turn that failed on a provider quota/credit wall (markQuotaTurn, or a mid-turn exit whose own reason is
       // this provider's wall) carries outcome.error.quota, so A4 never resends it as a transient error (a Gemini 429 names
       // googleapis). Set here, not in the pure reduceTurn, whose outcome shape stays as idea-1077 pinned it.
@@ -2025,7 +2031,7 @@ export class RunnerBackend {
     // idea-1077 + idea-1101: a turn that ended on any provider quota/credit wall goes to the upstream-respawn hook
     // (after turn_ended: hooks run serially), which re-routes 0-turn workers or resumes mid-run workers down the role chain.
     let emittedUpstream = false;
-    if (lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" && t?.quotaFault && !t.cancelled) {
+    if (failedError && !regionBlocked && t.quotaFault && !t.cancelled) {
       this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault, ts: e.ts, quota: true });
       emittedUpstream = true;
     }
@@ -2048,7 +2054,7 @@ export class RunnerBackend {
       const isQuotaWall = (fault === "quota" || fault === "balance") && diedMidTurn;
       // flash-gone r2: a model-unavailable start (acp guard) fails over THIS spawn only (upstream_exit respawn), logged once; no provider cap above.
       if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
-      if (!emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
+      if (!regionBlocked && !emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
       } else if (!emittedUpstream && !lifecycle) {
         this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });

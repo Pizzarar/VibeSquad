@@ -51,6 +51,7 @@ import { detachLiveChildren } from "../detach-children.mjs";
 import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
+import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
@@ -4214,7 +4215,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
-              return await handleFailure(paseo, agent, String(outcome.error?.message ?? ""), { quota: outcome.error?.quota === true });
+              return await handleFailure(paseo, agent, String(outcome.error?.message ?? ""), { quota: outcome.error?.quota === true, regionBlocked: outcome.error?.regionBlocked === true });
             }
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
@@ -4564,7 +4565,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.
-    async function handleFailure(paseo: Paseo, agent: any, message: string, { quota = false }: { quota?: boolean } = {}) {
+    async function handleFailure(paseo: Paseo, agent: any, message: string, { quota = false, regionBlocked = false }: { quota?: boolean; regionBlocked?: boolean } = {}) {
+      if (regionBlocked || REGION_BLOCKED_RE.test(message)) return;
       if (!TRANSIENT_ERROR.test(message)) return;
       // idea-1101 M1: a provider quota wall is never transient, even when it names its googleapis service: the upstream-respawn
       // hook (upstream_exit quota) routes it past the now-capped provider; a resend would only hit the cap again.

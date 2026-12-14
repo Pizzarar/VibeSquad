@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BALANCE_ERROR_RE, capFamilyOf, capProviderOnUpstreamExit, providerFaultOf } from "../server/backend/runner-backend.mjs";
+import { BALANCE_ERROR_RE, RunnerBackend, capFamilyOf, capProviderOnUpstreamExit, providerFaultOf } from "../server/backend/runner-backend.mjs";
 import { isProfileDisabled, isProviderOverQuota, normalizeProviderFamily, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
 import { RETIRED_MODEL_IDS } from "../server/model-ids.mjs";
 import {
@@ -113,6 +113,37 @@ test("spawnFamily / poolOfRun / capFamilyOf of an opencode-go id = opencode-go; 
   assert.equal(spawnFamily(GO), GO, "the pool id itself");
   assert.equal(poolOfRun("antigravity-cli", FLASH), "", "only the runner's own pool");
   for (const m of ["deepseek/deepseek-v4-flash", "", "deepseek-v4-pro"]) assert.equal(spawnFamily("opencode", m), "opencode", m);
+});
+
+const REGION_ERROR = 'Internal error: This OpenCode Go model is hosted outside Europe and the United States. Turn on "Allow models hosted in China" to use it.';
+
+test("Go region errors take precedence over upstream and balance faults and write no cap", () => {
+  const message = `${REGION_ERROR} Insufficient Balance`;
+  for (const e of [
+    { type: "error", message },
+    { type: "exit", upstream: true, error: message },
+    { type: "exit", upstream: true, regionBlocked: true, error: "HTTP 503" },
+  ]) {
+    assert.deepEqual(providerFaultOf(e, { family: GO }), { kind: "region", msg: e.message ?? e.error });
+    assert.equal(capProviderOnUpstreamExit(GO, e, { cap: () => assert.fail("region error wrote a cap") }), null);
+  }
+});
+
+test("Go region exit stays terminal even with an old upstream flag", async () => {
+  const backend = new RunnerBackend({ client: { request: async () => { throw new Error("unused"); } } });
+  const agent = { id: "rn-go-region", provider: "opencode", model: "opencode-go/deepseek-v4-pro", status: "running", labels: {} };
+  const events = [];
+  backend.fetchAgent = async () => ({ agent });
+  backend.emitEvent = event => events.push(event);
+  backend.refreshLaneWhosHere = async () => {};
+  backend.capOnProviderError = async () => assert.fail("region error entered the error-event cap path");
+  for (const [seq, event] of [
+    { type: "status", status: "running" },
+    { type: "error", message: REGION_ERROR },
+    { type: "exit", code: 1, upstream: true, error: REGION_ERROR },
+  ].entries()) await backend.handleLogEvent({ id: agent.id, event: { ...event, seq } });
+  assert.equal(events.find(event => event.kind === "turn_ended")?.outcome.error.message, REGION_ERROR);
+  assert.ok(!events.some(event => event.kind === "upstream_exit"));
 });
 
 test("a Go upstream failure caps opencode-go only", () => {
