@@ -93,20 +93,38 @@ html:root .dr-root .dr-header .project-tabs button.boring-switch-pill.on {
 .dr-bin-error { margin-bottom: 8px; }
 .dr-bin-error p { margin: 0; }
 .dr-assets { overflow: auto; min-height: 0; }
-.dr-assets section { display: grid; gap: 4px; padding-bottom: 8px; }
+.dr-assets section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding-bottom: 8px; }
 .dr-assets h3 {
   position: sticky;
   z-index: 1;
   top: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   margin: 0;
-  padding: 4px 5px;
-  background: var(--dr-control);
-  font-size: 12px;
+  background: var(--dr-panel);
 }
+html:root .dr-root .dr-assets button:is(.dr-folder-toggle, .dr-show-more) {
+  background: var(--dr-control);
+  color: var(--dr-muted);
+  padding: 4px 7px;
+  font-size: 12px;
+  box-shadow: none;
+}
+html:root .dr-root .dr-assets button:is(.dr-folder-toggle, .dr-show-more):is(:hover, :focus-visible) {
+  color: var(--dr-ink);
+  border-color: var(--dr-active);
+}
+.dr-folder-toggle {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+}
+.dr-folder-toggle span[title] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dr-show-more { justify-self: start; }
 .dr-root .dr-asset {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 58px;
   display: flex;
   align-items: center;
   gap: 8px;

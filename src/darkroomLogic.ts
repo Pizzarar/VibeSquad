@@ -103,6 +103,51 @@ export function groupMedia(assets: readonly MediaAsset[], byFolder: boolean): Ma
   return groups;
 }
 
+export const INITIAL_VISIBLE_ASSETS = 60;
+export const GROUP_PAGE_SIZE = 60;
+
+// A default-open folder's value is its initial row allowance. Reserve a slot
+// for a selection outside the first folder without exceeding the shared budget.
+export function initialMediaPages(
+  groups: ReadonlyMap<string, readonly MediaAsset[]>, search: string, selected = "",
+): Map<string, number> {
+  const pages = new Map<string, number>();
+  if (search.trim()) {
+    for (const [folder, entries] of groups) pages.set(folder, Math.min(GROUP_PAGE_SIZE, entries.length));
+    return pages;
+  }
+
+  const firstFolder = groups.keys().next().value;
+  const selectedGroup = selected
+    ? [...groups].find(([, entries]) => entries.some((asset) => assetKey(asset) === selected))
+    : undefined;
+  let reserved = selectedGroup && selectedGroup[0] !== firstFolder ? 1 : 0;
+  let remaining = INITIAL_VISIBLE_ASSETS;
+  for (const [folder, entries] of groups) {
+    const size = Math.min(GROUP_PAGE_SIZE, entries.length);
+    const allowance = folder === selectedGroup?.[0] ? remaining : remaining - reserved;
+    if (folder !== firstFolder && size > allowance) break;
+    const count = Math.min(size, allowance);
+    pages.set(folder, count);
+    remaining -= count;
+    if (folder === selectedGroup?.[0]) reserved = 0;
+  }
+  if (selectedGroup && reserved) {
+    const [folder, entries] = selectedGroup;
+    pages.set(folder, Math.min(remaining, GROUP_PAGE_SIZE, entries.length));
+  }
+  return pages;
+}
+
+export function sliceMediaPage(entries: readonly MediaAsset[], count: number, selected = ""): MediaAsset[] {
+  const page = entries.slice(0, count);
+  if (page.length && page.length < entries.length && selected && !page.some((asset) => assetKey(asset) === selected)) {
+    const selectedAsset = entries.find((asset) => assetKey(asset) === selected);
+    if (selectedAsset) page[page.length - 1] = selectedAsset;
+  }
+  return page;
+}
+
 export const readDarkroomProject = (search: string) => new URLSearchParams(search).get("dr") || null;
 
 export function darkroomUrl(location: Pick<Location, "pathname" | "search" | "hash">, project: string | null): string {
