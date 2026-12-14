@@ -73,8 +73,8 @@ function validateLineup(lineup, capOpts, minSeats = 1) {
     // client availability, labels, or even a previously validated stored seat.
     const seat = council.findSeat(guest, capOpts);
     if (!seat?.available) throw new RoomError(403, `seat unavailable (${seat?.reason ?? "unknown seat"})`);
-    const { provider, model, family, label } = seat;
-    return { provider, model, family, label };
+    const { provider, model, family, label, toolsAllowed } = seat;
+    return { provider, model, family, label, toolsAllowed };
   });
 }
 
@@ -130,13 +130,13 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
     signal.removeEventListener("abort", onAbort);
   }
 
-  const { text, isError, ...usage } = council.parseGuestOutput(result?.ok ? result.text : "");
+  const { text, isError, ...usage } = council.parseGuestOutput(result?.ok ? result.text : "", result?.parserKind);
   const status = result?.timedOut || timer.signal.aborted ? "timeout"
     : result?.ok && !isError && text.trim() ? "ok" : "error";
   const visible = status === "ok" ? text : "";
   const block = isFinalizer ? extractSlateBlock(visible) : { text: visible, slate: "" };
   const reply = {
-    seatIndex, seat, status, text: block.text.slice(0, MAX_OUTPUT_CHARS),
+    seatIndex, seat, toolsAllowed: seat.toolsAllowed, status, text: block.text.slice(0, MAX_OUTPUT_CHARS),
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
   if (status === "error") reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);

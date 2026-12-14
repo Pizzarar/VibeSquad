@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { updateJsonFile } from "../server/file-lock.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
+import { GUEST_PARSERS } from "../server/provider-registry.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
 import { createConferenceRoom, handleConference, PREAMBLE } from "../server/conference-room.mjs";
 import { getLocalToken } from "../server/auth.mjs";
@@ -30,6 +31,26 @@ beforeEach(() => {
 });
 const stored = () => JSON.parse(readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8")).rooms;
 const archive = () => join(opts.baseHome, "runner", "agents-archive");
+
+test("lineup and stored replies use the proven tools and parser even with forged client metadata", async () => {
+  const search = { provider: "antigravity-cli", model: "gemini-4-neon", toolsAllowed: [] };
+  const room = await service.create({ ...spec, lineup: [{ ...guest, toolsAllowed: ["search_web"] }, search] });
+  assert.deepEqual(room.lineup.map(s => s.toolsAllowed), [[], ["search_web"]]);
+  opts.runGuest = ({ seat }) => seat.model !== search.model ? answer("first") : {
+    ok: true, parserKind: GUEST_PARSERS.stream,
+    text: JSON.stringify({ event: "result", result: { status: "SUCCESS", response: final().text } }),
+  };
+  const { round } = await service.round(room.id, { message: "topic" });
+  assert.equal(round.replies[1].text, "visible");
+  assert.equal(round.slateAfter, "summary");
+  const replies = service.get(room.id).rounds[0].replies;
+  assert.deepEqual(replies.map(r => r.toolsAllowed), [[], ["search_web"]]);
+  assert.deepEqual(replies.map(r => r.seat.toolsAllowed), [[], ["search_web"]]);
+  opts.runGuest = () => ({ ok: true, parserKind: GUEST_PARSERS.stream, text: "malformed" });
+  const failed = await service.round(room.id, { message: "again" });
+  assert.equal(failed.round.replies[1].status, "error");
+  assert.deepEqual(failed.round.replies[1].toolsAllowed, ["search_web"]);
+});
 
 test("ten relays use only current replies and the slate, with flat packet cost", async () => {
   const prompts = [];

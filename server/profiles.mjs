@@ -28,7 +28,7 @@ import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 import { DEFAULT_TIER_LADDER, rungModels, routingMode, providerModeKey, modeRow, PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS,
-  ROUTE_POOLS, TIERS, customProviders, familyLabel, hasValidToolsOffProof, localRouteOf, modelRows,
+  ROUTE_POOLS, TIERS, customProviders, familyLabel, getAllowedGuestTools, localRouteOf, modelRows,
   providerSwitchIds, registryModeCeiling,
 } from "./provider-registry.mjs";
 
@@ -403,8 +403,7 @@ export function providerModesView(settings = readProviderModes()) {
       effectiveMode: effectiveModelMode(row.provider, row.id, opts),
       tiers: TIERS.filter(tier => row.bestRoles.some(fit => fit.stakes === tier)),
       bestRoles: row.bestRoles,
-      guestCapable: registryCeiling !== "off" && hasValidToolsOffProof(transport)
-        && ["cli", "http"].includes(transport.oneShotGuest?.kind),
+      guestCapable: registryCeiling !== "off" && getAllowedGuestTools(transport, row.id) !== null,
     });
     modelsBySwitch.set(key, models);
   }

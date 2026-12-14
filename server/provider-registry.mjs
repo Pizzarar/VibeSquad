@@ -85,12 +85,23 @@ const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stak
 /** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary. */
 export function hasValidToolsOffProof(entry) {
   const proof = entry?.oneShotToolsOff;
-  return !!proof && typeof proof === "object" && !Array.isArray(proof)
-    && ["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim().length > 0);
+  if (!proof || typeof proof !== "object" || Array.isArray(proof)) return false;
+  if (!["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim())) return false;
+  if (!("toolsAllowed" in proof)) return true; // Legacy canaries proved zero tools.
+  const tools = proof.toolsAllowed;
+  return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
+}
+
+/** null means unproven. A provider may host models outside its canary's scope. */
+export function getAllowedGuestTools(entry, model) {
+  const spec = entry?.oneShotGuest;
+  if (!hasValidToolsOffProof(entry) || !["cli", "http"].includes(spec?.kind)) return null;
+  if (spec.models !== undefined && !(Array.isArray(spec.models) && spec.models.includes(model))) return null;
+  return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
 }
 
 export const GUEST_PARSERS = Object.freeze({
-  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat",
+  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json",
 });
 
 /**
@@ -367,7 +378,17 @@ const providerEntries = {
   },
   [ANTIGRAVITY_PROVIDER_ID]: {
     badge: { match: /antigravity|gemini|agy/i, spec: { key: "gemini", name: "Gemini", color: "#00f0ff", dim: "#005f73", symbol: "◆" } },
-    oneShotGuestReason: "unavailable: agy has search_web tool enabled in --sandbox",
+    // G1: search_web still runs despite the deny rules. Only these two models were probed.
+    oneShotToolsOff: { probedAt: "2026-12-14", transcriptRef: "conf-agy-g1/g1-transcripts.md", toolsAllowed: ["search_web"] },
+    oneShotGuest: {
+      kind: "cli", parserKind: GUEST_PARSERS.stream, models: ["gemini-4-neon", "gemini-4-carbon"],
+      args: ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", "{model}",
+        "--settings", JSON.stringify({ permissions: { deny: [
+          "read_file(*)", "read_file(/)", "write_file(*)", "write_file(/)", "edit_file(*)", "command(*)",
+          "read_url(*)", "execute_url(*)", "mcp(*)", "search_web", "search_web(*)",
+        ] } }), "-p", "{prompt}"],
+      authCopyFiles: [[".gemini", "antigravity-cli", "antigravity-oauth-token"]], requireAuthFiles: true,
+    },
     quotaMatchers: ["third-party", "gemini-quota"],
     implementExperiment: {
       arms: {

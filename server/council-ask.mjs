@@ -1,6 +1,6 @@
 // Conference Ask2 B1 (docs/PLAN_CONFERENCE_ASK2_1213.md, tierA-security): the owner asks ONE guest model a question from the
-// Squad's RiffBot. One read-only run, no tools, no persistent session; the guest's text is untrusted model output.
-//   GET  /__vibesquad/council/seats               seat list: { provider, model, family, label, available, reason? }
+// Squad's RiffBot. One read-only run, only proven tools, no persistent session; the guest's text is untrusted model output.
+//   GET  /__vibesquad/council/seats               seat list: { provider, model, family, label, available, toolsAllowed, reason? }
 //   GET  /__vibesquad/council/asks?agentId=<id>   stored ask records of that RiffBot (newest last)
 //   POST /__vibesquad/council/ask                 { agentId, guest: { provider, model }, packet, question?, lane? }
 // Owner-only (the handlers re-check ctx.owner; the routes are a gated read / a non-allow-listed write in vibesquad-api.mjs, so
@@ -22,7 +22,7 @@ import { priceFor } from "../runner/adapters/pricing.mjs";
 import { isForbiddenRealUserHome, underTestRunner } from "./test-guard.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
-import { PROVIDERS, GUEST_PARSERS, hasValidToolsOffProof, localRouteOf } from "./provider-registry.mjs";
+import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, localRouteOf } from "./provider-registry.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
@@ -54,11 +54,13 @@ export function guestSeats(capOpts = {}) {
       if (row.status !== "active" && row.status !== "trial") continue;
       const seat = { provider, model: row.id, family: row.family, label: row.label || row.id, available: false };
       const route = guestEntry(seat, opts);
+      const tools = getAllowedGuestTools(route, row.id);
+      seat.toolsAllowed = tools ?? [];
       seat.pricing = priceFor(row.id);
       seat.priceKind = seat.pricing ? (seat.pricing.input || seat.pricing.output ? "priced" : "free") : "unknown";
       if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
       else if (isProviderOverQuota(spawnFamily(provider, row.id), [], undefined, opts).overQuota) seat.reason = "capped";
-      else if (!hasValidToolsOffProof(route) || !["cli", "http"].includes(route.oneShotGuest?.kind)) {
+      else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
       } else seat.available = true;
       out.push(seat);
@@ -110,7 +112,7 @@ export function parseGuestOutput(raw, parserKind) {
   const n = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0;
   let j;
   try { j = JSON.parse(s); } catch { /* event stream or plain text */ }
-  if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j) {
+  if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j && j.event !== "result") {
     const u = j.usage ?? {};
     const cost = Number(j.total_cost_usd ?? j.cost_usd);
     return {
@@ -131,17 +133,33 @@ export function parseGuestOutput(raw, parserKind) {
       outputTokens: n(j.eval_count), isError: !!j.error,
     };
   }
-  if (!parserKind || parserKind === GUEST_PARSERS.events) {
+  if (!parserKind || parserKind === GUEST_PARSERS.events || parserKind === GUEST_PARSERS.stream) {
+    let result, stream = parserKind === GUEST_PARSERS.stream;
     const messages = [];
     let usage, failed = false, events = false;
     for (const line of s.split("\n")) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
+      if (parserKind !== GUEST_PARSERS.events && ["init", "step_update", "result"].includes(event?.event)) {
+        stream = true;
+        if (event.event === "result") result = event.result;
+      }
       if (!event?.type) continue;
       events = true;
       if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") messages.push(event.item.text);
       if (event.type === "turn.completed") usage = event.usage;
       if (event.type === "turn.failed" || event.type === "error") failed = true;
+    }
+    if (stream) {
+      // The terminal response includes all assistant deltas. Never echo raw tool events on failure.
+      const usage = result?.usage;
+      const inputTokens = n(usage?.input_tokens);
+      const cacheReadTokens = n(usage?.cache_read_tokens);
+      const success = result?.status === "SUCCESS" && !result.error && typeof result.response === "string";
+      return {
+        text: success ? result.response : "", costUsd: null, inputTokens, cacheReadTokens,
+        freshInputTokens: Math.max(0, inputTokens - cacheReadTokens), outputTokens: n(usage?.output_tokens), isError: !success,
+      };
     }
     if (events) {
       const inputTokens = n(usage?.input_tokens);
@@ -166,11 +184,20 @@ function guestEnv(spec, home) {
 
 function copyGuestAuth(spec, home) {
   const source = homedir();
-  if (isForbiddenRealUserHome(source)) return;
+  const missingAuth = new Error("required guest authentication file missing");
+  if (isForbiddenRealUserHome(source)) {
+    if (spec.requireAuthFiles) throw missingAuth;
+    return;
+  }
   for (const parts of spec.authCopyFiles ?? []) {
     let data;
     try { data = readFileSync(join(source, ...parts)); }
-    catch (e) { if (e.code === "ENOENT") continue; throw e; }
+    catch (e) {
+      if (e.code !== "ENOENT") throw e;
+      if (spec.requireAuthFiles) throw missingAuth;
+      continue;
+    }
+    if (spec.requireAuthFiles && !data.length) throw missingAuth;
     const dest = join(home, ...parts);
     mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
     writeFileSync(dest, data, { mode: 0o600, flag: "wx" });
@@ -181,7 +208,8 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const cmd = spec.cli ?? entry.cli;
-  const args = spec.args.map(arg => arg === "{model}" ? model : arg);
+  const input = String(prompt ?? "");
+  const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? input : arg);
   const root = mkdtempSync(join(tmpdir(), "vs-guest-"));
   const cwd = join(root, "cwd");
   const home = join(root, "home");
@@ -217,7 +245,7 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
         else reject(new Error(err || `exit ${code}`));
       });
       child.stdin.on?.("error", reject);
-      child.stdin.end(String(prompt ?? ""));
+      child.stdin.end(spec.args.includes("{prompt}") ? "" : input);
     });
   } catch (e) {
     if (child && !signal.aborted && child.exitCode === null) killTree(child);
@@ -379,7 +407,7 @@ export function createCouncilAsk(opts = {}) {
       if (status === "ok" && (parsed.isError || !parsed.text.trim())) { status = "error"; error = parsed.isError ? "guest reported an error" : "guest returned no text"; }
       const record = {
         askId, agentId,
-        guest: { provider: seat.provider, model: seat.model, family: seat.family, label: seat.label },
+        guest: { provider: seat.provider, model: seat.model, family: seat.family, label: seat.label, toolsAllowed: seat.toolsAllowed },
         packetHash: sha256(packet), question, lane,
         status, text: status === "ok" ? parsed.text.slice(0, MAX_OUTPUT_CHARS) : "",
         ...(error ? { error } : {}),

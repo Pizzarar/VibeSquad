@@ -23,7 +23,7 @@ writeFileSync(path.join(ROOT, "teams.json"), JSON.stringify({ teams: TEAMS }), "
 
 const { getLocalToken } = await import("../server/auth.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
-const { PROVIDERS, LOCAL_MODEL_ROUTES, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
+const { PROVIDERS, GUEST_PARSERS, LOCAL_MODEL_ROUTES, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
 const council = await import("../server/council-ask.mjs");
 const { getUsage, clearUsageCache } = await import("../server/providers-catalog.mjs");
 
@@ -106,7 +106,7 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
   assert.equal(r.body.ok, true);
   assert.equal(r.body.ask.status, "ok");
   assert.equal(r.body.ask.text, "Looks fine.");
-  assert.deepEqual(r.body.ask.guest, { provider: "claude", model: "claude-opus-5-5", family: "claude", label: "Opus 5.5" });
+  assert.deepEqual(r.body.ask.guest, { provider: "claude", model: "claude-opus-5-5", family: "claude", label: "Opus 5.5", toolsAllowed: [] });
   assert.equal(spawns.length, 1);
   const { file, args, stdin } = spawns[0];
   assert.equal(file, PROVIDERS[r.body.ask.guest.provider].cli);
@@ -184,7 +184,7 @@ test("capped and disabled guests are refused; a capped Opus does not hide Sonnet
 test("failed canaries stay unavailable with their own reason, including on direct runs", async () => {
   const seats = council.guestSeats(capOpts);
   for (const [seat, reason] of [
-    [seats.find(s => s.provider === "antigravity-cli"), "unavailable: agy has search_web tool enabled in --sandbox"],
+    [seats.find(s => s.model === "gemini-4-hydrogen"), council.NO_TOOLS_REASON],
     [seats.find(s => s.model.startsWith("opencode-go/")), "unavailable: no isolated auth file (stores keys in opencode.db)"],
   ]) {
     assert.equal(seat.available, false);
@@ -233,6 +233,110 @@ test("injected acme requires recorded proof and a guest adapter, including on a 
   acme.oneShotGuest = oneShotGuest;
   opts.localRoutes.local.oneShotToolsOff = true;
   assert.equal(council.guestSeats(opts)[0].available, false);
+});
+
+test("acme allows only omitted, empty or search-only tools and rejects forged seats before spawn", async () => {
+  const guest = { provider: "acme", model: "forge-one" };
+  const proof = { probedAt: "2026-12-14", transcriptRef: "test/acme" };
+  const acme = {
+    cli: "forge", oneShotGuest: { kind: "cli", args: ["{model}"] },
+    models: [{ id: guest.model, status: "active", family: "forge" }],
+  };
+  const opts = { ...capOpts, providers: { acme }, localRoutes: {} };
+  for (const config of [{}, { toolsAllowed: [] }, { toolsAllowed: ["search_web"] }]) {
+    acme.oneShotToolsOff = { ...proof, ...config };
+    const seat = council.findSeat(guest, opts);
+    assert.equal(seat.available, true);
+    assert.deepEqual(seat.toolsAllowed, config.toolsAllowed ?? []);
+    seat.toolsAllowed.push("command");
+    assert.equal(hasValidToolsOffProof(acme), true);
+  }
+  for (const toolsAllowed of [null, undefined, {}, "search_web", [1], [null], ["read_file"], ["unknown"],
+    ["search_web", "command"], ["search_web", "search_web"], ["search_web", "read_file"]]) {
+    acme.oneShotToolsOff = { ...proof, toolsAllowed };
+    assert.equal(hasValidToolsOffProof(acme), false);
+    assert.equal(council.findSeat(guest, opts).available, false);
+    const result = await council.runGuestSeat({ ...guest, available: true, toolsAllowed: [] }, { capOpts: opts, spawnImpl: fakeSpawn });
+    assert.equal(result.ok, false);
+  }
+  assert.equal(spawns.length, 0);
+});
+
+test("probed seats respect model off and manual-only modes", () => {
+  for (const model of ["gemini-4-carbon", "gemini-4-neon"]) {
+    const seat = mode => council.findSeat({ provider: "antigravity-cli", model }, { ...capOpts, modelModes: { [model]: mode } });
+    assert.equal(seat("off").available, false);
+    assert.equal(seat("off").reason, "disabled");
+    assert.equal(seat("manual-only").available, true);
+    assert.deepEqual(seat("manual-only").toolsAllowed, ["search_web"]);
+  }
+});
+
+const streamResult = JSON.stringify({ event: "result", result: {
+  status: "SUCCESS", response: "Answer\n", usage: { input_tokens: 11595, output_tokens: 101, cache_read_tokens: 7415 },
+} });
+
+test("agy stream-json reads only the terminal response and usage, never status, tools or partial text", () => {
+  const parse = raw => council.parseGuestOutput(raw, GUEST_PARSERS.stream);
+  const updates = [
+    '{"event":"init","init":{"model":"example"}}',
+    '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"search_web"}}',
+    'malformed',
+    '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"Answer"}}',
+  ].join("\n");
+  const expected = { text: "Answer\n", inputTokens: 11595, outputTokens: 101, cacheReadTokens: 7415,
+    freshInputTokens: 4180, isError: false, costUsd: null };
+  for (const raw of [streamResult, updates + "\n" + streamResult]) {
+    assert.deepEqual(parse(raw), expected);
+    assert.deepEqual(council.parseGuestOutput(raw), expected);
+  }
+  for (const raw of [updates, "{", "", '{"event":"result","result":{"status":"ERROR","response":"partial","error":"failed"}}',
+    '{"event":"result","result":{"status":"SUCCESS","response":123}}']) {
+    assert.equal(parse(raw).isError, true);
+    assert.equal(parse(raw).text, "");
+  }
+});
+
+test("agy requires only the isolated token and runs the G1 argv in an empty cwd", async t => {
+  const source = tmp("vs-auth-");
+  const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  const old = process.env[homeKey];
+  t.after(() => { if (old === undefined) delete process.env[homeKey]; else process.env[homeKey] = old; });
+  process.env[homeKey] = source;
+  const guest = { provider: "antigravity-cli", model: "gemini-4-carbon", toolsAllowed: [] };
+  const missing = await council.runGuestSeat(guest, { capOpts, spawnImpl: fakeSpawn });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /authentication file missing/);
+  assert.equal(spawns.length, 0);
+  const authDir = home => path.join(home, ".gemini", "antigravity-cli");
+  const token = "antigravity-oauth-token";
+  mkdirSync(authDir(source), { recursive: true });
+  writeFileSync(path.join(authDir(source), token), "fixture");
+  writeFileSync(path.join(authDir(source), "settings.json"), "ignore");
+  behave = (child, { file, args, options: { env, cwd }, stdin }) => {
+    assert.equal(file, "agy");
+    assert.deepEqual(args, ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", guest.model,
+      "--settings", '{"permissions":{"deny":["read_file(*)","read_file(/)","write_file(*)","write_file(/)","edit_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)","search_web","search_web(*)"]}}',
+      "-p", council.buildGuestPrompt("Is the plan sound?", "Verdict?")]);
+    assert.equal(stdin, "");
+    assert.deepEqual(env, { PATH: process.env.PATH, HOME: env.HOME, USERPROFILE: env.HOME, TERM: "dumb" });
+    assert.notEqual(env.HOME, source);
+    assert.deepEqual(readdirSync(cwd), []);
+    assert.deepEqual(readdirSync(env.HOME), [".gemini"]);
+    assert.deepEqual(readdirSync(path.join(env.HOME, ".gemini")), ["antigravity-cli"]);
+    assert.deepEqual(readdirSync(authDir(env.HOME)), [token]);
+    const auth = path.join(authDir(env.HOME), token);
+    assert.equal(readFileSync(auth, "utf8"), "fixture");
+    if (process.platform !== "win32") assert.equal(statSync(auth).mode & 0o777, 0o600);
+    child.stdout.emit("data", streamResult);
+    child.emit("exit", 0);
+  };
+  const r = await post({ guest });
+  assert.equal(r.body.ask.text, "Answer\n");
+  assert.deepEqual(r.body.ask.guest.toolsAllowed, ["search_web"]);
+  const { cwd, env } = spawns[0].options;
+  assert.equal(existsSync(cwd), false);
+  assert.equal(existsSync(env.HOME), false);
 });
 
 const codexEvents = [
@@ -433,11 +537,13 @@ test("GET seats: Claude available, capped / disabled / no-tools-off reasons, lim
   const r = await call(OWNER, "GET", "/__vibesquad/council/seats");
   assert.equal(r.status, 200, r.text);
   const seats = r.body.seats;
-  for (const s of seats) assert.deepEqual(Object.keys(s).filter((k) => !["reason", "pricing", "priceKind"].includes(k)).sort(), ["available", "family", "label", "model", "provider"]);
+  for (const s of seats) assert.deepEqual(Object.keys(s).filter((k) => !["reason", "pricing", "priceKind"].includes(k)).sort(), ["available", "family", "label", "model", "provider", "toolsAllowed"]);
   const claude = seats.filter((s) => s.provider === "claude");
   assert.ok(claude.length >= 3);
   assert.ok(claude.every((s) => s.available === true && !s.reason));
-  assert.ok(seats.filter((s) => s.provider === "antigravity-cli").every((s) => !s.available && s.reason === PROVIDERS[s.provider].oneShotGuestReason));
+  const proven = seats.filter(s => s.provider === "antigravity-cli" && s.available);
+  assert.deepEqual(proven.map(s => s.model).sort(), ["gemini-4-carbon", "gemini-4-neon"]);
+  for (const seat of seats) assert.deepEqual(seat.toolsAllowed, proven.includes(seat) ? ["search_web"] : []);
   assert.ok(seats.filter((s) => s.provider === "codex").every((s) => !s.available && s.reason === "capped"));
   assert.ok(seats.filter((s) => s.provider === "opencode").every((s) => !s.available && s.reason === "disabled"));
   assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 2500 });
