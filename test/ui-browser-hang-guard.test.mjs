@@ -253,6 +253,31 @@ test("closeBrowser falls back to killing browser.process() when graceful browser
   }
 });
 
+test("closeBrowser releases captured child handles when Playwright has disposed the browser", async () => {
+  const disposed = () => { throw new TypeError("Cannot read properties of undefined (reading '_object')"); };
+  let closeCalls = 0;
+  const browser = {
+    _connection: { toImpl: disposed },
+    close() {
+      closeCalls++;
+      disposed();
+    },
+  };
+  const cleanup = [];
+  const child = {
+    stdio: [{ destroy: () => cleanup.push("destroy") }],
+    unref: () => cleanup.push("unref"),
+  };
+
+  await closeBrowser(browser, { extraProcs: [child] });
+  assert.equal(closeCalls, 1);
+  assert.deepEqual(cleanup, ["destroy", "unref"]);
+
+  cleanup.length = 0;
+  await closeBrowser(null, { extraProcs: [child] });
+  assert.deepEqual(cleanup, ["destroy", "unref"]);
+});
+
 test("subprocess exit proof: a timed-out browser test (both step timeout and t.signal timeout) exits promptly with no lingering child or server", async () => {
   const script = `
     import { test } from "node:test";

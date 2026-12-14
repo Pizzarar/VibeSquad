@@ -496,8 +496,13 @@ function forceKillProc(proc) {
  */
 export async function closeBrowser(browser, { timeoutMs = DEFAULT_CLOSE_TIMEOUT_MS, force = false, extraProcs = [] } = {}) {
   if (!browser && !extraProcs.length) return;
-  const bp = browser?._connection?.toImpl?.(browser)?.options?.browserProcess ?? null;
-  const direct = [browser?.process?.(), bp?.process].filter(Boolean);
+  // A disposed Playwright channel can throw while resolving its internal process handle.
+  // Keep the captured child handles available even when either lookup fails.
+  let bp;
+  let proc;
+  try { bp = browser?._connection?.toImpl?.(browser)?.options?.browserProcess; } catch {}
+  try { proc = browser?.process?.(); } catch {}
+  const direct = [proc, bp?.process].filter(Boolean);
   const procs = [...new Set(direct.length ? direct : extraProcs.filter(Boolean))];
   if ((!force || (!bp && !procs.length)) && browser?.close) {
     try {
