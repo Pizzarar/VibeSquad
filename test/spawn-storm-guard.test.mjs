@@ -295,6 +295,13 @@ test("spawnOutcomeOf: only a fresh worker's turn_ended in a lane feeds the strea
 
 const TEAMS = [{ id: "mx", name: "Matrix", paths: ["matrix"], lanes: [{ id: "feat", name: "Feat" }, { id: "calm", name: "Calm" }, { id: "hub", name: "Hub", hub: true }] }];
 
+function spawnHome() {
+  const home = tmp();
+  // Missing settings enable quiet hours by default, which can mask lane-hold refusals.
+  writeFileSync(path.join(home, "settings.json"), JSON.stringify({ runner: { quietHours: { enabled: false } } }));
+  return home;
+}
+
 function spawnCtx(home, identity) {
   const creates = [], logs = [];
   const backend = {
@@ -306,6 +313,7 @@ function spawnCtx(home, identity) {
     env: { VIBESQUAD_HOME: home, VS_EXP6_END: "2999-01-01T00:00:00Z" },
     ...verifiedIdentity(identity, { backend, teams: TEAMS }),
     cwd: "/w",
+    now: () => Date.parse("2026-12-14T05:00:00Z"), // inside the default quiet window
     teams: TEAMS,
     loadProfiles: async () => USER_PROFILES,
     withBackend: async (_t, fn) => fn(backend),
@@ -324,7 +332,7 @@ async function holdLane(home, lane = "feat") {
 }
 
 test("spawn_worker into a held lane is refused, and only the first refusal logs a needs-you", async () => {
-  const home = tmp();
+  const home = spawnHome();
   await holdLane(home);
   const { ctx, creates, logs } = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
   const e1 = await callError(spawn(ctx));
@@ -338,7 +346,7 @@ test("spawn_worker into a held lane is refused, and only the first refusal logs 
 });
 
 test("a held lane does not block other lanes, lead spawns, or spawns after a success clears it", async () => {
-  const home = tmp();
+  const home = spawnHome();
   await holdLane(home);
   const calm = spawnCtx(home, { agentId: "rn-lead2", team: "mx", lane: "calm", role: "lead" });
   assert.equal(await callError(spawn(calm.ctx)), null);
@@ -355,7 +363,7 @@ test("a held lane does not block other lanes, lead spawns, or spawns after a suc
 });
 
 test("a worker caller refused by a hold does not spend the one needs-you (it may not log needs-you); the lead's refusal logs it", async () => {
-  const home = tmp();
+  const home = spawnHome();
   await holdLane(home);
   const w = spawnCtx(home, { agentId: "rn-wk1", team: "mx", lane: "feat", role: "worker" });
   assert.match((await callError(spawn(w.ctx))) ?? "", /SPAWN HOLD/);
@@ -381,7 +389,7 @@ test("spawnErrorMessage: ENOENT with a gone cwd names the working directory, not
 });
 
 test("review L1: a needs-you write that fails gives the claim back, so the next refused lead logs it", async () => {
-  const home = tmp();
+  const home = spawnHome();
   await holdLane(home);
   const file = spawnStreakPath({ VIBESQUAD_HOME: home });
   const a = spawnCtx(home, { agentId: "rn-lead1", team: "mx", lane: "feat", role: "lead" });
