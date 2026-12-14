@@ -7178,3 +7178,79 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
     white-space: nowrap;
   }
 }
+
+/* Models & Providers settings */
+.model-modes {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-modes h3, .model-mode-card h4, .model-mode-hint { margin: 0; }
+.model-modes > div[role="alert"] .btn { margin-inline-start: 8px; min-height: 44px; }
+.model-mode-hint { color: var(--muted); }
+.model-mode-card {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.model-mode-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 15rem);
+  align-items: center;
+  gap: 10px;
+}
+.model-mode-model {
+  border-top: 1px solid var(--line);
+  padding-block: 8px;
+}
+.model-mode-card summary {
+  cursor: pointer;
+  min-height: 44px;
+  align-content: center;
+  color: var(--text);
+}
+.model-mode-badge {
+  display: inline-block;
+  border: 1px solid var(--line);
+  border-radius: 100px;
+  padding: 2px 7px;
+  margin-inline-start: 6px;
+  font-size: .85em;
+  color: var(--muted);
+}
+.model-mode-pill {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--line);
+  border-radius: 100px;
+  padding: 2px;
+  gap: 2px;
+}
+.model-mode-pill button {
+  min-width: 0;
+  min-height: 44px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: 100px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.model-mode-pill button[aria-pressed="true"] {
+  border-color: var(--cyan);
+  background: var(--cyan-dim);
+  font-weight: 700;
+}
+.model-mode-pill button:hover:not(:disabled) { border-color: var(--cyan); }
+.model-mode-pill button:disabled { color: var(--muted); text-decoration: line-through; cursor: default; }
+.model-mode-pill button:focus-visible, .model-mode-card summary:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 1px;
+}
+@media (max-width: 640px) {
+  .model-mode-row { grid-template-columns: minmax(0, 1fr); }
+}

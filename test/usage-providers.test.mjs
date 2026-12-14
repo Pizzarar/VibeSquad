@@ -205,7 +205,7 @@ test("U5 e2e: Codex setup and registry provider choices", T, async (t) => {
     await t.test("disabled provider already in a role has a dimmed off tag and tooltip", async () => {
       const row = page.getByTestId("role-mode-row-disabled-provider");
       assert.equal(await row.getByText("off", { exact: true }).isVisible(), true);
-      assert.match(await row.getAttribute("title"), /Settings → Runner & Providers and skipped on spawn/);
+      assert.match(await row.getAttribute("title"), /Settings → Models & Providers and skipped on spawn/);
       assert.equal(await row.evaluate((element) => getComputedStyle(element).filter), "grayscale(1)");
     });
     assert.match(await page.getByTestId("role-add-provider-codex").innerText(), /Codex/);

@@ -24,7 +24,7 @@ describe("R2-4 remote UI & module-load guards", () => {
     assert.match(userName, /export async function loadUpdaterStatus\(\)[\s\S]*?if \(isRemote\(\)\) return updaterStatus;/);
   });
 
-  test("App.tsx and SettingsHome.tsx gate desktop-only UI on !isRemote() and expose unpair buttons", () => {
+  test("remote settings expose routing modes and unpair while local CLI settings stay host-only", () => {
     const app = read("src/App.tsx");
     assert.match(app, /if \(DEMO \|\| isRemote\(\)\) return;\s*void fetchFirstRunStatus\(\)/);
     assert.match(app, /exposedIps\.length > 0 && !isRemote\(\)/);
@@ -32,7 +32,11 @@ describe("R2-4 remote UI & module-load guards", () => {
     assert.match(app, /data-testid="sidebar-unpair-btn"/);
 
     const settings = read("src/SettingsHome.tsx");
-    assert.match(settings, /NAV\.filter\(\(n\) => !isRemote\(\) \|\| n\.id !== "runner"\)/);
+    assert.doesNotMatch(settings, /!isRemote\(\) \|\| n\.id !== "runner"/);
+    const modal = read("src/TeamSettingsModal.tsx");
+    assert.match(modal, /const isHostMode = !isRemote\(\) && desktopStatus\.loaded && desktopStatus\.serverMode !== "remote";/);
+    assert.match(modal, /\{show\("runner"\) && <ModelModesSection/);
+    assert.match(modal, /\{show\("runner"\) && isHostMode && \(\s*<section[^>]*data-testid="runner-settings-section"/);
     assert.match(settings, /data-testid="settings-unpair-btn"/);
   });
 

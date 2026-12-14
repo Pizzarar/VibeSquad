@@ -317,6 +317,12 @@ test("mode API validates patches, serializes single updates and preserves legacy
   assert.equal(res.status, 400, res.text);
   assert.match(res.json.error, /At least one auto-routable model must remain active/);
   assert.equal(readFileSync(PROFILES, "utf8"), saved);
+  for (const method of ["POST", "PUT"]) {
+    const legacy = await as("owner", method, { disabled: [direct] });
+    assert.equal(legacy.status, 400, legacy.text);
+    assert.match(legacy.json.error, /At least one auto-routable model must remain active/);
+    assert.equal(readFileSync(PROFILES, "utf8"), saved);
+  }
 });
 
 test("vs provider mode, list and binary aliases show configured and effective routing state", async () => {

@@ -36,7 +36,7 @@ const NAV: { id: HomeSection; label: string }[] = [
   { id: "keys", label: "Keybindings" },
   { id: "team", label: "Team" },
   { id: "remote", label: "Remote Control" },
-  { id: "runner", label: "Runner & Providers" },
+  { id: "runner", label: "Models & Providers" },
   { id: "profiles", label: "Profiles" },
   { id: "about", label: "About" },
 ];
@@ -51,9 +51,10 @@ export function requestSettingsTarget(id: string): void {
   window.dispatchEvent(new CustomEvent("vs:settings-target", { detail: id }));
 }
 
-export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void }) {
-  const [section, setSection] = useState<HomeSection>("app");
-  const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set(["app"]));
+export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => void; onLicenses: () => void; onChecklist: () => void; initialSection?: HomeSection }) {
+  const initialSection = props.initialSection ?? "app";
+  const [section, setSection] = useState<HomeSection>(initialSection);
+  const [visited, setVisited] = useState<Set<HomeSection>>(() => new Set([initialSection]));
   const [q, setQ] = useState("");
   const [msg, setMsg] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -129,8 +130,8 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
       }
     >
       <nav className="settings-nav" aria-label="Settings sections">
-        <input data-testid="settings-search" autoFocus placeholder="Search settings…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
-        {NAV.filter((n) => !isRemote() || n.id !== "runner").map((n) => (
+        <input data-testid="settings-search" autoFocus={!props.initialSection} placeholder="Search settings…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
+        {NAV.map((n) => (
           <button
             key={n.id}
             className={`settings-nav-item ${!searching && section === n.id ? "on" : ""}`}
@@ -146,7 +147,7 @@ export function SettingsHome(props: { onClose: () => void; onDiagnostics: () => 
       </nav>
       <div className="settings-pane" ref={paneRef} data-testid="settings-pane">
         {searching && <SearchResults hits={hits} q={q} onOpen={jumpTo} />}
-        {NAV.filter((n) => (!isRemote() || n.id !== "runner") && visited.has(n.id)).map((n) => (
+        {NAV.filter((n) => visited.has(n.id)).map((n) => (
           <div key={n.id} hidden={searching || section !== n.id} data-testid={`settings-section-${n.id}`}>
             <h2>
               {n.label}

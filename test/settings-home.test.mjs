@@ -225,7 +225,7 @@ test("B9: Legacy: Psycho mode toggle lives in About, backed by app.vibe; no Layo
 
 test("Settings home: one entry point, all sections, rehoused Team/Runner/Profiles, note, push moved", () => {
   const home = src("SettingsHome.tsx");
-  for (const label of ["App", "Chat", "Notifications", "New Agent defaults", "Team", "Runner & Providers", "Profiles", "About"]) assert.ok(home.includes(`label: "${label}"`), label);
+  for (const label of ["App", "Chat", "Notifications", "New Agent defaults", "Team", "Models & Providers", "Profiles", "About"]) assert.ok(home.includes(`label: "${label}"`), label);
   assert.match(home, /Agents keep running when you close this window — they live in the VibeSquad runner./);
   assert.match(home, /team: \["account", "teams"\], runner: \["runner"\], profiles: \["profiles"\]/);
   assert.match(home, /<PushNotificationControls \/>/);
@@ -238,7 +238,7 @@ test("Settings home: one entry point, all sections, rehoused Team/Runner/Profile
 });
 
 test("nit 1: every jumpable setting has a data-setting-id anchor in the component that renders it", () => {
-  const rendered = ["SettingsHome.tsx", "TeamSettingsModal.tsx", "RunnerSettingsSection.tsx", "RoleEditors.tsx"].map(src).join("\n");
+  const rendered = ["SettingsHome.tsx", "TeamSettingsModal.tsx", "RunnerSettingsSection.tsx", "ModelModesSection.tsx", "RoleEditors.tsx"].map(src).join("\n");
   const anchors = new Set();
   for (const m of rendered.matchAll(/data-setting-id=(?:"([^"]+)"|\{([^}]*)\})/g)) {
     if (m[1]) anchors.add(m[1]);
@@ -375,10 +375,10 @@ test("Settings search finds the start-at-login toggle, which surfaces failures",
   assert.match(modalSrc, /d\.ok === false/);
 });
 
-test("P2: Settings has no Paseo tab or Paseo import UI; Runner & Providers moved out first", () => {
+test("P2: Settings has no Paseo tab or Paseo import UI; Models & Providers moved out first", () => {
   const home = src("SettingsHome.tsx");
   assert.doesNotMatch(home, /id: "paseo"|label: "Paseo"/);
-  assert.match(home, /id: "runner", label: "Runner & Providers"/);
+  assert.match(home, /id: "runner", label: "Models & Providers"/);
   const team = src("TeamSettingsModal.tsx");
   assert.doesNotMatch(team, /PaseoSettingsSection|Re-import \/ Sync from Paseo|importFromPaseo|PASEO ONLY/);
   assert.match(team, /<RunnerSettingsSection \/>/);

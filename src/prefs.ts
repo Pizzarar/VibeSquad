@@ -479,7 +479,7 @@ export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; 
   { id: "path-matchers", section: "team", label: "Path matchers" },
   { id: "crunch-mode", section: "team", label: "Crunch all lanes (per-Squad auto-pilot)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
   { id: "token-thresholds", section: "team", label: "Token thresholds" },
-  { id: "runner-providers", section: "runner", label: "Runner & Providers" },
+  { id: "runner-providers", section: "runner", label: "Models & Providers", keywords: ["runner", "routing", "manual", "off"] },
   { id: "profiles", section: "profiles", label: "Agent profiles" },
   { id: "role-editor", section: "profiles", label: "Roles (prompt, tools, modes)", keywords: ["role", "prompt", "tools", "mcp", "mode"] },
   { id: "ladder-editor", section: "profiles", label: "Tier ladder (model per provider and tier)", keywords: ["tier", "ladder", "model", "effort", "top", "mid", "cheap"] },

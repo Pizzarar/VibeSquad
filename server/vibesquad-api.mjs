@@ -1786,8 +1786,7 @@ async function handleProvidersDisabled(req, res, caller, rootDir) {
     if (!result) return sendJson(res, 400, { error: "cannot disable every provider: nothing would be left to route to; leave at least one enabled" });
     return sendFor(req, res, 200, { ok: true, disabled: result });
   } catch (e) {
-    if (sendServerFsError(res, e, "providers.disabled")) return;
-    return sendJson(res, 500, { error: e instanceof Error ? e.message : String(e) });
+    return sendCaughtError(req, res, e, "providers.disabled", { rootDir });
   }
 }
 

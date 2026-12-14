@@ -7,6 +7,8 @@ import { coordinatorChoices } from "./coordinatorChoices";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { getUserName, loadDesktopStatus, loadUpdaterStatus, loadUserName, saveLanEnabled, saveRemoteEnabled, saveUpdateChannel, saveUserName, useConfigWarnings, useDesktopStatus, useExposedIpsStore, useLanEnabled, useRemoteEnabled, useUpdaterStatus } from "./userName";
+import { isRemote } from "./remoteSession";
+import { ModelModesSection } from "./ModelModesSection";
 import { RunnerSettingsSection } from "./RunnerSettingsSection";
 import { PairDeviceModal } from "./PairDeviceModal";
 import { LadderEditorSection, RoleEditorSection } from "./RoleEditors";
@@ -366,7 +368,7 @@ export function TeamSettingsModal({
     void loadUpdaterStatus();
     void loadDesktopStatus();
   }, []);
-  const isHostMode = desktopStatus.serverMode !== "remote";
+  const isHostMode = !isRemote() && desktopStatus.loaded && desktopStatus.serverMode !== "remote";
   const uiScale = useUiScale();
   const uiScalePct = Math.round(uiScale * 100);
   const chatScale = useChatScale();
@@ -649,13 +651,12 @@ export function TeamSettingsModal({
           </div>
         </div>
       </section>}
+      {show("runner") && <ModelModesSection showHeading={!embedded} />}
       {show("runner") && isHostMode && (
-        <section className="ts-team" data-testid="runner-settings-section" data-setting-id="runner-providers">
+        <section className="ts-team" data-testid="runner-settings-section">
+          <h3>Local runner CLI settings</h3>
           <RunnerSettingsSection />
         </section>
-      )}
-      {show("runner") && embedded && !isHostMode && (
-        <div className="muted small" data-testid="runner-settings-remote">Runner settings live on the host machine; this device is connected remotely.</div>
       )}
       {show("profiles") && <RoleEditorSection />}
       {show("profiles") && <LadderEditorSection />}
