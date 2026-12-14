@@ -3,6 +3,7 @@ export type Seat = {
   model: string;
   family: string;
   label: string;
+  toolsAllowed?: string[];
 };
 
 export type TraySeat = Seat & { available: boolean; reason?: string };
@@ -10,6 +11,7 @@ type Usage = { inputTokens: number; outputTokens: number; costUsd: number | null
 export type Reply = {
   seatIndex: number;
   seat: Seat;
+  toolsAllowed?: string[];
   status: "ok" | "timeout" | "error";
   text: string;
   error?: string;

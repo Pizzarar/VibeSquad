@@ -118,6 +118,18 @@ html[data-theme="dark"] .conference {
 .conf-seat:last-child { border: 0; }
 .conf-seat[data-available="false"] { color: var(--conf-muted); filter: grayscale(1); }
 .conf-seat small { display: block; color: var(--conf-muted); }
+.conf-seat-label { display: grid; min-width: 0; }
+.conf-search-badge {
+  justify-self: start;
+  border: 1px solid var(--conf-border);
+  border-radius: 5px;
+  padding: 1px 5px;
+  background: var(--conf-badge);
+  color: var(--conf-accent);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
+}
 .conf-provider { display: grid; place-items: center; width: 21px; height: 21px; border-radius: 5px; background: var(--conf-badge); color: var(--conf-accent); }
 .conference [draggable="true"] { cursor: grab; }
 .conf-lineup {

@@ -1,3 +1,4 @@
+import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
@@ -77,6 +78,10 @@ function SquadRooms({ squad }: { squad: string }) {
       {selected ? <RoomWorkspace key={selected} id={selected} onEdit={update} /> : rooms && <p className="conf-empty">Create a room to assemble your lineup.</p>}
     </>
   );
+}
+
+function SearchBadge({ toolsAllowed }: { toolsAllowed?: string[] }) {
+  return hasWebSearch(toolsAllowed) ? <span className="conf-search-badge">{WEB_SEARCH_LABEL}</span> : null;
 }
 
 const replyLabels = { ok: "Answered", timeout: "Timed out", error: "Failed" };
@@ -264,7 +269,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
                 onDragStart={e => { e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData(trayDrag, String(index)); }}>
                 <span className="conf-provider" title={icon.name} aria-label={icon.name}>{icon.symbol}</span>
                 <GuestFace family={seat.family} size={32} />
-                <div><strong>{seat.label}</strong>
+                <div className="conf-seat-label"><strong>{seat.label}</strong>
+                  <SearchBadge toolsAllowed={seat.toolsAllowed} />
                   {!seat.available && <small data-testid="conf-seat-reason">{seat.reason || "Unavailable"}</small>}
                 </div>
                 <button disabled={!enabled} aria-label={`Add ${seat.label}`} onClick={() => changeLineup(indices, seat)}>+ Add</button>
@@ -283,7 +289,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               {lineup.map((seat, i) => (
                 <li key={i} data-testid="conf-lineup-seat" data-model={seat.model} draggable={!locked} onDragOver={acceptDrop} onDrop={event => drop(event, i)}
                   onDragStart={e => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData(lineupDrag, String(i)); }}>
-                  <span className="conf-number">{i + 1}</span><GuestFace family={seat.family} size={28} /><strong>{seat.label}</strong>
+                  <span className="conf-number">{i + 1}</span><GuestFace family={seat.family} size={28} />
+                  <div className="conf-seat-label"><strong>{seat.label}</strong><SearchBadge toolsAllowed={seat.toolsAllowed} /></div>
                   <div className="conf-chip-actions">
                     <button disabled={locked} aria-pressed={room.finalizer === i} aria-label={`Make seat ${i + 1} the Finalizer`} title="Finalizer" onClick={() => void edit({ finalizer: i })}>★</button>
                     <button disabled={locked || i === 0} aria-label={`Move seat ${i + 1} earlier`} onClick={() => move(i, i - 1)}>↑</button>
@@ -309,7 +316,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
                 <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p></article>
                 {round.replies.map(reply => (
                   <article className="conf-reply" data-testid="conf-reply" data-model={reply.seat.model} key={reply.seatIndex}>
-                    <header><GuestFace family={reply.seat.family} size={32} /><strong>{reply.seat.label}</strong><span>{replyLabels[reply.status]}</span></header>
+                    <header>
+                      <GuestFace family={reply.seat.family} size={32} />
+                      <div className="conf-seat-label"><strong>{reply.seat.label}</strong><SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} /></div>
+                      <span>{replyLabels[reply.status]}</span>
+                    </header>
                     {reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : reply.error && <p>{reply.error}</p>}
                   </article>
                 ))}

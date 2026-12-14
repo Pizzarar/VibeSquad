@@ -238,3 +238,97 @@ for (const phone of [false, true]) {
     }
   });
 }
+
+const BADGE_CASES = [
+  { provider: "antigravity-cli", model: "gemini-4-neon", family: "gemini", label: "Gemini 4 Neon", toolsAllowed: ["search_web"] },
+  { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5", toolsAllowed: [] },
+  { provider: "claude", model: "claude-opus-5-5", family: "claude", label: "Claude Opus 5.5" },
+];
+
+for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 844]]) {
+  test(`conference web-search badges (${device})`, async () => {
+    const context = await browser.newContext({
+      viewport: { width, height }, isMobile: device === "phone", hasTouch: device === "phone",
+    });
+    try {
+      await context.addInitScript(theme => {
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
+      }, device === "phone" ? "dark" : "light");
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const room = {
+        id: "g3", title: "Release planning", lineup: BADGE_CASES, finalizer: 2, slate: "", slateFlagged: false, archived: false,
+        rounds: [{
+          roundId: "g3-round", owner: "What should we validate before shipping?", status: "done",
+          replies: BADGE_CASES.map((seat, seatIndex) => ({
+            seatIndex, seat, toolsAllowed: seat.toolsAllowed, status: "ok", text: "Start with the release checklist.",
+            usage: { inputTokens: 10, outputTokens: 5, costUsd: null },
+          })),
+        }],
+      };
+      await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
+      await page.route("**/__vibesquad/**", route => {
+        const { pathname } = new URL(route.request().url());
+        const data = {
+          "/__vibesquad/council/seats": { seats: BADGE_CASES.map(seat => ({ ...seat, available: true })) },
+          "/__vibesquad/conference/rooms": { rooms: [{ ...room, roundCount: 1 }] },
+          "/__vibesquad/conference/rooms/g3": { room },
+        };
+        return route.fulfill({ json: { ok: true, ...data[pathname] } });
+      });
+      await page.goto(`${staticHost.baseUrl}/?demo=&team=vibesquad&view=conference&room=g3`, { waitUntil: "domcontentloaded" });
+      const screen = page.getByTestId("conference-room");
+      const badges = [];
+      for (const surface of ["conf-seat", "conf-lineup-seat", "conf-reply"]) {
+        for (const [index, seat] of BADGE_CASES.entries()) {
+          const item = screen.getByTestId(surface).filter({ hasText: seat.label });
+          await item.waitFor();
+          const badge = item.getByText("web-search on", { exact: true });
+          assert.equal(await badge.count(), index === 0 ? 1 : 0, `${surface}: ${seat.label}`);
+          if (index !== 0) continue;
+          badges.push(badge);
+          await badge.scrollIntoViewIfNeeded();
+          assert.ok(await badge.isVisible(), surface);
+          const fits = await badge.evaluate((el, surface) => {
+            const bounds = el.getBoundingClientRect();
+            const itemBounds = el.closest(`[data-testid="${surface}"]`).getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const text = range.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            const luminance = rgb => {
+              const [r, g, b] = rgb.match(/\d+/g).slice(0, 3).map(value => {
+                const channel = Number(value) / 255;
+                return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+              });
+              return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            };
+            const [dark, light] = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => a - b);
+            return parseFloat(style.fontSize) >= 12 && (light + 0.05) / (dark + 0.05) >= 4.5
+              && text.left >= bounds.left && text.right <= bounds.right
+              && text.top >= bounds.top && text.bottom <= bounds.bottom
+              && bounds.left >= Math.max(0, itemBounds.left)
+              && bounds.right <= Math.min(innerWidth, itemBounds.right)
+              && bounds.top >= 0 && bounds.bottom <= innerHeight;
+          }, surface);
+          assert.ok(fits, `${surface}: legible contrast and no clipping`);
+        }
+      }
+      assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth), "Conference fits the viewport");
+      if (process.env.CONF_G3_SHOTS) {
+        await screen.evaluate(el => { el.scrollTop = 0; });
+        const replyBadge = await badges.at(-1).boundingBox();
+        const bottom = replyBadge.y + replyBadge.height;
+        await screen.evaluate((el, offset) => { el.scrollTop = offset; }, Math.max(0, Math.ceil(bottom - height + 12)));
+        for (const badge of badges) {
+          const bounds = await badge.boundingBox();
+          assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= height, "Screenshot includes all three badges");
+        }
+        await page.screenshot({ path: join(process.env.CONF_G3_SHOTS, `g3-${device}.png`) });
+      }
+    } finally {
+      await context.close();
+    }
+  });
+}

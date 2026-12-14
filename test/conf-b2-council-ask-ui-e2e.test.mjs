@@ -20,9 +20,10 @@ const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css
 // Explicit hub RiffBot lane (like uip-u11): the phone cockpit's RiffBot tab then opens the demo hub RiffBot.
 const TEAMS_REGISTRY = { revision: "conf-b2", teams: [{ id: "vibesquad", name: "VibeSquad", color: "#b07cf5", lanes: [{ id: "riffbot", name: "RiffBot", hub: true, paths: ["VibeSquad"] }, { id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] };
 const SEATS = [
-  { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5", available: true },
+  { provider: "claude", model: "claude-sonnet-5-5", family: "claude", label: "Claude Sonnet 5.5", available: true, toolsAllowed: [] },
   { provider: "claude", model: "claude-opus-5-5", family: "claude", label: "Claude Opus 5.5", available: true },
   { provider: "gemini", model: "gemini-3-pro", family: "gemini", label: "Gemini 3 Pro", available: false, reason: "unavailable: no tools-off mode" },
+  { provider: "antigravity-cli", model: "gemini-4-neon", family: "gemini", label: "Gemini 4 Neon", available: true, toolsAllowed: ["search_web"] },
   { provider: "codex", model: "gpt-5-codex", family: "codex", label: "GPT-5 Codex", available: false, reason: "capped" },
   { provider: "opencode", model: "deepseek-v4", family: "deepseek", label: "DeepSeek V4", available: false, reason: "disabled" },
 ];
@@ -133,13 +134,21 @@ for (const theme of ["dark", "light"]) for (const [name, vp, extra] of VIEWPORTS
       await modal.locator('[data-testid="council-seat"]').first().waitFor();
       // Unavailable seats are disabled and show their exact reason.
       const seats = await modal.locator('[data-testid="council-seat"]').evaluateAll((els) => els.map((e) => ({ model: e.dataset.model, avail: e.dataset.available, disabled: e.disabled, text: e.textContent })));
-      assert.equal(seats.length, 5);
+      assert.equal(seats.length, 6);
+      const search = seats.find(seat => seat.model === "gemini-4-neon");
+      assert.match(search.text, /web-search on/);
+      assert.doesNotMatch(search.text, /No tools/);
+      for (const model of ["claude-sonnet-5-5", "claude-opus-5-5"]) {
+        const off = seats.find(seat => seat.model === model);
+        assert.match(off.text, /No tools/);
+        assert.doesNotMatch(off.text, /web-search on/);
+      }
       const g = seats.find((s) => s.model === "gemini-3-pro");
       assert.equal(g.disabled, true);
       assert.match(g.text, /unavailable: no tools-off mode/);
       assert.match(seats.find((s) => s.model === "gpt-5-codex").text, /capped/);
       assert.match(seats.find((s) => s.model === "deepseek-v4").text, /disabled/);
-      assert.equal(seats.filter((s) => !s.disabled).length, 2);
+      assert.equal(seats.filter((s) => !s.disabled).length, 3);
       // Lane chip, default question (the owner's last message), ticked context.
       assert.match(await modal.locator('[data-testid="council-lane-chip"]').innerText(), /RiffBot/);
       assert.ok((await modal.locator('[data-testid="council-question"]').inputValue()).length > 0, "question defaults to the owner's last message");

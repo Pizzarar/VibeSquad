@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./CouncilAsk.css";
 import {
-  COUNCIL_ASK_EVENT, buildPacket, fetchCouncilSeats, lastOwnerMessage, packetMeter, postCouncilAsk, sendBlocker,
+  COUNCIL_ASK_EVENT, buildPacket, fetchCouncilSeats, lastOwnerMessage, packetMeter, postCouncilAsk, sendBlocker, hasWebSearch, WEB_SEARCH_LABEL,
   type ContextMsg, type CouncilSeatsReply,
 } from "./councilAsk";
 
@@ -76,7 +76,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
           <h3 id="council-ask-title" style={{ margin: 0 }}>Ask a second model</h3>
           <span className="chip council-lane-chip" data-testid="council-lane-chip" title="The lane this ask belongs to">{laneLabel}</span>
         </div>
-        <div className="muted small council-sub">One read-only answer from a guest model, shown in this thread. It can't run tools or take actions; RiffBot sees it as untrusted text.</div>
+        <div className="muted small council-sub">One read-only answer from a guest model, shown in this thread. The guest can't take actions. RiffBot sees the answer as untrusted text.</div>
 
         <div className="council-body">
           <section aria-label="Guest">
@@ -102,6 +102,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
                     onClick={() => setSeatSel(seatKey(s))}
                   >
                     <span className="council-seat-name">{s.label}</span>
+                    <span className="council-seat-meta">{hasWebSearch(s.toolsAllowed) ? WEB_SEARCH_LABEL : "No tools"}</span>
                     <span className="council-seat-meta">{s.available ? s.provider : <span data-testid="council-seat-reason">{s.reason ?? "unavailable"}</span>}</span>
                   </button>
                 );

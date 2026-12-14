@@ -2,7 +2,10 @@
 // (server/council-ask.mjs: GET seats, GET asks, POST ask). Guest text is untrusted model output: nothing here interprets it.
 import { useCallback, useEffect, useState } from "react";
 
-export type CouncilSeat = { provider: string; model: string; family: string; label: string; available: boolean; reason?: string };
+export type CouncilSeat = { provider: string; model: string; family: string; label: string; available: boolean; toolsAllowed?: string[]; reason?: string };
+export const WEB_SEARCH_LABEL = "web-search on";
+export const hasWebSearch = (toolsAllowed?: string[]) => toolsAllowed?.includes("search_web") ?? false;
+
 export type CouncilLimits = { maxPacketChars: number; maxOutputChars: number; maxQuestionChars: number };
 export type CouncilAsk = {
   askId: string;
