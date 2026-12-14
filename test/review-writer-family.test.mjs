@@ -601,7 +601,9 @@ test("final admission crosses model spelling with role identity and profile key"
               ...(profile === "UX Review" ? { "vs.profile-derived": "model" } : {}),
             }),
           });
-          if (role !== "worker" || row.status !== "active" || profile === "UX Review") {
+          if (row.status === "off") {
+            await assert.rejects(spawn(other.family), { code: "MODEL_DISABLED", reason: "model-disabled", spawnRefused: true }, at);
+          } else if (role !== "worker" || profile === "UX Review") {
             const expected = { code: "NO_ELIGIBLE_POOL", spawnRefused: true };
             if (role !== "worker") expected.role = role;
             await assert.rejects(spawn(other.family), expected, at);

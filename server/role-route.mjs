@@ -1,7 +1,7 @@
 import { rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
 // one ladder: role default tier x stakes -> tier -> provider rung (server/stakes-ladder.mjs DEFAULT_TIER_LADDER).
-// Pure: no file reads, no globals written. The caller passes the ladders (loadTierLadder()/loadStakesLadder() for the
+// The caller may supply a routingModes snapshot and passes the ladders (loadTierLadder()/loadStakesLadder() for the
 // user override) and the capped providers. Wired into the spawn hook by P5c (server/spawn-route.mjs). Stored roles (profiles.json schema
 // v2, P5b) come in as opts.roles from server/profiles-v2.mjs loadRoles(); ROLE_TABLE is the default.
 // Legacy profile names (Workaround, removed in P5f) do NOT use the tier ladder: they replay today's routing exactly
@@ -9,8 +9,8 @@ import { rankSpill, roleRungs } from "./headroom-spill.mjs";
 import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, poolOfRun, sharedPoolAllows, registryRow, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
+import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -235,7 +235,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["provider-disabled", "inactive-or-role-tier", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "model-disabled", "inactive-or-role-tier", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**
  * @param {object}  input
@@ -263,7 +263,8 @@ const REASON_ORDER = ["provider-disabled", "inactive-or-role-tier", "modality", 
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool } = {}, opts = {}) {
+export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool } = {}, opts = {}) {
+  routingModes ??= readRoutingModes({ ...opts, profilesPath: profilesPath ?? opts.profilesPath });
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
   const exModel = nonEmpty(ex.model);
@@ -299,7 +300,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     if (!choices.has(pool)) {
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
-      const pick = roleRungs(pool, t, found?.key, rung, { writers, modality, now, lookup })[0];
+      const pick = roleRungs(pool, t, found?.key, rung, { routingModes, writers, modality, now, lookup })[0];
       choices.set(pool, pick);
     }
     return choices.get(pool);
@@ -310,9 +311,11 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     if (!p || order.includes(p)) continue;
     if (disabled.has(p)) { exclusions[p] = "disabled"; continue; }
     if (legacy) {
-      // The requested legacy profile is a pin. Only its fallback hops are automatic.
-      const row = registryRow(hops.find(h => routeProviderFamily(h.provider) === p)?.model);
-      if (p !== routeProviderFamily(hops[0]?.provider) && row && row.status !== "active") continue;
+      const hop = hops.find(h => routeProviderFamily(h.provider) === p);
+      const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER });
+      const mid = REVIEW_ROLES.has(found?.key) && legacyReviewMidRung(p, hop.model, s);
+      const target = mid?.model || (sr.apply && sr.model) || hop.model;
+      if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
     } else if (!choice(p)) {
       exclusions[p] = "inactive-or-role-tier";
       continue;
@@ -341,7 +344,8 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
   const interruptible = isInterruptibleWork({ stakes: s, kind, role: found?.key ?? role });
   const softMap = interruptible ? new Map() : softCapMap(softCaps);
   const unknownSet = interruptible ? new Set() : new Set(softCapMap(unknown).keys());
-  const modelFam = !exProvider && exModel ? routeProviderFamily(exModel) : "";
+  const pinRow = !exProvider && exModel ? modeRow(exModel) : null;
+  const modelFam = !exProvider && exModel ? pinRow?.pool || pinRow?.provider || routeProviderFamily(exModel) : "";
   let provider;
   /** R10: the walk chose `provider` (an uncapped family), so the capped ones before it were really walked past. */
   let walked = false;
@@ -349,12 +353,12 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
   let softReason = null;
   // Discard every field of a disabled pin. A quota-only pin still reaches the caller as explicit-capped.
   let disabledOverride = false;
-  if (exProvider || (modelFam && (rungs[modelFam] || order.includes(modelFam)))) {
+  if (exProvider || (modelFam && (pinRow || rungs[modelFam] || order.includes(modelFam)))) {
     provider = exProvider ? routeProviderFamily(exProvider) || exProvider : modelFam;
     // qwen-llama-pool-caps: a pin of the pool's runner with a Qwen / Llama id ("opencode" + "qwen/...") is that pool's
     // spawn: its own cap key (opencode-qwen / opencode-llama), so a pool cap stops the pin and a DeepSeek cap does not.
     if (exProvider && exModel) provider = poolOfRun(provider, exModel) || provider;
-    disabledOverride = disabled.has(provider);
+    disabledOverride = disabled.has(provider) && (routingModes.legacyDisabled || routingMode(provider, "", routingModes) !== "off");
     if (disabledOverride) {
       if (!order.length) reasons.push("provider-disabled");
     } else if (capped.has(provider)) reasons.push("explicit-capped");
@@ -374,7 +378,7 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     if (pick) {
       provider = pick.pool;
       walked = true;
-      if (provider !== order[0]) {
+      if (provider !== order[0] || (legacy && provider !== routeProviderFamily(hops[0]?.provider))) {
         reasons.push("failover");
         const head = order.slice(0, order.indexOf(provider));
         const softHit = head.find(p => !capped.has(p) && softMap.has(p));
@@ -416,7 +420,9 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     modeId = hop.modeId;
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
-    const rung = roleDef ? choice(provider) ?? fallback ?? {} : {};
+    const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
+      { routingModes, explicit: true, writers, modality, now, lookup })[0];
+    const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
     const roleMode = roleDef?.modes?.[provider] ?? (ROUTE_POOLS[provider] ? roleDef?.modes?.[ROUTE_POOLS[provider].runner] : undefined) ?? {};
@@ -436,7 +442,11 @@ export function resolveRoute({ role, lane, stakes, kind, explicit, caps, disable
     if (!supportsRequestModality(candidate.row, modality)) reasons.push("modality");
   }
 
-  if (found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
+  if (provider && !disabledOverride && (exProvider || exModel) && routingMode(provider, model, routingModes) === "off") {
+    reasons.unshift(routingMode(provider, "", routingModes) === "off" ? "provider-disabled" : "model-disabled");
+    provider = model = undefined;
+  }
+  if (provider && found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
     exclusions[provider] = "inactive-or-role-tier";
     reasons.unshift("inactive-or-role-tier");
     spill = { source: provider, exclusions };

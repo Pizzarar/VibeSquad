@@ -13,6 +13,8 @@ import {
   isProviderOverQuota,
   pickRoleProfile,
   readDisabledList,
+  readRoutingModes,
+  normalizeRoutingModes,
   resetDisabledCache,
   readCappedProviders,
   registerDefaultFailoverProfiles,
@@ -23,7 +25,7 @@ import {
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { migrateModelId } from "./model-ids.mjs";
-import { PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, rungModels, routingMode, providerModeKey, modeRow, PROVIDERS, MODEL_FAMILIES, PACK_WORKER_PROFILES, PROVIDER_IDS } from "./provider-registry.mjs";
 
 export {
   COUNTERPART_PROFILES,
@@ -370,25 +372,73 @@ export function readDisabledProviders(profilesPath) {
   return readDisabledList({ profilesPath: getProfilesPath(profilesPath) });
 }
 
-/** Set (or clear, with []) `providers.disabled`, keeping every other key of the file. The settings route authorizes the owner or Overlord. */
+export function readProviderModes(profilesPath) {
+  const { modes, modelModes } = readRoutingModes({ profilesPath: getProfilesPath(profilesPath) });
+  return { modes: { ...modes }, modelModes: { ...modelModes } };
+}
+
+function modeError(message) {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
+function checkedModes(values, model) {
+  if (!values || typeof values !== "object" || Array.isArray(values)) throw modeError("Expected a routing mode map");
+  return Object.fromEntries(Object.entries(values).map(([key, mode]) => {
+    const id = model ? modeRow(key)?.id : providerModeKey(key);
+    if (!id) throw modeError(`Unknown ${model ? "model" : "provider or route pool"}: ${key}`);
+    if (!["active", "manual-only", "off"].includes(mode)) throw modeError(`Invalid routing mode for ${key}`);
+    return [id, mode];
+  }));
+}
+
+/** Replace each supplied map, preserving omitted maps and unrelated settings.
+ * Callers doing read/modify/write hold the profiles.json file lock. */
+export function writeProviderModes(patch, profilesPath) {
+  return saveRoutingModes(profilesPath, current => ({
+    modes: patch.modes === undefined ? current.modes : checkedModes(patch.modes, false),
+    modelModes: patch.modelModes === undefined ? current.modelModes : checkedModes(patch.modelModes, true),
+  }));
+}
+
 export function writeDisabledProviders(list, profilesPath) {
+  const keys = (Array.isArray(list) ? list : []).map(x => String(x ?? "").trim().toLowerCase())
+    .filter(x => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(x) || providerModeKey(x));
+  const off = checkedModes(Object.fromEntries(keys.map(id => [id, "off"])), false);
+  saveRoutingModes(profilesPath, ({ modes, modelModes }) => ({
+    modes: { ...Object.fromEntries(Object.entries(modes).filter(([, mode]) => mode !== "off")), ...off },
+    modelModes,
+  }));
+  return Object.keys(off);
+}
+
+function saveRoutingModes(profilesPath, update) {
   const targetPath = getProfilesPath(profilesPath);
-  const clean = [...new Set((Array.isArray(list) ? list : []).map((x) => String(x ?? "").trim().toLowerCase()).filter((x) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(x)))];
   let doc = {};
   if (existsSync(targetPath)) {
     const res = readJsonFileWithBom(targetPath, { label: "~/.vibesquad/profiles.json", fallback: null, recordWarning: true });
-    if (!res.ok || !res.data) throw new Error("profiles.json is unreadable; fix it before changing providers.disabled");
+    if (!res.ok || !res.data) throw new Error("profiles.json is unreadable; fix it before changing routing modes");
     doc = Array.isArray(res.data) ? { profiles: res.data } : res.data;
   }
   const providers = doc.providers && typeof doc.providers === "object" && !Array.isArray(doc.providers) ? { ...doc.providers } : {};
-  if (clean.length) providers.disabled = clean;
+  const settings = update(normalizeRoutingModes(providers));
+  // Count only actual automatic rungs. A trial, guest-only or unlisted
+  // model on an otherwise enabled runner cannot keep the router alive.
+  const active = Object.entries(DEFAULT_TIER_LADDER).some(([pool, tiers]) =>
+    Object.values(tiers).some(rung => rungModels(rung).some(({ model }) => routingMode(pool, model, settings) === "active")));
+  if (!active) throw modeError("At least one auto-routable model must remain active");
+  for (const key of ["modes", "modelModes"]) {
+    if (Object.keys(settings[key]).length) providers[key] = settings[key];
+    else delete providers[key];
+  }
+  const disabled = Object.keys(settings.modes).filter(id => settings.modes[id] === "off");
+  if (disabled.length) providers.disabled = disabled;
   else delete providers.disabled;
   const next = { ...doc };
   if (Object.keys(providers).length) next.providers = providers;
   else delete next.providers;
   writeSettingsAtomic(targetPath, next);
   resetDisabledCache();
-  return clean;
+  return settings;
 }
 
 function writeProfilesFile(targetPath, profiles) {

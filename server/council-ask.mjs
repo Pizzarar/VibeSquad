@@ -23,7 +23,7 @@ import { isForbiddenRealUserHome, underTestRunner } from "./test-guard.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { PROVIDERS, GUEST_PARSERS, hasValidToolsOffProof, localRouteOf } from "./provider-registry.mjs";
-import { isProfileDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
+import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
 export const MAX_OUTPUT_CHARS = 2_500; // ~500 tokens
@@ -56,7 +56,7 @@ export function guestSeats(capOpts = {}) {
       const route = guestEntry(seat, opts);
       seat.pricing = priceFor(row.id);
       seat.priceKind = seat.pricing ? (seat.pricing.input || seat.pricing.output ? "priced" : "free") : "unknown";
-      if (isProfileDisabled(seat, opts)) seat.reason = "disabled";
+      if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
       else if (isProviderOverQuota(spawnFamily(provider, row.id), [], undefined, opts).overQuota) seat.reason = "capped";
       else if (!hasValidToolsOffProof(route) || !["cli", "http"].includes(route.oneShotGuest?.kind)) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;

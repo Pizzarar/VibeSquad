@@ -407,10 +407,10 @@ test("L2: a fallback lead / Buddy outside the item's Squad is refused", () => {
 test("assistant uses the registry cheap model and observes provider disable for new calls", async () => {
   const { DEFAULT_TIER_LADDER, PROVIDERS } = await import("../server/provider-registry.mjs");
   const { id: provider } = Object.values(PROVIDERS).find(p => p.oneShotToolsOff);
-  const disabledProviders = [provider];
+  const providerOptions = { disabledProviders: [provider] };
   const calls = [];
   const assistant = asst.createDecisionAssistant({
-    providerOptions: { disabledProviders },
+    providerOptions,
     hasKey: () => true,
     runModel: (req) => {
       calls.push(req);
@@ -420,7 +420,11 @@ test("assistant uses the registry cheap model and observes provider disable for 
   const items = [{ id: "ny-acme", squad: "alpha", lane: "ui", rawText: "ask", ask: "ask", structured: false, alts: [] }];
   await assistant.enrich(items);
   assert.equal(assistant.calls(), 0);
-  disabledProviders.pop();
+  providerOptions.disabledProviders.pop();
+  providerOptions.modes = { [provider]: "manual-only" };
+  await assistant.enrich(items);
+  assert.equal(assistant.calls(), 0);
+  providerOptions.modes = {};
   await assistant.enrich(items);
   assert.equal(assistant.calls(), 1);
   assert.equal(calls[0].provider, provider);

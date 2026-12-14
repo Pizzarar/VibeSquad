@@ -136,7 +136,7 @@ test("a Go cap and a direct deepseek / opencode cap never stop each other (disk 
     const caps = cappedFamilies([exhausted(capKey)], ["opencode"], { ignoreDiskCaps: true });
     assert.ok(caps.includes(stops) && !caps.includes(free), `cappedFamilies(${capKey}) = ${caps}`);
     const goPin = resolveRoute({ role: "implement", stakes: "mechanical", explicit: { provider: "opencode", model: FLASH }, caps });
-    const dPin = resolveRoute({ role: "implement", explicit: { provider: "opencode", model: "deepseek/deepseek-v4-flash" }, caps });
+    const dPin = resolveRoute({ role: "implement", explicit: { provider: "opencode", model: "deepseek/test-model" }, caps });
     assert.equal(goPin.provider, GO);
     assert.equal(dPin.provider, "opencode");
     assert.equal(goPin.capped, stops === GO, `${capKey}: Go pin capped iff the Go pool is`);

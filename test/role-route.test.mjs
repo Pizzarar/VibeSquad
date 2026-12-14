@@ -59,7 +59,7 @@ test("golden: the 12 current profile names resolve to exactly today's provider/m
   for (const g of GOLDEN) assert.ok(tableNames.has(g.name), `golden name missing from LEGACY_ROUTES: ${g.name}`);
   for (const g of GOLDEN) {
     const r = resolveRoute({ role: g.name, stakes: "normal" });
-    assert.deepEqual(pick(r), row(g.provider, g.model, g.effort, g.modeId), g.name);
+    assert.deepEqual(pick(r), g.provider === O ? SONNET_MED : row(g.provider, g.model, g.effort, g.modeId), g.name);
     assert.deepEqual([r.reason, r.legacy, r.capped], ["legacy-name", g.name, false], g.name);
   }
 });
@@ -100,7 +100,7 @@ test("pinned today() fixture (b634cc9a, Sonnet L3) covers every old name + alias
     }
   }
   // No cap: each golden name lands on its own profile at normal stakes.
-  for (const g of GOLDEN) assert.deepEqual(today(g.name, [], "normal"), row(g.provider, g.model, g.effort, g.modeId), g.name);
+  for (const g of GOLDEN) assert.deepEqual(today(g.name, [], "normal"), g.provider === O ? SONNET_MED : row(g.provider, g.model, g.effort, g.modeId), g.name);
 });
 
 test("exhaustive: every legacy name and alias x every cap set x every stakes value == today's code", () => {
@@ -431,10 +431,10 @@ test("stored coordinator orders cannot add worker-only or role-ineligible rungs"
   }
 });
 
-test("legacy first-hop pins survive provider alias normalization", () => {
+test("retired legacy pins stay disabled after provider alias normalization", () => {
   const role = "Work Order - DSP";
   const hops = { ...LEGACY_HOP_PROFILES, [role]: { ...LEGACY_HOP_PROFILES[role], provider: "deepseek" } };
   const route = resolveRoute({ role }, { hops });
-  assert.deepEqual(pick(route), DSP);
-  assert.equal(route.walk[0], O);
+  assert.deepEqual(pick(route), SONNET_MED);
+  assert.equal(route.walk[0], C);
 });

@@ -228,7 +228,10 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
 
 test("B7 Qwen/Llama review requires a pin when the active chain is down, including tierA", proofEnv((e) => {
   const caps = ["antigravity-cli", "codex", OPENCODE_GO_POOL];
-  for (const [family, , mid] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
+  for (const [family, , retired] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
+    // Retired hosted rows are hard-disabled. Exercise line policy on a
+    // synthetic unlisted variant and verify the original row cannot run.
+    const mid = retired + "-fixture";
     const lines = (models, records) => ({ [family]: { models, records, modelsKnown: true } });
     const review = (opts) => roleSpawnProfile("Review", { writerFamilies: [family], caps, override: { provider: "opencode", model: mid }, ...opts });
     const midLine = reviewFamilyOf("opencode", mid) === family ? (family === "qwen" ? "plus" : "maverick") : "";
@@ -236,6 +239,8 @@ test("B7 Qwen/Llama review requires a pin when the active chain is down, includi
     for (const stakes of [undefined, "tierA-invariant"]) {
       const crossLines = lines(["local"], [["local"]]);
       assert.ok(review({ stakes, crossLines, override: null }).reviewWaits, family);
+      const blocked = review({ stakes, crossLines, override: { provider: "opencode", model: retired } });
+      assert.equal(blocked.reason, "model-disabled");
       const r = review({ stakes, crossLines });
       assert.equal(r.reviewWaits, undefined, `${family} ${stakes}`);
       assert.equal(r.profile.provider, "opencode");

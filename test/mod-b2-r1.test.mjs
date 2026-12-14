@@ -101,7 +101,7 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   assert.equal(ok.status, 200, ok.text);
   assert.deepEqual(ok.json.disabled, ["claude"]);
   const doc = JSON.parse(readFileSync(PROFILES, "utf8"));
-  assert.deepEqual(doc.providers, { other: 1, disabled: ["claude"] });
+  assert.deepEqual(doc.providers, { other: 1, disabled: ["claude"], modes: { claude: "off" } });
   assert.equal(doc.keep, "me");
   assert.equal(doc.profiles.length, 1);
   assert.deepEqual((await as("read-only", "GET")).json.disabled, ["claude"]);

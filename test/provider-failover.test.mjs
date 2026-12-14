@@ -237,7 +237,7 @@ test("7. canonical role/tier names resolve to their primary profiles", () => {
   assert.equal(resolveProfileWithFailover("RiffBot", DEFAULT_PACK_PROFILES, []).profile.name, "Brainstorm - Claude");
   assert.equal(resolveProfileWithFailover("Reviewer", DEFAULT_PACK_PROFILES, []).profile.name, "Review - Gemini");
   assert.equal(resolveProfileWithFailover("Fast", DEFAULT_PACK_PROFILES, []).profile.name, "Pre-check - Flash");
-  assert.equal(resolveProfileWithFailover("Coder", DEFAULT_PACK_PROFILES, []).profile.name, "Work Order - DSP");
+  assert.equal(resolveProfileWithFailover("Coder", DEFAULT_PACK_PROFILES, []).profile.name, "Implement - Sonnet");
 
   // Also via findProfile in server/profiles.mjs and when stored profiles list is trimmed
   assert.equal(findProfile("Lead", DEFAULT_PACK_PROFILES)?.name, "Lead - Gemini");

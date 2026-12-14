@@ -413,3 +413,27 @@ test(
     assert.equal(creates[2].env[PROVIDER_PIN_ENV], "1");
   }),
 );
+
+test("final admission honors explicit manual pins and rejects disabled canonical model and provider", withEnv(async () => {
+  const { writeProviderModes } = await import("../server/profiles.mjs");
+  const h = harness({ usage: PROVIDER_IDS.map(id => ({ id, usedPct: 10 })) });
+  const provider = "codex";
+  const model = "gpt-6.2-sol";
+  const explicit = () => h.spawn({ provider, model }, { labels: LABELS("Implement", OV(provider, model)) });
+  try {
+    writeProviderModes({ modes: { [provider]: "manual-only" } });
+    const auto = await h.spawn({ provider, model }, { labels: LABELS("Implement", { "vs.profile-derived": "model" }) });
+    assert.notEqual(auto.config.provider, provider);
+    assert.equal((await explicit()).config.model, model);
+    writeProviderModes({ modes: {}, modelModes: { [model]: "manual-only" } });
+    assert.equal((await explicit()).config.model, model);
+    writeProviderModes({ modelModes: { [model]: "off" } });
+    await assert.rejects(explicit, { code: "MODEL_DISABLED", reason: "model-disabled" });
+    await assert.rejects(() => h.spawn({ provider, model: model + "[high]" }, { labels: LABELS("Implement", { "profile-override": "1" }) }),
+      { code: "MODEL_DISABLED", reason: "model-disabled" });
+    writeProviderModes({ modes: { [provider]: "off" }, modelModes: {} });
+    await assert.rejects(explicit, { code: "PROVIDER_DISABLED", reason: "provider-disabled" });
+  } finally {
+    h.stop();
+  }
+}));

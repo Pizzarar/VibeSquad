@@ -57,9 +57,13 @@ export function today(name, caps, stakes) {
   const i = byCaps[capKey]?.[stakes === undefined ? "(none)" : stakes];
   if (i === undefined) throw new Error(`no pinned golden row for ${name} caps=[${caps}] stakes=${stakes}`);
   const [provider, pinnedModel, effort, modeId] = TODAY_FIXTURE.rows[i];
-  if (provider === O && TODAY_FIXTURE.rows[byCaps[""].normal][0] !== O) return today(name, [...caps, O], stakes);
+  // M1: retired direct models cannot run even on the first legacy hop.
+  // Their first active fallback is Sonnet, also the all-capped diagnostic.
+  if (provider === O) {
+    if (!caps.includes(O)) return today(name, [...caps, O], stakes);
+    return today("Implement - Sonnet", [], stakes);
+  }
   let model = pinnedModel === "gemini-4-neon-low" ? "gemini-4-hydrogen-low" : pinnedModel;
-  if (provider === O) return row(...TODAY_FIXTURE.rows[byCaps[""].normal]);
   if (stakes === "mechanical" && provider === C) {
     if (pinnedModel !== A2_CLAUDE_MECHANICAL_FROM || effort !== "low") {
       throw new Error(`A2 delta: pinned claude mechanical row for ${name} caps=[${caps}] is ${pinnedModel}/${effort}, not Sonnet/low`);

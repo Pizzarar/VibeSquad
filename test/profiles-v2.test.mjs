@@ -90,10 +90,14 @@ function today(name, caps, stakes) {
   // These named routes have migration-specific hops. Stored-profile failover
   // filters by role fit and can refuse while the route preview still has a hop.
   let fallback;
-  if (caps.includes(C) && !caps.includes(A) && name === "UX Reviewer - Opus") {
+  if (caps.includes(C) && caps.includes(A) && name.endsWith(" - DSP")) {
+    fallback = "Lead - Gemini";
+  } else if (caps.includes(C) && caps.includes(A) && name.endsWith(" - DSF")) {
+    fallback = name === "Audit - DSF" ? "Scout - Flash" : "Pre-check - Flash";
+  } else if (caps.includes(C) && !caps.includes(A) && name === "UX Reviewer - Opus") {
     fallback = "Review - Gemini";
   } else if (caps.includes(A) && !caps.includes(C) &&
-    (name === "Scout - Flash" || (name === "Audit - DSF" && caps.includes(O)))) {
+    (name === "Scout - Flash" || name === "Audit - DSF")) {
     fallback = "Implement - Sonnet";
   }
   const p = fallback
