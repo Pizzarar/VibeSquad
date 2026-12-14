@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  assetKey, centerImage, darkroomCloseAction, darkroomUrl, filterMedia, generatedMediaUrl, groupMedia, imageToStage, indexGeneratedMedia, indexMedia,
-  panStage, readDarkroomProject, resolvePromotedAsset, stageToImage, zoomStage,
+  assetKey, centerImage, darkroomCloseAction, darkroomUrl, filterMedia, generatedMediaUrl, groupMedia, imageToStage, indexGeneratedMedia, indexMedia, initialMediaPages,
+  GROUP_PAGE_SIZE, INITIAL_VISIBLE_ASSETS, panStage, readDarkroomProject, resolvePromotedAsset, sliceMediaPage, stageToImage, zoomStage,
 } from "../src/darkroomLogic.ts";
 import { listFilesAsync, handleFileList } from "../server/file-search.mjs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -19,6 +19,33 @@ test("indexes supported media case-insensitively and filters against relative pa
   assert.equal(groupMedia(assets, true).get("Art").length, 15);
   assert.deepEqual(groupMedia(assets, true).get("").map(({ name }) => name), ["poster.png"]);
   assert.deepEqual(groupMedia(assets, false).get(""), assets);
+});
+
+test("opens small folder groups in order and reserves room for a selection past the browse budget", () => {
+  const small = groupMedia(indexMedia(["a/one.png", "b/two.png"]), true);
+  assert.deepEqual([...initialMediaPages(small, "")], [["a", 1], ["b", 1]]);
+
+  const paths = [...Array.from({ length: 40 }, (_, i) => `a/${i}.png`),
+    ...Array.from({ length: 30 }, (_, i) => `b/${i}.png`), "c/selected.png"];
+  const groups = groupMedia(indexMedia(paths), true);
+  assert.deepEqual([...initialMediaPages(groups, "   ")], [["a", 40]]);
+  assert.deepEqual([...initialMediaPages(groups, " png ")], [["a", 40], ["b", 30], ["c", 1]]);
+  assert.deepEqual([...initialMediaPages(groups, "", "project:c/selected.png")], [["a", 40], ["c", 1]]);
+
+  const large = groupMedia(indexMedia([...Array.from({ length: 120 }, (_, i) => `a/${i}.png`), "b/selected.png"]), true);
+  assert.deepEqual([...initialMediaPages(large, "")], [["a", INITIAL_VISIBLE_ASSETS]]);
+  assert.deepEqual([...initialMediaPages(large, "", "project:b/selected.png")], [["a", INITIAL_VISIBLE_ASSETS - 1], ["b", 1]]);
+  assert.deepEqual([...initialMediaPages(large, "png")], [["a", GROUP_PAGE_SIZE], ["b", 1]]);
+});
+
+test("slices the first page, grows in batches, and includes a selection beyond the page", () => {
+  const entries = indexMedia(Array.from({ length: 140 }, (_, i) => `a/${String(i).padStart(3, "0")}.png`));
+  assert.deepEqual(sliceMediaPage(entries, GROUP_PAGE_SIZE), entries.slice(0, 60));
+  assert.deepEqual(sliceMediaPage(entries, GROUP_PAGE_SIZE * 2), entries.slice(0, 120));
+  assert.deepEqual(sliceMediaPage(entries, GROUP_PAGE_SIZE * 3), entries);
+  const selected = assetKey(entries[130]);
+  assert.deepEqual(sliceMediaPage(entries, GROUP_PAGE_SIZE, selected), [...entries.slice(0, 59), entries[130]]);
+  assert.deepEqual(sliceMediaPage(entries, GROUP_PAGE_SIZE * 3, selected), entries);
 });
 
 test("creates an exclusive ?dr= takeover and preserves the underlying URL on close", () => {

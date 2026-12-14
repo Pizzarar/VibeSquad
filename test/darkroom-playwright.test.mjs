@@ -382,3 +382,87 @@ test("Darkroom project and generated media support navigation, annotations, crop
     assert.deepEqual(errors, []);
   });
 });
+
+test("Darkroom batches a large grouped and flat media bin", { timeout: 75000 }, async (t) => {
+  const pw = resolvePlaywright({ npx: false });
+  const exe = findBrowser();
+  assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
+  const filesIn = (folder, count) =>
+    Array.from({ length: count }, (_, i) => `${folder}/clip-${String(i).padStart(3, "0")}.ogg`);
+  const first = filesIn("alpha", 125);
+  const second = filesIn("beta", 90);
+  const promotedTo = second.at(-1);
+  const generated = { source: "generated", path: "draft/clip.ogg", promotedTo };
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
+    const { page } = await openPage({
+      label: "darkroom-batches",
+      url: null,
+      defaultTimeout: 10000,
+      initScript: `localStorage.setItem("vs.vibeMigratedNormal", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" }));`,
+      routes: (context) => context.route("**/*", (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
+        if (pathname === "/__vibesquad/runner/events") {
+          return route.fulfill({ contentType: "text/event-stream", body: 'data: {"kind":"roster","agents":[]}\n\n' });
+        }
+        if (pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
+        if (pathname === "/api/teams") return route.fulfill({ json: { teams: [project], revision: "darkroom" } });
+        if (pathname.startsWith("/api/storybook/")) return route.fulfill({ status: 404 });
+        if (pathname === "/__vibesquad/files") return route.fulfill({
+          json: { cwd: "/fixture/VibeSquad", files: [...first, ...second], truncated: false },
+        });
+        if (pathname === "/__vibesquad/darkroom/generated") return route.fulfill({
+          json: { items: [generated], counts: { generated: 1, scratch: 0, repoScratch: 0 }, truncated: false },
+        });
+        if (pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
+        if (pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
+        return route.continue();
+      }),
+    });
+    await page.goto(`${baseUrl}/?team=${project.id}`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("project-tab-darkroom").click();
+    const bin = page.getByRole("complementary", { name: "Media bin" });
+    const rows = bin.locator(".dr-asset");
+    const alpha = bin.getByRole("button", { name: "alpha (125)", exact: true });
+    const beta = bin.getByRole("button", { name: "beta (90)", exact: true });
+    const draft = bin.getByRole("button", { name: "draft (1)", exact: true });
+    await draft.waitFor({ state: "attached" });
+    assert.equal(await rows.count(), 60);
+    assert.equal(await alpha.getAttribute("aria-expanded"), "true");
+    assert.equal(await beta.getAttribute("aria-expanded"), "false");
+
+    const moreAlpha = bin.getByRole("button", { name: "Show more (65 remaining)", exact: true });
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+      for (const control of [alpha, moreAlpha]) {
+        assert.equal(await control.evaluate((button) => getComputedStyle(button).backgroundColor), "rgb(51, 37, 92)");
+      }
+    }
+
+    await beta.click();
+    assert.equal(await beta.getAttribute("aria-expanded"), "true");
+    assert.equal(await rows.count(), 120);
+    await bin.getByRole("button", { name: "Show more (30 remaining)", exact: true }).click();
+    assert.equal(await rows.count(), 150);
+    await beta.click();
+    assert.equal(await beta.getAttribute("aria-expanded"), "false");
+
+    const search = bin.getByRole("searchbox");
+    await search.fill("clip");
+    for (const folder of [alpha, beta, draft]) assert.equal(await folder.getAttribute("aria-expanded"), "true");
+    assert.equal(await rows.count(), 121);
+    await bin.getByRole("button", { name: generated.path, exact: true }).click();
+    await page.getByRole("button", { name: `Promoted to ${promotedTo}` }).click();
+    assert.equal(await beta.getAttribute("aria-expanded"), "true");
+    const selectedRow = bin.getByRole("button", { name: promotedTo, exact: true });
+    assert.equal(await selectedRow.getAttribute("aria-pressed"), "true");
+    assert.equal(await rows.count(), 60);
+
+    await bin.getByRole("button", { name: "Group by folder" }).click();
+    assert.equal(await rows.count(), 60);
+    assert.equal(await selectedRow.getAttribute("aria-pressed"), "true");
+    await bin.getByRole("button", { name: "Show more (155 remaining)", exact: true }).click();
+    assert.equal(await rows.count(), 120);
+  });
+});

@@ -12,8 +12,8 @@ import type { TeamView } from "./teams";
 import { useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import {
-  assetKey, centerImage, filterMedia, generatedMediaUrl, groupMedia, indexGeneratedMedia, indexMedia,
-  panStage, resolvePromotedAsset, roundToken, zoomStage,
+  assetKey, centerImage, filterMedia, generatedMediaUrl, groupMedia, indexGeneratedMedia, indexMedia, initialMediaPages,
+  GROUP_PAGE_SIZE, panStage, resolvePromotedAsset, roundToken, sliceMediaPage, zoomStage,
   type GeneratedAssetIndex, type MediaAsset, type MediaKind, type Point, type Size, type SourceFilter, type StageTransform,
 } from "./darkroomLogic";
 import { vsListProjectMedia, vsReadMedia } from "./vsFiles";
@@ -367,6 +367,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<MediaKind | "all">("all");
   const [folders, setFolders] = useState(true);
+  const [folderOverrides, setFolderOverrides] = useState(() => new Map<string, boolean>());
+  const [pageSizes, setPageSizes] = useState(() => new Map<string, number>());
   const [selected, setSelected] = useState("");
   const [image, setImage] = useState<HTMLImageElement>();
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
@@ -407,6 +409,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const manifestKinds = useMemo(() => [...new Set(generatedAssets.flatMap(({ manifest }) => manifest?.kind || []))].sort(), [generatedAssets]);
   const groups = useMemo(() => groupMedia(filterMedia(assets, search, kind, source, manifestKind), folders),
     [assets, search, kind, source, manifestKind, folders]);
+  const query = search.trim().toLowerCase();
+  const initialPages = useMemo(() => initialMediaPages(groups, query, selected), [groups, query, selected]);
   const asset = assets.find((item) => assetKey(item) === selected);
   const selectAsset = (item: MediaAsset) => {
     const key = assetKey(item);
@@ -419,6 +423,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     setSearch("");
     setKind("all");
     setManifestKind("");
+    setFolderOverrides((current) => new Map(current).set(JSON.stringify(["", item.folder]), true));
     selectAsset(item);
   };
   const { annotations, selectedId } = annotationsByPath.get(selected) ?? emptyAnnotations;
@@ -487,11 +492,31 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
               : source === "generated" && generatedIndex === undefined ? <p className="dr-bin-status" role="status">Indexing generated media…</p>
               : source === "generated" && !generatedAssets.length ? <p className="dr-bin-status" role="status">No generated media available.</p>
               : groups.size === 0 ? <p className="dr-bin-status" role="status">{assets.length ? "No matching media." : "No media files found."}</p>
-              : [...groups].map(([folder, entries]) => <section key={folder}>
-                {folders && <h3 title={folder}>{folder || "Project root"}</h3>}
-                {entries.map((item) => <AssetRow key={assetKey(item)} asset={item} cwd={index.cwd} selected={assetKey(item) === selected}
-                  onSelect={() => selectAsset(item)} />)}
-              </section>)}
+              : [...groups].map(([folder, entries]) => {
+                const folderKey = JSON.stringify([query, folder]);
+                const pageKey = JSON.stringify([folders, source, kind, manifestKind, query, folder]);
+                const initialSize = initialPages.get(folder);
+                const isOpen = !folders || (folderOverrides.get(folderKey) ?? initialSize !== undefined);
+                const count = pageSizes.get(pageKey) ?? initialSize ?? GROUP_PAGE_SIZE;
+                const page = isOpen ? sliceMediaPage(entries, count, selected) : [];
+                const remaining = entries.length - page.length;
+                return <section key={folder}>
+                  {folders && <h3>
+                    <button type="button" className="dr-folder-toggle" aria-expanded={isOpen}
+                      onClick={() => setFolderOverrides((current) => new Map(current).set(folderKey, !isOpen))}>
+                      <span aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
+                      <span title={folder}>{folder || "Project root"}</span>
+                      <span>({entries.length})</span>
+                    </button>
+                  </h3>}
+                  {page.map((item) => <AssetRow key={assetKey(item)} asset={item} cwd={index.cwd} selected={assetKey(item) === selected}
+                    onSelect={() => selectAsset(item)} />)}
+                  {isOpen && remaining > 0 && <button type="button" className="dr-show-more"
+                    onClick={() => setPageSizes((current) => new Map(current).set(pageKey, count + GROUP_PAGE_SIZE))}>
+                    Show more ({remaining} remaining)
+                  </button>}
+                </section>;
+              })}
           </div>
         </aside>
         <section className="dr-preview" aria-label="Media preview">
