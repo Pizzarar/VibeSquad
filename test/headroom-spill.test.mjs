@@ -7,7 +7,7 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { poolIds, roleRungs, rankSpill, spillCost } from "../server/headroom-spill.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { usageFromLimits, QUOTA_READING_MAX_AGE_MS } from "../server/limits-read.mjs";
-import { clearCustomProviders, DEFAULT_TIER_LADDER, LOCAL_MODEL_ROUTES, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
+import { clearCustomProviders, DEFAULT_TIER_LADDER, isRegionGated, LOCAL_MODEL_ROUTES, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
 import { poolQuota, resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
@@ -397,7 +397,7 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
 
 test("every caller model form uses the canonical model for final admission and modality", async t => {
   const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([, pool]) => pool.modelPrefix);
-  const rows = modelRows().filter(row => row.pool === pool);
+  const rows = modelRows().filter(row => row.pool === pool && !isRegionGated(row));
   const canonical = rows.find(row => row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
   const bare = modelPrefix.replace(/\/$/, "");
   const abbreviated = canonical.id.slice(0, canonical.id.lastIndexOf("-"));

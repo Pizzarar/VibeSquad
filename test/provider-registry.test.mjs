@@ -10,11 +10,23 @@ import {
   capAliasRoute,
   providerModelRows,
 } from "../server/providers-catalog.mjs";
-import { OPENCODE_GO_POOL, modelRows, validateModelRegistry, providerOfAlias } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, modelRows, validateModelRegistry, providerOfAlias, resolveRegisteredModel } from "../server/provider-registry.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { REVIEW_FAMILIES, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { capKin, normalizeProviderFamily, pickRoleProfile } from "../server/provider-failover.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
+
+test("resolveRegisteredModel skips region-gated prefix matches and preserves exact pins", () => {
+  const prefix = resolveRegisteredModel("opencode", "opencode-go");
+  assert.match(prefix.model, /^opencode-go\//);
+  assert.equal(prefix.row?.status, "active");
+  assert.equal(prefix.row.regionGated, undefined);
+
+  const gatedId = "opencode-go/deepseek-v4-pro";
+  const pin = resolveRegisteredModel("opencode", gatedId);
+  assert.equal(pin.model, gatedId);
+  assert.equal(pin.row?.regionGated, "china");
+});
 
 test("reviewFamilyOf: every provider x model row in the registry resolves to the row's family", () => {
   const rows = providerModelRows();

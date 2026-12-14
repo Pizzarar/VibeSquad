@@ -691,7 +691,8 @@ export function resolveRegisteredModel(provider, model, effort) {
   const request = String(model ?? "").trim();
   const route = normalizeProviderFamily(provider);
   const runner = ROUTE_POOLS[route]?.runner ?? route;
-  const catalog = registry.filter(row => row.provider === runner);
+  // Keep explicit region-gated pins visible to admission, but skip them for prefix requests.
+  const catalog = registry.filter(row => row.provider === runner && (!isRegionGated(row) || routeId(row) === request));
   const id = request && resolveModelRequest(request, catalog.map(row => ({ id: routeId(row) })), effort);
   const resolved = id || request;
   const row = registryRow(resolved);
