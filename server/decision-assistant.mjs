@@ -32,7 +32,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { NEEDS_YOU_KIND_SET, NEEDS_YOU_MAX_ALTS, NEEDS_YOU_MAX_FIELD, validateNeedsYouFields } from "./needs-you-fields.mjs";
-import { DEFAULT_TIER_LADDER, PROVIDERS } from "./provider-registry.mjs";
+import { DEFAULT_TIER_LADDER, getAllowedGuestTools, PROVIDERS } from "./provider-registry.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
 import { oneShotReviewRun } from "./providers-catalog.mjs";
 import { underTestRunner } from "./test-guard.mjs";
@@ -96,6 +96,11 @@ export function mayGroup(a, b) {
   if (sameSquad(a, b)) return true;
   const t = topicOf(a);
   return Boolean(t) && t === topicOf(b);
+}
+
+/** The assistant requires a model covered by a zero-tool probe, even where guests may search. */
+export function hasZeroToolProof(entry, model) {
+  return Boolean(model) && getAllowedGuestTools(entry, model)?.length === 0;
 }
 
 /** Check the selected CLI's key or login files. Never run a real call under a test runner. */
@@ -311,9 +316,10 @@ export function createDecisionAssistant({
     const todo = open.filter((i) => !hold?.has(i.id) && !pending.has(i.id) && !hit(i.id)).slice(0, ASSIST_MAX_PER_CALL);
     if (!todo.length) return null;
     let route;
-    for (const { id: provider, oneShotToolsOff } of Object.values(PROVIDERS)) {
+    for (const entry of Object.values(PROVIDERS)) {
+      const provider = entry.id;
       const model = DEFAULT_TIER_LADDER[provider]?.cheap?.model;
-      if (!oneShotToolsOff || !model || isProfileDisabled({ provider, model }, providerOptions)) continue;
+      if (!hasZeroToolProof(entry, model) || isProfileDisabled({ provider, model }, providerOptions)) continue;
       let keyed = false;
       try { keyed = Boolean(hasKey(provider)); } catch { keyed = false; }
       if (keyed) {

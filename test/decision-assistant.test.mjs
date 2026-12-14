@@ -25,6 +25,7 @@ const { getLocalToken } = await import("../server/auth.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const dec = await import("../server/decisions.mjs");
 const asst = await import("../server/decision-assistant.mjs");
+const { DEFAULT_TIER_LADDER, getAllowedGuestTools, PROVIDERS } = await import("../server/provider-registry.mjs");
 
 const NOW = Date.now();
 const iso = (hoursAgo) => new Date(NOW - hoursAgo * 3600_000).toISOString();
@@ -404,14 +405,32 @@ test("L2: a fallback lead / Buddy outside the item's Squad is refused", () => {
   assert.equal(dec.resolveAnswerTarget(item, AGENTS, TEAMS, (_a, { role }) => (role === "lead" ? AGENTS[0] : null)).via, "lead");
 });
 
+test("assistant rejects unprobed models and guests with web search even when keyed", async () => {
+  const entry = PROVIDERS["antigravity-cli"];
+  const cheap = DEFAULT_TIER_LADDER[entry.id].cheap.model;
+  assert.equal(getAllowedGuestTools(entry, cheap), null);
+  for (const model of entry.oneShotGuest.models) {
+    assert.deepEqual(getAllowedGuestTools(entry, model), ["search_web"]);
+    assert.equal(asst.hasZeroToolProof(entry, model), false);
+  }
+  const assistant = asst.createDecisionAssistant({
+    hasKey: provider => provider === entry.id,
+    runModel: stubModel().run,
+  });
+  await assistant.enrich([{ id: "ny-search", rawText: "ask", ask: "ask", structured: false, alts: [] }]);
+  assert.equal(assistant.calls(), 0);
+});
+
 test("assistant uses the registry cheap model and observes provider disable for new calls", async () => {
-  const { DEFAULT_TIER_LADDER, PROVIDERS } = await import("../server/provider-registry.mjs");
-  const { id: provider } = Object.values(PROVIDERS).find(p => p.oneShotToolsOff);
+  const { id: provider } = Object.values(PROVIDERS).find(entry => {
+    const model = DEFAULT_TIER_LADDER[entry.id]?.cheap?.model;
+    return model && getAllowedGuestTools(entry, model)?.length === 0;
+  });
   const providerOptions = { disabledProviders: [provider] };
   const calls = [];
   const assistant = asst.createDecisionAssistant({
     providerOptions,
-    hasKey: () => true,
+    hasKey: id => id === provider,
     runModel: (req) => {
       calls.push(req);
       return stubModel().run(req);
