@@ -27,8 +27,20 @@ import {
 import { publicRelayEndpoint } from "./relay-link.mjs";
 import { loadUserSettings, normalizeRelaySettings } from "./user-settings.mjs";
 import { EventEmitter } from "node:events";
+import { GUEST_TIMEOUT_MS } from "./council-ask.mjs";
+import { MAX_LINEUP_SEATS, SEAT_TIMEOUT_MS } from "./conference-room.mjs";
 
 const KEY_POLL_MS = 10_000;
+const GUEST_RESPONSE_GRACE_MS = 30_000;
+
+export function relayGuestTimeout(method, path) {
+  if (method !== "POST") return;
+  const pathname = path.split("?", 1)[0];
+  if (pathname === "/__vibesquad/council/ask") return GUEST_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
+  if (/^\/__vibesquad\/conference\/(?:rooms\/)?[\w-]+\/round$/.test(pathname)) {
+    return MAX_LINEUP_SEATS * SEAT_TIMEOUT_MS + GUEST_RESPONSE_GRACE_MS;
+  }
+}
 // Logged tunnel events. `reconnect-scheduled` only on the first failed dial (one line when the relay goes away, not one per
 // backoff cycle); `denied` logs the path without its query (a relayed `/pair?code=` attempt must not print a live code).
 const LOGGED_EVENTS = new Set(["connected", "connect-error", "reconnect-scheduled", "revoked-on-dispatch", "denied", "evicted-unauthenticated", "backpressure-overflow", "session-error", "rekey", "ws-open-error"]);
@@ -67,7 +79,7 @@ export function createRelayWiring({
   if (typeof requestListener !== "function") throw new Error("relay wiring needs the server request listener");
 
   const shims = new Map(); // cid -> socket shim registered with auth.mjs trackSocket (X1 wire M1)
-  const handleHttp = createInProcessDispatcher(requestListener);
+  const handleHttp = createInProcessDispatcher(requestListener, { timeoutForRequest: relayGuestTimeout });
   const openWs = createInProcessStreamBridge(requestListener);
   const callbacks = {
     // Same code path as GET /pair on the LAN: one-shot code, per-minter replacement, E4b pending for device-minted codes.

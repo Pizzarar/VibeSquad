@@ -413,7 +413,7 @@ export function createSyntheticResponse() {
 }
 
 /** Adapts a node (req, res) request listener into the tunnel's handleHttp, fully in-process. */
-export function createInProcessDispatcher(requestListener, { timeoutMs = 60_000, maxBodyBytes } = {}) {
+export function createInProcessDispatcher(requestListener, { timeoutMs = 60_000, timeoutForRequest, maxBodyBytes } = {}) {
   return ({ method, path, headers, body, deviceId }) =>
     new Promise((resolve) => {
       const req = createSyntheticRequest({ method, path, headers, body, deviceId });
@@ -427,7 +427,7 @@ export function createInProcessDispatcher(requestListener, { timeoutMs = 60_000,
         clearTimeout(timer);
         resolve(status ? { status, headers: {}, body: Buffer.alloc(0) } : res.result());
       };
-      timer = setTimeout(() => finish(504), timeoutMs);
+      timer = setTimeout(() => finish(504), timeoutForRequest?.(method, path) ?? timeoutMs);
       res.on("finish", () => finish());
       res.on("error", () => finish(502));
       Promise.resolve(requestListener(req, res)).catch(() => finish(500));

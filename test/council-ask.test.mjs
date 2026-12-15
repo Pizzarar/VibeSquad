@@ -135,7 +135,7 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
 
 test("timeout: stored as timeout with no text, the in-flight lock is released", async () => {
   service = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 40, capOpts, baseHome: HOME });
-  behave = () => {}; // never answers
+  behave = c => c.stdout.emit("data", jsonOut("partial")); // never closes
   const r = await post();
   assert.equal(r.status, 200);
   assert.equal(r.body.ok, false);
@@ -418,31 +418,77 @@ test("Ollama uses the local native chat route without tools or a CLI and records
   assert.deepEqual(council.parseGuestOutput(JSON.stringify(chat)), parsed);
 });
 
-test("CLI rejects stdout beyond 256 KiB and cleans up", async () => {
+test("CLI rejects stdout beyond the raw transport safety ceiling and cleans up", async () => {
   behave = child => {
-    child.stdout.emit("data", Buffer.alloc(262_143, 0x20));
+    child.stdout.emit("data", Buffer.alloc(16 * 1024 * 1024 - 1, 0x20));
     child.stdout.emit("data", "é");
   };
   const result = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn });
   assert.equal(result.ok, false);
-  assert.equal(result.error, "guest output exceeded 262144 bytes");
+  assert.equal(result.error, "guest output exceeded 16777216 bytes");
   assert.equal(existsSync(spawns[0].options.cwd), false);
 });
 
-test("HTTP rejects and cancels a body beyond 256 KiB", async () => {
+test("Ollama HTTP preserves a long answer across body chunks above the old raw limit", async () => {
+  const guest = council.findSeat({ provider: "opencode", model: "ollama/qwen3-coder:30b" }, capOpts);
+  const content = "界".repeat(200_000);
+  const raw = Buffer.from(JSON.stringify({ message: { content }, done: true }));
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(raw.subarray(0, 30_025));
+      controller.enqueue(raw.subarray(30_025));
+      controller.close();
+    },
+  });
+  const result = await council.runGuestSeat(guest, { capOpts, fetchImpl: async () => new Response(body) });
+  assert.equal(result.ok, true);
+  assert.equal(council.parseGuestOutput(result.text, result.parserKind).text, content);
+});
+
+test("Codex collects all assistant events and agy uses the complete terminal response", () => {
+  const first = "A".repeat(20_000);
+  const last = "B".repeat(20_000);
+  const codex = [first, last].map(text => JSON.stringify({
+    type: "item.completed", item: { type: "agent_message", text },
+  })).join("\n");
+  assert.equal(council.parseGuestOutput(codex, GUEST_PARSERS.events).text, first + "\n" + last);
+  const agy = [first, last].map(text_delta => ({
+    event: "step_update", step_update: { step_type: "agent_response", text_delta },
+  }));
+  agy.push({ event: "result", result: { status: "SUCCESS", response: first + last } });
+  assert.equal(council.parseGuestOutput(agy.map(e => JSON.stringify(e)).join("\n"), GUEST_PARSERS.stream).text, first + last);
+});
+
+test("HTTP rejects and cancels bodies beyond the raw transport safety ceiling", async () => {
   const guest = council.findSeat({ provider: "opencode", model: "ollama/qwen3-coder:30b" }, capOpts);
   let cancelled = false;
   const body = new ReadableStream({
     start(controller) {
-      controller.enqueue(new Uint8Array(262_144));
+      controller.enqueue(new Uint8Array(16 * 1024 * 1024));
       controller.enqueue(new Uint8Array(1));
     },
     cancel() { cancelled = true; },
   });
   const result = await council.runGuestSeat(guest, { capOpts, fetchImpl: async () => new Response(body) });
   assert.equal(result.ok, false);
-  assert.equal(result.error, "guest output exceeded 262144 bytes");
+  assert.equal(result.error, "guest output exceeded 16777216 bytes");
   assert.equal(cancelled, true);
+});
+
+test("the default guest deadline lets a slow CLI finish after the old 90-second cutoff", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let child;
+    behave = c => { child = c; };
+    const pending = council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn });
+    await new Promise(resolve => process.nextTick(resolve));
+    t.mock.timers.tick(90_001);
+    child.stdout.emit("data", jsonOut("complete"));
+    child.emit("exit", 0);
+    assert.equal((await pending).ok, true);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test("HTTP timeout aborts fetch and caller cancellation stops a CLI and cleans up", async () => {
@@ -497,30 +543,34 @@ test("non-owner callers are refused before the handler: anonymous, agent, wrong 
   assert.equal(code, 403);
 });
 
-test("4,000- and 24,000-character guest replies are returned and stored in full", async () => {
-  for (const length of [4_000, 24_000]) {
-    const reply = "y".repeat(length);
-    behave = answers(reply);
+test("Claude replies cross stdout chunks and are stored in full through 200,000 characters", async () => {
+  for (const length of [40_000, 200_000, 200_001]) {
+    const reply = "界".repeat(length);
+    behave = child => {
+      const raw = Buffer.from(jsonOut(reply));
+      // Split a UTF-8 character across chunks, including responses over the old 256 KiB limit.
+      const split = raw.indexOf(Buffer.from("界")) + 1;
+      child.stdout.emit("data", raw.subarray(0, split));
+      child.stdout.emit("data", raw.subarray(split));
+      child.emit("exit", 0);
+    };
     const r = await post();
+    const expected = "界".repeat(Math.min(length, 200_000));
     assert.equal(r.status, 200);
-    assert.equal(r.body.ask.text, reply);
-    assert.equal(store().find(row => row.askId === r.body.ask.askId)?.text, reply);
+    assert.equal(r.body.ask.text, expected);
+    assert.equal(store().find(row => row.askId === r.body.ask.askId)?.text, expected);
   }
 });
 
-test("oversize packet is clamped to 16k and guest replies over 24k are marked as cut", async () => {
-  const kept = "y".repeat(23_980);
-  const expected = `${kept}\n\n…cut at 24,000 chars`;
-  behave = answers(`${kept}\n\nDiscard the unfinished paragraph beyond the cap`);
-  const big = "x".repeat(40_000);
-  const r = await post({ packet: big });
+test("the standalone council ask still clamps its owner-supplied packet to 16k", async () => {
+  behave = answers("reply");
+  const r = await post({ packet: "x".repeat(40_000) });
   assert.equal(r.status, 200);
-  assert.equal(r.body.ask.text, expected);
+  assert.equal(r.body.ask.text, "reply");
   assert.equal(r.body.ask.packetHash, createHash("sha256").update("x".repeat(16_000)).digest("hex"));
   const sent = spawns[0].stdin;
   assert.ok(sent.includes("x".repeat(16_000)));
   assert.ok(!sent.includes("x".repeat(16_001)));
-  assert.equal(store()[0].text, expected);
 });
 
 test("packet text cannot close the data frame", async () => {
@@ -564,7 +614,7 @@ test("GET seats: Claude available, capped / disabled / no-tools-off reasons, lim
   for (const seat of seats) assert.deepEqual(seat.toolsAllowed, proven.includes(seat) ? ["search_web"] : []);
   assert.ok(seats.filter((s) => s.provider === "codex").every((s) => !s.available && s.reason === "capped"));
   assert.ok(seats.filter((s) => s.provider === "opencode").every((s) => !s.available && s.reason === "disabled"));
-  assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 24000 });
+  assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 200000 });
   mount({ cappedProviders: ["claude"] });
   const capped = (await call(OWNER, "GET", "/__vibesquad/council/seats")).body.seats.filter((s) => s.provider === "claude");
   assert.ok(capped.every((s) => !s.available && s.reason === "capped"));

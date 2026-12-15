@@ -9,7 +9,7 @@ import { updateJsonFile } from "../server/file-lock.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
 import { GUEST_PARSERS } from "../server/provider-registry.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
-import { createConferenceRoom, handleConference, PREAMBLE } from "../server/conference-room.mjs";
+import { buildRelayPrompt, createConferenceRoom, handleConference, PREAMBLE } from "../server/conference-room.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -66,7 +66,7 @@ test("ten relays use only current replies and the slate, with flat packet cost",
     const { round, room } = await service.round(id, { message: `owner-${n}!<question>` });
     const batch = prompts.slice(-3);
     for (const [i, { prompt, seat, timeoutMs }] of batch.entries()) {
-      assert.equal(timeoutMs, 90_000);
+      assert.equal(timeoutMs, 300_000);
       assert.equal(seat.label, guest.label);
       assert.ok(prompt.startsWith(PREAMBLE));
       const instructions = prompt.split("\n<packet>", 1)[0];
@@ -100,19 +100,21 @@ test("ten relays use only current replies and the slate, with flat packet cost",
 
 test("maximal lineup keeps every seat represented, clamps message, output, packet and slate independently", async () => {
   const prompts = [];
-  const { id } = await service.create({ ...spec, lineup: lineup(8), slate: "s".repeat(4000) });
+  const { id } = await service.create({ ...spec, lineup: lineup(8), slate: "s".repeat(20_000) });
   opts.runGuest = ({ prompt }) => {
     prompts.push(prompt);
-    const long = "x".repeat(prompts.length === 1 ? 4_000 : 25_000);
-    return prompts.length === 8 ? final(long, "y".repeat(4000)) : answer(long);
+    const long = "x".repeat(prompts.length === 1 ? 40_000 : prompts.length === 8 ? 200_001 : 200_000);
+    return prompts.length === 8 ? final(long, "y".repeat(16_001)) : answer(long);
   };
   const { round } = await service.round(id, { message: "m".repeat(5000) });
   assert.equal(round.owner.length, 4000);
-  assert.equal(round.slateAfter, "y".repeat(3200));
-  assert.equal(round.replies[0].text, "x".repeat(4_000));
-  for (const r of round.replies.slice(1)) assert.equal(r.text, `${"x".repeat(24_000)}\n\n…cut at 24,000 chars`);
+  assert.equal(round.slateAfter, "y".repeat(16_000));
+  assert.equal(round.replies[0].text, "x".repeat(40_000));
+  for (const r of round.replies.slice(1)) assert.equal(r.text, "x".repeat(200_000));
+  assert.deepEqual(stored()[0].rounds[0].replies, round.replies);
+  assert.ok(prompts[0].includes("s".repeat(16_000)));
   assert.ok(prompts[1].includes(round.replies[0].text));
-  for (const p of prompts) assert.ok(p.length <= 16000 && p.endsWith("</packet>"));
+  for (const p of prompts) assert.ok(p.length <= 96_000 && p.endsWith("</packet>"));
   for (let i = 1; i < 8; i++) assert.ok(prompts.at(-1).includes(`Seat ${i} (${guest.label}): x`));
 });
 
@@ -120,25 +122,54 @@ test("three long seat answers end at sentence boundaries and fit the relay packe
   const prompts = [];
   const sentence = "A concrete recommendation for the roadmap.";
   const unit = `${sentence} `;
-  const long = unit.repeat(600);
-  const expected = unit.repeat(Math.floor(24_001 / unit.length)).trimEnd() + "\n\n…cut at 24,000 chars";
-  const { id } = await service.create({ ...spec, slate: "s".repeat(3_200) });
+  const long = unit.repeat(1_300).trimEnd();
+  const { id } = await service.create({ ...spec, slate: "s".repeat(12_000) });
   opts.runGuest = ({ prompt }) => {
     prompts.push(prompt);
     return prompts.length === 3 ? final(long) : answer(long);
   };
 
   const { round } = await service.round(id, { message: "m".repeat(4_000) });
-  assert.deepEqual(round.replies.map(r => r.text), [expected, expected, expected]);
+  assert.deepEqual(round.replies.map(r => r.text), [long, long, long]);
   assert.equal(round.slateAfter, "summary");
   assert.equal(prompts.length, 3);
-  for (const prompt of prompts) assert.ok(prompt.length <= 16_000 && prompt.endsWith("</packet>"));
+  for (const prompt of prompts) assert.ok(prompt.length <= 96_000 && prompt.endsWith("</packet>"));
   const excerpts = prompts[2].split("\n").filter(line => /^Seat [12] /.test(line));
   assert.equal(excerpts.length, 2);
   for (const [i, line] of excerpts.entries()) {
     assert.ok(line.startsWith(`Seat ${i + 1} (${guest.label}): ${sentence}`));
     assert.ok(line.endsWith(`${sentence} …(cut)`));
   }
+});
+
+test("a finalizer sees two complete 40,000-character replies and its Slate carries over", async () => {
+  const replies = ["a".repeat(40_000), "b".repeat(40_000)];
+  const slate = "s".repeat(12_000) + "keep this ending";
+  const prompts = [];
+  opts.runGuest = ({ prompt }) => {
+    prompts.push(prompt);
+    return prompts.length <= 2 ? answer(replies[prompts.length - 1]) : final("final answer", slate);
+  };
+  const { id } = await service.create(spec);
+  const { round } = await service.round(id, { message: "first pitch" });
+  assert.equal(round.slateAfter, slate);
+  for (const reply of replies) assert.ok(prompts[2].includes(reply));
+  await service.round(id, { message: "follow-up" });
+  assert.ok(prompts[3].includes(slate));
+});
+
+test("agy packets fit host argv even with multibyte or quoted earlier replies", () => {
+  const seat = { provider: "antigravity-cli", label: "Gemini" };
+  const build = (platform, text) => buildRelayPrompt({
+    slate: "s".repeat(16_000), owner: "pitch", replies: [{ seatIndex: 0, seat, status: "ok", text }],
+    isFinalizer: true, seat, platform,
+  });
+  const linux = build("linux", "界".repeat(40_000));
+  assert.ok(Buffer.byteLength(linux) <= 96_000);
+  assert.match(linux, /Seat 1 \(Gemini\): 界+ …\(cut\)/);
+  const windows = build("win32", '"'.repeat(40_000));
+  assert.ok(windows.length + (windows.match(/["\\]/g)?.length ?? 0) <= 28_000);
+  assert.match(windows, /Seat 1 \(Gemini\): "+ …\(cut\)/);
 });
 
 test("timeout and error become no answer, then the finalizer runs", async () => {

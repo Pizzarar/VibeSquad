@@ -463,3 +463,19 @@ describe("X1 wire L1: the relay endpoint is never shown or logged with userinfo,
     w.stop();
   });
 });
+
+test("relay gives guest POSTs time to finish without extending unrelated requests", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dispatch = tunnel.createInProcessDispatcher((req, res) => {
+    setTimeout(() => res.end("completed"), req.url.includes("conference") ? 8 * 300_000 : 300_000);
+  }, { timeoutForRequest: wiring.relayGuestTimeout });
+  const ask = dispatch({ method: "POST", path: "/__vibesquad/council/ask" });
+  const round = dispatch({ method: "POST", path: "/__vibesquad/conference/rooms/room-1/round?x=1" });
+  const unrelated = dispatch({ method: "GET", path: "/__vibesquad/council/seats" });
+  t.mock.timers.tick(60_000);
+  assert.equal((await unrelated).status, 504);
+  t.mock.timers.tick(240_000);
+  assert.equal((await ask).body.toString(), "completed");
+  t.mock.timers.tick(7 * 300_000);
+  assert.equal((await round).body.toString(), "completed");
+});

@@ -26,11 +26,12 @@ import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, localRouteOf } from "./
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
-export const MAX_OUTPUT_CHARS = 24_000;
-const MAX_RAW_OUTPUT_BYTES = 262_144;
+export const MAX_OUTPUT_CHARS = 200_000;
+// JSON escaping, UTF-8, and streamed reasoning/tool events can be much larger than the answer.
+const MAX_RAW_OUTPUT_BYTES = 16 * 1024 * 1024;
 const RAW_OUTPUT_LIMIT_ERROR = `guest output exceeded ${MAX_RAW_OUTPUT_BYTES} bytes`;
 export const MAX_QUESTION_CHARS = 2_000;
-export const GUEST_TIMEOUT_MS = 90_000;
+export const GUEST_TIMEOUT_MS = 300_000;
 export const COUNCIL_ASKS_KEEP = 200;
 export const GUEST_REPLY_RULES = [
   "Do not restate the brief. Avoid filler.",
@@ -127,9 +128,9 @@ export function clipGuestText(text, limit) {
   return (wordBoundary > 0 ? clipped.slice(0, wordBoundary) : clipped).trimEnd();
 }
 
-export function truncateGuestReply(text) {
+export function enforceGuestOutputCeiling(text) {
   if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return `${clipGuestText(text, MAX_OUTPUT_CHARS)}\n\n…cut at ${MAX_OUTPUT_CHARS.toLocaleString("en-US")} chars`;
+  return text.slice(0, MAX_OUTPUT_CHARS).replace(/[\uD800-\uDBFF]$/, "");
 }
 
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
@@ -231,6 +232,29 @@ function copyGuestAuth(spec, home) {
   }
 }
 
+function guestOutputBuffer() {
+  let data = Buffer.alloc(0);
+  let length = 0;
+  return {
+    append(chunk) {
+      const size = Buffer.byteLength(chunk);
+      const next = length + size;
+      if (next > MAX_RAW_OUTPUT_BYTES) return false;
+      if (next > data.length) {
+        const capacity = Math.min(MAX_RAW_OUTPUT_BYTES, Math.max(next, data.length * 2, 4096));
+        const expanded = Buffer.alloc(capacity);
+        data.copy(expanded, 0, 0, length);
+        data = expanded;
+      }
+      if (typeof chunk === "string") data.write(chunk, length);
+      else data.set(chunk, length);
+      length = next;
+      return true;
+    },
+    text: () => data.toString("utf8", 0, length).replace(/^\uFEFF/, ""),
+  };
+}
+
 async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
@@ -250,25 +274,18 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
       ...(spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
     }, spawnImpl);
     return await new Promise((resolve, reject) => {
-      const out = Buffer.alloc(MAX_RAW_OUTPUT_BYTES);
-      let bytes = 0, err = "";
+      const out = guestOutputBuffer();
+      let err = "";
       abort = () => { reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
       child.stdout?.on("data", chunk => {
-        const size = Buffer.byteLength(chunk);
-        if (size > out.length - bytes) {
-          reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
-          return;
-        }
-        if (typeof chunk === "string") out.write(chunk, bytes);
-        else out.set(chunk, bytes);
-        bytes += size;
+        if (!out.append(chunk)) reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
       });
       child.stderr?.on("data", d => { err = (err + d).slice(-2000); });
       child.once("error", reject);
       // Wait for stdout to drain on real processes. Test doubles can emit just exit.
       child.once(child.stdout?.readable === undefined ? "exit" : "close", code => {
-        if (code === 0) resolve(out.toString("utf8", 0, bytes).trim());
+        if (code === 0) resolve(out.text());
         else reject(new Error(err || `exit ${code}`));
       });
       child.stdin.on?.("error", reject);
@@ -302,18 +319,15 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal }) {
   if (!response.ok) throw new Error(`guest HTTP ${response.status}`);
   if (!response.body) return "";
   const reader = response.body.getReader();
-  const out = Buffer.alloc(MAX_RAW_OUTPUT_BYTES);
-  let bytes = 0;
+  const out = guestOutputBuffer();
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return new TextDecoder().decode(out.subarray(0, bytes));
-      if (value.byteLength > out.length - bytes) {
+      if (done) return out.text();
+      if (!out.append(value)) {
         void reader.cancel().catch(() => {});
         throw new Error(RAW_OUTPUT_LIMIT_ERROR);
       }
-      out.set(value, bytes);
-      bytes += value.byteLength;
     }
   } finally {
     reader.releaseLock();
@@ -436,7 +450,7 @@ export function createCouncilAsk(opts = {}) {
         askId, agentId,
         guest: { provider: seat.provider, model: seat.model, family: seat.family, label: seat.label, toolsAllowed: seat.toolsAllowed },
         packetHash: sha256(packet), question, lane,
-        status, text: status === "ok" ? truncateGuestReply(parsed.text) : "",
+        status, text: status === "ok" ? enforceGuestOutputCeiling(parsed.text) : "",
         ...(error ? { error } : {}),
         ms: Number.isFinite(res?.ms) ? res.ms : now() - started,
         ts: new Date(now()).toISOString(),
