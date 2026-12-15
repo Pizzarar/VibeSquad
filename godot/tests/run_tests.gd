@@ -468,6 +468,8 @@ func _test_picker() -> void:
 
 
 func _test_capture_flow() -> void:
+	var previous_size := root.size
+	root.size = Vector2i(1024, 768) # Headless windows start too small for the composer.
 	var on: Node = AutoloadScript.new()
 	var dir := _tmp_dir("capture_state")
 	on.dock_state_store = DockState.new(dir)
@@ -508,18 +510,29 @@ func _test_capture_flow() -> void:
 	for i in 4:
 		await process_frame
 	check(on._overlay._intent_toggle.note.button_pressed, "intent: F3 composer shows Note")
-	on._overlay._intent_toggle.apply.pressed.emit()
-	check(on._dock.intent == "apply" and on._overlay._intent_toggle.apply.button_pressed, "intent: F3 composer and dock share a mode")
-	on._overlay._intent_toggle.note.pressed.emit()
-	on._overlay._note.text = "boom"
-	on._overlay._note.text_changed.emit("boom")
+	for letter in "boom":
+		var typed := _key_event(letter.to_upper().unicode_at(0))
+		typed.unicode = letter.unicode_at(0)
+		root.push_input(typed)
+	await process_frame
 	check(on.dock_state_store.load_state("sample")["draft"] == "boom", "capture: unsent note is persisted while typing")
+	root.push_input(_key_event(KEY_LEFT))
+	_click_control(on._overlay._intent_toggle.apply)
+	check(on._dock.intent == "apply" and on._overlay._intent_toggle.apply.button_pressed, "intent: F3 composer and dock share a mode")
+	await process_frame
+	_click_control(on._overlay._intent_toggle.note)
+	check(on._dock.intent == "note", "intent: clicking Note selects it")
+	check(root.gui_get_focus_owner() == on._overlay._note, "capture: toggle click returns focus to the note")
+	check(on._overlay._note.text == "boom" and on._overlay._note.caret_column == 3, "capture: toggle click preserves text and caret")
 	on.set_review_position({"sessionRef": "session:park", "objectRef": "evidence:idea-23"})
 	victim.free() # freed mid-note
-	on._overlay.note_done.emit(true, "boom")
+	var enter := _key_event(KEY_ENTER)
+	root.push_input(enter)
+	enter.pressed = false
+	root.push_input(enter)
 	await process_frame
 	await process_frame
-	check(mock.calls.size() == 1, "capture: report sent after the clicked node was freed")
+	check(mock.calls.size() == 1 and mock.calls[0]["body"].get("text") == "boom", "capture: Enter sends the typed note after the clicked node was freed")
 	var tel: Dictionary = mock.calls[0]["body"]["telemetry"] if mock.calls.size() == 1 else {}
 	check(str(tel.get("cursorNode", "")) == "/root/Victim" and tel.get("clickedPoint") == {"x": 50.0, "y": 50.0}, "capture: cursorNode snapshotted at click time (%s)" % str(tel.get("cursorNode", "")))
 	check(tel.get("lastFocusedNode") == "/root/Victim", "capture: last focused node uses the clicked path")
@@ -534,6 +547,16 @@ func _test_capture_flow() -> void:
 	await process_frame
 	DirAccess.remove_absolute(dir.path_join("state_sample.json"))
 	DirAccess.remove_absolute(dir)
+	root.size = previous_size
+
+
+func _click_control(control: Control) -> void:
+	var click := InputEventMouseButton.new()
+	click.position = control.get_global_rect().get_center()
+	click.button_index = MOUSE_BUTTON_LEFT
+	for pressed in [true, false]:
+		click.pressed = pressed
+		root.push_input(click)
 
 
 func _test_dock_persistence() -> void:
