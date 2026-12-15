@@ -193,7 +193,8 @@ for (const phone of [false, true]) {
       assert.match(await guest.innerText(), /vs:spin-off/);
       assert.match(await guest.innerText(), /\[outside\]\(https:\/\/example\.test\)/);
       assert.equal(await guest.locator("button, a, .tl-spinoff-block").count(), 0);
-      await screen.locator("summary").click();
+      const slateToggle = screen.getByRole("button", { name: /^Room Slate/ });
+      if (await slateToggle.getAttribute("aria-expanded") === "false") await slateToggle.click();
       assert.equal(await screen.getByRole("textbox", { name: "Room Slate" }).inputValue(), slate);
       assert.deepEqual(fixture.calls.map(call => call.isFinalizer), [false, true, false]);
 

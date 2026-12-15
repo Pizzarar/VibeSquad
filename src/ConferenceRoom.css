@@ -30,6 +30,7 @@
   position: fixed;
   inset: 0;
   overflow: auto;
+  overflow-anchor: none;
   color-scheme: light;
   color: var(--conf-ink);
   background: var(--conf-canvas);
@@ -155,14 +156,59 @@ html[data-theme="dark"] .conference {
 .conf-chip-actions { display: flex; gap: 4px; }
 .conf-chip-actions button { padding-inline: 7px; min-width: 32px; }
 .conference .conf-chip-actions button[aria-pressed="true"] { background: var(--conf-star-bg); border-color: var(--conf-star-border); color: var(--conf-star-ink); }
-.conf-slate summary { font-weight: 700; cursor: pointer; }
-.conf-slate form { margin-top: 8px; }
+.conf-slate { position: sticky; top: 0; z-index: 2; padding: 5px 8px; }
+.conf-slate form { margin: 6px 0 3px; }
 .conference textarea { width: 100%; resize: vertical; }
 .conf-warning { color: var(--conf-warning-ink); background: var(--conf-warning-bg); border-radius: 5px; padding: 4px 8px; overflow-wrap: anywhere; }
-.conf-slate .conf-warning { display: inline-block; margin-left: 6px; font-size: 13px; }
-.conf-relay { display: grid; gap: 12px; }
-.conf-round-head, .conf-reply header { display: flex; align-items: center; gap: 8px; }
-.conf-round-head span, .conf-reply header > span:last-child { margin-left: auto; color: var(--conf-muted); }
+.conf-slate .conf-warning { margin-top: 6px; font-size: 13px; }
+.conf-relay { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.conference :is(.conf-slate-toggle, .conf-round-head) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  white-space: nowrap;
+  text-align: left;
+  padding: 3px 6px;
+}
+.conference .conf-slate-toggle { border-color: transparent; background: transparent; }
+.conf-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conf-round-status { margin-left: auto; color: var(--conf-muted); font-size: 12px; }
+.conf-reply-preview { display: flex; align-items: center; gap: 6px; padding: 2px 6px; font-size: 13px; }
+.conf-reply-preview .tl-guest-face { flex: none; }
+.conf-reply-preview strong { flex: 0 0 auto; max-width: 43%; }
+.conf-reply-preview > span:last-child { color: var(--conf-muted); }
+.conf-reply header { display: flex; align-items: center; gap: 8px; }
+.conf-reply header > span:last-child { margin-left: auto; color: var(--conf-muted); }
+.conf-answer {
+  margin-top: 8px;
+  font-size: var(--chat-font-size, 14px);
+  line-height: 1.5;
+  display: flow-root;
+}
+.conf-answer .tl-guest-md { margin-top: 0; }
+.conf-answer[data-expanded="false"] { max-height: 8lh; overflow: hidden; }
+.conf-answer[data-expanded="false"][data-overflow="true"] {
+  mask-image: linear-gradient(to bottom, black calc(100% - 1.5lh), transparent);
+}
+.conference .conf-answer-toggle { margin-top: 2px; padding: 2px 6px; font-size: 13px; }
+.conference .conf-jump {
+  position: fixed;
+  z-index: 3;
+  bottom: 20px;
+  right: clamp(16px, 4vw, 52px);
+  border-radius: 999px;
+  border-color: var(--conf-accent);
+  background: var(--conf-primary-bg);
+  color: var(--conf-primary-ink);
+  box-shadow: 0 2px 10px #0004;
+}
+.conference .conf-jump:hover { color: var(--conf-ink); }
 .conf-pitch, .conf-reply {
   border: 1px solid var(--conf-divider);
   border-radius: 8px;
@@ -200,5 +246,4 @@ html[data-theme="dark"] .conference {
   .conf-tray { max-height: 34vh; }
   .conference button { min-height: 44px; }
   .conf-chip-actions button { min-width: 44px; }
-  .conf-slate .conf-warning { margin-left: 0; margin-top: 6px; }
 }

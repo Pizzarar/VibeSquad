@@ -1,8 +1,8 @@
 import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
-import { useEffect, useRef, useState, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MAX_LINEUP, summarizeUsage, type Room, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -96,6 +96,81 @@ function UsageLine({ label, rounds }: { label: string; rounds: Round[] }) {
   return <span><strong>{label}</strong> {tokens.toLocaleString()} tokens · {costLabel}</span>;
 }
 
+function SeatAnswer({ text }: { text: string }) {
+  const id = useId();
+  const content = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+
+  useLayoutEffect(() => {
+    const viewport = content.current!;
+    const answer = viewport.firstElementChild!;
+    const measure = () => {
+      const limit = expanded ? 8 * parseFloat(getComputedStyle(viewport).lineHeight) : viewport.clientHeight;
+      setOverflow(viewport.scrollHeight > limit + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(answer);
+    return () => observer.disconnect();
+  }, [expanded, text]);
+
+  return (
+    <>
+      <div id={id} ref={content} className="conf-answer" data-expanded={expanded} data-overflow={overflow}>
+        <GuestMarkdown text={text} />
+      </div>
+      {overflow && <button type="button" className="conf-answer-toggle" aria-controls={id}
+        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show all"}</button>}
+    </>
+  );
+}
+
+function RoundCard({ round, number, current, thinking }: { round: Round; number: number; current: boolean; thinking?: Seat }) {
+  const id = useId();
+  const [override, setOverride] = useState<{ current: boolean; open: boolean }>();
+  const relaying = round.status === "running";
+  const open = relaying || (override?.current === current ? override.open : current);
+  const firstLine = (reply: Reply) => (reply.status === "ok" ? reply.text : reply.error)?.trim().split(/\r?\n/, 1)[0];
+
+  return (
+    <section aria-label={`Round ${number}`} data-testid="conf-round">
+      <h3>
+        <button type="button" className="conf-round-head" aria-expanded={open} aria-controls={id}
+          aria-disabled={relaying || undefined} onClick={() => { if (!relaying) setOverride({ current, open: !open }); }}>
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+          <strong>Round {number}</strong>
+          {!open && <span className="conf-preview">· Owner: {round.owner}</span>}
+          <span className="conf-round-status">{roundLabels[round.status]}</span>
+        </button>
+      </h3>
+      <div id={id}>
+        {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p></article>}
+        {open ? round.replies.map(reply => (
+          <article className="conf-reply" data-testid="conf-reply" data-model={reply.seat.model} data-relay-card key={reply.seatIndex}>
+            <header>
+              <GuestFace family={reply.seat.family} size={32} />
+              <div className="conf-seat-label"><strong>{reply.seat.label}</strong><SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} /></div>
+              <span>{replyLabels[reply.status]}</span>
+            </header>
+            {reply.status === "ok" ? <SeatAnswer text={reply.text} /> : reply.error && <p>{reply.error}</p>}
+          </article>
+        )) : round.replies.map(reply => (
+          <div className="conf-reply-preview" key={reply.seatIndex}>
+            <GuestFace family={reply.seat.family} size={20} />
+            <strong className="conf-preview">{reply.seat.label}</strong>
+            <span className="conf-preview">{firstLine(reply) || replyLabels[reply.status]}</span>
+          </div>
+        ))}
+        {thinking && <article className="conf-reply" data-relay-card role="status">
+          <header><GuestFace family={thinking.family} size={32} /><strong>{thinking.label}</strong><span className="conf-thinking">thinking…</span></header>
+        </article>}
+      </div>
+    </section>
+  );
+}
+
 function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => void }) {
   const [room, setRoom] = useState<Room | null>(null);
   const [seats, setSeats] = useState<TraySeat[]>([]);
@@ -107,6 +182,12 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [stopping, setStopping] = useState(false);
   const [message, setMessage] = useState("");
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
+  const [slateOpen, setSlateOpen] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
+  const slateId = useId();
+  const slatePanel = useRef<HTMLElement>(null);
+  const relay = useRef<HTMLElement>(null);
+  const follow = useRef({ round: undefined as string | undefined, scrollTop: 0, paused: false });
+  const [showJump, setShowJump] = useState(false);
   const [rename, setRename] = useState<string | null>(null);
   const lock = useRef(false);
   const latest = room?.rounds.at(-1);
@@ -144,6 +225,56 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     void refresh();
     return () => { abort.abort(); clearTimeout(timer); };
   }, [id, poll]);
+
+  function scrollToLatest() {
+    const chat = relay.current;
+    const screen = chat?.closest<HTMLElement>(".conference");
+    const card = chat?.querySelector<HTMLElement>("[data-testid=conf-round]:last-of-type [data-relay-card]:last-child");
+    if (!screen || !card) return;
+    const bounds = card.getBoundingClientRect();
+    const top = Math.max(screen.getBoundingClientRect().top, slatePanel.current?.getBoundingClientRect().bottom ?? 0) + 8;
+    const bottom = screen.getBoundingClientRect().bottom - 8;
+    if (bounds.top < top) screen.scrollTop += bounds.top - top;
+    else if (bounds.bottom > bottom) screen.scrollTop += Math.min(bounds.top - top, bounds.bottom - bottom);
+    follow.current.scrollTop = screen.scrollTop;
+  }
+
+  const roundId = latest?.roundId;
+  const replyCount = latest?.replies.length;
+  useLayoutEffect(() => {
+    const state = follow.current;
+    if (running && state.round !== roundId) {
+      state.round = roundId;
+      state.paused = false;
+      setShowJump(false);
+    }
+    const shouldFollow = running || (roundId && state.round === roundId);
+    // The answer's overflow check can add its toggle before the next paint.
+    const frame = shouldFollow ? requestAnimationFrame(() => {
+      if (!state.paused) scrollToLatest();
+    }) : undefined;
+    if (!running) {
+      state.round = undefined;
+      setShowJump(false);
+    }
+    return () => { if (frame !== undefined) cancelAnimationFrame(frame); };
+  }, [running, roundId, replyCount]);
+
+  useLayoutEffect(() => {
+    const screen = relay.current?.closest<HTMLElement>(".conference");
+    if (!running || !screen) return;
+    const state = follow.current;
+    state.scrollTop = screen.scrollTop;
+    const onScroll = () => {
+      if (screen.scrollTop < state.scrollTop - 1 && !state.paused) {
+        state.paused = true;
+        setShowJump(true);
+      }
+      state.scrollTop = screen.scrollTop;
+    };
+    screen.addEventListener("scroll", onScroll, { passive: true });
+    return () => screen.removeEventListener("scroll", onScroll);
+  }, [running]);
 
   if (!room) return <p className="conf-empty" role={error ? "alert" : "status"}>{error || "Loading room…"}</p>;
   const { lineup, finalizer, finalizerPinned } = room;
@@ -279,6 +410,21 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
           })}
         </aside>
         <div className="conf-center">
+          <section className="conf-panel conf-slate" ref={slatePanel}>
+            <button type="button" className="conf-slate-toggle" aria-expanded={slateOpen} aria-controls={slateId}
+              onClick={() => setSlateOpen(!slateOpen)}>
+              <span aria-hidden="true">{slateOpen ? "▾" : "▸"}</span>
+              Room Slate
+              {!slateOpen && <span className="conf-preview">{room.slateFlagged ? "Finalizer warning" : room.slate}</span>}
+            </button>
+            <div id={slateId} hidden={!slateOpen}>
+              {room.slateFlagged && <p className="conf-warning">Finalizer did not return a valid slate block; previous slate kept</p>}
+              <form onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
+                <textarea aria-label="Room Slate" rows={4} maxLength={3200} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
+                <button disabled={locked || slateDraft === null || slateDraft === room.slate}>Save slate</button>
+              </form>
+            </div>
+          </section>
           <section className="conf-panel conf-lineup" aria-label="Lineup" data-testid="conf-lineup" onDragOver={acceptDrop} onDrop={event => drop(event, lineup.length)}>
             <div className="conf-lineup-heading">
               <h2>Lineup ({lineup.length}/{MAX_LINEUP})</h2>
@@ -301,34 +447,17 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               ))}
             </ol>
           </section>
-          <details className="conf-panel conf-slate">
-            <summary>Room Slate {room.slateFlagged && <span className="conf-warning">Finalizer did not return a valid slate block; previous slate kept</span>}</summary>
-            <form onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
-              <textarea aria-label="Room Slate" rows={4} maxLength={3200} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
-              <button disabled={locked || slateDraft === null || slateDraft === room.slate}>Save slate</button>
-            </form>
-          </details>
-          <section className="conf-panel conf-relay" aria-label="Relay chat">
+          <section ref={relay} className="conf-panel conf-relay" aria-label="Relay chat">
             <h2>Relay Chat</h2>
             {room.rounds.map((round, index) => (
-              <section key={round.roundId} aria-label={`Round ${index + 1}`} data-testid="conf-round">
-                <div className="conf-round-head"><h3>Round {index + 1}</h3><span>{roundLabels[round.status]}</span></div>
-                <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p></article>
-                {round.replies.map(reply => (
-                  <article className="conf-reply" data-testid="conf-reply" data-model={reply.seat.model} key={reply.seatIndex}>
-                    <header>
-                      <GuestFace family={reply.seat.family} size={32} />
-                      <div className="conf-seat-label"><strong>{reply.seat.label}</strong><SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} /></div>
-                      <span>{replyLabels[reply.status]}</span>
-                    </header>
-                    {reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : reply.error && <p>{reply.error}</p>}
-                  </article>
-                ))}
-                {round === latest && thinking && <article className="conf-reply" role="status">
-                  <header><GuestFace family={thinking.family} size={32} /><strong>{thinking.label}</strong><span className="conf-thinking">thinking…</span></header>
-                </article>}
-              </section>
+              <RoundCard key={round.roundId} round={round} number={index + 1} current={round === latest}
+                thinking={round === latest ? thinking : undefined} />
             ))}
+            {running && showJump && <button type="button" className="conf-jump" onClick={() => {
+              follow.current.paused = false;
+              setShowJump(false);
+              scrollToLatest();
+            }}>Jump to latest ↓</button>}
             <form onSubmit={e => { e.preventDefault(); void pitch(); }}>
               <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} maxLength={4000} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
               <button className="conf-primary" disabled={locked || !lineup.length || !message.trim()}>Pitch</button>
