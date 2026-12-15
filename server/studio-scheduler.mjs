@@ -1,3 +1,4 @@
+import { reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -9,8 +10,7 @@ import { isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome }
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
 const privateTeamsFile = opts => home(opts) !== vibesquadHome() ? join(home(opts), "teams.json") : undefined;
-const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
-const iso = () => new Date().toISOString();
+export const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const hex = () => randomBytes(3).toString("hex");
 export const createWorkId = () => `wrk_${Date.now().toString(36)}_${hex()}`;
 const promiseId = w => w.promiseRef?.slice("proposal:".length) ?? "-";
@@ -25,7 +25,7 @@ function readJson(file, fallback) {
   }
 }
 
-function teams(opts) {
+export function teams(opts) {
   const file = privateTeamsFile(opts);
   return opts.teamsConfig ?? (file ? readJson(file, {}) : readTeamsConfig(opts.rootDir));
 }
@@ -47,18 +47,18 @@ function filterWork(state, opts) {
     (!opts.project || same(w.project, opts.project)) && (!opts.lane || same(w.lane, opts.lane)));
 }
 
-function fail(message, status = 400) {
+export function fail(message, status = 400) {
   throw Object.assign(new Error(message), { status });
 }
 
-function findWork(state, workId) {
+export function findWork(state, workId) {
   if (typeof workId !== "string" || !Object.hasOwn(state.work, workId)) fail("unknown workId", 404);
   return state.work[workId];
 }
 
 export const getWork = (workId, opts = {}) => findWork(readSchedulerState(opts), workId);
 
-function projectInfo(project, state, cfg) {
+export function projectInfo(project, state, cfg) {
   if (typeof project !== "string" || !/^[\w-]+$/.test(project)) fail("invalid project");
   const key = project.toLowerCase();
   if (key === "__proto__") fail("invalid project");
@@ -143,7 +143,7 @@ function updatePosition(w, input, ts) {
   w.updatedAt = ts;
 }
 
-function checkpoint(w, input, ts) {
+export function checkpoint(w, input, ts) {
   updatePosition(w, input, ts);
   const { nextAction, lastPlayableRef, directionRef, verificationSha } = w;
   if (input.summary != null && typeof input.summary !== "string") fail("invalid summary");
@@ -190,9 +190,16 @@ async function finishPending(file, projectKey, jobId, opts) {
       await markCompleted("mirror");
     }
     if (job.release) {
-      if (opts.releaseWorkersFn) await opts.releaseWorkersFn(job);
-      else if (opts.backend) await releaseWorkers(job, opts.backend, state.work[job.workId]);
-      else fail("worker release unavailable", 503);
+      for (const effect of job.effects ?? [job]) {
+        if (opts.releaseWorkersFn) await opts.releaseWorkersFn(effect);
+        else if (opts.backend) await releaseWorkers(effect, opts.backend, state.work[effect.workId]);
+        else fail("worker release unavailable", 503);
+        if (job.effects) await updateJsonFile(file, current => {
+          lock.assertOwned();
+          const pending = current.pending[projectKey];
+          if (pending?.id === jobId) pending.effects.shift();
+        });
+      }
       await markCompleted("release");
     }
   }, { staleMs: Infinity }); // Runner calls can exceed the stale timeout. Dead owners are still reaped.
@@ -205,7 +212,7 @@ function requestFingerprint(op, { idempotencyKey, ...args }) {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-async function mutate(op, input, opts, change) {
+export async function mutate(op, input, opts, change, studio = false) {
   const key = input.idempotencyKey;
   if (key != null && (typeof key !== "string" || !key.trim() || key.length > 256)) fail("invalid idempotencyKey");
   const fingerprint = key && requestFingerprint(op, input);
@@ -218,17 +225,26 @@ async function mutate(op, input, opts, change) {
       throw Object.assign(new Error("idempotencyKey already used for a different request"),
         { status: 409, code: "IDEMPOTENCY_CONFLICT" });
     }
-    const project = prior?.result.project ?? (input.workId != null ? findWork(state, input.workId).project : input.project);
-    if (typeof project !== "string") fail("invalid project");
-    const projectKey = project.toLowerCase();
-    if (Object.hasOwn(state.pending, projectKey)) {
-      return { projectKey, job: state.pending[projectKey], retry: true };
-    }
+    const project = input.workId != null ? findWork(state, input.workId).project : input.project;
+    if ((!studio || project != null) && typeof project !== "string") fail("invalid project");
+    const projectKey = project?.toLowerCase();
+    // A studio operation can affect several projects. Replays retry just their
+    // own outstanding effects, even when the originating project differs.
+    const pending = Object.entries(state.pending).filter(([k, job]) =>
+      prior ? (prior.jobs?.includes(job.id) ?? k === projectKey) : k === projectKey || (studio && job.effects));
+    if (pending.length) return { jobs: pending, retry: true };
     if (prior) return { result: prior.result };
     const start = state.events.length;
-    const result = change(state, teams(opts), iso());
+    const cfg = teams(opts);
+    const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+    const result = change(state, cfg, ts);
+    if (state.slots && !studio) {
+      reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null);
+    }
+    const jobs = Object.entries(state.pending).filter(([, job]) => job.fresh);
+    for (const [, job] of jobs) delete job.fresh;
     if (key) {
-      const entry = { op, fingerprint, result };
+      const entry = { op, fingerprint, result, jobs: jobs.map(([, job]) => job.id) };
       Object.defineProperty(state.opLog, key, { value: entry, enumerable: true, configurable: true });
       state.opOrder.push(key);
       if (state.opOrder.length > 256) delete state.opLog[state.opOrder.shift()];
@@ -238,24 +254,26 @@ async function mutate(op, input, opts, change) {
     const data = JSON.stringify(state) + "\n";
     lock.assertOwned();
     writeFileAtomic(file, data);
-    return { result, events, projectKey, job: Object.hasOwn(state.pending, projectKey) && state.pending[projectKey] };
+    return { result, events, jobs };
   }
 
   // Drain an earlier failed job before applying a new mutation to the same project.
   // Re-read under the state lock after every drain so unrelated writes are preserved.
   for (;;) {
-    const { result, events, projectKey, job, retry } = await withFileLock(file, commit);
+    const { result, events, jobs, retry } = await withFileLock(file, commit);
     for (const e of events ?? []) {
       try {
         appendLog({ type: "metric", teamId: e.project, laneId: e.lane, agent: "scheduler", text: e.text }, { homeDir: home(opts) });
       } catch (err) { console.warn("scheduler metric failed", err.message); }
     }
-    if (job) await finishPending(file, projectKey, job.id, opts);
+    const completed = await Promise.allSettled((jobs ?? []).map(([k, job]) => finishPending(file, k, job.id, opts)));
+    const failure = completed.find(r => r.status === "rejected");
+    if (failure) throw failure.reason;
     if (!retry) return result;
   }
 }
 
-function emit(state, event, ts, project, w) {
+export function emit(state, event, ts, project, w) {
   const prefix = `event=${event} ts=${ts} project=${project}`;
   const lifecycle = ["park", "resume", "hold", "unhold"].includes(event);
   const text = !w ? prefix : lifecycle
@@ -282,7 +300,12 @@ export function createWork(input, opts = {}) {
       checkpoints: [], writerProvenance: [], state: initial, displacedBy: null, displacedAt: null,
       createdAt: ts, parkedAt: initial === "parked" ? ts : null, resumedAt: null, heldAt: initial === "held" ? ts : null,
     };
+    validateWorkLimits(input);
+    if (input.deadlineAt) w.deadlineAt = input.deadlineAt;
+    if (input.spendingLimit) w.spendingLimit = input.spendingLimit;
     updatePosition(w, input, ts);
+    if (initial === "active") checkActiveCapacity(state, w, opts, cfg);
+    if (opts.manageSlots) state.slots ??= [];
     state.work[w.workId] = w;
     delete p.asleep;
     state.projects[project.toLowerCase()] = p;
@@ -359,7 +382,7 @@ function transition(action, input, opts) {
     delete p.asleep;
     state.projects[project.toLowerCase()] = p;
     if (mirror || (release && (opts.backend || opts.releaseWorkersFn))) {
-      state.pending[project.toLowerCase()] = { id: randomUUID(), event, project, posture: p.posture, workId: target?.workId ?? null,
+      state.pending[project.toLowerCase()] = { fresh: true, id: randomUUID(), event, project, posture: p.posture, workId: target?.workId ?? null,
         mirror, release: release && Boolean(opts.backend || opts.releaseWorkersFn) };
     }
     return target ?? p;
@@ -371,3 +394,7 @@ export const parkProject = (input, opts = {}) => setProjectPosture({ ...input, p
 export const resumeProject = (input, opts = {}) => transition("resume", input, opts);
 export const holdHere = (input, opts = {}) => transition("hold", input, opts);
 export const unhold = (input, opts = {}) => transition("unhold", input, opts);
+
+// The work lifecycle is also available through the scheduler entry point.
+export { allocateSlots, studioSlots, setStudioCaps, markWorkBlocked, unblockWork, markExploreEvidenceReady,
+  recordOwnerReaction, recordWorkSpend } from "./studio-allocator.mjs";

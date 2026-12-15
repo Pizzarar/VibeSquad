@@ -352,7 +352,9 @@ export function parseArgs(argv) {
     "closes",
     "stepTimeout",
   ]);
-  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "summary"]);
+  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "summary",
+    "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
+    "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
   const booleans = new Set([
     "sinceMe",
     "quiet",
@@ -634,7 +636,14 @@ Usage:
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
   vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--json]
-  All scheduler writes accept --idempotency-key <key>.
+  vs scheduler slots | allocate | caps [--deliver-slots N] [--explore-slots N] [--max-deliver-per-project N]
+    [--spend-cap-usd N] [--project-spend-cap-usd N] [--deadline-preempt-window-ms N] [--json]
+  vs scheduler caps --project <project> --spend-cap-usd N
+  vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
+  vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
+  vs scheduler work reaction <id> --reaction <text> [--note <text>]
+  vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
+  All scheduler writes accept --idempotency-key <key> and --json.
   vs version <register|list|session|pin|unpin|played|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
@@ -4016,10 +4025,25 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   const [action = "status", target, value, extra] = flags._;
   const base = "/__vibesquad/scheduler";
   const { reason, workId, idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha } = flags;
-  const usage = () => { throw new Error("usage: vs scheduler status|posture|hold|unhold|resume|work list|show|checkpoint (vs --help)"); };
+  const usage = () => { throw new Error("usage: vs scheduler status|slots|allocate|caps|posture|hold|unhold|resume|work (vs --help)"); };
   if (extra || (workId && !["hold", "unhold"].includes(action))) usage();
   let result;
-  if ((action === "status" || (action === "work" && target === "list")) && !value) {
+  function numbers(keys) {
+    const fields = {};
+    for (const k of keys) if (flags[k] != null) {
+      const n = Number(flags[k]);
+      if (!String(flags[k]).trim() || !Number.isFinite(n) || n < 0) usage();
+      fields[k] = n;
+    }
+    return fields;
+  }
+  if (action === "slots" && !target) result = await getFromVsServer(ctx, base + "/slots");
+  else if (action === "allocate" && !target) result = await postToVsServer(ctx, base + "/allocate", { idempotencyKey });
+  else if (action === "caps" && !target) {
+    const patch = numbers(["deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd", "deadlinePreemptWindowMs"]);
+    result = Object.keys(patch).length ? await postToVsServer(ctx, base + "/caps", { ...patch, project: flags.project, idempotencyKey })
+      : await getFromVsServer(ctx, base + "/slots");
+  } else if ((action === "status" || (action === "work" && target === "list")) && !value) {
     const query = new URLSearchParams();
     const project = action === "status" ? target ?? flags.project : flags.project;
     if (project) query.set("project", project);
@@ -4028,6 +4052,14 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
     const path = base + "/work/" + value;
     if (target === "show") result = await getFromVsServer(ctx, path);
+    else if (["block", "unblock", "evidence-ready", "reaction", "spend"].includes(target)) {
+      const fields = {
+        block: { reason, nextAction, lastPlayableRef, directionRef }, unblock: { reason },
+        "evidence-ready": { summary, evidenceRefs: flags.evidenceRefs?.split(",").map(r => r.trim()) },
+        reaction: { reaction: flags.reaction, note: flags.note }, spend: numbers(["units", "tokens", "usd", "minutes"]),
+      };
+      result = await postToVsServer(ctx, path + "/" + target, { ...fields[target], idempotencyKey });
+    }
     else if (target === "checkpoint") result = await postToVsServer(ctx, path + "/checkpoint",
       { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha });
     else usage();
@@ -4038,8 +4070,10 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
   if (flags.json) out(JSON.stringify(result) + "\n");
   else {
     const projects = result.project ? [result.project] : Object.values(result.projects ?? {});
-    const work = Array.isArray(result.work) ? result.work : result.work ? [result.work] : [];
+    const work = result.slots ?? (Array.isArray(result.work) ? result.work : result.work ? [result.work] : []);
     const lines = [
+      ...(result.slots ? [`Deliver ${work.filter(w => w.kind === "deliver").length}/${result.config.deliverSlots}  Explore ${work.filter(w => w.kind === "explore").length}/${result.config.exploreSlots}  USD ${result.spend.usd}/${result.config.spendCapUsd ?? "unlimited"}`,
+        `Per project  Deliver ${result.config.maxDeliverPerProject}  USD ${result.config.projectSpendCapUsd ?? "unlimited"}`] : []),
       ...projects.map(p => [p.project, p.posture, p.held && "held", p.asleep && "asleep"].filter(Boolean).join(" ")),
       ...work.map(w => [w.workId, w.project + "/" + w.lane, w.kind, w.state, w.nextAction].filter(Boolean).join(" ")),
     ];

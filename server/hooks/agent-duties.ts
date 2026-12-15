@@ -66,6 +66,7 @@ import {
   ROUTE_OVERRIDE_ENV,
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
+  assertStudioSpawn,
   cappedFamilies,
   disabledReviewRoutes,
   formatMainCheckoutWriterRefusal,
@@ -3872,6 +3873,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (!supportsRequestModality(admission.row, admission.modality)) {
           throw spillRefusal(key, { [pool]: "modality" });
+        }
+        const studioWork = assertStudioSpawn({
+          team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
+          role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
+          promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF, homeDir: baseDir(), rootDir: REPO_ROOT,
+        });
+        if (studioWork) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.work-id": studioWork };
+          next.labels = { ...(next.labels ?? config.labels), "vs.work-id": studioWork };
+          nextEnv.VS_WORK_ID = studioWork;
+          envChanged = changed = true;
         }
         if (pool && admission.reserve) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
