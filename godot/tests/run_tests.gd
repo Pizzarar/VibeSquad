@@ -107,6 +107,7 @@ func _initialize() -> void:
 	_test_ring_math()
 	await _test_picker()
 	await _test_capture_flow()
+	await _test_recent_actions()
 	_test_export_helpers()
 	_test_device_egress_table()
 	_test_auth_mode_selection()
@@ -209,7 +210,8 @@ func _test_payload_shape() -> void:
 	var body := Payload.build("sample", "  it broke ", "cid-1", {"bytes": PackedByteArray([0x89, 0x50, 0x4e, 0x47]), "mime": "image/png"}, tel)
 	var keys := body.keys()
 	keys.sort()
-	check(keys == ["clientReportId", "screenshotBase64", "screenshotMime", "teamId", "telemetry", "text"], "payload: exact top-level keys")
+	check(keys == ["clientReportId", "intent", "screenshotBase64", "screenshotMime", "teamId", "telemetry", "text"], "payload: exact top-level keys")
+	check(body["intent"] == "apply", "payload: Apply is the default intent")
 	check(body["teamId"] == "sample" and body["text"] == "it broke" and body["clientReportId"] == "cid-1", "payload: teamId/text/clientReportId")
 	check(body["screenshotMime"] == "image/png" and body["screenshotBase64"] == "iVBORw==", "payload: screenshot base64 + mime")
 	var tk: Array = body["telemetry"].keys()
@@ -473,21 +475,37 @@ func _test_capture_flow() -> void:
 	on._client = ReportClient.new(mock)
 	on._team_id = "sample"
 	on.grab_fn = func() -> Image: return null # headless dummy renderer has no viewport image
+	check(on._dock.intent == "apply" and on._dock._intent_toggle.text == "APPLY · sends to agent", "intent: Apply is the dock default")
+	var apply_color: Color = on._dock._intent_toggle.modulate
 	# cancel path resets the guard
 	on.start_capture()
 	await process_frame
 	check(on._capturing == true, "capture: guard set while picking")
+	check("APPLY · sends to agent" in on._overlay._hint.text, "intent: F3 hint shows Apply")
 	on._overlay.pick_done.emit(false, Vector2.ZERO)
 	await process_frame
 	check(on._capturing == false, "capture: cancel resets _capturing")
+	on._dock.visible = true
+	on._input(_key_event(KEY_TAB))
+	check(on._dock.intent == "note" and on._dock._intent_toggle.text == "NOTE · inert", "intent: Tab switches to Note")
+	check(on._dock._intent_toggle.modulate != apply_color, "intent: Note and Apply have distinct colors")
+	on._dock._intent_toggle.pressed.emit()
+	check(on._dock.intent == "apply", "intent: pressing the toggle switches back to Apply")
+	on._input(_key_event(KEY_TAB))
+	on._dock.visible = false
 	# click on a transient node that is freed while the note is typed
 	var victim := _add_control(root, Vector2(20, 20), Vector2(100, 100))
 	victim.name = "Victim"
 	on.start_capture()
 	await process_frame
+	check("NOTE · inert" in on._overlay._hint.text, "intent: F3 hint shows Note")
 	on._overlay.pick_done.emit(true, Vector2(50, 50))
 	for i in 4:
 		await process_frame
+	check(on._overlay._intent_toggle.text == "NOTE · inert", "intent: F3 composer shows Note")
+	on._overlay._intent_toggle.pressed.emit()
+	check(on._dock.intent == "apply" and on._overlay._intent_toggle.text == "APPLY · sends to agent", "intent: F3 composer and dock share a mode")
+	on._overlay._intent_toggle.pressed.emit()
 	victim.free() # freed mid-note
 	on._overlay.note_done.emit(true, "boom")
 	await process_frame
@@ -495,11 +513,50 @@ func _test_capture_flow() -> void:
 	check(mock.calls.size() == 1, "capture: report sent after the clicked node was freed")
 	var tel: Dictionary = mock.calls[0]["body"]["telemetry"] if mock.calls.size() == 1 else {}
 	check(str(tel.get("cursorNode", "")) == "/root/Victim" and tel.get("clickedPoint") == {"x": 50.0, "y": 50.0}, "capture: cursorNode snapshotted at click time (%s)" % str(tel.get("cursorNode", "")))
+	check(tel.get("lastFocusedNode") == "/root/Victim", "capture: last focused node uses the clicked path")
+	check(mock.calls.size() == 1 and mock.calls[0]["body"].get("intent") == "note", "intent: capture sends the selected mode")
 	check(tel.get("state") == {"hp": 3} and tel.get("seed") == "s1", "capture: telemetry snapshot includes state/seed")
 	check(on._capturing == false, "capture: success resets _capturing")
 	check(_describe_freed(on), "capture: _describe_node(null / non-Node) is safe and empty")
 	on.queue_free()
 	await process_frame
+
+
+func _test_recent_actions() -> void:
+	var on: Node = AutoloadScript.new()
+	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	root.add_child(on)
+	await process_frame
+	var actions: Array[StringName] = []
+	for i in range(12):
+		var action := StringName("playtest_action_%d" % i)
+		var binding := _key_event(KEY_F13 + i)
+		InputMap.add_action(action)
+		InputMap.action_add_event(action, binding)
+		actions.append(action)
+		on._input(binding)
+	var before: Array = on._telemetry("", null)["recentActions"]
+	check(before.size() == 10 and before[0]["action"] == str(actions[2]) and before[-1]["action"] == str(actions[11]), "actions: keeps the last ten matched InputMap names in order")
+	check(typeof(before[-1]["t"]) == TYPE_INT and before[-1]["t"] > 0, "actions: records an integer timestamp")
+	var edit := LineEdit.new()
+	edit.name = "SecretEntry"
+	root.add_child(edit)
+	edit.grab_focus()
+	check(root.gui_get_focus_owner() == edit, "actions: LineEdit holds GUI focus")
+	InputMap.action_add_event(actions[0], _key_event(KEY_E))
+	var secret := "my_secret_pw_123"
+	for letter in secret:
+		var event := _key_event(letter.to_upper().unicode_at(0))
+		event.unicode = letter.unicode_at(0)
+		root.push_input(event)
+	check(edit.text == secret, "actions: the focused LineEdit received typed text")
+	var tel := Payload.clean_telemetry(on._telemetry("", null))
+	check(tel["recentActions"].size() == 10 and JSON.stringify(tel["recentActions"]) == JSON.stringify(before) and not JSON.stringify(tel["recentActions"]).contains(secret), "actions: typing leaves the action ring unchanged")
+	check(tel.get("lastFocusedNode") == str(edit.get_path()), "actions: tracks the last focused Control path")
+	for action in actions:
+		InputMap.erase_action(action)
+	edit.free()
+	on.free()
 
 
 func _describe_freed(on: Node) -> bool:
