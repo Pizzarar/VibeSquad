@@ -52,7 +52,9 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
 
   async function launch() {
     if (creating.has(id)) return;
-    if (roomId) return openConference(roomId);
+    const existing = conferenceLaunchRooms.get(id);
+    if (existing === "dismissed") return;
+    if (existing) return openConference(existing);
     creating.add(id);
     notify();
     setError("");
@@ -89,7 +91,7 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
         <button type="button" className="btn ghost small" disabled={busy} onClick={() => {
           conferenceLaunchRooms.set(id, "dismissed");
           notify();
-        }}>Not yet</button>
+        }}>{roomId ? "Dismiss" : "Not yet"}</button>
       </div>
     </section>
   );

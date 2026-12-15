@@ -292,7 +292,8 @@ html[data-theme="dark"] .conference {
   overflow-wrap: anywhere;
 }
 .conference-launch > strong { font-size: 16px; }
-.conference-launch .launch-warning, .conference-launch [role="alert"] { font-weight: 600; }
+.conference-launch .launch-warning { color: var(--amber-t); font-weight: 600; }
+.conference-launch [role="alert"] { color: var(--coral-t); font-weight: 600; }
 .conference-launch .launch-pitch {
   border-left: 2px solid var(--cyan);
   padding-left: 10px;

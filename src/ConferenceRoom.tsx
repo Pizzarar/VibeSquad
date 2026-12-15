@@ -220,7 +220,7 @@ function ContextShelf({ room, locked, mutate }: {
   mutate: (action: () => Promise<{ room: Room }>) => Promise<boolean>;
 }) {
   const { id, docs = [], lineup } = room;
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(docs.length > 0 && !room.rounds.length);
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [rename, setRename] = useState<Pick<RoomDoc, "id" | "name"> | null>(null);

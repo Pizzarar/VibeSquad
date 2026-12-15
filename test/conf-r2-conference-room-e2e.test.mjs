@@ -626,8 +626,9 @@ for (const phone of [false, true]) {
       assert.equal(await composer.inputValue(), pitch);
       assert.deepEqual(await screen.getByTestId("conf-lineup-seat").evaluateAll(els => els.map(el => el.dataset.model)), lineup.map(s => s.model));
       const shelf = screen.getByRole("region", { name: "Context", exact: true });
-      await shelf.getByRole("button", { name: /^Context/ }).click();
+      assert.equal(await shelf.getByRole("button", { name: /^Context/ }).getAttribute("aria-expanded"), "true");
       await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
+      await shelf.getByText(/Docs are sent to every seat's provider/).waitFor();
       assert.equal(created.docs[0].text, inertFence);
       assert.equal(await card.count(), 0);
       assert.equal(await screen.getByTestId("conf-round").count(), 0);
@@ -662,7 +663,8 @@ for (const phone of [false, true]) {
       assert.ok(await retry.isEnabled());
       await invalid.getByRole("button", { name: "Not yet" }).click();
       await invalid.waitFor({ state: "detached" });
-      await card.getByRole("button", { name: "Open room ↗" }).waitFor();
+      await card.getByRole("button", { name: "Dismiss", exact: true }).click();
+      await card.waitFor({ state: "detached" });
       assert.deepEqual(errors, []);
     } finally {
       releaseCreate.resolve();
