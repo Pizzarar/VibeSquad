@@ -661,11 +661,11 @@ export async function triageInboxCardsAsync(body = {}, rootDir = REPO_ROOT) {
 
 function triageInboxCardsWith(update, body, rootDir) {
   const baseHome = body.baseHome;
-  const teams = loadTeamsForInbox(rootDir);
   const action = String(body.action || "").trim();
 
   let result = null;
   const written = update(baseHome, (cards) => {
+    const teams = loadTeamsForInbox(rootDir);
     const now = new Date().toISOString();
 
     if (action === "merge") {
@@ -788,6 +788,25 @@ function triageInboxCardsWith(update, body, rootDir) {
           delete card.deliveredAt;
         }
         patch.laneId = canon;
+      }
+
+      if (patch.status === "accepted") {
+        const ownerGo = typeof body.ownerGo === "string" ? body.ownerGo.trim() : "";
+        if (body.ownerGo !== undefined && !ownerGo) throw new Error("--owner-go needs a non-empty approval reference");
+        // Check the stored card and any proposed move. A combined edit must not bypass either Squad's rule.
+        const needsGo = (teamId, laneId) => {
+          const team = teams.find((t) => sameTeamId(t.id, teamId));
+          if (team?.direction?.polishStopped !== true) return false;
+          const bugLane = resolveBugLaneId(team);
+          return !bugLane || !sameTeamId(bugLane, laneId);
+        };
+        const moving = patch.teamId !== undefined || patch.laneId !== undefined;
+        if (!ownerGo && (needsGo(card.teamId, card.laneId) ||
+            (moving && needsGo(patch.teamId ?? card.teamId, patch.laneId ?? card.laneId)))) {
+          throw Object.assign(new Error('polishStopped is active for this Squad. Pass --owner-go "<ref>" to accept non-bug cards.'), { status: 403 });
+        }
+        if (ownerGo) card.ownerGo = ownerGo;
+        else delete card.ownerGo;
       }
 
       const allowed = [

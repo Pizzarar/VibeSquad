@@ -261,7 +261,12 @@ function teamByPath(cwd) {
 // Identity
 // ---------------------------------------------------------------------------
 
+const PROMISE_CAPS = ["maxUnits", "maxTokens", "maxUsd", "maxMinutes"];
 const PROPOSAL_WRITES = {
+  promise: { action: "set-promise", record: "proposal", fields: [
+    "kind", "curiosity", "experiment", "direction", "lead", "acceptance", "completion", "deadline", ...PROMISE_CAPS,
+  ] },
+  choice: { action: "record-choice", record: "choice", fields: ["summary", "rationale", "category", "reversible", "withinBudget"] },
   set: { record: "proposal", fields: ["title", "summary", "status", "ref"] },
   compare: { record: "comparison", fields: ["id", "label", "today", "proposed", "impact"] },
   assume: { record: "assumption", fields: ["id", "text", "status", "evidence"] },
@@ -292,6 +297,7 @@ export function parseArgs(argv) {
     "archive",
     "park",
     "accept",
+    "ownerGo",
     "reject",
     "setStatus",
     "card",
@@ -318,6 +324,9 @@ export function parseArgs(argv) {
     "object",
     "version",
     "preferredOver",
+    "evidence", "context", "cursor", "extraVersions", "promise",
+    "domain", "uri", "fidelity", "draftCap", "artBudget",
+    "alternativeMode", "dualCostRatio", "dualOverrideReason",
     "id",
     "keep",
     "category",
@@ -356,6 +365,7 @@ export function parseArgs(argv) {
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
     "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
   const booleans = new Set([
+    "protected", "allowDomainMismatch", "dualExperiential", "dualHighReversal",
     "sinceMe",
     "quiet",
     "peek",
@@ -409,7 +419,13 @@ export function parseArgs(argv) {
     const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
     const proposal = flags._[0] === "proposal";
-    const commandValue = (proposal && PROPOSAL_FIELDS.has(key)) || (flags._[0] === "scheduler" && schedulerFields.has(key));
+    const pref = flags._[0] === "pref";
+    const review = ["evidence", "version", "judgment"].includes(flags._[0]);
+    if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
+    const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
+      || (flags._[0] === "scheduler" && schedulerFields.has(key))
+      || (flags._[0] === "evidence" && key === "summary")
+      || (pref && (key === "value" || key === "mode"));
     if (booleans.has(key) && !commandValue) {
       flags[key] = true;
       continue;
@@ -418,7 +434,10 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || flags._[0] === "scheduler") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || pref || review || flags._[0] === "scheduler") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+    }
+    if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
+      throw new Error("--owner-go needs a non-empty approval reference");
     }
     if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
@@ -623,14 +642,24 @@ Usage:
   vs inbox list [--lane <lane>|bug] [--status <status>] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
+  vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
   vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
     --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
     Triage is available to the card's Squad leads/Buddies and the owner.
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
   vs pin hide|unhide|remove <lane> [--team <squad>] [--force] [--json]   owner or the same-Squad Overlord only (idea-632): hide sets hidden (unhide reverses), remove sets state removed (vs pin new "<name>" reopens it); refuses the hub lane, and a lane with live agents unless --force (agents are never archived)
+  vs evidence <register|list|protect|unprotect|prune> [--project <p>] [--json]
+    register --kind <capture|recording|playable|repro> [--domain <appearance|motion|interaction|technical-failure>]
+      [--object <ref>] [--version <pv_id>] [--uri <path>] [--summary <text>] [--context <ref>] [--allow-domain-mismatch]
+      [--fidelity <placeholder|draft-sample|production>] [--draft-cap <n>] [--promise <ref>] [--art-budget <id>]
+      [--alternative-mode <shared-parameterized|dual-build>] [--dual-experiential] [--dual-high-reversal]
+      [--dual-cost-ratio <num>] [--dual-override-reason <text>]
+    list [--kind <k>] [--domain <d>] [--object <ref>] [--version <pv_id>] [--promise <ref>] [--fidelity <f>] [--status <s>] [--protected]
+    protect|unprotect <evd_id> <ref> | prune [--keep <n>] [--apply]
   vs judgment <record|list|summary|revoke|scope> [--project <p>] [--json]   owner judgments on playable versions
-    record --object <ref> --version <pv_id> --kind <keep|prefer|protect> [--note <text>] [--preferred-over <pv1,pv2>]
+    record --object <ref> --version <pv_id> --kind <keep|prefer|protect|reject> [--note <text>] [--preferred-over <pv1,pv2>]
+      [--evidence <evd_id,evidence:evd_id>] [--context <ref>]
     list [--object <ref>] [--version <pv_id>] [--kind <k>] [--status <s>]
     summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
@@ -644,15 +673,23 @@ Usage:
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
   vs scheduler work spend <id> [--units N] [--tokens N] [--usd N] [--minutes N]
   All scheduler writes accept --idempotency-key <key> and --json.
-  vs version <register|list|session|pin|unpin|played|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
+  vs version <register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
+    position|park [--object <ref>] [--evidence <evd_id>] [--promise <ref>] [--cursor <text>] [--note <text>] [--context <ref1,ref2>]
+    park also accepts --extra-versions <pv1,pv2>. Use resume to return to the saved position.
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
+  vs pref list [--team <team>] [--scope effective|studio|project] [--json]
+  vs pref show <key> [--team <team>] [--json]
+  vs pref set <key> --category <cat> --value <val> [--mode auto|ask-first|require-owner] [--scope project|studio] [--team <team>] [--json]
+  vs pref promote <key> [--team <team>] [--force] [--json]
   vs proposal list [--lane <lane>] [--team <team>] [--json]
   vs proposal auth-status [<proposalId>] [--lane <lane>] [--team <team>] [--json]
   vs proposal show <proposalId> [--lane <lane>] [--team <team>] [--json]
   vs proposal set [<proposalId>] [--title <title>] [--summary <text>] [--status <draft|open|accepted|rejected|superseded>] [--ref <prefix:id>...] [--lane <lane>] [--team <team>] [--json]
+  vs proposal promise <proposalId> --kind <explore|deliver> [--curiosity <text>] [--experiment <text>] [--direction <text>] [--lead <id>] [--acceptance <text>] [--completion <text>] [--max-units <n>] [--max-tokens <n>] [--max-usd <n>] [--max-minutes <n>] [--deadline <ISO-UTC>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal choice <proposalId> --summary <text> --rationale <text> [--category <text>] --reversible <true|false> --within-budget <true|false> [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
@@ -1232,7 +1269,8 @@ async function commandInbox(flags) {
       if (!INBOX_STATUSES.includes(status)) {
         throw new Error(`inbox triage status must be one of: ${INBOX_STATUSES.join(", ")}`);
       }
-      const res = await viaServer({ action: "update", cardId, patch: { status } });
+      const ownerGo = status === "accepted" ? flags.ownerGo?.trim() : undefined;
+      const res = await viaServer({ action: "update", cardId, patch: { status }, ownerGo });
       process.stdout.write(`${res.card.id} → ${res.card.status}
 `);
       return 0;
@@ -2975,6 +3013,50 @@ function commandTask(flags) {
   throw new Error(`unknown task subcommand "${sub}". Use: vs task list | set`);
 }
 
+async function commandPref(flags) {
+  const [sub, key, ...extra] = flags._;
+  const fields = { list: ["scope"], show: [], set: ["category", "value", "mode", "scope"], promote: ["force"] };
+  if (!Object.hasOwn(fields, sub) || extra.length || (sub === "list" ? key !== undefined : !key)) {
+    throw new Error("usage: vs pref list | show <key> | set <key> | promote <key> (see vs --help)");
+  }
+  const allowed = new Set(["_", "team", "teamList", "json", ...fields[sub]]);
+  for (const [name, value] of Object.entries(flags)) {
+    if (!allowed.has(name) && !(Array.isArray(value) && !value.length)) throw new Error(`--${name} is not supported by vs pref ${sub}`);
+  }
+  const ctx = createContext();
+  const target = flags.team ?? ctx.identity.team;
+  const team = target ? findTeamDef(target)?.id ?? target : teamByPath(ctx.cwd)?.id ?? "vibesquad";
+  const route = "/__vibesquad/preferences";
+  let result;
+  if (sub === "set") {
+    if (!flags.category || flags.value === undefined) throw new Error("vs pref set requires --category and --value");
+    let value = flags.value;
+    try { value = JSON.parse(value); } catch { /* Unquoted text is a string. */ }
+    result = await postToVsServer(ctx, route, { team, key, category: flags.category, value, mode: flags.mode, scope: flags.scope });
+  } else if (sub === "promote") {
+    try {
+      result = await postToVsServer(ctx, route + "/promote", { team, key, force: flags.force });
+    } catch (error) {
+      if (!error.body?.conflicts) throw error;
+      if (flags.json) process.stdout.write(JSON.stringify(error.body, null, 2) + "\n");
+      else process.stderr.write(`Conflicting projects: ${error.body.conflicts.map(c => c.teamId).join(", ")}\n`);
+      return 1;
+    }
+  } else {
+    const query = new URLSearchParams({ team, scope: flags.scope ?? "effective" });
+    result = await getFromVsServer(ctx, route + "?" + query);
+    if (sub === "show") {
+      const preference = result.preferences.find(item => item.key === key);
+      if (!preference) throw new Error(`Unknown preference ${key}`);
+      result = { ok: true, preference };
+    }
+  }
+  const lines = (result.preferences ?? [result.preference]).map(item =>
+    `${item.key} [${item.category}, ${item.mode}, ${item.source}${item.protected ? ", protected" : ""}] ${JSON.stringify(item.value)}`);
+  process.stdout.write((flags.json ? JSON.stringify(result, null, 2) : lines.join("\n") || "(no preferences)") + "\n");
+  return 0;
+}
+
 function proposalLine(proposal) {
   return `${proposal.id} [${proposal.status}, revision ${proposal.revision}] ${proposal.title}`;
 }
@@ -3017,7 +3099,7 @@ async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
   if (!write && !["list", "show", "auth-status"].includes(sub)) {
-    throw new Error("usage: vs proposal list | show | auth-status | set | compare | assume | dissent (see vs --help)");
+    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
   if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
@@ -3037,13 +3119,20 @@ async function commandProposal(flags) {
   const route = "/__vibesquad/proposals";
   let result;
   if (write) {
-    const patch = {};
+    const patch = sub === "promise" ? { spendingLimit: {} } : {};
+    const names = { lead: "accountableLead", acceptance: "acceptanceScene", completion: "completionCondition", deadline: "deadlineAt" };
     for (const field of fields) {
       if (field === "ref") {
         if (flags.ref.length) patch.refs = flags.ref;
-      } else if (flags[field] !== undefined) patch[field] = flags[field];
+      } else if (field === "reversible" || field === "withinBudget") {
+        if (!["true", "false"].includes(flags[field])) throw new Error(`--${field === "withinBudget" ? "within-budget" : field} requires true or false`);
+        patch[field] = flags[field] === "true";
+      } else if (flags[field] !== undefined) {
+        if (PROMISE_CAPS.includes(field)) patch.spendingLimit[field] = Number(flags[field]);
+        else patch[names[field] ?? field] = flags[field];
+      }
     }
-    const body = { ...scope, action: `upsert-${write.record}`, patch };
+    const body = { ...scope, action: write.action ?? `upsert-${write.record}`, patch };
     if (sub === "set") {
       if (id !== undefined) patch.id = id;
     } else body.proposalId = id;
@@ -3514,6 +3603,73 @@ function versionProject(ctx, flags) {
     ?? path.basename(resolveMainCheckout(ctx.cwd));
 }
 
+const reviewRefs = value => value?.split(",").map(ref => ref.trim());
+
+function pruneOptions(flags, usage) {
+  const keepUnprotected = flags.keep === undefined ? undefined : Number(flags.keep);
+  if (flags._.length !== 1 || (flags.keep !== undefined && (!/^\d+$/.test(flags.keep) || !Number.isSafeInteger(keepUnprotected)))) {
+    usage("prune [--keep <N>] [--apply]");
+  }
+  return { keepUnprotected, apply: Boolean(flags.apply) };
+}
+
+async function commandEvidence(flags) {
+  const [action, id, ref] = flags._;
+  const ctx = createContext();
+  const project = versionProject(ctx, flags);
+  const base = "/__vibesquad/evidence";
+  const post = (route, data) => postToVsServer(ctx, base + route, { project, ...data });
+  const usage = args => { throw new Error(`usage: vs evidence ${args} [--project <p>] [--json]`); };
+  if (flags.apply && (action !== "prune" || flags.dryRun)) usage("prune [--keep <N>] [--apply]");
+  const fields = { kind: flags.kind, domain: flags.domain, objectRef: flags.object, versionId: flags.version,
+    promiseRef: flags.promise, fidelity: flags.fidelity };
+  let result;
+  switch (action) {
+    case "register": {
+      if (!flags.kind || id) usage("register --kind <capture|recording|playable|repro>");
+      const draftSampleCap = flags.draftCap === undefined ? undefined : Number(flags.draftCap);
+      if (draftSampleCap !== undefined && (!Number.isSafeInteger(draftSampleCap) || draftSampleCap <= 0)) usage("register --kind <k> --draft-cap <n>");
+      const dualBuildAuth = flags.alternativeMode === "dual-build" ? {
+        authorizedBy: "owner", experiential: flags.dualExperiential, highReversalCost: flags.dualHighReversal,
+        incrementalCostRatio: flags.dualCostRatio?.trim() ? Number(flags.dualCostRatio) : undefined,
+        overrideReason: flags.dualOverrideReason,
+      } : undefined;
+      result = await post("", { ...fields, uri: flags.uri, summary: flags.summary, contextRef: flags.context,
+        draftSampleCap, artBudgetId: flags.artBudget, allowDomainMismatch: flags.allowDomainMismatch,
+        alternativeMode: flags.alternativeMode, dualBuildAuth });
+      break;
+    }
+    case "list": {
+      if (id) usage("list");
+      const query = new URLSearchParams({ project });
+      for (const [key, value] of Object.entries({ ...fields, status: flags.status, protectedOnly: flags.protected })) {
+        if (value !== undefined) query.set(key, String(value));
+      }
+      result = await getFromVsServer(ctx, base + "?" + query);
+      break;
+    }
+    case "protect":
+    case "unprotect":
+      if (!id || !ref || flags._.length !== 3) usage(action + " <evd_id> <ref>");
+      result = await post(`/${encodeURIComponent(id)}/${action}`, { ref });
+      break;
+    case "prune":
+      result = await post("/prune", pruneOptions(flags, usage));
+      break;
+    default:
+      usage("<register|list|protect|unprotect|prune>");
+  }
+  process.stdout.write((flags.json ? JSON.stringify(result) : formatEvidenceResult(result)) + "\n");
+  return 0;
+}
+
+function formatEvidenceResult(result) {
+  if (result.pruned) return formatVersionResult(result);
+  const records = Array.isArray(result.evidence) ? result.evidence : [result.evidence];
+  return records.map(e => [e.evidenceId, e.kind, e.objectRef, e.versionId, e.fidelity, e.status, ...e.protectedBy,
+    e.summary, e.uri].filter(Boolean).join("  ")).join("\n") || "No evidence";
+}
+
 async function commandJudgment(flags) {
   const [action, id, positionalScope] = flags._;
   const ctx = createContext();
@@ -3528,11 +3684,12 @@ async function commandJudgment(flags) {
   switch (action) {
     case "record":
       if (!objectRef || !versionId || !flags.kind || flags._.length !== 1) {
-        usage("record --object <ref> --version <pv_id> --kind keep|prefer|protect [--note <text>] [--preferred-over <pv1,pv2>]");
+        usage("record --object <ref> --version <pv_id> --kind keep|prefer|protect|reject [--note <text>] [--preferred-over <pv1,pv2>] [--evidence <ref1,ref2>] [--context <ref>]");
       }
       result = await post("", {
         objectRef, versionId, kind: flags.kind, note: flags.note,
-        preferredOver: flags.preferredOver?.split(",").map(value => value.trim()),
+        preferredOver: reviewRefs(flags.preferredOver), contextRef: flags.context,
+        evidenceRefs: reviewRefs(flags.evidence)?.map(ref => ref.startsWith("evd_") ? "evidence:" + ref : ref),
       });
       break;
     case "list":
@@ -3598,9 +3755,21 @@ async function commandVersion(flags) {
       if (!id || positionalRef) usage(action + " <versionId>");
       result = await post("/session/" + action, { versionId: id });
       break;
+    case "position":
+    case "park": {
+      if (id || (action !== "park" && flags.extraVersions !== undefined)) usage(action);
+      const position = { objectRef: flags.object, evidenceId: flags.evidence, promiseRef: flags.promise,
+        cursor: flags.cursor, note: flags.note };
+      result = await post("/session/" + action, {
+        reviewPosition: Object.values(position).some(value => value !== undefined) ? position : undefined,
+        contextRefs: reviewRefs(flags.context), extraVersionIds: reviewRefs(flags.extraVersions),
+      });
+      break;
+    }
+    case "resume":
     case "unpin":
       if (id) usage(action);
-      result = await post("/session/unpin");
+      result = await post("/session/" + action);
       break;
     case "protect":
     case "unprotect": {
@@ -3609,16 +3778,11 @@ async function commandVersion(flags) {
       result = await post(`/${encodeURIComponent(id)}/${action}`, { ref: refs[0] });
       break;
     }
-    case "prune": {
-      const keepUnprotected = flags.keep === undefined ? undefined : Number(flags.keep);
-      if (id || (flags.keep !== undefined && (!/^\d+$/.test(flags.keep) || !Number.isSafeInteger(keepUnprotected)))) {
-        usage("prune [--keep <N>] [--apply]");
-      }
-      result = await post("/prune", { keepUnprotected, apply: Boolean(flags.apply) });
+    case "prune":
+      result = await post("/prune", pruneOptions(flags, usage));
       break;
-    }
     default:
-      usage("<register|list|session|pin|unpin|played|protect|unprotect|prune>");
+      usage("<register|list|session|pin|unpin|played|position|park|resume|protect|unprotect|prune>");
   }
   process.stdout.write((flags.json ? JSON.stringify(result) : formatVersionResult(result)) + "\n");
   return 0;
@@ -3629,7 +3793,10 @@ function formatVersionResult({ project, versions, version, session, applied, pru
   if (version) return row(version);
   if (pruned) return `${project}  ${applied ? "pruned" : "would prune"} ${pruned.length}  protected ${keptProtected.length}\n${pruned.join("\n")}`.trimEnd();
   const summary = `${project}  pinned ${session.pinnedVersionId ?? "none"}  last played ${session.lastPlayedVersionId ?? "none"}  incoming ${session.incomingVersionIds.join(", ") || "none"}`;
-  return [summary, ...(versions ?? []).map(row)].join("\n");
+  const position = session.reviewPosition;
+  const review = [session.parked?.active && "parked", position?.objectRef, position?.evidenceId, position?.promiseRef,
+    position?.cursor, position?.note, ...(session.contextRefs ?? [])].filter(Boolean).join("  ");
+  return [summary, review, ...(versions ?? []).map(row)].filter(Boolean).join("\n");
 }
 
 function modeLabel(configured, effective) {
@@ -4094,6 +4261,7 @@ export const KNOWN_VERBS = [
   "pin",
   "spec",
   "task",
+  "pref",
   "proposal",
   "cap",
   "worktree",
@@ -4450,6 +4618,7 @@ export function main(argv) {
     if (command === "handoff") return commandHandoff(flags);
     if (command === "inbox") return commandInbox(flags);
     if (command === "pin") return commandPin(flags);
+    if (command === "evidence") return commandEvidence(flags);
     if (command === "judgment") return commandJudgment(flags);
     if (command === "scheduler") return commandScheduler(flags);
     if (command === "version") {
@@ -4458,6 +4627,7 @@ export function main(argv) {
     }
     if (command === "spec") return commandSpec(flags);
     if (command === "task") return commandTask(flags);
+    if (command === "pref") return commandPref(flags);
     if (command === "proposal") return commandProposal(flags);
     if (command === "provider") return commandProvider(flags);
     if (command === "cap") return commandCap(flags);

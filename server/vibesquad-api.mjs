@@ -37,6 +37,7 @@ import { inspectFirstRunStatus } from "./first-run.mjs";
 import { foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
+import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
@@ -66,8 +67,12 @@ import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
   authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
+  PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
+import {
+  readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
+} from "./preferences.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
@@ -392,10 +397,13 @@ const testerAllowedTeams = (dev) => (Array.isArray(dev?.allowedTeams) ? dev.allo
 // Every non-GET/HEAD and every gated read needs the owner, except these routes for a verified agent; each handler then
 // re-checks the agent's role for what it asks (attribution on the logs, lane roles on the brief/handoff/triage routes, the
 // runner's own scope rules on the forwarded runner calls). Everything else is owner-only by construction: no list to maintain.
+const EVIDENCE_PATH = "/__vibesquad/evidence";
 const JUDGMENTS_PATH = "/__vibesquad/judgments";
 const VERSIONS_PATH = "/__vibesquad/versions";
 const VERSION_REF_PATH = /^\/__vibesquad\/versions\/([^/]+)\/(protect|unprotect)$/;
 export const AGENT_WRITE_ALLOWLIST = Object.freeze([
+  EVIDENCE_PATH, // shared evidence only, checked after reading the body
+  EVIDENCE_PATH + "/prune", // preview only
   VERSIONS_PATH,
   VERSIONS_PATH + "/prune", // preview only, checked after reading the body
   VERSION_REF_PATH,
@@ -619,6 +627,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
   }
+  if (path === "/__vibesquad/preferences") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
@@ -804,13 +813,17 @@ function handleTeams(req, res, rootDir, opts = {}) {
 
 // B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
 // applied to the current registry under the teams.json lock. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
-function handleTeamsPatch(req, res, rootDir) {
+function handleTeamsPatch(req, res, rootDir, directionTeamId) {
   readBody(req).then(async (op) => {
     let result;
     try {
-      result = await patchTeamsRegistryAsync(op, rootDir);
+      // PUT replaces just this team's direction. Omitting releaseFreeze unfreezes it.
+      const edit = directionTeamId
+        ? { op: "setDirection", teamId: directionTeamId, direction: op, revision: req.headers["if-match"] }
+        : op;
+      result = await patchTeamsRegistryAsync(edit, rootDir);
     } catch (e) {
-      console.warn(`[vibesquad] teams.json folder write failed: ${e?.message ?? e}`);
+      console.warn(`[vibesquad] teams.json patch failed: ${e?.message ?? e}`);
       return sendJson(res, 503, { error: "teams registry busy or unwritable; retry", retryable: true });
     }
     sendJson(res, result.status, result.body);
@@ -1255,11 +1268,48 @@ function proposalStage(doc, teamId, rootDir) {
   return summarizeLaneProposalStage(doc, { hasSpec });
 }
 
+async function handlePreferences(req, res, caller, rootDir, operation) {
+  const read = req.method === "GET" && !operation;
+  if (caller.kind !== "owner" && (!read || caller.kind !== "agent" || caller.role === "tester" || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "forbidden" });
+  }
+  if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const body = read ? Object.fromEntries(new URL(req.url, "http://x").searchParams) : await readBody(req, 128 * 1024);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
+    }
+    let team = body.team ?? body.teamId;
+    if (caller.kind === "agent") team = bindAgentTeam(caller, team, "preferences");
+    if (read) {
+      const scope = body.scope ?? "effective";
+      const doc = scope === "effective" ? resolveEffectivePreferences(team) : readPreferences(scope, team);
+      if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PREFERENCES_UNREADABLE" });
+      return sendFor(req, res, 200, { ok: true, ...doc }, rootDir);
+    }
+    const actor = { kind: "owner", id: "owner" };
+    let result;
+    if (operation === "promote") result = promotePreferenceToStudio(team, body.key, { force: body.force }, actor);
+    else if (operation === "feedback") result = recordPreferenceFeedback(team, body, actor);
+    else result = setPreference(body.scope ?? "project", body, actor, team);
+    return sendFor(req, res, 200, result, rootDir);
+  } catch (e) {
+    if (sendServerFsError(res, e, "preferences", { status: 503, retryable: true })) return;
+    if ([400, 403, 404, 409].includes(e?.statusCode)) {
+      return sendFor(req, res, e.statusCode, { ok: false, error: e.message, code: e.code, conflicts: e.conflicts }, rootDir);
+    }
+    return sendCaughtError(req, res, e, "preferences", { rootDir });
+  }
+}
+
 function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
-export async function handleProposals(req, res, caller, rootDir, authAction) {
+export async function handleProposals(req, res, caller, rootDir, operation) {
+  const dispatchCheck = operation === "dispatch-check";
+  const authAction = dispatchCheck ? undefined : operation;
+  if (dispatchCheck && req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const owner = caller.kind === "owner";
   if (authAction) {
     if (!owner) return sendJson(res, 403, { ok: false, error: "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
@@ -1277,6 +1327,10 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
       return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
     }
     let teamId = body.teamId ?? body.team ?? "";
+    if (dispatchCheck && (!body.lane || !/^@?[a-zA-Z0-9_-]+$/.test(body.lane) ||
+        !body.proposalId || !PROPOSAL_ID_RE.test(body.proposalId))) {
+      return sendJson(res, 400, { ok: false, error: "Expected a valid lane and proposalId" });
+    }
     let lane = body.lane ?? body.laneId ?? (owner ? "vibesquad" : caller.lane);
     if (typeof teamId !== "string" || typeof lane !== "string" || !lane.trim()) {
       return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
@@ -1298,6 +1352,11 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     }
 
     // Only the registry selects the checkout. No request-supplied baseDir.
+    if (dispatchCheck) {
+      if (lane.startsWith("@")) return sendJson(res, 400, { ok: false, error: "Unknown lane handle" });
+      const result = assertAuthorizedPromise(teamId, lane, body.proposalId, rootDir);
+      return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+    }
     if (read) {
       const doc = readLaneProposals(teamId, lane, rootDir);
       if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PROPOSALS_UNREADABLE", unreadable: true });
@@ -1332,6 +1391,12 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     switch (action) {
       case "upsert-proposal":
         result = upsertProposal(teamId, lane, patch, actor, rootDir);
+        break;
+      case "set-promise":
+        result = setProposalPromise(teamId, lane, proposalId, patch ?? body.promise, actor, rootDir);
+        break;
+      case "record-choice":
+        result = recordProposalChoice(teamId, lane, proposalId, patch ?? body.choice, actor, rootDir);
         break;
       case "upsert-comparison":
         result = upsertComparison(teamId, lane, proposalId, patch, actor, rootDir);
@@ -1646,6 +1711,67 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
   }
 }
 
+function sendReviewError(req, res, e, what, rootDir) {
+  const code = e?.code;
+  const status = ["JUDGMENT_NOT_FOUND", "VERSION_NOT_FOUND", "EVIDENCE_NOT_FOUND"].includes(code) ? 404
+    : ["JUDGMENT_NOT_ACTIVE", "VERSION_NOT_READY", "DUPLICATE_VERSION_ID", "VERSION_EXISTS",
+      "EVIDENCE_NOT_ACTIVE", "DUPLICATE_EVIDENCE_ID"].includes(code) ? 409
+    : (code?.startsWith("INVALID_") && code !== "INVALID_STORE")
+      || ["EVIDENCE_DOMAIN_MISMATCH", "DUAL_BUILD_UNAUTHORIZED", "DUAL_BUILD_COST_EXCEEDED"].includes(code) ? 400 : 0;
+  if (status) return sendJson(res, status, { ok: false, code, error: e.message });
+  return sendCaughtError(req, res, e, what, { rootDir });
+}
+
+async function handleEvidence(req, res, path, caller, rootDir, opts) {
+  const agent = caller.kind === "agent" ? caller : null;
+  if (caller.kind !== "owner" && (!agent || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "evidence requires the owner or a Squad agent" });
+  }
+  const route = path.slice(EVIDENCE_PATH.length);
+  const change = /^\/([^/]+)\/(protect|unprotect)$/.exec(route);
+  const single = route !== "/prune" && /^\/[^/]+$/.test(route);
+  const read = req.method === "GET";
+  if (route && !single && !change && route !== "/prune") return sendJson(res, 404, { ok: false, error: "unknown evidence route" });
+  if (read ? change || route === "/prune" : req.method !== "POST" || single) {
+    return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  }
+  const invalid = (code, error) => sendJson(res, 400, { ok: false, code, error });
+  try {
+    const params = new URL(req.url, "http://x").searchParams;
+    const body = read ? Object.fromEntries(params) : await readCleanBody(req);
+    if (agent && !read && (change || body.apply === true || body.alternativeMode === "dual-build" || body.dualBuildAuth != null)) {
+      return sendJson(res, 403, { ok: false, error: "owner-only" });
+    }
+    if (!playable.isValidProjectSlug(body.project)) return invalid("INVALID_PROJECT", "Invalid project slug");
+    const project = bindAgentTeam(agent, body.project, "evidence");
+    const ok = data => sendFor(req, res, 200, { ok: true, project, ...data }, rootDir);
+    if (read) {
+      const allowed = single ? ["project"] : ["project", "kind", "domain", "objectRef", "versionId", "promiseRef", "fidelity", "status", "protectedOnly"];
+      if (params.size !== Object.keys(body).length || Object.keys(body).some(key => !allowed.includes(key))
+        || ![undefined, "true", "false"].includes(body.protectedOnly)) {
+        return invalid("INVALID_QUERY", "Invalid or repeated evidence parameter");
+      }
+      if (!single) return ok({ evidence: evidence.listEvidence(project, { ...body, protectedOnly: body.protectedOnly === "true" }, opts) });
+    } else if (!route) {
+      const input = { ...body, project, createdBy: agent?.id ?? body.createdBy ?? "owner" };
+      return ok({ evidence: await evidence.registerEvidence(input, opts) });
+    }
+    if (route === "/prune") return ok(await evidence.pruneEvidence(project, body, opts));
+    let id;
+    try { id = decodeURIComponent(single ? route.slice(1) : change[1]); } catch { return invalid("INVALID_EVIDENCE_ID", "Invalid evidenceId"); }
+    if (!evidence.isValidEvidenceId(id)) return invalid("INVALID_EVIDENCE_ID", "Invalid evidenceId");
+    if (single) {
+      const record = evidence.getEvidence(project, id, opts);
+      if (!record) return sendJson(res, 404, { ok: false, code: "EVIDENCE_NOT_FOUND", error: "Unknown evidenceId" });
+      return ok({ evidence: record });
+    }
+    const update = change[2] === "protect" ? evidence.protectEvidence : evidence.unprotectEvidence;
+    return ok({ evidence: await update(project, id, body.ref, opts) });
+  } catch (e) {
+    return sendReviewError(req, res, e, "evidence", rootDir);
+  }
+}
+
 async function handleJudgments(req, res, path, caller, rootDir, opts) {
   const read = req.method === "GET";
   const agent = caller.kind === "agent" ? caller : null;
@@ -1682,12 +1808,7 @@ async function handleJudgments(req, res, path, caller, rootDir, opts) {
       : await judgments.setJudgmentScope(project, id, body.scope, opts);
     return ok({ judgment });
   } catch (e) {
-    const code = e?.code;
-    if (code?.startsWith("INVALID_")) return invalid(code, e.message);
-    const status = ["JUDGMENT_NOT_FOUND", "VERSION_NOT_FOUND"].includes(code) ? 404
-      : ["JUDGMENT_NOT_ACTIVE", "VERSION_NOT_READY"].includes(code) ? 409 : 0;
-    if (status) return sendJson(res, status, { ok: false, code, error: e.message });
-    return sendCaughtError(req, res, e, "judgments", { rootDir });
+    return sendReviewError(req, res, e, "judgments", rootDir);
   }
 }
 
@@ -1721,6 +1842,9 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
         if (agent && typeof body.ref === "string" && body.ref.trim().startsWith("judgment:")) {
           throw forbidden("only the owner can manage judgment protection refs");
         }
+        if (agent && typeof body.ref === "string" && /^(evidence:|session:park$)/.test(body.ref.trim())) {
+          throw forbidden("only the owner can manage evidence and parked session protection refs");
+        }
         const change = ref[2] === "protect" ? playable.protectVersion : playable.unprotectVersion;
         return ok({ version: await change(project, ref[1], body.ref, opts) });
       }
@@ -1730,18 +1854,16 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
       }
       // Session writes are also excluded from AGENT_WRITE_ALLOWLIST.
       if (agent) throw forbidden("only the owner can change a judging session");
+      if (route === "/session/position") return ok({ session: await playable.updateReviewPosition(project, body, opts) });
+      if (route === "/session/park") return ok({ session: await playable.parkJudgingSession(project, body, opts) });
+      if (route === "/session/resume") return ok({ session: await playable.resumeJudgingSession(project, opts) });
       if (route === "/session/pin") return ok({ session: await playable.pinJudgingSession(project, body.versionId, opts) });
       if (route === "/session/unpin") return ok({ session: await playable.unpinJudgingSession(project, opts) });
       if (route === "/session/played") return ok({ session: await playable.markVersionPlayed(project, body.versionId, opts) });
     }
     return sendJson(res, 404, { ok: false, error: "unknown versions route" });
   } catch (e) {
-    const code = e?.code;
-    const status = code === "VERSION_NOT_FOUND" ? 404
-      : ["DUPLICATE_VERSION_ID", "VERSION_EXISTS", "VERSION_NOT_READY"].includes(code) ? 409
-      : code?.startsWith("INVALID_") && code !== "INVALID_STORE" ? 400 : 0;
-    if (status) return sendJson(res, status, { ok: false, code, error: e.message });
-    return sendCaughtError(req, res, e, "versions");
+    return sendReviewError(req, res, e, "versions", rootDir);
   }
 }
 
@@ -3251,21 +3373,33 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/tester/report" || path === "/__vibesquad/tester/thread") return ownerPlaytestGated(req, res, path, caller);
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4 (never for an agent caller)
+      if (write && (/^\/__vibesquad\/evidence\/[^/]+\/(protect|unprotect)$/.test(path)
+        || /^\/__vibesquad\/versions\/session\/(position|park|resume)$/.test(path))) {
+        return sendJson(res, 403, { ok: false, error: "owner-only" });
+      }
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
+      if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
     // An owner write (install, toggle) can change what those reads return.
     if (write && owner) readOnlyCache.clear();
+    if (path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
+    if (path === "/__vibesquad/preferences/promote") return handlePreferences(req, res, caller, rootDir, "promote");
+    if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
+    if (path === EVIDENCE_PATH || path.startsWith(EVIDENCE_PATH + "/")) {
+      return handleEvidence(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+    }
     if (path === JUDGMENTS_PATH || path.startsWith(JUDGMENTS_PATH + "/")) {
       return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
@@ -3275,6 +3409,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);
     if (path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
+    const directionRoute = /^\/__vibesquad\/teams\/([A-Za-z0-9_-]+)\/direction$/.exec(path);
+    if (directionRoute) {
+      if (req.method !== "PUT") return sendJson(res, 405, { error: "use PUT" });
+      return handleTeamsPatch(req, res, rootDir, directionRoute[1]);
+    }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
