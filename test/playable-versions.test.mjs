@@ -195,6 +195,18 @@ test("unknown and missing builds cannot be pinned or played, corrupt storage is 
   assert.equal(readFileSync(file, "utf8"), "{");
 });
 
+test("missing builds can shed stale refs but cannot gain new ones", async t => {
+  const { opts, file, register } = setup(t);
+  const id = await register();
+  await protectVersion(project, id, "proposal:old", opts);
+  const disk = JSON.parse(readFileSync(file, "utf8"));
+  disk.versions[0].status = "missing";
+  writeFileSync(file, JSON.stringify(disk));
+  await assert.rejects(protectVersion(project, id, "proposal:new", opts), { code: "VERSION_NOT_READY" });
+  await unprotectVersion(project, id, "proposal:old", opts);
+  assert.deepEqual(getVersion(project, id, opts).protectedBy, []);
+});
+
 test("a build that went missing after pinning can still be unpinned", async t => {
   const { opts, file, register } = setup(t);
   const id = await register();

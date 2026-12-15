@@ -5,7 +5,7 @@ import { isAbsolute, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 /** Fields that hold a host path (or text built around one): dropped for a non-owner when the value names one. */
-const HOST_PATH_KEYS = new Set(["path", "cwd", "packetPath", "fullPath", "snapshot", "prompt", "initialPrompt"]);
+const HOST_PATH_KEYS = new Set(["path", "runnablePath", "launchScript", "cwd", "packetPath", "fullPath", "snapshot", "prompt", "initialPrompt"]);
 /** Fields that hold error text: cut before the host path for a non-owner, so the reason's head survives. */
 const ERROR_TEXT_KEYS = new Set(["error", "errors", "reason", "note"]);
 const DRIVE_OR_UNC = /(^|[^A-Za-z0-9])([A-Za-z]:[\\/]|\\\\[^\\\s])/;

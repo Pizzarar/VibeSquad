@@ -90,8 +90,14 @@ function readyVersion(store, id) {
   return version;
 }
 
+// Keep the list and its judging queue consistent even across concurrent registrations.
+export function getVersionHistory(project, opts) {
+  const { versions, session } = readStore(project, opts);
+  return { versions: versions.reverse(), session };
+}
+
 export function listVersions(project, opts) {
-  return readStore(project, opts).versions.reverse();
+  return getVersionHistory(project, opts).versions;
 }
 
 export function getVersion(project, versionId, opts) {
@@ -176,7 +182,7 @@ export function isProtectedVersion(version, session) {
 async function changeProtection(project, versionId, ref, protect, opts) {
   if (typeof ref !== "string" || !ref.trim()) fail("INVALID_REF", "Expected a non-empty protection ref");
   return changeStore(project, opts, store => {
-    const version = readyVersion(store, versionId);
+    const version = protect ? readyVersion(store, versionId) : requireVersion(store, versionId);
     const refs = new Set(version.protectedBy);
     if (protect) refs.add(ref);
     else refs.delete(ref);

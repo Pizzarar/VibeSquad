@@ -304,6 +304,11 @@ export function parseArgs(argv) {
     "projectsDir",
     "host",
     "project",
+    "label",
+    "path",
+    "launchScript",
+    "id",
+    "keep",
     "category",
     "cause",
     "rule",
@@ -608,6 +613,7 @@ Usage:
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
   vs pin hide|unhide|remove <lane> [--team <squad>] [--force] [--json]   owner or the same-Squad Overlord only (idea-632): hide sets hidden (unhide reverses), remove sets state removed (vs pin new "<name>" reopens it); refuses the hub lane, and a lane with live agents unless --force (agents are never archived)
+  vs version <register|list|session|pin|unpin|played|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
@@ -3375,6 +3381,69 @@ result: ${vsHome}/restart-<ts>.json (also check: vs restart --dry-run)
   return 0;
 }
 
+async function commandVersion(flags) {
+  const [action, id, positionalRef] = flags._;
+  const ctx = createContext();
+  const team = ctx.identity.team;
+  const project = flags.project ?? (team ? findTeamDef(team)?.id ?? team : teamByPath(ctx.cwd)?.id)
+    ?? path.basename(resolveMainCheckout(ctx.cwd));
+  const base = "/__vibesquad/versions";
+  const post = (route, data = {}) => postToVsServer(ctx, base + route, { project, ...data });
+  const usage = (args) => { throw new Error(`usage: vs version ${args} [--project <p>] [--json]`); };
+  if (flags.apply && (action !== "prune" || flags.dryRun)) usage("prune [--keep <N>] [--apply]");
+  let result;
+  switch (action) {
+    case "list":
+    case "session":
+      if (id) usage(action);
+      result = await getFromVsServer(ctx, base + (action === "session" ? "/session" : "") + "?project=" + encodeURIComponent(project));
+      break;
+    case "register":
+      if (!flags.commit || id) usage("register --commit <sha> [--branch <b>] [--label <l>] [--kind worktree|artifact|ref] [--path <path>] [--launch-script <s>] [--id <versionId>]");
+      result = await post("", {
+        commit: flags.commit, branch: flags.branch, label: flags.label, kind: flags.kind,
+        runnablePath: flags.path, launchScript: flags.launchScript, versionId: flags.id,
+      });
+      break;
+    case "pin":
+    case "played":
+      if (!id || positionalRef) usage(action + " <versionId>");
+      result = await post("/session/" + action, { versionId: id });
+      break;
+    case "unpin":
+      if (id) usage(action);
+      result = await post("/session/unpin");
+      break;
+    case "protect":
+    case "unprotect": {
+      const refs = [...flags._.slice(2), ...flags.ref];
+      if (!id || refs.length !== 1 || !refs[0]) usage(action + " <versionId> --ref <ref>");
+      result = await post(`/${encodeURIComponent(id)}/${action}`, { ref: refs[0] });
+      break;
+    }
+    case "prune": {
+      const keepUnprotected = flags.keep === undefined ? undefined : Number(flags.keep);
+      if (id || (flags.keep !== undefined && (!/^\d+$/.test(flags.keep) || !Number.isSafeInteger(keepUnprotected)))) {
+        usage("prune [--keep <N>] [--apply]");
+      }
+      result = await post("/prune", { keepUnprotected, apply: Boolean(flags.apply) });
+      break;
+    }
+    default:
+      usage("<register|list|session|pin|unpin|played|protect|unprotect|prune>");
+  }
+  process.stdout.write((flags.json ? JSON.stringify(result) : formatVersionResult(result)) + "\n");
+  return 0;
+}
+
+function formatVersionResult({ project, versions, version, session, applied, pruned, keptProtected }) {
+  const row = v => [v.versionId, v.commit, v.kind, v.status, v.label, ...v.protectedBy].filter(Boolean).join("  ");
+  if (version) return row(version);
+  if (pruned) return `${project}  ${applied ? "pruned" : "would prune"} ${pruned.length}  protected ${keptProtected.length}\n${pruned.join("\n")}`.trimEnd();
+  const summary = `${project}  pinned ${session.pinnedVersionId ?? "none"}  last played ${session.lastPlayedVersionId ?? "none"}  incoming ${session.incomingVersionIds.join(", ") || "none"}`;
+  return [summary, ...(versions ?? []).map(row)].join("\n");
+}
+
 function modeLabel(configured, effective) {
   return configured === effective ? configured : `${configured} (effective: ${effective})`;
 }
@@ -4129,6 +4198,10 @@ export function main(argv) {
     if (command === "handoff") return commandHandoff(flags);
     if (command === "inbox") return commandInbox(flags);
     if (command === "pin") return commandPin(flags);
+    if (command === "version") {
+      if (flags.apply && argv.some(arg => arg.startsWith("--apply="))) throw new Error("use --apply without a value, or omit it for a dry run");
+      return commandVersion(flags);
+    }
     if (command === "spec") return commandSpec(flags);
     if (command === "task") return commandTask(flags);
     if (command === "provider") return commandProvider(flags);

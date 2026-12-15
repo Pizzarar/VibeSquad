@@ -36,6 +36,7 @@ import { inspectFirstRunStatus } from "./first-run.mjs";
 import { foldersOf, isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
+import * as playable from "./playable-versions.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -379,7 +380,12 @@ const testerAllowedTeams = (dev) => (Array.isArray(dev?.allowedTeams) ? dev.allo
 // Every non-GET/HEAD and every gated read needs the owner, except these routes for a verified agent; each handler then
 // re-checks the agent's role for what it asks (attribution on the logs, lane roles on the brief/handoff/triage routes, the
 // runner's own scope rules on the forwarded runner calls). Everything else is owner-only by construction: no list to maintain.
+const VERSIONS_PATH = "/__vibesquad/versions";
+const VERSION_REF_PATH = /^\/__vibesquad\/versions\/([^/]+)\/(protect|unprotect)$/;
 export const AGENT_WRITE_ALLOWLIST = Object.freeze([
+  VERSIONS_PATH,
+  VERSIONS_PATH + "/prune", // preview only, checked after reading the body
+  VERSION_REF_PATH,
   "/__vibesquad/providers/disabled",
   "/__vibesquad/providers/modes",
   "/__vibesquad/log",
@@ -1416,6 +1422,57 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   if (!res.headersSent) sendFor(req, res, status, { ok: false, error: String(e?.message ?? e) }, rootDir);
   return true;
+}
+
+async function handleVersions(req, res, path, caller, rootDir, opts) {
+  const agent = caller.kind === "agent" ? caller : null;
+  // Ordinary loopback reads are open elsewhere. Version history requires a verified principal.
+  if (caller.kind !== "owner" && (!agent || !["lead", "brainstorm"].includes(agent.role) || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "versions require the owner or a Squad lead or Buddy" });
+  }
+  const route = path.slice(VERSIONS_PATH.length);
+  const read = req.method === "GET";
+  if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const body = read ? { project: new URL(req.url, "http://x").searchParams.get("project") } : await readCleanBody(req);
+    if (!playable.isValidProjectSlug(body.project)) {
+      return sendJson(res, 400, { ok: false, code: "INVALID_PROJECT", error: "Invalid project slug" });
+    }
+    const project = bindAgentTeam(agent, body.project, "versions");
+    const ok = data => sendFor(req, res, 200, { ok: true, project, ...data }, rootDir);
+    if (read) {
+      if (!route) return ok(playable.getVersionHistory(project, opts));
+      if (route === "/session") return ok({ session: playable.getJudgingSession(project, opts) });
+    } else {
+      if (!route) {
+        const input = { kind: "ref", ...body, project };
+        if (agent) input.createdBy = agent.id;
+        return ok({ version: await playable.registerVersion(input, opts) });
+      }
+      const ref = VERSION_REF_PATH.exec(path);
+      if (ref) {
+        const change = ref[2] === "protect" ? playable.protectVersion : playable.unprotectVersion;
+        return ok({ version: await change(project, ref[1], body.ref, opts) });
+      }
+      if (route === "/prune") {
+        if (agent && body.apply === true) throw forbidden("only the owner can apply pruning");
+        return ok(await playable.pruneVersions(project, body, opts));
+      }
+      // Session writes are also excluded from AGENT_WRITE_ALLOWLIST.
+      if (agent) throw forbidden("only the owner can change a judging session");
+      if (route === "/session/pin") return ok({ session: await playable.pinJudgingSession(project, body.versionId, opts) });
+      if (route === "/session/unpin") return ok({ session: await playable.unpinJudgingSession(project, opts) });
+      if (route === "/session/played") return ok({ session: await playable.markVersionPlayed(project, body.versionId, opts) });
+    }
+    return sendJson(res, 404, { ok: false, error: "unknown versions route" });
+  } catch (e) {
+    const code = e?.code;
+    const status = code === "VERSION_NOT_FOUND" ? 404
+      : ["DUPLICATE_VERSION_ID", "VERSION_EXISTS", "VERSION_NOT_READY"].includes(code) ? 409
+      : code?.startsWith("INVALID_") && code !== "INVALID_STORE" ? 400 : 0;
+    if (status) return sendJson(res, status, { ok: false, code, error: e.message });
+    return sendCaughtError(req, res, e, "versions");
+  }
 }
 
 // ---- H2 (idea-74, docs/PLAN_HEADLESS_HOST_74.md): phone "Restart Host (Server & Runner)" -------------------------------
@@ -2876,6 +2933,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
+    if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
+      return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+    }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
