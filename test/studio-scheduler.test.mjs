@@ -3,11 +3,12 @@ import { test } from "node:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import * as scheduler from "../server/studio-scheduler.mjs";
 import { createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { applyFolderOp } from "../server/teams-file.mjs";
-import { createRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_TRIAL_MS } from "../server/restart-request.mjs";
+import { createRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_MIN_IDLE_MS } from "../server/restart-request.mjs";
 
 const position = { nextAction: "test", lastPlayableRef: "version:pv_1", directionRef: "direction:1" };
 const input = { project: "site", lane: "art", kind: "deliver", state: "active", promiseRef: "proposal:p1",
@@ -42,7 +43,7 @@ test("concurrent creation and checkpoint replay across lead succession and reloa
   });
   const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
   assert.equal(result.successor.labels["vs.work-id"], w.workId);
-  assert.equal(result.successor.labels["vs.warm"], "0");
+  assert.equal(result.successor.labels["vs.warm"], "keep");
   for (const text of [readFileSync(result.packetPath, "utf8"), result.prompt]) {
     for (const value of [w.workId, w.promiseRef, '"authRevision":2', w.verificationSha, saved.checkpoints[0].id, ...Object.values(position)]) {
       assert.ok(text.includes(value), value);
@@ -122,7 +123,7 @@ test("firing requires a pinned, verified active SHA and a matching stamp", () =>
   const at = new Date().toISOString();
   for (const [sha, commit, state] of [["abcd1234", "abcd1234", "done"], ["abcd1234", null, "aborted"],
     [null, "abcd1234", "aborted"], ["ffff1234", "abcd1234", "aborted"]]) {
-    const req = { id: "r", state: "firing", tip: "master", sync: { ok: true, commit: "abcd1234" }, firedAt: at };
+    const req = { id: "r", team: "site", state: "firing", tip: "master", sync: { ok: true, commit: "abcd1234" }, firedAt: at };
     stepRequest(req, { results: [{ ok: true, startedAt: at }], stamp: { commit },
       workRecords: [{ ...input, verificationSha: sha, workId: "work1" }] });
     assert.equal(req.state, state);
@@ -130,27 +131,56 @@ test("firing requires a pinned, verified active SHA and a matching stamp", () =>
   }
 });
 
-test("only a live verified session inside the trial gets vs.warm=10", () => {
-  assert.equal(WARM_SESSION_TRIAL_MS, 600000);
+test("unscoped restarts verify only VibeSquad work and match project and lane case-insensitively", () => {
+  const at = new Date().toISOString();
+  const verify = (team, workRecords) => {
+    const req = { id: "r", team, lane: "ART", state: "firing", tip: "abcd1234", firedAt: at };
+    stepRequest(req, { results: [{ ok: true, startedAt: at }], stamp: { commit: req.tip }, workRecords });
+    return req.state;
+  };
+  const other = { ...input, workId: "other", verificationSha: "deadbeef" };
+  const local = { ...other, project: "VibeSquad", workId: "local" };
+  assert.equal(verify("", [other]), "done");
+  assert.equal(verify("", [other, local]), "aborted");
+  assert.equal(verify("vibesquad", [local]), "aborted");
+  assert.equal(verify("vibesquad", [{ ...local, lane: "other" }]), "done");
+});
+
+test("E17 keeps verified sessions warm and releases long-idle leads first under pressure", () => {
+  assert.equal(WARM_SESSION_MIN_IDLE_MS, 3_600_000);
   const now = Date.now(), verifiedTip = input.verificationSha;
-  const liveSession = { live: true, lastActiveAt: now - 599999, verificationSha: verifiedTip };
-  const plan = extra => planUnattendedLeadReconstruction(input, { now, verifiedTip, liveSession, ...extra });
-  assert.equal(plan().mode, "warm");
-  assert.equal(plan().labels["vs.warm"], "10");
-  for (const extra of [{ liveSession: null }, { now: now + 1 }, { warmSessionTrialMs: 0 }, { verifiedTip: "deadbeef" },
+  const liveSession = { live: true, lastActiveAt: now - WARM_SESSION_MIN_IDLE_MS, verificationSha: verifiedTip };
+  const check = (extra, mode) => {
+    const plan = planUnattendedLeadReconstruction(input, { now, verifiedTip, liveSession, ...extra });
+    assert.equal(plan.mode, mode);
+    assert.equal(plan.labels["vs.warm"], mode === "warm" ? "keep" : "60");
+  };
+  check({ now: now + 1 }, "warm");
+  check({ slotPressure: true, now: now - 1 }, "warm");
+  check({ slotPressure: true }, "checkpoint");
+  check({ slotPressure: true, warmSessionMinIdleMs: 7_200_000 }, "warm");
+  const previous = process.env.VS_WARM_SESSION_MIN_IDLE_MS;
+  try {
+    process.env.VS_WARM_SESSION_MIN_IDLE_MS = "7200000";
+    check({ slotPressure: true }, "warm");
+  } finally {
+    if (previous == null) delete process.env.VS_WARM_SESSION_MIN_IDLE_MS;
+    else process.env.VS_WARM_SESSION_MIN_IDLE_MS = previous;
+  }
+  check({ slotPressure: true, liveSession: { ...liveSession, lastActiveAt: null } }, "warm");
+  for (const extra of [{ liveSession: null }, { verifiedTip: null }, { verifiedTip: "deadbeef" },
     { liveSession: { ...liveSession, live: false } }, { liveSession: { ...liveSession, verificationSha: "deadbeef" } }]) {
-    assert.equal(plan(extra).mode, "checkpoint");
-    assert.equal(plan(extra).labels["vs.warm"], "0");
+    check(extra, "checkpoint");
   }
 });
 
 test("restart loop reads durable work before waking the lead and stamps the selected mode", async () => {
-  for (const age of [1, WARM_SESSION_TRIAL_MS + 1]) {
+  for (const slotPressure of [false, true]) {
     const opts = setup();
-    const w = await scheduler.createWork(input, opts);
+    const w = await scheduler.createWork({ ...input, lane: "ART" }, opts);
     const saved = await scheduler.checkpointWork(w.workId, { summary: "restore" }, opts);
     const now = Date.now(), at = new Date(now).toISOString();
-    const lead = { id: "rn-art", status: "idle", lastProgressAt: new Date(now - age).toISOString(),
+    const lead = { id: "rn-art", status: "idle", lastProgressAt: new Date(now - WARM_SESSION_MIN_IDLE_MS).toISOString(),
       labels: { team: "site", lane: "art", role: "lead", "vs.work-id": w.workId, "vs.verification-sha": w.verificationSha } };
     const current = { id: "rr-test", tip: input.verificationSha, team: "site", lane: "art", state: "firing",
       firedAt: at, createdAt: at, requestedBy: lead.id };
@@ -158,7 +188,7 @@ test("restart loop reads durable work before waking the lead and stamps the sele
     writeFileSync(join(opts.homeDir, "restart-test.json"), JSON.stringify({ ok: true, startedAt: at, finishedAt: at }));
     const sends = [], labels = [];
     const loop = createRestartRequestLoop({
-      home: opts.homeDir, now: () => now, teams: () => [{ id: "site", lanes: [{ id: "art" }] }],
+      home: opts.homeDir, slotPressure, now: () => now, teams: () => [{ id: "site", lanes: [{ id: "art" }] }],
       listAgents: async () => [lead], stampOf: () => ({ commit: input.verificationSha }),
       runVs: async args => { if (args[0] === "send") sends.push(args[2]); return { ok: true }; },
       updateLeadLabels: async (id, patch) => labels.push([id, patch]),
@@ -166,8 +196,8 @@ test("restart loop reads durable work before waking the lead and stamps the sele
     assert.equal((await loop.tick()).state, "done");
     await loop.tick();
     assert.equal(sends.length, 1);
-    assert.deepEqual(labels, [[lead.id, { "vs.work-id": w.workId, "vs.warm": age === 1 ? "10" : "0" }]]);
-    assert.equal(sends[0].includes(saved.checkpoints[0].id), age !== 1);
+    assert.deepEqual(labels, [[lead.id, { "vs.work-id": w.workId, "vs.warm": slotPressure ? "60" : "keep" }]]);
+    assert.equal(sends[0].includes(saved.checkpoints[0].id), slotPressure);
     assert.deepEqual(scheduler.listWork(opts), [saved]);
   }
 });
@@ -198,4 +228,67 @@ test("idle lane automation waits through work and project holds and park until r
   await scheduler.resumeProject({ project: "site" }, opts);
   await kick.tick();
   assert.deepEqual(sent, ["rn-art"]);
+});
+
+test("replay binds keys to the operation and canonical request including nested fields", async () => {
+  const opts = setup();
+  const create = { ...input, idempotencyKey: "same" };
+  const work = await scheduler.createWork(create, opts);
+  const reverse = obj => Object.fromEntries(Object.entries(obj).reverse());
+  assert.deepEqual(await scheduler.createWork(reverse({ ...create, writerProvenance: create.writerProvenance.map(reverse) }), opts), work);
+  const conflict = { status: 409, code: "IDEMPOTENCY_CONFLICT" };
+  await assert.rejects(scheduler.createWork({ ...create, lane: "new" }, opts), conflict);
+  const params = { project: "site", idempotencyKey: "toggle" };
+  await scheduler.holdHere(params, opts);
+  await assert.rejects(scheduler.unhold(params, opts), conflict);
+  assert.equal(scheduler.isProjectHeld("site", opts), true);
+  assert.deepEqual(scheduler.listWork(opts).map(w => w.workId), [work.workId]);
+});
+
+test("a failed park retries only the unfinished release", async () => {
+  const opts = setup();
+  const params = { project: "site", idempotencyKey: "park" };
+  const offline = () => { throw new Error("offline"); };
+  await assert.rejects(scheduler.parkProject(params, { ...opts, releaseWorkersFn: offline }), /offline/);
+  const { site } = scheduler.readSchedulerState(opts).pending;
+  assert.equal(site.mirror, undefined);
+  assert.equal(site.release, true);
+  await scheduler.parkProject(params, { ...opts, releaseWorkersFn: () => {} });
+  assert.deepEqual(scheduler.readSchedulerState(opts).pending, {});
+});
+
+test("slow release leaves the state lock free and serializes retries only for its project", async () => {
+  const opts = setup();
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  let calls = 0;
+  opts.releaseWorkersFn = async () => { calls++; started.resolve(); await finish.promise; };
+  const params = { project: "site", idempotencyKey: "pause" };
+  const hold = scheduler.holdHere(params, opts);
+  await started.promise;
+  const replay = scheduler.holdHere(params, opts);
+  try {
+    await withFileLock(join(opts.homeDir, "studio-scheduler", "state.json"), () => {}, { timeoutMs: 0 });
+    assert.equal(scheduler.readSchedulerState(opts).pending.site.release, true);
+    await scheduler.createWork({ ...input, project: "other" }, opts);
+  } finally {
+    finish.resolve();
+    assert.deepEqual(await replay, await hold);
+  }
+  assert.equal(calls, 1);
+  assert.deepEqual(scheduler.readSchedulerState(opts).pending, {});
+  assert.equal(scheduler.listWork(opts)[0].project, "other");
+});
+
+test("wake checks tolerate malformed labels and corrupt state while writes stay strict", async () => {
+  const opts = setup();
+  await scheduler.createWork(input, opts);
+  for (const project of ["bad team!", null, undefined, 7]) {
+    assert.equal(scheduler.isWorkWakeBlocked({ project }, opts), false);
+  }
+  const file = join(opts.homeDir, "studio-scheduler", "state.json");
+  writeFileSync(file, "{bad");
+  assert.equal(scheduler.isWorkWakeBlocked(input, opts), false);
+  assert.deepEqual(scheduler.wakeState(opts), { projects: {}, work: {} });
+  await assert.rejects(scheduler.createWork(input, opts), /Unreadable/);
+  assert.equal(readFileSync(file, "utf8"), "{bad");
 });

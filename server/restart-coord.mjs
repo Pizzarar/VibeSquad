@@ -479,7 +479,12 @@ export function checkDrainGuard(action, { vsHome, env = process.env, override = 
   return { ok: true, overridden: true, pending, logged, text, note };
 }
 
-export const WARM_SESSION_TRIAL_MS = 600_000;
+export const WARM_SESSION_MIN_IDLE_MS = 3_600_000;
+
+export function matchesWorkScope(work, team, lane) {
+  return typeof work.project === "string" && work.project.toLowerCase() === String(team || "vibesquad").toLowerCase() &&
+    (!lane || (typeof work.lane === "string" && work.lane.toLowerCase() === String(lane).toLowerCase()));
+}
 
 function matchesSha(a, b) {
   return typeof a === "string" && typeof b === "string" &&
@@ -494,7 +499,7 @@ export function reconcileRestartWithWork(req, workRecords = [], { stamp } = {}) 
   const check = checkStampAgainstTip(stamp, expectedTip);
   const verifiedTip = check.checked && check.match ? check.stampCommit : null;
   const relevant = workRecords.filter(w => req.workId ? w.workId === req.workId :
-    (!w.state || w.state === "active") && (!req.team || req.team === w.project) && (!req.lane || req.lane === w.lane));
+    (!w.state || w.state === "active") && matchesWorkScope(w, req.team, req.lane));
   const mismatches = relevant.filter(w => !matchesSha(w.verificationSha, verifiedTip) ||
     !matchesSha(w.verificationSha, check.tipCommit)).map(({ workId, verificationSha }) => ({ workId, verificationSha }));
   if (req.workId && !relevant.length) mismatches.push({ workId: req.workId, verificationSha: null });
@@ -503,18 +508,22 @@ export function reconcileRestartWithWork(req, workRecords = [], { stamp } = {}) 
 }
 
 export function planUnattendedLeadReconstruction(work, {
-  now = Date.now(), warmSessionTrialMs = Number(process.env.VS_WARM_SESSION_TRIAL_MS ?? WARM_SESSION_TRIAL_MS),
+  now = Date.now(), slotPressure = false,
+  warmSessionMinIdleMs = Number(process.env.VS_WARM_SESSION_MIN_IDLE_MS || WARM_SESSION_MIN_IDLE_MS),
   liveSession, verifiedTip,
 } = {}) {
   const last = liveSession?.lastActiveAt ?? liveSession?.lastActivityAt;
   const age = Number(now) - (typeof last === "number" ? last : Date.parse(last));
-  const warm = liveSession?.live === true && liveSession.warm !== false && age >= 0 &&
-    Number.isFinite(warmSessionTrialMs) && age < warmSessionTrialMs &&
+  const minimum = Number.isFinite(warmSessionMinIdleMs) && warmSessionMinIdleMs >= 0
+    ? warmSessionMinIdleMs : WARM_SESSION_MIN_IDLE_MS;
+  // Under pressure, release long-idle leads first. Unknown idle time never qualifies.
+  const releaseForPressure = slotPressure === true && Number.isFinite(age) && age >= minimum;
+  const warm = liveSession?.live === true && !releaseForPressure &&
     matchesSha(work.verificationSha, verifiedTip) &&
     (!liveSession.workId || liveSession.workId === work.workId) &&
     matchesSha(liveSession.verificationSha, verifiedTip) && matchesSha(liveSession.verificationSha, work.verificationSha);
   return {
-    mode: warm ? "warm" : "checkpoint", labels: { "vs.warm": warm ? "10" : "0" },
+    mode: warm ? "warm" : "checkpoint", labels: { "vs.warm": warm ? "keep" : "60" },
     workId: work.workId, checkpoint: work.checkpoints?.at(-1) ?? null,
   };
 }

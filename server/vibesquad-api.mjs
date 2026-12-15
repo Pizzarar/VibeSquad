@@ -1509,7 +1509,9 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const ours = e?.constructor === Error && e.code === undefined;
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
-  if (!res.headersSent) sendFor(req, res, status, { ok: false, error: String(e?.message ?? e) }, rootDir);
+  const body = { ok: false, error: String(e?.message ?? e) };
+  if (status === 409 && e?.code === "IDEMPOTENCY_CONFLICT") body.code = e.code;
+  if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
 }
 

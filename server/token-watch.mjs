@@ -61,7 +61,8 @@ export function startTokenWatcher({
   // B11a: true when the agent's Squad is in an asleep folder. Cheap when nothing sleeps (mtime-cached config, empty set).
   isAsleep = (agent) => {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
-    return isWorkWakeBlocked({ project: teamId, lane: laneId, workId: agent.labels?.["vs.work-id"] },
+    // Work labels can outlive their item. Context limits follow the active lane.
+    return isWorkWakeBlocked({ project: teamId, lane: laneId },
       { rootDir, homeDir: baseHome });
   },
 } = {}) {

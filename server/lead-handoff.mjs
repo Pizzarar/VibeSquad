@@ -1,4 +1,4 @@
-import { listWork } from "./studio-scheduler.mjs";
+import { listWakeWork } from "./studio-scheduler.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -382,10 +382,10 @@ export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
 }
 
 function activeWork(teamId, laneId, baseHome) {
-  return listWork({ project: teamId, lane: laneId, homeDir: getBaseHome(baseHome) })
+  return listWakeWork({ project: teamId, lane: laneId, homeDir: getBaseHome(baseHome) })
     .filter(w => w.state === "active")
     .map(({ workId, promiseRef, authRevision, verificationSha, checkpoints, nextAction, lastPlayableRef, directionRef }) => ({
-      workId, promiseRef, authRevision, verificationSha, checkpointId: checkpoints.at(-1)?.id ?? null,
+      workId, promiseRef, authRevision, verificationSha, checkpointId: checkpoints?.at(-1)?.id ?? null,
       nextAction, lastPlayableRef, directionRef,
     }));
 }
@@ -967,7 +967,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       role: "lead",
       ord: String(nextOrd),
       profile: profileName,
-      ...(work.length ? { "vs.warm": "0" } : {}),
+      ...(work.length ? { "vs.warm": "keep" } : {}),
       ...(work.length === 1 ? { "vs.work-id": work[0].workId, "vs.verification-sha": work[0].verificationSha ?? "" } : {}),
       "vs.handoff-from": oldLead.id,
       "vs.handoff-trigger": trigger,

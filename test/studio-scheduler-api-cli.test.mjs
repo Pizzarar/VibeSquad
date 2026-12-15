@@ -35,9 +35,15 @@ test("owner-only scheduler HTTP and CLI round trips over loopback", async t => {
   }
   const post = (route, input) => fetch(base + route, { headers: owner, method: "POST", body: JSON.stringify(input) });
   assert.equal((await post("/posture", { project: "site", posture: "bad" })).status, 400);
-  const r = await post("/work", { project: "site", lane: "art", state: "active", kind: "explore" });
+  const create = { project: "site", lane: "art", state: "active", kind: "explore", idempotencyKey: "api-create" };
+  const r = await post("/work", create);
   assert.equal(r.status, 200);
-  const { work: { workId } } = await r.json();
+  const created = await r.json();
+  const { work: { workId } } = created;
+  assert.deepEqual(await (await post("/work", create)).json(), created);
+  const conflict = await post("/work", { ...create, kind: "deliver" });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).code, "IDEMPOTENCY_CONFLICT");
   assert.ok(KNOWN_VERBS.includes("scheduler"));
   await assert.rejects(commandScheduler({ _: ["status"] }, { env: { VS_AGENT_ID: "rn-test" } }), /owner verb/);
   const cli = async (...args) => {

@@ -44,8 +44,8 @@ import { writeFileAtomic } from "./brief-write.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
 import { isWorkWakeBlocked, wakeState } from "./studio-scheduler.mjs";
-export { reconcileRestartWithWork, planUnattendedLeadReconstruction, WARM_SESSION_TRIAL_MS } from "./restart-coord.mjs";
-import { planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+export { reconcileRestartWithWork, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
+import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
@@ -610,14 +610,14 @@ function event(req, at, text) {
   req.events = [...(req.events ?? []), { at, text }].slice(-EVENTS_MAX);
 }
 // Only a single, already associated live session can skip checkpoint reconstruction.
-function planLeadWake(active, agent, verifiedTip, now) {
+function planLeadWake(active, agent, verifiedTip, now, policy) {
   const single = active.length === 1 ? active[0] : null;
   const liveSession = single && agent?.labels?.["vs.work-id"] === single.workId ? {
     live: !agent.lost && ["idle", "running"].includes(agent.status),
     verificationSha: agent.labels["vs.verification-sha"],
     lastActiveAt: agent.lastProgressAt ?? agent.lastActivityAt,
   } : null;
-  const plans = active.map(w => planUnattendedLeadReconstruction(w, { now, liveSession, verifiedTip }));
+  const plans = active.map(w => planUnattendedLeadReconstruction(w, { now, liveSession, verifiedTip, ...policy }));
   const labels = { ...plans[0].labels, "vs.work-id": single?.workId ?? "" };
   let context = "";
   for (const [index, plan] of plans.entries()) {
@@ -1288,6 +1288,7 @@ export function createRestartRequestLoop({
   listAgents,
   listAgentsWithArchived = null,
   updateLeadLabels = null,
+  slotPressure = false, warmSessionMinIdleMs,
   heldList = async () => null,
   runVs = (args) => runVsAsync(args),
   // idea-695: the fire names the request's requester, so its own held work does not hold or defer the restart it asked for.
@@ -1554,10 +1555,10 @@ export function createRestartRequestLoop({
         const lead = leads?.find(l => l.leadId === a.leadId);
         if (lead && isWorkWakeBlocked({ project: lead.team, lane: lead.lane }, schedulerOpts)) continue;
         if (lead && req.state === "done") {
-          const active = workRecords.filter(w => w.project === lead.team && w.lane === lead.lane && w.state === "active");
+          const active = workRecords.filter(w => matchesWorkScope(w, lead.team, lead.lane) && w.state === "active");
           if (active.length) {
             const agent = liveAgents.find(x => x.id === lead.leadId);
-            const plan = planLeadWake(active, agent, stamp?.commit, now());
+            const plan = planLeadWake(active, agent, stamp?.commit, now(), { slotPressure, warmSessionMinIdleMs });
             try { await updateLeadLabels?.(lead.leadId, plan.labels); }
             catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
             a.text += plan.context;

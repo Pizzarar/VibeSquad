@@ -1,8 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
-import { withFileLock } from "./file-lock.mjs";
+import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
 import { isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
@@ -35,7 +35,15 @@ export function readSchedulerState(opts = {}) {
 }
 
 export function listWork(opts = {}) {
-  return Object.values(readSchedulerState(opts).work).filter(w =>
+  return filterWork(readSchedulerState(opts), opts);
+}
+
+export function listWakeWork(opts = {}) {
+  return filterWork(wakeState(opts), opts);
+}
+
+function filterWork(state, opts) {
+  return Object.values(state.work).filter(w =>
     (!opts.project || same(w.project, opts.project)) && (!opts.lane || same(w.lane, opts.lane)));
 }
 
@@ -81,12 +89,24 @@ export function isProjectHeld(project, opts = {}) {
 // Atomic replacement changes the inode even for writes in the same millisecond.
 let lastWakeState;
 export function wakeState(opts = {}) {
-  const file = stateFile(opts);
-  const stat = statSync(file, { throwIfNoEntry: false });
-  if (!stat) return { projects: {}, work: {} };
-  const key = [file, stat.ino, stat.mtimeMs, stat.size].join(":");
-  if (lastWakeState?.key !== key) lastWakeState = { key, state: readSchedulerState(opts) };
-  return lastWakeState.state;
+  try {
+    const file = stateFile(opts);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (stat) {
+      const key = [file, stat.ino, stat.mtimeMs, stat.size].join(":");
+      if (lastWakeState?.key === key) return lastWakeState.state;
+      const state = readSchedulerState(opts);
+      if (state?.projects && state.work && Object.values(state.projects).every(p => p && typeof p === "object") &&
+          Object.values(state.work).every(w => w && typeof w.project === "string" &&
+            (w.checkpoints == null || Array.isArray(w.checkpoints)))) {
+        lastWakeState = { key, state };
+        return state;
+      }
+    }
+  } catch {
+    // Wake paths are best effort. Mutations still read strictly and never overwrite corrupt data.
+  }
+  return { projects: {}, work: {} };
 }
 
 // Untagged lane wakes can still serve independent work. A held item alone must not wake the lane.
@@ -96,7 +116,9 @@ export function isWorkWakeBlocked(work, opts = {}) {
   const current = Object.hasOwn(state.work, supplied.workId) ? state.work[supplied.workId] : null;
   const w = current && (!supplied.project || same(supplied.project, current.project)) ? current : supplied;
   if (!w.project) return false;
-  const p = projectInfo(w.project, state, teams(opts));
+  let p;
+  try { p = projectInfo(w.project, state, teams(opts)); }
+  catch { return false; } // Legacy team labels may not be valid scheduler project ids.
   if (p.held || p.asleep || p.posture === "park") return true;
   if (w.workId) return ["held", "parked", "done", "blocked", "evidence-ready"].includes(w.state);
   const items = Object.values(state.work).filter(x => same(x.project, w.project) && (!w.lane || same(x.lane, w.lane)));
@@ -146,65 +168,91 @@ async function releaseWorkers({ project, workId, event }, backend, work) {
   }
 }
 
-// Commit the checkpoint before touching workers. Keep failed effects retryable even
-// when the client repeats an already committed operation after a process restart.
-async function finishPending(state, projectKey, opts, save) {
-  const job = state.pending[projectKey];
-  if (!job) return;
-  if (job.mirror) {
-    const result = await patchTeamsRegistryAsync({ op: "setTeamPosture", teamId: job.project, posture: job.posture },
-      opts.rootDir, privateTeamsFile(opts));
-    // A project may be scheduled before it has a team entry. Never invent a registry row.
-    if (result.status !== 200 && result.status !== 404) fail(result.body.error, result.status);
-    delete job.mirror;
-    if (job.release) save();
-  }
-  if (job.release) {
-    if (opts.releaseWorkersFn) await opts.releaseWorkersFn(job);
-    else if (opts.backend) await releaseWorkers(job, opts.backend, state.work[job.workId]);
-    else fail("worker release unavailable", 503);
-  }
-  delete state.pending[projectKey];
-  save();
+// Serialize retries per project, never across projects. A concurrent caller may
+// have already drained this job and committed another before we take the lock.
+async function finishPending(file, projectKey, jobId, opts) {
+  await withFileLock(file + "." + projectKey, async lock => {
+    const state = readSchedulerState(opts);
+    const job = state.pending[projectKey];
+    if (!job || job.id !== jobId) return;
+    const markCompleted = effect => updateJsonFile(file, current => {
+      lock.assertOwned();
+      const pending = current.pending[projectKey];
+      if (!pending || pending.id !== jobId) return;
+      delete pending[effect];
+      if (!pending.mirror && !pending.release) delete current.pending[projectKey];
+    });
+    if (job.mirror) {
+      const result = await patchTeamsRegistryAsync({ op: "setTeamPosture", teamId: job.project, posture: job.posture },
+        opts.rootDir, privateTeamsFile(opts));
+      // A project may be scheduled before it has a team entry. Never invent a registry row.
+      if (result.status !== 200 && result.status !== 404) fail(result.body.error, result.status);
+      await markCompleted("mirror");
+    }
+    if (job.release) {
+      if (opts.releaseWorkersFn) await opts.releaseWorkersFn(job);
+      else if (opts.backend) await releaseWorkers(job, opts.backend, state.work[job.workId]);
+      else fail("worker release unavailable", 503);
+      await markCompleted("release");
+    }
+  }, { staleMs: Infinity }); // Runner calls can exceed the stale timeout. Dead owners are still reaped.
 }
 
-async function mutate(input, opts, change) {
+function requestFingerprint(op, { idempotencyKey, ...args }) {
+  const canonical = JSON.stringify([op, args], (_, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+async function mutate(op, input, opts, change) {
   const key = input.idempotencyKey;
   if (key != null && (typeof key !== "string" || !key.trim() || key.length > 256)) fail("invalid idempotencyKey");
+  const fingerprint = key && requestFingerprint(op, input);
   const appendLog = opts.appendLog ?? (await import("./brainstorm.mjs")).appendVsLogEntry;
   const file = stateFile(opts);
-  return withFileLock(file, async lock => {
+  function commit(lock) {
     const state = readSchedulerState(opts);
-    const save = () => {
-      const data = JSON.stringify(state) + "\n";
-      lock.assertOwned();
-      writeFileAtomic(file, data);
-    };
-    // A failed release is retried only on this project. Other projects can still advance.
     const prior = key && Object.hasOwn(state.opLog, key) ? state.opLog[key] : null;
-    const project = prior?.project ?? (input.workId != null ? findWork(state, input.workId).project : input.project);
+    if (prior && (prior.op !== op || prior.fingerprint !== fingerprint)) {
+      throw Object.assign(new Error("idempotencyKey already used for a different request"),
+        { status: 409, code: "IDEMPOTENCY_CONFLICT" });
+    }
+    const project = prior?.result.project ?? (input.workId != null ? findWork(state, input.workId).project : input.project);
     if (typeof project !== "string") fail("invalid project");
     const projectKey = project.toLowerCase();
-    if (Object.hasOwn(state.pending, projectKey)) await finishPending(state, projectKey, opts, save);
-    if (prior) return prior;
+    if (Object.hasOwn(state.pending, projectKey)) {
+      return { projectKey, job: state.pending[projectKey], retry: true };
+    }
+    if (prior) return { result: prior.result };
     const start = state.events.length;
     const result = change(state, teams(opts), iso());
     if (key) {
-      Object.defineProperty(state.opLog, key, { value: result, enumerable: true, configurable: true });
+      const entry = { op, fingerprint, result };
+      Object.defineProperty(state.opLog, key, { value: entry, enumerable: true, configurable: true });
       state.opOrder.push(key);
       if (state.opOrder.length > 256) delete state.opLog[state.opOrder.shift()];
     }
     const events = state.events.slice(start);
     state.events = state.events.slice(-2000);
-    save();
-    for (const e of events) {
+    const data = JSON.stringify(state) + "\n";
+    lock.assertOwned();
+    writeFileAtomic(file, data);
+    return { result, events, projectKey, job: Object.hasOwn(state.pending, projectKey) && state.pending[projectKey] };
+  }
+
+  // Drain an earlier failed job before applying a new mutation to the same project.
+  // Re-read under the state lock after every drain so unrelated writes are preserved.
+  for (;;) {
+    const { result, events, projectKey, job, retry } = await withFileLock(file, commit);
+    for (const e of events ?? []) {
       try {
         appendLog({ type: "metric", teamId: e.project, laneId: e.lane, agent: "scheduler", text: e.text }, { homeDir: home(opts) });
       } catch (err) { console.warn("scheduler metric failed", err.message); }
     }
-    if (Object.hasOwn(state.pending, projectKey)) await finishPending(state, projectKey, opts, save);
-    return result;
-  });
+    if (job) await finishPending(file, projectKey, job.id, opts);
+    if (!retry) return result;
+  }
 }
 
 function emit(state, event, ts, project, w) {
@@ -217,7 +265,7 @@ function emit(state, event, ts, project, w) {
 }
 
 export function createWork(input, opts = {}) {
-  return mutate(input, opts, (state, cfg, ts) => {
+  return mutate("create", input, opts, (state, cfg, ts) => {
     const { project, lane, kind, promiseRef = null, dependencies = [], state: initial = "queued" } = input;
     const p = projectInfo(project, state, cfg);
     if (typeof lane !== "string" || !/^[\w-]+$/.test(lane)) fail("invalid lane");
@@ -244,7 +292,7 @@ export function createWork(input, opts = {}) {
 }
 
 export function checkpointWork(workId, input = {}, opts = {}) {
-  return mutate({ ...input, workId }, opts, (state, cfg, ts) => {
+  return mutate("checkpoint", { ...input, workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
     checkpoint(w, input, ts);
     emit(state, "checkpoint", ts, w.project, w);
@@ -253,7 +301,7 @@ export function checkpointWork(workId, input = {}, opts = {}) {
 }
 
 function transition(action, input, opts) {
-  return mutate(input, opts, (state, cfg, ts) => {
+  return mutate(action, input, opts, (state, cfg, ts) => {
     const target = input.workId != null ? findWork(state, input.workId) : null;
     if (target && (!["hold", "unhold"].includes(action) || (input.project != null && !same(target.project, input.project)))) {
       fail("invalid work target");
@@ -311,7 +359,7 @@ function transition(action, input, opts) {
     delete p.asleep;
     state.projects[project.toLowerCase()] = p;
     if (mirror || (release && (opts.backend || opts.releaseWorkersFn))) {
-      state.pending[project.toLowerCase()] = { event, project, posture: p.posture, workId: target?.workId ?? null,
+      state.pending[project.toLowerCase()] = { id: randomUUID(), event, project, posture: p.posture, workId: target?.workId ?? null,
         mirror, release: release && Boolean(opts.backend || opts.releaseWorkersFn) };
     }
     return target ?? p;
