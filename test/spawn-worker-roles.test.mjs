@@ -2,7 +2,7 @@
 // "Review", "Work Order", "Pre-check", "Art Painter", "Art Director", lowercase "lead") through the real
 // createContext().resolveProfile, label the spawn with the role, and keep old names + aliases on today's findProfile path.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -76,19 +76,39 @@ test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-rou
 });
 
 test("legacy names and aliases use findProfile and label the resolved profile", async () => {
-  for (const [asked, label] of [
+  for (const [asked, label, role = "worker"] of [
     ["Implement - Sonnet", "Implement - Sonnet"],
     ["Review - Gemini", "Review - Gemini"],
-    ["Lead", "Lead - Gemini"],
-    ["Lead - Claude", "Lead - Claude"],
+    ["Lead", "Lead - Gemini", "lead"],
+    ["lead", "lead", "lead"],
+    ["Lead - Claude", "Lead - Claude", "lead"],
+    ["Builder - Gemini", "Lead - Gemini", "lead"],
     ["worker", "Implement - Sonnet"],
   ]) {
     const { ctx, creates } = ctxFor();
     await spawn(ctx, { profile: asked });
     assert.equal(creates[0].labels.profile, label, asked);
+    assert.equal(creates[0].labels.role, role, asked);
+    assert.equal(creates[0].labels.lead, role === "lead" ? "feat" : undefined, asked);
   }
   const { ctx } = ctxFor();
   await assert.rejects(spawn(ctx, { profile: "No Such Thing" }), /unknown profile "No Such Thing"/);
+});
+
+test("a renamed coordinator role uses the same gate as its role key", async (t) => {
+  const path = join(mkdtempSync(join(tmpdir(), "renamed-roles-")), "profiles.json");
+  const prior = process.env.VIBESQUAD_PROFILES_PATH;
+  t.after(() => {
+    if (prior === undefined) delete process.env.VIBESQUAD_PROFILES_PATH;
+    else process.env.VIBESQUAD_PROFILES_PATH = prior;
+  });
+  writeFileSync(path, JSON.stringify({ schemaVersion: 2, roles: { lead: { name: "Captain" }, brainstorm: { name: "Ideator" } } }));
+  process.env.VIBESQUAD_PROFILES_PATH = path;
+  const { ctx, creates } = ctxFor();
+  await spawn(ctx, { profile: "Captain" });
+  assert.deepEqual([creates[0].labels.role, creates[0].labels.lead], ["lead", "feat"]);
+  await assert.rejects(spawn(ctx, { profile: "Ideator" }), /restart_buddy/);
+  assert.equal(creates.length, 1);
 });
 
 test("a Buddy spawns its lane lead by the lead ROLE (profile 'lead'), labelled lowercase lead; a worker role is refused", async () => {
