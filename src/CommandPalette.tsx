@@ -104,6 +104,8 @@ export type PaletteItem = PaletteTarget & {
   kind: "agent" | "team" | "lane" | "card" | "decision" | "plan" | "action";
   label: string;
   hint: string;
+  /** Lowercased structured alias for ranking exact jumps (e.g. a lead's lane name without its display star/ordinal). */
+  rankKey?: string;
   ts?: string | null;
 };
 
@@ -946,15 +948,24 @@ export function CommandPaletteHost(props: {
       const keys = bindingLabel(bindings, id);
       return { id: `action:${id}`, kind: "action", label: keys ? `${label} (${keys})` : label, hint: "" };
     };
-    const agents = all.map<PaletteItem>((m) => ({
-      id: `agent:${m.agent.id}`,
-      kind: "agent",
-      agentId: m.agent.id,
-      objectRef: formatObjectRef("agent", m.agent.id),
-      label: cleanTitle(m.agent.title) || m.agent.id.slice(0, 8),
-      hint: `${m.team.name} ${AGENT_TYPE_LABEL[m.agentType]} ${m.agent.status}${m.agent.archivedAt ? " archived" : ""}`,
-      ts: m.agent.updatedAt,
-    }));
+    const agents = all.map<PaletteItem>((m) => {
+      const label = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
+      let rankKey = label;
+      if (rankKey.startsWith("★ ")) rankKey = rankKey.slice(2);
+      const ord = m.agent.labels?.ord;
+      const suffix = ord ? ` ord${ord}` : "";
+      if (suffix && rankKey.toLowerCase().endsWith(suffix.toLowerCase())) rankKey = rankKey.slice(0, -suffix.length);
+      return {
+        id: `agent:${m.agent.id}`,
+        kind: "agent",
+        agentId: m.agent.id,
+        objectRef: formatObjectRef("agent", m.agent.id),
+        label,
+        rankKey: rankKey.trim().toLowerCase(),
+        hint: `${m.team.name} ${AGENT_TYPE_LABEL[m.agentType]} ${m.agent.status}${m.agent.archivedAt ? " archived" : ""}`,
+        ts: m.agent.updatedAt,
+      };
+    });
     const teams = props.views.map<PaletteItem>((v) => ({
       id: `team:${v.team.id}`, kind: "team", label: v.team.name, hint: "squad team",
       objectRef: formatObjectRef("project", v.team.id), squadId: v.team.id,
@@ -1048,10 +1059,9 @@ export function CommandPaletteHost(props: {
     const term = q.trim().toLowerCase();
     const rank = (item: PaletteItem) => {
       if (item.objectRef?.toLowerCase() === term) return 3;
-      const label = item.label.toLowerCase();
-      // A lead named for its lane still gets the jump when its title carries an ordinal.
-      if (item.kind === "agent" && label.replace(/^★\s*/, "").replace(/\s+ord\d+$/, "") === term) return 2;
-      return label === term ? 1 : 0;
+      // A lead named for its lane still gets the jump via its structured alias (no title pattern matching).
+      if (item.rankKey && item.rankKey === term) return 2;
+      return item.label.toLowerCase() === term ? 1 : 0;
     };
     if (term) matches.sort((a, b) => rank(b) - rank(a));
     return paletteWindow(matches, q, showAll);
