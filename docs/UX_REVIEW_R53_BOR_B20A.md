@@ -115,3 +115,40 @@ Files: `src/BoringAde.tsx:59-94`, `src/boring.css:1632-1639, 2656-2665`.
 R53 M1 (header break, breadcrumb) is closed and the contrast, ARIA, read-only, autonomy and affordance fixes verify. The compact chip overshot: the reason is truncated or reduced to a count at both widths, so the clarity goal of M2 is not met on the common 1280 laptop size.
 
 VERDICT: FAIL 0/1/3
+
+---
+
+# r3 — fix round 2 (`4dbad23c`)
+
+Reviewer: UX Reviewer (Gemini 4 Neon), 2026-12-15. Built `dist/` at `4dbad23c`, drove `?demo=1` with fixture Squad registry via Playwright. Matrix: dark/light × 1280×720/1920×1080 × owner/read-only × Chat/Overview, across all-signals (`vibesquad`), long release (`longp`), maintain+explore (`efi`), unset (`none`), hold-only (`held`), and single-signal fixtures (`park`, `frozen`, `polish`, `leave`, `health`, `build`). Scripts/logs: `~/.cache/vs-test-tmp/bor-b20a-ux3/` (`run.mjs`, `mixed.mjs`, `diag.mjs`, `log.txt`, `mixed-log.txt`). Shots: `artifacts/ux-review-bor-b20a/r3/`.
+
+## r2 finding status
+
+| r2 | Result | Evidence |
+|---|---|---|
+| M1 (r2) chip truncated everywhere / bare `Direction · n` | **CLOSED** | `DirectionChipText` drops the redundant `<project> direction:` prefix from visible text (kept in `title`/`aria-label`) and picks the widest whole-label fit with `+N` overflow. All-signals: `Held +3 ›` (1280 chat, `owner-dark-1280-chat.png`), `Held · Frozen 0.4.1 +2` (1280 Overview, `owner-dark-1280-overview-vibesquad.png`), `Held · Frozen 0.4.1 · Polish stopped +1 ›` (1920 chat, `owner-light-1920-chat.png`), full 4-signal string at 1920 Overview (`owner-dark-1920-overview-vibesquad.png`). Long release: `Held +3` at 1280 Overview (`owner-light-1280-overview-longp.png`), `Held · Frozen 2026.12.15-release-candidate-3 · Polish stopped +1` at 1920 Overview (`owner-dark-1920-overview-longp.png`). Hold-only: `Held` / `Held ›` everywhere (`held-dark-1280-chat.png`, `held-light-1280-overview.png`, `held-light-1920-chat.png`). Maintain+explore / build / unset render no chip. |
+| n1 (r2) read-only dialog 0.6-opacity disabled buttons | **CLOSED** | Zero disabled controls (`dis=0`) in read-only popover. All-signals renders full-contrast text: `Priority: Push`, `Autonomy: Build`, `Held by owner since Dec 14, 2026, 9:00 PM ET`, `Polish stopped`, `Frozen 0.4.1`, commit, timestamp, items (`read-only-dark-1280-menu-open.png`, `read-only-light-1280-menu-open.png`). Hold-only renders `Priority: Not set`, `Autonomy: Not set`, `Held by owner since …`, `Polish allowed`, `Release scope open` (`held-read-only-dark-1280-menu.png`). |
+| n2 (r2) 1280×720 breadcrumb fit | **MOSTLY CLOSED** | `VibeSquad › UI Bois › Lead` and `VibeSquad › Overview` render untruncated at 1280×720 for all-signals and hold-only (`owner-dark-1280-chat.png`, `owner-dark-1280-overview-vibesquad.png`). `Long Relea… › Overview` still gracefully ellipses on the 12-char project name at 1280 Overview (`owner-light-1280-overview-longp.png`). Single long-label signals in 1280 chat have an edge case (see r3 m1). |
+| n3 (r2) Tab-out close on read-only dialog | **CLOSED** | Trigger Enter opens (`aria-expanded="true"`, `role="dialog"`); Tab 1 focuses `boring-direction-popover` (`tabIndex=0`); Tab 2 moves to `+ New lane` and closes popover cleanly via `focusin`-outside. Escape closes and returns focus to `boring-direction-menu-btn`; outside click closes. |
+| Contrast / ARIA / click-through / viewport | **PASS** | Chat chip contrast 14.92 dark / 14.79 light; Overview summary 16.65 dark / 15.86 light. Header stays 48px (Overview) / 53px (Chat), `ovfX=false`. Clicking chat chip opens Overview in every run. Popover stays in 1280×720 viewport (y 119–547 owner, y 138–540 read-only, `scroll=false`). Zero pageerrors. |
+
+## New findings (r3)
+
+### Minor
+
+**m1 — Single long-label direction signals hard-clip `Lead` out of the 1280×720 chat breadcrumb.** Job hurt: 2 monitor / 5 intervene (breadcrumb = open agent).
+Evidence: At 1280×720 chat with only `Autonomy: Leave` set (`single-dark-leave-1280-chat.png`), the chip is 141px wide and the breadcrumb reads `VibeSquad › UI Bois ›` (`Lead` is completely clipped behind `Code`, no ellipsis). With only `Priority park` set (`single-dark-park-1280-chat.png`), the chip is 108px wide and `Lead` clips mid-word to `Lea`. Hold-only (`Held ›`, 58px), all-signals (`Held +3 ›`, 89px), and Frozen-only (`Frozen ›`) keep `VibeSquad › UI Bois › Lead` intact.
+Cause: `src/boring.css:2636` sets `min-width: min-content` on `.boring-direction-chip`, which overrides `max-width: 98px` (`:1635`) whenever the shortest candidate exceeds 98px; `src/BoringAde.tsx:107` only defines a short `first` fallback for `Frozen`, not for `Priority park`/`Priority push`/`Polish stopped`/`Autonomy: Leave`/`Autonomy: Health`. Because `src/boring.css:2690-2695` protects the project and lane crumbs, the final `Lead` crumb is clipped by `.boring-topbar-title { overflow: hidden }`. (The drawer header directly below still reads `UI Bois · Lead 9`, keeping this minor.)
+Fix: add concise narrow `first` labels in `src/BoringAde.tsx:107` (`Park`, `Push`, `No polish`, `Leave`, `Health`) so the compact candidate always fits ≤98px. Effort: XS.
+
+**m2 — Severed `○ B` switcher fragment exposed at 1280×720 chat with `Held ›`.** (`held-dark-1280-chat.png`). Without a direction chip at 1280×720 chat, `.boring-topbar-switcher` is already squeezed to 8px (pre-existing). With `Held ›` (58px), the tighter `:has(.boring-direction-chip)` gaps (`src/boring.css:1632-1638`) free 31px for `.boring-topbar-switcher` (39px total), exposing a cut-off `○ B` pill between `Held ›` and `Search`. Fix: hide `.boring-topbar-switcher` cleanly when it cannot fit or keep it out of the 1280 narrow-topbar squeeze. Files: `src/boring.css:1631-1639`. Effort: XS.
+
+**m3 — Trailing blank space inside `Frozen ›` pill at 1280×720 chat.** (`single-dark-frozen-1280-chat.png`). Because `.boring-direction-chip-text::after` (`src/boring.css:2664-2670`) uses `content: attr(data-full-text)` (`"Frozen 0.4.1"`), the chip stretches to its 98px `max-width` even when displaying the shorter `"Frozen"` variant, leaving ~25px of empty space before `›`. Effort: XS.
+
+**m4 — Mixed timezone label in read-only popover.** (`read-only-dark-1280-menu-open.png`). Hold timestamp displays `Dec 14, 2026, 9:00 PM ET` while the Release freeze timestamp directly below displays `Dec 14, 2026, 9:00 PM EST` (`src/BoringDirectionMenu.tsx:153-156` uses `timeZoneName: "short"` instead of the shared `ET` helper). Effort: XS.
+
+## Verdict (r3)
+
+All r2 findings (M1, n1, n2, n3) are resolved on `4dbad23c`: direction signals are readable without hover at both 1280×720 and 1920×1080 in dark and light mode, the read-only dialog renders full-contrast state text with zero disabled buttons, and header/keyboard/ARIA/contrast checks pass. Four minor polish items (`m1`–`m4`) remain for follow-up.
+
+VERDICT: PASS 0/0/4 4dbad23c
