@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+
+const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|all]
+       [--mode fake-clock|live] [--duration-min <minutes>] [--json]
+
+Live mode uses wall-clock pacing and isolated fixture state, with simulated runner
+and restart commands. Defaults are 60, 180 and 60 minutes by scenario.
+--duration-min overrides the wall-clock duration per selected scenario.`;
+
+async function main() {
+  const { values } = parseArgs({ options: {
+    scenario: { type: "string", default: "all" },
+    mode: { type: "string", default: "fake-clock" },
+    "duration-min": { type: "string" },
+    json: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  } });
+  if (values.help) {
+    console.log(usage);
+    return;
+  }
+  const { scenario, mode, json, "duration-min": durationArg } = values;
+  if (!["1h", "3h", "lifecycle", "all"].includes(scenario)) throw new Error("Invalid --scenario");
+  if (!["fake-clock", "live"].includes(mode)) throw new Error("Invalid --mode");
+  const duration = Number(durationArg);
+  if (durationArg !== undefined && (mode !== "live" || !Number.isFinite(duration) || duration <= 0 ||
+    duration * 60_000 > 2_147_483_647)) throw new Error("--duration-min requires live mode and a positive duration within the timer limit");
+
+  // Load the same isolation as the acceptance suite before importing server modules.
+  await import("../test/setup/hermetic.mjs");
+  const { runStudioScenario, scenarioNames } = await import("./studio-scheduler-scenarios.mjs");
+  const results = [];
+  // The handoff coordinator emits timed diagnostics through console.log.
+  const log = console.log;
+  if (json) console.log = console.error;
+  try {
+    for (const name of scenario === "all" ? scenarioNames : [scenario]) {
+      const liveMs = mode === "live" ? (durationArg === undefined ? (name === "3h" ? 180 : 60) : duration) * 60_000 : undefined;
+      try {
+        const result = await runStudioScenario(name, { liveMs });
+        results.push({ status: "PASS", ...result, ...(liveMs !== undefined && { wallClockMinutes: liveMs / 60_000 }) });
+      } catch (error) {
+        results.push({ status: "FAIL", scenario: name, error: error.stack ?? String(error) });
+      }
+    }
+  } finally {
+    console.log = log;
+  }
+  const status = results.every(result => result.status === "PASS") ? "PASS" : "FAIL";
+  if (json) console.log(JSON.stringify({ status, mode, results }, null, 2));
+  else {
+    for (const r of results) {
+      if (r.status === "FAIL") console.error(`FAIL ${r.scenario} — ${r.error}`);
+      else console.log(`PASS ${r.scenario} — promises ${r.promisesAccounted}/${r.promisesStarted}, ` +
+        `peak Deliver/Explore ${r.peakDeliver}/${r.peakExplore}, slot checks ${r.slotChecks}, leaks ${r.leakedSlots}, ` +
+        `spend checks ${r.spendCapChecks}, overruns ${r.spendCapOverruns}, handoffs ${r.handoffs}, ` +
+        `restarts ${r.restartsReconciled}, tip rejections ${r.restartTipRejections}, ` +
+        `O1/O3/E17 ${r.telemetry.O1}/${r.telemetry.O3}/${r.telemetry.E17}`);
+    }
+  }
+  if (status === "FAIL") process.exitCode = 1;
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
