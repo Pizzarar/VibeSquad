@@ -742,8 +742,17 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   }
   await refuseOnQuietHours(ctx, { team: labels.team, asLead }); // idea-2153: before createAgent (and before a lane-hold notice is claimed)
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
+  if (role === "worker") {
+    const { assertStudioSpawn } = await import("../spawn-route.mjs");
+    const workId = assertStudioSpawn({ team: labels.team, lane: labels.lane, role, kind: labels.kind,
+      workId: labels["vs.work-id"], promiseRef: labels["vs.promise-ref"], homeDir: homeOf(ctx.env) });
+    if (workId) labels["vs.work-id"] = workId;
+  }
   const env = {
     VS_ROLE: role,
+    ...(labels["vs.work-id"] ? { VS_WORK_ID: labels["vs.work-id"] } : {}),
+    ...(labels["vs.promise-ref"] ? { VS_PROMISE_REF: labels["vs.promise-ref"] } : {}),
+    ...(labels.kind ? { VS_KIND: labels.kind } : {}),
     ...(labels.profile ? { VS_PROFILE: labels.profile } : {}),
     ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}),
     ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}),

@@ -1,6 +1,7 @@
 // usa-100: weekly 4-week usage digest. Zero-token (no LLM calls): reads usage-ledger.jsonl (units, days), limits.jsonl,
 // the model registry and the @usa inbox, writes <home>/runner/usage-weekly/<YYYY-Www>.md + latest.md, appends one
 // idempotent `kind:"week"` row per ISO week to the ledger, and logs one `vs log metric` line.
+import { readSchedulerState } from "./studio-scheduler.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { nextCronRun } from "./schedules.mjs";
@@ -114,8 +115,15 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
   const f = (v, suf = "") => (v === null || v === undefined ? "n/a" : `${v}${suf}`);
   const pct = (v) => (v === null ? "n/a" : `${v > 0 ? "+" : ""}${Math.round(v * 100)}%`);
   const label = isoWeek(now);
+  // Keep live cumulative studio counters separate from closed ledger weeks.
+  const studio = [];
+  try {
+    const { spend } = readSchedulerState({ homeDir: dir });
+    if (spend) studio.push(`Studio total to date — ${spend.units} units, ${spend.tokens} tokens, $${r2(spend.usd)}, ${spend.minutes} minutes`, "");
+  } catch { /* A damaged scheduler snapshot must not prevent weekly reporting. */ }
   const md = [
     `# Usage 4-week trend (${label}, generated ${new Date(now).toISOString()})`,
+    ...studio,
     "",
     `Complete ISO weeks ${weeks[0].week} to ${weeks[3].week}. Zero-token digest (usa-100). \`excluded\` unit rows skipped; runs/unit is n/a for a week with a day row lacking byPool.`,
     "",

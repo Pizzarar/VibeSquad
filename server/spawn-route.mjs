@@ -1,3 +1,14 @@
+import { checkStudioSpawnGate } from "./studio-allocator.mjs";
+
+export function assertStudioSpawn(opts) {
+  // A caller-supplied idea label cannot exempt a worker launch. Idea
+  // capture itself runs through brainstorm or the non-compute gate.
+  const gate = checkStudioSpawnGate(opts.kind === "idea" ? { ...opts, kind: undefined } : opts);
+  if (!gate.allowed) throw Object.assign(new Error("studio spawn refused: " + gate.code),
+    { code: gate.code, spawnRefused: true, status: 409 });
+  return gate.workId;
+}
+
 import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
@@ -193,9 +204,13 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup } = {}) {
+export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup } = {}) {
+  if (team || workId || promiseRef || homeDir) {
+    const role = roleNameHit(hint, roles ?? ROLE_TABLE)?.key ?? String(hint).toLowerCase();
+    assertStudioSpawn({ team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, kind, role });
+  }
   let table = roles ?? ROLE_TABLE;
   const found0 = roleNameHit(hint, table);
   if (!found0) return null;
@@ -631,12 +646,12 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
+export function roleSpawnConfig(name, { team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
   const roles = liveRoles(profiles, profilesPath);
   if (!roleNameHit(name, roles)) return null;
   const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
   const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
-  const hit = roleSpawnProfile(name, { lane, stakes, kind, ...snapshot, slots, modality, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
+  const hit = roleSpawnProfile(name, { team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, ...snapshot, slots, modality, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
   if (hit?.refusal) throw hit.refusal;
   if (hit?.reviewWaits?.kind === "tierA-only") throw reviewTierARefusal(name, hit.reviewWaits.pinned);
   if (!hit?.profile) return null;
