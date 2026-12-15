@@ -453,7 +453,7 @@ export function isReworkSpawn(args = {}, labels = args?.labels ?? {}, title = ar
 
 /**
  * Normalize `labels.stakes` + `labels.stakesReason` on a spawn:
- * - tierA-security / tierA-invariant require a `stakesReason` (>= 8 chars), unless this is a rework/fixer respawn
+ * - tierA-security / tierA-invariant require a `stakesReason` (>= 8 chars), unless this is a non-Review rework/fixer respawn
  *   with no `stakesReason`, which downgrades `labels.stakes` to `"normal"`.
  * - Rework/fixer respawns with no explicit `stakes` also default `labels.stakes` to `"normal"`.
  */
@@ -470,7 +470,9 @@ export function normalizeSpawnStakes(args = {}, labels = { ...(args?.labels ?? {
   const rework = isReworkSpawn(args, labels, title);
   const effectiveStakes = clean(labels.stakes);
   if (effectiveStakes === "tierA-security" || effectiveStakes === "tierA-invariant") {
-    if (rework && !stakesReason) {
+    // A Review retry cannot silently turn an explicit Tier A request into normal work.
+    const review = isReviewRole(clean(args.profile || args.profileId || labels.profile));
+    if (rework && !stakesReason && !review) {
       labels.stakes = "normal";
     } else if (!stakesReason || stakesReason.length < MIN_STAKES_REASON_LEN) {
       throw new Error(

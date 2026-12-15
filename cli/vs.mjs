@@ -37,7 +37,8 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
-import { evaluateVerdictGate } from "../server/verdict.mjs";
+import { verifyReview } from "../server/review-risk.mjs";
+import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import {
@@ -2650,9 +2651,22 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline).call(b, cur, { direction: "tail", projection: "projected" }); // no limit (as the digest path): a long tool tail must not hide the verdict message
     return { agent: rec?.agent ?? rec, lastMessage: lastAssistantText(tl, Infinity), readId: cur };
   });
-  const tip = revParse(branch, flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd());
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  const tip = revParse(branch, cwd);
   const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch });
   out(`${res.line || "(no final message)"}\n`);
+  if (res.ok) {
+    try {
+      await verifyReview(cwd, tip, agent, () =>
+        ctx.withBackend({ id }, async b => {
+          const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
+          return Array.isArray(roster) ? roster : roster.entries;
+        }));
+    } catch (error) {
+      err(`vs verdict: REFUSED: ${error.message}\n`);
+      return GATE_EXIT.notReviewer;
+    }
+  }
   if (res.ok) out(`vs verdict: ${res.reason}\n`);
   else err(`vs verdict: REFUSED: ${res.reason}\n`);
   return res.code;

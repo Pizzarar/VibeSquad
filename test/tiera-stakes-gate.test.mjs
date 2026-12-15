@@ -238,3 +238,9 @@ test("pure helpers: isReworkSpawn and normalizeSpawnStakes", () => {
   assert.equal(downgraded.stakes, "normal");
   assert.equal(downgraded.labels.stakes, "normal");
 });
+
+test("W3: Review rework cannot silently lose caller Tier A stakes", () => {
+  const request = { profile: "Review", rework: true, stakes: "tierA-security" };
+  assert.throws(() => normalizeSpawnStakes(request), /require stakesReason/);
+  assert.equal(normalizeSpawnStakes({ ...request, stakesReason: "credential handling" }).stakes, request.stakes);
+});

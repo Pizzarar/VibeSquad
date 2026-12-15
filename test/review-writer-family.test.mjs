@@ -481,11 +481,11 @@ test(
 );
 
 test(
-  "hook: branch record via agent list (Opus+Sonnet or unknown-model Claude implementers) + agy and codex capped -> idea-2217 self-review",
+  "hook: branch record via agent list (Opus+Sonnet or unknown-model Claude implementers) + agy and codex capped -> normal self-review, Tier A waits",
   withEnv(async () => {
     // No git evidence here, so the writer models are unknown: idea-2217 lets a Claude line review (mode=self), preferring
     // a line no recorded writer used (Haiku for Sonnet+unknown; rn-db2035b45de2 M2: Haiku for Opus+Sonnet+unknown at normal
-    // stakes, since a recorded writer line yields to the free line), else the stakes' rung (L3: tierA = Opus, never Haiku).
+    // stakes, since a recorded writer line yields to the free line), Tier A requires an independent family.
     for (const [writers, line, stakes] of [
       [[implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")], "haiku", undefined],
       [[implRun("claude", "claude-sonnet-5-5"), implRun("claude", "claude-opus-5-5")], "opus", "tierA-security"],
@@ -494,6 +494,10 @@ test(
       const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
       try {
         await h.attachPaseo([...writers, reviewRun("antigravity-cli", "gemini-4-neon")]);
+        if (stakes) {
+          await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { stakes }) }), REFUSED);
+          continue;
+        }
         const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", stakes ? { stakes } : {}) });
         const why = writers.map((w) => w.model || "?").join("+");
         assert.equal(out.config.provider, "claude", why);
@@ -729,7 +733,7 @@ test(
 );
 
 test(
-  "M3 + rn-db2035b45de2 L5: legacy Review - Gemini on a Claude-written branch, agy + codex capped -> the Review role's claude-cross route (tierA Opus self, never Haiku; normal may be Haiku)",
+  "M3 + rn-db2035b45de2 L5: legacy Review - Gemini on a Claude-written branch, agy + codex capped -> the Review role's claude-cross route (Tier A waits, normal may be Haiku)",
   withEnv(async () => {
     const usage = [{ id: "antigravity-cli", status: "exhausted", usedPct: 100 }, { id: "codex", status: "exhausted", usedPct: 100 }, row("claude", 10)];
     // No git evidence: the writer models are unknown, so idea-2217 lets the old name land on a Claude line as a binding
@@ -748,6 +752,12 @@ test(
         await h.attachPaseo(writers);
         const why = `${writers.map((w) => w.model || "?").join("+")} ${stakes ?? "normal"}`;
         const extra = stakes ? { stakes } : {};
+        if (stakes) {
+          for (const name of ["Review - Gemini", "Review"]) {
+            await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS(name, extra) }), REFUSED);
+          }
+          continue;
+        }
         const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review - Gemini", extra) });
         assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude", why);
         assert.equal(claudeModelKeyOf(String(out.config.model)), line, why);
@@ -1311,7 +1321,7 @@ const metricLines = (vsHome) => {
 };
 
 test(
-  "1798 hook: Sonnet-written + gemini & codex capped -> Opus reviewer, metric line, hook-only label, one Gemini spot-check card",
+  "1798 hook: Sonnet-written + gemini & codex capped -> Haiku reviewer, metric line, hook-only label, one Gemini spot-check card",
   withEnv(async (env) => {
     const { repo, agents } = evFixture(env); // Gemini only read the branch: Claude Sonnet is the sole writer.
     const tip = evGit(repo, ["rev-parse", "HEAD"]);
@@ -1319,23 +1329,23 @@ test(
     const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) });
     try {
       await h.attachPaseo(agents);
-      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review", { stakes: "tierA-security" }) });
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(out.config.provider, "claude");
-      assert.equal(out.config.model, "claude-opus-5-5");
+      assert.equal(out.config.model, "claude-haiku-5-5");
       const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
-      assert.match(stamp, new RegExp(`^reviewer=opus mode=cross model=claude-opus-5-5 writers=sonnet scope=branch branch=${EV_UNIT} tip=${tip}$`));
+      assert.match(stamp, new RegExp(`^reviewer=haiku mode=cross model=claude-haiku-5-5 writers=sonnet scope=branch branch=${EV_UNIT} tip=${tip}$`));
       const metric = metricLines(env.vsHome).find((t) => t.startsWith("review-writer: claude-cross "));
       assert.ok(metric, metricLines(env.vsHome).join("\n"));
-      assert.match(metric, new RegExp(`^review-writer: claude-cross mode=cross reviewer=opus\\(claude-opus-5-5\\) writers=sonnet scope=branch caps=gemini,opencode branch=${EV_UNIT} tip=${tip}$`));
+      assert.match(metric, new RegExp(`^review-writer: claude-cross mode=cross reviewer=haiku\\(claude-haiku-5-5\\) writers=sonnet scope=branch caps=gemini,opencode branch=${EV_UNIT} tip=${tip}$`));
       // The reviewer is created: one card naming branch, tip and reviewer id; a second agent.created does not queue again.
-      const reviewer = { id: "rn-rev-cross", provider: "claude", model: "claude-opus-5-5", cwd: repo, title: "Rev", labels: out.labels };
+      const reviewer = { id: "rn-rev-cross", provider: "claude", model: "claude-haiku-5-5", cwd: repo, title: "Rev", labels: out.labels };
       await h.created(reviewer);
       await h.created(reviewer);
       assert.equal(cards.length, 1, JSON.stringify(cards));
       const [{ body, scope }] = cards;
-      assert.match(body.ideas[0], new RegExp(`branch ${EV_UNIT} tip ${tip} was reviewed by rn-rev-cross \\(Claude opus\\) on sonnet-written work`));
+      assert.match(body.ideas[0], new RegExp(`branch ${EV_UNIT} tip ${tip} was reviewed by rn-rev-cross \\(Claude haiku\\) on sonnet-written work`));
       assert.equal(scope.source, "claude-cross");
-      assert.deepEqual(scope.meta.claudeCross, { branch: EV_UNIT, tip, reviewerId: "rn-rev-cross", reviewer: "opus", mode: "cross", writers: ["sonnet"] });
+      assert.deepEqual(scope.meta.claudeCross, { branch: EV_UNIT, tip, reviewerId: "rn-rev-cross", reviewer: "haiku", mode: "cross", writers: ["sonnet"] });
       assert.ok(metricLines(env.vsHome).some((t) => t === `review-writer: claude-cross spot-check queued reviewer=rn-rev-cross mode=cross branch=${EV_UNIT} tip=${tip}`));
       // A non-Claude agent carrying the label queues nothing.
       await h.created({ ...reviewer, id: "rn-rev-gem", provider: "antigravity-cli", model: "gemini-4-neon" });
@@ -1378,10 +1388,11 @@ test(
       ]) {
         await assert.rejects(() => h2.spawn(config, extra), (e) => REFUSED(e) && /pin a Claude line no writer used \(haiku\)/.test(e.message), JSON.stringify(extra));
       }
-      // The Opus pin is allowed at Tier A under the same caps.
-      const ok = await h2.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1", stakes: "tierA-security" }) });
-      assert.equal(ok.config.model, "claude-opus-5-5");
-      assert.match(String(ok.labels[CLAUDE_CROSS_LABEL]), /^reviewer=opus /);
+      // Tier A cannot use the writer's family, even when every independent family is capped.
+      await assert.rejects(
+        () => h2.spawn({ provider: "claude", model: "claude-opus-5-5", cwd: repo }, { labels: LABELS("Review", { "profile-override": "1", stakes: "tierA-security" }) }),
+        REFUSED,
+      );
     } finally {
       h2.stop?.();
     }
@@ -1917,3 +1928,85 @@ test(
     }
   }),
 );
+
+test("W3: Review elevates the whole promise, records paths, and vs verdict rechecks the individual tip and every writer", withEnv(async env => {
+  const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
+  const paths = ["tokens.ts", "provider-registry.mjs", "release-gate.ts", "profiles.json", "quota.mjs"];
+  for (const path of paths) evCommit(repo, path, EV_T0 + 30 * EV_MIN);
+  const tip = evCommit(repo, "ordinary.txt", EV_T0 + 30 * EV_MIN);
+  const base = evGit(repo, ["rev-parse", "master"]);
+  const metrics = "risk-elevated=credentials,external-release,persistence,provider-routing,spending-controls";
+  const h = harness();
+  try {
+    await h.attachPaseo(agents);
+    const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "mechanical", "review-range": "HEAD~1..HEAD" }),
+    });
+    const { labels } = out;
+    assert.equal(labels.stakes, "tierA-security");
+    assert.equal(labels["vs.review-base"], base);
+    assert.equal(labels["vs.review-tip"], tip);
+    assert.equal(labels["review-range"], undefined);
+    assert.equal(labels["vs.review-writers"], "claude+gemini");
+    assert.deepEqual(JSON.parse(labels["vs.risk"]).map(m => m.path).sort(), paths.sort());
+    assert.ok(labels["vs.route"].includes(metrics));
+    assert.ok(metricLines(env.vsHome).some(t => t.startsWith(metrics) && paths.every(p => t.includes(p))), metricLines(env.vsHome).join("\n"));
+    assert.ok(out.config.systemPrompt.includes(base + ".." + tip));
+    const { commandVerdict } = await import("../cli/vs.mjs");
+    const run = async (changes = {}, record = out.config, roster = agents, hash = tip) => {
+      let err = "";
+      const backend = {
+        fetchAgent: async () => ({ agent: { ...record, title: "Review", labels: { ...labels, ...changes } } }),
+        fetchAgentTimeline: async () => ({ entries: [{ item: { type: "assistant_message", text: "PASS 0/0/0 " + hash } }] }),
+        listAgents: async () => roster,
+      };
+      const code = await commandVerdict({ _: ["rn-w3"], branch: EV_UNIT, cwd: repo, team: "vibesquad", lane: "vibesquad" },
+        () => ({ withBackend: (_opts, fn) => fn(backend) }), { out: () => {}, err: s => { err += s; } });
+      return { code, err };
+    };
+    assert.deepEqual(await run(), { code: 0, err: "" });
+    assert.match((await run({ stakes: "tierA-invariant" })).err, /requires stakes=tierA-security/);
+    assert.match((await run({ "vs.review-base": geminiSha })).err, /full-promise/);
+    assert.match((await run({ "review-base": geminiSha })).err, /full-promise/);
+    assert.match((await run({}, out.config, agents, geminiSha)).err, /stale review/);
+    assert.match((await run({}, out.config, agents.slice(1))).err, /Unexplained/);
+    for (const writer of agents) {
+      assert.match((await run({ "vs.review-writers": "" }, writer)).err, /reviewer-ineligible=/);
+    }
+  } finally { h.stop?.(); }
+}));
+
+test("W3: discretionary and authorized Tier A refuse same-family fallback with a delta base", withEnv(async env => {
+  const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
+  const h = harness(CODEX_CAPPED);
+  try {
+    await h.attachPaseo(agents);
+    for (const extra of [{ stakes: "tierA-security", stakesReason: "sensitive transport" }, { "vs.min-stakes": "tierA-invariant" }]) {
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { ...extra, "review-base": geminiSha }),
+      }), { code: "REVIEW_WAITS_WRITER_FAMILY" });
+    }
+    const metrics = metricLines(env.vsHome);
+    assert.ok(metrics.some(t => t.includes('risk-discretionary-escalation stakes=tierA-security stakesReason="sensitive transport"')));
+    for (const family of ["claude", "gemini"]) assert.ok(metrics.some(t => t.includes("reviewer-ineligible=" + family)));
+  } finally { h.stop?.(); }
+}));
+
+test("W3: a lock on a merged side branch raises stakes and counts the side parent writer", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  evGit(repo, ["checkout", "-q", "-b", "unit-side", "master"]);
+  evCommit(repo, "file-lock.ts", EV_T0 + 5 * EV_MIN);
+  evGit(repo, ["checkout", "-q", EV_UNIT]);
+  evGit(repo, ["merge", "-q", "--no-ff", "-m", "fold side branch", "unit-side"], EV_T0 + 30 * EV_MIN);
+  const h = harness();
+  try {
+    await h.attachPaseo(agents);
+    const result = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "normal", "review-base": "HEAD~1" }),
+    });
+    assert.equal(result.labels.stakes, "tierA-invariant");
+    assert.equal(result.labels["vs.review-writers"], "claude+gemini");
+    assert.equal(result.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
+    assert.ok(metricLines(env.vsHome).some(t => t.startsWith("risk-elevated=persistence ")));
+  } finally { h.stop?.(); }
+}));
