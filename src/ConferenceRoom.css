@@ -162,7 +162,7 @@ html[data-theme="dark"] .conference {
 .conf-warning { color: var(--conf-warning-ink); background: var(--conf-warning-bg); border-radius: 5px; padding: 4px 8px; overflow-wrap: anywhere; }
 .conf-slate .conf-warning { margin-top: 6px; font-size: 13px; }
 .conf-relay { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-.conference :is(.conf-slate-toggle, .conf-round-head) {
+.conference :is(.conf-slate-toggle, .conf-round-head, .conf-reply-head) {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -179,24 +179,22 @@ html[data-theme="dark"] .conference {
   white-space: nowrap;
 }
 .conf-round-status { margin-left: auto; color: var(--conf-muted); font-size: 12px; }
-.conf-reply-preview { display: flex; align-items: center; gap: 6px; padding: 2px 6px; font-size: 13px; }
-.conf-reply-preview .tl-guest-face { flex: none; }
-.conf-reply-preview strong { flex: 0 0 auto; max-width: 43%; }
-.conf-reply-preview > span:last-child { color: var(--conf-muted); }
-.conf-reply header { display: flex; align-items: center; gap: 8px; }
-.conf-reply header > span:last-child { margin-left: auto; color: var(--conf-muted); }
+.conf-reply + .conf-reply { margin-top: 3px; }
+.conf-pitch + .conf-reply { margin-top: 4px; }
+.conf-reply-preview { display: flex; align-items: center; gap: 6px; padding: 2px 6px; }
+.conf-reply-preview, .conference .conf-reply-head { font-size: 13px; min-width: 0; }
+.conf-active-seat { margin-top: 4px; background: var(--conf-pitch); border-radius: 6px; }
+:is(.conf-reply-preview, .conf-reply-head) :is(.tl-guest-face, .conf-search-badge) { flex: none; }
+:is(.conf-reply-preview, .conf-reply-head) strong { flex: 0 0 auto; max-width: 36%; }
+.conf-seat-excerpt { color: var(--conf-muted); font-weight: 400; }
+.conf-thinking { margin-left: auto; color: var(--conf-muted); }
 .conf-answer {
-  margin-top: 8px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
   font-size: var(--chat-font-size, 14px);
   line-height: 1.5;
-  display: flow-root;
 }
 .conf-answer .tl-guest-md { margin-top: 0; }
-.conf-answer[data-expanded="false"] { max-height: 8lh; overflow: hidden; }
-.conf-answer[data-expanded="false"][data-overflow="true"] {
-  mask-image: linear-gradient(to bottom, black calc(100% - 1.5lh), transparent);
-}
-.conference .conf-answer-toggle { margin-top: 2px; padding: 2px 6px; font-size: 13px; }
 .conference .conf-jump {
   position: fixed;
   z-index: 3;
@@ -209,14 +207,15 @@ html[data-theme="dark"] .conference {
   box-shadow: 0 2px 10px #0004;
 }
 .conference .conf-jump:hover { color: var(--conf-ink); }
-.conf-pitch, .conf-reply {
+.conf-pitch {
   border: 1px solid var(--conf-divider);
   border-radius: 8px;
   padding: 8px 10px;
   margin-top: 6px;
   overflow-wrap: anywhere;
+  background: var(--conf-pitch);
+  white-space: pre-wrap;
 }
-.conf-pitch { background: var(--conf-pitch); white-space: pre-wrap; }
 .conf-reply .tl-guest-md { color: var(--conf-ink); }
 .conf-reply .tl-guest-code { background: var(--conf-code); color: var(--conf-ink); }
 .conference .conf-reply :is(.tl-guest-code-lang, .tl-icode) { color: var(--conf-muted); }
@@ -245,5 +244,6 @@ html[data-theme="dark"] .conference {
   .conf-layout { grid-template-columns: minmax(0, 1fr); }
   .conf-tray { max-height: 34vh; }
   .conference button { min-height: 44px; }
+  .conference :is(.conf-slate-toggle, .conf-round-head, .conf-reply-head) { min-height: 32px; }
   .conf-chip-actions button { min-width: 44px; }
 }

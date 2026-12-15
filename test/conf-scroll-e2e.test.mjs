@@ -7,7 +7,7 @@ import { TEAMS_REGISTRY, browserSkipReason, ensureDist, findBrowser, resolvePlay
 const lineup = [
   { provider: "codex", family: "openai", model: "gpt-6", label: "GPT-6" },
   { provider: "claude", family: "claude", model: "claude-sonnet", label: "Claude Sonnet" },
-  { provider: "antigravity-cli", family: "gemini", model: "gemini-flash", label: "Gemini Flash" },
+  { provider: "antigravity-cli", family: "gemini", model: "gemini-flash", label: "Gemini Flash", toolsAllowed: ["search_web"] },
 ];
 const initialSlate = "Ship a small pilot behind a flag. Measure adoption before expanding the rollout.";
 const screenshots = process.env.CONF_SCROLL_SCREENSHOTS;
@@ -43,8 +43,7 @@ function fixture() {
       replies: lineup.map((seat, seatIndex) => ({
         seat, seatIndex, status: "ok",
         text: [
-          "Start with a small pilot cohort so the team can review feedback and adjust the rollout before adding more accounts.",
-          "Track sign-in completion, time to first action, and support requests.",
+          "Start with a small pilot cohort so the team can review feedback and adjust the rollout before adding more accounts. Track sign-in completion before expanding.",
           "Set a daily review while the pilot is active.",
           "Assign someone to inspect unexpected errors.",
           "Share access instructions with the cohort.",
@@ -54,7 +53,7 @@ function fixture() {
           "Summarize what the team learns.",
           "Review the findings before opening enrollment.",
           "Close the pilot once the decision is recorded.",
-        ].join("\n"),
+        ].join("\n\n"),
         usage: { inputTokens: 40, outputTokens: 120, costUsd: 0.01 },
       })),
     })),
@@ -124,37 +123,64 @@ for (const { phone, theme } of [
       assert.equal(await slate.getAttribute("aria-expanded"), String(!phone));
       assert.equal(await slateBox.isVisible(), !phone);
       assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth));
-      if (screenshots) {
-        const screenshotAnchor = !phone && theme === "dark" ? rounds.nth(2) : chat;
-        await screenshotAnchor.evaluate(el => {
+      const capture = async (name, anchor) => {
+        await anchor.evaluate(el => {
           const screen = el.closest(".conference");
           const slate = screen.querySelector(".conf-slate");
           screen.scrollTop += el.getBoundingClientRect().top - slate.offsetHeight - 8;
         });
-        await page.screenshot({ path: join(screenshots, `scroll-${device}-${theme}.png`) });
+        await page.screenshot({ path: join(screenshots, name) });
+      };
+      if (screenshots && phone) await capture("accordion-phone-dark.png", chat);
+      if (screenshots && !phone && theme === "light") {
+        await slate.click();
+        await capture("accordion-desktop-light.png", chat);
+        await slate.click();
       }
+      await screen.evaluate(el => { el.scrollTop = 0; });
 
       const firstRound = rounds.first();
       const pastHeader = firstRound.getByRole("button", { name: /^Round 1/ });
       await pastHeader.click();
       assert.equal(await pastHeader.getAttribute("aria-expanded"), "true");
-      assert.equal(await firstRound.getByTestId("conf-reply").count(), 3);
+      const pastSeats = firstRound.getByTestId("conf-reply").getByRole("button");
+      assert.equal(await pastSeats.count(), 3);
+      assert.deepEqual(await pastSeats.evaluateAll(buttons => buttons.map(button => button.getAttribute("aria-expanded"))),
+        ["false", "false", "false"]);
+      await pastSeats.first().click();
+      assert.equal(await pastSeats.first().getAttribute("aria-expanded"), "true");
+      await pastSeats.nth(1).click();
+      assert.equal(await pastSeats.first().getAttribute("aria-expanded"), "false");
+      assert.equal(await pastSeats.nth(1).getAttribute("aria-expanded"), "true");
       await pastHeader.click();
       assert.equal(await pastHeader.getAttribute("aria-expanded"), "false");
 
+      const buttons = currentReplies.getByRole("button");
+      assert.deepEqual(await buttons.evaluateAll(headers => headers.map(header => {
+        const preview = header.querySelector(".conf-seat-excerpt");
+        return [header.getAttribute("aria-expanded"), getComputedStyle(preview).whiteSpace, getComputedStyle(preview).textOverflow, preview.textContent];
+      })), Array.from({ length: 3 }, () => ["false", "nowrap", "ellipsis", replies[0].text.split(". ", 1)[0] + "."]));
+      assert.equal(await currentReplies.getByTestId("tl-guest-md").count(), 0);
+      assert.equal(await buttons.getByText("web-search on", { exact: true }).count(), 1);
+      const first = buttons.first();
+      const second = buttons.nth(1);
       const answer = currentReplies.first().locator(".conf-answer");
-      const toggle = currentReplies.first().getByRole("button", { name: "Show all" });
-      const clampHeight = (await answer.boundingBox()).height;
-      assert.ok(await answer.evaluate(el => el.scrollHeight > el.clientHeight + 1 && getComputedStyle(el).maskImage.includes("linear-gradient")));
-      await toggle.focus();
+      await first.focus();
       await page.keyboard.press("Enter");
-      const less = currentReplies.first().getByRole("button", { name: "Show less" });
-      assert.equal(await less.getAttribute("aria-expanded"), "true");
-      assert.ok((await answer.boundingBox()).height > clampHeight);
-      assert.equal(await current.getByRole("button", { name: "Show all" }).count(), 2);
-      await less.click();
-      assert.equal((await answer.boundingBox()).height, clampHeight);
-      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await first.getAttribute("aria-expanded"), "true");
+      assert.match(await answer.innerText(), /Close the pilot once the decision is recorded\./);
+      assert.equal((await answer.innerText()).replace(/\s+/g, " "), replies[0].text.replace(/\s+/g, " "));
+      assert.ok(await answer.evaluate(el => el.scrollHeight <= el.clientHeight + 1 && getComputedStyle(el).maxHeight === "none"));
+      if (screenshots && !phone && theme === "light") await capture("accordion-desktop-open.png", current);
+      await second.click();
+      assert.equal(await first.getAttribute("aria-expanded"), "false");
+      assert.equal(await second.getAttribute("aria-expanded"), "true");
+      assert.equal(await screen.locator(".conf-reply-head[aria-expanded=true]").count(), 1);
+      assert.equal(await answer.isVisible(), false);
+      assert.match(await currentReplies.nth(1).locator(".conf-answer").innerText(), /Close the pilot once the decision is recorded\./);
+      await second.click();
+      assert.equal(await second.getAttribute("aria-expanded"), "false");
+      assert.equal(await currentReplies.getByTestId("tl-guest-md").count(), 0);
 
       await screen.evaluate(el => { el.scrollTop = el.scrollHeight; });
       assert.ok(Math.abs((await screen.locator(".conf-slate").boundingBox()).y) <= 1, "Slate sticks at the top");
@@ -215,9 +241,9 @@ for (const { phone, theme } of [
       await currentReplies.nth(1).waitFor();
       assert.equal(await screen.evaluate(el => el.scrollTop), pausedAt, "new answer preserves the owner's scroll position");
       assert.ok(await jump.isVisible());
-      if (screenshots && phone) await page.screenshot({ path: join(screenshots, "scroll-phone-jump.png") });
       await jump.click();
       await waitBelowSlate(thinking);
+      assert.ok(await screen.evaluate(el => el.scrollTop) > pausedAt);
       assert.equal(await jump.count(), 0);
 
       latest.replies = [...replies.slice(0, 2), { ...replies[2], text: "The pilot is ready." }];
@@ -225,7 +251,7 @@ for (const { phone, theme } of [
       const short = currentReplies.nth(2);
       await short.waitFor();
       await waitBelowSlate(short);
-      assert.equal(await short.getByRole("button", { name: /Show all|Show less/ }).count(), 0);
+      assert.equal(await short.getByRole("button").getAttribute("aria-expanded"), "false");
       assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth));
     } finally {
       await context.close();

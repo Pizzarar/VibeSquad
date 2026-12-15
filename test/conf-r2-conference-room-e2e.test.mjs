@@ -189,6 +189,7 @@ for (const phone of [false, true]) {
       const replies = rounds.first().getByTestId("conf-reply");
       await replies.nth(2).waitFor();
       assert.deepEqual(await models(replies), expected);
+      await replies.first().getByRole("button").click();
       const guest = replies.first().getByTestId("tl-guest-md");
       assert.match(await guest.innerText(), /vs:spin-off/);
       assert.match(await guest.innerText(), /\[outside\]\(https:\/\/example\.test\)/);
