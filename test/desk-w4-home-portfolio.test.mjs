@@ -39,8 +39,8 @@ test("Discovery starts after seven days and a restored build has a new Try windo
   const portfolio = (history, at = now) => buildHomePortfolio(data, [], history, at);
   assert.deepEqual(portfolio({}).active.map(item => item.label), ["Seven days old"]);
   assert.deepEqual(portfolio({}).discovery.map(item => item.label), ["Old build"]);
-  saveTryHistory("aub", recordTryVisit({}, oldId, "restoredAt", now));
-  const restored = readTryHistory("aub");
+  saveTryHistory("owner", recordTryVisit({}, oldId, "restoredAt", now));
+  const restored = readTryHistory("owner");
   assert.deepEqual(portfolio(restored).active.map(item => item.label), ["Old build", "Seven days old"]);
   assert.deepEqual(portfolio(restored, now + DISCOVERY_AGE_MS + 1).discovery.map(item => item.label), ["Old build", "Seven days old"]);
   const opened = recordTryVisit(restored, oldId, "openedAt", now + 1);
