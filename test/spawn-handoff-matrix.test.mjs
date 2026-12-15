@@ -281,7 +281,11 @@ test("Buddy spawns lead: concurrent asks mint one lead; a timeout-created retry 
   try {
     buddy(w);
     const ctx = buddyCtx(w);
-    const results = await Promise.allSettled([askLead(ctx), callTool(ctx, "spawn_worker", { title: "L", profile: "Lead - Opus", prompt: "lead" })]);
+    const results = await Promise.allSettled([
+      askLead(ctx),
+      callTool(ctx, "spawn_worker", { title: "L", profile: "Lead - Opus", prompt: "lead" }),
+    ]);
+    assert.match(results.find(r => r.status === "rejected")?.reason.message, /already in flight/);
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 1, "second concurrent ask is refused");
     assert.equal(w.creates, 1);
     oneLive(w, "lead", "after concurrent asks");

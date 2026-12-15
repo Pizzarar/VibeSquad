@@ -346,6 +346,14 @@ test('spawn_worker: the profile selects lead identity even without a role label'
   assert.ok(ctx.logs.some(e => e.type === 'handoff' && e.plan === 'docs/PLAN_Q.md'));
 });
 
+test('spawn_worker: a stored Lead profile ID goes through lead authorization', async () => {
+  const { ctx, runnerBackend } = leadCtx();
+  const args = { title: 'L', profileId: 'agent_profile_l', prompt: 'lead' };
+  await callTool(ctx, 'spawn_worker', args);
+  assert.equal(runnerBackend.calls[0][1].labels.role, 'lead');
+  await assert.rejects(callTool(leadCtx({ role: 'worker' }).ctx, 'spawn_worker', args), /caller role is "worker"/);
+});
+
 test('spawn_worker: inferred leads must pass caller, lane, registry and live-lead checks', async () => {
   for (const [caller, labels, error] of [
     [{ role: 'worker' }, {}, /caller role is "worker"/],
