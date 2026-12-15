@@ -1,3 +1,6 @@
+import { ContextChip } from "./ContextChip";
+import { openContextAnswer } from "./chatContext";
+import { messageSource } from "./contextChipLogic";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
@@ -72,6 +75,7 @@ export type DecisionItem = {
   squadName?: string;
   lane: string;
   askerId?: string;
+  sourceRef?: string;
   asker?: { id: string; title: string; live: boolean };
   ask: string;
   decides?: string;
@@ -1115,6 +1119,26 @@ export function BoringDecisionDesk({
     if (v) onOpenAgent(v, item.asker.id);
   };
 
+  const openAnswerContext = (item: DecisionItem) => {
+    const source = messageSource(item.sourceRef);
+    const agentId = source?.agentId ?? item.asker?.id;
+    const view = views.find(candidate => candidate.team.id.toLowerCase() === item.squad.toLowerCase());
+    if (!onOpenAgent || !view || !agentId) return;
+    openContextAnswer({
+      agentId,
+      sourceRef: item.sourceRef,
+      question: item.ask,
+      askedAt: item.ts,
+      send: async text => {
+        const result = await dispatchAnswerBatch([{ id: item.id, choice: "reply", text }]);
+        const reply = result.results.find(entry => entry.id === item.id);
+        if (reply?.status !== "delivered" && !reply?.already) {
+          throw new Error(reply?.error ?? result.error ?? "Could not deliver the answer.");
+        }
+      },
+    }, () => onOpenAgent(view, agentId));
+  };
+
   const jumpToOffscreen = () => document.querySelector('[data-testid="boring-decision-offscreen"]')?.scrollIntoView?.({ block: "start", behavior: "smooth" });
   const jumpToNeedLook = () => {
     const targetId = nextNeedLookId(needLookIds, lastNeedLookRef.current);
@@ -1333,7 +1357,7 @@ export function BoringDecisionDesk({
                     data-row-type={rowType}
                   >
                     <div className="boring-decision-card-meta">
-                      <span className="boring-decision-lane-pill">{item.lane ? `@${item.lane.replace(/^@/, "")}` : "Desk"}</span>
+                      <ContextChip teamId={item.squad} laneId={item.lane.replace(/^@/, "") || item.squad} />
                       {askerLabel && (
                         <button type="button" className="boring-decision-asker" onClick={() => openAsker(item)}>
                           {askerLabel}
@@ -1358,6 +1382,11 @@ export function BoringDecisionDesk({
                     </div>
 
                     <div className="boring-decision-ask">{item.ask}</div>
+                    {item.kind === "answer" && item.asker?.live && onOpenAgent && (
+                      <button type="button" className="btn ghost small" onClick={() => openAnswerContext(item)}>
+                        Answer in context
+                      </button>
+                    )}
                     {item.decides && (
                       <div className="boring-decision-decides">
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}

@@ -8,8 +8,8 @@
 //   vs:riff @and
 //   ```
 //
-// `summary` and `do` are required; `alt` repeats; the riff route is optional and must be a lane slug (anything else is dropped, the card stays).
-import { cardId } from "../server/pin-ideas.mjs";
+// `summary` is required. A `kind: answer` question can omit `do`. The optional riff route must be a lane slug.
+import { messageSourceRef } from "./contextChipLogic.ts";
 
 export const DECISION_MARKER = "vs:decision";
 export const DECISION_MAX_ALTS = 6;
@@ -20,12 +20,13 @@ export type Decision = {
   /** What the owner's answer changes (optional `decides:` line). */
   decides?: string;
   action: string;
+  kind?: "answer";
   alternatives: string[];
   /** Lane slug of the Buddy to jump to, without the `@`. */
   riffLane: string | null;
 };
 
-export type DecisionOffer = Decision & { id: string };
+export type DecisionOffer = Decision & { id: string; sourceRef?: string };
 
 /** A lane id as teams.json writes it: lowercase letters/digits, `-` or `_` inside. Rejects paths, spaces, markup. */
 export const LANE_SLUG = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
@@ -38,11 +39,12 @@ export function parseRiffLane(raw: string): string | null {
   return LANE_SLUG.test(v) ? v : null;
 }
 
-/** Parse the BODY of a vs:decision fence. Null when `summary` or `do` is missing/empty. */
+/** Parse the body of a vs:decision fence. */
 export function parseDecision(body: string): Decision | null {
   let summary = "";
   let decides = "";
   let action = "";
+  let answer = false;
   let riffLane: string | null = null;
   const alternatives: string[] = [];
   for (const line of String(body ?? "").replace(/\r\n/g, "\n").split("\n")) {
@@ -58,27 +60,35 @@ export function parseDecision(body: string): Decision | null {
     const key = f[1].toLowerCase();
     const val = clip(f[2]);
     if (!val) continue;
-    if (key === "summary" && !summary) summary = val;
+    if (key === "kind" && val.toLowerCase() === "answer") answer = true;
+    else if (key === "summary" && !summary) summary = val;
     else if (key === "decides" && !decides) decides = val;
     else if ((key === "do" || key === "action" || key === "recommend") && !action) action = val;
     else if ((key === "alt" || key === "alternative" || key === "option") && alternatives.length < DECISION_MAX_ALTS) alternatives.push(val);
   }
-  if (!summary || !action) return null;
+  if (!summary || (!action && !answer)) return null;
   return {
     summary,
     ...(decides ? { decides } : {}),
     action,
+    ...(answer ? { kind: "answer" as const } : {}),
     alternatives: alternatives.filter((a) => a.toLowerCase() !== action.toLowerCase()),
     riffLane,
   };
 }
 
 /** Stable, agent-free id (same scheme as send-to / spin-off): the dismissal follows the card text across resumes and devices. */
-export const decisionCardId = (agentId: string, d: Decision): string =>
-  cardId("decision", agentId, d.riffLane ?? "-", [d.summary, ...(d.decides ? [d.decides] : []), d.action, ...d.alternatives].join("\n"));
+export function decisionCardId(_agentId: string, d: Decision, sourceRef?: string): string {
+  const text = [d.summary, ...(d.decides ? [d.decides] : []), d.action, ...d.alternatives, ...(d.kind === "answer" && sourceRef ? [sourceRef] : [])]
+    .join("\n").replace(/\s+/g, " ").trim().toLowerCase();
+  // Preserve the persisted FNV-1a ids of existing decision cards.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return `decision:*:${d.riffLane ?? "-"}:${hash.toString(36)}`;
+}
 
 /** The last REAL vs:decision fence in a message. A fence nested in another fence (````, ~~~, ```md) is an example, not an offer. */
-export function decisionFromText(agentId: string, text: string): DecisionOffer | null {
+export function decisionFromText(agentId: string, text: string, sourceRef?: string): DecisionOffer | null {
   const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
   let outer: { ch: string; len: number } | null = null;
   let block: string[] | null = null;
@@ -99,15 +109,24 @@ export function decisionFromText(agentId: string, text: string): DecisionOffer |
   }
   if (block) last = block; // unterminated fence (message cut off)
   const d = last ? parseDecision(last.join("\n")) : null;
-  return d ? { ...d, id: decisionCardId(agentId, d) } : null;
+  return d ? { ...d, id: decisionCardId(agentId, d, sourceRef), ...(sourceRef ? { sourceRef } : {}) } : null;
 }
 
-/** The decision in the newest assistant message of a timeline (older ones are stale: the Overlord has moved on), else null. */
-export function decisionFromEntries(agentId: string, entries: { item?: { type?: string; text?: unknown } }[]): DecisionOffer | null {
+/** Show the newest offer or an older unanswered question. */
+export function decisionFromEntries(
+  agentId: string,
+  entries: Parameters<typeof messageSourceRef>[1][],
+  isDismissed: (id: string) => boolean = () => false,
+): DecisionOffer | null {
+  let newest = true;
   for (let i = entries.length - 1; i >= 0; i--) {
     const it = entries[i]?.item;
     if (it?.type !== "assistant_message" || typeof it.text !== "string" || !it.text.trim()) continue;
-    return decisionFromText(agentId, it.text);
+    const offer = decisionFromText(agentId, it.text, messageSourceRef(agentId, entries[i]));
+    if (offer && !isDismissed(offer.id) && (newest || offer.kind === "answer")) {
+      return offer;
+    }
+    newest = false;
   }
   return null;
 }

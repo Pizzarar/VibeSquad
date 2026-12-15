@@ -46,6 +46,9 @@ writeFileSync(join(dir, "urlSync.mjs"), transformSync("urlSync.ts", readFileSync
 const { urlSyncScreen, urlSyncDecision, deskLandingAtLoad, deskLandingGate } = await import(pathToFileURL(join(dir, "urlSync.mjs")).href);
 
 // Stubs for BoringDecisionDesk.tsx
+stub("ContextChip.mjs", "export const ContextChip = () => null;");
+stub("chatContext.mjs", "export const openContextAnswer = () => {};");
+stub("contextChipLogic.mjs", "export const messageSource = () => null;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status;`);

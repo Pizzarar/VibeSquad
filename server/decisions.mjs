@@ -162,7 +162,11 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const text = norm(e.text);
       if (!text) continue;
       const structured = typeof e.summary === "string" && norm(e.summary) !== "";
+      const messagePrefix = `message:${e.agent}/`;
+      const sourceRef = Array.isArray(e.refs) && e.refs.find(ref =>
+        typeof ref === "string" && ref.startsWith(messagePrefix) && Number.isFinite(Date.parse(ref.slice(messagePrefix.length))));
       candidates.push({
+        ...(sourceRef ? { sourceRef } : {}),
         id: logItemId(squad, e),
         source: "log",
         squad,

@@ -1,3 +1,5 @@
+import { SourceChatChip } from "./ContextChip";
+import { decodeChatTransfer } from "./contextChipLogic";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { DEMO } from "./demoFlag";
@@ -529,6 +531,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
 
   const deferred = filteredCards.filter(isDeferred);
   const renderCards = (group: InboxCard[]) => group.map((card) => {
+    const transfer = decodeChatTransfer(card.text);
     const relatedCard = card.relatedCardId
       ? parkedCards.find((c) => c.id === card.relatedCardId)
       : undefined;
@@ -660,7 +663,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
           </div>
         </div>
 
-        <div className="inbox-card-text">{card.text}</div>
+        <div className="inbox-card-text">{transfer && <SourceChatChip {...transfer} />}{transfer?.body ?? card.text}</div>
 
         {card.summaryNote && (
           <div className="inbox-card-summary-note" data-testid={`inbox-card-note-${card.id}`}>

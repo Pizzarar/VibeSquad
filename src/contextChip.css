@@ -1,0 +1,40 @@
+.vs-context-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--muted, inherit);
+  font-size: 0.8em;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.vs-context-transfer {
+  display: block;
+}
+
+.vs-context-answer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+}
+
+.vs-context-answer label {
+  flex: 1 1 14rem;
+}
+
+.vs-context-answer textarea {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.boring-agent-header > .vs-context-chip {
+  min-width: 0;
+  max-width: 28ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -27,6 +27,9 @@ export const useEffect = () => {};
 export const useState = (init) => [typeof init === "function" ? init() : init, () => {}];`,
 );
 
+stub("ContextChip.mjs", "export const ContextChip = () => null;");
+stub("chatContext.mjs", "export const openContextAnswer = () => {};");
+stub("contextChipLogic.mjs", "export const messageSource = () => null;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("attentionItems.mjs", `export const formatAge = () => "1m";`);

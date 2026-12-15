@@ -1174,6 +1174,7 @@ stubHdr("identity.mjs", "export const findLaneInRegistry = () => null;\nexport c
 stubHdr("boringLocation.mjs", "export const laneCode = (_t, l) => `@${l}`;\nexport const laneDisplayName = (_t, l) => l;");
 stubHdr("pixel.mjs", "export const providerSpec = () => ({ name: 'Test' });");
 stubHdr("BoringAde.mjs", "export const boringStateGlyph = (status) => (status === 'running' ? 'run' : 'idle');");
+stubHdr("ContextChip.mjs", "export const AgentContextChip = () => null;");
 stubHdr("DrawerHeader.mjs", "export const AttachFiles = () => null;\nexport const HardeningBar = () => null;\nexport const NeedsYouControls = () => null;\nexport const SessionActions = () => null;\nexport const formatCostUsd = (n) => `$${n}`;");
 stubHdr("useAgentConfig.mjs", "export const useAgentConfig = () => ({ providerSelect: null, modelControl: null, modeSelect: null, thinkingSelect: null, providerSwitchBtn: null, staged: null, modelError: '', reloadError: '', setReloadError() {}, effectiveProv: { name: 'Test' } });");
 stubHdr("FeaturesMenu.mjs", "export const FeaturesMenu = () => null;");

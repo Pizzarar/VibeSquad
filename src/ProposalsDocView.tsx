@@ -1,3 +1,5 @@
+import { messageSource } from "./contextChipLogic";
+import { SourceChatChip } from "./ContextChip";
 import { useEffect, useState, type FormEvent } from "react";
 import type { DocDiff, LaneProposals, LaneProposalStage, LessonEntry, ProposalRecord } from "./proposalsViewTypes";
 import { filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
@@ -277,7 +279,7 @@ export function ProposalsDocView({ lane, team, owner, onDirtyChange }: Target & 
               {!!details.sourceRefs?.length && <details>
                 <summary>Captured notes · {details.sourceRefs.length}</summary>
                 {details.sourceRefs.map(({ sourceRef, text }, index) => (
-                  <blockquote key={index} style={{ whiteSpace: "pre-wrap" }}>{text}<br /><small>{sourceRef}</small></blockquote>
+                  <blockquote key={index} style={{ whiteSpace: "pre-wrap" }}>{text}<br />{messageSource(sourceRef) ? <SourceChatChip sourceRef={sourceRef} /> : <small>{sourceRef}</small>}</blockquote>
                 ))}
               </details>}
               {!!details.refs.length && <p>References {details.refs.join(", ")}</p>}

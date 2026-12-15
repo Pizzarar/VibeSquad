@@ -4,6 +4,7 @@ import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
 import type { PaseoAgent } from "./agentTypes";
 import type { ActiveTurnBehavior } from "./agentTypes";
+import { ContextAnswerForm } from "./ContextAnswerForm";
 import { DecisionPin } from "./DecisionCard";
 import { removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { runnerSpawn } from "./runnerBridge";
@@ -738,6 +739,7 @@ ${draft}`);
         </div>
       )}
 
+      {active && <ContextAnswerForm key={agent.id} agentId={agent.id} />}
       <Composer
         agent={agent}
         draft={draft}

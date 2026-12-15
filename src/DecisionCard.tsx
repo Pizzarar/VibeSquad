@@ -2,9 +2,12 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { alternativeText, approvalText, decisionFromEntries, hasActiveNeedsYou, type DecisionOffer } from "./decisionLogic";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
+import { AgentContextChip } from "./ContextChip";
+import { openContextAnswer } from "./chatContext";
+import { messageSource } from "./contextChipLogic";
 import { openBuddy } from "./phoneCockpitLogic";
 import { createSendLock, tryAcquire } from "./sendGuard";
-import { LEGACY_NEEDS_LABEL } from "./userName";
+import { LEGACY_NEEDS_LABEL, useDeviceRole, useLocalReadOnly } from "./userName";
 
 // E2: one-tap Overlord escalation. "pin" sits above the Overlord chat on the phone; "inline" replaces the raw fence in the Timeline.
 // Both share one dismissal id, so acting on either hides both (and on every device, via the dismissed-cards store).
@@ -29,6 +32,9 @@ export function DecisionCard({ agentId, offer, variant = "pin" }: Props) {
     setOpen(false);
     setErr("");
   }, [offer.id, dv]);
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const agent = getPaseoState().agents.get(agentId);
   if (hidden) return null;
 
   const act = async (text: string) => {
@@ -46,47 +52,66 @@ export function DecisionCard({ agentId, offer, variant = "pin" }: Props) {
       setBusy(false);
     }
   };
+  const answerInContext = () => {
+    const origin = messageSource(offer.sourceRef)?.agentId ?? agentId;
+    openContextAnswer({
+      agentId: origin,
+      question: offer.summary,
+      sourceRef: offer.sourceRef,
+      send: async text => {
+        await sendAndClear(origin, text);
+        dismissDecision(offer.id);
+      },
+    });
+  };
   const replyMyself = () => document.querySelector<HTMLTextAreaElement>(".composer-row textarea")?.focus();
 
   return (
     <section className={`decision-card ${variant}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
+      {agent && <AgentContextChip agent={agent} />}
       <p className="dc-summary" data-testid="decision-summary">{offer.summary}</p>
       {offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
       <div className="dc-actions">
-        <button type="button" className="btn dc-primary" data-testid="decision-do" disabled={busy} onClick={() => void act(approvalText(offer))}>
-          ✓ Do obvious fix: {offer.action}
-        </button>
-        {offer.riffLane && (
-          <button type="button" className="btn dc-riff" data-testid="decision-riff" onClick={() => openBuddy(offer.riffLane!)}>
-            Riff with @{offer.riffLane} Buddy →
+        {offer.kind === "answer" ? (
+          role === "owner" && !readOnly &&
+          <button type="button" className="btn dc-primary" onClick={answerInContext}>Answer in context</button>
+        ) : <>
+          <button type="button" className="btn dc-primary" data-testid="decision-do" disabled={busy} onClick={() => void act(approvalText(offer))}>
+            ✓ Do obvious fix: {offer.action}
           </button>
-        )}
-        <button type="button" className="btn ghost small dc-more" data-testid="decision-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          {open ? "▴" : "▾"} Worse / other options ({offer.alternatives.length})
-        </button>
-        {open && (
-          <div className="dc-alts" data-testid="decision-alts">
-            {offer.alternatives.map((a) => (
-              <button key={a} type="button" className="btn dc-alt" disabled={busy} onClick={() => void act(alternativeText(a))}>
-                {a}
+          {offer.riffLane && (
+            <button type="button" className="btn dc-riff" data-testid="decision-riff" onClick={() => openBuddy(offer.riffLane!)}>
+              Riff with @{offer.riffLane} Buddy →
+            </button>
+          )}
+          <button type="button" className="btn ghost small dc-more" data-testid="decision-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+            {open ? "▴" : "▾"} Worse / other options ({offer.alternatives.length})
+          </button>
+          {open && (
+            <div className="dc-alts" data-testid="decision-alts">
+              {offer.alternatives.map((a) => (
+                <button key={a} type="button" className="btn dc-alt" disabled={busy} onClick={() => void act(alternativeText(a))}>
+                  {a}
+                </button>
+              ))}
+              <button type="button" className="btn ghost dc-alt" data-testid="decision-reply" onClick={replyMyself}>
+                Reply myself…
               </button>
-            ))}
-            <button type="button" className="btn ghost dc-alt" data-testid="decision-reply" onClick={replyMyself}>
-              Reply myself…
-            </button>
-            <button type="button" className="btn ghost small dc-alt" data-testid="decision-dismiss" onClick={() => { dismissDecision(offer.id); setHidden(true); }}>
-              Dismiss
-            </button>
-          </div>
-        )}
+              <button type="button" className="btn ghost small dc-alt" data-testid="decision-dismiss" onClick={() => { dismissDecision(offer.id); setHidden(true); }}>
+                Dismiss
+              </button>
+            </div>
+          )}
+        </>}
       </div>
       {err && <div className="dc-err" role="alert">{err}</div>}
     </section>
   );
 }
 
-/** Pinned above the Overlord chat: the decision in the newest assistant message, if still undismissed. */
+/** Pin the latest decision or an unanswered question above the chat. */
 export function DecisionPin({ agentId, entries }: { agentId: string; entries: Parameters<typeof decisionFromEntries>[1] }) {
-  const offer = decisionFromEntries(agentId, entries);
+  useSyncExternalStore(subscribeDismissed, dismissedVersion);
+  const offer = decisionFromEntries(agentId, entries, isDecisionDismissed);
   return offer ? <DecisionCard agentId={agentId} offer={offer} variant="pin" /> : null;
 }
