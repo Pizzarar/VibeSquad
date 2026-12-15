@@ -4059,7 +4059,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           });
           if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
         }
+        // Recheck the actual route with the runner identity, never the request labels.
+        const studioCaller = role === "worker" ? await reviewCaller?.() : null;
         const studioWork = assertStudioSpawn({
+          callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
+          callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
+          profile: writerTarget, targetRole: key,
           team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF, homeDir: baseDir(), rootDir: REPO_ROOT,

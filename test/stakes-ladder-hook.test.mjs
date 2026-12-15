@@ -31,7 +31,7 @@ function withEnv(fn) {
     const teamsFile = join(vsHome, "teams.json");
     writeFileSync(
       teamsFile,
-      JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+      JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }, { id: "feature" }], paths: ["VibeSquad"] }] }),
       "utf8",
     );
     writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({ profiles: PROFILES }), "utf8");
@@ -248,7 +248,7 @@ test(
 async function viaSpawnWorker(h, args) {
   let out;
   const ctx = {
-    ...verifiedIdentity({ agentId: "rn-lead", team: "vibesquad", lane: "vibesquad", role: "lead" }),
+    ...verifiedIdentity({ agentId: "rn-lead", team: "vibesquad", lane: "feature", role: "lead" }),
     cwd: CWD,
     loadProfiles: async () => PROFILES,
     resolveProfile: async (name) => {
@@ -311,7 +311,7 @@ test(
 test("create_agent with no profile: provider + model + thinkingOptionId=high (and the `thinking` alias) reach the create config", async () => {
   const seen = [];
   const ctx = {
-    ...verifiedIdentity({ agentId: "rn-lead", team: "vibesquad", lane: "vibesquad", role: "lead" }),
+    ...verifiedIdentity({ agentId: "rn-lead", team: "vibesquad", lane: "feature", role: "lead" }),
     cwd: CWD,
     loadProfiles: async () => [],
     resolveProfile: async () => null,
