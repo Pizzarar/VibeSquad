@@ -20,7 +20,8 @@ import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
 import { createRunnerHookHost } from "./runner-hooks.mjs";
 import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
-import { AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
+import { PAYMENT_REQUIRED, providerLimitKind } from "../../runner/provider-limit.mjs";
+import { quotaBoundaryState, AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
@@ -556,7 +557,7 @@ async function injectedPrefix(role, cwd) {
 
 /**
  * idea-1077: agy's quota notice ended this turn: mark it failed with the notice, exactly like an error event would (so the turn
- * ends `failed`, never `completed`: no NO-VERDICT digest), and remember it (t.quotaFault) for the upstream-respawn hand-off.
+ * ends `failed`, never `completed`: no NO-VERDICT digest), and remember it (t.quotaFault) for the task-boundary hand-off.
  * Outside a turn it changes nothing. Pure.
  */
 export function markQuotaTurn(t, msg) {
@@ -578,7 +579,15 @@ export function reduceTurn(t, e) {
   const inTurn = t.status === "running" || !!t.awaiting;
   // A fresh prompt opens a new awaited turn. `errored` stays (the shown status keeps "error" until that turn runs); only
   // `errSinceInput` (idea-868: did THIS prompt's wait see an error) starts over.
-  if (e.type === "input") { if (!inTurn) t.errSinceInput = false; t.awaiting = true; return null; }
+  if (e.type === "input") {
+    if (!inTurn) {
+      t.errSinceInput = false;
+      t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
+      t.cancelled = false;
+    }
+    t.awaiting = true;
+    return null;
+  }
   if (e.type === "error") { if (inTurn) { t.errored = true; t.error = e.message; t.errSinceInput = true; } return null; }
   if (e.type === "cancel") { if (inTurn) t.cancelled = true; return null; }
   if (e.type === "status" && e.status && e.resume === true) {
@@ -586,7 +595,7 @@ export function reduceTurn(t, e) {
     // turn_started/turn_ended. A turn the restart cut is abandoned here, not reported completed (no digest, no takeover).
     t.status = STATUS[e.status] ?? e.status;
     t.queued = undefined;
-    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.quotaFault = undefined; }
+    if (e.status !== "starting") { t.awaiting = false; t.errored = false; t.error = undefined; t.cancelled = false; t.quotaFault = t.quotaExhausted = t.rateLimited = undefined; }
     return e.status === "lost" && e.abandoned === true ? { kind: "abandoned" } : null;
   }
   if (e.type === "status" && e.status === "parked" && (e.queued === true || (t.queued && !t.errSinceInput))) {
@@ -604,7 +613,7 @@ export function reduceTurn(t, e) {
       t.errored = false; // next turn began
       t.error = undefined;
       t.cancelled = false;
-      t.quotaFault = undefined;
+      t.quotaFault = t.quotaExhausted = t.rateLimited = undefined;
       return wasRunning ? null : { kind: "turn_started" };
     }
     if (inTurn && t.status === "idle") {
@@ -673,15 +682,15 @@ export const CODEX_QUOTA_RE = new RegExp(`^\\s*(?:\\u26a0\\ufe0f?\\s*)?(?:(?:api
 
 // WORKAROUND (opencode-go G1 r2, until task capture-opencode-go-limit-message captures the real Go cap text): opencode 2.3.2's
 // strings ("Free usage limit reached. Connect a provider or subscribe to OpenCode Go ...", "<x> usage limit reached",
-// "subscription_sharing_usage_limit_exceeded", "OpenCode Go usage is unavailable: ...", usage-API status "rate-limited") plus
-// a bare HTTP 429. Only ever read for a run in the opencode-go pool (quotaFault family), so it never touches another family.
-const OPENCODE_GO_QUOTA_CORE = /(?:usage limit reached\b|subscription_sharing_usage_limit_exceeded|\brate-limited\b|\b429\b|opencode go usage is unavailable)/i;
+// "subscription_sharing_usage_limit_exceeded", "OpenCode Go usage is unavailable: ..."). A 429 alone is transient.
+const OPENCODE_GO_QUOTA_CORE = /(?:usage limit reached\b|subscription_sharing_usage_limit_exceeded|opencode go usage is unavailable)/i;
 /** The families an opencode-go limit notice may cap (the pool only: never claude, opencode or deepseek). */
 export const OPENCODE_GO_QUOTA_FAMILIES = quotaMatcherFamilies(OPENCODE_GO_POOL);
 /** Workaround: opencode-go limit notice in `text`, or null: { msg, resetInMs }. Pure. */
 export function opencodeGoQuotaOf(text) {
   const msg = String(text ?? "").trim();
   if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS || !OPENCODE_GO_QUOTA_CORE.test(msg)) return null;
+  if (providerLimitKind(msg) === "transient-rate-limit") return null;
   return { msg, resetInMs: parseQuotaResetInMs(msg) };
 }
 
@@ -721,6 +730,7 @@ export function claudeQuotaOf(text, { wholeEvent = false } = {}) {
 export function codexQuotaOf(text, { wholeEvent = false } = {}) {
   const msg = String(text ?? "").trim();
   if (!msg || msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
+  if (providerLimitKind(msg) === "transient-rate-limit") return null;
   if (wholeEvent ? !CODEX_QUOTA_RE.test(msg) : !CODEX_QUOTA_CORE.test(msg)) return null;
   return { msg, resetInMs: parseQuotaResetInMs(msg) };
 }
@@ -743,7 +753,10 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
   // end_turn). idea-1101 H1: Claude / Gemini walls are read only from provider error channels (the Claude adapter's failed-result
   // `error`, the ACP adapter's JSON-RPC `error`, an `exit` reason), never from streamed assistant text: the ACP adapter emits one
   // `output` per chunk and workers routinely write "usage limit" / "RESOURCE_EXHAUSTED" in reports.
-  if (e?.type === "output") return quotaFault(e.text, { agyOnly: true });
+  if (e?.type === "output") {
+    const notice = quotaFault(e.text, { agyOnly: true });
+    return notice && { ...notice, classification: "confirmed-quota-exhausted" };
+  }
   if (e?.type !== "exit" && e?.type !== "error") return null;
   const msg = String((e.type === "exit" ? e.error : e.message) ?? "");
   if (e.type === "error") {
@@ -754,8 +767,21 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
   }
   if (e.regionBlocked === true || REGION_BLOCKED_RE.test(msg)) return { kind: "region", msg };
   const quota = quotaFault(msg, { family });
-  if (quota) return quota;
-  if (msg && BALANCE_ERROR_RE.test(msg)) return { kind: "balance", ttlMs: BALANCE_CAP_TTL_MS, msg };
+  // Keep quota/balance as cap policies (different TTL and strike rules).
+  if (quota) return { ...quota, classification: "confirmed-quota-exhausted" };
+  if (BALANCE_ERROR_RE.test(msg) || PAYMENT_REQUIRED.test(msg)) {
+    return { kind: "balance", classification: "confirmed-quota-exhausted", ttlMs: BALANCE_CAP_TTL_MS, msg };
+  }
+  const classification = providerLimitKind(msg);
+  if (classification === "transient-rate-limit") {
+    if (/while calling [\w-]+ tool\b/i.test(msg)) return null;
+    return { kind: classification, classification, msg };
+  }
+  // Named plan notices belong only to their scoped detectors above.
+  if (classification && !/\b(?:free|claude|go) usage limit reached\b/i.test(msg)) {
+    const reset = parseQuotaResetInMs(msg);
+    return { kind: "quota", classification, ttlMs: reset ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, resetParsed: reset !== null, reasonPrefix: "provider quota", msg };
+  }
   // A runner from before the spawnErrorMessage cwd check still names the binary when the agent's cwd is gone: not a binary fault.
   if (msg && BINARY_MISSING_RE.test(msg)) return cwd && !safeExists(exists, cwd) ? null : { kind: "binary-missing", ttlMs: BINARY_CAP_TTL_MS, msg };
   if (e.type === "exit" && e.modelUnavailable === true) return null; // flash-gone r2: one spawn's model id, never a provider fault (no cap)
@@ -844,7 +870,7 @@ export function agyClaudePoolHoldMs(now, pool = () => liveQuotaUsage({ now }), t
 
 export function capProviderOnUpstreamExit(provider, e, { cwd, agentId, strikes = balanceStrikes, pool, cap = setProviderCapped, readCaps = cap === setProviderCapped ? () => readLiveCapDoc().capped : null, log = logRunnerMetric, now = Date.now(), exists = fs.existsSync } = {}) {
   const fault = provider ? providerFaultOf(e, { cwd, exists, family: normalizeProviderFamily(provider) }) : null;
-  if (!fault || fault.kind === "region") return null;
+  if (!fault || fault.kind === "region" || fault.kind === "transient-rate-limit") return null;
   const family = normalizeProviderFamily(provider);
   // idea-1077 / idea-1101: a provider quota notice only caps its own provider families (never native claude on an agy quote).
   if (!faultMatchesFamily(fault, family)) return null;
@@ -1958,6 +1984,7 @@ export class RunnerBackend {
       const knownAgent = this.live.known.get(id);
       const fault = e.type === "error" || e.type === "output" ? providerFaultOf(e, { family: knownAgent ? normalizeProviderFamily(capFamilyOf(knownAgent)) : undefined }) : null;
       if (fault?.kind === "quota" || fault?.kind === "balance") await this.noteQuotaNotice(id, t0, e, fault); // idea-1077 + idea-1101: quota/credit walls across all providers
+      else if (fault?.kind === "transient-rate-limit" && t0?.errSinceInput) t0.rateLimited = true;
       else if (fault?.kind === "binary-missing") await this.capOnProviderError(id, e); // idea-826: binary-missing on error
       return;
     }
@@ -2016,47 +2043,40 @@ export class RunnerBackend {
     const failedError = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed" ? lifecycle.outcome.error : null;
     const regionBlocked = failedError?.regionBlocked === true || REGION_BLOCKED_RE.test(failedError?.message ?? "")
       || (e.type === "exit" && (e.regionBlocked === true || REGION_BLOCKED_RE.test(e.error ?? "")));
+    const pool = e.type === "exit" ? capFamilyOf(agent) : null;
+    const exitFault = e.type === "exit" ? providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(pool) }) : null;
+    const exitQuota = exitFault?.classification === "confirmed-quota-exhausted" && faultMatchesFamily(exitFault, normalizeProviderFamily(pool));
+    // Cap before publishing a task boundary so the next route sees it.
+    if (exitQuota) capProviderOnUpstreamExit(pool, e, { cwd: agent.cwd, agentId: id });
+    if (exitQuota && failedError) {
+      t.quotaExhausted ??= quotaBoundaryState(agent, exitFault.resetParsed ? (e.ts ?? Date.now()) + exitFault.ttlMs : null);
+    }
+    const rateLimited = t.rateLimited || exitFault?.kind === "transient-rate-limit";
+    const quotaExhausted = t.quotaExhausted;
     if (failedError && !regionBlocked && !t.cancelled) {
-      // idea-1101 M1: a turn that failed on a provider quota/credit wall (markQuotaTurn, or a mid-turn exit whose own reason is
-      // this provider's wall) carries outcome.error.quota, so A4 never resends it as a transient error (a Gemini 429 names
-      // googleapis). Set here, not in the pure reduceTurn, whose outcome shape stays as idea-1077 pinned it.
-      let quotaWall = !!t.quotaFault;
-      if (!quotaWall && e.type === "exit") {
-        const f = providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(capFamilyOf(agent)) });
-        quotaWall = (f?.kind === "quota" || f?.kind === "balance") && faultMatchesFamily(f, normalizeProviderFamily(capFamilyOf(agent)));
-      }
-      if (quotaWall) lifecycle = { ...lifecycle, outcome: { ...lifecycle.outcome, error: { ...lifecycle.outcome.error, quota: true } } };
+      if (quotaExhausted) Object.assign(failedError, { quota: true, quotaExhausted });
+      else if (rateLimited) Object.assign(failedError, { kind: "transient-rate-limit", at: e.ts });
     }
     if (lifecycle) this.emitEvent({ ...lifecycle, agentId: id, agent: shown });
-    // idea-1077 + idea-1101: a turn that ended on any provider quota/credit wall goes to the upstream-respawn hook
-    // (after turn_ended: hooks run serially), which re-routes 0-turn workers or resumes mid-run workers down the role chain.
-    let emittedUpstream = false;
-    if (failedError && !regionBlocked && t.quotaFault && !t.cancelled) {
-      this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault, ts: e.ts, quota: true });
-      emittedUpstream = true;
+    // Retain the diagnostic event for subscribers. The lifecycle bridge only
+    // forwards non-quota exits to the automatic respawn hook.
+    if (failedError?.quotaExhausted) {
+      this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: t.quotaFault ?? failedError.message, ts: e.ts, quota: true, quotaExhausted });
     }
     const spawnOutcome = spawnOutcomeOf(shown, lifecycle, Number.isFinite(e.ts) ? { at: e.ts } : undefined);
     if (spawnOutcome) void noteLaneSpawnOutcome(spawnOutcome, this.spawnStreakFile ? { file: this.spawnStreakFile } : undefined); // idea-820
     if (from !== undefined && from !== to) this.emitEvent({ kind: "status", agentId: id, from, to, agent: shown });
     if (e.type === "permission" && e.phase === "request") this.emitEvent({ kind: "permission", agentId: id, agent: shown, request: { id: e.id, toolName: e.toolName } }); // snapshot lets watch-sets see an already auto-resolved request (ACP) is not pending
     if (e.type === "exit") {
-      // idea-504: after the cap (so spawn failover already routes around the provider), tell the hooks: a worker that died on
-      // an upstream failure, missing CLI binary (idea-821), or quota/credit wall (idea-1101) is routed past the capped provider.
-      // R10: the spawn family (antigravity-cli + a Claude id = agy-claude), so an agy-claude death caps agy-claude only, never Gemini.
-      const fam = capFamilyOf(agent);
-      if (fam === OPENCODE_GO_POOL) noteGoRunEnded(); // usa-93: refresh the Go usage meters (throttled to 30 min)
-      const capped = capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
-      const rawFault = providerFaultOf(e, { cwd: agent.cwd, family: normalizeProviderFamily(fam) });
-      const fault = capped?.kind ?? (rawFault && faultMatchesFamily(rawFault, normalizeProviderFamily(fam)) ? rawFault.kind : undefined);
-      // idea-1101 L1: a quota/credit exit only hands off when it cut an open turn (died mid-turn). An exit after a turn that
-      // already ended (completed, or failed and handed off at its own turn_ended) is never a reason to resume (invariant 3).
-      const diedMidTurn = lifecycle?.kind === "turn_ended" && lifecycle.outcome?.kind === "failed";
-      const isQuotaWall = (fault === "quota" || fault === "balance") && diedMidTurn;
+      const fam = pool;
+      if (fam === OPENCODE_GO_POOL) noteGoRunEnded();
+      // A generic upstream flag following a classified error cannot override it.
+      if (!rateLimited && !quotaExhausted && !exitQuota) capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
       // flash-gone r2: a model-unavailable start (acp guard) fails over THIS spawn only (upstream_exit respawn), logged once; no provider cap above.
       if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
-      if (!regionBlocked && !emittedUpstream && (e.upstream === true || e.modelUnavailable === true || fault === "binary-missing" || isQuotaWall) && !t?.cancelled) {
-        this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts, ...(isQuotaWall ? { quota: true } : {}) });
-      } else if (!emittedUpstream && !lifecycle) {
+      if (!regionBlocked && !quotaExhausted && !exitQuota && !rateLimited && (e.upstream === true || e.modelUnavailable === true || exitFault?.kind === "binary-missing") && !t?.cancelled) {
+        this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
+      } else if (!lifecycle) {
         this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });
       }
     }
@@ -2074,8 +2094,10 @@ export class RunnerBackend {
       const agent = this.live.known.get(id) ?? (await bounded(this.fetchAgent(id))).agent;
       const family = capFamilyOf(agent);
       if (fault) fault = providerFaultOf(e, { family: normalizeProviderFamily(family) }); // L1: re-read with the run's family (the placeholder never claims another family's notice)
-      if (!fault || !faultMatchesFamily(fault, normalizeProviderFamily(family))) return;
-      if (t) markQuotaTurn(t, fault.msg);
+      if (fault?.classification !== "confirmed-quota-exhausted" || !faultMatchesFamily(fault, normalizeProviderFamily(family))) return;
+      if (t && markQuotaTurn(t, fault.msg)) {
+        t.quotaExhausted = quotaBoundaryState(agent, fault.resetParsed ? (e.ts ?? Date.now()) + fault.ttlMs : null);
+      }
       capProviderOnUpstreamExit(family, e, { cwd: agent?.cwd, agentId: id });
     } catch { /* best effort: the notice is still in the agent's output */ }
   }

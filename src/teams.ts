@@ -57,7 +57,16 @@ export function isHiddenLane(team: Pick<TeamDef, "id" | "lanes">, lane: Pick<Lan
 }
 
 export type TeamReleaseFreeze = { commit: string; at: string; release?: string; items?: string[] };
-export type TeamDirection = { polishStopped?: boolean; releaseFreeze?: TeamReleaseFreeze };
+export type DirectionPriority = "push" | "maintain" | "park";
+export type DirectionAutonomy = "explore" | "build" | "health" | "leave";
+export type DirectionHold = { at: string; by: string };
+export type TeamDirection = {
+  polishStopped?: boolean;
+  releaseFreeze?: TeamReleaseFreeze;
+  priority?: DirectionPriority;
+  autonomy?: DirectionAutonomy;
+  hold?: DirectionHold | null;
+};
 
 export type TeamDef = {
   direction?: TeamDirection;

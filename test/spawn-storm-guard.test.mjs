@@ -118,7 +118,7 @@ test("review H1: a Claude failed turn's own text (error_* subtype, long prose, b
   // The real provider lines still count: Claude's own is_error result (subtype success), OpenRouter's 402 status line.
   assert.equal(providerFaultOf({ type: "error", message: "Credit balance is too low", subtype: "success" })?.kind, "balance");
   assert.equal(providerFaultOf({ type: "error", message: "402 Payment Required" })?.kind, "balance");
-  assert.equal(providerFaultOf({ type: "error", message: 'API Error: 402 {"error":{"message":"Payment Required"}}' }), null); // not adjacent: needs the status-line form or another phrase
+  assert.equal(providerFaultOf({ type: "error", message: 'API Error: 402 {"error":{"message":"Payment Required"}}' }).classification, "confirmed-quota-exhausted"); // W4: HTTP 402 is sufficient
 });
 
 test("review M1: the never-shorten guard holds inside the file lock even when the pre-read is stale or throws", () => {

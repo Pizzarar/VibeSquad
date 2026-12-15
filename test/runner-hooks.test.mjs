@@ -35,6 +35,7 @@ const { createServer, writeDiscovery } = await import('../runner/server.mjs');
 const { RunnerClient } = await import('../server/backend/runner-client.mjs');
 const { RunnerBackend, reduceTurn } = await import('../server/backend/runner-backend.mjs');
 const { startRunnerLifecycle: startLifecycle, stopRunnerLifecycle } = await import('../server/backend/runner-lifecycle.mjs');
+const { createRunnerHookHost } = await import('../server/backend/runner-hooks.mjs');
 const { createPlugin } = await import('../server/hooks/agent-duties.ts');
 
 // These fake adapters have headroom unless a test explicitly exercises unread quota.
@@ -77,9 +78,9 @@ function fakeAdapter(starts) {
   };
 }
 
-async function boot({ agy = false, deps } = {}) {
+async function boot({ agy = false, deps, adapter } = {}) {
   const starts = [];
-  const adapters = { claude: fakeAdapter(starts) };
+  const adapters = { claude: adapter ?? fakeAdapter(starts) };
   if (agy) adapters['antigravity-cli'] = fakeAdapter(starts);
   const runner = track(new Runner({ dir: tmp(), adapters }));
   const server = createServer(runner, { token: 't' });
@@ -811,7 +812,6 @@ test('turn_ended: does not digest a worker that is still running or queued, and 
 
 // idea-62 / idea-150: inline digesting persists digested turn ids across server restarts (no duplicate [done] on replayed turn_ended),
 // and sweepStaleDigests still archives any orphaned pre-existing digest agents left on the backend.
-const { createRunnerHookHost } = await import('../server/backend/runner-hooks.mjs');
 const lastIdleSeq = (b, id) => String(b.runner.store.read(id).filter((e) => e.type === 'status' && e.status === 'idle').at(-1).seq);
 const digestsOf = async (b, workerId, { archived = true } = {}) =>
   (await b.backend.listAgents({ filter: { includeArchived: archived } })).filter((a) => a.labels.digestFor === workerId);
@@ -1015,4 +1015,76 @@ test('a failed unwedge releases the dispatch lease and records the canary failur
     assert.equal(slots.state(provider, 'worker', true).count, 0);
     assert.equal(b.count('agent.turn_ended', id), 0);
   } finally { await b.close(); }
+});
+
+// W4 exercises the real runner, lifecycle bridge, hook timer and cap store.
+for (const mode of ['idle', 'exit', 'setup', 'exit-only']) {
+  test(`W4: ${mode} throttle uses two bounded same-agent retries and no cap`, async () => {
+    const calls = [];
+    const adapter = {
+      canPark: true,
+      start({ id, model, cwd, emit, onExit, resume }) {
+        if (mode !== 'setup') emit('session', { sessionId: 'same-session' });
+        return {
+          send(text) {
+            calls.push({ id, model, cwd, text, resume });
+            if (mode !== 'setup') emit('status', { status: 'running' });
+            if (mode === 'exit-only') return onExit({ code: 1, upstream: true, error: '429' });
+            emit('error', { message: 'HTTP 429 Too Many Requests' });
+            if (mode !== 'setup') emit('status', { status: 'idle' });
+            if (mode !== 'idle') onExit({ code: 1, upstream: true, error: 'HTTP 429' });
+          },
+          kill() {},
+        };
+      },
+    };
+    const b = await boot({ adapter, deps: { retryBaseMs: 10 } });
+    try {
+      const events = [];
+      b.backend.subscribeEvents(e => events.push(e));
+      const a = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker' }, { initialPrompt: 'original task' }));
+      const metrics = () => teamLog().filter(e => e.text.startsWith('fallback=transient') && e.text.includes(a.id)).map(e => e.text);
+      await until(() => metrics().some(m => m.includes('result=exhausted')), 5000, 'bounded rate retries');
+      assert.equal(calls.length, 3);
+      assert.ok(calls.every(c => c.id === a.id && c.model === a.model && c.cwd === a.cwd));
+      if (mode.startsWith('exit')) assert.ok(calls.slice(1).every(c => c.resume === 'same-session'));
+      if (mode === 'setup') assert.ok(calls.every(c => c.text.includes('original task')));
+      assert.deepEqual(metrics().map(m => m.split('result=')[1]), ['retry attempt=2 delayMs=10', 'retry attempt=3 delayMs=20', 'exhausted attempts=3']);
+      assert.equal(events.some(e => e.kind === 'upstream_exit'), false);
+      assert.equal(events.filter(e => e.outcome?.error?.kind === 'transient-rate-limit').length, 3);
+      const { readLiveCapDoc } = await import('../server/provider-failover.mjs');
+      assert.equal(readLiveCapDoc().capped[a.provider], undefined);
+    } finally { await b.close(); }
+  });
+}
+
+test('W4: confirmed quota stops an active writer at its checkpoint and records deferred fallback', async () => {
+  const { readLiveCapDoc, setProviderCapped } = await import('../server/provider-failover.mjs');
+  const b = await boot({ agy: true, deps: { retryBaseMs: 5 } });
+  const events = [];
+  let capAtBoundary;
+  b.backend.subscribeEvents(e => {
+    events.push(e);
+    if (e.outcome?.error?.quotaExhausted) capAtBoundary = readLiveCapDoc().capped[e.agent.provider];
+  });
+  try {
+    const a = await b.backend.createAgent(req({ lane: 'bug-chaser', role: 'worker' }, { initialPrompt: 'HOLD: edit task' }));
+    const checkpoint = path.join(a.cwd, 'checkpoint.txt');
+    writeFileSync(checkpoint, 'uncommitted work');
+    b.runner.store.append(a.id, 'tool', { phase: 'call', id: 'edit', name: 'Edit', kind: 'edit' });
+    const wall = b.runner.store.append(a.id, 'exit', { code: 1, upstream: true, error: '429 usage limit reached. Resets in 2h' });
+    const row = await until(() => teamLog().find(e => e.text.startsWith('fallback=quota') && e.text.includes(a.id)));
+    assert.match(row.text, /result=deferred .*taskBoundaryFallbackEligible=true/);
+    const q = events.find(e => e.kind === 'turn_ended' && e.agentId === a.id).outcome.error.quotaExhausted;
+    assert.deepEqual(q, {
+      kind: 'confirmed-quota-exhausted', agentId: a.id, provider: a.provider, model: a.model, pool: a.provider, family: a.provider,
+      resetAt: wall.ts + 7200000, cwd: a.cwd, checkpointPreserved: true, taskBoundaryFallbackEligible: true,
+    });
+    assert.deepEqual(events.find(e => e.kind === 'upstream_exit').quotaExhausted, q);
+    assert.equal(capAtBoundary.resetsAt, q.resetAt);
+    assert.equal(b.starts.length, 1);
+    assert.equal((await inputs(b, a.id)).length, 1);
+    assert.equal(readFileSync(checkpoint, 'utf8'), 'uncommitted work');
+    assert.equal((await b.backend.getAgent(a.id)).archivedAt, null);
+  } finally { await b.close(); setProviderCapped(req().config.provider, false); }
 });

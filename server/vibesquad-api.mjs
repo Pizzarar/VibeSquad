@@ -817,7 +817,8 @@ function handleTeamsPatch(req, res, rootDir, directionTeamId) {
   readBody(req).then(async (op) => {
     let result;
     try {
-      // PUT replaces just this team's direction. Omitting releaseFreeze unfreezes it.
+      // Owner PUT replaces the full direction. Validate the unfiltered body under the
+      // registry lock so unknown fields are rejected and hold: null survives a clear.
       const edit = directionTeamId
         ? { op: "setDirection", teamId: directionTeamId, direction: op, revision: req.headers["if-match"] }
         : op;
