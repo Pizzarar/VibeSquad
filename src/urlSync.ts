@@ -70,8 +70,8 @@ export function urlSyncScreen(o: { boring: boolean; live: ScreenKeys | undefined
 // D4 r2/r3 (UX R37 m3, R38 m1): a load with no ?team= / ?agent= lands on the Decision Desk (bare, or ?view=decisions itself), so the
 // first-project fallback must not write ?team= for the frame before BoringApp switches mode. The hold lasts only for that landing.
 /** Does this load start with the Decision Desk landing hold? `u` is parseUrlState(location.search) at load. */
-export function deskLandingAtLoad(u: { team?: string | null; agent?: string | null }, defaultLanding: boolean): boolean {
-  return defaultLanding && !u.team && !u.agent;
+export function deskLandingAtLoad(u: { team?: string | null; agent?: string | null; view?: string | null }, defaultLanding: boolean): boolean {
+  return defaultLanding && !u.team && !u.agent && u.view !== "return";
 }
 /** One URL-sync run against the landing hold. `hold`: skip this write (the Desk lands next). `pending`: the flag after this run. The hold
  * ends for good once the Desk is on screen or the load's pop has ended (first input), so it never blocks a later navigation; onPop clears
