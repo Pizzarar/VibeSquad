@@ -5,7 +5,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findBrowser, snapSafeTmpdir } from '../../scripts/ui-overlap/env.mjs';
+import { findBrowser, snapSafeTmpdir } from '../browser-env.mjs';
 import { killTree, spawnNoShell, spawnErrorMessage } from '../spawn.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
@@ -82,7 +82,9 @@ export function playwrightSpec(home = os.homedir(), { env = process.env, findExe
   const args = ['-y', '@playwright/mcp@latest', '--headless', '--isolated'];
   const exe = findExecutable({ env });
   if (exe) args.push('--executable-path', exe);
-  // snapSafeTmpdir only redirects on Linux and checks whether the shared snap directory exists.
+  // Use snap's shared common directory when it exists and fits Chromium's socket path. A hidden TMPDIR
+  // falls back to /tmp only if common is unavailable or too long. Snap's private /tmp can leave profiles
+  // behind. Keep spec generation side-effect free and let the isolated MCP session manage its own dirs.
   const tmpdir = env.TMPDIR || env.TMP || env.TEMP || '/tmp';
   const safeTmp = snapSafeTmpdir({ exe, tmpdir, home });
   return { command: 'npx', args, env: safeTmp && safeTmp !== tmpdir ? { TMPDIR: safeTmp } : {} };

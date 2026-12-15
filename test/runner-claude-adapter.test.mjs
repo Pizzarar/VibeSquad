@@ -139,17 +139,19 @@ test('Playwright MCP uses the custom config without applying fallback settings',
   assert.deepEqual(servers.playwright, custom);
 });
 
-test('Playwright MCP uses the snap executable and redirects a hidden TMPDIR', { skip: process.platform !== 'linux' }, (t) => {
+test('Playwright MCP falls back to /tmp for a snap browser without a shared TMPDIR', { skip: process.platform !== 'linux' }, (t) => {
   const home = fakeHome(t);
   const exe = path.join(home, 'chromium-browser');
   writeFileSync(exe, '#!/bin/sh\nexec /snap/bin/chromium "$@"\n', { mode: 0o755 });
   const env = { PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: exe, TMPDIR: path.join(home, '.cache', 'vibesquad-tmp') };
+  const before = readdirSync(home);
   const { servers } = startArgs(t, { labels: { 'vs.mcp': 'playwright' } }, { home, env });
   assert.deepEqual(servers.playwright, {
     command: 'npx',
     args: ['-y', '@playwright/mcp@latest', '--headless', '--isolated', '--executable-path', exe],
-    env: { TMPDIR: '/tmp' }, // The fixture home has no snap common directory.
+    env: { TMPDIR: '/tmp' },
   });
+  assert.deepEqual(readdirSync(home), before);
 });
 
 test('Playwright MCP omits unnecessary executable and TMPDIR overrides', (t) => {
