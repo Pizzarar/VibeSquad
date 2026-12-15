@@ -1,18 +1,23 @@
 #!/usr/bin/env node
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|all]
        [--mode fake-clock|live] [--duration-min <minutes>] [--json]
+       [--keep-dir <path>]
 
 Live mode uses wall-clock pacing and isolated fixture state, with simulated runner
 and restart commands. Defaults are 60, 180 and 60 minutes by scenario.
---duration-min overrides the wall-clock duration per selected scenario.`;
+--duration-min overrides the wall-clock duration per selected scenario.
+--keep-dir preserves each scenario's fixture homeDir in the given empty directory
+(for --scenario all, one subdirectory per scenario).`;
 
 async function main() {
   const { values } = parseArgs({ options: {
     scenario: { type: "string", default: "all" },
     mode: { type: "string", default: "fake-clock" },
     "duration-min": { type: "string" },
+    "keep-dir": { type: "string" },
     json: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   } });
@@ -20,9 +25,10 @@ async function main() {
     console.log(usage);
     return;
   }
-  const { scenario, mode, json, "duration-min": durationArg } = values;
+  const { scenario, mode, json, "duration-min": durationArg, "keep-dir": keepDirArg } = values;
   if (!["1h", "3h", "lifecycle", "all"].includes(scenario)) throw new Error("Invalid --scenario");
   if (!["fake-clock", "live"].includes(mode)) throw new Error("Invalid --mode");
+  if (keepDirArg !== undefined && keepDirArg.trim() === "") throw new Error("--keep-dir must not be empty");
   const duration = Number(durationArg);
   if (durationArg !== undefined && (mode !== "live" || !Number.isFinite(duration) || duration <= 0 ||
     duration * 60_000 > 2_147_483_647)) throw new Error("--duration-min requires live mode and a positive duration within the timer limit");
@@ -38,7 +44,9 @@ async function main() {
     for (const name of scenario === "all" ? scenarioNames : [scenario]) {
       const liveMs = mode === "live" ? (durationArg === undefined ? (name === "3h" ? 180 : 60) : duration) * 60_000 : undefined;
       try {
-        const result = await runStudioScenario(name, { liveMs });
+        const keepDir = keepDirArg === undefined ? undefined
+          : scenario === "all" ? join(keepDirArg, name) : keepDirArg;
+        const result = await runStudioScenario(name, { liveMs, keepDir });
         results.push({ status: "PASS", ...result, ...(liveMs !== undefined && { wallClockMinutes: liveMs / 60_000 }) });
       } catch (error) {
         results.push({ status: "FAIL", scenario: name, error: error.stack ?? String(error) });
