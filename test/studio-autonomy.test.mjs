@@ -37,14 +37,14 @@ function setup(mode) {
   return opts;
 }
 
-async function authorize(opts) {
+async function authorize(opts, deadlineAt) {
   const owner = { kind: "owner", id: "owner" };
   for (const promise of [
     { kind: "deliver", direction: "ship", accountableLead: lane, acceptanceScene: "preview", completionCondition: "approved" },
     { kind: "explore", curiosity: "palette", experiment: "compare two swatches" },
   ]) {
     const id = promise.kind;
-    await upsertProposal(project, lane, { title: id, id, promise: { ...promise, spendingLimit: { maxUsd: 2 } } },
+    await upsertProposal(project, lane, { title: id, id, promise: { ...promise, deadlineAt, spendingLimit: { maxUsd: 2 } } },
       owner, opts.rootDir, opts.baseDir);
     await authorizeProposalBuild(project, lane, { proposalId: id, revision: 1 }, owner, opts.rootDir, opts.baseDir);
   }
@@ -136,13 +136,34 @@ test("leave takes effect before the next grant and drains an incumbent only at i
   assert.equal((await allocateSlots(opts)).slots.length, 2);
 });
 
-test("health permits recorded maintenance and validated deadlines, including a promise deadline", async () => {
-  for (const extra of [{ maintenance: true }, { deadlineAt: now }, { promiseRef: "proposal:repair" }]) {
+test("health permits recorded maintenance and bug work with or without deadlines", async () => {
+  for (const work of [{ project, lane, kind: "deliver", maintenance: true }, { ...deliver, maintenance: true }, { ...bug, deadlineAt: now }]) {
     const opts = setup("health");
-    opts.authorizePromiseFn = () => ({ authorized: true, revision: 1, kind: "deliver", deadlineAt: now });
-    const { workId } = await createWork({ project, lane, kind: "deliver", ...extra }, opts);
+    await authorize(opts, now);
+    const { workId } = await createWork(work, opts);
     assert.equal((await allocateSlots(opts)).slots[0].workId, workId);
-    assert.equal(gate(opts, { workId }).allowed, true);
+    assert.equal(gate(opts, { lane: work.lane, workId }).allowed, true);
+  }
+});
+
+for (const work of [explore, deliver]) {
+  test(`health refuses an authorized ${work.kind} promise with a deadline before and during allocation`, async () => {
+    const opts = setup("health");
+    await authorize(opts, now);
+    assert.equal(gate(opts, { promiseRef: work.promiseRef }).code, "AUTONOMY_HEALTH_ONLY");
+    const { workId } = await createWork(work, opts);
+    const { slots, denied } = await allocateSlots(opts);
+    assert.deepEqual(slots, []);
+    assert.deepEqual(denied, [{ workId, code: "AUTONOMY_HEALTH_ONLY" }]);
+  });
+}
+
+test("health refuses deadline-only work and Explore even on a maintenance lane", async () => {
+  for (const work of [{ project, lane, kind: "deliver", deadlineAt: now }, { ...bug, kind: "explore", maintenance: true }]) {
+    const opts = setup("health");
+    assert.equal(gate(opts, work).code, "AUTONOMY_HEALTH_ONLY");
+    const { workId } = await createWork(work, opts);
+    assert.deepEqual((await allocateSlots(opts)).denied, [{ workId, code: "AUTONOMY_HEALTH_ONLY" }]);
   }
 });
 
@@ -192,23 +213,29 @@ test("unregistered work cannot impersonate maintenance or an authorized experime
   assert.equal(gate(opts, { workId: work.workId }).code, "AUTONOMY_EXPLORE_ONLY");
 });
 
-test("missing target team still applies the caller project's direction before role routing", t => {
+test("leave refuses read-only work and respects the target team's direction", () => {
   const opts = setup("leave");
-  const previous = process.env.VIBESQUAD_TEAMS_FILE;
-  process.env.VIBESQUAD_TEAMS_FILE = join(opts.homeDir, "teams.json");
-  t.after(() => {
-    if (previous === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
-    else process.env.VIBESQUAD_TEAMS_FILE = previous;
-  });
-  assert.throws(() => roleSpawnProfile("Implement", { callerTeam: project, lane }),
-    { code: "AUTONOMY_LEAVE", spawnRefused: true });
   assert.equal(gate(opts, { profile: "Research" }).code, "AUTONOMY_LEAVE");
+  assert.equal(gate(opts, { profile: "Review" }).code, "AUTONOMY_LEAVE");
   assert.equal(gate(opts, { team: "other", callerTeam: project }).allowed, true);
 });
 
-test("idle kick applies maintenance metadata only to the selected item", async () => {
+test("health ignores TASKS and inbox maintenance claims until scheduler work confirms them", async () => {
   const opts = setup("health");
-  const k = idle(opts, lane, () => [{ text: "feature" }, { text: "repair", maintenance: true }]);
-  assert.deepEqual(await k.tick(), [{ lane, item: "repair", action: "kick" }]);
+  await authorize(opts);
+  const claim = { maintenance: true, deadlineAt: now };
+  writeFileSync(join(opts.rootDir, "docs", "lanes", lane, "TASKS.json"), JSON.stringify({
+    units: [{ id: "D", ...deliver, ...claim }],
+  }));
+  writeFileSync(join(opts.homeDir, "inbox.json"), JSON.stringify([
+    { id: "card", teamId: project, laneId: lane, title: "repair", ...claim },
+  ]));
+  assert.deepEqual(await idle(opts, lane).tick(), []);
+  assert.equal(gate(opts, deliver).code, "AUTONOMY_HEALTH_ONLY");
   assert.equal(gate(opts).code, "AUTONOMY_HEALTH_ONLY");
+
+  const { workId } = await createWork({ ...deliver, maintenance: true }, opts);
+  await allocateSlots(opts);
+  assert.deepEqual(await idle(opts, lane).tick(), [{ lane, item: "D", action: "kick" }]);
+  assert.equal(gate(opts, deliver).workId, workId);
 });

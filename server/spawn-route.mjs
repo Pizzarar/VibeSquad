@@ -1,4 +1,4 @@
-import { checkStudioSpawnGate, hasProjectAutonomy } from "./studio-allocator.mjs";
+import { checkStudioSpawnGate } from "./studio-allocator.mjs";
 export { studioHubCaller } from "./studio-allocator.mjs";
 
 export function assertStudioSpawn(opts) {
@@ -209,9 +209,7 @@ export function reviewTierARefusal(name, model) {
  * @param {{advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
 export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup, advertisedModels } = {}) {
-  // Same-project routes can carry the caller team alone, before the first allocation.
-  if (team || workId || promiseRef || homeDir || callerRole ||
-      (callerTeam && hasProjectAutonomy(callerTeam, { rootDir }))) {
+  if (team || workId || promiseRef || homeDir || callerRole) {
     const role = roleNameHit(hint, roles ?? ROLE_TABLE)?.key ?? String(hint).toLowerCase();
     assertStudioSpawn({ callerTeam, callerRole, callerLane, callerIsHub, profile: hint, role,
       team, lane, kind, workId, promiseRef, homeDir, rootDir, baseDir, authorizePromiseFn });

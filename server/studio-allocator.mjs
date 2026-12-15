@@ -89,18 +89,16 @@ function projectPolicy(cfg, project) {
   return { team, autonomy, paused: autonomy != null && (hold != null || priority === "park" || team.posture === "park") };
 }
 
-export function hasProjectAutonomy(project, opts = {}) {
-  return projectPolicy(teams(opts), project).autonomy != null;
-}
-
 function autonomyRefusal({ team, autonomy }, w, auth) {
   if (autonomy === "leave") return "AUTONOMY_LEAVE";
   if (autonomy === "explore" && auth.kind !== "explore") return "AUTONOMY_EXPLORE_ONLY";
   if (autonomy === "health") {
+    // Deadlines affect priority only. Even on a bug lane, Explore is never maintenance.
+    if ((auth.kind ?? w.kind) === "explore") return "AUTONOMY_HEALTH_ONLY";
     const registered = !team.lanes?.length || team.lanes.some(l => same(l.id, w.lane));
     const maintenanceLane = same(findBugLane(team)?.id, w.lane) ||
       (registered && ["bug", "health", "maintenance"].some(id => same(id, w.lane)));
-    if (!maintenanceLane && w.maintenance !== true && !auth.maintenance && !w.deadlineAt && !auth.promise?.deadlineAt)
+    if (!maintenanceLane && w.maintenance !== true && !auth.maintenance)
       return "AUTONOMY_HEALTH_ONLY";
   }
 }
@@ -420,13 +418,13 @@ export function checkStudioSpawnGate(opts = {}) {
       // Unmanaged S1 lanes may still wake before the first allocation.
       const blocked = all.find(matches);
       // Before allocation, only a verified proposal can establish the kind
-      // of unregistered work. A kick may also carry a task's maintenance data.
+      // of unregistered work. TASKS and inbox items can identify work,
+      // but cannot grant maintenance status unavailable to the spawn.
       const proposal = !blocked && promiseRef && (requiresPromise || governed);
       let capacityKind = requestedKind ?? "deliver";
       if (governed || proposal) {
         if (proposal && !validPromiseRef(promiseRef)) return refuse("PROMISE_NOT_AUTHORIZED");
-        const work = blocked ?? { project: team, lane, kind: requestedKind, promiseRef,
-          maintenance: kickItem?.maintenance, deadlineAt: validDeadline(kickItem?.deadlineAt) ? kickItem.deadlineAt : null };
+        const work = blocked ?? { project: team, lane, kind: requestedKind, promiseRef };
         const auth = authorization(work, opts, cfg);
         if (auth.code) return refuse(auth.code);
         if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
