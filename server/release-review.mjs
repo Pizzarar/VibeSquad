@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, createPublicKey, verify } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -19,6 +19,33 @@ const SHA = /^[a-f0-9]{7,64}$/i;
 
 export const buildNsisInstallArgs = (installDir) => ["/S", `/D=${installDir}`];
 export const buildNsisUninstallArgs = () => ["/S"];
+
+export function buildInteractiveTaskName(version, suffix) {
+  const sanitize = (value) => value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+  return `VibeSquad-ReleaseReview-${sanitize(version)}-${sanitize(suffix)}`;
+}
+
+export function buildSchtasksCreateArgs({ taskName, scriptPath }) {
+  return ["/Create", "/TN", taskName, "/TR", `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}"`,
+    "/SC", "ONCE", "/ST", "00:00", "/IT", "/F"];
+}
+
+export const buildSchtasksRunArgs = (taskName) => ["/Run", "/TN", taskName];
+export const buildSchtasksDeleteArgs = (taskName) => ["/Delete", "/TN", taskName, "/F"];
+
+export function hasInteractiveLogonSession(queryOutput, username) {
+  const desktop = "(?:console|rdp-tcp#\\d+)";
+  const sessionFirst = new RegExp(`^${desktop}\\s+(.+)$`, "i");
+  const userFirst = new RegExp(`^(.+?)\\s+${desktop}$`, "i");
+  for (const line of queryOutput.split(/\r?\n/)) {
+    const row = line.replace(/^\s*>?\s*/, "").match(/^(.+?)\s+(\d+)\s+Active(?:\s|$)/i);
+    if (!row || Number(row[2]) === 0) continue;
+    // query user shows USERNAME first, qwinsta shows SESSIONNAME first.
+    const accounts = [row[1].match(sessionFirst)?.[1], row[1].match(userFirst)?.[1]];
+    if (accounts.some((account) => account && (!username || account.trim().toLowerCase() === username.toLowerCase()))) return true;
+  }
+  return false;
+}
 
 export function checkVersionMatch({ fileVersion, productVersion, releaseVersion }) {
   const ok = VERSION.test(releaseVersion) && productVersion === releaseVersion
@@ -187,17 +214,101 @@ public static class ReviewWindow {
 }
 `;
 
-export function windowsReview({ env, installer, latestJson, version, installDir, config, guiConfig, packetDir, appDeadline }) {
+const launchShot = "shot-01-launch.png";
+const readyShot = "shot-02-ready.png";
+const noInteractiveSession = () => ({ status: "skip", detail: "skipped: no interactive session" });
+const guiPassed = () => ({ ok: true, detail: "Two app-window PNGs captured and server.pid identified the live installed node.exe." });
+
+function shotDigest(packetDir, filename) {
+  return { filename, sha256: createHash("sha256").update(readFileSync(join(packetDir, filename))).digest("hex") };
+}
+
+function interactiveGuiScript({ exe, guiConfig, packetDir, resultPath, nodes, deadline }) {
+  return `
+$ErrorActionPreference = 'Stop'
+$resultPath = ${psQuote(resultPath)}
+$deadline = [DateTimeOffset]::FromUnixTimeMilliseconds(${deadline})
+$nodes = @(${nodes.map(psQuote).join(",")})
+$pidFile = ${psQuote(join(guiConfig, "server.pid"))}
+
+function Find-ReviewServer {
+  if (Test-Path -LiteralPath $pidFile) {
+    $serverId = [IO.File]::ReadAllText($pidFile).Trim()
+    if ($serverId -match '^[1-9][0-9]{0,9}$') {
+      $process = Get-Process -Id $serverId -ErrorAction SilentlyContinue
+      if ($process -and $nodes -contains $process.Path) { $process }
+    }
+  }
+}
+
+function Stop-ReviewTree($process) {
+  if ($process -and -not $process.HasExited) {
+    & taskkill.exe /PID $process.Id /T /F *> $null
+    if (-not $process.WaitForExit(3000)) { throw 'Review process did not exit.' }
+  }
+}
+
+function Wait-ReviewValue($probe) {
+  while ([DateTimeOffset]::UtcNow -lt $deadline) {
+    $app.Refresh()
+    if ($app.HasExited) { throw 'Review app exited.' }
+    $value = & $probe
+    if ($value) { return $value }
+    Start-Sleep -Milliseconds 250
+  }
+  throw 'Review capture timed out.'
+}
+
+if ([IO.File]::Exists($resultPath)) { exit }
+$ok = $false
+try {
+  if ([DateTimeOffset]::UtcNow -ge $deadline) { throw 'Review capture timed out.' }
+  Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+${screenshotCode}
+'@
+  $env:VIBESQUAD_HEADLESS_PROXY = '0'
+  $env:VIBESQUAD_DESKTOP_CONFIG_DIR = ${psQuote(guiConfig)}
+  $env:VIBESQUAD_HOME = ${psQuote(join(guiConfig, "home"))}
+  $env:VIBESQUAD_HOST_LABEL = 'Packaged review'
+  $env:VIBESQUAD_TEST_NO_EXEC_INSTALL = '1'
+  $env:VIBESQUAD_DESKTOP_PORT = '0'
+  $env:VIBESQUAD_UPDATE_BASE_URL = 'http://127.0.0.1:0'
+  $app = Start-Process -FilePath ${psQuote(exe)} -PassThru
+  $window = Wait-ReviewValue { $app.MainWindowHandle.ToInt64() }
+  [ReviewWindow]::Save([IntPtr]::new($window), ${psQuote(join(packetDir, launchShot))})
+  $server = Wait-ReviewValue { Find-ReviewServer }
+  $window = Wait-ReviewValue { $app.MainWindowHandle.ToInt64() }
+  [ReviewWindow]::Save([IntPtr]::new($window), ${psQuote(join(packetDir, readyShot))})
+  $ok = $true
+} catch {
+  $ok = $false
+} finally {
+  try { if (-not $server) { $server = Find-ReviewServer } } catch { $ok = $false }
+  try { Stop-ReviewTree $app } catch { $ok = $false }
+  try {
+    if (-not $server) { $server = Find-ReviewServer }
+    Stop-ReviewTree $server
+  } catch { $ok = $false }
+  [IO.File]::WriteAllText("$resultPath.tmp", (ConvertTo-Json -Compress -InputObject @{ ok = $ok }))
+  [IO.File]::Move("$resultPath.tmp", $resultPath)
+}
+`;
+}
+
+export function windowsReview({ env, installer, latestJson, version, scratch, installDir, config, guiConfig, packetDir, appDeadline },
+  { execFile = execFileSync } = {}) {
   const exe = join(installDir, "VibeSquad.exe");
+  const nodes = [join(installDir, "runtime", "node.exe"), join(installDir, "resources", "runtime", "node.exe")];
   const children = new Set();
   let installAttempted = false;
+  let scheduledGuiAttempted = false;
   let gui;
   const budget = (deadline, max) => {
     const ms = Math.min(max, deadline - Date.now());
     if (ms <= 0) throw new Error("Review operation timed out.");
     return ms;
   };
-  const run = (file, args, timeout, options = {}) => execFileSync(file, args, {
+  const run = (file, args, timeout, options = {}) => execFile(file, args, {
     env, timeout, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...options,
   });
   const ps = (script, timeout) => run("powershell.exe", [
@@ -249,7 +360,6 @@ export function windowsReview({ env, installer, latestJson, version, installDir,
     if (!existsSync(file)) return null;
     const pid = readFileSync(file, "utf8").trim();
     if (!/^[1-9]\d{0,9}$/.test(pid)) return null;
-    const nodes = [join(installDir, "runtime", "node.exe"), join(installDir, "resources", "runtime", "node.exe")];
     return ps(`$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p -and @(${nodes.map(psQuote).join(",")}) -contains $p.Path) { 'yes' }`,
       budget(deadline, 4000)) === "yes" ? Number(pid) : null;
   }
@@ -346,13 +456,59 @@ export function windowsReview({ env, installer, latestJson, version, installDir,
         const output = join(packetDir, filename);
         ps(`Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'\n${screenshotCode}\n'@\n[ReviewWindow]::Save([IntPtr]::new([long]${hwnd}), ${psQuote(output)})`,
           budget(appDeadline, 15000));
-        shots.push({ filename, sha256: createHash("sha256").update(readFileSync(output)).digest("hex") });
+        shots.push(shotDigest(packetDir, filename));
       };
       const hwnd = await until(deadline, () => windowHandle(deadline));
-      capture("shot-01-launch.png", hwnd);
+      capture(launchShot, hwnd);
       await until(deadline, () => serverPid(guiConfig, deadline));
-      capture("shot-02-ready.png", windowHandle(appDeadline));
-      return { ok: true, detail: "Two app-window PNGs captured and server.pid identified the live installed node.exe." };
+      capture(readyShot, windowHandle(appDeadline));
+      return guiPassed();
+    },
+    async guiViaScheduledTask(shots) {
+      const username = ps("[Environment]::UserName", budget(appDeadline, 4000));
+      if (!username) throw new Error("Could not identify the current Windows account.");
+      const sessions = run("qwinsta.exe", [], budget(appDeadline, 4000));
+      if (!hasInteractiveLogonSession(sessions, username)) return noInteractiveSession();
+
+      const serverPort = await freePort();
+      seedConfig(guiConfig, { server_mode: "local", server_host: `127.0.0.1:${serverPort}` });
+      const taskName = buildInteractiveTaskName(version, randomUUID());
+      const scriptPath = join(scratch, "gui-task.ps1");
+      const resultPath = join(scratch, "gui-task-result.json");
+      const deadline = Math.min(appDeadline, Date.now() + 45000);
+      // Windows PowerShell reads a script with a UTF-8 BOM as Unicode, including any paths it contains.
+      writeFileSync(scriptPath, "\uFEFF" + interactiveGuiScript({
+        exe, guiConfig, packetDir, resultPath, nodes, deadline: deadline - 10000,
+      }), { flag: "wx" });
+      let created = false;
+      let completed = false;
+      let detail = "Scheduled GUI capture failed or timed out.";
+      let captured;
+      scheduledGuiAttempted = true;
+      try {
+        run("schtasks.exe", buildSchtasksCreateArgs({ taskName, scriptPath }), budget(deadline, 8000));
+        created = true;
+        run("schtasks.exe", buildSchtasksRunArgs(taskName), budget(deadline, 8000));
+        await until(deadline, () => existsSync(resultPath));
+        const result = JSON.parse(readFileSync(resultPath, "utf8"));
+        completed = true;
+        if (result?.ok === true) captured = [launchShot, readyShot].map((name) => shotDigest(packetDir, name));
+      } catch {
+        // Command errors can contain account names and scratch paths.
+      } finally {
+        if (created && !completed) {
+          try { run("schtasks.exe", ["/End", "/TN", taskName], 5000); } catch { /* The task may already have exited. */ }
+        }
+        try {
+          run("schtasks.exe", buildSchtasksDeleteArgs(taskName), 5000);
+        } catch {
+          captured = undefined;
+          detail = "Could not confirm removal of the scheduled GUI task.";
+        }
+      }
+      if (!captured) return { ok: false, detail };
+      shots.push(...captured);
+      return guiPassed();
     },
     async cleanup() {
       const deadline = Date.now() + 60000;
@@ -361,6 +517,18 @@ export function windowsReview({ env, installer, latestJson, version, installDir,
         try { kill(child, deadline); } catch { stopped = false; }
       }
       if (!installAttempted) return { ok: stopped, detail: "No installation was attempted." };
+      if (scheduledGuiAttempted) {
+        // Task Scheduler can stop the script before its finally block. Scope recovery to this install.
+        try {
+          const pids = ps(`Get-Process VibeSquad -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ${psQuote(exe)} } | Select-Object -ExpandProperty Id`,
+            budget(deadline, 4000));
+          for (const pid of pids.split(/\s+/).filter(Boolean)) {
+            run("taskkill.exe", ["/PID", pid, "/T", "/F"], budget(deadline, 5000));
+          }
+        } catch {
+          stopped = false;
+        }
+      }
       for (const dir of [config, guiConfig]) {
         try {
           const pid = serverPid(dir, deadline);
@@ -426,7 +594,7 @@ export async function runPackagedReview(opts, { makeRunner = windowsReview } = {
         await check("Headless updater", () => runner.updater());
         await check("GUI and packaged server", async () => {
           if (await runner.detectInteractiveSession?.() === false) {
-            return { status: "skip", detail: "skipped: no interactive session" };
+            return runner.guiViaScheduledTask ? runner.guiViaScheduledTask(shots) : noInteractiveSession();
           }
           return runner.gui(shots);
         });
