@@ -18,7 +18,7 @@ const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,61}$/;
 const REF_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/;
 const MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main", "refs/heads/master", "refs/heads/main"];
 
-const defaultGit = async (cwd, args) => {
+export const defaultGit = async (cwd, args) => {
   const r = await gitExecOffLoop(cwd, args, 5000).catch(() => null);
   return r?.ok ? String(r.out ?? "") : null;
 };
@@ -58,7 +58,7 @@ async function gitCommonDir(dir, git) {
  * cwd (a swept worktree) or one in no git repo = false (cannot tell): otherwise a run planted in a look-alike repo could
  * stand in for real runs whose worktree is gone.
  */
-async function sameRepoAsRuns(cwd, runs, git) {
+export async function sameRepoAsRuns(cwd, runs, git) {
   const want = await gitCommonDir(cwd, git);
   if (!want) return false;
   const seen = new Map();
@@ -180,27 +180,7 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   };
   const tip = (await revParse(`refs/heads/${b}`)) || (await revParse(`refs/remotes/origin/${b}`));
   if (!tip) return null;
-  // Fork point = the NEAREST mainline merge-base (fewest branch commits): a stale origin/main must not pull merged mainline
-  // history into the branch's commits.
-  let fork = "";
-  let forkCount = Infinity;
-  const judged = new Set(); // origin/HEAD, origin/master and master are often one sha: judge it once
-  for (const ref of MAINLINES) {
-    const main = await revParse(ref);
-    if (!main || main === tip || judged.has(main)) continue;
-    judged.add(main);
-    const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
-    // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
-    if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;
-    // rn-80f82116e662 L1: a failed or odd count (null, "", "abc") is no count: Number("") = 0 would win the fork point.
-    const raw = String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim();
-    if (!/^\d+$/.test(raw)) continue;
-    const n = Number(raw);
-    if (n < forkCount) {
-      fork = mb;
-      forkCount = n;
-    }
-  }
+  const fork = await reviewFork(cwd, tip, git);
   if (!fork) return null; // no mainline to fork from (or every one already holds the tip): cannot scope, fail closed
   const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${fork}..${tip}`]);
   if (log === null) return null;
@@ -244,4 +224,29 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
   }
   return { commits, activity, range, tip };
+}
+
+export async function reviewFork(cwd, tip, git = defaultGit) {
+  // Fork point = the NEAREST mainline merge-base (fewest branch commits): a stale origin/main must not pull merged mainline
+  // history into the branch's commits.
+  let fork = "";
+  let forkCount = Infinity;
+  const judged = new Set(); // origin/HEAD, origin/master and master are often one sha: judge it once
+  for (const ref of MAINLINES) {
+    const main = String((await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])) ?? "").trim();
+    if (!/^[0-9a-f]{40,64}$/.test(main) || main === tip || judged.has(main)) continue;
+    judged.add(main);
+    const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
+    // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
+    if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;
+    // rn-80f82116e662 L1: a failed or odd count (null, "", "abc") is no count: Number("") = 0 would win the fork point.
+    const raw = String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim();
+    if (!/^\d+$/.test(raw)) continue;
+    const n = Number(raw);
+    if (n < forkCount) {
+      fork = mb;
+      forkCount = n;
+    }
+  }
+  return fork;
 }

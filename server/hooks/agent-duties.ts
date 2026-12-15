@@ -14,6 +14,8 @@ import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coo
 // team from cwd. Labels and parentage are handled in agent.created.
 
 import fs from "node:fs";
+import { createInterface } from "node:readline";
+import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -30,6 +32,7 @@ import {
   isDigestAgent as isDigestIdentity,
   isRetiredAgent,
   isLiveAgent,
+  isRemovedLane,
   formatDisplayTitle,
   isRetiredRole,
   laneCodeFor,
@@ -108,6 +111,7 @@ import {
   splitDisabledWaits,
   parseWriterFamilies,
   resolveWriterFamilies,
+  REVIEW_RANGE_LABEL_KEYS,
   REVIEWABLE_ROLES,
   eligibleReviewersForWriter,
   reviewerRefusal,
@@ -129,6 +133,7 @@ import {
   resolveRegisteredModel,
   supportsRequestModality,
 } from "../provider-registry.mjs";
+import { inspectReview, promiseWriters, reviewStamp } from "../review-risk.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -288,6 +293,8 @@ const RESPAWN_DROPPED_LABELS = new Set([
   // The respawn moves to the alternate provider on purpose: an inherited caller override would pin it back on the dead one.
   ROUTE_OVERRIDE_LABEL,
   PROVIDER_PIN_LABEL,
+  OVERRIDE_REASON,
+  OVERRIDE_AUTH_REF,
 ]);
 
 /**
@@ -664,6 +671,7 @@ interface TeamDef {
 
 export interface StoredProfile {
   id?: string;
+  roleKey?: string;
   name: string;
   role?: string;
   provider: string;
@@ -1223,6 +1231,7 @@ export interface LogEntry {
   type: string;
   text: string;
   refs: string[];
+  reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
 }
 
@@ -1285,6 +1294,47 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1
   } catch {
     return false;
   }
+}
+
+const REVIEW_DECISION_TTL_MS = 15 * 60_000;
+
+// vs-log attributes agents by runner id and the owner's shell by user name.
+// Never treat a runner id as an owner name, or infer authority from the log lane.
+async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string): Promise<boolean> {
+  if (!issuer.startsWith("rn-")) return issuer === "owner" || issuer === loadUserSettings().userName;
+  const squad = loadTeams().find(t => t.id === team);
+  const hub = squad?.lanes?.find(l => l.hub === true) ?? squad?.lanes?.find(l => l.id === team);
+  if (!paseo || !hub || isRemovedLane(hub)) return false;
+  const { entries } = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true } });
+  const leads = entries.map((e: { agent: AgentSnap }) => e.agent).filter((a: AgentSnap) =>
+    a.labels?.team === team && a.labels.lane === hub.id && a.labels.role === "lead" &&
+    !/^(1|true)$/i.test(String(a.labels.orphan ?? "").trim()) && !isFormerLeadSnap(a));
+  const { winner, conflict } = resolveLeadWinner(leads);
+  return !conflict && winner?.id === issuer;
+}
+
+// Match the exact ISO timestamp and entire directive. A quoted example, a refs
+// array or a decision for a different caller or target lane grants nothing.
+async function independentDecision(paseo: Paseo, team: string, lane: string, ref: string, caller: string): Promise<boolean> {
+  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
+  const issued = Date.parse(ref);
+  if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > Date.now() ||
+      Date.now() - issued >= REVIEW_DECISION_TTL_MS) return false;
+  const directive = `review-override-auth caller=${caller} lane=${lane}`;
+  const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
+  try {
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+      if (!line.includes(ref)) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
+          row.agent && row.agent !== caller && row.text === directive) {
+        return await reviewDecisionIssuer(paseo, team, row.agent) && Date.now() - issued < REVIEW_DECISION_TTL_MS;
+      }
+    }
+  } catch { /* unreadable log or unavailable roster grants nothing */ }
+  finally { input.destroy(); }
+  return false;
 }
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { refs?: string[] }): void {
@@ -2301,12 +2351,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      */
     const routedTiers = new Map<string, { tier: string; at: number }>();
 
-    const logProfileMetric = (labels: Labels, cwd: string, text: string, refs: string[] = []) => {
+    const logProfileMetric = (labels: Labels, cwd: string, text: string, refs: string[] = [], reviewOverride?: Record<string, string>) => {
       const where = teamOf(labels, cwd);
       if (!where) return log(text);
       try {
-        appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text, refs });
+        appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text, refs, reviewOverride });
       } catch (err) {
+        if (reviewOverride && !reviewOverride.cause) throw err; // never dispatch an unaudited exception
         log(`profile metric write failed: ${err}`);
       }
     };
@@ -2412,10 +2463,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       };
       if (!routedByBefore && labels["vs.spawn-configured"] !== "1" && (isReviewRole(hint) || isReviewRole(match?.profile.name ?? ""))) {
         const model = splitProviderModel(actual.provider, actual.model).model;
-        const pinned = parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL])?.model;
-        const blocked = [pinned, model].find((m) => reviewModelRequiresTierA(m, labels.stakes));
-        if (blocked) {
-          log(reviewTierARefusal(hint, blocked).message);
+        // A label-only arrival has no verified caller or authorization grant.
+        if (labels[ROUTE_OVERRIDE_LABEL] || labels[PROVIDER_PIN_LABEL] || labels["profile-override"]) {
+          const grant = { caller: "unknown", cause: "missing-auth", provider: actual.provider || "", model };
+          logProfileMetric(labels, agent.cwd, reviewOverrideMetric(grant, actual.provider, model), [agent.id], grant);
+          log(reviewOverrideRefusal(grant.cause).message);
+          await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
+          return "refused";
+        }
+        if (reviewModelRequiresTierA(model, labels.stakes)) {
+          log(reviewTierARefusal(hint, model).message);
           await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
           return "refused";
         }
@@ -2690,7 +2747,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
       }),
     );
-    const beforeAgentCreate = async ({ request }: { request: any }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
+    const beforeAgentCreate = async ({ request, reviewCaller }: { request: any; reviewCaller?: () => Promise<any> }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
         const config: any = request.config ?? {};
         const env = (request as any).env as Record<string, string> | undefined;
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
@@ -2749,11 +2806,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         st.mark("match-profile");
         slots.refresh();
         const usageList = currentUsageList();
-        const stakesRaw = reqLabels.stakes || env?.VS_STAKES;
+        let stakesRaw = reqLabels.stakes || env?.VS_STAKES;
         const kindRaw = reqLabels.kind || env?.VS_KIND;
         let softFailoverReason = "";
         // spawn_worker pre-fills model/thinking from the profile and names them in `vs.profile-derived`; those are not caller-explicit.
-        const derivedFields = String(reqLabels["vs.profile-derived"] ?? "").split(",").map((f) => f.trim());
+        const derivedFields = String(reqLabels["vs.profile-derived"] ?? env?.VS_PROFILE_DERIVED ?? "").split(",").map((f) => f.trim());
         const rawCallerModel = derivedFields.includes("model") ? "" : String(config.model ?? "").trim();
         /** The name the caller asked for, before any failover relabel (the `legacy-name` metric + shadow check key on it). */
         const requestedProfileName = String(profileHint ?? "").trim();
@@ -2768,6 +2825,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
+        // A config hint cannot hide the Review profile persisted from labels or env.
+        const reviewHint = (n?: string) => Boolean(n && (isReviewRole(n) || (spawnRoles && isReviewRole(n, { roles: spawnRoles }))));
+        const matchedReview = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey].some(reviewHint);
+        const reviewSpawn = matchedReview || reviewHint(reqLabels.profile) || reviewHint(env?.VS_PROFILE);
+        const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
+        // A derived field is only a placeholder when a named profile will replace it.
+        // Fuzzy matches and profile-override can retain raw config, even with forged derived labels.
+        const automatic = matchedReview && !keepCaller && (profileMatch?.explicit || roleNameHit(requestedProfileName, spawnRoles));
+        const rawPin = (provider && (!automatic || !derivedFields.includes("provider"))) ||
+          rawCallerModel || (!automatic && config.model);
+        if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
+            reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
+          const caller = await reviewCaller?.().catch(() => null);
+          const auditLabels = { ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane };
+          const scope = teamOf(auditLabels, cwd);
+          const team = scope?.team || UNASSIGNED_TEAM_ID;
+          const grant = await reviewOverrideGrant({
+            caller, team,
+            reason: reqLabels[OVERRIDE_REASON] ?? env?.VS_OVERRIDE_REASON,
+            ref: reqLabels[OVERRIDE_AUTH_REF] ?? env?.VS_OVERRIDE_AUTH_REF,
+            authorizeDecision: (ref: string, id: string) => independentDecision(paseoApi, team, scope?.lane || "", ref, id),
+          });
+          const target = splitProviderModel(routeOverride?.provider || provider, routeOverride?.model || config.model);
+          logProfileMetric({ ...auditLabels, team }, cwd, reviewOverrideMetric(grant, target.provider, target.model), [grant.caller], { ...grant, ...target });
+          if (grant.cause) throw reviewOverrideRefusal(grant.cause);
+        }
         const blockedPin = [routeOverride?.model, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
         let legacySpill: any;
@@ -2788,7 +2872,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Explicit caller models and effort on a direct route retain their pre-hosted-pool behavior.
         const callerEffortRaw = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
         const pinDirectRoute = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
-          if (!hit || hit.override || !hit.profile) return hit;
+          if (!hit || hit.override || !hit.profile || (reviewSpawn && !rawPin)) return hit;
           const callerRoute = spawnFamily(provider, rawCallerModel);
           const hosted = HOSTED_POOLS.find(([id, pool]) =>
             pool.direct === callerRoute && (hit.route?.provider === id || hit.route?.role === "implement"));
@@ -2821,10 +2905,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           lines?: Record<string, { writerModels: string[]; records: string[][]; writerModelsKnown: boolean }>;
           unresolved?: boolean;
         } | null = null;
-        const reviewSpawn = [requestedProfileName, matchedProfile?.name].some((n) => Boolean(n) && isReviewRole(String(n)));
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
+        const risk = reviewSpawn ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }) : null;
+        if (risk) {
+          stakesRaw = risk.stakes;
+          if (risk.metric) {
+            // The text is capped at 240 chars. Preserve all paths in refs.
+            const paths = [...new Set(risk.matches.map(match => match.path))];
+            logProfileMetric(reqLabels, cwd, risk.metric, paths);
+          }
+        }
         if (reviewSpawn) {
           const callerModel = splitProviderModel(provider, rawCallerModel).model;
           const blocked = [routeOverride?.model, rawCallerModel, callerModel].find((model) => reviewModelRequiresTierA(model, stakesRaw));
@@ -2833,14 +2925,24 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...parseWriterFamilies(reqLabels[WRITER_FAMILY_LABEL] || ""),
             ...parseWriterFamilies(env?.[WRITER_FAMILY_ENV] || ""),
           ];
+          const writerLabels = stamped.length ? { ...reqLabels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : reqLabels;
+          const loadAgents = async () => {
+            if (!paseoApi) return [];
+            const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, ...(risk?.elevated ? {} : { page: { limit: 500 } }) } as any);
+            return ((res?.entries ?? []) as any[]).map(e => e.agent);
+          };
+          let promise = null;
+          if (risk?.elevated && risk.tip) {
+            try {
+              const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
+              promise = { families, branch: risk.branch, tip: risk.tip };
+            } catch (error) {
+              logReviewerIneligible("unknown", "refused");
+              throw error;
+            }
+          }
           const got = await resolveWriterFamilies({
-            labels: stamped.length ? { ...reqLabels, [WRITER_FAMILY_LABEL]: [...new Set(stamped)].join("+") } : reqLabels,
-            cwd,
-            agents: async () => {
-              if (!paseoApi) return [];
-              const res = await paseoApi.agents.list({ includeBackground: true, filter: { includeBackground: true, includeArchived: true }, page: { limit: 500 } } as any);
-              return ((res?.entries ?? []) as any[]).map((e) => ({ ...e.agent, labels: e.agent?.labels ?? {} }));
-            },
+            labels: writerLabels, cwd, agents: loadAgents, promise,
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
             evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>
@@ -2912,7 +3014,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         /** roleSpawnProfile `crossLines`: { [family]: { models, records, modelsKnown } } for every writer family. */
         const crossLinesArg = () => {
-          if (!reviewWriter) return null;
+          if (!reviewWriter || risk?.elevated) return null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
           for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
             if (f === undefined) continue;
@@ -2921,14 +3023,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           return out;
         };
-        const crossOk = (family: string, model: string) => Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        const crossOk = (family: string, model: string) => !risk?.elevated && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
         /** idea-2217: why a `family` reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
         const crossWhy = (family: string, model: string) =>
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
             ? crossJudge(family, model).reason
             : "";
-        if (requestedProfileName && !profileMatch?.explicit) {
-          const roles = liveRoles(loadStoredProfiles());
+        if (spawnRoles) {
+          const roles = spawnRoles;
           if (roleNameHit(requestedProfileName, roles)) {
             const args = {
               lane: routeLane,
@@ -2948,6 +3050,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             roleRoute = pinDirectRoute(roleSpawnProfile(requestedProfileName, args), requestedProfileName, args);
             const waits = (roleRoute as any)?.reviewWaits;
             if (waits) {
+              if (risk?.elevated) for (const family of waits.writer) logReviewerIneligible(family, "refused");
               if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
               const capMap = readCappedProviderMap();
               const resets: Record<string, string> = {};
@@ -2956,7 +3059,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 resets[f] = familyResetIso(f, { usageList, capMap });
                 details[f] = familyCapDetail(f, { usageList, capMap });
               }
-              const text = formatReviewWaits({ writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || DEFAULT_REVIEW_FAMILY });
+              const text = formatReviewWaits({ independent: risk?.elevated, writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || DEFAULT_REVIEW_FAMILY });
               logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
@@ -3192,7 +3295,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               details[f] = familyCapDetail(f, { usageList, capMap });
             }
             const crossReason = !capped && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
-            const text = formatReviewWaits({ writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || DEFAULT_REVIEW_FAMILY });
+            if (risk?.elevated) for (const family of reviewWriter.families) logReviewerIneligible(family, "refused");
+            const text = formatReviewWaits({ independent: risk?.elevated, writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || DEFAULT_REVIEW_FAMILY });
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${[...waitingOn, ...disabledOn].join("+") || "none"}` : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3204,7 +3308,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         const role = explicitRole || matchedProfile?.role || titleRole || "worker";
 
-        const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
         // idea-1331: refuse writer worker spawns whose cwd resolves to a git main checkout (gitDir == commonDir),
         // before the worker spends a full turn only to have runner/git-guard.mjs block its commit.
         const writerTarget = requestedProfileName || (matchedProfile as any)?.roleKey || matchedProfile?.name || "";
@@ -3856,6 +3959,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
           const pinned = [admission.provider, finalModel].filter(Boolean).join("/") || finalFam || "unknown";
+          if (risk?.elevated && (!finalFam || finalMaybeWriter.length || reviewWriter.families.includes(finalFam))) {
+            logReviewerIneligible(finalFam, "refused");
+            throw Object.assign(new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})`), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true });
+          }
           const verdict = finalFam && reviewWriter.families.includes(finalFam)
             ? crossJudge(finalFam, finalModel, admission.stakes) : null;
           if (verdict?.ok) {
@@ -3947,10 +4054,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
 
+        if (risk?.elevated && risk.tip && reviewWriter) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
+          for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
+          if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
+          if (config.labels) next.labels = nextReqLabels;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\nTier A requires independent full-promise review of ${risk.base}..${risk.tip}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
+          envChanged = changed = true;
+        }
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && (request as any).labels ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
@@ -4449,6 +4565,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // it was meant to run), like a failed-over lead successor (lead-handoff.mjs).
       const newLabels: Labels = {
         ...respawnLabels(labels, alt.name, deadId),
+        ...(isReviewRole(alt.name) ? { "vs.profile-derived": "provider,model" } : {}),
         "vs.failover": `${fromProfile} -> ${alt.name} (${quota ? "quota" : "upstream"} ${fromFam})`.slice(0, 200),
         [FAILOVER_FROM_LABEL]: fromProfile,
         ...(mode === "resume" ? { [RESUME_MODE_LABEL]: "midrun" } : {}),

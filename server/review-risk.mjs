@@ -1,0 +1,88 @@
+// Shared by Review admission and vs verdict. Never use a caller's delta base to
+// discover risk. Resolve refs once and use the immutable pair for all git reads.
+import { defaultGit, reviewFork, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, worktreeNameOfCwd } from "./review-writer.mjs";
+import { reviewRisk } from "./risk-classifier.mjs";
+
+export async function inspectReview(cwd, labels, expectedTip = "") {
+  const git = (...args) => defaultGit(cwd, args);
+  let tip = expectedTip;
+  let branch = String(labels.branch || "").replace(/^origin\//, "");
+  if (!tip) {
+    const head = cwd && (await git("rev-parse", "--verify", "HEAD"))?.trim();
+    // Non-code reviews have no commit range and cannot attest a Tier A code verdict.
+    if (!head) return { ...reviewRisk([], labels), base: "", tip: "", branch: "" };
+    const current = (await git("branch", "--show-current"))?.trim() || "";
+    const target = branch || String(labels.unit || "").replace(/^origin\//, "");
+    tip = head;
+    if (target && target !== current) {
+      const named = (await git("rev-parse", "--verify", "--quiet", `refs/heads/${target}^{commit}`))?.trim()
+        || (await git("rev-parse", "--verify", "--quiet", `refs/remotes/origin/${target}^{commit}`))?.trim();
+      // A unit label can also be a task id. A branch label must resolve.
+      if (branch && !named) throw new Error("Cannot resolve Review branch");
+      if (named) {
+        if (worktreeNameOfCwd(cwd) && named !== head) throw new Error("Review branch differs from its worktree tip");
+        branch = target;
+        tip = named;
+      }
+    }
+    branch ||= current;
+  }
+  if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
+  const base = await reviewFork(cwd, tip);
+  const names = base
+    ? await git("diff", "--name-only", "-z", "--no-renames", `${base}..${tip}`, "--")
+    // No mainline to compare against. Include deletions too, never let an
+    // unavailable fork point turn an elevated change into ordinary work.
+    : await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
+  if (names == null) throw new Error("Cannot inspect Review paths");
+  const risk = reviewRisk(names.split("\0").filter(Boolean), labels);
+  if (risk.elevated && !base) throw new Error("Tier A requires a verifiable full branch base");
+  return { ...risk, base, tip, branch };
+}
+
+export async function promiseWriters(cwd, labels, review, agents) {
+  // Include side parents and merge commits. Decorations recover contributing
+  // unit branch names on stacked branches, even when the review cwd differs.
+  const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%D",
+    `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${review.base}..${review.tip}`]);
+  const lines = log?.trim().split("\n") ?? [];
+  if (!log || lines.length > MAX_BRANCH_COMMITS) throw new Error("Incomplete Tier A commit history");
+  const branches = new Set([review.branch]);
+  const commits = lines.map(line => {
+    const [sha, author, committer, refs = ""] = line.split("\x1f");
+    for (const match of refs.matchAll(/refs\/heads\/([^, ]+)/g)) branches.add(match[1]);
+    return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true };
+  });
+  return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
+    if (!await sameRepoAsRuns(cwd, runs, defaultGit)) throw new Error("Cannot verify Tier A writer repositories");
+    const activity = {};
+    for (const run of runs) activity[run.id] = await readRunActivity(run.id);
+    return activity;
+  } });
+}
+
+export function reviewStamp(review, writers) {
+  return {
+    stakes: review.stakes,
+    "vs.review-base": review.base,
+    "vs.review-tip": review.tip,
+    "vs.review-branch": review.branch,
+    "vs.review-writers": writers.join("+"),
+    "vs.risk": JSON.stringify(review.matches),
+  };
+}
+
+export async function verifyReview(cwd, tip, agent, loadAgents) {
+  const labels = agent.labels ?? {};
+  const review = await inspectReview(cwd, { ...labels, branch: labels["vs.review-branch"] }, tip);
+  if (!review.elevated) return;
+  if (labels.stakes !== review.stakes) throw new Error(`Review requires stakes=${review.stakes}`);
+  if (labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
+      REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
+  const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
+  const writers = await promiseWriters(cwd, labels, review, await loadAgents());
+  if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {
+    throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
+  }
+}

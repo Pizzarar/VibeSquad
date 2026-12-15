@@ -141,7 +141,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     }
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
-    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err) });
+    return sendJson(res, err?.status && err.status >= 400 ? err.status : 500, { error: String(err?.message ?? err), ...(err?.spawnRefused && err.code ? { code: err.code } : {}) });
   }
 }
 

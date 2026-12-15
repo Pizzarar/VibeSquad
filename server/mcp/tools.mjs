@@ -22,7 +22,7 @@ import { ARM_LABEL, ARM_REASON_LABEL, MODEL_LABEL, armOfProfile, armProvider, de
 import { CTX_LABEL, CTX_REASON_LABEL, decideCtx, isCtxModel } from "../exp14-ctx.mjs";
 import { claimHoldNotice, holdText, laneSpawnHold, releaseHoldNotice, spawnStreakPath } from "../spawn-streak.mjs";
 import { quietHoursRefusal } from "../quiet-hours.mjs";
-import { PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
+import { OVERRIDE_REASON, OVERRIDE_AUTH_REF, PROVIDER_PIN_ENV, PROVIDER_PIN_LABEL, ROUTE_OVERRIDE_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../route-override.mjs";
 import { WRITER_FAMILY_ENV, WRITER_FAMILY_LABEL, WRITER_SOURCE_ENV, WRITER_SOURCE_LABEL, writerStampOf } from "../review-writer.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, formatMainCheckoutWriterRefusal, hasMainCheckoutOptOut, isReviewRole, isWriterRole, lookupRole } from "../role-route.mjs";
 import { isManagedScratchCheckout, gitCheckoutKind } from "../git-refs-fs.mjs";
@@ -453,7 +453,7 @@ export function isReworkSpawn(args = {}, labels = args?.labels ?? {}, title = ar
 
 /**
  * Normalize `labels.stakes` + `labels.stakesReason` on a spawn:
- * - tierA-security / tierA-invariant require a `stakesReason` (>= 8 chars), unless this is a rework/fixer respawn
+ * - tierA-security / tierA-invariant require a `stakesReason` (>= 8 chars), unless this is a non-Review rework/fixer respawn
  *   with no `stakesReason`, which downgrades `labels.stakes` to `"normal"`.
  * - Rework/fixer respawns with no explicit `stakes` also default `labels.stakes` to `"normal"`.
  */
@@ -470,7 +470,9 @@ export function normalizeSpawnStakes(args = {}, labels = { ...(args?.labels ?? {
   const rework = isReworkSpawn(args, labels, title);
   const effectiveStakes = clean(labels.stakes);
   if (effectiveStakes === "tierA-security" || effectiveStakes === "tierA-invariant") {
-    if (rework && !stakesReason) {
+    // A Review retry cannot silently turn an explicit Tier A request into normal work.
+    const review = isReviewRole(clean(args.profile || args.profileId || labels.profile));
+    if (rework && !stakesReason && !review) {
       labels.stakes = "normal";
     } else if (!stakesReason || stakesReason.length < MIN_STAKES_REASON_LEN) {
       throw new Error(
@@ -617,7 +619,16 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       ...(ab?.role && ab.armModel ? { armModel: ab.armModel } : {}),
       ...(given.provider || given.model ? { override: { provider: given.provider, model: given.model } } : {}),
     };
-    let hit = await ctx.resolveProfile(pickedProfile, profiles, stk);
+    let hit;
+    try {
+      hit = await ctx.resolveProfile(pickedProfile, profiles, stk);
+    } catch (error) {
+      // A local preview cannot authorize or audit a Review. Forward even a
+      // tier/disabled refusal so the server checks authorization first, then
+      // independently re-runs admission with the actual writer and caps.
+      if (!error?.spawnRefused || !stk.override || !isReviewRole(pickedProfile)) throw error;
+      hit = { profile: { name: pickedProfile, roleKey: lookupRole(pickedProfile)?.key }, spawn: {} };
+    }
     if (!hit && ab?.swapped) { // fail open: the swapped-to profile is not installed, keep the requested one
       hit = await ctx.resolveProfile(profileName, profiles, stk);
       ab = { ...ab, arm: ab.requestedArm, swapped: false, failOpen: true, reason: "fail-open:not-installed" };
@@ -669,12 +680,20 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   labels.job = clean(labels.job) || title;
   // Which of model/thinking came from the profile rather than the caller: the before.agent.create hook must not read those as an explicit override of the stakes ladder.
   delete labels["vs.profile-derived"];
-  const derived = [!given.model && model ? "model" : "", !givenThinking && thinkingOptionId ? "thinking" : ""].filter(Boolean);
+  const reviewStamp = [profile?.roleKey, profile?.name, profileName].some(name => name && isReviewRole(name));
+  if (reviewStamp) {
+    if (args.overrideReason !== undefined) labels[OVERRIDE_REASON] = args.overrideReason;
+    if (args.overrideAuthRef !== undefined) labels[OVERRIDE_AUTH_REF] = args.overrideAuthRef;
+  }
+  const derived = [reviewStamp && !given.provider ? "provider" : "", !given.model && model ? "model" : "", !givenThinking && thinkingOptionId ? "thinking" : ""].filter(Boolean);
   if (derived.length) labels["vs.profile-derived"] = derived.join(",");
   // H1 (idea-974): a ROLE-name spawn's caller provider/model win in the spawn hook (resolveRoute `explicit`); the hook can't
-  // tell them from a filled-in default by config alone, so name them here. Only this tool writes it (forged ones are stripped).
-  delete labels[ROUTE_OVERRIDE_LABEL];
-  delete labels[PROVIDER_PIN_LABEL];
+  // tell them from a filled-in default by config alone, so name them here.
+  // Forward label-only Review attempts for server authorization and audit.
+  if (!reviewStamp || given.provider || given.model) {
+    delete labels[ROUTE_OVERRIDE_LABEL];
+    delete labels[PROVIDER_PIN_LABEL];
+  }
   if (profile?.roleKey && (given.provider || given.model)) {
     const ov = routeOverrideLabel({ provider: given.provider, model: given.model });
     if (ov) labels[ROUTE_OVERRIDE_LABEL] = ov;
@@ -732,7 +751,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // fetch here (L4 rn-946125579299). A label can add a family, never hide the real writer's; non-Review spawns drop it.
   // r2 (rn-919b2d98d937 H2): invalid explicit tokens ("mistral", an empty label) stay in the stamp ("?" for an empty one) so
   // the spawn hook refuses them; dropping them here would erase a caller's vs.writer-family before the gate saw it.
-  const reviewStamp = !asLead && isReviewRole(profile?.roleKey || profile?.name || profileName);
   const writerStamp = reviewStamp ? writerStampOf(labels) : []; // r3 H1: one parser (array labels keep their families)
   delete labels[WRITER_FAMILY_LABEL];
   delete labels[WRITER_SOURCE_LABEL];
@@ -755,6 +773,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     ...(labels.kind ? { VS_KIND: labels.kind } : {}),
     ...(labels.profile ? { VS_PROFILE: labels.profile } : {}),
     ...(labels[ROUTE_OVERRIDE_LABEL] ? { [ROUTE_OVERRIDE_ENV]: labels[ROUTE_OVERRIDE_LABEL] } : {}),
+    ...(reviewStamp && labels["vs.profile-derived"] ? { VS_PROFILE_DERIVED: labels["vs.profile-derived"] } : {}),
+    ...(reviewStamp && labels[OVERRIDE_REASON] ? { VS_OVERRIDE_REASON: labels[OVERRIDE_REASON] } : {}),
+    ...(reviewStamp && labels[OVERRIDE_AUTH_REF] ? { VS_OVERRIDE_AUTH_REF: labels[OVERRIDE_AUTH_REF] } : {}),
     ...(labels[PROVIDER_PIN_LABEL] ? { [PROVIDER_PIN_ENV]: labels[PROVIDER_PIN_LABEL] } : {}),
     ...(allowMainCheckout ? { [ALLOW_MAIN_CHECKOUT_ENV]: "1" } : {}),
     ...(labels[WRITER_FAMILY_LABEL] ? { [WRITER_FAMILY_ENV]: labels[WRITER_FAMILY_LABEL], [WRITER_SOURCE_ENV]: labels[WRITER_SOURCE_LABEL] || "label" } : {}),
@@ -1473,8 +1494,8 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 /** Canonical VS tools. */
 export const VS_TOOLS = {
   spawn_worker: {
-    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Returns {id, title}.",
-    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
+    description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes with exact text review-override-auth caller=<agent-id> lane=<lane-id>). Returns {id, title}.",
+    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
   art_gallery: {
@@ -1538,7 +1559,7 @@ const aliasResult = (name, r) => {
 // Paseo-shaped inputs per alias (agentId, prompt/initialPrompt, mode/modeId); the canonical schemas stay VS-shaped.
 const AGENT_ID = { agentId: S, id: S };
 const ALIAS_SCHEMAS = {
-  create_agent: obj({ title: S, provider: S, model: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: SPAWN_LABELS, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
+  create_agent: obj({ title: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: SPAWN_LABELS, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
   send_agent_prompt: obj({ ...AGENT_ID, prompt: S, text: S }),
   get_agent_status: obj({ ...AGENT_ID, full: { type: "boolean" } }),
   list_agents: obj({}),
