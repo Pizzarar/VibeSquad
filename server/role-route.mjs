@@ -479,15 +479,14 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
 
   const mode = provider && routingMode(provider, model, routingModes);
   const providerOff = provider && routingMode(provider, "", routingModes) === "off";
-  if (provider && !providerOff && select(provider, model, effort) === null &&
-      (modeRow(model)?.status === "off" || mode !== "off")) {
+  if (provider && !disabledOverride && (exProvider || exModel) && mode === "off") {
+    reasons.unshift(providerOff ? "provider-disabled" : "model-disabled");
+    provider = model = undefined;
+  } else if (provider && !providerOff && (modeRow(model)?.status === "off" || mode !== "off") &&
+      select(provider, model, effort) === null) {
     exclusions[provider] = "model-unavailable";
     reasons.unshift("model-unavailable");
     spill = { source: provider, exclusions };
-    provider = model = undefined;
-  }
-  if (provider && !disabledOverride && (exProvider || exModel) && mode === "off") {
-    reasons.unshift(providerOff ? "provider-disabled" : "model-disabled");
     provider = model = undefined;
   }
   if (provider && found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
