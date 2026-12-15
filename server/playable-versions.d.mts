@@ -1,0 +1,64 @@
+export interface StoreOptions {
+  /** Both options designate the VIBESQUAD_HOME root. homeDir takes precedence. */
+  homeDir?: string;
+  baseDir?: string;
+}
+
+export interface PlayableVersion {
+  versionId: string;
+  project: string;
+  commit: string;
+  branch: string | null;
+  label: string | null;
+  kind: "worktree" | "artifact" | "ref";
+  runnablePath: string | null;
+  launchScript: string | null;
+  createdAt: string;
+  createdBy: string | null;
+  protectedBy: string[];
+  lastPlayedAt: string | null;
+  status: "ready" | "pruned" | "missing";
+  meta: Record<string, unknown>;
+}
+
+export type RegisterVersionInput = Pick<PlayableVersion, "project" | "commit" | "kind">
+  & Partial<Pick<PlayableVersion, "versionId" | "branch" | "label" | "runnablePath" | "launchScript" | "createdBy" | "meta">>;
+
+export interface JudgingSession {
+  pinnedVersionId: string | null;
+  pinnedAt: string | null;
+  lastPlayedVersionId: string | null;
+  lastPlayedAt: string | null;
+  incomingVersionIds: string[];
+}
+
+export interface PruneOptions {
+  keepUnprotected?: number;
+  apply?: boolean;
+}
+
+export interface PruneSummary {
+  applied: boolean;
+  keepUnprotected: number;
+  /** Candidate IDs on dry run, newly pruned IDs on apply. */
+  pruned: string[];
+  keptUnprotected: string[];
+  keptProtected: string[];
+}
+
+export function isValidProjectSlug(project: unknown): project is string;
+export function isValidCommit(commit: unknown): commit is string;
+export function isValidVersionId(id: unknown): id is string;
+export function isProtectedVersion(version: PlayableVersion, session: JudgingSession): boolean;
+
+export function registerVersion(input: RegisterVersionInput, opts?: StoreOptions): Promise<PlayableVersion>;
+/** Newest registration first, including pruned records. */
+export function listVersions(project: string, opts?: StoreOptions): PlayableVersion[];
+export function getVersion(project: string, versionId: string, opts?: StoreOptions): PlayableVersion | null;
+export function getJudgingSession(project: string, opts?: StoreOptions): JudgingSession;
+export function pinJudgingSession(project: string, versionId: string, opts?: StoreOptions): Promise<JudgingSession>;
+export function unpinJudgingSession(project: string, opts?: StoreOptions): Promise<JudgingSession>;
+export function markVersionPlayed(project: string, versionId: string, opts?: StoreOptions): Promise<JudgingSession>;
+export function protectVersion(project: string, versionId: string, ref: string, opts?: StoreOptions): Promise<PlayableVersion>;
+export function unprotectVersion(project: string, versionId: string, ref: string, opts?: StoreOptions): Promise<PlayableVersion>;
+export function pruneVersions(project: string, options?: PruneOptions, opts?: StoreOptions): Promise<PruneSummary>;
