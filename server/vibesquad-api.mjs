@@ -2,6 +2,7 @@ import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, 
 import { StringDecoder } from "node:string_decoder";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
+import { reviewCoverageWarnings } from "./review-eligibility.mjs";
 import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./provider-registry.mjs";
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
@@ -40,7 +41,9 @@ import { createCrunchToggle } from "./crunch-toggle.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
+import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
+import * as allocator from "./studio-allocator.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -620,7 +623,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
-  if (isSchedulerPath(path)) return true;
+  if (isSchedulerPath(path) || path === "/__vibesquad/leave") return true;
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
@@ -1662,7 +1665,7 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   const body = { ok: false, error: String(e?.message ?? e) };
-  if (status === 409 && e?.code === "IDEMPOTENCY_CONFLICT") body.code = e.code;
+  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE"].includes(e?.code)) body.code = e.code;
   if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
 }
@@ -1676,6 +1679,7 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
     if (req.method === "GET") {
       const params = new URL(req.url, "http://x").searchParams;
       const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
+      if (route === "/slots") return ok(allocator.studioSlots(storage));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));
       if (route === "/work") return ok({ work: scheduler.listWork(filter) });
       const match = route.match(/^\/work\/([^/]+)$/);
@@ -1683,9 +1687,18 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
     } else if (req.method === "POST") {
       const body = await readCleanBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected object" });
-      const deps = { ...storage, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
+      const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
         appendLog: opts.appendLog ?? appendVsLogEntry };
+      if (route === "/allocate") return ok(await allocator.allocateSlots(body, deps));
+      if (route === "/caps") return ok(await allocator.setStudioCaps(body, deps));
       if (route === "/work") return ok({ work: await scheduler.createWork(body, deps) });
+      const workAction = route.match(/^\/work\/([^/]+)\/(block|unblock|evidence-ready|reaction|spend)$/);
+      if (workAction) {
+        const handlers = { block: allocator.markWorkBlocked, unblock: allocator.unblockWork,
+          "evidence-ready": allocator.markExploreEvidenceReady, reaction: allocator.recordOwnerReaction,
+          spend: allocator.recordWorkSpend };
+        return ok({ work: await handlers[workAction[2]](workAction[1], body, deps) });
+      }
       const match = route.match(/^\/work\/([^/]+)\/checkpoint$/);
       if (match) return ok({ work: await scheduler.checkpointWork(match[1], body, deps) });
       const actions = { "/posture": scheduler.setProjectPosture, "/hold": scheduler.holdHere,
@@ -2167,6 +2180,16 @@ function auditProviderSwitch(actor, rootDir, metric, before, after) {
   }
 }
 
+function checkReviewCoverage(actor, rootDir) {
+  const warnings = reviewCoverageWarnings({ profilesPath: getProfilesPath() });
+  if (warnings.length) {
+    const families = new Set(warnings.map(({ writerFamily }) => writerFamily || "unknown"));
+    const tokens = [...families].map(family => `reviewer-ineligible=${family}`);
+    auditProviderSwitch(actor, rootDir, ["reviewCoverageWarnings", ...tokens].join(" "), [], warnings);
+  }
+  return warnings;
+}
+
 async function handleProviderModes(req, res, caller, rootDir) {
   try {
     if (req.method === "GET") return sendFor(req, res, 200, providerModesView());
@@ -2194,9 +2217,9 @@ async function handleProviderModes(req, res, caller, rootDir) {
       const patch = single ? { [key]: { ...before[key], [id]: body.mode } } : body;
       const updated = writeProviderModes(patch, profilesPath);
       auditProviderSwitch(actor, rootDir, "providers.modes", before, updated);
-      return updated;
+      return { ...providerModesView(updated), reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
     });
-    return sendFor(req, res, 200, providerModesView(after));
+    return sendFor(req, res, 200, after);
   } catch (e) {
     return sendCaughtError(req, res, e, "providers.modes", { rootDir });
   }
@@ -2223,19 +2246,19 @@ async function handleProvidersDisabled(req, res, caller, rootDir) {
       if (PROVIDER_IDS.length && PROVIDER_IDS.every((id) => wanted.has(id))) return null;
       const after = writeDisabledProviders([...wanted]);
       auditProviderSwitch(actor, rootDir, "providers.disabled", before, after);
-      return after;
+      return { ok: true, disabled: after, reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
     });
     if (!result) return sendJson(res, 400, { error: "cannot disable every provider: nothing would be left to route to; leave at least one enabled" });
-    return sendFor(req, res, 200, { ok: true, disabled: result });
+    return sendFor(req, res, 200, result);
   } catch (e) {
     return sendCaughtError(req, res, e, "providers.disabled", { rootDir });
   }
 }
 
-async function handleProfiles(req, res) {
+async function handleProfiles(req, res, owner) {
   try {
     if (req.method === "GET") {
-      const state = loadProfiles(undefined, { autoImportPaseo: true, listBuiltins: true }); // idea-274
+      const state = loadProfiles(undefined, { autoImportPaseo: owner, autoSeed: owner, readOnly: !owner, listBuiltins: true }); // idea-274
       const disabledProviders = readDisabledProviders();
       const diff = diffProfiles(state.profiles, state.paseoProfiles);
       const warningsByProfile = { ...(state.warningsByProfile ?? {}) };
@@ -2349,7 +2372,7 @@ function handleProfilesDiff(req, res) {
     return res.end();
   }
   try {
-    const state = loadProfiles(undefined, { autoSeed: false });
+    const state = loadProfiles(undefined, { autoSeed: false, readOnly: true });
     const diff = diffProfiles(state.profiles, state.paseoProfiles);
     const warningsByProfile = {};
     for (const d of diff) {
@@ -3387,6 +3410,16 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
+    if (path === "/__vibesquad/leave") {
+      if (caller.kind !== "owner") return sendJson(res, 403, { error: "leave digest requires owner" });
+      if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+      const project = new URL(req.url, "http://x").searchParams.get("project");
+      if (project !== null && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(project)) {
+        return sendJson(res, 400, { error: "invalid project" });
+      }
+      return readLeaveDigest({ project, rootDir, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend() })
+        .then(data => sendJson(res, 200, data), error => sendServerError(res, error, "leave digest"));
+    }
     if (path === EVIDENCE_PATH || path.startsWith(EVIDENCE_PATH + "/")) {
       return handleEvidence(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
@@ -3405,7 +3438,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleTeamsPatch(req, res, rootDir, directionRoute[1]);
     }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
-    if (path === "/api/profiles") return handleProfiles(req, res);
+    if (path === "/api/profiles") return handleProfiles(req, res, owner);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
@@ -3529,7 +3562,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/push/test":
         return handlePushTest(req, res);
       case "/__vibesquad/profiles":
-        return handleProfiles(req, res);
+        return handleProfiles(req, res, owner);
       case "/__vibesquad/roles":
         return handleRolesApi(req, res, {
           sendJson: (r, status, data) => sendFor(req, r, status, data, rootDir),

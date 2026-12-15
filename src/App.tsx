@@ -2357,6 +2357,7 @@ export function App() {
         views={sidebarViews}
         folders={getFolders()}
         ownerCanEdit={deviceRole === "owner" && !localReadOnly}
+        ownerCanLeave={deviceRole === "owner" && !localReadOnly}
         view={view}
         onSelectSquad={onTeam}
         onOpenPin={onQuickStart}

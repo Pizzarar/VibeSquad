@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Perfection audit run (PLAN_PERFECTION_AUDIT A2). The run follows docs/lanes/perfection/AUDIT_BRIEF.md, which reads
-// docs/lanes/perfection/AUDIT_CHECKLIST.md. Two verbs:
+// docs/lanes/perfection/AUDIT_CHECKLIST.md.
+//   node scripts/audit-perfection.mjs [--since <ISO>] [--json]
+//       -> compact W1 scorecard (default window: last 24 hours).
 //   node scripts/audit-perfection.mjs collect [--dir <runner/agents>] [--since <ISO>] [--repo <git dir>]
-//       -> JSON { findings: [...] } of the mechanical checks (owner-stamp buckets 1-5, stale usage-review:* items, new catalog models not on ladder).
+//       -> JSON { findings: [...], w1: [...] } and a readable W1 section on stderr.
 //   node scripts/audit-perfection.mjs file <findings.json|-> [--dry-run]
 //       -> files each finding as one inbox item (lane perfection, source "audit:perfection"), deduped against OPEN items and keys archived/rejected in the last 14 days.
 // A finding is { key, text, evidence, risky? }. `key` is the stable dedupe id; risky/owner-only ones also go to `vs log needs-you`.
@@ -17,6 +19,7 @@ import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
 import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server/stakes-ladder.mjs';
 import { migrateModelId } from '../server/model-ids.mjs';
 import { audit, loadRuns, relayBucket, handoffBucket, fixerBucket, fixOfferBucket, scriptableTurnsBucket, gitMerges } from './audit-owner-stamps.mjs';
+import { auditW1Scorecard } from './w1-scorecard.mjs';
 import { createHash } from 'node:crypto';
 
 const shortHash = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 8);
@@ -239,6 +242,39 @@ export function transcriptFindings({ dir, since, until, repo = process.cwd(), no
   return out;
 }
 
+async function w1Summary({ since }) {
+  const header = `W1 Scorecard (unit: plan (proxy), since ${today(since)})`;
+  try {
+    const report = await auditW1Scorecard({ since, noLlm: true });
+    const { friction, attribution, agreement, squadLevel } = report;
+    const { timeToFirstMeaningfulDecision: first, minutesToClearDecide: clear,
+      authorizedProgressDuringAbsence: progress, genuineVsAvoidableNeedsYou: blockers,
+      outstandingQuestions, stallsByCause, deliveryTimeCostPerPlan: delivery,
+      exploreSpendPerUsefulDiscovery: explore, lostWorkDuplicateOpsRegressions: lost } = friction;
+    const number = (value) => Number.isFinite(value) ? value.toFixed(2) : 'n/a';
+    const percent = (share) => share == null ? 'n/a' : `${number(share * 100)}%`;
+    const minutes = (value) => value == null ? 'n/a' : `${value.toFixed(value > 0 && value < 0.01 ? 4 : 2)} min`;
+    const dollars = (value) => value == null ? 'n/a' : `$${number(value)}`;
+    const count = (value) => Number.isFinite(value) ? value : 'n/a';
+    const stalls = Object.entries(stallsByCause).filter(([, n]) => n > 0)
+      .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([cause, n]) => `${cause} ${n}`);
+    const rescues = report.rescuesIncludingSquadLevel;
+    const steering = report.steeringPerAcceptedPlan;
+    const haiku = agreement.total;
+    return [
+      header,
+      `Cohort ${report.startingCohort} | Done PASS ${report.donePassCount} (${percent(report.donePassShare)}) | Pushed ${report.pushedCount} (${percent(report.pushedShare)}) | Unfinished ${report.unfinished.length}`,
+      `Rescues/plan ${number(rescues.mean)} (total ${rescues.total}, incl. squad ${squadLevel.rescues}) | Steering/plan ${number(steering.mean)} (${steering.total})`,
+      `Attributed ${attribution.attributed}/${attribution.total} | Haiku-labeled ${haiku}/${attribution.total} (${percent(attribution.total ? haiku / attribution.total : null)}) | Reopened ${report.reopenedJudgments.total} | 8k guard ${number(report.briefGuard.perDay)}/day`,
+      `Return->decision ${minutes(first.medianMs == null ? null : first.medianMs / 60_000)} | Clear Decide ${minutes(clear.medianMinutes)} | Absence progress: ${progress.donePass} done, ${progress.hubPushes} pushes`,
+      `Needs-you: ${blockers.genuine} genuine / ${blockers.avoidable} avoidable (open ${outstandingQuestions.count}) | Stalls top: ${stalls.join(', ') || 'none'}`,
+      `Delivery med ${dollars(delivery.cost.medianUsd)} (mean ${dollars(delivery.cost.meanUsd)}) | Explore ${dollars(explore.usdPerGo)}/GO | Dup ${count(lost.duplicateDispatches)} / Fix-after-merge ${count(lost.fixAfterMerge)} | Actual $: unset`,
+    ];
+  } catch {
+    return [header, 'W1 data unavailable'];
+  }
+}
+
 function parseArgs(argv) {
   const a = { _: [], dir: path.join(process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'), 'runner', 'agents'), repo: process.cwd(), dryRun: false };
   for (let i = 0; i < argv.length; i++) {
@@ -246,6 +282,7 @@ function parseArgs(argv) {
     else if (argv[i] === '--since') a.since = Date.parse(argv[++i]);
     else if (argv[i] === '--repo') a.repo = argv[++i];
     else if (argv[i] === '--dry-run') a.dryRun = true;
+    else if (argv[i] === '--json') a.json = true;
     else a._.push(argv[i]);
   }
   return a;
@@ -260,14 +297,19 @@ function vsNeedsYou(text) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseArgs(process.argv.slice(2));
   const verb = args._[0];
+  const since = Number.isFinite(args.since) ? args.since : Date.now() - 24 * 3600 * 1000;
   if (verb === 'collect') {
-    const since = args.since ?? Date.now() - 24 * 3600 * 1000;
     const findings = [
       ...(fs.existsSync(args.dir) ? transcriptFindings({ dir: args.dir, since, repo: args.repo }) : []),
       ...staleUsageReviewFindings({}),
       ...(await newModelFindings({})),
     ];
-    console.log(JSON.stringify({ findings }, null, 2));
+    const w1 = await w1Summary({ since });
+    if (!args.json) console.error(w1.join('\n'));
+    console.log(JSON.stringify({ findings, w1 }, null, 2));
+  } else if (verb === undefined) {
+    const w1 = await w1Summary({ since });
+    console.log(args.json ? JSON.stringify({ w1 }, null, 2) : w1.join('\n'));
   } else if (verb === 'file') {
     const src = args._[1];
     if (!src) { console.error('usage: audit-perfection.mjs file <findings.json|-> [--dry-run]'); process.exit(2); }

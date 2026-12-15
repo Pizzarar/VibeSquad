@@ -19,6 +19,12 @@ process.env.VIBESQUAD_HOME = VS_HOME;
 process.env.VIBESQUAD_ROOT = tmp();
 const CAPS = path.join(VS_HOME, "capped-providers.json");
 process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = CAPS;
+// Keep Codex available to Review while the worker walks only the quota-failover routes under test.
+process.env.VIBESQUAD_PROFILES_PATH = path.join(VS_HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({
+  schemaVersion: 2,
+  roles: { implement: { providers: ["opencode-go", "claude", "antigravity-cli"] } },
+}));
 const CWD = path.join(tmp(), "VibeSquad");
 mkdirSync(CWD, { recursive: true });
 writeFileSync(
@@ -280,7 +286,7 @@ async function respawn(id, cappedProviders, timeline = DEAD_TL) {
 }
 
 test("1077-10: a quota-dead agy-claude worker with no real turn is re-spawned once on native claude (same model), with failover labels", async () => {
-  const created = await respawn("rn-qd1", ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY]);
+  const created = await respawn("rn-qd1", ["antigravity-cli", AGY_CLAUDE_FAMILY]);
   assert.equal(created.length, 1);
   const n = created[0];
   assert.equal(spawnFamily(n.provider, n.model), "claude", n.provider);
@@ -295,7 +301,7 @@ test("1077-10: a quota-dead agy-claude worker with no real turn is re-spawned on
 });
 
 test("1077-11: with native claude capped too it takes the next uncapped rung of its chain (agy Gemini); a worker with a real turn is not respawned", async () => {
-  const created = await respawn("rn-qd2", ["codex", AGY_CLAUDE_FAMILY, "claude"]);
+  const created = await respawn("rn-qd2", [AGY_CLAUDE_FAMILY, "claude"]);
   assert.equal(created.length, 1);
   assert.equal(spawnFamily(created[0].provider, created[0].model), "antigravity-cli", created[0].provider);
   const busy = [
@@ -310,11 +316,11 @@ test("1077-11: with native claude capped too it takes the next uncapped rung of 
 
 test("1077-12: under the owner's No-DeepSeek cap (opencode capped) the respawn never lands on opencode: agy Gemini, else no respawn", async () => {
   const noDs = { opencode: { reason: "cli cap", updatedAt: new Date(NOW).toISOString() } };
-  const toGemini = await respawn("rn-qd4", { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs });
+  const toGemini = await respawn("rn-qd4", { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs });
   assert.equal(toGemini.length, 1);
   assert.equal(spawnFamily(toGemini[0].provider, toGemini[0].model), "antigravity-cli", toGemini[0].provider);
   // Every rung of the chain out (agy Gemini too): no replacement at all, never opencode; the lead decides.
-  const none = await respawn("rn-qd5", { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs });
+  const none = await respawn("rn-qd5", { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs });
   assert.deepEqual(none.map((a) => a.provider), []);
   assert.ok(teamLog().some((e) => e.type === "metric" && /result=skipped reason=no-alternate agent=rn-qd5 /.test(e.text)));
 });
@@ -361,7 +367,7 @@ test("1080-L2: reads don't count as work (respawned); any edit, shell or unknown
 
 test("1080-L2: a read-only agy-claude worker that hit the quota mid-turn is respawned once on native claude", async () => {
   const tl = [DEAD_TL[0], ...READ_CALLS, DEAD_TL[1]];
-  const created = await respawn("rn-1080b", ["codex", "antigravity-cli", AGY_CLAUDE_FAMILY], tl);
+  const created = await respawn("rn-1080b", ["antigravity-cli", AGY_CLAUDE_FAMILY], tl);
   assert.equal(created.length, 1);
   assert.equal(spawnFamily(created[0].provider, created[0].model), "claude", created[0].provider);
   assert.equal(created[0].prompt, DEAD_TL[0].item.text);

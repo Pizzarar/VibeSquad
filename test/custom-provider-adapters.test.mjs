@@ -78,18 +78,18 @@ test("runner: a custom entry gets an ACP adapter lazily; a built-in id and an en
 test("proof: an Implement worker on a registered echo ACP provider completes a turn; its writer family is the custom family", async (t) => {
   const { dir } = withProfiles(t, { version: 1, profiles: [], providers: { custom: [{ id: "echo-acp", label: "Echo", command: process.execPath, args: [FAKE] }] } });
   assert.equal(isKnownProvider("echo-acp"), true);
-  // Spawns with provider=<custom id> route there (spawn_worker's override path), model kept, no failover.
+  // Admission rejects a writer with an unknown lineage. The runner still supports the custom adapter.
   const prof = roleSpawnProfile("Implement", { override: { provider: "echo-acp", model: "echo-1" } });
-  assert.equal(prof.profile.provider, "echo-acp");
-  assert.equal(prof.profile.model, "echo-1");
-  assert.equal(prof.route.capped, false);
+  assert.equal(prof.profile, null);
+  assert.equal(prof.refusal.code, "NO_ELIGIBLE_REVIEWER");
+  assert.equal(prof.refusal.reason, "writer-family-unknown");
   const argvFile = join(dir, "argv.json");
   process.env.ECHO_ACP_ARGV_FILE = argvFile;
   t.after(() => delete process.env.ECHO_ACP_ARGV_FILE);
   const runner = new Runner({ dir: join(dir, "agents"), adapters: defaultAdapters({ mcp: false }) });
   t.after(() => runner.shutdown());
   const unit = "echo-unit";
-  const id = runner.create({ provider: prof.profile.provider, model: prof.profile.model, cwd: dir, prompt: "ping", meta: { title: "Implement", labels: { role: "worker", profile: "Implement", unit } } });
+  const id = runner.create({ provider: "echo-acp", model: "echo-1", cwd: dir, prompt: "ping", meta: { title: "Implement", labels: { role: "worker", profile: "Implement", unit } } });
   const done = await until(() => runner.timeline(id).find((e) => e.type === "turn_done"));
   assert.ok(done);
   assert.match(JSON.stringify(runner.timeline(id)), /echo: /);

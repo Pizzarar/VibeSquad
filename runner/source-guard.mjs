@@ -3,6 +3,8 @@
 // Hook entry points fail open on a broken checker. The PATH shim fails closed.
 import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { homedir } from 'node:os';
+import { PROVIDERS } from '../server/provider-registry.mjs';
 import { classifyGit, gitAliasLookup, isScratchRepo, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
@@ -30,7 +32,7 @@ export function physical(file) {
   }
 }
 
-function check(cwd, targets) {
+function checkSource(cwd, targets) {
   for (const target of targets) {
     if (typeof target !== 'string' || !target) continue;
     const file = path.resolve(msysToWin(cwd), msysToWin(target));
@@ -94,7 +96,7 @@ function applyRefusal(root, dir, args, files) {
         } else paths.push(line.replace(/^(rename|copy) (from|to) /, ''));
       }
       if (!paths.length) return unknown;
-      const why = check(root, paths);
+      const why = checkSource(root, paths);
       if (why) return why;
     } catch { return unknown; }
   }
@@ -137,13 +139,73 @@ function gitRefusal(args, cwd, env, fromPath = false) {
     const top = path.relative(root, path.resolve(dir, target)).split(path.sep)[0];
     if (!top || target.startsWith(':') || /[*?\[]/.test(top)) return rewrite;
   }
-  return check(dir, targets);
+  return checkSource(dir, targets);
 }
 
-export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env } = {}) {
+// Worker writes are checked against authoritative state, even in a linked
+// worktree. Match both the requested name and the destination of symlinks.
+export function workerRecords(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  const vs = env.VIBESQUAD_HOME || path.join(home, '.vibesquad');
+  const files = [env.VIBESQUAD_PROFILES_PATH, env.VIBESQUAD_CAPPED_PROVIDERS_PATH,
+    path.join(vs, 'profiles.json'), path.join(vs, 'stakes-ladder.json'), path.join(vs, 'capped-providers.json')];
+  for (const { setup, credentialStore } of Object.values(PROVIDERS)) {
+    // Same data and legacy config roots as runner/limits.mjs.
+    if (credentialStore) {
+      const { directory } = credentialStore;
+      for (const base of [env.XDG_DATA_HOME, env.XDG_CONFIG_HOME, env.LOCALAPPDATA,
+        path.join(home, '.local', 'share'), path.join(home, '.config')].filter(Boolean)) {
+        for (const name of ['auth.json', directory + '.json', directory + '.db']) files.push(path.join(base, directory, name));
+      }
+    }
+    if (!setup) continue;
+    for (const name of setup.credentials ?? []) files.push(path.join(home, name));
+    const root = setup.credentialHome;
+    if (root) for (const name of root.files) {
+      files.push(path.join(home, root.dir, name));
+      if (env[root.env]) files.push(path.join(env[root.env], name));
+    }
+  }
+  return { files: files.filter(Boolean), dirs: [env.VS_RUNNER_AGENT_DIR, path.join(vs, 'runner', 'agents'), path.join(vs, 'logs')].filter(Boolean) };
+}
+
+function recordChecker(env) {
+  let protectedPaths;
+  return (cwd, targets) => {
+    for (const target of targets) {
+      if (typeof target !== 'string' || !target) continue;
+      if (!protectedPaths) {
+        const { files, dirs } = workerRecords(env);
+        protectedPaths = [...files, ...dirs].flatMap(p => [path.resolve(p), physical(path.resolve(p))]);
+      }
+      const name = msysToWin(target);
+      const raw = path.isAbsolute(name) ? name : cwd + path.sep + name;
+      for (const dest of [path.resolve(raw), physical(raw)]) {
+        if (protectedPaths.some(p => {
+          const rel = path.relative(p, dest);
+          return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+        })) return 'vs rule-gate: workers cannot write routing, provenance or credential records.';
+      }
+    }
+    return null;
+  };
+}
+
+export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env, check = checkSource } = {}) {
   const operands = args.filter(a => !a.startsWith('-'));
   switch (cmd) {
-    case 'git': return gitRefusal(args, msysToWin(cwd), env, true);
+    case 'git': {
+      if (check === checkSource) return gitRefusal(args, msysToWin(cwd), env, true);
+      // R17 guards checkouts. Explicit file targets can point outside one.
+      const { g } = classifyGit(args.map(text => ({ text })), cwd, {});
+      const targets = [];
+      for (const [i, arg] of g.args.entries()) {
+        if (arg === '--') break;
+        if (arg === '--output' || (g.sub === 'config' && ['-f', '--file'].includes(arg))) targets.push(g.args[i + 1]);
+        if (arg.startsWith('--output=') || (g.sub === 'config' && arg.startsWith('--file='))) targets.push(arg.slice(arg.indexOf('=') + 1));
+      }
+      return check(typeof g.dir === 'string' ? g.dir : cwd, targets);
+    }
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
       let target;
       let directories = false;
@@ -157,6 +219,14 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
           if (match) target = match[1] || args[i + 1];
         }
       }
+      // A directory destination implicitly appends each source basename.
+      if (check !== checkSource) {
+        const dest = target ?? operands.at(-1);
+        if (dest) {
+          const reason = check(cwd, operands.map(src => path.join(dest, path.basename(src))));
+          if (reason) return reason;
+        }
+      }
       // mv removes its inputs too. install -d creates every operand.
       if (cmd === 'mv' || (cmd === 'install' && directories)) return check(cwd, [...operands, target]);
       return check(cwd, [target ?? operands.at(-1)]);
@@ -166,6 +236,7 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
     case 'sed': case 'perl':
       if (!args.some(a => /^-[a-zA-Z]*i|^--in-place/.test(a))) return null;
       break;
+    case 'dd': return check(cwd, args.filter(a => a.startsWith('of=')).map(a => a.slice(3)));
     case 'touch': case 'tee': case 'rm': case 'mkdir': case 'rmdir':
     case 'truncate': case 'unlink': case 'vim': case 'vi': case 'nano':
     case 'remove-item': case 'move-item': case 'clear-content': case 'tee-object':
@@ -175,11 +246,11 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
   return check(cwd, operands);
 }
 
-export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0 } = {}) {
+export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, check = checkSource } = {}) {
   if (depth > 8 || typeof command !== 'string') return null;
   cwd = msysToWin(cwd);
   const { tokens } = tokenize(command, { env, powershell, redirects: true });
-  const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1 });
+  const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1, check });
   const stack = [];
   const subshells = [];
   let words = [];
@@ -217,7 +288,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const i = args.findIndex(a => ['-c', '-e', '--eval'].includes(a));
       const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
       if (why) return why;
-    } else if (cmd === 'git') {
+    } else if (cmd === 'git' && check === checkSource) {
       const gitEnv = { ...env };
       for (const key of ['GIT_WORK_TREE', 'GIT_DIR']) {
         if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
@@ -226,7 +297,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = gitRefusal(args, at, gitEnv);
       if (why) return why;
     } else {
-      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env });
+      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env, check });
       if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
@@ -234,16 +305,20 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
   return null;
 }
 
-// Callers scope this to lead/Buddy. Normalize native edit tools and ACP permission requests.
-export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env) {
+// Normalize native edit tools and ACP permission requests for both policies.
+export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
   const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
   if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
-    return sourceCommandRefusal(input.command, { cwd, env, powershell: name === 'PowerShell' });
+    return sourceCommandRefusal(input.command, { cwd, env, powershell: name === 'PowerShell', check });
   }
   if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
   return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
     ...patchPaths(typeof input === 'string' ? input : input.patch ?? input.input ?? input.command),
     ...(Array.isArray(tool.locations) ? tool.locations.map(l => l?.path) : []),
     ...(Array.isArray(tool.content) ? tool.content.filter(c => c?.type === 'diff').map(c => c.path) : [])]);
+}
+
+export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) {
+  return sourceToolRefusal(tool, cwd, env, recordChecker(env));
 }

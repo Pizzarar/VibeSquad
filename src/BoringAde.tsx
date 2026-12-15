@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
+import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
 import { useNowTick } from "./useNowTick";
 import { AgentDrawer } from "./AgentDrawer";
@@ -498,6 +499,7 @@ type Props = {
   /** B11b: project folders from GET /api/teams. */
   folders?: FolderDef[];
   ownerCanEdit?: boolean;
+  ownerCanLeave?: boolean;
   view: TeamView | undefined;
   onSelectSquad: (id: string) => void;
   onOpenPin: PinHandler;
@@ -519,7 +521,7 @@ type Props = {
 };
 
 
-export function BoringApp({ views, folders = [], ownerCanEdit = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -547,6 +549,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, view, onS
   }, []);
   const [laneOpen, setLaneOpen] = useState<Record<string, boolean>>({});
   const [removingPin, setRemovingPin] = useState<{ pin: Pin; name: string; returnTo: unknown } | null>(null);
+  const [leaveOpen, setLeaveOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   // U1 (idea-895): the sub-tab is tagged with its project, so the commit that switches project already shows (and publishes) the new
   // one's Overview tab: no stray ?team=<new>&tab=<old> entry. Open-in-Inbox and a pop set the tab for their project.
@@ -1426,6 +1429,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, view, onS
           {views.length === 0 && !view && !mainV && <span className="boring-project-name">No project</span>}
         </div>
         <div className="boring-sidebar-footer" data-testid="boring-sidebar-footer">
+          {ownerCanLeave && <button type="button" className="boring-footer-btn" aria-haspopup="dialog"
+            onClick={() => setLeaveOpen(true)}>Before you leave</button>}
           <button type="button" className={`boring-footer-btn${mode === "usage" ? " on" : ""}`} data-testid="boring-usage-btn" onClick={() => setMode("usage")}>
             Usage & workflows
           </button>
@@ -1434,6 +1439,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, view, onS
           </button>
         </div>
       </aside>
+      {ownerCanLeave && leaveOpen && <BoringLeaveSheet onClose={() => setLeaveOpen(false)} />}
       <main className="boring-main" data-testid="boring-main">
         <div className="boring-sky" data-testid="boring-sky" aria-hidden="true">
           <i className="boring-sky-dusk" />

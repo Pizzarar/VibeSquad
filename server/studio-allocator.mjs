@@ -1,0 +1,360 @@
+import { studioSpendCapReached as overBudget, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
+import { randomUUID } from "node:crypto";
+import { assertAuthorizedPromise } from "./proposals.mjs";
+import { checkpoint, emit, fail, findWork, mutate, projectInfo, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
+
+export const DEFAULT_DELIVER_SLOTS = 3;
+export const DEFAULT_EXPLORE_SLOTS = 2;
+export const DEFAULT_MAX_DELIVER_PER_PROJECT = 1;
+export const DEFAULT_DEADLINE_PREEMPT_WINDOW_MS = 2 * 60 * 60 * 1000;
+const defaults = {
+  deliverSlots: DEFAULT_DELIVER_SLOTS, exploreSlots: DEFAULT_EXPLORE_SLOTS,
+  maxDeliverPerProject: DEFAULT_MAX_DELIVER_PER_PROJECT, deadlinePreemptWindowMs: DEFAULT_DEADLINE_PREEMPT_WINDOW_MS,
+  spendCapUsd: null, projectSpendCapUsd: null,
+};
+
+const emptySpend = () => ({ units: 0, tokens: 0, usd: 0, minutes: 0 });
+const record = x => x && typeof x === "object" && !Array.isArray(x);
+const amount = x => Number.isFinite(x) && x >= 0;
+const validDeadline = x => typeof x === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z$/.test(x) && Number.isFinite(Date.parse(x)) &&
+  new Date(x).toISOString().slice(0, 16) === x.slice(0, 16);
+
+export function validateWorkLimits({ spendingLimit, deadlineAt }) {
+  if (deadlineAt != null && !validDeadline(deadlineAt)) fail("invalid deadlineAt");
+  if (spendingLimit != null && (!record(spendingLimit) || Object.entries(spendingLimit)
+    .some(([k, v]) => !Object.values(dimensions).includes(k) || !amount(v)))) fail("invalid spendingLimit");
+}
+
+function validateConfig(config) {
+  if (!record(config)) fail("invalid config");
+  for (const [k, v] of Object.entries(config)) {
+    if (["spendingLimit", "projectSpendingLimit"].includes(k)) validateWorkLimits({ spendingLimit: v });
+    else if (!Object.hasOwn(defaults, k) || (defaults[k] === null ? v !== null && !amount(v)
+      : !Number.isSafeInteger(v) || v < 0)) fail("invalid " + k);
+  }
+}
+
+function limits(state) {
+  if (state.config !== undefined) validateConfig(state.config);
+  const config = { ...defaults, ...state.config };
+  for (const key of Object.keys(defaults)) {
+    const raw = process.env["VS_STUDIO_" + key.replace(/[A-Z]/g, c => "_" + c).toUpperCase()];
+    if (raw !== undefined) config[key] = raw.trim() ? Number(raw) : NaN;
+  }
+  validateConfig(config);
+  return config;
+}
+
+// Authorization is a synchronous artifact read. No runner or registry writes
+// are allowed inside a scheduler transaction.
+function authorization(w, opts, cfg) {
+  if (!w.promiseRef) return {};
+  const denied = { code: "PROMISE_NOT_AUTHORIZED" };
+  const stale = { code: "PROMISE_STALE" };
+  try {
+    const id = w.promiseRef.slice("proposal:".length);
+    const team = cfg.teams?.find(t => same(t.id, w.project));
+    const lane = team?.lanes?.find(l => same(l.id, w.lane))?.id ?? w.lane;
+    const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
+    const result = check(team?.id ?? w.project, lane, id, opts.rootDir, opts.baseDir);
+    if (result?.authorized !== true) return result?.reason === "authorization_stale" ? stale : denied;
+    const { revision, kind, spendingLimit, deadlineAt } = result;
+    if (kind !== w.kind || !Number.isSafeInteger(revision) || revision < 1) return denied;
+    // Drain the previous grant before picking up a newly authorized revision.
+    const drained = w.state === "queued" && w.staleAuthRevision === w.authRevision;
+    if (w.authRevision != null && w.authRevision !== revision && !drained) return stale;
+    const promise = { spendingLimit, deadlineAt };
+    validateWorkLimits(promise);
+    return { promise, revision };
+  } catch (e) {
+    return e.code === stale.code ? stale : denied;
+  }
+}
+
+function fits(active, w, config) {
+  const peers = active.filter(a => a.kind === w.kind);
+  return peers.length < config[w.kind + "Slots"] && (w.kind !== "deliver" ||
+    peers.filter(a => same(a.project, w.project)).length < config.maxDeliverPerProject);
+}
+
+export function checkActiveCapacity(state, w, opts, cfg) {
+  const config = limits(state);
+  const active = Object.values(state.work).filter(a => a.state === "active");
+  if (!fits(active, w, config)) fail("studio capacity exhausted", 409);
+  if (overBudget(state, config, w.project, w)) fail("studio spend cap", 409);
+  if (opts.manageSlots || state.slots || opts.authorizePromiseFn) {
+    const { code, promise } = authorization(w, opts, cfg);
+    if (overBudget(state, config, w.project, w, promise)) fail("studio spend cap", 409);
+    if (code) throw Object.assign(new Error(code), { code, status: 409 });
+  }
+}
+
+function release(state, w, event, opts) {
+  if (!opts.backend && !opts.releaseWorkersFn) return;
+  const key = w.project.toLowerCase();
+  if (!Object.hasOwn(state.pending, key)) state.pending[key] = { id: randomUUID(), project: w.project, fresh: true };
+  const job = state.pending[key];
+  if (!job.fresh) fail("project has pending effects", 409);
+  // A work-level hold and a sibling stop can share this transaction.
+  // Preserve the original hold when upgrading it to a batch.
+  if (job.release && !job.effects) {
+    if (!job.workId || job.workId === w.workId) return;
+    job.effects = [{ id: job.id, project: job.project, workId: job.workId, event: job.event }];
+  }
+  job.release = true;
+  (job.effects ??= []).push({ id: randomUUID(), project: w.project, workId: w.workId, event });
+}
+
+function stop(state, w, ts, reason, opts, summary = "", evidenceRefs = []) {
+  checkpoint(w, { summary: summary || reason, actor: "scheduler" }, ts);
+  w.stopReason = reason;
+  if (w.kind === "explore") {
+    w.state = "evidence-ready";
+    w.exploreOutcome = { summary, evidenceRefs, stopReason: reason, recordedAt: ts };
+    w.ownerReaction = null;
+  } else w.state = "held";
+  release(state, w, reason, opts);
+  emit(state, reason, ts, w.project, w);
+}
+
+function eligible(state, w, cfg, config, opts) {
+  const p = projectInfo(w.project, state, cfg);
+  if (p.asleep || p.held || p.posture === "park") return { code: "PROJECT_PAUSED" };
+  const auth = authorization(w, opts, cfg);
+  if (overBudget(state, config, w.project, w, auth.promise)) return { code: "SPEND_CAP" };
+  if (auth.code) return auth;
+  if (w.dependencies.some(id => state.work[id]?.state !== "done")) return { code: "DEPENDENCY_PENDING" };
+  return { ...auth, push: p.posture === "push",
+    deadline: Math.min(...[auth.promise?.deadlineAt, w.deadlineAt].filter(Boolean).map(Date.parse)) };
+}
+
+// Retain all valid incumbents except the single work item checkpointing
+// in this transaction. Old checkpoints never confer permission to preempt.
+export function reconcileSlots(state, cfg, ts, opts, boundary = null) {
+  const config = limits(state);
+  const active = [], waiting = [], denied = [];
+  const now = Date.parse(ts);
+  for (const w of Object.values(state.work)) {
+    if (!["active", "queued"].includes(w.state)) continue;
+    const key = w.project.toLowerCase();
+    const pending = Object.hasOwn(state.pending, key) && state.pending[key];
+    if (pending && !pending.fresh) {
+      if (w.state === "active") active.push(w);
+      continue;
+    }
+    const decision = eligible(state, w, cfg, config, opts);
+    if (decision.code) {
+      denied.push({ workId: w.workId, code: decision.code });
+      if (decision.code === "PROMISE_STALE" && w.authRevision != null) w.staleAuthRevision = w.authRevision;
+      if (decision.code === "SPEND_CAP" && (w.state === "active" || w.workId === opts.spentWorkId))
+        stop(state, w, ts, "spend-cap", opts);
+      else if (w.state === "active") {
+        w.state = "queued";
+        release(state, w, decision.code, opts);
+      }
+      continue;
+    }
+    if (w.state === "active" && w.workId !== boundary) active.push(w);
+    else waiting.push({ w, ...decision });
+    if (w.state === "active" && decision.revision != null) w.authRevision = decision.revision;
+  }
+  // A capacity reduction cannot silently evict an editor.
+  if (active.some((w, i) => !fits(active.slice(0, i), w, config))) fail("capacity below active slots", 409);
+  const incumbent = waiting.find(entry => entry.w.workId === boundary && entry.w.state === "active");
+  const priority = entry => {
+    const competing = incumbent && entry.w.kind === incumbent.w.kind;
+    if (entry.deadline <= now + config.deadlinePreemptWindowMs ||
+        (competing && Number.isFinite(incumbent.deadline) && entry.deadline < incumbent.deadline)) return 2;
+    return entry.push ? 1 : 0;
+  };
+  waiting.sort((a, b) => priority(b) - priority(a) || a.deadline - b.deadline ||
+    Number(b === incumbent) - Number(a === incumbent) || a.w.createdAt.localeCompare(b.w.createdAt));
+  const grants = [];
+  for (const { w, revision } of waiting) {
+    if (!fits(active, w, config)) continue;
+    active.push(w);
+    if (revision != null) w.authRevision = revision;
+    delete w.staleAuthRevision;
+    if (w.state !== "active") {
+      w.state = "active";
+      w.updatedAt = ts;
+      grants.push(w);
+      emit(state, "grant", ts, w.project, w);
+    }
+  }
+  const old = state.work[boundary];
+  if (old?.state === "active" && !active.includes(old)) {
+    const peers = grants.filter(w => w.kind === old.kind);
+    const by = peers.find(w => w.kind === "deliver" && same(w.project, old.project)) ?? peers.at(-1);
+    if (!by) fail("capacity below active slots", 409);
+    old.state = "queued";
+    old.displacedBy = by.workId;
+    old.displacedAt = ts;
+    (state.displacements ??= []).push({ workId: old.workId, displacedBy: by.workId, displacedAt: ts,
+      checkpoint: old.checkpoints.at(-1), nextAction: old.nextAction });
+    state.displacements = state.displacements.slice(-256);
+    emit(state, "displaced", ts, old.project, old);
+    release(state, old, "displaced", opts);
+  }
+  state.slots = active.map(w => w.workId);
+  state.denied = denied;
+}
+
+function snapshot(state) {
+  const slots = (state.slots ?? []).map(id => findWork(state, id));
+  return { config: limits(state), slots, denied: state.denied ?? [], displacements: state.displacements ?? [],
+    spend: state.spend ?? emptySpend(), projects: state.projects };
+}
+export const studioSlots = (opts = {}) => snapshot(readSchedulerState(opts));
+
+// Keep injected dependencies out of the operation fingerprint and HTTP payload.
+function split(input, options) {
+  if (options) return [input, options];
+  const { homeDir, rootDir, baseDir, backend, appendLog, releaseWorkersFn, authorizePromiseFn, teamsConfig, now, ...body } = input;
+  return [body, { homeDir, rootDir, baseDir, backend, appendLog, releaseWorkersFn, authorizePromiseFn, teamsConfig, now }];
+}
+
+export function allocateSlots(input = {}, options) {
+  const [body, opts] = split(input, options);
+  return mutate("allocate", body, opts, (state, cfg, ts) => {
+    reconcileSlots(state, cfg, ts, opts);
+    return snapshot(state);
+  }, true);
+}
+
+export function setStudioCaps(input, options) {
+  const [body, opts] = split(input, options);
+  return mutate("caps", body, opts, (state, cfg, ts) => {
+    const { idempotencyKey, project, ...patch } = body;
+    if (project != null) {
+      const p = projectInfo(project, state, cfg);
+      if (Object.keys(patch).length !== 1 || Object.keys(patch).some(k => !["spendingLimit", "spendCapUsd"].includes(k))) fail("invalid project cap");
+      const limit = patch.spendingLimit ?? (patch.spendCapUsd == null ? null : { maxUsd: patch.spendCapUsd });
+      validateWorkLimits({ spendingLimit: limit });
+      delete p.asleep;
+      state.projects[project.toLowerCase()] = { ...p, spendingLimit: limit };
+    } else {
+      validateConfig(patch);
+      state.config = { ...state.config, ...patch };
+    }
+    reconcileSlots(state, cfg, ts, opts);
+    return snapshot(state);
+  }, true);
+}
+
+function addSpend(target, delta) {
+  const spend = target.spend ??= emptySpend();
+  for (const [k, v] of Object.entries(delta)) {
+    if (!Object.hasOwn(dimensions, k) || !amount(v) || !amount(spend[k] + v)) fail("invalid spend delta");
+    spend[k] += v;
+  }
+}
+
+function changeWork(op, workId, input, options) {
+  const [body, opts] = split(input, options);
+  return mutate(op, { ...body, workId }, opts, (state, cfg, ts) => {
+    const w = findWork(state, workId);
+    const { reason = op, summary = "", evidenceRefs = [], reaction, note = "" } = body;
+    if (typeof reason !== "string") fail("invalid reason");
+    if (op === "block") {
+      if (!["queued", "active"].includes(w.state)) fail("cannot block work", 409);
+      const position = Object.fromEntries(["nextAction", "lastPlayableRef", "directionRef"].filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
+      checkpoint(w, { ...position, summary: reason, actor: "scheduler" }, ts);
+      w.state = "blocked";
+      w.blockReason = reason;
+      release(state, w, op, opts);
+    } else if (op === "unblock") {
+      if (w.state !== "blocked") fail("work is not blocked", 409);
+      w.state = "queued";
+      w.blockReason = null;
+      w.unblockReason = reason;
+    } else if (op === "evidence-ready") {
+      if (w.kind !== "explore" || !["active", "queued", "blocked"].includes(w.state)) fail("cannot stop exploration", 409);
+      if (typeof summary !== "string" || !Array.isArray(evidenceRefs) || evidenceRefs.some(r => typeof r !== "string" || !r.trim()))
+        fail("invalid evidence");
+      stop(state, w, ts, op, opts, summary, evidenceRefs);
+    } else if (op === "reaction") {
+      if (!w.exploreOutcome) fail("no explore outcome", 409);
+      if (typeof reaction !== "string" || !reaction.trim() || typeof note !== "string") fail("invalid reaction");
+      w.ownerReaction = { reaction, note, recordedAt: ts };
+    } else if (op === "spend") {
+      const { idempotencyKey, ...fields } = body;
+      const delta = fields.delta ?? fields;
+      if (!record(delta) || !Object.keys(delta).length) fail("invalid spend delta");
+      for (const target of [w, state.projects[w.project.toLowerCase()], state]) addSpend(target, delta);
+    }
+    w.updatedAt = ts;
+    if (op !== "evidence-ready") emit(state, op, ts, w.project, w);
+    if (op !== "reaction") reconcileSlots(state, cfg, ts, { ...opts, spentWorkId: op === "spend" ? workId : null });
+    return w;
+  }, true);
+}
+
+export const markWorkBlocked = (id, input = {}, opts) => changeWork("block", id, input, opts);
+export const unblockWork = (id, input = {}, opts) => changeWork("unblock", id, input, opts);
+export const markExploreEvidenceReady = (id, input = {}, opts) => changeWork("evidence-ready", id, input, opts);
+export const recordOwnerReaction = (id, input, opts) => changeWork("reaction", id, input, opts);
+export const recordWorkSpend = (id, input, opts) => changeWork("spend", id, input, opts);
+
+const allow = Object.freeze({ ok: true, allowed: true });
+const refuse = code => ({ ok: false, allowed: false, code });
+
+export function checkStudioSpawnGate(opts = {}) {
+  const { team, lane, workId, kind, role, promiseRef } = opts;
+  if ((kind === "idea" && !workId && !promiseRef) ||
+      ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
+  try {
+    const state = readSchedulerState(opts);
+    if (!record(state.projects) || !record(state.work) || !record(state.pending) ||
+        (state.slots !== undefined && !Array.isArray(state.slots))) return refuse("STUDIO_STATE_INVALID");
+    for (const [id, w] of Object.entries(state.work)) {
+      if (w?.workId !== id || !["deliver", "explore"].includes(w.kind) || typeof w.lane !== "string" ||
+          !record(state.projects[w.project.toLowerCase()])) return refuse("STUDIO_STATE_INVALID");
+      validateWorkLimits(w);
+    }
+    for (const target of [state, ...Object.values(state.projects), ...Object.values(state.work)]) {
+      if (!record(target) || (target.spend !== undefined && (!record(target.spend) ||
+          !Object.values(target.spend).every(amount)))) return refuse("STUDIO_STATE_INVALID");
+    }
+    const config = limits(state);
+    if (overBudget(state, config, team)) return refuse("SPEND_CAP");
+    const cfg = teams(opts);
+    if (team && /^[\w-]+$/.test(team)) {
+      const p = projectInfo(team, state, cfg);
+      if (p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
+    }
+    const all = Object.values(state.work);
+    const active = state.slots ? state.slots.map(id => findWork(state, id)) : all.filter(w => w.state === "active");
+    if (state.slots && (new Set(state.slots).size !== active.length ||
+        active.some(w => w.state !== "active") || all.filter(w => w.state === "active").length !== active.length))
+      return refuse("STUDIO_STATE_INVALID");
+    const requestedKind = ["deliver", "explore"].includes(kind) ? kind : null;
+    const matches = w => same(w.project, team) && same(w.lane, lane) &&
+      (!workId || w.workId === workId) && (!promiseRef || w.promiseRef === promiseRef) &&
+      (!requestedKind || w.kind === requestedKind);
+    const candidates = active.filter(matches);
+    if (candidates.length > 1 && role !== "kick") return refuse("WORK_ID_REQUIRED");
+    if (!candidates.length) {
+      // Unmanaged S1 lanes may still wake before the first allocation.
+      const blocked = all.find(matches);
+      if (blocked?.promiseRef && (state.slots || workId || promiseRef)) {
+        const { code } = authorization(blocked, opts, cfg);
+        if (code) return refuse(code);
+      }
+      if (state.slots || workId || promiseRef || (blocked && !(role === "kick" && blocked.state === "queued")) ||
+          !fits(active, { project: team, kind: requestedKind ?? "deliver" }, config)) return refuse("NO_STUDIO_SLOT");
+      return allow;
+    }
+    let code;
+    for (const w of candidates) {
+      if (w.state !== "active" || !fits(active.filter(a => a !== w), w, config)) return refuse("NO_STUDIO_SLOT");
+      const job = state.pending[w.project.toLowerCase()];
+      if (job?.release && (job.effects ?? [job]).some(e => !e.workId || e.workId === w.workId)) return refuse("RELEASE_PENDING");
+      ({ code } = eligible(state, w, cfg, config, opts));
+      if (!code) return { ...allow, workId: w.workId };
+    }
+    return refuse(code);
+  } catch {
+    return refuse("STUDIO_STATE_INVALID");
+  }
+}

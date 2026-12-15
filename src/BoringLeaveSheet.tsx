@@ -1,0 +1,146 @@
+import { useEffect, useRef, useState } from "react";
+import { fetchLeaveDigest, type LeaveProject } from "./leaveDigest";
+import { getTeams, saveTeamDirection, useTeams, type TeamDirection } from "./teams";
+import "./boringLeaveSheet.css";
+
+function Options<T extends string>({ name, choices, value, onChange }: {
+  name: string;
+  choices: readonly T[];
+  value: T | null | undefined;
+  onChange: (value: T) => void;
+}) {
+  return <label>
+    {name}
+    <select value={value ?? ""} onChange={event => {
+      const next = choices.find(choice => choice === event.currentTarget.value);
+      if (next) onChange(next);
+    }}>
+      <option value="" disabled>Not set</option>
+      {choices.map(choice => <option key={choice} value={choice}>{choice[0].toUpperCase() + choice.slice(1)}</option>)}
+    </select>
+  </label>;
+}
+
+function LeaveProjectCard({ project }: { project: LeaveProject }) {
+  useTeams();
+  const registered = getTeams().find(team => team.id === project.id);
+  const direction = registered ? registered.direction : project.direction;
+  const saving = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const blocks = project.lanes.flatMap(lane => lane.plans.flatMap(plan =>
+    plan.blocks.map(block => ({ ...block, key: [lane.id, plan.path, block.id].join("/") }))));
+
+  async function save(patch: TeamDirection) {
+    if (saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const current = getTeams().find(team => team.id === project.id);
+      const latest = current ? current.direction : project.direction;
+      const { priority, autonomy, hold, releaseFreeze, polishStopped } = latest ?? {};
+      await saveTeamDirection(project.id, {
+        ...(priority && { priority }), ...(autonomy && { autonomy }), ...(hold !== undefined && { hold }),
+        ...(releaseFreeze && { releaseFreeze }), ...(polishStopped !== undefined && { polishStopped }), ...patch,
+      });
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not save direction.");
+    } finally {
+      saving.current = false;
+      setBusy(false);
+    }
+  }
+
+  return <article className="leave-project">
+    <header>
+      <h3>{project.name}</h3>
+      <fieldset className="leave-settings" aria-label={project.name + " direction"} disabled={busy}>
+        <Options name="Priority" choices={["push", "maintain", "park"]} value={direction?.priority}
+          onChange={priority => void save({ priority })} />
+        <Options name="Autonomy" choices={["explore", "build", "health", "leave"]} value={direction?.autonomy}
+          onChange={autonomy => void save({ autonomy })} />
+        <button type="button" aria-pressed={!!direction?.hold} onClick={() => void save({
+          hold: direction?.hold ? null : { at: new Date().toISOString(), by: "owner" },
+        })}>{direction?.hold ? "Release hold" : "Hold here"}</button>
+      </fieldset>
+    </header>
+    {error && <p role="alert">{error}</p>}
+    <div className="leave-columns">
+      <section>
+        <h4>Authorized work</h4>
+        {!project.lanes.length && <p>No live leads or authorized proposals.</p>}
+        {project.lanes.map(lane => <div className="leave-lane" key={lane.id}>
+          <strong>{lane.name}</strong>
+          {!!lane.leads.length && <p>Lead · {lane.leads.map(lead => lead.name).join(", ")}</p>}
+          {!!lane.leads.length && !lane.plans.length && <p>No active plan found.</p>}
+          {lane.plans.map(plan => <div key={plan.path}>
+            <p title={plan.path}>{plan.title}</p>
+            {plan.blocks.length ? <ul>{plan.blocks.map(block => <li key={block.id}>{block.title}</li>)}</ul>
+              : <p>No remaining blocks recorded.</p>}
+          </div>)}
+          {lane.proposals.map(proposal => <div key={proposal.id} className="leave-proposal">
+            <p><strong>{proposal.title}</strong> · Authorized{proposal.promise && " to " + proposal.promise.kind}</p>
+            {proposal.promise?.acceptanceScene && <p>Acceptance · {proposal.promise.acceptanceScene}</p>}
+            {proposal.promise?.completionCondition && <p>Completion · {proposal.promise.completionCondition}</p>}
+          </div>)}
+        </div>)}
+      </section>
+      <section>
+        <h4>Likely stopping points</h4>
+        {blocks.length ? <dl>{blocks.map(block => <div key={block.key}>
+          <dt>{block.title}</dt><dd>{block.nextGate ?? "No gate recorded"}</dd>
+        </div>)}</dl> : <p>No block gates recorded.</p>}
+      </section>
+      <section>
+        <h4>Max spend</h4>
+        {Array.isArray(project.spendCap) ? <dl>{project.spendCap.map(cap => <div key={cap.laneId + "/" + cap.proposalId}>
+          <dt>{cap.title}</dt><dd>{cap.label}</dd>
+        </div>)}</dl> : <p>{project.spendLabel}</p>}
+      </section>
+    </div>
+  </article>;
+}
+
+export function BoringLeaveSheet({ project, onClose }: { project?: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [projects, setProjects] = useState<LeaveProject[]>();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setProjects(undefined);
+    setError("");
+    void fetchLeaveDigest({ project, signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setProjects(data.projects); })
+      .catch(error => { if (!controller.signal.aborted) setError(error.message); });
+    return () => controller.abort();
+  }, [project]);
+
+  function close() {
+    dialog.current?.close();
+    onClose();
+  }
+
+  return <dialog ref={dialog} className="leave-sheet" aria-labelledby="leave-sheet-title" onCancel={event => {
+    event.preventDefault();
+    close();
+  }}>
+    <header className="leave-sheet-header">
+      <h2 id="leave-sheet-title">Before you leave</h2>
+      <button type="button" onClick={close} autoFocus>Close</button>
+    </header>
+    <div className="leave-sheet-body">
+      {error && <p role="alert">{error}</p>}
+      {!error && !projects && <p role="status">Loading authorized work…</p>}
+      {projects?.length === 0 && <p>No projects found.</p>}
+      {projects?.map(item => <LeaveProjectCard key={item.id} project={item} />)}
+    </div>
+  </dialog>;
+}

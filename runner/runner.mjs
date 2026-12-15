@@ -91,9 +91,12 @@ export function validateCreate({ model, cwd, meta = {} }) {
 // so every agent id/team/lane/role is overwritten from its own meta. The per-agent token (X1a) is set from the runner's
 // memory only, and an inherited one (the runner was started from an agent's shell) is always dropped first: a child
 // never carries another agent's token. Workers also get the provider-neutral git gate on PATH (idea-888).
-export function agentEnv(id, meta = {}, base = process.env, { token, cwd } = {}) {
+export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir } = {}) {
   const env = { ...base, VS_AGENT_ID: id, PASEO_AGENT_ID: id };
   delete env.VS_AGENT_TOKEN;
+  // --dir can put the authoritative agent logs outside the default runner home.
+  if (agentDir) env.VS_RUNNER_AGENT_DIR = path.resolve(agentDir);
+  else delete env.VS_RUNNER_AGENT_DIR;
   delete env.VS_PLUGIN_LOG; // a polluted parent must not make an agent's own plugin log to stderr
   if (typeof token === 'string' && token) env.VS_AGENT_TOKEN = token;
   for (const [k, v] of [['VS_TEAM', meta.team], ['VS_LANE', meta.lane], ['VS_ROLE', meta.role ?? meta.labels?.role], ['VS_ORD', meta.ord], ['VS_PROFILE', meta.profile]]) {
@@ -149,7 +152,7 @@ export function adminOnlyProfile(name) {
 }
 // Meta an agent caller may never set, on `meta.*` or `meta.labels.*` (every key server/identity.mjs, lead-handoff.mjs and
 // agent-duties.ts read for privilege: role, lane, team, ord, parent, digest, orphan, retirement markers).
-export const PROTECTED_META_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile'];
+export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'ord', 'profile'];
 // idea-629: `schedule` / `scheduleName` mark a schedule-spawned agent (server/schedules.mjs execute); only the VS server sets them.
 // idea-1046: digestTurn (agent-duties.ts DIGEST_TURN_LABEL) is a digest marker like digestFor, so a meta patch may not set it either.
 // idea-1205: vs.route (the spawn hook's route, server/hooks/agent-duties.ts ROUTE_LABEL) is read by server/verdict.mjs
@@ -158,7 +161,8 @@ export const PROTECTED_META_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'pro
 // skips its model/mode backstop). Its only writers are the spawn hook path (createAgent) and admin label writes (no caller).
 // idea-1798: vs.claude-cross (review-writer.mjs CLAUDE_CROSS_LABEL) likewise: the hook's record that a Claude reviewer was
 // allowed on Claude-written work; agent.created queues the Gemini spot-check from it.
-export const PROTECTED_LABEL_KEYS = ['role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
+// Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
+export const PROTECTED_LABEL_KEYS = ['unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 /**
  * idea-1205: labels only the before("agent.create") spawn hook writes. Not in STRIPPED_SPAWN_LABELS: an agent's spawn reaches
  * this runner only from the VS server after the hook ran there (idea-1214: bearer + agent headers, server.mjs POST /agents),
@@ -203,6 +207,8 @@ export function scheduleOf(meta = {}) {
 export function protectedMetaIn(patch = {}) {
   const hit = [];
   for (const k of Object.keys(patch ?? {})) if (PROTECTED_META_KEYS.includes(k) || isHandoffKey(k)) hit.push(k);
+  // A falsy labels patch replaces the entire map instead of merging it.
+  if (Object.hasOwn(patch ?? {}, 'labels') && (!patch.labels || typeof patch.labels !== 'object' || Array.isArray(patch.labels))) hit.push('labels');
   for (const k of Object.keys(patch?.labels ?? {})) if (isProtectedLabel(k)) hit.push(`labels.${k}`);
   return hit.length ? hit : null;
 }
@@ -1092,7 +1098,7 @@ export class Runner {
     };
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { token: this.tokenFor(id), cwd }), model, cwd, meta, systemPrompt, emit, resume, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, history: () => this._primer(id),
         onExit: (info) => {
           if (entry.parked) return; // stopped on purpose; the log already says parked
           entry.status = 'exited';

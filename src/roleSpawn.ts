@@ -7,9 +7,11 @@
 import { LEGACY_SPAWN_REASONS, PROVIDER_DISPLAY_NAME, SPAWN_REASON, formatSoftReason, routeSoftReason, routeWhy } from "../server/spawn-reason.mjs";
 import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from "../server/coordinator-profiles.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { modelRows, HOSTED_POOLS, ROUTE_POOLS, resolveRegisteredModel, reviewModelRequiresTierA, sharedPoolAllows, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
+import { modelRows, familyOfProviderModel, HOSTED_POOLS, ROUTE_POOLS, resolveRegisteredModel, reviewModelRequiresTierA, sharedPoolAllows, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { rankSpill, roleRungs } from "../server/headroom-spill.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { REVIEWABLE_ROLES } from "../server/review-rule.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
 
 /** Same shape as routeOverrideLabel in server/route-override.mjs (no .d.ts for it; test/r1-fix-ui-r2-spawn.test.mjs pins parity). */
@@ -173,9 +175,9 @@ function roleChoices(role: RoleLike, ladder: LadderLike | undefined, stakes: str
       && inheritedCoordinatorProfile(roleKey, lane, profile.name) !== profile.name)
     : [];
   const tierOf = (provider: string) => coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
-  const candidateOf = (provider: string) => {
+  const candidateOf = (provider: string, writers: string[] = []) => {
     const modelTier = tierOf(provider);
-    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier])[0];
+    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier], { writers })[0];
   };
   return { roleKey, tierOf, candidateOf };
 }
@@ -200,13 +202,20 @@ export function landingPick(
   role: RoleLike,
   ladder: LadderLike | undefined,
   stakes: string,
-  opts: { margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
+  opts: { reviewableWriters?: QuotaCaps["reviewableWriters"]; margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: readonly string[] | Record<string, string | boolean>; unknown?: readonly string[]; kind?: string; override?: Override | null; roleKey?: string; lane?: string } = {},
 ): { provider: string; model: string; via: string; allCapped: boolean; refused?: boolean; detail?: string } {
   const disabled = new Set(opts.disabled);
   const ov = opts.override && !disabled.has(opts.override.provider) ? opts.override : null;
   const capped = opts.capped ?? [];
   const choices = roleChoices(role, ladder, stakes, opts.roleKey, opts.lane);
   const { candidateOf } = choices;
+  const covered = REVIEWABLE_ROLES.has(choices.roleKey)
+    ? opts.reviewableWriters?.[stakes] ?? opts.reviewableWriters?.normal
+    : undefined;
+  const lacksReviewer = (provider: string, model: string) =>
+    covered !== undefined && !covered.includes(familyOfProviderModel(provider, model));
+  const noReviewer = (provider: string, model: string) =>
+    ({ provider, model, via: "refused (no eligible reviewer)", allCapped: false, refused: true });
   const modelOf = (provider: string) => candidateOf(provider)?.model ?? "";
   let overrideModel = "";
   if (ov) {
@@ -216,6 +225,7 @@ export function landingPick(
       return { provider: ov.provider, model, via: `refused (${refusal})`, allCapped: false, refused: true };
     }
     if (!capped.includes(ov.provider)) {
+      if (lacksReviewer(ov.provider, model)) return noReviewer(ov.provider, model);
       return { provider: ov.provider, model: overrideModel, via: ov.model ? "override" : "override (provider, ladder model)", allCapped: false };
     }
     // Capped review pins stay in their original provider family.
@@ -235,10 +245,24 @@ export function landingPick(
 
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
   const walk = providers;
-  const { pick: candidate } = rankSpill(walk.map(pool => ({
-    pool, ...candidateOf(pool), margin: opts.margins?.[pool],
-    quota: { softOverQuota: softMap.has(pool) }, exclude: capped.includes(pool) && "capped",
-  })), { unknownSet });
+  const excluded: string[] = [];
+  const rank = () => rankSpill(walk.map(pool => {
+    const rung = candidateOf(pool, excluded);
+    return {
+      pool, ...rung, margin: opts.margins?.[pool],
+      quota: { softOverQuota: softMap.has(pool) },
+      exclude: (capped.includes(pool) && "capped") || (excluded.length > 0 && !rung && "review-coverage"),
+    };
+  }), { unknownSet }).pick;
+  let candidate = rank();
+  const firstCandidate = candidate;
+  while (candidate && lacksReviewer(candidate.pool, candidate.model ?? "")) {
+    const family = familyOfProviderModel(candidate.pool, candidate.model);
+    if (ov || excluded.includes(family)) return noReviewer(candidate.pool, candidate.model ?? "");
+    excluded.push(family);
+    candidate = rank();
+  }
+  if (!candidate && firstCandidate) return noReviewer(firstCandidate.pool, firstCandidate.model ?? "");
   const pick: string | undefined = candidate?.pool;
   if (pick) {
     const skipped = ov ? [`${providerName(ov.provider)} capped`] : [];
@@ -262,7 +286,7 @@ export function landingPick(
     // The hook keeps the caller's model only when it belongs to the hop target's family; this badge has no family table, so it shows the ladder model.
     // C fu2 m2: the badge is the short label ("soft" / failover (...)); the soft detail rides the tooltip (`detail`).
     const via = skipped.length ? (soft ? "soft" : `failover (${skipped.join(", ")} → ${providerName(pick)})`) : "ladder";
-    return { provider: pick, model: candidate.model ?? "", via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
+    return { provider: pick, model: candidate.model ?? "", via: excluded.length ? "failover (no eligible reviewer)" : via, allCapped: false, ...(soft ? { detail: `${detail.join("; ")}. Runs on ${providerName(pick)}.` } : {}) };
   }
 
   // Keep the diagnostic provider for the all-capped badge. Admission refuses this route.
@@ -274,12 +298,12 @@ export function landingPick(
 }
 
 /** The caps a New Agent / Add Buddy badge walks: GET /__vibesquad/roles `capped`, `disabled`, `softCapped`, `quotaUnknown` (C fu1 L2). */
-export type QuotaCaps = { margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: Record<string, string | boolean>; quotaUnknown?: readonly string[] };
+export type QuotaCaps = { reviewableWriters?: Record<string, readonly string[]>; margins?: Record<string, number>; capped?: readonly string[]; disabled?: readonly string[]; softCapped?: Record<string, string | boolean>; quotaUnknown?: readonly string[] };
 
 /** C fu1 L2: where a role row lands, fed from the roles GET's capped + soft-capped + no-row families (server/roles-api.mjs
  *  quotaRouteState, the spawn hook's list), so the badge names the provider the server routes to at the soft line too. */
 export function roleLandingPick(roleKey: string, role: RoleLike, ladder: LadderLike | undefined, stakes: string, override: Override | null, quota: QuotaCaps = {}, kind?: string, lane?: string) {
-  return landingPick(role, ladder, stakes, { margins: quota.margins, capped: quota.capped ?? [], disabled: quota.disabled, softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
+  return landingPick(role, ladder, stakes, { reviewableWriters: quota.reviewableWriters, margins: quota.margins, capped: quota.capped ?? [], disabled: quota.disabled, softCapped: quota.softCapped, unknown: quota.quotaUnknown, kind, override, roleKey, lane });
 }
 
 /** Admission refuses a spawn while every eligible provider is capped. */

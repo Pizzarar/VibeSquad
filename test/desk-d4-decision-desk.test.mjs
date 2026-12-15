@@ -121,6 +121,7 @@ stub("useBotFace.mjs", `export const useTheme = () => "dark";`);
 stub("railCheckin.mjs", `export const runCheckin = async () => "send";`);
 
 const adeSrc = readFileSync(join(ROOT, "src", "BoringAde.tsx"), "utf8");
+stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 const adeCode = transformSync("BoringAde.tsx", adeSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
