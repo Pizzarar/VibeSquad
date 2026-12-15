@@ -193,6 +193,9 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [pitching, setPitching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [message, setMessage] = useState("");
+  const [pitchError, setPitchError] = useState("");
+  const [slateError, setSlateError] = useState("");
+  const pitchErrorId = useId();
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
   const [slateOpen, setSlateOpen] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
   const slateId = useId();
@@ -314,6 +317,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     lock.current = true;
     setBusy(true);
     setError("");
+    if (patch.slate !== undefined) setSlateError("");
     try {
       const { room } = await conference.edit(id, patch);
       setRoom(room);
@@ -321,7 +325,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
       if (patch.slate !== undefined) setSlateDraft(null);
       if (patch.title !== undefined || patch.slate !== undefined) setGraduated(false);
       if (patch.title !== undefined) setRename(null);
-    } catch (error) { setError(errorText(error)); }
+    } catch (error) {
+      if (patch.slate !== undefined) setSlateError(errorText(error));
+      else setError(errorText(error));
+    }
     finally { setBusy(false); lock.current = false; }
   }
 
@@ -331,13 +338,14 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     setGraduated(false);
     setPitching(true);
     setError("");
+    setPitchError("");
     setMessage("");
     try {
       const { room } = await conference.pitch(id, message.trim());
       setRoom(room);
     } catch (error) {
       setMessage(message);
-      setError(errorText(error));
+      setPitchError(errorText(error));
     }
     finally { setPitching(false); lock.current = false; }
   }
@@ -434,7 +442,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
             <div id={slateId} hidden={!slateOpen}>
               {room.slateFlagged && <p className="conf-warning">Finalizer did not return a valid slate block; previous slate kept</p>}
               <form onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
-                <textarea aria-label="Room Slate" rows={4} maxLength={3200} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
+                <textarea aria-label="Room Slate" rows={4} aria-describedby={slateError ? `${slateId}-error` : undefined} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
+                {slateError && <p id={`${slateId}-error`} className="conf-warning" role="alert">{slateError}</p>}
                 <button disabled={locked || slateDraft === null || slateDraft === room.slate}>Save slate</button>
               </form>
             </div>
@@ -475,7 +484,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               scrollToLatest();
             }}>Jump to latest ↓</button>}
             <form onSubmit={e => { e.preventDefault(); void pitch(); }}>
-              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} maxLength={4000} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
               <button className="conf-primary" disabled={locked || !lineup.length || !message.trim()}>Pitch</button>
               {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
             </form>

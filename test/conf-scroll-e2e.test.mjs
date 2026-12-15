@@ -88,7 +88,13 @@ for (const { phone, theme } of [
         if (pathname.endsWith("/council/seats")) return route.fulfill({ json: { ok: true, seats: lineup.map(seat => ({ ...seat, available: true })) } });
         if (pathname.endsWith("/conference/rooms")) return route.fulfill({ json: { ok: true, rooms: [room] } });
         if (pathname.endsWith("/conference/rooms/scroll-qa")) {
-          if (request.method() === "PATCH") Object.assign(room, request.postDataJSON());
+          if (request.method() === "PATCH") {
+            const patch = request.postDataJSON();
+            if (patch.slate.length > 200_000) {
+              return route.fulfill({ status: 400, json: { error: "Slate exceeds the server limit" } });
+            }
+            Object.assign(room, patch);
+          }
           return route.fulfill({ json: { ok: true, room } });
         }
         return route.fulfill({ json: { ok: true } });
@@ -185,14 +191,24 @@ for (const { phone, theme } of [
       await screen.evaluate(el => { el.scrollTop = el.scrollHeight; });
       assert.ok(Math.abs((await screen.locator(".conf-slate").boundingBox()).y) <= 1, "Slate sticks at the top");
       if (phone) await slate.click();
+      assert.equal(await slateBox.getAttribute("maxlength"), null);
+      const oversizedSlate = "a".repeat(200_001);
+      await slateBox.fill(oversizedSlate);
+      const saveSlate = screen.getByRole("button", { name: "Save slate" });
+      await saveSlate.click();
+      const slateAlert = screen.locator(".conf-slate").getByRole("alert").filter({ hasText: "Slate exceeds the server limit" });
+      await slateAlert.waitFor();
+      assert.equal(await slateBox.inputValue(), oversizedSlate);
+      assert.equal(room.slate, initialSlate);
       await slateBox.fill("Save the updated pilot summary.");
       await slate.click();
       assert.equal(await slate.getAttribute("aria-expanded"), "false");
       await slate.click();
       assert.equal(await slateBox.inputValue(), "Save the updated pilot summary.");
       const saved = page.waitForResponse(res => res.request().method() === "PATCH");
-      await screen.getByRole("button", { name: "Save slate" }).click();
+      await saveSlate.click();
       assert.equal((await saved).status(), 200);
+      await slateAlert.waitFor({ state: "hidden" });
       assert.equal(room.slate, "Save the updated pilot summary.");
       assert.equal(await slateBox.inputValue(), room.slate);
 
