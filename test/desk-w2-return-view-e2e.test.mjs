@@ -16,7 +16,7 @@ const status = { budgetTracked: false, budget: "not tracked yet", stoppedAtBudge
 const projects = [
   {
     projectId: "studio", name: "Studio",
-    status: { ...status, held: true, blockedCount: 1 },
+    status: { ...status, held: true, blockedCount: 1, budgetTracked: true, budget: "Cap $50.00 · Spent $50.00", stoppedAtBudget: true },
     playable: [{ kind: "version", versionId: "pv_preview1", label: "Level preview", href: "https://example.org/level", status: "ready" }],
     decisions: { openCount: 1, recentCount: 1 },
     changes: [{ plan: "docs/PLAN_LEVEL_PREVIEW.md", entries: [
@@ -25,7 +25,7 @@ const projects = [
     ] }],
   },
   {
-    projectId: "garden", name: "Garden", status: { ...status, budgetTracked: true },
+    projectId: "garden", name: "Garden", status,
     playable: [{ kind: "storybook", label: "Storybook", href: "/?sb=garden" }],
     decisions: { openCount: 0, recentCount: 0 },
     changes: [],
@@ -87,7 +87,9 @@ for (const theme of ["dark", "light"]) {
       const storybook = garden.getByRole("link", { name: "Storybook" });
       assert.equal(await storybook.getAttribute("href"), "/?sb=garden");
       assert.equal(await storybook.getAttribute("target"), null);
-      assert.equal(await garden.locator("footer").count(), 0);
+      await garden.getByText("Budget not tracked yet", { exact: true }).waitFor();
+      await studio.getByText("Cap $50.00 · Spent $50.00", { exact: true }).waitFor();
+      await studio.getByText("Stopped at budget", { exact: true }).waitFor();
       await studio.getByText("Blocked · 1").waitFor();
       await studio.getByText("Held", { exact: true }).waitFor();
       await page.screenshot({ path: join(screenshotDir, `w2-${theme}.png`), animations: "disabled" });

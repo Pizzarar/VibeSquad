@@ -1,5 +1,6 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { capLabel, projectBudget, trackedCap } from "./desk-budget.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { isLiveAgent, normalizeRoleLabel, resolveAgentIdentity } from "./identity.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
@@ -128,14 +129,6 @@ async function activePlans(root, leadRoots, lane, entries) {
   return plans;
 }
 
-const spendKeys = { maxUsd: "USD", maxUnits: "units", maxTokens: "tokens", maxMinutes: "minutes" };
-function trackedCap(value) {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return { maxUsd: value };
-  return Object.fromEntries(Object.keys(spendKeys)
-    .filter(key => Number.isFinite(value?.[key]) && value[key] >= 0).map(key => [key, value[key]]));
-}
-const capLabel = cap => Object.entries(cap).map(([key, value]) => value + " " + spendKeys[key]).join(" · ");
-
 export async function readLeaveDigest({ project, rootDir, homeDir, backend }) {
   const teams = readTeamsConfig(rootDir).teams;
   const selected = teams.filter(team => !project || lower(team.id) === lower(project));
@@ -164,15 +157,16 @@ export async function readLeaveDigest({ project, rootDir, homeDir, backend }) {
         id: agent.id, name: agent.title || agent.name || agent.id,
       })) };
     }));
-    const schedulerCap = trackedCap(state.projects?.[lower(team.id)]?.spendCap);
+    const budget = projectBudget(state, team.id);
     const promiseCaps = lanes.flatMap(lane => lane.proposals.flatMap(proposal => {
       const limit = trackedCap(proposal.promise?.spendingLimit);
-      return Object.keys(limit).length ? [{ laneId: lane.id, proposalId: proposal.id, title: proposal.title, limit, label: capLabel(limit) }] : [];
+      return limit ? [{ laneId: lane.id, proposalId: proposal.id, title: proposal.title, limit, label: capLabel(limit) }] : [];
     }));
-    const spendCap = Object.keys(schedulerCap).length ? schedulerCap : promiseCaps.length ? promiseCaps : null;
+    const spendCap = budget.cap ?? (promiseCaps.length ? promiseCaps : null);
     const spendLabel = Array.isArray(spendCap) ? spendCap.map(cap => cap.title + " · " + cap.label).join("; ")
-      : spendCap ? capLabel(spendCap) : "no cap tracked yet";
+      : budget.capLabel ?? "no cap tracked yet";
     return { id: team.id, name: team.name || team.id, direction: directionOf(team), spendCap, spendLabel,
+      spend: budget.spend, recordedSpendLabel: budget.spendLabel,
       lanes: lanes.filter(lane => lane.leads.length || lane.proposals.length) };
   })) };
 }

@@ -97,6 +97,7 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
         {Array.isArray(project.spendCap) ? <dl>{project.spendCap.map(cap => <div key={cap.laneId + "/" + cap.proposalId}>
           <dt>{cap.title}</dt><dd>{cap.label}</dd>
         </div>)}</dl> : <p>{project.spendLabel}</p>}
+        {project.recordedSpendLabel && <p>{project.recordedSpendLabel}</p>}
       </section>
     </div>
   </article>;

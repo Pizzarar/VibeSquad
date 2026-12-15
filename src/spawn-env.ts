@@ -16,6 +16,9 @@ export function spawnEnvFor(
   if (stakes) env.VS_STAKES = stakes;
   const override = (labels?.["vs.route-override"] ?? "").trim();
   if (override) env.VS_ROUTE_OVERRIDE = override;
+  if (labels?.["vs.profile-derived"]) env.VS_PROFILE_DERIVED = labels["vs.profile-derived"];
+  if (labels?.["vs.override-reason"]) env.VS_OVERRIDE_REASON = labels["vs.override-reason"];
+  if (labels?.["vs.override-auth-ref"]) env.VS_OVERRIDE_AUTH_REF = labels["vs.override-auth-ref"];
   const rawProvider = (provider ?? labels?.provider ?? "").trim().toLowerCase();
   const providerId = providerOfRouteName(rawProvider.split("/")[0]);
   if (PROVIDERS[providerId]?.commandHook === "drain") {

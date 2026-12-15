@@ -694,7 +694,14 @@ test("1101-11: M2 — resume brief is bounded with thousands of untracked/change
 });
 
 test("1101-12: L2 — superseded worker is archived after a mid-run resume; vs verdict <oldId> follows respawnedAs", async () => {
-  const f = fakeRunner({ id: "rn-l2-old", provider: "antigravity-cli", model: "claude-opus-5-5-high", labels: { profile: "Review" }, timeline: MIDRUN_TIMELINE(AGY_NOTICE) });
+  // This app.js review uses normal stakes. fakeRunner bypasses Tier A Review admission.
+  const f = fakeRunner({
+    id: "rn-l2-old",
+    provider: "antigravity-cli",
+    model: "claude-opus-5-5-high",
+    labels: { profile: "Review", stakes: "normal" },
+    timeline: MIDRUN_TIMELINE(AGY_NOTICE),
+  });
   await emitQuotaWall(f, "rn-l2-old", AGY_NOTICE, { cappedProviders: [AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   const newId = f.created[0].id;

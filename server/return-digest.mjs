@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { projectBudget } from "./desk-budget.mjs";
 import { collectOpenDecisions, readSquadLog } from "./decisions.mjs";
 import { listEvidence } from "./evidence.mjs";
 import { readInboxCards } from "./inbox.mjs";
@@ -126,8 +127,11 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       playableResults(team, portfolio ? -Infinity : cutoff, options, teams, noteCounts),
     ]);
     const direction = directionOf(team);
-    const projectState = Object.hasOwn(scheduler.projects, key) ? scheduler.projects[key] : null;
-    const work = Object.values(scheduler.work).filter(item => item.project.toLowerCase() === key);
+    const projectState = Object.hasOwn(scheduler.projects ?? {}, key) ? scheduler.projects[key] : null;
+    const work = Object.values(scheduler.work ?? {}).filter(item => item.project.toLowerCase() === key);
+    const budget = projectBudget(scheduler, id);
+    const budgetTracked = Boolean(budget.cap || budget.spend);
+    const stoppedAtBudget = work.some(item => item.stopReason === "spend-cap");
     const blocked = work.filter(item => item.state === "blocked").length;
     const open = decisions.filter(item => item.squad.toLowerCase() === key);
     return {
@@ -139,7 +143,8 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
         held: Boolean(direction.hold || projectState?.held || (portfolio && work.some(item => item.state === "held"))),
         ...(portfolio && { running: work.some(item => item.state === "active") }),
         blockedCount: blocked,
-        budgetTracked: false, budget: "not tracked yet", stoppedAtBudget: null,
+        budgetTracked, budget: budget.label || "not tracked yet",
+        stoppedAtBudget: budgetTracked || stoppedAtBudget ? stoppedAtBudget : null,
       },
     };
   }));

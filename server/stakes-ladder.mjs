@@ -7,7 +7,8 @@ import { customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, is
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
-export const STAKES_VALUES = ["tierA-security", "tierA-invariant", "normal", "mechanical"];
+import { STAKES_VALUES } from "./risk-classifier.mjs";
+export { STAKES_VALUES };
 
 export { DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER };
 export { reviewModelRequiresTierA } from "./provider-registry.mjs";

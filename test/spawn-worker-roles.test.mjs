@@ -173,13 +173,13 @@ test("H1: role spawn + caller provider/model stamps vs.route-override and pre-fi
   }
 });
 
-test("H1: no override = no label; a caller-forged vs.route-override is stripped; old names never get it", async () => {
+test("H1: no override = no label; Review label attempts reach the hook; old names never get it", async () => {
   {
     const { ctx, creates } = ctxFor();
     await spawn(ctx, { profile: "Review", labels: { "vs.route-override": "provider=claude" } });
-    assert.equal(creates[0].labels["vs.route-override"], undefined);
+    assert.equal(creates[0].labels["vs.route-override"], "provider=claude");
     assert.equal(creates[0].config.provider, "antigravity-cli");
-    assert.equal(creates[0].env.VS_ROUTE_OVERRIDE, undefined);
+    assert.equal(creates[0].env.VS_ROUTE_OVERRIDE, "provider=claude");
   }
   {
     const { ctx, creates } = ctxFor();

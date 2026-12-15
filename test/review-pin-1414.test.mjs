@@ -1,6 +1,7 @@
+import "./setup/hermetic.mjs";
+import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 // idea-1414 (a): explicit provider/model pins on review-kind spawns must never reroute across provider families
 // by soft-line or quota logic; hard-capped pins are refused with a clear error; unpinned spawns keep today's failover.
-import "./setup/hermetic.mjs";
 import { PROVIDER_IDS } from "../server/provider-registry.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -69,7 +70,7 @@ function harness({ usage = [], cappedProviders = {} } = {}) {
       prompt: "review this diff",
       ...extra,
     };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
   };
   return { spawn, stop };
 }
@@ -332,7 +333,7 @@ test(
 );
 
 test(
-  "spawn_worker stamps vs.route-override for Review+model=sonnet and vs.provider-pin for legacy Review - Sonnet (strips forged)",
+  "spawn_worker stamps vs.route-override for Review+model=sonnet and vs.provider-pin for legacy Review - Sonnet (forwards label-only attempts)",
   withEnv(async () => {
     const creates = [];
     const ctx = createContext({
@@ -362,10 +363,10 @@ test(
     assert.equal(creates[1].labels[PROVIDER_PIN_LABEL], "1");
     assert.equal(creates[1].env[PROVIDER_PIN_ENV], "1");
 
-    // 3. Forged vs.provider-pin without explicit provider/model is stripped
+    // 3. A label-only attempt reaches the server authorization gate
     await callTool(ctx, "spawn_worker", { title: "R3", profile: "Review - Sonnet", labels: { [PROVIDER_PIN_LABEL]: "1" }, prompt: "check" });
-    assert.equal(creates[2].labels[PROVIDER_PIN_LABEL], undefined);
-    assert.equal(creates[2].env[PROVIDER_PIN_ENV], undefined);
+    assert.equal(creates[2].labels[PROVIDER_PIN_LABEL], "1");
+    assert.equal(creates[2].env[PROVIDER_PIN_ENV], "1");
   }),
 );
 
