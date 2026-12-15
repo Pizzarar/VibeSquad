@@ -1,9 +1,9 @@
 // Owner-only relay. Guest output is data. Only the finalizer's trailing slate
 // fence has structure, and only its contents carry over to the next round.
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep, win32 } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import * as council from "./council-ask.mjs";
@@ -118,6 +118,89 @@ function editDoc(doc, input) {
     if (key === "enabled" && !doc.enabled && input.enabled) doc.sentInRound = null;
     doc[key] = input[key];
   }
+}
+
+function newDoc() {
+  return { id: randomUUID(), addedAt: timestamp(), enabled: true, pinned: false };
+}
+
+function checkDocsTotal(total) {
+  if (total > MAX_ROOM_DOCS_CHARS) {
+    throw new RoomError(400, "room docs exceed the " + MAX_ROOM_DOCS_CHARS.toLocaleString("en-US") + "-character limit");
+  }
+}
+
+// Apply the same policy to the requested name and the real target of any symlink.
+function docName(path) {
+  const name = required(path, "doc path", 200).replaceAll("\\", "/");
+  if (isAbsolute(name) || win32.isAbsolute(name) || /[:\p{Cc}]/u.test(name)
+      || name.split("/").some(part => part.startsWith(".")) || !/\.(md|markdown|txt)$/i.test(name)) {
+    throw new RoomError(400, "expected a visible, squad-relative Markdown or text file");
+  }
+  return name.replace(/\/+/g, "/");
+}
+
+function readSquadDoc(root, path) {
+  const name = docName(path);
+  const target = realpathSync(join(root, name));
+  const rel = relative(root, target);
+  if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
+    throw new RoomError(400, "doc outside squad root");
+  }
+  if (docName(rel) !== rel.split(sep).join("/")) throw new RoomError(400, "invalid doc target");
+  const stat = statSync(target);
+  if (!stat.isFile() || stat.size > MAX_DOC_CHARS * 4) throw new RoomError(400, "invalid doc file or size");
+  const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    // Check the opened file and bound the read even if the file changes during launch.
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino
+        || opened.size !== stat.size || realpathSync(target) !== target) {
+      throw new RoomError(400, "doc changed during launch");
+    }
+    const bytes = Buffer.alloc(stat.size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const count = readSync(fd, bytes, used, bytes.length - used, null);
+      if (!count) break;
+      used += count;
+    }
+    if (used !== stat.size) throw new RoomError(400, "doc changed during launch");
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used));
+    return { name, text };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function launchDocs({ docs = [], docPaths = [] }, squad, resolveSquadRoot) {
+  if (!Array.isArray(docs) || !Array.isArray(docPaths) || docPaths.length > 20) {
+    throw new RoomError(400, "expected docs and docPaths arrays with at most 20 paths");
+  }
+  const result = [];
+  let total = 0;
+  function add(input) {
+    if (!input || typeof input !== "object") throw new RoomError(400, "invalid doc");
+    const doc = newDoc();
+    editDoc(doc, input);
+    total += doc.chars;
+    checkDocsTotal(total);
+    result.push(doc);
+  }
+  docs.forEach(add);
+  if (docPaths.length) {
+    try {
+      const dir = resolveSquadRoot?.(squad);
+      if (!dir || !isAbsolute(dir)) throw new RoomError(400, "unknown squad root");
+      const root = realpathSync(dir);
+      if (!statSync(root).isDirectory()) throw new RoomError(400, "invalid squad root");
+      for (const path of docPaths) add(readSquadDoc(root, path));
+    } catch (error) {
+      if (error instanceof RoomError) throw error;
+      throw new RoomError(400, "cannot read squad doc as UTF-8 text");
+    }
+  }
+  return result;
 }
 
 function validateLineup(lineup, capOpts, minSeats = 1) {
@@ -247,6 +330,7 @@ export function createConferenceRoom(opts = {}) {
       archived: false, slate: "", slateFlagged: false, rounds: [], docs: [], createdAt: timestamp(),
     };
     edit(room, input, opts.capOpts);
+    room.docs = launchDocs(input, room.squad, opts.resolveSquadRoot);
     return write(rooms => {
       if (rooms.length >= CONFERENCE_ROOMS_KEEP) {
         const oldest = rooms.findIndex(r => !running(r));
@@ -274,7 +358,7 @@ export function createConferenceRoom(opts = {}) {
       if (running(current)) throw new RoomError(409, "round in progress");
       const { docs } = current;
       if (docId === undefined) {
-        doc = { id: randomUUID(), addedAt: timestamp(), enabled: true, pinned: false };
+        doc = newDoc();
         docs.push(doc);
       } else {
         const index = docs.findIndex(d => d.id === docId);
@@ -286,10 +370,7 @@ export function createConferenceRoom(opts = {}) {
         doc = docs[index];
       }
       editDoc(doc, input);
-      const total = docs.reduce((sum, d) => sum + d.chars, 0);
-      if (total > MAX_ROOM_DOCS_CHARS) {
-        throw new RoomError(400, "room docs exceed the " + MAX_ROOM_DOCS_CHARS.toLocaleString("en-US") + "-character limit");
-      }
+      checkDocsTotal(docs.reduce((sum, d) => sum + d.chars, 0));
       return current;
     });
     return remove ? { room } : { room, doc };
@@ -440,7 +521,7 @@ export async function handleConference(req, res, ctx) {
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
   const action = /^(?:rooms\/)?([\w-]+)\/(round|stop)$/.exec(path);
   if (path !== "rooms" && !detail && !docs && !action && !graduate) return fail(404, "unknown conference route");
-  const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts });
+  const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
     if (req.method === "GET" && path === "rooms") {
       return ok({ rooms: service.list({ squad: searchParams.get("squad"), includeArchived: searchParams.get("includeArchived") === "1" }) });

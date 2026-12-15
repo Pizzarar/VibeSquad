@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { updateJsonFile } from "../server/file-lock.mjs";
@@ -266,6 +266,76 @@ test("all conference paths refuse non-owners, including verified agents and both
   }
   assert.equal(await handleConference({}, {}, { owner: false, sendJson: (_, code) => code }), 403);
   assert.deepEqual(service.list(), []);
+});
+
+test("owner launch resolves docPaths from the squad registry and stores normalized docs with the lineup", async t => {
+  const registry = join(process.env.VIBESQUAD_HOME, "teams.json");
+  const original = readFileSync(registry);
+  t.after(() => writeFileSync(registry, original));
+  const root = join(opts.baseHome, "alpha");
+  mkdirSync(join(root, "docs"), { recursive: true });
+  writeFileSync(registry, JSON.stringify({ teams: [{ id: "alpha", paths: [root] }] }));
+  service = undefined; // Exercise the middleware's default service and root resolver.
+  const paths = ["docs/plan.MD", "notes.markdown", "text.txt"];
+  for (const path of paths) writeFileSync(join(root, path), " ✓ " + path + "\n");
+  const body = { ...spec, docPaths: ["docs\\plan.MD", ...paths.slice(1)], squadRoot: opts.baseHome };
+  assert.equal((await call("POST", "rooms", body, { "x-vs-agent-id": "rn-test", "x-vs-agent-token": "verified" })).status, 403);
+  assert.equal((await call("POST", "rooms", { ...body, squad: "unknown", squadRoot: root })).status, 400);
+  const response = await call("POST", "rooms", body);
+  assert.equal(response.status, 200, response.error);
+  const { room } = response;
+  assert.equal(room.title, spec.title);
+  assert.deepEqual(room.lineup.map(s => s.model), spec.lineup.map(s => s.model));
+  assert.deepEqual(room.docs.map(({ name, text, enabled, pinned, sentInRound }) =>
+    ({ name, text, enabled, pinned, sentInRound })), paths.map(name =>
+    ({ name, text: " ✓ " + name + "\n", enabled: true, pinned: false, sentInRound: null })));
+  assert.deepEqual((await call("GET", "rooms/" + room.id)).room.docs, room.docs);
+});
+
+test("launch rejects malformed, hidden, escaping, binary and missing docs before storing any room", async () => {
+  const root = join(opts.baseHome, "repo");
+  opts.resolveSquadRoot = () => root;
+  mkdirSync(join(root, ".hidden"), { recursive: true });
+  mkdirSync(join(root, "dir.md"));
+  const outside = join(opts.baseHome, "repo-other");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "out.md"), "outside");
+  symlinkSync(outside, join(root, "link"), "junction");
+  symlinkSync(join(root, ".hidden"), join(root, "alias"), "junction");
+  for (const name of ["ok.md", ".hidden/file.md", ".env", ".env.md", "code.js"]) writeFileSync(join(root, name), "text");
+  writeFileSync(join(root, "binary.md"), "x\0y");
+  writeFileSync(join(root, "bad.txt"), Buffer.from([0xff]));
+  for (const docPaths of [
+    null, "ok.md", [42], [""], ["  "], ["a\0.md"], Array(21).fill("ok.md"),
+    ["../repo-other/out.md"], ["..\\repo-other\\out.md"], ["x/../ok.md"], [join(root, "ok.md")],
+    ["/tmp/a.md"], ["C:\\file.md"], ["\\\\host\\share\\a.txt"], ["link/out.md"], ["alias/file.md"],
+    [".env"], [".env.md"], [".hidden/file.md"], ["code.js"], ["binary.md"], ["bad.txt"], ["dir.md"], ["ok.md", "missing.md"],
+  ]) {
+    assert.equal((await call("POST", "rooms", { ...spec, docPaths })).status, 400, JSON.stringify(docPaths));
+  }
+  for (const dir of [null, join(root, "missing"), join(root, "ok.md")]) {
+    opts.resolveSquadRoot = () => dir;
+    assert.equal((await call("POST", "rooms", { ...spec, docPaths: ["ok.md"] })).status, 400);
+  }
+  assert.deepEqual(service.list(), []);
+});
+
+test("launch enforces file byte, per-doc and combined room limits including inline docs", async () => {
+  opts.resolveSquadRoot = () => opts.baseHome;
+  const full = "a".repeat(200_000);
+  writeFileSync(join(opts.baseHome, "full.md"), full);
+  writeFileSync(join(opts.baseHome, "large.md"), full + "x");
+  writeFileSync(join(opts.baseHome, "huge.md"), full.repeat(4) + "x");
+  writeFileSync(join(opts.baseHome, "extra.txt"), "x");
+  const docs = [{ name: "inline", text: full, enabled: false }];
+  for (const input of [
+    { docPaths: ["large.md"] }, { docPaths: ["huge.md"] },
+    { docPaths: ["full.md", "full.md", "extra.txt"] }, { docs, docPaths: ["full.md", "extra.txt"] },
+  ]) assert.equal((await call("POST", "rooms", { ...spec, ...input })).status, 400);
+  assert.deepEqual(service.list(), []);
+  const { room } = await call("POST", "rooms", { ...spec, docs, docPaths: ["full.md"] });
+  assert.deepEqual(room.docs.map(d => d.chars), [200_000, 200_000]);
+  assert.equal((await call("POST", "rooms/" + room.id + "/docs", { name: "extra", text: "x" })).status, 400);
 });
 
 test("legacy rooms accept owner docs, preserve text on detail and omit it on list", async () => {

@@ -2967,6 +2967,10 @@ async function handleTesterInboxSend(req, res, { rootDir, caller, deliveryClient
 // neither proof is read-only (GET/HEAD, minus isGatedRead). opts.backend: the runner backend (tests); default shared.
 export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   const readOnlyCache = createReadOnlyCache(opts.readOnlyCacheMs);
+  const resolveSquadRoot = (id) => {
+    const project = readTeamsConfig(rootDir).teams.find((team) => team.id === id);
+    return project?.paths?.map((path) => resolveProjectPath(path, rootDir)).find(Boolean);
+  };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
   return (req, res, next) => {
@@ -3061,7 +3065,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         if (!body || typeof body !== "object" || Array.isArray(body)) return null;
         return { ...sanitizeBody(body), title: body.title };
       };
-      return handleConference(req, res, { owner, backend: opts.backend ?? sharedRunnerBackend(), rootDir, sendJson, readBody: readRoomBody, service: opts.conferenceRoom, capOpts: opts.councilCapOpts });
+      return handleConference(req, res, { owner, resolveSquadRoot, backend: opts.backend ?? sharedRunnerBackend(), rootDir, sendJson, readBody: readRoomBody, service: opts.conferenceRoom, capOpts: opts.councilCapOpts });
     }
     if (path === "/__vibesquad/providers" || path.startsWith("/__vibesquad/providers/")) return handleProvidersApi(req, res, { sendJson: (r, status, data) => sendFor(req, r, status, data, rootDir), readBody: readCleanBody });
     switch (path) {
@@ -3166,10 +3170,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/workspace-package-scripts":
         return handleWorkspacePackageScripts(req, res, rootDir, opts);
       case "/__vibesquad/files":
-        return handleFileList(req, res, navRoots(rootDir, opts), sendJson, (id) => {
-          const project = readTeamsConfig(rootDir).teams.find((team) => team.id === id);
-          return project?.paths?.map((path) => resolveProjectPath(path, rootDir)).find(Boolean);
-        });
+        return handleFileList(req, res, navRoots(rootDir, opts), sendJson, resolveSquadRoot);
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
