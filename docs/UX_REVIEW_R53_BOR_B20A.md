@@ -64,3 +64,54 @@ Files: `src/BoringAde.tsx:19-24` (labels), `:72`. Effort: XS.
 M1 is open: the new badges break the breadcrumb and triple the header height in lane chat at 1280×720, and M2 is a clarity defect on the owner's primary jobs. Contrast, Overview fit, and menu keyboard/focus/Escape behavior are good.
 
 VERDICT: FAIL 0/2/5
+
+---
+
+# r2 — fix round 1 (`eac560aa`)
+
+Reviewer: UX Reviewer (Sonnet 5.5), 2026-12-15. Same method as above (built `dist/`, `?demo=1`, fixture Squad registry). Matrix: dark/light × 1280×720/1920×1080 × owner/read-only, plus mixed fixtures (Held only, Park only, Frozen only, Autonomy Leave, Autonomy Health, Build+Maintain = none). Scripts/logs: `~/.cache/vs-test-tmp/bor-b20a-ux2/` (`run.mjs`, `mixed.mjs`, `shots/log.txt`). Shots: `artifacts/ux-review-bor-b20a/r2/`.
+
+## R53 finding status
+
+| R53 | Result | Evidence |
+|---|---|---|
+| M1 header breaks in lane chat at 1280 | **CLOSED** | Header 53px (= no-direction baseline) with all four signals, long release name, read-only, dark and light, 1280 and 1920. Crumb keeps the lane (`Vib… › UI Bois › Lead`), no overlap or off-right overflow. Overview header 48px everywhere. `owner-dark-1280-chat.png`. |
+| M2 no scope / ambiguous words | **PARTLY CLOSED → new M1 below** | Scope label (`VibeSquad direction:`), `Priority push/park`, and hold author+time in the tooltip (`by owner since Dec 14, 2026, 9:00 PM ET`) all present. But the wording now often cannot be seen (see M1). |
+| m1 chat vs Overview affordance | CLOSED | Chat: pill with `›`, click opens Overview (verified). Overview: plain text with divider next to the tabs. |
+| m2 second header row at 1920 | CLOSED | 53px single row. |
+| m3 read-only popover | MOSTLY CLOSED | Trigger reads `Direction · Owner only`; selected Priority/Autonomy are full-contrast plain chips (`read-only-light-1280-menu-open.png`); dialog is a tab stop (verified: Tab from trigger lands on `role=dialog`; Esc closes and returns focus to trigger). Leftover: n1. |
+| m4 dialog ARIA | CLOSED | `role="dialog"`, `aria-label="Project direction"`, `aria-haspopup="dialog"`, `aria-expanded` toggles, `aria-controls` when open, `role="status"` on the owner-only message. |
+| m5/O2 autonomy | CLOSED | `Leave`/`Health` show `Autonomy: Leave/Health`; `Build`/`Explore` silent (fixture "Build+Maintain" renders no chip, header 48px). |
+| Contrast ≥ 4.5:1 | PASS | Chat chip 14.92 dark / 14.79 light (opaque bg 29,29,38 / 240,238,234). Overview text is the standard topbar text colour on the translucent topbar (my script's 18.7 / 1.2 there is an artefact of the `color()` bg value, visually fine). Owner menu and focus ring 2px accent unchanged. |
+| Menu keyboard / viewport | PASS | Popover stays in viewport at 1280×720 (y 119–547 owner, 138–586 read-only). |
+
+## New findings
+
+### Major
+
+**M1 (r2) — The reason text is truncated at every size tested, and at 1280 in chat it is replaced by a bare count.** Job hurt: 3 respond / 5 intervene (the owner must see *Held* and *Park* without hovering). Violates the invariant "nothing that explains WHY is truncated".
+Evidence:
+- Lane chat 1280: chip reads `Direction · 4 ›` — and `Direction · 1 ›` when only **Held**, only **Park**, only **Frozen** or only **Leave** is set (`mixed-light-park-chat.png`, `mixed-dark-frozen-chat.png`). One short word would fit; the count tells the owner nothing, not even that an agent is on hold. The only way to learn it is a hover tooltip (no touch) or a click-through to Overview.
+- Overview 1280: `VibeSquad direction: H…` for a **single** Held signal (`mixed-dark-held-overview.png`); `Long Release direction: Held · Priority p…` (`owner-light-1280-overview-longp.png`) — the priority is cut mid-word, Polish/Frozen invisible; the project name in the breadcrumb is also clipped (`Long Rele.`).
+- Lane chat 1920: `VibeSquad direction: Held · Priori…›` (`owner-light-1920-chat.png`); Polish stopped and Frozen are never visible in chat.
+Cause: `src/BoringAde.tsx:76-87` renders one long string (`${project} direction: …`) whose scope prefix, already shown in the breadcrumb, eats the width; `src/boring.css:1636-1637` swaps it for `Direction · n` at the narrow breakpoint; `:2656-2660` ellipsis-truncates the rest.
+Fix (S): put the highest-severity word first and never hide it — drop the `<project> direction:` prefix from the visible text (keep it in `aria-label`/tooltip; the breadcrumb already names the Squad), and make the narrow form `Held +3` / `Park` (first item + count) instead of `Direction · n`. Alternatively show one small dot/pill per signal with a one-letter-plus-icon form. Add an assertion that with Hold set the word `Held` is visible at 1280 in chat and Overview.
+Files: `src/BoringAde.tsx:59-94`, `src/boring.css:1632-1639, 2656-2665`.
+
+### Minor
+
+**n1 — Read-only dialog: disabled Release hold / Stop polish / Unfreeze at 0.6 opacity** (`read-only-dark-1280-menu-open.png`). Disabled controls are exempt from WCAG, but `Release hold` still reads as an offered action and the state it carries (hold is on) is faint. Show state as text (`Held by owner since …`) instead of a disabled button for read-only. `src/BoringDirectionMenu.tsx` hold button, `src/boringDirection.css:25`. XS.
+
+**n2 — Breadcrumb project name clips at 1280 when the chip is present** (`Vib…` in chat, `Long Rele.` in Overview). The lane is kept (good, M1 closed) but the project is now the sacrificed crumb; the same width fix as M1 (drop the redundant prefix) gives it back. XS.
+
+**n3 — Tab from the read-only dialog leaves it and closes it** (focusin-outside), no focus trap and no announcement; acceptable for a status popover, noted only. XS.
+
+## Owner decisions
+
+- **O3 — Narrow-width chip form.** Recommend `Held +3` (first/most severe item + count). Alt: `Direction · n` as now, accepting that hold is hover-only on laptops.
+
+## Verdict (r2)
+
+R53 M1 (header break, breadcrumb) is closed and the contrast, ARIA, read-only, autonomy and affordance fixes verify. The compact chip overshot: the reason is truncated or reduced to a count at both widths, so the clarity goal of M2 is not met on the common 1280 laptop size.
+
+VERDICT: FAIL 0/1/3
