@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { join } from "node:path";
+import { mkdir, readdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|all]
@@ -29,6 +30,14 @@ async function main() {
   if (!["1h", "3h", "lifecycle", "all"].includes(scenario)) throw new Error("Invalid --scenario");
   if (!["fake-clock", "live"].includes(mode)) throw new Error("Invalid --mode");
   if (keepDirArg !== undefined && keepDirArg.trim() === "") throw new Error("--keep-dir must not be empty");
+  let keepRoot;
+  if (keepDirArg !== undefined && keepDirArg.trim() !== "") {
+    keepRoot = resolve(keepDirArg);
+    await mkdir(keepRoot, { recursive: true });
+    if ((await readdir(keepRoot)).length !== 0) {
+      throw new Error(`--keep-dir must be an empty directory: ${keepRoot}`);
+    }
+  }
   const duration = Number(durationArg);
   if (durationArg !== undefined && (mode !== "live" || !Number.isFinite(duration) || duration <= 0 ||
     duration * 60_000 > 2_147_483_647)) throw new Error("--duration-min requires live mode and a positive duration within the timer limit");
@@ -44,8 +53,8 @@ async function main() {
     for (const name of scenario === "all" ? scenarioNames : [scenario]) {
       const liveMs = mode === "live" ? (durationArg === undefined ? (name === "3h" ? 180 : 60) : duration) * 60_000 : undefined;
       try {
-        const keepDir = keepDirArg === undefined ? undefined
-          : scenario === "all" ? join(keepDirArg, name) : keepDirArg;
+        const keepDir = keepRoot === undefined ? undefined
+          : scenario === "all" ? join(keepRoot, name) : keepRoot;
         const result = await runStudioScenario(name, { liveMs, keepDir });
         results.push({ status: "PASS", ...result, ...(liveMs !== undefined && { wallClockMinutes: liveMs / 60_000 }) });
       } catch (error) {
