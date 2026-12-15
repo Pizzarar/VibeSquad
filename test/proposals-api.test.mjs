@@ -64,9 +64,10 @@ test("owner can list, show, accept, reject and overrule", async () => {
   const result = await request(owner, 200, { body: { ...body, patch: { id: "d", status: "overruled" } } });
   assert.equal(result.dissent.status, "overruled");
   const doc = await request(owner, 200, { query: target });
-  assert.deepEqual(doc.proposals, [result.proposal]);
+  const projected = { ...result.proposal, authorizationState: "none" };
+  assert.deepEqual(doc.proposals, [projected]);
   assert.deepEqual(await request(owner, 200, { query: { ...target, id: "one" } }),
-    { ok: true, laneId: "ui", proposal: result.proposal });
+    { ok: true, laneId: "ui", stage: "exploring", proposal: projected });
 });
 
 for (const id of ["buddy", "lead"]) {
@@ -95,7 +96,7 @@ for (const id of ["buddy", "lead"]) {
       assert.equal(denied.code, "PROPOSAL_OWNER_ONLY");
     }
     assert.equal((await request(headers, 200)).laneId, "ui");
-    assert.deepEqual((await request(headers, 200, { query: { ...target, id } })).proposal, saved.proposal);
+    assert.deepEqual((await request(headers, 200, { query: { ...target, id } })).proposal, { ...saved.proposal, authorizationState: "none" });
   });
 }
 

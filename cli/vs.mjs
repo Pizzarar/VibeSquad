@@ -628,6 +628,7 @@ Usage:
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
   vs proposal list [--lane <lane>] [--team <team>] [--json]
+  vs proposal auth-status [<proposalId>] [--lane <lane>] [--team <team>] [--json]
   vs proposal show <proposalId> [--lane <lane>] [--team <team>] [--json]
   vs proposal set [<proposalId>] [--title <title>] [--summary <text>] [--status <draft|open|accepted|rejected|superseded>] [--ref <prefix:id>...] [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
@@ -2975,14 +2976,29 @@ function proposalDetails(proposal) {
   return lines.join("\n");
 }
 
+function proposalAuthStatus(result) {
+  const eastern = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" });
+  const proposals = result.proposals ?? [result.proposal];
+  const lines = [`Lane ${result.laneId} · stage ${result.stage}`];
+  for (const proposal of proposals) {
+    lines.push(`${proposalLine(proposal)} · ${proposal.authorizationState}`);
+    const auth = proposal.buildAuthorization;
+    if (!auth) continue;
+    lines.push(`  Authorized revision ${auth.revision} by ${auth.authorizedBy.id} at ${eastern.format(new Date(auth.authorizedAt))} ET`);
+    if (auth.revokedAt) lines.push(`  Revoked by ${auth.revokedBy.id} at ${eastern.format(new Date(auth.revokedAt))} ET`);
+    if (auth.note) lines.push(`  ${auth.note}`);
+  }
+  return lines.join("\n");
+}
+
 async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
-  if (!write && sub !== "list" && sub !== "show") {
-    throw new Error("usage: vs proposal list | show | set | compare | assume | dissent (see vs --help)");
+  if (!write && !["list", "show", "auth-status"].includes(sub)) {
+    throw new Error("usage: vs proposal list | show | auth-status | set | compare | assume | dissent (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
-  if (sub !== "list" && sub !== "set" && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
+  if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
 
   const fields = write?.fields ?? [];
   const allowed = new Set(["_", "lane", "team", "teamList", "json", ...fields]);
@@ -3018,6 +3034,7 @@ async function commandProposal(flags) {
 
   let output;
   if (flags.json) output = JSON.stringify(result, null, 2);
+  else if (sub === "auth-status") output = proposalAuthStatus(result);
   else if (sub === "list") output = result.proposals.map(proposalLine).join("\n") || "(no proposals)";
   else if (sub === "show") output = proposalDetails(result.proposal);
   else output = `Saved ${write.record} ${result[write.record].id}\n${proposalLine(result.proposal)}`;
