@@ -647,6 +647,10 @@ export const ROLE_PACKS = {
 
 interface TeamDef {
   id: string;
+  direction?: {
+    polishStopped?: boolean;
+    releaseFreeze?: { commit: string; release?: string; items?: string[] };
+  };
   name?: string;
   vibeMode?: boolean;
   lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
@@ -1394,6 +1398,20 @@ export function laneBriefBlock(root: string, lane: string): string {
     defangPromptFences(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
     `--- END docs/brainstorm/${lane}.md ---`,
   ].join("\n");
+}
+
+function directionLine(direction: TeamDef["direction"]): string {
+  const rules = [];
+  if (direction?.polishStopped === true) {
+    rules.push('polishStopped=true — discretionary polish is stopped. Non-bug inbox accepts require --owner-go "<ref>".');
+  }
+  const freeze = direction?.releaseFreeze;
+  if (freeze?.commit) {
+    rules.push(`releaseFreeze=${freeze.commit}`);
+    if (freeze.release) rules.push(`release=${freeze.release}`);
+    if (Array.isArray(freeze.items)) rules.push(`items=${freeze.items.length}`);
+  }
+  return rules.length ? `Direction: ${rules.join(" ").replace(/\s+/g, " ")}` : "";
 }
 
 /** The safe-slug used for `docs/lanes/<lane>/` artifact folders (SPEC.md + TASKS.json). */
@@ -3723,6 +3741,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // Squad direction applies even on lanes without artifacts. Refresh it on reused prompts.
+        if (role === "lead" || role === "brainstorm") {
+          const currentSys = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const line = directionLine(spawnTeam?.direction);
+          const clean = currentSys.replace(/^<!-- vibesquad:direction -->\r?\nDirection: .*$/gm, "");
+          if (line || clean !== currentSys) {
+            const block = line ? `<!-- vibesquad:direction -->\n${line}` : "";
+            next.systemPrompt = [clean.trim(), block].filter(Boolean).join("\n\n");
+            bootArtifactChars += block.length;
+            changed = true;
+          }
+        }
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
         // and capped. A read failure must never break the spawn: log it and append nothing.

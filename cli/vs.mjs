@@ -284,6 +284,7 @@ export function parseArgs(argv) {
     "archive",
     "park",
     "accept",
+    "ownerGo",
     "reject",
     "setStatus",
     "card",
@@ -403,6 +404,9 @@ export function parseArgs(argv) {
     if (value === undefined) {
       value = argv[++i];
       if (value === undefined) throw new Error(`--${rawKey} needs a value`);
+    }
+    if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
+      throw new Error("--owner-go needs a non-empty approval reference");
     }
     if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
@@ -607,6 +611,7 @@ Usage:
   vs inbox list [--lane <lane>|bug] [--status <status>] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
+  vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
   vs inbox triage --merge <targetId> <sourceId...> | --bounce <cardId> --lane <newLane> | --archive|--park <cardId...>
     --park sets parkedAt and holds the card out of idle kicks. --accept makes it actionable again.
     Triage is available to the card's Squad leads/Buddies and the owner.
@@ -1194,7 +1199,8 @@ async function commandInbox(flags) {
       if (!INBOX_STATUSES.includes(status)) {
         throw new Error(`inbox triage status must be one of: ${INBOX_STATUSES.join(", ")}`);
       }
-      const res = await viaServer({ action: "update", cardId, patch: { status } });
+      const ownerGo = status === "accepted" ? flags.ownerGo?.trim() : undefined;
+      const res = await viaServer({ action: "update", cardId, patch: { status }, ownerGo });
       process.stdout.write(`${res.card.id} → ${res.card.status}
 `);
       return 0;
