@@ -70,7 +70,7 @@ function rig(t, record = worker) {
     writeLog: async () => {},
   });
   const spawn = opts => callTool(ctx, "spawn_worker", { ...base, ...opts });
-  return { ctx, posts, spawn, create };
+  return { ctx, posts, spawn, create, setPaseo: stop.setPaseo };
 }
 
 test("no identity, wrong Squad, non-lead and fake authority fail closed", async () => {
@@ -103,27 +103,94 @@ test("Review, UX and legacy pins are refused and counted exactly once per attemp
   for (const row of rows) assert.match(row.text, /review-override=refused caller=rn-w cause=missing-(reason|auth)/);
 });
 
-test("only an independent decision timestamp in this Squad authorizes the CLI pin", async t => {
-  const { spawn, ctx, posts } = rig(t);
-  const decision = "2026-12-11T01:02:03.456Z";
-  const other = "2026-12-11T01:02:03.457Z";
-  const self = "2026-12-11T01:02:03.458Z";
-  for (const [ts, type, agent] of [[other, "metric", hub.id], [self, "decision", worker.id], [decision, "decision", hub.id]]) {
-    appendFileSync(file, JSON.stringify({ ts, type, agent, lane, text: "Authorize Review exception", refs: ["fake"] }) + "\n");
+const directive = `review-override-auth caller=${worker.id} lane=${lane}`;
+const hubAgent = { id: hub.id, labels: { role: "lead", team, lane: team } };
+const roster = (...agents) => ({ agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }) } });
+let nextTs = Date.now() - 60_000;
+function logDecision(agent, text = directive, ts = new Date(nextTs++).toISOString(), type = "decision") {
+  appendFileSync(file, JSON.stringify({ ts, type, agent, lane: team, text, refs: ["fake"] }) + "\n");
+  return ts;
+}
+
+test("neither historical prose nor an explicit directive from a peer or retired issuer authorizes Review", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  const peers = [
+    { id: "rn-feature", labels: { team, lane, role: "lead" } },
+    { id: "rn-buddy", labels: { team, lane: team, role: "brainstorm" } },
+    { id: "rn-schedule", labels: { team, lane: team, role: "worker" } },
+    { id: "rn-former", labels: { team, lane: team, role: "former-lead" } },
+    { ...hubAgent, id: "rn-old", title: "(old) Hub" },
+    { ...hubAgent, id: "rn-archived", archivedAt: new Date().toISOString() },
+    { id: "rn-foreign", labels: { team: "foreign", lane: "foreign", role: "lead" } },
+  ];
+  setPaseo(roster(hubAgent, ...peers));
+  for (const { id } of peers) {
+    for (const ref of [logDecision(id, "Approved release"), logDecision(id)]) {
+      await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: ref }), refused);
+      assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
+    }
   }
-  for (const ref of ["fake", other, self, "2026-12-11T01:02:03.459Z"]) {
+  assert.equal(posts.length, 0);
+});
+
+test("decision must be fresh, independent and explicitly scoped to this caller and lane", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(hubAgent));
+  for (const ref of [
+    "fake", new Date(nextTs++).toISOString(), logDecision(worker.id), logDecision("rn-unknown"),
+    logDecision(hub.id, directive, undefined, "metric"), logDecision(hub.id, "Approved release"),
+    logDecision("owner", "Example: " + directive), logDecision(hub.id, directive.replace(worker.id, "rn-other")),
+    logDecision(hub.id, directive.replace(lane, "elsewhere")),
+    logDecision(hub.id, directive, new Date(Date.now() - 15 * 60_000).toISOString()),
+    logDecision("owner", directive, new Date(Date.now() + 60_000).toISOString()),
+  ]) {
     await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: ref }), refused);
     assert.match(audit().at(-1).text, /review-override=refused .*cause=invalid-decision/);
   }
-  await assert.rejects(() => spawn({ provider, overrideAuthRef: decision }), refused);
-  await runAgentVerb("spawn", parseArgs(["--profile", "Review", "--title", "Review test", "--prompt", "check",
-    "--provider", provider, "--model", model, "--override-reason", reason, "--override-auth-ref", decision]), ctx);
-  assert.equal(posts.length, 1);
-  assert.equal(posts[0].meta.labels["vs.override-auth-ref"], decision);
-  assert.equal(posts[0].meta.labels["vs.override-reason"], reason);
-  assert.match(audit().at(-1).text, /review-override-authorized review-override=authorized caller=rn-w auth=decision/);
-  assert.equal(audit().at(-1).reviewOverride.ref, decision);
+  assert.equal(posts.length, 0);
 });
+
+test("a hub authorization fails closed on roster failure, conflict or handoff", async t => {
+  const { spawn, posts, setPaseo } = rig(t);
+  const overrideAuthRef = logDecision(hub.id);
+  const successor = { ...hubAgent, id: "rn-next" };
+  const unavailable = { agents: { list: async () => { throw new Error("offline"); } } };
+  for (const api of [null, unavailable, roster(hubAgent, successor), roster(successor)]) {
+    setPaseo(api);
+    await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef }), refused);
+  }
+  assert.equal(posts.length, 0);
+});
+
+test("a configured hub replaces the default team lane for decision authority", async t => {
+  const teams = join(home, "teams.json");
+  const original = readFileSync(teams);
+  t.after(() => writeFileSync(teams, original));
+  writeFileSync(teams, JSON.stringify({ teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: "hq", hub: true }] }] }));
+  const { spawn, posts, setPaseo } = rig(t);
+  const hq = { id: "rn-hq", labels: { role: "lead", team, lane: "hq" } };
+  setPaseo(roster(hubAgent, hq));
+  await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: logDecision(hub.id) }), refused);
+  await spawn({ provider, overrideReason: reason, overrideAuthRef: logDecision(hq.id) });
+  assert.equal(posts.length, 1);
+  assert.match(audit().at(-1).text, /review-override=authorized .*auth=decision/);
+});
+
+for (const issuer of ["owner", "you", hub.id]) {
+  test(`fresh scoped authorization from ${issuer} permits and audits the CLI pin`, async t => {
+    const { spawn, ctx, posts, setPaseo } = rig(t);
+    setPaseo(roster(hubAgent));
+    const decision = logDecision(issuer);
+    await assert.rejects(() => spawn({ provider, overrideAuthRef: decision }), refused);
+    await runAgentVerb("spawn", parseArgs(["--profile", "Review", "--title", "Review test", "--prompt", "check",
+      "--provider", provider, "--model", model, "--override-reason", reason, "--override-auth-ref", decision]), ctx);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].meta.labels["vs.override-auth-ref"], decision);
+    assert.equal(posts[0].meta.labels["vs.override-reason"], reason);
+    assert.match(audit().at(-1).text, /review-override-authorized review-override=authorized caller=rn-w auth=decision/);
+    assert.equal(audit().at(-1).reviewOverride.ref, decision);
+  });
+}
 
 for (const [auth, record] of [["owner", null], ["overlord", hub]]) {
   test(auth + " requires a reason and cannot bypass writer, Tier A or disabled provider gates", async t => {

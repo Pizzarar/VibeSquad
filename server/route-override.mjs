@@ -70,7 +70,7 @@ const field = value => typeof value === "string" ? value.trim() : "";
 
 // Identity is supplied out of band by the runner backend. Neither parent labels,
 // role claims nor the presence/absence of credentials in a spawn body confer authority.
-export async function reviewOverrideGrant({ caller, team, reason, ref, decisionByOther }) {
+export async function reviewOverrideGrant({ caller, team, reason, ref, authorizeDecision }) {
   const why = field(reason);
   const reference = field(ref);
   const owner = caller?.kind === "owner";
@@ -79,7 +79,7 @@ export async function reviewOverrideGrant({ caller, team, reason, ref, decisionB
   let auth = "";
   if (owner) auth = "owner";
   else if (sameTeam && caller.role === "lead" && caller.overlord === true) auth = "overlord";
-  else if (sameTeam && reference && why && await decisionByOther(reference, id)) auth = "decision";
+  else if (sameTeam && reference && why && await authorizeDecision?.(reference, id)) auth = "decision";
   const cause = !why ? "missing-reason" : auth ? "" : reference ? "invalid-decision" : "missing-auth";
   return { caller: id, reason: why, auth, ref: auth === "decision" ? reference : "", cause };
 }
@@ -98,6 +98,6 @@ export function reviewOverrideMetric(grant, provider, model) {
 
 export function reviewOverrideRefusal(cause) {
   return Object.assign(new Error(
-    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (another agent's Squad decision timestamp).`,
+    `${REVIEW_OVERRIDE_UNAUTHORIZED} (${cause}): omit Review pins or supply overrideReason and owner/Overlord authorization or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes: review-override-auth caller=<agent-id> lane=<lane-id>).`,
   ), { code: REVIEW_OVERRIDE_UNAUTHORIZED, status: 403, spawnRefused: true });
 }

@@ -32,6 +32,7 @@ import {
   isDigestAgent as isDigestIdentity,
   isRetiredAgent,
   isLiveAgent,
+  isRemovedLane,
   formatDisplayTitle,
   isRetiredRole,
   laneCodeFor,
@@ -1289,10 +1290,31 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1
   }
 }
 
-// Log rows have no general-purpose id. Match the exact ISO timestamp printed by
-// vs log, never a substring or a user-supplied refs array. Stream off the event loop.
-async function independentDecision(team: string, ref: string, caller: string): Promise<boolean> {
-  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
+const REVIEW_DECISION_TTL_MS = 15 * 60_000;
+
+// vs-log attributes agents by runner id and the owner's shell by user name.
+// Never treat a runner id as an owner name, or infer authority from the log lane.
+async function reviewDecisionIssuer(paseo: Paseo, team: string, issuer: string): Promise<boolean> {
+  if (!issuer.startsWith("rn-")) return issuer === "owner" || issuer === loadUserSettings().userName;
+  const squad = loadTeams().find(t => t.id === team);
+  const hub = squad?.lanes?.find(l => l.hub === true) ?? squad?.lanes?.find(l => l.id === team);
+  if (!paseo || !hub || isRemovedLane(hub)) return false;
+  const { entries } = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true } });
+  const leads = entries.map((e: { agent: AgentSnap }) => e.agent).filter((a: AgentSnap) =>
+    a.labels?.team === team && a.labels.lane === hub.id && a.labels.role === "lead" &&
+    !/^(1|true)$/i.test(String(a.labels.orphan ?? "").trim()) && !isFormerLeadSnap(a));
+  const { winner, conflict } = resolveLeadWinner(leads);
+  return !conflict && winner?.id === issuer;
+}
+
+// Match the exact ISO timestamp and entire directive. A quoted example, a refs
+// array or a decision for a different caller or target lane grants nothing.
+async function independentDecision(paseo: Paseo, team: string, lane: string, ref: string, caller: string): Promise<boolean> {
+  if (!lane || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
+  const issued = Date.parse(ref);
+  if (!Number.isFinite(issued) || new Date(issued).toISOString() !== ref || issued > Date.now() ||
+      Date.now() - issued >= REVIEW_DECISION_TTL_MS) return false;
+  const directive = `review-override-auth caller=${caller} lane=${lane}`;
   const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
   try {
     for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -1300,9 +1322,11 @@ async function independentDecision(team: string, ref: string, caller: string): P
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
-          row.agent.trim() && row.agent.trim() !== caller) return true;
+          row.agent && row.agent !== caller && row.text === directive) {
+        return await reviewDecisionIssuer(paseo, team, row.agent) && Date.now() - issued < REVIEW_DECISION_TTL_MS;
+      }
     }
-  } catch { /* missing or unreadable log grants nothing */ }
+  } catch { /* unreadable log or unavailable roster grants nothing */ }
   finally { input.destroy(); }
   return false;
 }
@@ -2796,12 +2820,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
           const caller = await reviewCaller?.().catch(() => null);
           const auditLabels = { ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane };
-          const team = teamOf(auditLabels, cwd)?.team || UNASSIGNED_TEAM_ID;
+          const scope = teamOf(auditLabels, cwd);
+          const team = scope?.team || UNASSIGNED_TEAM_ID;
           const grant = await reviewOverrideGrant({
             caller, team,
             reason: reqLabels[OVERRIDE_REASON] ?? env?.VS_OVERRIDE_REASON,
             ref: reqLabels[OVERRIDE_AUTH_REF] ?? env?.VS_OVERRIDE_AUTH_REF,
-            decisionByOther: (ref: string, id: string) => independentDecision(team, ref, id),
+            authorizeDecision: (ref: string, id: string) => independentDecision(paseoApi, team, scope?.lane || "", ref, id),
           });
           const target = splitProviderModel(routeOverride?.provider || provider, routeOverride?.model || config.model);
           logProfileMetric({ ...auditLabels, team }, cwd, reviewOverrideMetric(grant, target.provider, target.model), [grant.caller], { ...grant, ...target });
