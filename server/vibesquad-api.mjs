@@ -7,6 +7,7 @@ import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isTesterCard, testerThreadLines } from "./tester-thread.mjs";
+import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -2456,7 +2457,7 @@ export const TESTER_TELEMETRY_MAX_BYTES = 65536;
 export const TESTER_LOG_LINES_MAX = 200;
 const TESTER_TELEMETRY_MAX_DEPTH = 16;
 const TESTER_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "logLines", "seed", "adapter", "viewport", "engine", "platform"]);
+const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform"]);
 
 /** A forward-compat telemetry value as clean JSON: prototype keys dropped at every depth, control chars out, no non-finite numbers. */
 function cleanTelemetryJson(v, depth = 0) {
@@ -2534,6 +2535,7 @@ function testerReportMarkdown(caller, text, tel) {
   if (tel.scene) facts.push(`- Scene: ${tel.scene}`);
   if (tel.state) facts.push(`- State: ${tel.state}`);
   if (tel.buildHash) facts.push(`- Build: ${tel.buildHash}`);
+  if (tel.versionId) facts.push(`- Version: ${tel.versionId}`);
   if (tel.seed) facts.push(`- Seed: ${tel.seed}`);
   if (tel.engine) facts.push(`- Engine: ${tel.engine}`);
   if (tel.platform) facts.push(`- Platform: ${tel.platform}`);
@@ -2696,8 +2698,12 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const clientReportId = testerClientReportId(body.clientReportId);
     const text = testerText(body.text);
     const fromTelemetry = isPlainObj(body.telemetry);
-    const telemetry = sanitizeTesterTelemetry(fromTelemetry ? body.telemetry : body, { keepUnknown: fromTelemetry });
+    const submittedTelemetry = fromTelemetry ? body.telemetry : body;
+    const telemetry = sanitizeTesterTelemetry(submittedTelemetry, { keepUnknown: fromTelemetry });
     const shot = decodeTesterScreenshot(body); // validated before the card exists: a bad screenshot parks nothing
+    const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
+    if (versionId) telemetry.versionId = versionId;
     if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it

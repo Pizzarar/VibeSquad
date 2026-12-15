@@ -6,7 +6,7 @@
 // Every request goes through the real middleware on a loopback or a Meshnet (non-loopback) socket. Attacker cases are
 // marked "attacker:".
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -527,6 +527,51 @@ describe("attacker: only the local owner or a header-token owner device gains th
     assert.equal((await call({ url: REPORT, method: "GET", local: true, headers: ownerLocal() })).status, 405);
     assert.equal((await call({ url: THREAD, method: "DELETE", local: true, headers: ownerLocal() })).status, 405);
   });
+});
+
+describe("tester report playable versions", () => {
+  for (const [caller, report] of [["owner-playtest", ownerReport], ["bug-tester", testerReport]]) {
+    test(`checks the playable version registry for ${caller} reports`, async () => {
+      const projectDir = join(HOME, "playable-versions", "efi");
+      const registry = join(projectDir, "versions.json");
+      const commit = "a".repeat(40);
+      const versionId = "pv_test_aaaaaa";
+      const registeredId = "pv_test_bbbbbb";
+      const prunedId = "pv_test_cccccc";
+      const createdAt = "2026-12-15T00:00:00Z";
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(registry, JSON.stringify({
+        schemaVersion: 1,
+        versions: [
+          { versionId, commit, status: "ready", createdAt },
+          { versionId: registeredId, commit: "b".repeat(40), status: "ready", createdAt },
+          { versionId: prunedId, commit: "c".repeat(40), status: "pruned", createdAt },
+        ],
+      }));
+
+      const fileReport = async (telemetry) => {
+        const response = await report({ teamId: "EFI", text: "check playable version", telemetry });
+        assert.equal(response.status, 200, response.body);
+        return cardById(response.json().cardId);
+      };
+
+      const matchedCard = await fileReport({ buildHash: commit, versionId: registeredId });
+      assert.equal(matchedCard.telemetry.versionId, versionId);
+      assert.ok(matchedCard.text.includes(`- Build: ${commit}\n- Version: ${versionId}`));
+      assert.equal((await fileReport({ buildHash: commit })).telemetry.versionId, versionId);
+      assert.equal((await fileReport({ versionId: registeredId })).telemetry.versionId, registeredId);
+
+      for (const clientId of ["pv_unregistered_abcdef", prunedId, "bad-id"]) {
+        const card = await fileReport({ buildHash: "ddddddd", versionId: clientId });
+        assert.equal(Object.hasOwn(card.telemetry, "versionId"), false, clientId);
+        assert.doesNotMatch(card.text, /- Version:/);
+      }
+
+      rmSync(registry);
+      const noRegistry = await fileReport({ buildHash: commit, versionId: registeredId });
+      assert.equal(Object.hasOwn(noRegistry.telemetry, "versionId"), false);
+    });
+  }
 });
 
 describe("tester gating is unchanged", () => {
