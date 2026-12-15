@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify, isOwnerInput, wordCount } from '../scripts/audit-owner-stamps.mjs';
+import { classify, classifyComms, detectPriorOptions, isOwnerInput, wordCount } from '../scripts/audit-owner-stamps.mjs';
 
 const cases = {
   'rubber stamp': ['send it', 'Send', 'yeah send it', 'yup send it!', 'go for a send', 'do it', 'yes', 'ok'],
@@ -20,6 +20,108 @@ test('owner input filter and word count', () => {
   assert.equal(isOwnerInput('send it'), true);
   assert.equal(wordCount(' a  b c '), 3);
 });
+
+test('comms distinguishes missing, additional, and unknown prior options', () => {
+  const missing = { bucket: 'presentation', sub: 'missing-options' };
+  const more = { bucket: 'perspective', sub: 'more-options' };
+  assert.deepEqual(classifyComms('options?', { prevHadOptions: false }), missing);
+  assert.deepEqual(classifyComms('options?', { prevHadOptions: true }), more);
+  assert.deepEqual(classifyComms('options?'), { bucket: 'other', sub: null });
+  assert.deepEqual(classifyComms('what are the options?', { prevAgentText: 'The draft is ready.' }), missing);
+  assert.deepEqual(classifyComms('options?', { prevAgentText: 'A) Keep it\nB) Redo it' }), more);
+  assert.deepEqual(classifyComms('options?', { prevAgentText: 'Option A / option B', prevHadOptions: false }), missing);
+  assert.deepEqual(classifyComms('options?', { prevAgentText: 'The draft is ready.', prevHadOptions: true }), more);
+  assert.deepEqual(classifyComms('any other options?', { prevHadOptions: true }), more);
+});
+
+test('comms detects option formats without treating an ordinary bullet list as choices', () => {
+  for (const text of [
+    '1. Keep it\n2. Redo it', '- **A)** Keep it\n- **B)** Redo it',
+    'Option A / option B', '**Options:**\n\n* Keep it\n* Redo it', '`--alt "Keep it"`',
+  ]) assert.equal(detectPriorOptions(text), true, text);
+  for (const text of [undefined, 'No action is needed.', 'We chose option A.', 'Option A was kept. Option A shipped.', '- Tests passed\n- Build passed']) {
+    assert.equal(detectPriorOptions(text), false, text);
+  }
+});
+
+test('comms normalizes shorthand and limits presentation to recent or repeated questions', () => {
+  const prevAgentTs = '2026-01-01T12:00:00Z';
+  const within = new Date('2026-01-01T12:30:00Z');
+  const outside = within.getTime() + 1;
+  const clarify = { bucket: 'presentation', sub: 'clarify' };
+  const reformat = { bucket: 'presentation', sub: 'reformat' };
+  const other = { bucket: 'other', sub: null };
+  assert.deepEqual(classifyComms('wut do u mean??'), clarify);
+  assert.deepEqual(classifyComms('wat does that mean', { prevAgentTs, ts: within }), clarify);
+  assert.deepEqual(classifyComms('i dont get it', { prevAgentTs }), clarify);
+  assert.deepEqual(classifyComms('tabel plz'), reformat);
+  assert.deepEqual(classifyComms('tl;dr'), reformat);
+  assert.deepEqual(classifyComms('shorter', { prevAgentTs, ts: outside }), other);
+  assert.deepEqual(classifyComms('what does this mean?', { prevAgentTs, ts: String(outside) }), other);
+  assert.deepEqual(classifyComms('what does this mean?', { prevAgentTs, ts: outside, prevAgentAnsweredSame: true }),
+    { bucket: 'presentation', sub: 'repeat-answered' });
+});
+
+test('comms keeps explicit corrections, reversals, and perspective ahead of revision', () => {
+  assert.deepEqual(classifyComms('thats not what i meant. tweak the other draft'), { bucket: 'misunderstood', sub: 'correction' });
+  assert.deepEqual(classifyComms('actually, redo that'), { bucket: 'reversal', sub: 'change-plan' });
+  assert.deepEqual(classifyComms('undo that'), { bucket: 'reversal', sub: 'undo' });
+  assert.deepEqual(classifyComms('what about a smaller layout?'), { bucket: 'perspective', sub: 'new-angle' });
+  assert.deepEqual(classifyComms('compare with the original'), { bucket: 'perspective', sub: 'compare' });
+  assert.deepEqual(classifyComms('instead of blue use green'), { bucket: 'revise', sub: 'tweak' });
+  assert.deepEqual(classifyComms('change the heading to Overview'), { bucket: 'revise', sub: 'tweak' });
+});
+
+test('comms ignores incidental clarification language and fresh requests', () => {
+  const dump = 'Add a sidebar with search and a filter for recent files. '
+    + 'Put saved views next to the filter. The shorthand huh should be a searchable example. '
+    + 'Use the shorter label on compact screens and remember the selected filter when the app restarts. '
+    + 'Add a keyboard shortcut to focus search so users can get to their saved views from any panel.';
+  assert.ok(dump.length > 300);
+  for (const text of [dump, `Huh is an example label. ${dump}`, 'Add a search tab', 'Make it so users can save filters', 'send it', 'do it', 'go for b']) {
+    assert.deepEqual(classifyComms(text), { bucket: 'other', sub: null }, text);
+  }
+});
+
+// Trimmed transcript inputs. Brackets replace source-specific details.
+const commsFixtures = {
+  presentation: [
+    ['huh', 'clarify'],
+    ['whats this?', 'clarify'],
+    ['too long', 'reformat'],
+  ],
+  perspective: [
+    ['what about the [detail]', 'new-angle'],
+    ['compare it to our [detail]', 'compare'],
+    ['What else', 'new-angle'],
+  ],
+  misunderstood: [
+    ['Not the [detail] fix. Do this instead', 'correction'],
+    ['I asked for [detail], but the [detail]', 'correction'],
+    ['the [detail] was wrong', 'correction'],
+  ],
+  reversal: [
+    ['stop work in all [detail]', 'change-plan'],
+    ['stop [detail] on these [detail]', 'change-plan'],
+    ['Hold [detail] for [detail] to move', 'change-plan'],
+  ],
+  revise: [
+    ['can you adjust the [detail]', 'tweak'],
+    ['Make it a [detail] than one that has [detail]', 'tweak'],
+    ['make it [detail] more like [detail] there', 'tweak'],
+  ],
+  other: [
+    ['yes send all', null],
+    ['Send it', null],
+    ['ok continue', null],
+  ],
+};
+
+for (const [bucket, fixtures] of Object.entries(commsFixtures)) {
+  test(`comms classifies trimmed transcript inputs as ${bucket}`, () => {
+    for (const [text, sub] of fixtures) assert.deepEqual(classifyComms(text), { bucket, sub }, text);
+  });
+}
 
 import { isSystemNotice, isDecisionApproval, isAgentReport, relayBucket, handoffBucket, fixerBucket, unitOf, isReviewer } from '../scripts/audit-owner-stamps.mjs';
 

@@ -38,6 +38,83 @@ export function classify(text) {
   for (const [bucket, pats] of BUCKET_PATTERNS) if (pats.some((p) => p.test(n))) return bucket;
   return 'other';
 }
+
+// First match wins. Clarification cues are anchored to the start of the input.
+export const COMMS_PATTERNS = [
+  ['misunderstood', 'correction', /^(?:(?:no|actually)[,.! -]+)?(?:i (?:said|meant)|i asked for .+?,? but\b|that(?:'s| is) not what i|not the .+? fix[.!] do this instead|the .+? was wrong|wrong (?:one|file|branch|thing)|you (?:misunderstood|picked the wrong one))\b/],
+  ['reversal', 'undo', /^(?:undo (?:it|that|this|the last change)|roll (?:it|that|this) back)\b/],
+  ['reversal', 'change-plan', /^(?:(?:no[,.! -]+)?actually|change of plan|no[,.! -]+wait|scratch that|never ?mind|on second thought|stop (?:work|.+? on these)|hold .+? for .+? to)\b/],
+  ['presentation', 'clarify', /^(?:huh|what (?:do you mean|does (?:that|this|it) mean)|what(?:'s| is) (?:this|that)$|i (?:don't|do not) (?:get|understand|follow)(?: it| this| that)?|i'm confused|(?:can|could) you clarify|please clarify|clarify (?:this|that|it))\b/],
+  ['presentation', 'reformat', /^(?:(?:pls |please )?(?:too long|plain (?:words|english)|shorter|tldr|(?:a )?table (?:pls|please)|(?:in|use) plain (?:words|english))|(?:can|could) you (?:make (?:it|that) shorter|(?:put|show) (?:it|that|this) in a table)|make (?:it|that|this) shorter)\b/],
+  ['perspective', 'new-angle', /^(?:(?:and )?what about \S|what else\b|(?:try |give me )?another angle\b|(?:play )?devil's advocate\b|what would .+? say\b|(?:(?:open|start|use|try) (?:the |a )?)?conference room\b)/],
+  ['perspective', 'more-options', /^(?:(?:any |what (?:are|about) (?:the |my )?|show me (?:the )?)?(?:other|more|different|alternative) options|(?:any|what) alternatives)\b/],
+  ['perspective', 'compare', /^(?:(?:(?:can|could) you |please )?compare (?:with|against|them|the two|.+? (?:with|vs\.?|and|to))|(?:how does|how would) .+? compare)\b/],
+  ['revise', 'tweak', /^(?:(?:(?:can|could|would) you |pls |please )?(?:revise|adjust|tweak|redo|rework)(?:\s+\S|$)|instead of .+?[, ]+(?:use|try|make|keep|put)\b|change .+? to \S|make (?:it|that|this) (?!so\b|work\b|happen\b)\S)/],
+];
+
+const COMMS_SHORTHAND = {
+  plz: 'pls', wut: 'what', wat: 'what', u: 'you', dont: "don't", thats: "that's", whats: "what's",
+  ahvent: "haven't", tabel: 'table', didnt: "didn't", isnt: "isn't", im: "i'm",
+};
+const COMMS_SHORTHAND_PATTERN = new RegExp(`\\b(?:${Object.keys(COMMS_SHORTHAND).join('|')})\\b`, 'g');
+const COMMS_OPTIONS_QUESTION = /^(?:options|(?:what are|show me) (?:(?:the|my) )?options)(?: (?:pls|please))?$/;
+const COMMS_PRESENTATION_WINDOW_MS = 30 * 60_000;
+const MAX_COMMS_PRESENTATION_CHARS = 300;
+
+function normalizeCommsText(text) {
+  return text.trim().toLowerCase().replace(/[‘’]/g, "'")
+    .replace(/\btl\s*;\s*dr\b/g, 'tldr')
+    .replace(COMMS_SHORTHAND_PATTERN, (word) => COMMS_SHORTHAND[word])
+    .replace(/\s+/g, ' ')
+    .replace(/[\s.?!,;:]+$/g, '');
+}
+
+export function detectPriorOptions(prevAgentText) {
+  if (typeof prevAgentText !== 'string') return false;
+
+  // Strip Markdown wrappers while preserving list markers.
+  const text = prevAgentText.replace(/\*\*|__|`/g, '');
+  if (/(?:^|\s)--alt(?==|\s)/.test(text)) return true;
+  const inline = [...text.matchAll(/\boption\s+([a-z]|\d+)\b/gi)];
+  if (new Set(inline.map((match) => match[1].toLowerCase())).size >= 2) return true;
+
+  const labeled = [...text.matchAll(/^[ \t]*(?:>[ \t]*)?(?:[-+*•][ \t]+)?\(?([a-z]|\d+)[).:][ \t]*:?[ \t]+\S/gim)];
+  if (new Set(labeled.map((match) => match[1].toLowerCase())).size >= 2) return true;
+
+  // Unlabeled bullets need a choice heading to distinguish them from ordinary lists.
+  return /^.*\b(?:options|alternatives|choices)(?: (?:are|include|to consider))?[ \t]*:[ \t]*\n(?:[ \t]*\n)*[ \t]*[-+*•][ \t]+[^\n]+\n[ \t]*[-+*•][ \t]+\S/im.test(text);
+}
+
+function commsTimestamp(value) {
+  if (typeof value === 'string' && /^\d{11,}$/.test(value.trim())) return Number(value);
+  return new Date(value).getTime();
+}
+
+export function classifyComms(text, ctx = {}) {
+  const other = { bucket: 'other', sub: null };
+  if (typeof text !== 'string' || !text.trim()) return other;
+  const normalized = normalizeCommsText(text);
+  if (ctx.prevAgentAnsweredSame === true) return { bucket: 'presentation', sub: 'repeat-answered' };
+
+  if (COMMS_OPTIONS_QUESTION.test(normalized)) {
+    const hadOptions = ctx.prevHadOptions ?? (typeof ctx.prevAgentText === 'string'
+      ? detectPriorOptions(ctx.prevAgentText) : undefined);
+    if (hadOptions === true) return { bucket: 'perspective', sub: 'more-options' };
+    if (hadOptions === false) return { bucket: 'presentation', sub: 'missing-options' };
+    return other;
+  }
+
+  for (const [bucket, sub, pattern] of COMMS_PATTERNS) {
+    if (!pattern.test(normalized)) continue;
+    if (bucket === 'presentation') {
+      const gap = ctx.ts == null || ctx.prevAgentTs == null ? 0 : commsTimestamp(ctx.ts) - commsTimestamp(ctx.prevAgentTs);
+      if (text.trim().length > MAX_COMMS_PRESENTATION_CHARS || gap > COMMS_PRESENTATION_WINDOW_MS) return other;
+    }
+    return { bucket, sub };
+  }
+  return other;
+}
+
 export const isOwnerInput = (text) =>
   typeof text === 'string' && !text.startsWith('From ') && !text.startsWith('You are ') && text.length <= MAX_OWNER_CHARS;
 export const wordCount = (text) => text.trim().split(/\s+/).filter(Boolean).length;
