@@ -2,8 +2,12 @@ extends PanelContainer
 ## F4 side chat. Plain and readable first (18 px base font x ui_scale); the only flourish is the header gradient + bug button.
 ## The owner of this node (vs_playtest.gd) drives polling; the dock only renders and emits.
 
+signal intent_changed(label: String, color: Color)
 signal bug_pressed
 signal reply_submitted(text: String)
+signal draft_changed(text: String)
+
+const DockState := preload("res://addons/vs_playtest/state.gd")
 signal close_pressed
 ## B2b: owner typed a pairing code / pressed Unpair (vs_playtest.gd does the I/O).
 signal pair_submitted(code: String)
@@ -24,6 +28,8 @@ const FG := Color("ece8f6")
 const MUTED := Color("b3accb")
 const ME := Color("8fd3c7")
 const THEM := Color("f2c879")
+const NOTE_LABEL := "NOTE · inert"
+const APPLY_LABEL := "APPLY · sends to agent"
 
 var ui_scale: float = 1.0
 var _log: RichTextLabel
@@ -33,6 +39,8 @@ var _title: Label
 var _bug: Button
 var _close: Button
 var _send: Button
+var _intent_toggle: Button
+var intent := "apply"
 var _header: PanelContainer
 var _pair_row: HBoxContainer
 var _pair_code: LineEdit
@@ -127,11 +135,19 @@ func _init() -> void:
 	_log.focus_mode = Control.FOCUS_CLICK
 	root.add_child(_log)
 
+	_intent_toggle = Button.new()
+	_intent_toggle.tooltip_text = "Switch report mode (Tab)"
+	_intent_toggle.pressed.connect(toggle_intent)
+	root.add_child(_intent_toggle)
+	_update_intent_toggle()
+
 	var row := HBoxContainer.new()
 	root.add_child(row)
 	_input = LineEdit.new()
 	_input.placeholder_text = "Reply to the Squad…"
 	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_input.max_length = DockState.DRAFT_MAX
+	_input.text_changed.connect(draft_changed.emit)
 	_input.text_submitted.connect(_on_submit)
 	row.add_child(_input)
 	_send = Button.new()
@@ -140,6 +156,29 @@ func _init() -> void:
 	row.add_child(_send)
 	set_pairing(PAIR_HIDDEN)
 	apply_scale(1.0)
+
+
+func toggle_intent() -> void:
+	set_intent("note" if intent == "apply" else "apply")
+
+
+func set_intent(mode: String) -> void:
+	intent = mode
+	_update_intent_toggle()
+	intent_changed.emit(intent_label(), intent_color())
+
+
+func intent_label() -> String:
+	return NOTE_LABEL if intent == "note" else APPLY_LABEL
+
+
+func intent_color() -> Color:
+	return ME if intent == "note" else THEM
+
+
+func _update_intent_toggle() -> void:
+	_intent_toggle.text = intent_label()
+	_intent_toggle.modulate = intent_color()
 
 
 func apply_scale(s: float) -> void:
@@ -214,6 +253,11 @@ func set_status(text: String) -> void:
 	_status.visible = text != ""
 
 
+func set_draft(text: String) -> void:
+	_input.text = text
+	_input.caret_column = text.length()
+
+
 func focus_input() -> void:
 	_input.grab_focus()
 
@@ -243,7 +287,6 @@ func _on_submit(text: String) -> void:
 	var t := text.strip_edges()
 	if t == "":
 		return
-	_input.clear()
 	reply_submitted.emit(t)
 
 

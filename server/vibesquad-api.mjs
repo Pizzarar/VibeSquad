@@ -6,7 +6,7 @@ import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./pro
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
-import { appendTesterThreadLine, isTesterCard, testerThreadLines } from "./tester-thread.mjs";
+import { appendTesterThreadLine, isTesterCard, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
@@ -37,6 +37,7 @@ import { inspectFirstRunStatus } from "./first-run.mjs";
 import { foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
+import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
@@ -58,8 +59,12 @@ import {
   stripBom,
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
+import { diffSinceRead, markDocRead, readDocWatermark, validateDocTarget } from "./doc-reads.mjs";
+import { readLessons } from "./lessons.mjs";
+import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
+  authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
@@ -386,6 +391,7 @@ const testerAllowedTeams = (dev) => (Array.isArray(dev?.allowedTeams) ? dev.allo
 // Every non-GET/HEAD and every gated read needs the owner, except these routes for a verified agent; each handler then
 // re-checks the agent's role for what it asks (attribution on the logs, lane roles on the brief/handoff/triage routes, the
 // runner's own scope rules on the forwarded runner calls). Everything else is owner-only by construction: no list to maintain.
+const JUDGMENTS_PATH = "/__vibesquad/judgments";
 const VERSIONS_PATH = "/__vibesquad/versions";
 const VERSION_REF_PATH = /^\/__vibesquad\/versions\/([^/]+)\/(protect|unprotect)$/;
 export const AGENT_WRITE_ALLOWLIST = Object.freeze([
@@ -612,6 +618,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
   }
+  if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
@@ -1242,8 +1249,21 @@ async function handleHandoff(req, res, rootDir) {
   }
 }
 
-async function handleProposals(req, res, caller, rootDir) {
+function proposalStage(doc, teamId, rootDir) {
+  const hasSpec = !doc.proposals.length && !!readLaneSpec(teamId, doc.laneId, rootDir).content.trim();
+  return summarizeLaneProposalStage(doc, { hasSpec });
+}
+
+function withAuthorizationState(proposal) {
+  return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
+}
+
+export async function handleProposals(req, res, caller, rootDir, authAction) {
   const owner = caller.kind === "owner";
+  if (authAction) {
+    if (!owner) return sendJson(res, 403, { ok: false, error: "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
+    if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  }
   // GET also reaches this handler from read-only sessions. Only verified identities may read.
   if (!owner && (caller.kind !== "agent" || !caller.lane || testerDeviceOf(req))) {
     return sendJson(res, 403, { ok: false, error: "forbidden" });
@@ -1280,14 +1300,29 @@ async function handleProposals(req, res, caller, rootDir) {
     if (read) {
       const doc = readLaneProposals(teamId, lane, rootDir);
       if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PROPOSALS_UNREADABLE", unreadable: true });
-      if (body.id === undefined) return sendFor(req, res, 200, { ok: true, ...doc }, rootDir);
+      const stage = proposalStage(doc, teamId, rootDir);
+      if (body.id === undefined) {
+        return sendFor(req, res, 200, { ok: true, ...doc, stage, proposals: doc.proposals.map(withAuthorizationState) }, rootDir);
+      }
       const proposal = doc.proposals.find((record) => record.id === body.id);
       if (!proposal) return sendJson(res, 404, { ok: false, error: "Unknown proposal id", code: "PROPOSAL_NOT_FOUND" });
-      return sendFor(req, res, 200, { ok: true, laneId: doc.laneId, proposal }, rootDir);
+      return sendFor(req, res, 200, { ok: true, laneId: doc.laneId, stage, proposal: withAuthorizationState(proposal) }, rootDir);
     }
 
     const { action, proposalId, patch } = body;
     const actor = owner ? { kind: "owner", id: "owner" } : { kind: "agent", id: caller.id, role: caller.role };
+    if (authAction) {
+      const change = authAction === "authorize" ? authorizeProposalBuild : revokeProposalBuild;
+      const { proposal, authorizationState, doc } = change(teamId, lane, body, actor, rootDir);
+      appendVsLogEntry({
+        teamId, laneId: doc.laneId, agent: "you", type: "you",
+        text: `Proposal ${proposal.id} ${authAction} revision ${proposal.buildAuthorization.revision} in ${doc.laneId}`,
+        refs: [`proposal:${proposal.id}`],
+      });
+      return sendFor(req, res, 200, {
+        ok: true, proposal: { ...proposal, authorizationState }, authorizationState, stage: proposalStage(doc, teamId, rootDir), doc,
+      }, rootDir);
+    }
     if (!owner && ((action === "upsert-proposal" && OWNER_ONLY_PROPOSAL_STATUSES.includes(patch?.status)) ||
                    (action === "upsert-dissent" && OWNER_ONLY_DISSENT_STATUSES.includes(patch?.status)))) {
       return sendJson(res, 403, { ok: false, error: "Only the owner may set this status", code: "PROPOSAL_OWNER_ONLY" });
@@ -1317,6 +1352,57 @@ async function handleProposals(req, res, caller, rootDir) {
     }
     if (e?.status === 413) return sendJson(res, 400, { ok: false, error: "Proposal payload exceeds 128 KiB" });
     return sendCaughtError(req, res, e, "proposals", { rootDir });
+  }
+}
+
+async function handleDocDiff(req, res, caller, rootDir, mark) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "Owner only" });
+  if (req.method !== (mark ? "POST" : "GET")) return sendJson(res, 405, { ok: false, error: "Method not allowed" });
+  try {
+    const input = mark ? await readBody(req) : Object.fromEntries(new URL(req.url, "http://x").searchParams);
+    const { lane, team = "", doc } = input ?? {};
+    if (typeof lane !== "string" || !lane.trim() || typeof team !== "string") {
+      return sendJson(res, 400, { ok: false, error: "Invalid team, lane or document" });
+    }
+    const hit = findLaneInRegistry(lane, loadTeamsRegistry(rootDir), team);
+    if (hit && team && !sameId(team, hit.team.id) && !sameId(team, hit.team.name)) {
+      return sendJson(res, 400, { ok: false, error: "Lane belongs to another Squad" });
+    }
+    // As on /proposals, owners can open documents before the lane is registered.
+    const teamId = hit?.team.id ?? (team || "vibesquad");
+    const laneId = hit?.lane.id ?? lane;
+    validateDocTarget(teamId, laneId, doc);
+    const result = { ok: true, teamId, laneId, doc };
+    let content;
+    if (doc === "brief") content = readBrainstormSummary(laneId, rootDir, { teamId }).content;
+    else if (doc === "spec") content = readLaneSpec(teamId, laneId, rootDir).content;
+    else {
+      content = readLaneProposals(teamId, laneId, rootDir);
+      if (content.unreadable) return sendJson(res, 409, { ok: false, error: content.error, code: "PROPOSALS_UNREADABLE" });
+    }
+    if (mark) {
+      const { readAt, contentHash, truncated } = markDocRead(teamId, laneId, doc, content);
+      return sendJson(res, 200, { ...result, readAt, contentHash, truncated });
+    }
+    const watermark = readDocWatermark(teamId, laneId, doc);
+    return sendJson(res, 200, { ...result, ...diffSinceRead(doc, content, watermark) });
+  } catch (e) {
+    return sendCaughtError(req, res, e, "doc-diff", { rootDir });
+  }
+}
+
+function handleLessons(req, res, caller, rootDir) {
+  if (caller.kind !== "owner" && (caller.kind !== "agent" || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "Forbidden" });
+  }
+  if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "Method not allowed" });
+  try {
+    const q = new URL(req.url, "http://x").searchParams;
+    const limit = q.has("limit") ? Number(q.get("limit")) : undefined;
+    const lessons = readLessons({ category: q.get("category"), query: q.get("query"), limit });
+    return sendFor(req, res, 200, { ok: true, lessons }, rootDir);
+  } catch (e) {
+    return sendCaughtError(req, res, e, "lessons", { rootDir });
   }
 }
 
@@ -1549,6 +1635,51 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
   }
 }
 
+async function handleJudgments(req, res, path, caller, rootDir, opts) {
+  const read = req.method === "GET";
+  const agent = caller.kind === "agent" ? caller : null;
+  if (caller.kind !== "owner" && (!read || !agent || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: read ? "judgments require the owner or a Squad agent" : "owner-only" });
+  }
+  const route = path.slice(JUDGMENTS_PATH.length);
+  const change = /^\/([^/]+)\/(revoke|scope)$/.exec(route);
+  if (route && route !== "/summary" && !change) return sendJson(res, 404, { ok: false, error: "unknown judgments route" });
+  if (read ? change : req.method !== "POST" || route === "/summary") {
+    return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  }
+  const invalid = (code, error) => sendJson(res, 400, { ok: false, code, error });
+  const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
+  try {
+    const params = new URL(req.url, "http://x").searchParams;
+    const body = read ? Object.fromEntries(params) : await readCleanBody(req);
+    if (!playable.isValidProjectSlug(body.project)) return invalid("INVALID_PROJECT", "Invalid project slug");
+    const project = bindAgentTeam(agent, body.project, "judgments");
+    if (read) {
+      const allowed = route ? ["project", "objectRef"] : ["project", "objectRef", "versionId", "kind", "status"];
+      if (params.size !== Object.keys(body).length || Object.keys(body).some(key => !allowed.includes(key))) {
+        return invalid("INVALID_QUERY", "Unknown or repeated judgment parameter");
+      }
+      if (route) return ok({ project, ...judgments.getObjectJudgmentSummary(project, body.objectRef, opts) });
+      return ok({ project, judgments: judgments.listJudgments(project, body, opts) });
+    }
+    if (!change) return ok({ judgment: await judgments.recordJudgment({ createdBy: "owner", ...body, project }, opts) });
+    let id;
+    try { id = decodeURIComponent(change[1]); } catch { return invalid("INVALID_JUDGMENT_ID", "Invalid judgmentId"); }
+    if (!judgments.isValidJudgmentId(id)) return invalid("INVALID_JUDGMENT_ID", "Invalid judgmentId");
+    const judgment = change[2] === "revoke"
+      ? await judgments.revokeJudgment(project, id, opts)
+      : await judgments.setJudgmentScope(project, id, body.scope, opts);
+    return ok({ judgment });
+  } catch (e) {
+    const code = e?.code;
+    if (code?.startsWith("INVALID_")) return invalid(code, e.message);
+    const status = ["JUDGMENT_NOT_FOUND", "VERSION_NOT_FOUND"].includes(code) ? 404
+      : ["JUDGMENT_NOT_ACTIVE", "VERSION_NOT_READY"].includes(code) ? 409 : 0;
+    if (status) return sendJson(res, status, { ok: false, code, error: e.message });
+    return sendCaughtError(req, res, e, "judgments", { rootDir });
+  }
+}
+
 async function handleVersions(req, res, path, caller, rootDir, opts) {
   const agent = caller.kind === "agent" ? caller : null;
   // Ordinary loopback reads are open elsewhere. Version history requires a verified principal.
@@ -1576,6 +1707,9 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
       }
       const ref = VERSION_REF_PATH.exec(path);
       if (ref) {
+        if (agent && typeof body.ref === "string" && body.ref.trim().startsWith("judgment:")) {
+          throw forbidden("only the owner can manage judgment protection refs");
+        }
         const change = ref[2] === "protect" ? playable.protectVersion : playable.unprotectVersion;
         return ok({ version: await change(project, ref[1], body.ref, opts) });
       }
@@ -2581,7 +2715,7 @@ export const TESTER_TELEMETRY_MAX_BYTES = 65536;
 export const TESTER_LOG_LINES_MAX = 200;
 const TESTER_TELEMETRY_MAX_DEPTH = 16;
 const TESTER_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform"]);
+const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode"]);
 
 /** A forward-compat telemetry value as clean JSON: prototype keys dropped at every depth, control chars out, no non-finite numbers. */
 function cleanTelemetryJson(v, depth = 0) {
@@ -2604,7 +2738,8 @@ function cleanTelemetryJson(v, depth = 0) {
 
 /**
  * The telemetry a report may carry, sanitized and capped: clickedPoint {x,y}, cursorNode, scene, state, buildHash, logLines,
- * seed, adapter {name,version}, viewport {w,h}, engine, platform; plus (`keepUnknown`, i.e. a `telemetry` object) unknown keys.
+ * seed, adapter {name,version}, viewport {w,h}, engine, platform, intent, recentActions {action,t}[], lastFocusedNode;
+ * plus unknown keys when `keepUnknown` is enabled.
  * Throws 413 when the result serializes past TESTER_TELEMETRY_MAX_BYTES.
  */
 export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
@@ -2640,6 +2775,21 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
     const lines = t.logLines.filter((l) => typeof l === "string").slice(-TESTER_LOG_LINES_MAX).map((l) => clipTelemetry(l, 500));
     if (lines.length) out.logLines = lines;
   }
+  if (t.intent === "note" || t.intent === "apply") out.intent = t.intent;
+  if (str(t.lastFocusedNode)) {
+    const path = clipTelemetry(t.lastFocusedNode, 300).slice(0, 300);
+    if (path) out.lastFocusedNode = path;
+  }
+  if (Array.isArray(t.recentActions)) {
+    const actions = [];
+    for (let i = t.recentActions.length - 1; i >= 0 && actions.length < 10; i--) {
+      const item = t.recentActions[i];
+      if (!isPlainObj(item) || !str(item.action) || item.action.length > 64 || !Number.isFinite(item.t)) continue;
+      const action = clipTelemetry(item.action, 64);
+      if (action && action.length <= 64) actions.push({ action, t: item.t });
+    }
+    if (actions.length) out.recentActions = actions.reverse();
+  }
   if (keepUnknown) {
     for (const k of Object.keys(t)) {
       if (TESTER_TELEMETRY_KNOWN.has(k) || TESTER_RESERVED_KEYS.has(k) || !k.trim() || k.length > 128) continue;
@@ -2655,7 +2805,7 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
 
 /** The card text of a tester report: the server stamp, the tester's words, then the telemetry as a fixed markdown block. */
 function testerReportMarkdown(caller, text, tel) {
-  const facts = [];
+  const facts = [tel.intent === "note" ? "- Intent: note (inert)" : "- Intent: apply"];
   if (tel.scene) facts.push(`- Scene: ${tel.scene}`);
   if (tel.state) facts.push(`- State: ${tel.state}`);
   if (tel.buildHash) facts.push(`- Build: ${tel.buildHash}`);
@@ -2667,8 +2817,10 @@ function testerReportMarkdown(caller, text, tel) {
   if (tel.viewport) facts.push(`- Viewport: ${tel.viewport.w}x${tel.viewport.h}`);
   if (tel.clickedPoint) facts.push(`- Clicked point: x=${tel.clickedPoint.x}, y=${tel.clickedPoint.y}`);
   if (tel.cursorNode) facts.push(`- Cursor node: ${tel.cursorNode}`);
+  if (tel.lastFocusedNode) facts.push(`- Last focused: ${tel.lastFocusedNode}`);
+  if (tel.recentActions?.length) facts.push(`- Recent actions: ${tel.recentActions.map(({ action, t }) => `${action} (${t})`).join(", ")}`);
   if (tel.logLines?.length) facts.push(`- Log (last ${tel.logLines.length} lines):`, "```text", ...tel.logLines, "```");
-  return [isOwnerPlaytest(caller) ? OWNER_PLAYTEST_STAMP : testerStamp(caller), text, ...(facts.length ? ["", "**Telemetry**", ...facts] : [])].join("\n");
+  return [isOwnerPlaytest(caller) ? OWNER_PLAYTEST_STAMP : testerStamp(caller), text, "", "**Telemetry**", ...facts].join("\n");
 }
 
 /** Same magic-byte check as server/inbox.mjs sniffImage (which attachInboxMedia enforces): full 8-byte PNG signature. */
@@ -2707,7 +2859,7 @@ function decodeTesterScreenshot(body) {
 async function parkTesterCard(caller, team, laneId, text, rootDir, telemetry = null, clientReportId = null) {
   const owner = isOwnerPlaytest(caller);
   const who = owner ? { ownerPlaytest: true, ownerPlaytestBy: caller.principal } : { testerDeviceId: String(caller.id), testerDeviceName: testerName(caller) };
-  const meta = { ...who, ...(telemetry ? { telemetry } : {}), ...(clientReportId ? { clientReportId } : {}) };
+  const meta = { ...who, ...(telemetry ? { telemetry, intent: telemetry.intent } : {}), ...(clientReportId ? { clientReportId } : {}) };
   // `ideas: [text]`: one card whatever the line count (a plain multi-line `text` would be split into one card per line).
   const r = await addInboxCardsAsync({ ideas: [text], teamId: team.id }, rootDir, { teamId: team.id, laneId, source: owner ? OWNER_PLAYTEST_SOURCE : TESTER_SOURCE, meta });
   const card = r?.added?.[0];
@@ -2809,10 +2961,30 @@ function handleTesterTeams(req, res, { rootDir, caller }) {
   }
 }
 
+// Owner principals have their own note thread, disjoint from alpha tester device ids.
+const testerNoteThreadId = (caller) => isOwnerPlaytest(caller) ? `owner-playtest:${caller.principal}` : String(caller.id);
+const testerStoredLineView = (l) => ({
+  id: `tt:${l.seq}`,
+  role: l.role,
+  text: redactTester(l.text),
+  ts: l.ts ?? null,
+  ...(l.cardId ? { cardId: l.cardId } : {}),
+  ...(l.kind === "note" ? { kind: "note" } : {}),
+});
+function appendTesterNote(caller, card) {
+  // Recover the original report prose from the parked card, including on retries.
+  const end = card.text.lastIndexOf("\n\n**Telemetry**\n");
+  const text = card.text.slice(card.text.indexOf("\n") + 1, end < 0 ? undefined : end);
+  return appendTesterThreadLine(testerNoteThreadId(caller), {
+    role: "user", kind: "note", teamId: card.teamId, cardId: card.id, text: `[NOTE · inert · ${card.id}] ${text}`,
+  });
+}
+
 /**
  * POST /__vibesquad/tester/report: { teamId?, text, telemetry? | clickedPoint/cursorNode/scene/state/buildHash/logLines,
  * screenshotBase64?, screenshotMime? } -> one card on the Squad's bug lane (source alpha-tester, tester meta), its screenshot
- * attached, delivered to the bug-intake agent. Answers { ok, cardId, delivered, deliveryError?, laneId, threadAgentId }.
+ * attached, delivered to the bug-intake agent for apply, or stored in the thread for note.
+ * Answers { ok, cardId, intent, delivered, deliveryError?, laneId, threadAgentId }.
  */
 async function handleTesterReport(req, res, { rootDir, caller, backend, deliveryClient = null }) {
   if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -2823,7 +2995,10 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const text = testerText(body.text);
     const fromTelemetry = isPlainObj(body.telemetry);
     const submittedTelemetry = fromTelemetry ? body.telemetry : body;
-    const telemetry = sanitizeTesterTelemetry(submittedTelemetry, { keepUnknown: fromTelemetry });
+    const requestedIntent = Object.hasOwn(body, "intent") ? body.intent : submittedTelemetry.intent;
+    const intent = requestedIntent == null || requestedIntent === "" ? "apply" : requestedIntent;
+    if (intent !== "note" && intent !== "apply") throw testerStatus("intent must be note or apply", 400);
+    const telemetry = sanitizeTesterTelemetry({ ...submittedTelemetry, intent }, { keepUnknown: fromTelemetry });
     const shot = decodeTesterScreenshot(body); // validated before the card exists: a bad screenshot parks nothing
     const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
@@ -2836,8 +3011,13 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     for (let pending = testerReportsInFlight.get(key); pending; pending = testerReportsInFlight.get(key)) await pending.catch(() => {});
     const prior = findTesterReport(caller, team.id, clientReportId);
     if (prior) {
+      if (prior.intent === "note") {
+        // Reconcile a retry if the card was persisted before its thread append completed.
+        await appendTesterNote(caller, prior);
+        return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: false, intent: "note", laneId: prior.laneId ?? laneId, threadAgentId: null, deduplicated: true });
+      }
       const threadAgentId = prior.deliveredTo ?? (await testerIntakeAgentFor(backend, team))?.id ?? null;
-      return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
+      return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), intent: "apply", laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
     }
     const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId });
     testerReportsInFlight.set(key, run);
@@ -2854,7 +3034,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
 /** Park, attach and deliver one validated tester report; resolves to the POST /tester/report answer body. */
 async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null }) {
   const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
-  const out = { ok: true, cardId: card.id, laneId };
+  const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
   if (shot) {
     try {
       await attachInboxMedia({ cardId: card.id, mime: shot.mime, bytes: shot.bytes });
@@ -2863,6 +3043,10 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
       out.screenshotAttached = false;
       out.screenshotError = redactTester(e?.message ?? e);
     }
+  }
+  if (card.intent === "note") {
+    await appendTesterNote(caller, card);
+    return { ...out, delivered: false, threadAgentId: null };
   }
   const d = await deliverTesterCard(card.id, rootDir, deliveryClient, { teamId: team.id, ownerPlaytest: isOwnerPlaytest(caller) });
   out.delivered = d.delivered;
@@ -2877,8 +3061,8 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
  * cursor }; `after` (a message id) returns only the messages strictly after it when it is still in the window; `cursor` is the
  * last returned id (or `after` when nothing is newer, or null). messages[] carry `cardId` when the line was card-tagged.
  * PTO v1.2 T: a bug-tester gets its own per-device thread (ids `tt:<seq>`): the lines it posted (delivered report cards,
- * thread / runner input lines) and the agent replies addressed to its own cards (`vs inbox reply`), never the agent's raw
- * timeline. The owner-playtest caller (local owner / owner device) keeps the intake agent's timeline (its own Buddy).
+ * notes, thread / runner input lines) and agent replies addressed to its cards (`vs inbox reply`). The owner-playtest caller
+ * (local owner / owner device) sees its own notes alongside the intake agent's timeline.
  * POST { teamId?, text, cardId? } -> the line goes to the bug-intake agent, prefixed (with `card:<cardId>` for one of the
  * caller's own cards on that Squad) and non-owner -> { ok, agentId }.
  */
@@ -2894,25 +3078,23 @@ async function handleTesterThread(req, res, { rootDir, caller, backend }) {
       if (!isOwnerPlaytest(caller)) {
         // PTO v1.2 T: a bug-tester never gets the intake agent's raw timeline (owner chat, lane work, other testers). Only its
         // own stored lines and the replies addressed to its own cards (server/tester-thread.mjs), paged the same way.
-        const all = testerThreadLines(String(caller.id), team.id, readInboxCards(), undefined).map((l) => ({
-          id: `tt:${l.seq}`,
-          role: l.role,
-          text: redactTester(l.text),
-          ts: l.ts ?? null,
-          ...(l.cardId ? { cardId: l.cardId } : {}),
-        }));
+        const all = testerThreadLines(String(caller.id), team.id, readInboxCards()).map(testerStoredLineView);
         const at = after ? all.findIndex((m) => m.id === after) : -1;
         const messages = at >= 0 ? all.slice(at + 1, at + 1 + limit) : all.slice(-limit);
         const cursor = messages.length ? messages[messages.length - 1].id : at >= 0 ? after : null;
         return sendJson(res, 200, { ok: true, teamId: String(team.id), laneId, agent: agentView, messages, cursor });
       }
-      if (!a) return sendJson(res, 200, { ok: true, teamId: String(team.id), laneId, agent: null, messages: [], cursor: null });
-      const t = await fetchTesterTimeline(backend, a.id, { limit: after ? TESTER_THREAD_MAX : limit });
+      const notes = readTesterThread(testerNoteThreadId(caller), { teamId: team.id }).map(testerStoredLineView);
+      const t = a ? await fetchTesterTimeline(backend, a.id, { limit: after ? TESTER_THREAD_MAX : limit }) : { entries: [] };
       const all = t.entries.map((e) => {
         const role = e.item.type === "user_message" ? "user" : "assistant";
         const cardId = role === "user" ? ownerPlaytestChatCardId(e.item.text) : null;
         return { id: `${a.id}:${e.seqStart ?? ""}`, role, text: e.item.text, ts: e.timestamp ?? null, ...(cardId ? { cardId } : {}) };
       });
+      if (notes.length) {
+        all.push(...notes);
+        all.sort((left, right) => String(left.ts ?? "").localeCompare(String(right.ts ?? "")));
+      }
       const at = after ? all.findIndex((m) => m.id === after) : -1;
       const messages = at >= 0 ? all.slice(at + 1, at + 1 + limit) : all.slice(-limit);
       const cursor = messages.length ? messages[messages.length - 1].id : at >= 0 ? after : null;
@@ -3059,6 +3241,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4 (never for an agent caller)
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
+      if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
@@ -3066,13 +3249,21 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (write && owner) readOnlyCache.clear();
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
+    if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
+    if (path === JUDGMENTS_PATH || path.startsWith(JUDGMENTS_PATH + "/")) {
+      return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+    }
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
+    if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
+    if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);
+    if (path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);

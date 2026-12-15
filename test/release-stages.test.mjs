@@ -564,6 +564,42 @@ describe("review fixes", () => {
   });
 });
 
+test("review runs synchronously with a clean commit, records success, and stops on failure", () => {
+  const root = makeRoot();
+  const scratch = join(root, "scratch");
+  const packet = join(scratch, "packet");
+  mkdirSync(packet, { recursive: true });
+  const args = ["review", "--commit", HEAD, "--scratch", scratch];
+  const { exec, calls } = fakeExec();
+  const options = { rootDir: root, env: { [UPDATER_KEY_PASSWORD.envVar]: "fixture" }, log: () => {} };
+  assert.throws(() => runRelease(args, {
+    ...options, exec: (cmd, argv) => {
+      if (cmd === process.execPath) throw new Error("review child failed");
+      return exec(cmd, argv);
+    },
+  }), /Packaged review failed/);
+  const record = join(root, "docs", "releases", "vibesquad-0.3.0.md");
+  assert.equal(existsSync(record), false);
+  writeFileSync(record, "# Older release record\n");
+  const reviewer = join(root, "server", "release-review.mjs");
+  let reviewCall;
+  const result = runRelease(args, {
+    ...options, exec: (cmd, argv, opts) => {
+      if (cmd !== process.execPath) return exec(cmd, argv);
+      reviewCall = { argv, env: opts.env };
+      writeFileSync(join(packet, "review-summary.json"), JSON.stringify({ ok: true, recordMarkdown: "PASS fixture." }));
+    },
+  });
+  assert.deepEqual(reviewCall.argv, [reviewer, "--installer", join(root, "dist-desktop", "VibeSquad-setup.exe"),
+    "--latest-json", join(root, "dist-desktop", "latest.json"), "--version", "0.3.0",
+    "--channel", "beta", "--commit", HEAD, "--project", "VibeSquad", "--scratch", scratch]);
+  assert.equal(Object.hasOwn(reviewCall.env, UPDATER_KEY_PASSWORD.envVar), false);
+  assert.equal(result.commit, HEAD);
+  assert.match(readFileSync(record, "utf8"), /## Packaged review\n\nPASS fixture\./);
+  assert.ok(calls.some(([cmd, arg]) => cmd === "git" && arg === "status"));
+  assert.ok(calls.every(([cmd]) => cmd !== "gh"));
+});
+
 // Source scan: every child-process call, with the text of its argument list (string/template literals skipped).
 function childCalls(src, callee) {
   const out = [];
@@ -613,7 +649,7 @@ describe("updater key password never leaks to other children (source scan)", () 
     const src = readFileSync(join(serverDir, "release.mjs"), "utf8");
     assert.match(src, /if \(isMain\) \{[\s\S]*?const env = detachUpdaterKeyPassword\(\);[\s\S]*?runRelease\(process\.argv\.slice\(2\), \{ env \}\);/);
     const nodeChildren = childCalls(src, "exec").filter((c) => c.text.startsWith("exec(process.execPath"));
-    assert.equal(nodeChildren.length, 4, nodeChildren.map((c) => c.text.slice(0, 60)).join("\n"));
+    assert.equal(nodeChildren.length, 5, nodeChildren.map((c) => c.text.slice(0, 60)).join("\n"));
     for (const { text } of nodeChildren) {
       assert.doesNotMatch(text, /[{,]\s*env\s*[,}]/, `raw env passed to: ${text.slice(0, 80)}`);
       assert.match(text, /env:\s*(withoutUpdaterKeyPassword\((env|buildEnv)\)|buildEnv|updaterSigningEnv\()/, text.slice(0, 80));

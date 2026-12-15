@@ -315,6 +315,9 @@ export function parseArgs(argv) {
     "label",
     "path",
     "launchScript",
+    "object",
+    "version",
+    "preferredOver",
     "id",
     "keep",
     "category",
@@ -624,6 +627,10 @@ Usage:
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
   vs pin hide|unhide|remove <lane> [--team <squad>] [--force] [--json]   owner or the same-Squad Overlord only (idea-632): hide sets hidden (unhide reverses), remove sets state removed (vs pin new "<name>" reopens it); refuses the hub lane, and a lane with live agents unless --force (agents are never archived)
+  vs judgment <record|list|summary|revoke|scope> [--project <p>] [--json]   owner judgments on playable versions
+    record --object <ref> --version <pv_id> --kind <keep|prefer|protect> [--note <text>] [--preferred-over <pv1,pv2>]
+    list [--object <ref>] [--version <pv_id>] [--kind <k>] [--status <s>]
+    summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
   vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--json]
@@ -634,6 +641,7 @@ Usage:
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
   vs proposal list [--lane <lane>] [--team <team>] [--json]
+  vs proposal auth-status [<proposalId>] [--lane <lane>] [--team <team>] [--json]
   vs proposal show <proposalId> [--lane <lane>] [--team <team>] [--json]
   vs proposal set [<proposalId>] [--title <title>] [--summary <text>] [--status <draft|open|accepted|rejected|superseded>] [--ref <prefix:id>...] [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
@@ -2981,14 +2989,29 @@ function proposalDetails(proposal) {
   return lines.join("\n");
 }
 
+function proposalAuthStatus(result) {
+  const eastern = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" });
+  const proposals = result.proposals ?? [result.proposal];
+  const lines = [`Lane ${result.laneId} · stage ${result.stage}`];
+  for (const proposal of proposals) {
+    lines.push(`${proposalLine(proposal)} · ${proposal.authorizationState}`);
+    const auth = proposal.buildAuthorization;
+    if (!auth) continue;
+    lines.push(`  Authorized revision ${auth.revision} by ${auth.authorizedBy.id} at ${eastern.format(new Date(auth.authorizedAt))} ET`);
+    if (auth.revokedAt) lines.push(`  Revoked by ${auth.revokedBy.id} at ${eastern.format(new Date(auth.revokedAt))} ET`);
+    if (auth.note) lines.push(`  ${auth.note}`);
+  }
+  return lines.join("\n");
+}
+
 async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
-  if (!write && sub !== "list" && sub !== "show") {
-    throw new Error("usage: vs proposal list | show | set | compare | assume | dissent (see vs --help)");
+  if (!write && !["list", "show", "auth-status"].includes(sub)) {
+    throw new Error("usage: vs proposal list | show | auth-status | set | compare | assume | dissent (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
-  if (sub !== "list" && sub !== "set" && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
+  if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
 
   const fields = write?.fields ?? [];
   const allowed = new Set(["_", "lane", "team", "teamList", "json", ...fields]);
@@ -3024,6 +3047,7 @@ async function commandProposal(flags) {
 
   let output;
   if (flags.json) output = JSON.stringify(result, null, 2);
+  else if (sub === "auth-status") output = proposalAuthStatus(result);
   else if (sub === "list") output = result.proposals.map(proposalLine).join("\n") || "(no proposals)";
   else if (sub === "show") output = proposalDetails(result.proposal);
   else output = `Saved ${write.record} ${result[write.record].id}\n${proposalLine(result.proposal)}`;
@@ -3475,12 +3499,73 @@ result: ${vsHome}/restart-<ts>.json (also check: vs restart --dry-run)
   return 0;
 }
 
+function versionProject(ctx, flags) {
+  const team = ctx.identity.team;
+  return flags.project ?? (team ? findTeamDef(team)?.id ?? team : teamByPath(ctx.cwd)?.id)
+    ?? path.basename(resolveMainCheckout(ctx.cwd));
+}
+
+async function commandJudgment(flags) {
+  const [action, id, positionalScope] = flags._;
+  const ctx = createContext();
+  const project = versionProject(ctx, flags);
+  const base = "/__vibesquad/judgments";
+  const post = (route, data = {}) => postToVsServer(ctx, base + route, { project, ...data });
+  const usage = args => { throw new Error(`usage: vs judgment ${args} [--project <p>] [--json]`); };
+  const objectRef = flags.object;
+  const versionId = flags.version;
+  const query = new URLSearchParams({ project });
+  let result;
+  switch (action) {
+    case "record":
+      if (!objectRef || !versionId || !flags.kind || flags._.length !== 1) {
+        usage("record --object <ref> --version <pv_id> --kind keep|prefer|protect [--note <text>] [--preferred-over <pv1,pv2>]");
+      }
+      result = await post("", {
+        objectRef, versionId, kind: flags.kind, note: flags.note,
+        preferredOver: flags.preferredOver?.split(",").map(value => value.trim()),
+      });
+      break;
+    case "list":
+      if (flags._.length !== 1) usage("list [--object <ref>] [--version <pv_id>] [--kind <k>] [--status <s>]");
+      for (const [key, value] of Object.entries({ objectRef, versionId, kind: flags.kind, status: flags.status })) {
+        if (value !== undefined) query.set(key, value);
+      }
+      result = await getFromVsServer(ctx, base + "?" + query);
+      break;
+    case "summary":
+      if (!(objectRef ?? id) || flags._.length !== (objectRef ? 1 : 2)) usage("summary --object <ref>");
+      query.set("objectRef", objectRef ?? id);
+      result = await getFromVsServer(ctx, base + "/summary?" + query);
+      break;
+    case "revoke":
+      if (!id || flags._.length !== 2) usage("revoke <judgmentId>");
+      result = await post(`/${encodeURIComponent(id)}/revoke`);
+      break;
+    case "scope": {
+      const scope = flags.scope ?? positionalScope;
+      if (!id || !["local", "broad"].includes(scope) || flags._.length !== (flags.scope ? 2 : 3)) usage("scope <judgmentId> <local|broad>");
+      result = await post(`/${encodeURIComponent(id)}/scope`, { scope });
+      break;
+    }
+    default:
+      usage("<record|list|summary|revoke|scope>");
+  }
+  process.stdout.write((flags.json ? JSON.stringify(result) : formatJudgmentResult(result)) + "\n");
+  return 0;
+}
+
+function formatJudgmentResult({ judgment, judgments, active }) {
+  const row = j => [j.judgmentId, j.objectRef, j.versionId, j.kind, j.scope, j.status, j.note].filter(Boolean).join("  ");
+  if (judgment) return row(judgment);
+  const rows = judgments ?? Object.values(active).filter(Boolean);
+  return rows.length ? rows.map(row).join("\n") : active ? "No active judgments" : "No judgments";
+}
+
 async function commandVersion(flags) {
   const [action, id, positionalRef] = flags._;
   const ctx = createContext();
-  const team = ctx.identity.team;
-  const project = flags.project ?? (team ? findTeamDef(team)?.id ?? team : teamByPath(ctx.cwd)?.id)
-    ?? path.basename(resolveMainCheckout(ctx.cwd));
+  const project = versionProject(ctx, flags);
   const base = "/__vibesquad/versions";
   const post = (route, data = {}) => postToVsServer(ctx, base + route, { project, ...data });
   const usage = (args) => { throw new Error(`usage: vs version ${args} [--project <p>] [--json]`); };
@@ -4331,6 +4416,7 @@ export function main(argv) {
     if (command === "handoff") return commandHandoff(flags);
     if (command === "inbox") return commandInbox(flags);
     if (command === "pin") return commandPin(flags);
+    if (command === "judgment") return commandJudgment(flags);
     if (command === "scheduler") return commandScheduler(flags);
     if (command === "version") {
       if (flags.apply && argv.some(arg => arg.startsWith("--apply="))) throw new Error("use --apply without a value, or omit it for a dry run");

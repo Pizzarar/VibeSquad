@@ -61,7 +61,7 @@ const project = "game";
 const commit = "Abcdef0";
 const versionId = "pv_build1";
 const build = { project, commit, versionId };
-const ref = "judgment:one";
+const ref = "plan:one";
 const sessionWrites = [
   ["/session/pin", { project, versionId }],
   ["/session/played", { project, versionId }],

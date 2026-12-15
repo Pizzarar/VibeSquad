@@ -38,8 +38,10 @@ function text(value, name, max, required = true) {
 }
 
 function timestamp(value) {
-  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) ||
-      !Number.isFinite(Date.parse(value))) fail("Invalid UTC timestamp");
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) fail("Invalid UTC timestamp");
+  // Date accepts impossible calendar dates by rolling them into the next month.
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 19) !== value.slice(0, 19)) fail("Invalid UTC timestamp");
 }
 
 function author(actor) {
@@ -109,11 +111,32 @@ function checkRecords(records, max, check) {
   }
 }
 
+function ownerIdentity(actor) {
+  const { kind, id } = author(actor);
+  if (kind !== "owner") fail("Invalid authorization owner");
+  return { kind, id };
+}
+
+function checkAuthorization(auth, revision) {
+  checkObject(auth, "build authorization");
+  if (!Number.isSafeInteger(auth.revision) || auth.revision < 1 || auth.revision > revision) {
+    fail("Invalid authorization revision");
+  }
+  timestamp(auth.authorizedAt);
+  ownerIdentity(auth.authorizedBy);
+  if (auth.note !== undefined) text(auth.note, "note", 1000, false);
+  if (auth.revokedAt !== undefined || auth.revokedBy !== undefined) {
+    timestamp(auth.revokedAt);
+    ownerIdentity(auth.revokedBy);
+  }
+}
+
 function checkProposal(record) {
   text(record.title, "title", 200);
   text(record.summary, "summary", 4000, false);
   if (!PROPOSAL_STATUSES.includes(record.status)) fail("Invalid proposal status");
   if (!Number.isSafeInteger(record.revision) || record.revision < 1) fail("Invalid revision");
+  if (record.buildAuthorization !== undefined) checkAuthorization(record.buildAuthorization, record.revision);
   author(record.author);
   timestamp(record.createdAt);
   timestamp(record.updatedAt);
@@ -165,7 +188,7 @@ export function readLaneProposals(teamId, lane, rootDir, baseDir) {
 
 // The helper parses under the lock, checks lock ownership and calls writeFileAtomic.
 // Distinguish failures loading the existing document from invalid incoming patches.
-function mutate(teamId, lane, rootDir, baseDir, edit) {
+function mutate(teamId, lane, rootDir, baseDir, edit, { authorizationOnly = false } = {}) {
   const { laneId, file } = proposalLocation(teamId, lane, rootDir, baseDir);
   let loaded = false;
   let result;
@@ -176,7 +199,7 @@ function mutate(teamId, lane, rootDir, baseDir, edit) {
       loaded = true;
       const now = new Date().toISOString();
       result = edit(data.proposals, now);
-      result.proposal.revision++;
+      if (!authorizationOnly) result.proposal.revision++;
       result.proposal.updatedAt = data.updatedAt = now;
       checkProposal(result.proposal);
     }, { fallback: { ...empty(laneId), updatedAt: new Date().toISOString() } });
@@ -231,6 +254,9 @@ function applyStatus(record, status, actor, ownerOnly) {
 
 export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
   return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    if (patch?.buildAuthorization !== undefined) {
+      fail("Build authorization requires a separate owner action", "PROPOSAL_AUTH_PROTECTED");
+    }
     const writer = author(actor);
     const proposal = upsert(records, patch, "prop", MAX_PROPOSALS_PER_LANE, {
       summary: "", status: "draft", revision: 0, author: writer, createdAt: now,
@@ -243,11 +269,16 @@ export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
   });
 }
 
+function findProposal(records, proposalId) {
+  checkId(proposalId);
+  const proposal = records.find((record) => record.id === proposalId);
+  if (!proposal) fail("Unknown proposal id", "PROPOSAL_NOT_FOUND", 404);
+  return proposal;
+}
+
 function mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, edit) {
   return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
-    checkId(proposalId);
-    const proposal = records.find((record) => record.id === proposalId);
-    if (!proposal) fail("Unknown proposal id", "PROPOSAL_NOT_FOUND", 404);
+    const proposal = findProposal(records, proposalId);
     return { proposal, ...edit(proposal, now, author(actor)) };
   });
 }
@@ -278,5 +309,56 @@ export function upsertDissent(teamId, laneId, proposalId, patch, actor, rootDir,
     applyStatus(dissent, patch.status, writer, OWNER_ONLY_DISSENT_STATUSES);
     dissent.updatedAt = now;
     return { dissent };
+  });
+}
+
+export function proposalBuildAuthState(proposal) {
+  const auth = proposal?.buildAuthorization;
+  if (!auth) return "none";
+  if (auth.revokedAt !== undefined) return "revoked";
+  return auth.revision === proposal.revision ? "authorized" : "stale";
+}
+
+function eligibleForBuild(proposal) {
+  return proposal.status !== "rejected" && proposal.status !== "superseded";
+}
+
+export function summarizeLaneProposalStage(doc, opts = {}) {
+  const proposals = doc?.proposals ?? [];
+  if (proposals.some((p) => eligibleForBuild(p) && proposalBuildAuthState(p) === "authorized")) return "authorized";
+  return proposals.length || opts.hasSpec === true ? "exploring" : "captured";
+}
+
+function changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, change) {
+  if (actor?.kind !== "owner") fail("Only the owner may change build authorization", "PROPOSAL_OWNER_ONLY", 403);
+  const owner = ownerIdentity(actor);
+  checkObject(input, "authorization request");
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    const proposal = findProposal(records, input.proposalId);
+    if (input.note !== undefined) text(input.note, "note", 1000, false);
+    change(proposal, now, owner, input.note?.trim());
+    return { proposal, authorizationState: proposalBuildAuthState(proposal) };
+  }, { authorizationOnly: true });
+}
+
+export function authorizeProposalBuild(teamId, laneId, input, actor, rootDir, baseDir) {
+  return changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, (proposal, now, owner, note) => {
+    if (!eligibleForBuild(proposal)) {
+      fail("Cannot authorize a rejected or superseded proposal", "PROPOSAL_AUTH_FORBIDDEN_STATUS", 409);
+    }
+    const { revision } = input;
+    if (!Number.isSafeInteger(revision)) fail("Expected an integer revision");
+    if (revision !== proposal.revision) fail("Proposal revision changed", "PROPOSAL_REVISION_MISMATCH", 409);
+    proposal.buildAuthorization = { revision, authorizedAt: now, authorizedBy: owner, ...(note ? { note } : {}) };
+  });
+}
+
+export function revokeProposalBuild(teamId, laneId, input, actor, rootDir, baseDir) {
+  return changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, (proposal, now, owner, note) => {
+    const auth = proposal.buildAuthorization;
+    if (!auth || auth.revokedAt) fail("No build authorization to revoke", "PROPOSAL_NOT_AUTHORIZED", 409);
+    auth.revokedAt = now;
+    auth.revokedBy = owner;
+    if (note !== undefined) auth.note = note;
   });
 }
