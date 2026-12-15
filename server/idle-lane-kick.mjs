@@ -46,8 +46,14 @@ async function readJsonAsync(file, fallback) {
 
 /** Open TASKS.json units (live states only) -> "unit-id: goal" strings. Async: never blocks the server loop. */
 export async function openTaskUnits(tasksPath) {
+  return (await openTaskItems(tasksPath)).map(item => item.text);
+}
+
+async function openTaskItems(tasksPath) {
   const j = await readJsonAsync(tasksPath, {});
-  return (j.units ?? []).filter((u) => OPEN_UNIT.has(String(u.status ?? "todo").toLowerCase())).map((u) => `${u.id}${u.goal ? `: ${String(u.goal).slice(0, 100)}` : ""}`);
+  return (j.units ?? []).filter((u) => OPEN_UNIT.has(String(u.status ?? "todo").toLowerCase())).map(u => ({
+    text: `${u.id}${u.goal ? `: ${String(u.goal).slice(0, 100)}` : ""}`, unit: u,
+  }));
 }
 
 /** Plan blocks in the lane brief not PASS: list lines starting with a block id (K1, T2a ...) that say todo/open/pending/not started/running. */
@@ -188,8 +194,7 @@ export async function laneOpenWork(options) {
  * (triage --park stamps parkedAt) and archived/handed-off/rejected cards are skipped (idea-481). */
 async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs = Date.now(), cappedFamilies = () => readCapFamilies({ baseHome }) }) {
   const root = briefRootFor(teamId, laneId, rootDir);
-  const units = await openTaskUnits(join(root, "docs", "lanes", laneId, "TASKS.json"));
-  const items = units.map((text) => ({ text }));
+  const items = await openTaskItems(join(root, "docs", "lanes", laneId, "TASKS.json"));
   const cards = await readLaneInbox(baseHome);
   // One lazy, shared read of the lane log tail (needs-you holds + planIsComplete); skipped when nothing needs it.
   let logP;
@@ -324,21 +329,31 @@ export function createIdleLaneKick({
       let wc = workCache.get(k);
       if (!wc || t0 - wc.at > workTtlMs) workCache.set(k, (wc = { at: t0, items: await openWork(lane.teamId, lane.laneId) }));
       if (!wc.items.length) continue;
-      const top = wc.items[0];
+      // Skip work excluded by direction without starving a later allowed item.
+      // Re-read the registry at dispatch, independently of the lane/work cache.
+      const fresh = await freshAgent(target.id);
+      if (fresh && String(fresh.status ?? "").toLowerCase() !== "idle") continue;
+      let top, card, inbox;
+      for (const candidate of wc.items) {
+        card = candidate.inboxCardId
+          ? (inbox ??= await readLaneInbox(baseHome)).find(c => c.id === candidate.inboxCardId)
+          : undefined;
+        if (candidate.inboxCardId && (!card || parkedByTriage(card))) {
+          workCache.delete(k);
+          break;
+        }
+        const gate = checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
+          workId: candidate.workId, promiseRef: candidate.promiseRef, kind: candidate.kind,
+          kickItem: card ?? candidate.unit ?? candidate, rootDir, homeDir: baseHome });
+        if (gate.allowed) {
+          top = candidate;
+          break;
+        }
+        if (!["AUTONOMY_EXPLORE_ONLY", "AUTONOMY_HEALTH_ONLY"].includes(gate.code)) break;
+      }
+      if (!top) continue;
       const item = typeof top === "string" ? top : top.text;
       for (const key of [...itemState.keys()]) if (key.startsWith(`${k}|`) && key !== `${k}|${item}`) itemState.delete(key); // item changed: reset
-      // A triage hold can land after the cached work list was read.
-      const card = top.inboxCardId
-        ? (await readLaneInbox(baseHome)).find((c) => c.id === top.inboxCardId)
-        : undefined;
-      if (top.inboxCardId && (!card || parkedByTriage(card))) {
-        workCache.delete(k);
-        continue;
-      }
-      const fresh = await freshAgent(target.id);
-      if (fresh && String(fresh.status ?? "").toLowerCase() !== "idle") continue; // never kick mid-turn
-      if (!checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
-        workId: top.workId, promiseRef: top.promiseRef, kind: top.kind, rootDir, homeDir: baseHome }).allowed) continue;
       const st = itemState.get(`${k}|${item}`);
       if (st) {
         if (st.escalated || t0 - st.at > escalateMs) continue; // 1 kick + 1 escalation per item; no re-kick

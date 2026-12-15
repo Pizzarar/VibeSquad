@@ -330,6 +330,7 @@ export function createWork(input, opts = {}) {
       createdAt: ts, parkedAt: initial === "parked" ? ts : null, resumedAt: null, heldAt: initial === "held" ? ts : null,
     };
     validateWorkLimits(input);
+    if (input.maintenance === true) w.maintenance = true;
     if (input.deadlineAt) w.deadlineAt = input.deadlineAt;
     if (input.spendingLimit) w.spendingLimit = input.spendingLimit;
     updatePosition(w, input, ts);
