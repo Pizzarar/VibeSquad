@@ -569,7 +569,10 @@ export function BoringApp({ views, folders = [], directionMenu, view, onSelectSq
     const land = boringAgentLanding(allViews, activeAgentId, (id) => agents.has(id));
     if (!land || !activeAgentId) return;
     setLandedFor(activeAgentId);
-    if (coldHome.current === activeAgentId) return;
+    if (coldHome.current === activeAgentId) {
+      coldHome.current = null;
+      return;
+    }
     coldHome.current = null;
     if (land.sel && land.view) {
       if (land.view.team.id !== view?.team.id) onSelectSquad(land.view.team.id);

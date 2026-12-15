@@ -90,6 +90,8 @@ const {
 // Also compile BoringAde.tsx with REAL BoringDecisionDesk.mjs (DECISION_DESK_DEFAULT_LANDING = true)
 const rec = (name) => `(...a) => { globalThis.__calls.push(["${name}", ...a]); }`;
 stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
+stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
+stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Aub";`);
 stub("useNowTick.mjs", "export const useNowTick = () => Date.now();");
 stub("boringBusts.mjs", `export const bustUrl = (r) => "/ui/busts/" + r + ".png";`);
