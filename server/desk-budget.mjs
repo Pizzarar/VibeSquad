@@ -1,4 +1,5 @@
 import { SPEND_DIMENSIONS } from "./credit-guard.mjs";
+import { studioConfigWithEnv } from "./studio-allocator.mjs";
 
 const amount = value => Number.isFinite(value) && value >= 0;
 const capKeys = Object.values(SPEND_DIMENSIONS);
@@ -38,13 +39,13 @@ function spentLabel(spend, cap) {
   return (shown.length ? shown : recorded.slice(0, 1)).map(key => formatAmount(key, spend[key])).join(" · ");
 }
 
-export function projectBudget(state, project) {
+export function projectBudget(state, project, opts = {}) {
   const key = project.toLowerCase();
   const saved = Object.hasOwn(state.projects ?? {}, key) ? state.projects[key] : null;
-  const config = state.config;
-  const projectCap = trackedCap(saved?.spendingLimit) ?? trackedCap(config?.projectSpendingLimit) ??
-    trackedCap(config?.projectSpendCapUsd);
-  const studioCap = trackedCap(config?.spendingLimit) ?? trackedCap(config?.spendCapUsd);
+  const config = studioConfigWithEnv(state.config, opts.env ?? process.env);
+  const projectCap = trackedCap(saved?.spendingLimit) ?? trackedCap(config.projectSpendingLimit) ??
+    trackedCap(config.projectSpendCapUsd);
+  const studioCap = trackedCap(config.spendingLimit) ?? trackedCap(config.spendCapUsd);
   const legacyCap = trackedCap(saved?.spendCap);
   const cap = projectCap ?? studioCap ?? legacyCap;
   const shared = cap !== null && cap === studioCap;

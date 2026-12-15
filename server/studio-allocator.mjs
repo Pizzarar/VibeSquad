@@ -34,13 +34,18 @@ function validateConfig(config) {
   }
 }
 
-function limits(state) {
-  if (state.config !== undefined) validateConfig(state.config);
-  const config = { ...defaults, ...state.config };
+export function studioConfigWithEnv(savedConfig, env = process.env) {
+  const config = { ...defaults, ...savedConfig };
   for (const key of Object.keys(defaults)) {
-    const raw = process.env["VS_STUDIO_" + key.replace(/[A-Z]/g, c => "_" + c).toUpperCase()];
+    const raw = env["VS_STUDIO_" + key.replace(/[A-Z]/g, c => "_" + c).toUpperCase()];
     if (raw !== undefined) config[key] = raw.trim() ? Number(raw) : NaN;
   }
+  return config;
+}
+
+function limits(state) {
+  if (state.config !== undefined) validateConfig(state.config);
+  const config = studioConfigWithEnv(state.config);
   validateConfig(config);
   return config;
 }

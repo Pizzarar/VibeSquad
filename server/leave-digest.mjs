@@ -129,7 +129,7 @@ async function activePlans(root, leadRoots, lane, entries) {
   return plans;
 }
 
-export async function readLeaveDigest({ project, rootDir, homeDir, backend }) {
+export async function readLeaveDigest({ project, rootDir, homeDir, backend, env }) {
   const teams = readTeamsConfig(rootDir).teams;
   const selected = teams.filter(team => !project || lower(team.id) === lower(project));
   if (!selected.length) return { projects: [] };
@@ -157,7 +157,7 @@ export async function readLeaveDigest({ project, rootDir, homeDir, backend }) {
         id: agent.id, name: agent.title || agent.name || agent.id,
       })) };
     }));
-    const budget = projectBudget(state, team.id);
+    const budget = projectBudget(state, team.id, { env });
     const promiseCaps = lanes.flatMap(lane => lane.proposals.flatMap(proposal => {
       const limit = trackedCap(proposal.promise?.spendingLimit);
       return limit ? [{ laneId: lane.id, proposalId: proposal.id, title: proposal.title, limit, label: capLabel(limit) }] : [];
@@ -166,6 +166,7 @@ export async function readLeaveDigest({ project, rootDir, homeDir, backend }) {
     const spendLabel = Array.isArray(spendCap) ? spendCap.map(cap => cap.title + " · " + cap.label).join("; ")
       : budget.capLabel ?? "no cap tracked yet";
     return { id: team.id, name: team.name || team.id, direction: directionOf(team), spendCap, spendLabel,
+      budgetTracked: Boolean(spendCap || budget.spend),
       spend: budget.spend, recordedSpendLabel: budget.spendLabel,
       lanes: lanes.filter(lane => lane.leads.length || lane.proposals.length) };
   })) };
