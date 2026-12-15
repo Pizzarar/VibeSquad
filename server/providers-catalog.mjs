@@ -643,9 +643,15 @@ function foldEvent(st, ev) {
       const b = bucketFor(st, day);
       b.inputTokens += inT;
       b.outputTokens += outT;
-      b.freshInputTokens += tokenCount(ev.freshInputTokens);
-      b.cacheReadTokens += tokenCount(ev.cacheReadTokens);
-      b.cacheWriteTokens += tokenCount(ev.cacheWriteTokens);
+      const cacheRead = ev.cacheReadTokens ?? ev.cachedReadTokens;
+      const cacheWrite = ev.cacheWriteTokens ?? ev.cachedWriteTokens;
+      const read = tokenCount(cacheRead);
+      const write = tokenCount(cacheWrite);
+      // ACP totals include cache reads and writes. Only infer fresh input when the event supplies a cache split.
+      const fresh = cacheRead != null || cacheWrite != null ? Math.max(0, inT - read - write) : 0;
+      b.freshInputTokens += tokenCount(ev.freshInputTokens ?? fresh);
+      b.cacheReadTokens += read;
+      b.cacheWriteTokens += write;
     }
     // real claude /compact emits no usage before `compacted`; the turn's usage is the adapter's post_tokens one right after it
     if (st.compactPending) { st.compactPending.inputTokens += inT; st.compactPending.outputTokens += outT; }
