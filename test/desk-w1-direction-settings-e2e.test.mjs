@@ -40,12 +40,15 @@ for (const theme of ["dark", "light"]) {
       const trigger = page.getByTestId("boring-direction-menu-btn");
       const menu = page.getByTestId("boring-direction-popover");
       const button = name => menu.getByRole("button", { name, exact: true });
-      const held = page.locator(".boring-direction-badge").filter({ hasText: /^Held$/ });
+      const directionChip = page.getByTestId("boring-direction-chip");
+      const held = directionChip.filter({ hasText: /\bHeld\b/ });
       const current = () => readTeamsConfig(home).teams[0].direction;
       await page.getByTestId("boring-project-header-garden").click();
+      await directionChip.filter({ hasText: "Priority park" }).waitFor();
       await trigger.click();
       assert.equal(await button("Park").getAttribute("aria-pressed"), "true");
       await page.getByTestId("boring-project-header-studio").click();
+      await directionChip.waitFor({ state: "detached" });
       await trigger.click();
       await menu.waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
@@ -80,7 +83,10 @@ for (const theme of ["dark", "light"]) {
       await page.reload();
       await trigger.click();
       await menu.getByText("Only the owner can change direction.").waitFor();
-      for (const name of ["Park", "Explore", "Hold here"]) assert.ok(await button(name).isDisabled());
+      assert.deepEqual(await menu.locator(".boring-direction-current").allTextContents(), ["Push", "Build"]);
+      assert.equal(await button("Park").count(), 0);
+      await menu.getByText("No hold", { exact: true }).waitFor();
+      assert.equal(await button("Hold here").count(), 0);
       assert.deepEqual(writes, [endpoint, endpoint, endpoint, endpoint]);
     });
   });

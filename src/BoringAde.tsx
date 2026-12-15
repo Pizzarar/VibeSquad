@@ -23,7 +23,8 @@ import { isHubPin, isLive, liveBuddyId, perfectionPin, pinsForSquad, quickBugsCh
 import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
-import type { FolderDef, Member, TeamView } from "./teams";
+import { saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
+import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { filterAwakeViews, folderSlug, isViewAsleep, partitionViews, migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { TeamFeed } from "./TeamFeed";
 import type { PinHandler } from "./PinGrid";
@@ -54,6 +55,74 @@ export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirs
 type Role = "brainstorm" | "lead";
 type Mode = "chat" | "project" | "usage" | "decisions" | "return" | "home";
 type OverviewTab = "overview" | "inbox" | "feed";
+
+function DirectionChipText({ items, first }: { items: string[]; first: string }) {
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [shown, setShown] = useState(0);
+  const variants = items.map((_, i) => {
+    const remaining = items.length - i - 1;
+    return items.slice(0, i + 1).join(" · ") + (remaining ? ` +${remaining}` : "");
+  });
+  if (first !== items[0]) variants.unshift(first + (items.length > 1 ? ` +${items.length - 1}` : ""));
+  const variantKey = JSON.stringify(variants);
+
+  useLayoutEffect(() => {
+    const text = textRef.current;
+    if (!text) return;
+    const candidates = [...text.querySelectorAll(":scope > span > span")];
+    const fit = () => {
+      const width = text.getBoundingClientRect().width;
+      setShown(Math.max(0, candidates.map(candidate => candidate.getBoundingClientRect().width <= width).lastIndexOf(true)));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(text);
+    candidates.forEach(candidate => observer.observe(candidate));
+    return () => observer.disconnect();
+  }, [variantKey]);
+
+  return (
+    <span className="boring-direction-chip-text" ref={textRef} aria-hidden="true" data-full-text={variants.at(-1)}>
+      {variants.map((variant, index) => (
+        <span key={variant} hidden={index !== shown}><span>{variant}</span></span>
+      ))}
+    </span>
+  );
+}
+
+function DirectionChip({ project, direction, onOpenOverview }: {
+  project: string;
+  direction?: TeamDirection | null;
+  onOpenOverview?: () => void;
+}) {
+  const { hold, priority, polishStopped, releaseFreeze, autonomy } = direction ?? {};
+  const items = [
+    hold && "Held",
+    releaseFreeze && (releaseFreeze.release ? `Frozen ${releaseFreeze.release}` : "Frozen"),
+    polishStopped && "Polish stopped",
+    priority === "push" && "Priority push",
+    priority === "park" && "Priority park",
+    autonomy === "health" && "Autonomy: Health",
+    autonomy === "leave" && "Autonomy: Leave",
+  ].filter((item): item is string => typeof item === "string");
+  if (!items.length) return null;
+
+  const label = `${project} direction: ${items.join(" · ")}`;
+  const title = hold ? `${label} (${directionHoldLabel(hold)})` : label;
+  const first = !hold && releaseFreeze ? "Frozen" : items[0];
+  const text = <DirectionChipText items={items} first={first} />;
+
+  return onOpenOverview ? (
+    <button type="button" className="boring-direction-chip" data-testid="boring-direction-chip"
+      onClick={onOpenOverview} title={title} aria-label={`${title}. Open project Overview`}>
+      {text}
+      <span aria-hidden="true">›</span>
+    </button>
+  ) : (
+    <span className="boring-direction-summary" data-testid="boring-direction-chip" role="group" aria-label={title} title={title}>{text}</span>
+  );
+}
+
 // U1 (idea-997/895): URL keys for the screens that have no agent. ?slot= names an empty Desk/Trinity card; ?tab= the Overview sub-tab.
 const SLOT_LANE: Record<UrlSlot, "_overlord" | "_riffbot" | "_bugs"> = { overlord: "_overlord", riffbot: "_riffbot", bugs: "_bugs" };
 const LANE_SLOT: Record<string, UrlSlot> = { _overlord: "overlord", _riffbot: "riffbot", _bugs: "bugs" };
@@ -436,7 +505,7 @@ type Props = {
   views: TeamView[];
   /** B11b: project folders from GET /api/teams. */
   folders?: FolderDef[];
-  directionMenu?: ReactNode;
+  ownerCanEdit?: boolean;
   ownerCanLeave?: boolean;
   view: TeamView | undefined;
   onSelectSquad: (id: string) => void;
@@ -459,7 +528,7 @@ type Props = {
 };
 
 
-export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanLeave = false, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -1428,6 +1497,12 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
               ))}
             </nav>
             {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
+            {view && (mode === "project" || mode === "chat") && (
+              <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
+                setOverviewTab("overview");
+                openProject(view.team.id);
+              } : undefined} />
+            )}
           </div>
           {mode === "chat" && inLane && (
             <div className="boring-topbar-switcher">
@@ -1506,13 +1581,18 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
         {!opening && (mode === "project" || ((mode === "return" || mode === "home") && !owner)) && (
           <div className="boring-dashboard-wrap" data-testid="boring-project-view">
             <div className="boring-overview-bar">
-            <div className="boring-overview-tabs" data-testid="boring-overview-tabs">
-              <button type="button" className={`boring-switch-pill ${overviewTab === "overview" ? "on" : ""}`} data-testid="boring-tab-overview" onClick={() => setOverviewTab("overview")}>Overview</button>
-              <button type="button" className={`boring-switch-pill ${overviewTab === "inbox" ? "on" : ""}`} data-testid="boring-tab-inbox" onClick={() => setOverviewTab("inbox")}>{`Idea Inbox (${inboxCount})`}</button>
-              <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
-            </div>
-            {directionMenu}
-            <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
+              <div className="boring-overview-tabs" data-testid="boring-overview-tabs">
+                <button type="button" className={`boring-switch-pill ${overviewTab === "overview" ? "on" : ""}`} data-testid="boring-tab-overview" onClick={() => setOverviewTab("overview")}>Overview</button>
+                <button type="button" className={`boring-switch-pill ${overviewTab === "inbox" ? "on" : ""}`} data-testid="boring-tab-inbox" onClick={() => setOverviewTab("inbox")}>{`Idea Inbox (${inboxCount})`}</button>
+                <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
+              </div>
+              <div className="boring-overview-actions">
+                {view && view.team.id !== UNASSIGNED.id && (
+                  <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
+                    ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} />
+                )}
+                <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
+              </div>
             </div>
             {overviewTab === "overview" && (
               <table className="boring-lane-table" data-testid="boring-lane-table">

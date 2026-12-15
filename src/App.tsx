@@ -31,8 +31,6 @@ import {
   UNASSIGNED,
   assignAgentToLane,
   getTeams,
-  saveTeams,
-  saveTeamDirection,
   leadLadderFor,
   matchesSearch,
   resolve,
@@ -56,7 +54,6 @@ import { ConferenceRoom } from "./ConferenceRoom";
 import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContextMenu, openOverlay, parseUrlState, serializeUrlState, type DateBucket } from "./CommandPalette";
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
-import { BoringDirectionMenu } from "./BoringDirectionMenu";
 import { BoringApp, boringAgentLanding } from "./BoringAde";
 import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
@@ -2367,12 +2364,8 @@ export function App() {
       <BoringApp
         views={sidebarViews}
         folders={getFolders()}
+        ownerCanEdit={deviceRole === "owner" && !localReadOnly}
         ownerCanLeave={deviceRole === "owner" && !localReadOnly}
-        directionMenu={view && view.team.id !== UNASSIGNED.id && (
-          <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
-            ownerCanEdit={deviceRole === "owner" && !localReadOnly}
-            onChange={next => saveTeamDirection(view.team.id, next)} />
-        )}
         view={view}
         onSelectSquad={onTeam}
         onOpenPin={onQuickStart}

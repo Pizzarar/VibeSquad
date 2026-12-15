@@ -1626,6 +1626,17 @@ html[data-vibe="boring"] .boring-sidebar { container-type: inline-size; containe
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill { gap: 0; white-space: nowrap; }
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill .boring-crunch-label { flex: 0 0 auto; white-space: pre; }
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill .boring-crunch-squad { min-width: 0; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* B20a: keep the compact chat direction chip next to the project tabs on narrow workspaces. */
+html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
+@container boring-main (max-width: 1100px) {
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) { gap: 4px; padding-inline: 8px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-lead { gap: 4px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions { gap: 3px; }
+  html[data-vibe="boring"] .boring-topbar .boring-direction-chip { max-width: 98px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .project-tabs { gap: 3px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .project-tabs .boring-switch-pill { padding-inline: 4px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions .boring-switch-pill { padding-inline: 5px; }
+}
 /* B18a/c visual (@bor) */
 html[data-vibe="boring"] .boring-project-tree { padding-bottom: 24px; -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); }
 html[data-vibe="boring"] .boring-sidebar-footer { border-top: 1px solid var(--border); background: var(--surface-0); }
@@ -1733,6 +1744,75 @@ html[data-vibe="boring"] .boring-project-block.drop-before { box-shadow: inset 0
 html[data-vibe="boring"] .boring-project-block.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
 html[data-vibe="boring"] .boring-main-pin .boring-project-block.is-main { min-width: 0; } /* hook for the Main block (polish) */
 /* === end PLAN_PROJECT_ORDER O2 === */
+
+/* B20a: Squad direction stays visible in Overview and chat. */
+html[data-vibe="boring"] .boring-overview-actions { position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-inline-start: auto; }
+html[data-vibe="boring"] .boring-overview-actions .boring-direction-menu { position: static; }
+html[data-vibe="boring"] .boring-direction-chip,
+html[data-vibe="boring"] .boring-direction-summary {
+  min-width: min-content;
+  color: var(--text-1);
+  font: 600 12px/16px var(--font-sans, inherit);
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .boring-direction-chip {
+  flex: 0 1000 auto;
+  max-width: 290px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .boring-direction-chip:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-direction-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Size from the longest candidate, with the compact candidate as the minimum.
+   Measure unwrapped text even when hidden to choose a whole-label fit. */
+html[data-vibe="boring"] .boring-direction-chip-text {
+  display: grid;
+  position: relative;
+  grid-template: 16px / minmax(min-content, 1fr);
+  overflow: clip;
+  flex: 1 1 auto;
+}
+html[data-vibe="boring"] .boring-direction-chip-text::after {
+  grid-area: 1 / 1;
+  content: attr(data-full-text);
+  visibility: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .boring-direction-chip-text > span {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: block;
+}
+html[data-vibe="boring"] .boring-direction-chip-text > span[hidden] { visibility: hidden; }
+html[data-vibe="boring"] .boring-direction-chip-text > span:first-child {
+  position: static;
+  grid-area: 1 / 1;
+}
+html[data-vibe="boring"] .boring-direction-chip-text > span > span { display: inline-block; }
+html[data-vibe="boring"] .boring-direction-summary {
+  flex: 0 1000 auto;
+  max-width: 480px;
+  margin-inline-start: 4px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--border-strong);
+}
+
+html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-crumb-seg:first-child:not(:last-child) {
+  min-width: min(12ch, var(--crumb-w, 0px));
+}
+html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-crumb-seg:not(:first-child):not(:where(:last-child)) {
+  flex-shrink: 0;
+}
+html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-crumb-seg:not(:first-child):not(:where(:last-child)) > .boring-crumb-btn {
+  max-width: 14ch;
+}
 
 /* === @desk D4: Decision Desk (docs/PLAN_DESK_DECISION_DESK.md) === */
 html[data-vibe="boring"] .boring-decision-nav {

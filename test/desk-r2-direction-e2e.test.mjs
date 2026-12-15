@@ -43,17 +43,17 @@ for (const theme of ["dark", "light"]) {
       });
       const trigger = page.getByTestId("boring-direction-menu-btn");
       const menu = page.getByTestId("boring-direction-popover");
-      const badge = page.locator(".boring-direction-badge").filter({ hasText: "Polish stopped" });
+      const chip = page.getByTestId("boring-direction-chip").filter({ hasText: "Polish stopped" });
       const group = page.getByTestId("inbox-deferred");
       const card = group.getByTestId("inbox-card-idea-12");
       await page.getByTestId("boring-project-header-studio").click();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await trigger.click();
       await menu.getByLabel("Stop polish").click();
-      await badge.waitFor();
+      await chip.waitFor();
       assert.equal(readTeamsConfig(home).teams[0].direction.polishStopped, true);
       await page.reload();
-      await badge.waitFor();
+      await chip.waitFor();
       await page.getByTestId("boring-tab-inbox").click();
       await page.getByRole("button", { name: "Defer", exact: true }).click();
       await card.waitFor();
@@ -64,7 +64,7 @@ for (const theme of ["dark", "light"]) {
       await card.waitFor();
       await page.reload();
       await card.waitFor();
-      await badge.waitFor();
+      await chip.waitFor();
       await trigger.click();
       await menu.waitFor();
       if (process.env.DIRECTION_SHOTS) {
@@ -85,8 +85,9 @@ for (const theme of ["dark", "light"]) {
       await page.reload();
       await trigger.click();
       await menu.getByText("Only the owner can change direction.").waitFor();
-      assert.ok(await menu.getByLabel("Stop polish").isDisabled());
-      assert.ok(await menu.getByRole("button", { name: "Freeze release scope" }).isDisabled());
+      await menu.getByText("Polish stopped", { exact: true }).waitFor();
+      await menu.getByText("Release scope open", { exact: true }).waitFor();
+      assert.equal(await menu.locator("button, input, textarea").count(), 0);
     });
   });
 }
