@@ -87,6 +87,7 @@ stub(
   "useBotFace.mjs",
   "export const useBotFace = () => null; export const useDpr = () => 1; export const useFacesModel = () => null; export const useImageOk = () => false; export const usePrefersReducedMotion = () => false; export const useSkyCloudsModel = () => null; export const useTheme = () => globalThis.__theme ?? 'dark';",
 );
+stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 const adeCode = transformSync("BoringAde.tsx", ade, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
