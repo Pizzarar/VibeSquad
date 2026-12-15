@@ -119,11 +119,15 @@ export function decisionFromEntries(
   isDismissed: (id: string) => boolean = () => false,
 ): DecisionOffer | null {
   let newest = true;
+  const repliedIn = new Set<string>();
   for (let i = entries.length - 1; i >= 0; i--) {
-    const it = entries[i]?.item;
+    const entry = entries[i];
+    const it = entry?.item;
+    const chatId = entry?.sourceAgentId ?? agentId;
+    if (it?.type === "user_message") repliedIn.add(chatId);
     if (it?.type !== "assistant_message" || typeof it.text !== "string" || !it.text.trim()) continue;
     const offer = decisionFromText(agentId, it.text, messageSourceRef(agentId, entries[i]));
-    if (offer && !isDismissed(offer.id) && (newest || offer.kind === "answer")) {
+    if (offer && !isDismissed(offer.id) && (offer.kind === "answer" ? !repliedIn.has(chatId) : newest)) {
       return offer;
     }
     newest = false;

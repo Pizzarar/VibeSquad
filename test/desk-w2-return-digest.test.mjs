@@ -1,4 +1,4 @@
-import { latestBuildId } from "../src/contextChipLogic.ts";
+import { latestContextBuild } from "../src/contextChipLogic.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -79,7 +79,7 @@ test("owner return digest groups recent changes and includes playable versions, 
   assert.equal(playable.versionId, fresh.versionId);
   const builds = await fetch(`${base}/__vibesquad/versions?project=studio&since=${encodeURIComponent(since)}`, { headers: ownerHeaders() });
   assert.equal(builds.status, 200);
-  assert.equal(latestBuildId((await builds.json()).versions), playable.versionId);
+  assert.equal(latestContextBuild((await builds.json()).versions)?.versionId, playable.versionId);
   assert.equal(playable.href, "https://example.org/level");
   assert.equal(playable.reviewPosition.cursor, "Level 2");
   assert.deepEqual(playable.contextRefs, ["thread:one"]);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { alternativeText, approvalText, decisionFromEntries, hasActiveNeedsYou, type DecisionOffer } from "./decisionLogic";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
@@ -12,7 +12,9 @@ import { LEGACY_NEEDS_LABEL, useDeviceRole, useLocalReadOnly } from "./userName"
 // E2: one-tap Overlord escalation. "pin" sits above the Overlord chat on the phone; "inline" replaces the raw fence in the Timeline.
 // Both share one dismissal id, so acting on either hides both (and on every device, via the dismissed-cards store).
 
-type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline" };
+type Props = { agentId: string; offer: DecisionOffer; variant?: "pin" | "inline"; answered?: boolean };
+
+export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAnswerId?: string }>({ hasHeader: false });
 
 async function sendAndClear(agentId: string, text: string): Promise<void> {
   await sendMessage(agentId, text);
@@ -20,7 +22,8 @@ async function sendAndClear(agentId: string, text: string): Promise<void> {
   if (agent && hasActiveNeedsYou(agent.labels as Record<string, string> | undefined, LEGACY_NEEDS_LABEL)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
 }
 
-export function DecisionCard({ agentId, offer, variant = "pin" }: Props) {
+export function DecisionCard({ agentId, offer, variant = "pin", answered = false }: Props) {
+  const { hasHeader, pinnedAnswerId } = useContext(ChatDecisionContext);
   const dv = useSyncExternalStore(subscribeDismissed, dismissedVersion);
   const [hidden, setHidden] = useState(() => isDecisionDismissed(offer.id));
   const [open, setOpen] = useState(false);
@@ -35,7 +38,15 @@ export function DecisionCard({ agentId, offer, variant = "pin" }: Props) {
   const role = useDeviceRole();
   const readOnly = useLocalReadOnly();
   const agent = getPaseoState().agents.get(agentId);
+  const isAnswer = offer.kind === "answer";
+  if (variant === "inline" && isAnswer && (answered || hidden || pinnedAnswerId === offer.id)) {
+    return <div className="dc-question-source">
+      <p className="dc-summary">{offer.summary}</p>
+      {offer.decides && <p className="dc-decides">{offer.decides}</p>}
+    </div>;
+  }
   if (hidden) return null;
+  const compactPin = isAnswer && variant === "pin" && pinnedAnswerId === offer.id;
 
   const act = async (text: string) => {
     if (!tryAcquire(lock.current)) return;
@@ -67,14 +78,16 @@ export function DecisionCard({ agentId, offer, variant = "pin" }: Props) {
   const replyMyself = () => document.querySelector<HTMLTextAreaElement>(".composer-row textarea")?.focus();
 
   return (
-    <section className={`decision-card ${variant}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
-      {agent && <AgentContextChip agent={agent} />}
-      <p className="dc-summary" data-testid="decision-summary">{offer.summary}</p>
-      {offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
+    <section className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
+      {agent && !hasHeader && <AgentContextChip agent={agent} />}
+      {!compactPin && <p className="dc-summary" data-testid="decision-summary">{offer.summary}</p>}
+      {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
       <div className="dc-actions">
-        {offer.kind === "answer" ? (
-          role === "owner" && !readOnly &&
-          <button type="button" className="btn dc-primary" onClick={answerInContext}>Answer in context</button>
+        {isAnswer ? (
+          role === "owner" && !readOnly && <>
+            <button type="button" className="btn dc-primary" title={offer.summary} onClick={answerInContext}>Answer in context</button>
+            <button type="button" className="btn ghost small" onClick={() => { dismissDecision(offer.id); setHidden(true); }}>Dismiss</button>
+          </>
         ) : <>
           <button type="button" className="btn dc-primary" data-testid="decision-do" disabled={busy} onClick={() => void act(approvalText(offer))}>
             ✓ Do obvious fix: {offer.action}
@@ -110,8 +123,7 @@ export function DecisionCard({ agentId, offer, variant = "pin" }: Props) {
 }
 
 /** Pin the latest decision or an unanswered question above the chat. */
-export function DecisionPin({ agentId, entries }: { agentId: string; entries: Parameters<typeof decisionFromEntries>[1] }) {
+export function usePinnedDecision(agentId: string, entries: Parameters<typeof decisionFromEntries>[1], pin: boolean) {
   useSyncExternalStore(subscribeDismissed, dismissedVersion);
-  const offer = decisionFromEntries(agentId, entries, isDecisionDismissed);
-  return offer ? <DecisionCard agentId={agentId} offer={offer} variant="pin" /> : null;
+  return pin ? decisionFromEntries(agentId, entries, isDecisionDismissed) : null;
 }

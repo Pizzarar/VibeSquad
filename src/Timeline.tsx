@@ -494,7 +494,11 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
           const d = parseDecision(tok.code);
           if (d) {
             const sourceRef = messageSourceRef(agentId, citing);
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d, sourceRef), sourceRef }} variant="inline" />;
+            const after = entries && citing ? entries.indexOf(citing) : -1;
+            const answered = d.kind === "answer" && after >= 0 &&
+              entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
+                (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d, sourceRef), sourceRef }} variant="inline" answered={answered} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {
@@ -1073,6 +1077,7 @@ export function useTimeline(agentId: string, status: string, active = true, pred
     if (DEMO) {
       setEntries(demoTimeline(agentId) as Entry[]);
       setHasMore(false);
+      setLoaded(true);
       return;
     }
     let alive = true;

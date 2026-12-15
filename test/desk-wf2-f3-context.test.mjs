@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  decodeChatTransfer, encodeChatTransfer, findContextEntry, formatContextChip, latestBuildId, messageSource, messageSourceRef,
+  decodeChatTransfer, encodeChatTransfer, findContextEntry, contextDirectionParts, formatContextBuild, latestContextBuild, messageSource, messageSourceRef,
 } from "../src/contextChipLogic.ts";
 import { decisionFromEntries, parseDecision } from "../src/decisionLogic.ts";
 import { cardId } from "../server/pin-ideas.mjs";
@@ -12,11 +12,13 @@ const timestamp = "2026-12-15T14:00:00Z";
 const sourceRef = `message:${agentId}/${timestamp}`;
 const entry = (text, time = timestamp, seqStart = 1) => ({ item: { type: "assistant_message", text }, timestamp: time, seqStart });
 
-test("context displays project, lane, latest playable id and direction", () => {
-  const build = latestBuildId([{ versionId: "pv_new" }, { versionId: "pv_old" }]);
-  assert.equal(formatContextChip("Studio", "UI", build, { priority: "push", autonomy: "build", hold: { at: timestamp } }),
-    "Studio › UI · pv_new · push · build · Hold");
-  assert.equal(formatContextChip("Studio"), "Studio");
+test("context gives Hold priority and describes the latest build with a label or age", () => {
+  const build = latestContextBuild([{ versionId: "pv_123456789abcdef0123456789abcdef", label: "Nightly preview" }, { versionId: "pv_old" }]);
+  assert.deepEqual(formatContextBuild(build), { label: "Nightly preview", shortId: "pv_123456789…" });
+  assert.deepEqual(formatContextBuild({ versionId: "pv_old", createdAt: timestamp }, Date.parse(timestamp) + 7_200_000),
+    { label: "Build from 2h ago", shortId: "pv_old" });
+  assert.equal(contextDirectionParts({ priority: "push", autonomy: "build", hold: { at: timestamp } }), "Hold · push · build");
+  assert.equal(contextDirectionParts(), "");
 });
 
 test("send-to keeps its message source through the same text channel as the transferred body", () => {
@@ -61,4 +63,13 @@ test("a legacy logged question can jump to its tool call in the originating chat
     item: { type: "tool_call", detail: { input: { command: `vs log needs-you "${ask}" --kind answer` } } },
   };
   assert.equal(findContextEntry([prior, logged], agentId, { question: ask, askedAt: Date.parse(timestamp) }), logged);
+});
+
+test("a later composer message clears an answer pin in its chat only", () => {
+  const question = entry(`\`\`\`vs:decision\nkind: answer\nsummary: ${ask}\n\`\`\``);
+  const reply = { item: { type: "user_message", text: "Keep 14 days." } };
+  assert.equal(decisionFromEntries(agentId, [question, reply]), null);
+  assert.ok(decisionFromEntries(agentId, [question, { ...reply, sourceAgentId: "rn-other" }]));
+  assert.equal(decisionFromEntries(agentId, [question, reply, entry("Done.")]), null);
+  assert.ok(decisionFromEntries(agentId, [reply, question]));
 });

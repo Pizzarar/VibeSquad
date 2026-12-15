@@ -1,19 +1,19 @@
 import { useEffect, useState } from "react";
-import { formatContextChip, latestBuildId, messageSource } from "./contextChipLogic";
+import { contextDirectionParts, formatContextBuild, latestContextBuild, messageSource, type ContextBuild } from "./contextChipLogic";
 import type { PaseoAgent } from "./agentTypes";
 import { laneDisplayName } from "./boringLocation";
 import { usePaseo } from "./paseo";
 import { getTeams, teamForAgent, UNASSIGNED, useTeams } from "./teams";
 import "./contextChip.css";
 
-const inFlight = new Map<string, Promise<string | undefined>>();
+const inFlight = new Map<string, Promise<ContextBuild | undefined>>();
 
 function fetchBuild(teamId: string) {
   const active = inFlight.get(teamId);
   if (active) return active;
   const query = new URLSearchParams({ project: teamId, since: new Date(0).toISOString() });
   const request = fetch(`/__vibesquad/versions?${query}`)
-    .then(async response => response.ok ? latestBuildId((await response.json()).versions) : undefined)
+    .then(async response => response.ok ? latestContextBuild((await response.json()).versions) : undefined)
     .catch(() => undefined)
     .finally(() => inFlight.delete(teamId));
   inFlight.set(teamId, request);
@@ -23,11 +23,11 @@ function fetchBuild(teamId: string) {
 export function ContextChip({ teamId, laneId }: { teamId: string; laneId?: string }) {
   useTeams();
   const team = getTeams().find(item => item.id === teamId);
-  const [build, setBuild] = useState<{ teamId: string; id?: string }>();
+  const [build, setBuild] = useState<{ teamId: string; version?: ContextBuild }>();
   useEffect(() => {
     if (!teamId || teamId === UNASSIGNED.id) return;
     let active = true;
-    const refresh = () => void fetchBuild(teamId).then(id => { if (active) setBuild({ teamId, id }); });
+    const refresh = () => void fetchBuild(teamId).then(version => { if (active) setBuild({ teamId, version }); });
     refresh();
     const timer = window.setInterval(() => { if (!document.hidden) refresh(); }, 60_000);
     window.addEventListener("focus", refresh);
@@ -39,15 +39,27 @@ export function ContextChip({ teamId, laneId }: { teamId: string; laneId?: strin
   }, [teamId]);
 
   if (!teamId || teamId === UNASSIGNED.id) return null;
-  const label = formatContextChip(team?.name ?? teamId, laneId && laneDisplayName(team ?? { id: teamId, lanes: [] }, laneId),
-    build?.teamId === teamId ? build.id : undefined, team?.direction);
-  return <span className="vs-context-chip" data-testid="context-chip" title={label}>{label}</span>;
+  const lane = laneId ? laneDisplayName(team ?? { id: teamId, lanes: [] }, laneId) : undefined;
+  const project = team?.name ?? teamId;
+  const location = lane ? `${project} › ${lane}` : project;
+  const direction = contextDirectionParts(team?.direction);
+  const version = build?.teamId === teamId ? build.version : undefined;
+  const summary = version && formatContextBuild(version);
+  const details = summary && version ? `${summary.label} (${version.versionId})` : undefined;
+  const title = [direction, location, details].filter(Boolean).join(" · ");
+  return <span className="vs-context-chip vs-project-context" data-testid="context-chip" title={title} aria-label={title}>
+    {direction && <span className="vs-context-direction">{direction} · </span>}
+    <span>{location}{summary && " · "}</span>
+    {summary && <span>{summary.label} <span className="vs-context-build-id">{summary.shortId}</span></span>}
+  </span>;
 }
 
 export function AgentContextChip({ agent }: { agent: PaseoAgent }) {
   useTeams();
   const { team, laneId } = teamForAgent(agent);
-  return <ContextChip teamId={team.id} laneId={laneId || team.id} />;
+  // Match the chat header's labelled lane when cwd inference lands on the project hub.
+  const chatLane = agent.labels?.lane?.trim() || agent.labels?.lead?.trim() || laneId;
+  return <ContextChip teamId={team.id} laneId={chatLane || undefined} />;
 }
 
 export function SourceChatChip({ sourceRef, chat }: { sourceRef?: string; chat?: string }) {

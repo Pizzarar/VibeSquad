@@ -14,20 +14,28 @@ export function messageSource(sourceRef: string | undefined) {
   return { agentId: ref.id.slice(0, slash), timestamp: ref.id.slice(slash + 1) };
 }
 
-export function latestBuildId(versions: readonly { versionId?: string }[] | undefined) {
-  return versions?.find(version => version.versionId?.startsWith("pv_"))?.versionId;
+export type ContextBuild = { versionId: string; label?: string | null; createdAt?: string };
+
+export function latestContextBuild(versions: readonly ContextBuild[] | undefined) {
+  return versions?.find(version => version.versionId?.startsWith("pv_"));
 }
 
-export function formatContextChip(project: string, lane?: string, build?: string, direction?: {
-  priority?: string; autonomy?: string; hold?: unknown;
-}) {
-  return [
-    lane ? `${project} › ${lane}` : project,
-    build,
-    direction?.priority,
-    direction?.autonomy,
-    direction?.hold ? "Hold" : undefined,
-  ].filter(Boolean).join(" · ");
+export function formatContextBuild(build: ContextBuild, now = Date.now()) {
+  const { versionId } = build;
+  const shortId = versionId.length > 15 ? `${versionId.slice(0, 12)}…` : versionId;
+  const label = build.label?.trim();
+  if (label && label !== versionId) return { label, shortId };
+
+  const age = now - Date.parse(build.createdAt ?? "");
+  if (!Number.isFinite(age) || age < 0) return { label: "Build", shortId };
+  const minutes = Math.floor(age / 60_000);
+  if (minutes === 0) return { label: "Build just now", shortId };
+  const elapsed = minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1440)}d`;
+  return { label: `Build from ${elapsed} ago`, shortId };
+}
+
+export function contextDirectionParts(direction?: { priority?: string; autonomy?: string; hold?: unknown }) {
+  return [direction?.hold ? "Hold" : "", direction?.priority, direction?.autonomy].filter(Boolean).join(" · ");
 }
 
 export function encodeChatTransfer(text: string, sourceRef?: string, chat?: string) {

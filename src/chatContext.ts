@@ -6,6 +6,7 @@ type ContextAnswer = {
   question: string;
   sourceRef?: string;
   askedAt?: number;
+  undoMs?: number;
   send: (text: string) => Promise<void>;
 };
 

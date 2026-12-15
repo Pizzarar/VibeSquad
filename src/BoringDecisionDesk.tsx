@@ -1129,6 +1129,7 @@ export function BoringDecisionDesk({
       sourceRef: item.sourceRef,
       question: item.ask,
       askedAt: item.ts,
+      undoMs,
       send: async text => {
         const result = await dispatchAnswerBatch([{ id: item.id, choice: "reply", text }]);
         const reply = result.results.find(entry => entry.id === item.id);
