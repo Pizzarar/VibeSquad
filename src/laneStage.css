@@ -15,7 +15,12 @@
 .lane-stage-badge[data-kind="exploring"] { color: var(--st-done, var(--text, inherit)); }
 .lane-stage-badge[data-kind="authorized"] { color: var(--st-ok, var(--text, inherit)); }
 .lane-stage-badge[data-kind="stale"] { color: var(--st-attn, var(--text, inherit)); }
-.lane-stage-badge[data-kind="revoked"] { color: var(--st-err, var(--text, inherit)); }
+.lane-stage-badge:is([data-kind="revoked"], [data-kind="stale-revoked"]) { color: var(--st-err, var(--text, inherit)); }
+
+:root[data-theme="light"] .cmd-item:is(.on, :hover) .lane-stage-badge {
+  background: #fff;
+  color: #352744;
+}
 
 .cmd-item-label {
   min-inline-size: 0;

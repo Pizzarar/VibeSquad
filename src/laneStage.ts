@@ -13,19 +13,20 @@ const stageLabels = {
   authorized: "Authorized",
 };
 
-const authorizationLabels = {
-  stale: "Authorization stale",
-  revoked: "Authorization revoked",
-};
-
 export function laneStageBadges(summary: LaneStageSummary) {
   const stageLabel = stageLabels[summary.stage];
-  if (!stageLabel) return [];
-  const badges: { kind: LaneProposalStage | keyof typeof authorizationLabels; label: string }[] = [
-    { kind: summary.stage, label: stageLabel },
+  if (!stageLabel || !Array.isArray(summary.authorizationStates)) return [];
+  const badges: { kind: LaneProposalStage | "stale" | "revoked" | "stale-revoked"; label: string; description: string }[] = [
+    { kind: summary.stage, label: stageLabel, description: `Lane stage: ${stageLabel}` },
   ];
-  for (const kind of ["stale", "revoked"] as const) {
-    if (summary.authorizationStates.includes(kind)) badges.push({ kind, label: authorizationLabels[kind] });
+  const stale = summary.authorizationStates.includes("stale");
+  const revoked = summary.authorizationStates.includes("revoked");
+  if (stale && revoked) {
+    badges.push({ kind: "stale-revoked", label: "stale · revoked", description: "Lane authorizations are stale and revoked" });
+  } else if (stale) {
+    badges.push({ kind: "stale", label: "Authorization stale", description: "Lane authorization stale" });
+  } else if (revoked) {
+    badges.push({ kind: "revoked", label: "Authorization revoked", description: "Lane authorization revoked" });
   }
   return badges;
 }

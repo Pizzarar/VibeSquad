@@ -1276,16 +1276,31 @@ function proposalStage(doc, teamId, rootDir) {
 function handleProposalStages(req, res, rootDir) {
   if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   try {
-    const stages = Object.fromEntries(loadTeamsRegistry(rootDir).map((team) => {
-      const lanes = [];
-      for (const lane of team.lanes ?? []) {
-        if (!lane.id || isRemovedLane(lane)) continue;
-        const doc = readLaneProposals(team.id, lane.id, rootDir);
+    const lanesByTeam = new Map(loadTeamsRegistry(rootDir).map(team => [
+      team.id,
+      new Map((team.lanes ?? []).filter(lane => lane.id).map(lane => [lane.id, !isRemovedLane(lane)])),
+    ]));
+    // Legacy inbox lanes can exist without a registry entry. Retain registry removals.
+    const laneIdPattern = /^[A-Za-z0-9_-]+$/;
+    for (const card of readInboxCards()) {
+      const { teamId, laneId } = card ?? {};
+      if (typeof teamId !== "string" || !teamId.trim() ||
+          typeof laneId !== "string" || !laneIdPattern.test(laneId)) continue;
+      if (!lanesByTeam.has(teamId)) lanesByTeam.set(teamId, new Map());
+      const lanes = lanesByTeam.get(teamId);
+      if (!lanes.has(laneId)) lanes.set(laneId, true);
+    }
+
+    const stages = Object.fromEntries(Array.from(lanesByTeam, ([teamId, lanes]) => {
+      const summaries = [];
+      for (const [laneId, include] of lanes) {
+        if (!include) continue;
+        const doc = readLaneProposals(teamId, laneId, rootDir);
         if (doc.unreadable) continue;
         const authorizationStates = [...new Set(doc.proposals.map(proposalBuildAuthState))];
-        lanes.push([lane.id, { stage: proposalStage(doc, team.id, rootDir), authorizationStates }]);
+        summaries.push([laneId, { stage: proposalStage(doc, teamId, rootDir), authorizationStates }]);
       }
-      return [team.id, Object.fromEntries(lanes)];
+      return [teamId, Object.fromEntries(summaries)];
     }));
     return sendJson(res, 200, { stages });
   } catch (e) {

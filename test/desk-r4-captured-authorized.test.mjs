@@ -17,7 +17,7 @@ const cases = [
   ["authorized", ["authorized"], ["Authorized"]],
   ["exploring", ["stale"], ["Exploring", "Authorization stale"]],
   ["exploring", ["revoked"], ["Exploring", "Authorization revoked"]],
-  ["authorized", ["authorized", "stale", "revoked", "none"], ["Authorized", "Authorization stale", "Authorization revoked"]],
+  ["authorized", ["authorized", "stale", "revoked", "none"], ["Authorized", "stale · revoked"]],
 ];
 
 test("stage badges preserve the lane stage and distinguish stale and revoked authorization", () => {
@@ -28,7 +28,7 @@ test("stage badges preserve the lane stage and distinguish stale and revoked aut
 
 async function seedStudio(t) {
   const { home, file, base } = await directionServer(t);
-  const laneIds = ["captured", "exploring", "authorized", "stale", "revoked", "corrupt", "spec"];
+  const laneIds = ["captured", "exploring", "authorized", "stale", "revoked", "corrupt", "spec", "combined"];
   writeFileSync(file, JSON.stringify({ teams: [
     { ...team, lanes: laneIds.map(id => ({ id, name: `Stage ${id}` })) },
   ] }));
@@ -41,6 +41,12 @@ async function seedStudio(t) {
   }
   upsertProposal(team.id, "stale", { id: "menu", title: "Revised menu" }, owner, home);
   revokeProposalBuild(team.id, "revoked", input, owner, home);
+  for (const id of ["current", "outdated", "withdrawn"]) {
+    upsertProposal(team.id, "combined", { id, title: id }, owner, home);
+    authorizeProposalBuild(team.id, "combined", { proposalId: id, revision: 1 }, owner, home);
+  }
+  upsertProposal(team.id, "combined", { id: "outdated", title: "Revised" }, owner, home);
+  revokeProposalBuild(team.id, "combined", { proposalId: "withdrawn", revision: 1 }, owner, home);
   mkdirSync(join(home, "docs", "lanes", "spec"), { recursive: true });
   writeFileSync(join(home, "docs", "lanes", "spec", "SPEC.md"), "# Existing spec");
   writeFileSync(join(home, "docs", "lanes", "corrupt", "PROPOSALS.json"), "invalid");
@@ -61,6 +67,7 @@ test("studio summary agrees with the lane API and rejects writes", async (t) => 
     stale: { stage: "exploring", authorizationStates: ["stale"] },
     revoked: { stage: "exploring", authorizationStates: ["revoked"] },
     spec: { stage: "exploring", authorizationStates: [] },
+    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"] },
   } });
   for (const [lane, summary] of Object.entries(stages.studio)) {
     const reply = await request(`/__vibesquad/proposals?team=studio&lane=${lane}`);
@@ -77,10 +84,29 @@ test("studio summary agrees with the lane API and rejects writes", async (t) => 
   assert.equal(readLaneProposals(team.id, "captured", home).proposals.length, 0);
 });
 
+test("studio summary reads legacy Inbox lanes through the proposal store", async (t) => {
+  const { home, base } = await seedStudio(t);
+  writeFileSync(join(home, "inbox.json"), JSON.stringify([
+    { id: "idea-1", teamId: team.id, laneId: "main-game", status: "parked" },
+    { id: "idea-2", teamId: team.id, laneId: "main-game", status: "parked" },
+    { id: "idea-3", teamId: team.id, laneId: "corrupt", status: "parked" },
+  ]));
+  const readStages = async () => {
+    const response = await fetch(base + stagePath, { headers: ownerHeaders() });
+    assert.equal(response.status, 200);
+    return (await response.json()).stages.studio;
+  };
+  const stages = await readStages();
+  assert.deepEqual(stages["main-game"], { stage: "captured", authorizationStates: [] });
+  assert.equal(stages.corrupt, undefined);
+  upsertProposal(team.id, "main-game", { id: "menu", title: "Menu" }, owner, home);
+  assert.deepEqual((await readStages())["main-game"], { stage: "exploring", authorizationStates: ["none"] });
+});
+
 test("Inbox and Palette render real lane stages via GET in dark and light", { timeout: 120_000 }, async (t) => {
   const { home, base } = await seedStudio(t);
-  const laneIds = ["captured", "exploring", "authorized", "stale", "revoked"];
-  writeFileSync(join(home, "inbox.json"), JSON.stringify(laneIds.map((laneId, i) => ({
+  const laneIds = ["captured", "exploring", "authorized", "stale", "revoked", "combined"];
+  writeFileSync(join(home, "inbox.json"), JSON.stringify([...laneIds, "main-game"].map((laneId, i) => ({
     id: `idea-${i + 1}`, title: `Inbox ${laneId}`, text: "Review this idea.", laneId, teamId: team.id,
     scope: "UI", status: "parked", createdAt: new Date().toISOString(),
     ...(laneId === "revoked" ? { parkedAt: new Date().toISOString() } : {}),
@@ -116,8 +142,15 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
       for (let i = 0; i < laneIds.length; i++) {
         const card = page.getByTestId(`inbox-card-idea-${i + 1}`);
         await card.locator(".lane-stage-badge").first().waitFor();
-        assert.deepEqual(await card.locator(".lane-stage-badge").allTextContents(), cases[i][2]);
+        const [stage, ...warnings] = cases[i][2];
+        assert.deepEqual(await card.locator(".lane-stage-badge").allTextContents(), [`Lane: ${stage}`, ...warnings]);
+        await card.getByRole("img", { name: `Lane stage: ${stage}` }).waitFor();
+        for (const warning of await card.locator(".lane-stage-badge").all()) {
+          assert.match(await warning.getAttribute("aria-label"), /^Lane /);
+        }
       }
+      const legacyCard = page.getByTestId("inbox-card-idea-7");
+      await legacyCard.getByText("Lane: Captured").waitFor();
       await page.getByTestId("inbox-deferred").getByText("Authorization revoked").waitFor();
       await page.keyboard.press("Control+k");
       const input = palette.getByTestId("command-palette-input");
@@ -126,11 +159,32 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
         const row = palette.getByRole("button", { name: new RegExp(`^lane Stage ${lane}\\b`) });
         await row.locator(".lane-stage-badge").first().waitFor();
         assert.deepEqual(await row.locator(".lane-stage-badge").allTextContents(), cases[i][2]);
+        if (theme === "light") {
+          await row.hover();
+          const colors = await row.locator(".lane-stage-badge").evaluateAll(badges =>
+            badges.map(badge => {
+              const { color, backgroundColor, borderTopColor } = getComputedStyle(badge);
+              return [color, backgroundColor, borderTopColor];
+            }));
+          for (const colorsOfBadge of colors) {
+            assert.deepEqual(colorsOfBadge, ["rgb(53, 39, 68)", "rgb(255, 255, 255)", "rgb(53, 39, 68)"]);
+          }
+        }
       }
       await input.fill("Inbox revoked");
       await palette.getByRole("button", { name: /^card Inbox revoked/ }).getByText("Authorization revoked").waitFor();
-      assert.deepEqual(proposalCalls, [["GET", stagePath], ["GET", stagePath]]);
+      await input.fill("Inbox main-game");
+      await palette.getByRole("button", { name: /^card Inbox main-game/ }).getByText("Captured").waitFor();
+      await page.keyboard.press("Escape");
+      const specDir = join(home, "docs", "lanes", "main-game");
+      mkdirSync(specDir, { recursive: true });
+      writeFileSync(join(specDir, "SPEC.md"), "# Legacy lane spec");
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await legacyCard.getByText("Lane: Exploring").waitFor();
+      assert.ok(proposalCalls.length >= 3);
+      assert.ok(proposalCalls.every(([method, path]) => method === "GET" && path === stagePath));
       await context.close();
+      writeFileSync(join(specDir, "SPEC.md"), "");
     }
   });
 });
