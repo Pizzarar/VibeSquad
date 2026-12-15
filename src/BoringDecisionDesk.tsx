@@ -665,6 +665,10 @@ const subscribeStore = (f: () => void) => {
   return () => void storeSubs.delete(f);
 };
 
+export function useOpenDecisions(): DecisionItem[] {
+  return useSyncExternalStore(subscribeStore, () => storeState.items, () => storeState.items);
+}
+
 export function resetDecisionStoreForTest() {
   storeState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
   inFlightFetch = null;
@@ -816,7 +820,7 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
-async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
+export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });

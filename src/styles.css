@@ -3794,7 +3794,45 @@ html, body, #root { overflow-x: hidden; }
   background: var(--panel, var(--well)); border: 1px solid var(--cyan, #00f0ff); border-radius: 8px;
   box-shadow: var(--bevel), 0px 2px 0 var(--shadow-hard); z-index: 1000; overflow: hidden;
 }
-.cmd-palette > input { border: 0; border-bottom: 1px solid var(--cyan-dim, #134); background: transparent; color: inherit; padding: 12px 14px; font: inherit; outline: none; }
+.boring-palette-input { display: flex; align-items: center; border-bottom: 1px solid var(--line); background: var(--well); }
+.boring-palette-input > input { min-width: 0; flex: 1; border: 0; background: transparent; color: inherit; padding: 12px 14px; font: inherit; outline: none; }
+
+.boring-palette-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 42%;
+  margin-left: 12px;
+  padding: 3px 5px 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.boring-palette-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.boring-palette-chip > button, .boring-palette-footer > button {
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.boring-palette-chip > button:hover, .boring-palette-footer > button:hover {
+  background: var(--panel-hi);
+}
+.boring-palette-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+}
+.boring-palette-footer > button { flex: none; }
+.boring-palette-toast { overflow-wrap: anywhere; }
+.boring-palette-toast[data-error] { color: var(--amber); }
+
 .cmd-list { overflow-y: auto; display: flex; flex-direction: column; }
 .cmd-item { text-align: left; background: transparent; border: 0; color: inherit; padding: 7px 14px; font: inherit; cursor: pointer; }
 .cmd-item.on, .cmd-item:hover { background: var(--cyan-dim, color-mix(in srgb, var(--cyan) 15%, transparent)); }
@@ -5406,7 +5444,6 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 .modal-foot { background: color-mix(in srgb, var(--panel-hi) 60%, transparent); }
 .handoff-panel h2 { background: var(--titlebar); color: var(--on-pastel); margin: calc(var(--sp-4) * -1) calc(var(--sp-3) * -1 - 2px) var(--sp-2); min-height: var(--bar-h); padding: 0 var(--sp-3); line-height: var(--bar-h); box-shadow: var(--bevel); border-bottom: 1px solid var(--shadow-hard); }
 .legend-title { color: var(--text); }
-.cmd-palette > input { background: var(--well); }
 
 /* ---- buttons: chunky bevelled pastel faces; :active inverts the bevel ---- */
 .btn, .squads-pager-btn, .sidebar-cog-btn, .tl-jump-bottom, .drawer-working-chip, .drawer-subagent-chip {
@@ -5521,7 +5558,7 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 /* U2 review fixes: update-banner buttons keep a visible face; keyboard focus ring replaces the removed glows */
 .update-available-banner .btn:not(.ghost):not(:disabled) { background: var(--face-hi) !important; border-color: var(--shadow-hard) !important; color: var(--text) !important; }
 :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible,
-.pin-tile:focus-visible, .cmd-palette > input:focus-visible, .find-files-bar > input:focus-visible {
+.pin-tile:focus-visible, .boring-palette-input > input:focus-visible, .find-files-bar > input:focus-visible {
   outline: 2px solid var(--violet) !important;
   outline-offset: 1px;
   box-shadow: var(--bevel-in);

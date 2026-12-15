@@ -2574,3 +2574,15 @@ html[data-vibe="boring"] .boring-decision-pill-name { white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-pill-count { font: 600 11px/14px var(--mono); color: var(--text-3); }
 html[data-vibe="boring"] .boring-decision-pill.on .boring-decision-pill-count { color: var(--text-2); }
 html[data-vibe="boring"] .boring-decision-pill-staged-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+
+html[data-vibe="boring"] .boring-palette-chip {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+html[data-vibe="boring"] .boring-palette-chip > button,
+html[data-vibe="boring"] .boring-palette-footer > button { color: var(--text-2); }
+html[data-vibe="boring"] .boring-palette-chip > button:hover,
+html[data-vibe="boring"] .boring-palette-footer > button:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-palette-toast { color: var(--st-ok); }
+html[data-vibe="boring"] .boring-palette-toast[data-error] { color: var(--st-err); }
