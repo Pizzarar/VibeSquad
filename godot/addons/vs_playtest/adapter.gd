@@ -19,6 +19,11 @@ func get_seed() -> String:
 	return ""
 
 
+## Called after the encounter scene mounts, before its cheat. Override for a mutable run seed.
+func apply_review_seed(value: String) -> bool:
+	return get_seed() == value
+
+
 ## Defaults to the project's application/config/version.
 func get_build_hash() -> String:
 	return String(ProjectSettings.get_setting("application/config/version", ""))

@@ -49,6 +49,9 @@ var _cursor := ""
 var _seen: Dictionary = {}
 var _first_poll_done := false
 var _polling := false
+var _review_version := ""
+var _review_hash := ""
+var _review_busy := false
 var _pending_replies: Dictionary = {}
 var _capturing := false
 var _pairing := false
@@ -92,6 +95,9 @@ func _ready() -> void:
 	_dock = Dock.new()
 	_dock.visible = false
 	_layer.add_child(_dock)
+	_dock.tabs.tab_changed.connect(_refresh_review)
+	_dock.review.selected.connect(_select_review)
+	_dock.review.requested.connect(_review_action)
 	_dock.bug_pressed.connect(start_capture)
 	_dock.close_pressed.connect(close_dock)
 	_dock.reply_submitted.connect(_on_reply)
@@ -127,6 +133,8 @@ func _ready() -> void:
 
 func register_adapter(adapter: VSPlaytestAdapter) -> void:
 	_adapter = adapter
+	if enabled and _dock != null:
+		_refresh_review()
 
 
 func has_adapter() -> bool:
@@ -169,6 +177,7 @@ func unpair() -> bool:
 	_pending_code = ""
 	_pending_fp = ""
 	_reset_thread()
+	_refresh_review()
 	_save_dock_state()
 	_refresh_pairing()
 	_dock.set_status("Unpaired: the device token and pinned CA files were deleted. Also revoke this device in VibeSquad." if gone else "Could not delete the device token or pinned CA file.")
@@ -184,6 +193,7 @@ func set_team_id(team_id: String) -> void:
 	_reset_thread()
 	_overlay.cancel_composer()
 	_load_dock_state()
+	_refresh_review()
 	_dock.set_status("")
 	_refresh_pairing()
 	if _dock.visible:
@@ -198,12 +208,102 @@ func set_review_position(position: Dictionary) -> void:
 		_save_dock_state()
 
 
+func _build_hash() -> String:
+	return _adapter.get_build_hash() if _adapter != null else str(ProjectSettings.get_setting("application/config/version", ""))
+
+
+func _refresh_review(_tab: int = 0) -> void:
+	if _dock.visible and _dock.tabs.current_tab == 1:
+		if _review_hash != _build_hash():
+			_review_version = ""
+		_dock.review.populate(encounters(), _review_version, _dock_state["reviewPosition"]["objectRef"])
+
+
+func _select_review(object_ref: String) -> void:
+	var position: Dictionary = _dock_state["reviewPosition"]
+	set_review_position({"objectRef": object_ref, "versionId": _review_version, "sessionRef": position["sessionRef"]})
+
+
+func _review_action(action: String, encounter: Dictionary) -> void:
+	if _review_busy or _capturing:
+		return
+	var generation := _team_generation
+	if action == "jump":
+		_review_busy = true
+		var message := await _jump(encounter["reach"], generation)
+		_review_busy = false
+		if generation == _team_generation:
+			_dock.review.show_result(message)
+		return
+	if _team_id.is_empty():
+		_dock.review.show_result("Set vs_playtest/team_id first.")
+		return
+	if _review_hash != _build_hash():
+		_refresh_review()
+		_poll()
+	var version := _review_version
+	var ref: String = "encounter:" + encounter["id"]
+	if action != "flag" and version.is_empty():
+		_dock.review.show_result("No matching version. Check the build hash.")
+		return
+	_review_busy = true
+	_dock.review.show_result("Saving…")
+	var result: Dictionary
+	if action == "flag":
+		var body := Payload.build(_team_id, "Flag %s · %s" % [ref, encounter["label"]], Payload.new_uuid(), {}, _telemetry("", null), _dock.intent)
+		body["telemetry"]["reviewPosition"] = _dock_state["reviewPosition"].duplicate()
+		if not version.is_empty():
+			body["telemetry"]["versionId"] = version
+		result = await _client.send_report(body)
+	else:
+		result = await _client.record_judgment(_team_id, ref, version, action)
+	_review_busy = false
+	if generation != _team_generation or (action != "flag" and version != _review_version):
+		return
+	var data: Dictionary = result.get("data", {})
+	var judgment: Variant = data.get("judgment")
+	var id: Variant = data.get("cardId") if action == "flag" else (judgment.get("judgmentId") if judgment is Dictionary else null)
+	if not result.get("ok", false) or not id is String or id.is_empty():
+		_dock.review.show_result("Save failed: " + str(result.get("error", "Missing receipt")))
+		return
+	_dock.review.show_result("Saved " + id, ref, action.capitalize() if version == _review_version else "")
+	if action == "flag":
+		_finish_send(_team_id, "", id)
+		report_sent.emit(id)
+
+
+func _jump(reach: Dictionary, generation: int) -> String:
+	var scene: String = reach["scene"]
+	var command: Variant = reach.get("cheat", {})
+	var run_seed: Variant = reach.get("seed", "")
+	if not run_seed is String or not command is Dictionary or not command.get("args", []) is Array:
+		return "Invalid encounter setup."
+	if not command.is_empty() and (not command.get("id") is String or command["id"].is_empty()):
+		return "Invalid encounter cheat."
+	if not scene.begins_with("res://") or not ResourceLoader.exists(scene, "PackedScene"):
+		return "Encounter scene unavailable."
+	var tree := get_tree()
+	if tree.change_scene_to_file(scene) != OK:
+		return "Could not open encounter scene."
+	await tree.scene_changed
+	if generation != _team_generation or _adapter == null or tree.current_scene == null or tree.current_scene.scene_file_path != scene:
+		return "Encounter changed during jump."
+	if run_seed != "" and not _adapter.apply_review_seed(run_seed):
+		return "Could not apply encounter seed."
+	if not command.is_empty():
+		var result: Variant = cheat(command["id"], command.get("args", []))
+		if result is Dictionary and result.has("error"):
+			return "Cheat failed: " + str(result["error"])
+	return "Encounter ready."
+
+
 func open_dock() -> void:
 	if not enabled or _dock == null:
 		return
 	_load_dock_state()
 	_ensure_role()
 	_dock.visible = true
+	_refresh_review()
 	_relayout()
 	_dock.focus_input()
 	_timer.start()
@@ -386,7 +486,7 @@ func _telemetry(cursor_node: String, point: Variant) -> Dictionary:
 		"state": _adapter.get_state() if _adapter != null else {},
 		"seed": _adapter.get_seed() if _adapter != null else "",
 		"adapter": info,
-		"buildHash": _adapter.get_build_hash() if _adapter != null else str(ProjectSettings.get_setting("application/config/version", "")),
+		"buildHash": _build_hash(),
 		"engine": Engine.get_version_info().get("string", ""),
 		"platform": OS.get_name(),
 		"logLines": _logs.last_lines(Payload.LOG_LINES_MAX),
@@ -466,9 +566,13 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 			start_capture()
 			return
-		if event.keycode == KEY_TAB and (_dock.visible or _overlay.visible):
+		if event.keycode == KEY_TAB and _overlay.visible:
 			get_viewport().set_input_as_handled()
 			_dock.toggle_intent()
+			return
+	if _dock.visible and not _capturing and event is InputEventKey and event.pressed and not event.echo:
+		if _dock.handle_key(event):
+			get_viewport().set_input_as_handled()
 			return
 	_record_context(event)
 
@@ -604,6 +708,7 @@ func _on_ca_confirmed(matches: bool) -> void:
 	_dock.set_pair_busy(false)
 	if bool(res.get("ok", false)):
 		_reset_thread()
+		_refresh_review()
 		_save_dock_state()
 		_refresh_pairing()
 		if _dock.visible:
@@ -619,6 +724,9 @@ func _on_ca_confirmed(matches: bool) -> void:
 ## The thread is per principal (local owner vs this device), so a new pairing starts it over.
 func _reset_thread() -> void:
 	_team_generation += 1
+	_review_version = ""
+	_review_hash = ""
+	_dock.review.reset()
 	_cursor = ""
 	_dock_state["threadAfter"] = ""
 	_seen = {}
@@ -634,7 +742,8 @@ func _poll() -> void:
 		return # the dock already says how to pair; don't overwrite it every 3 s
 	_polling = true
 	var generation := _team_generation
-	var res: Dictionary = await _client.fetch_thread(_team_id, _cursor)
+	var build_hash := _build_hash()
+	var res: Dictionary = await _client.fetch_thread(_team_id, _cursor, 50, build_hash)
 	_polling = false
 	if generation != _team_generation:
 		_poll()
@@ -659,6 +768,12 @@ func _poll() -> void:
 		_save_dock_state()
 	if data.get("reviewPosition") is Dictionary:
 		set_review_position(data["reviewPosition"])
+	if build_hash == _build_hash():
+		var version: String = data.get("versionId") if data.get("versionId") is String else ""
+		if _review_version != version or _review_hash != build_hash:
+			_review_hash = build_hash
+			_review_version = version
+			_refresh_review()
 	for m: Dictionary in fresh:
 		# our own replies/reports were already echoed locally; show only the Squad's lines (and the owner's from elsewhere on first load)
 		if str(m.get("role", "")) == "assistant" or m.get("kind") == "note" or not _first_poll_done:

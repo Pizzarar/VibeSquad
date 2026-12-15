@@ -127,6 +127,7 @@ func _initialize() -> void:
 	await _test_role_warning()
 	await _test_hotkeys()
 	await _test_sample_coins_label()
+	await _test_review()
 	print("---- vs_playtest tests: %d passed, %d failed" % [_pass, _fail])
 	quit(_fail)
 
@@ -489,14 +490,14 @@ func _test_capture_flow() -> void:
 	on._overlay.pick_done.emit(false, Vector2.ZERO)
 	await process_frame
 	check(on._capturing == false, "capture: cancel resets _capturing")
-	on._dock.visible = true
+	on.start_capture()
 	on._input(_key_event(KEY_TAB))
 	check(on._dock.intent == "note" and on._dock._intent_toggle.text == "NOTE · inert", "intent: Tab switches to Note")
 	check(on._dock._intent_toggle.modulate != apply_color, "intent: Note and Apply have distinct colors")
 	on._dock._intent_toggle.pressed.emit()
 	check(on._dock.intent == "apply", "intent: pressing the toggle switches back to Apply")
 	on._input(_key_event(KEY_TAB))
-	on._dock.visible = false
+	on._overlay.pick_done.emit(false, Vector2.ZERO)
 	# click on a transient node that is freed while the note is typed
 	var victim := _add_control(root, Vector2(20, 20), Vector2(100, 100))
 	victim.name = "Victim"
@@ -1696,3 +1697,91 @@ func _test_sample_coins_label() -> void:
 	await process_frame
 	if existing_vsp != null:
 		existing_vsp.name = "VSPlaytest"
+
+
+func _test_review() -> void:
+	var existing := root.get_node_or_null("VSPlaytest")
+	if existing != null:
+		existing.name = "_VSPlaytest_saved"
+	var dir := _tmp_dir("review")
+	var on: Node = AutoloadScript.new()
+	on.name = "VSPlaytest"
+	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	on.dock_state_store = DockState.new(dir)
+	root.add_child(on)
+	on.set_team_id("sample")
+	on.register_adapter(SampleAdapter.new())
+	var mock := MockTransport.new()
+	on._client = ReportClient.new(mock)
+	var version := "pv_sample1"
+	var thread := {"ok": true, "data": {"agent": {}, "versionId": version}}
+	mock.queue = [thread]
+	on.set_review_position({"objectRef": "encounter:coin-hud-ten", "versionId": "pv_old123", "sessionRef": "session:run"})
+	var dock: Control = on._dock
+	var review: Control = dock.review
+	on._input(_key_event(KEY_F4))
+	check(dock.visible and dock.tabs.current_tab == 0 and "buildHash=" in mock.calls[0].path, "review: F4 opens Chat and resolves build")
+	on._input(_key_event(KEY_TAB))
+	check(dock.tabs.current_tab == 1 and review._list.item_count == 2 and review._index == 1, "review: Tab opens saved encounter")
+	check(review._links.get_child_count() == 1 and review._links.get_child(0).text == "dial-room:coin-reward-step", "review: only library text shown")
+	on._input(_key_event(KEY_UP))
+	check(review._index == 0, "review: Up")
+	on._input(_key_event(KEY_J))
+	on._input(_key_event(KEY_K))
+	check(review._index == 0, "review: J/K")
+	on._input(_key_event(KEY_DOWN))
+	var position := {"objectRef": "encounter:coin-hud-ten", "versionId": version, "sessionRef": "session:run"}
+	check(on.dock_state_store.load_state("sample").reviewPosition == position, "review: Down persists selection with current version")
+	on._input(_key_event(KEY_ENTER))
+	await process_frame
+	await process_frame
+	check(current_scene != null and current_scene.get_node("Coins").text == "Coins: 10", "review: Enter mounts scene and runs cheat")
+	on._input(_key_event(KEY_UP))
+	on._input(_key_event(KEY_SPACE))
+	await process_frame
+	await process_frame
+	check(current_scene != null and current_scene.get_node("Coins").text == "Coins: 0", "review: Space resets sample")
+	on._input(_key_event(KEY_DOWN))
+	for i in 3:
+		var kind: String = ["keep", "prefer", "protect"][i]
+		mock.queue.append({"ok": true, "data": {"judgment": {"judgmentId": "jdg_sample%d" % i}}})
+		on._input(_key_event(KEY_1 + i))
+		var call_: Dictionary = mock.calls.back()
+		check(call_.method == "POST" and call_.path == "/__vibesquad/judgments" and call_.body == {
+			"teamId": "sample", "objectRef": position.objectRef, "versionId": version, "kind": kind,
+		}, "review: judgment " + kind)
+		check(review._receipt.text == "Saved jdg_sample%d" % i, "review: inline receipt " + kind)
+	mock.queue.append({"ok": true, "data": {"cardId": "idea-123"}})
+	on._input(_key_event(KEY_4))
+	check(mock.calls.back().path == ReportClient.REPORT_PATH and mock.calls.back().body.telemetry.reviewPosition == position and review._receipt.text == "Saved idea-123", "review: flag files a report")
+	on._input(_key_event(KEY_TAB, {"shift": true}))
+	check(dock.tabs.current_tab == 0, "review: Shift+Tab returns to chat")
+	on._input(_key_event(KEY_1))
+	check(mock.calls.size() == 5, "review: no judgment in Chat")
+	on._input(_key_event(KEY_TAB))
+	var game_input := LineEdit.new()
+	root.add_child(game_input)
+	game_input.grab_focus()
+	on._input(_key_event(KEY_1))
+	check(mock.calls.size() == 5, "review: typing outside the dock cannot submit a judgment")
+	game_input.free()
+	dock.focus_input()
+	mock.queue.append({"ok": false, "status": 403, "error": "forbidden"})
+	on._input(_key_event(KEY_1))
+	check(mock.calls.size() == 6 and review._receipt.text == "Save failed: forbidden", "review: no success receipt or retry after denial")
+	on.set_team_id("other")
+	on._input(_key_event(KEY_1))
+	check(review._index == 0 and mock.calls.size() == 7 and "No matching version" in review._receipt.text, "review: no stale version or receipt after team switch")
+	on._input(_key_event(KEY_ESCAPE))
+	on._input(_key_event(KEY_DOWN))
+	on._input(_key_event(KEY_4))
+	check(not dock.visible and review._index == 0 and mock.calls.size() == 7, "review: Esc closes and gameplay keys are inert")
+	if current_scene != null:
+		current_scene.queue_free()
+	on.queue_free()
+	await process_frame
+	if existing != null:
+		existing.name = "VSPlaytest"
+	for team in ["sample", "other"]:
+		DirAccess.remove_absolute(dir.path_join("state_%s.json" % team))
+	DirAccess.remove_absolute(dir)

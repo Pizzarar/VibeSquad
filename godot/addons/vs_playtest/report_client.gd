@@ -32,8 +32,10 @@ func send_report(body: Dictionary) -> Dictionary:
 	return res
 
 
-func fetch_thread(team_id: String, after: String = "", limit: int = 50) -> Dictionary:
+func fetch_thread(team_id: String, after: String = "", limit: int = 50, build_hash: String = "") -> Dictionary:
 	var q := "?teamId=%s&limit=%d" % [team_id.uri_encode(), limit]
+	if build_hash != "":
+		q += "&buildHash=" + build_hash.uri_encode()
 	if after != "":
 		q += "&after=%s" % after.uri_encode()
 	return await transport.request("GET", THREAD_PATH + q, null)
@@ -44,3 +46,9 @@ func post_reply(team_id: String, text: String, card_id: String = "") -> Dictiona
 	if card_id != "":
 		body["cardId"] = card_id
 	return await transport.request("POST", THREAD_PATH, body)
+
+
+func record_judgment(team_id: String, object_ref: String, version_id: String, kind: String) -> Dictionary:
+	return await transport.request("POST", "/__vibesquad/judgments", {
+		"teamId": team_id, "objectRef": object_ref, "versionId": version_id, "kind": kind,
+	})
