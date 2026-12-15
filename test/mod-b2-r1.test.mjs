@@ -117,7 +117,7 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   assert.deepEqual(hub.json.reviewCoverageWarnings, []);
   assert.deepEqual(log.map(e => [e.agent, e.text]), [
     ["owner", 'providers.disabled {"who":"owner","before":[],"after":["claude"]}'],
-    ["owner", 'reviewCoverageWarnings ' + JSON.stringify({ who: "owner", before: [], after: ok.json.reviewCoverageWarnings })],
+    ["owner", 'reviewCoverageWarnings reviewer-ineligible=gemini ' + JSON.stringify({ who: "owner", before: [], after: ok.json.reviewCoverageWarnings })],
     ["hub", 'providers.disabled {"who":"hub","before":["claude"],"after":[]}'],
   ]);
 });
@@ -242,8 +242,10 @@ test("provider modes shares disabled-read and owner/Overlord-write permissions, 
   const entries = readFileSync(logPath, "utf8").slice(oldLog.length).trim().split("\n").map(JSON.parse);
   assert.ok(reviewCoverageWarnings.some(w => w.stakes === "mechanical" && w.reason === "no-independent-reviewer"));
   const warnings = entries.filter(e => e.text.startsWith("reviewCoverageWarnings "));
+  const uncovered = [...new Set(reviewCoverageWarnings.map(w => w.writerFamily))];
+  const tokens = uncovered.map(family => `reviewer-ineligible=${family}`);
   assert.ok(warnings.some(e => e.type === "metric" && e.agent === "hub" &&
-    e.text === "reviewCoverageWarnings " + JSON.stringify({ who: "hub", before: [], after: reviewCoverageWarnings })));
+    e.text === ["reviewCoverageWarnings", ...tokens, JSON.stringify({ who: "hub", before: [], after: reviewCoverageWarnings })].join(" ")));
   const log = entries.filter(e => !warnings.includes(e));
   assert.deepEqual(log.map(entry => [entry.type, entry.agent]), [["metric", "owner"], ["metric", "hub"]]);
   assert.ok(log.every(entry => entry.text.startsWith("providers.modes ")));

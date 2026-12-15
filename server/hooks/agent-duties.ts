@@ -2761,6 +2761,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           explicitCapped: boolean;
           override: { provider: string; model: string; hopped: boolean; modelDropped: boolean; refused?: boolean } | null;
         } | null = null;
+        const logReviewerIneligible = (family: string | undefined, action: "refused" | "rerouted") =>
+          logProfileMetric(reqLabels, cwd, `reviewer-ineligible=${family || "unknown"} action=${action}`, reqAgentId ? [reqAgentId] : []);
+        const refuseSpawnRoute = (refusal: Error & { code?: string; writerFamily?: string }): never => {
+          if (refusal.code === "NO_ELIGIBLE_REVIEWER") logReviewerIneligible(refusal.writerFamily, "refused");
+          throw refusal;
+        };
         // Explicit caller models and effort on a direct route retain their pre-hosted-pool behavior.
         const callerEffortRaw = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
         const pinDirectRoute = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
@@ -2938,7 +2944,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             }
             if (roleRoute?.override?.refused) {
               const fam = roleRoute.route?.provider || routeOverride?.provider || routeOverride?.model || "unknown";
-              if (roleRoute.refusal) throw roleRoute.refusal;
+              if (roleRoute.refusal) refuseSpawnRoute(roleRoute.refusal);
               if (roleRoute.route?.reason === "provider-disabled") {
                 throw routingModeRefusal(requestedProfileName, fam, roleRoute.route.reason);
               }
@@ -2975,8 +2981,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               explicitModel: rawCallerModel,
             };
             roleRoute = pinDirectRoute(roleSpawnProfile(reroute.role, args), reroute.role, args);
-            if (roleRoute?.refusal) throw roleRoute.refusal;
-            if (roleRoute) {
+            if (roleRoute && !roleRoute.refusal) {
               legacyRerouted = true;
               // As a failover relabel: a label-less spawn still carries the old name at agent.created, so
               // enforceProfileAfterSpawn relabels it to the role instead of refusing the off-profile provider.
@@ -3001,8 +3006,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // Every carrier says the role, also when the role came by config.profile / env VS_PROFILE only (as failover relabels).
           reqLabels.profile = roleName;
         };
-        if (roleRoute?.refusal) throw roleRoute.refusal;
-        if (roleRoute) applyRoleRoute(roleRoute);
+        if (roleRoute?.refusal) refuseSpawnRoute(roleRoute.refusal);
+        if (roleRoute) {
+          for (const family of roleRoute.route?.reviewerIneligibleFamilies ?? []) {
+            logReviewerIneligible(family, "rerouted");
+          }
+          applyRoleRoute(roleRoute);
+        }
 
         /** idea-1517 M3: an old review name whose own (non-writer) family is hard-capped with no non-writer family left. */
         let legacyReviewHardCapped = "";
@@ -3879,11 +3889,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         // Legacy names and caller overrides can change the writer after the
         // role walk. Check the actual launch before reserving a slot.
-        if (REVIEWABLE_ROLES.has(key) || isWriterRole(writerTarget)) {
+        const writerRoles = { roles: liveRoles(loadStoredProfiles()) };
+        if (REVIEWABLE_ROLES.has(key) || isWriterRole(writerTarget, writerRoles)) {
           const { reason } = eligibleReviewersForWriter(finalFam, {
-            roles: liveRoles(loadStoredProfiles()), stakes: admission.stakes, caps: cappedFamilies(usageList, [provider]),
+            ...writerRoles, stakes: admission.stakes, caps: cappedFamilies(usageList, [provider]),
           });
-          if (reason) throw reviewerRefusal(finalFam, reason);
+          if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
         }
         if (pool && admission.reserve) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });

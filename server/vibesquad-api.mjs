@@ -1872,7 +1872,11 @@ function auditProviderSwitch(actor, rootDir, metric, before, after) {
 
 function checkReviewCoverage(actor, rootDir) {
   const warnings = reviewCoverageWarnings({ profilesPath: getProfilesPath() });
-  if (warnings.length) auditProviderSwitch(actor, rootDir, "reviewCoverageWarnings", [], warnings);
+  if (warnings.length) {
+    const families = new Set(warnings.map(({ writerFamily }) => writerFamily || "unknown"));
+    const tokens = [...families].map(family => `reviewer-ineligible=${family}`);
+    auditProviderSwitch(actor, rootDir, ["reviewCoverageWarnings", ...tokens].join(" "), [], warnings);
+  }
   return warnings;
 }
 

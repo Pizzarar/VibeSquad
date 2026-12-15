@@ -403,7 +403,12 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
       excluded.push(family);
       const retry = resolveRoute({ ...base, writers: excluded }, { roles: table });
       if (!retry?.provider || retry.capped) return { profile: null, route, explicitCapped, override: applied, refusal };
-      route = { ...retry, reason: "review-coverage", reasons: [...retry.reasons, "review-coverage"] };
+      route = {
+        ...retry,
+        reason: "review-coverage",
+        reasons: [...retry.reasons, "review-coverage"],
+        reviewerIneligibleFamilies: [...excluded],
+      };
     }
   }
   const def = found.role;

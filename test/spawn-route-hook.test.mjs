@@ -4,7 +4,7 @@ import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 // today's walk for old names/aliases (resolveRoute only as a shadow). Golden end-to-end: every old name and alias, under
 // every cap set and every stakes value, routes through the hook exactly as the `today()` oracle does.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1277,7 +1277,7 @@ test("fuzzy failover applies the same provider and model that admission reserves
   } finally { stop(); }
 }));
 
-test("W1: move a writer off the last Review family, refuse a pin and a stranded chain", withEnv(async ({ profilesPath }) => {
+test("W1: move a writer off the last Review family, refuse a pin and a stranded chain", withEnv(async ({ profilesPath, vsHome }) => {
   const h = harness({ cappedProviders: {} });
   try {
     const review = { ...ROLE_TABLE.review, providers: ["codex"] };
@@ -1288,6 +1288,23 @@ test("W1: move a writer off the last Review family, refuse a pin and a stranded 
     await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", OV("codex")) }), { code: "NO_ELIGIBLE_REVIEWER" });
     saveRoles({ review, implement: { ...ROLE_TABLE.implement, providers: ["codex"] } }, profilesPath);
     await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement") }), { code: "NO_ELIGIBLE_REVIEWER" });
+
+    // A legacy profile with a caller override bypasses role routing.
+    await assert.rejects(h.spawn({
+      provider: "codex", model: DEFAULT_TIER_LADDER.codex.mid.model,
+    }, { labels: LABELS("Work Order - DSP", { "profile-override": "1" }) }),
+    { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
+
+    const metrics = readFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"), "utf8")
+      .trim().split("\n").map(JSON.parse)
+      .filter(entry => entry.type === "metric" && entry.text.startsWith("reviewer-ineligible="))
+      .map(entry => entry.text);
+    assert.deepEqual(metrics, [
+      "reviewer-ineligible=codex action=rerouted",
+      "reviewer-ineligible=codex action=refused",
+      "reviewer-ineligible=codex action=refused",
+      "reviewer-ineligible=codex action=refused",
+    ]);
   } finally {
     h.stop?.();
   }
