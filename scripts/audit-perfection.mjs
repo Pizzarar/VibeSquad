@@ -19,7 +19,7 @@ import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
 import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server/stakes-ladder.mjs';
 import { migrateModelId } from '../server/model-ids.mjs';
 import { audit, loadRuns, relayBucket, handoffBucket, fixerBucket, fixOfferBucket, scriptableTurnsBucket, gitMerges } from './audit-owner-stamps.mjs';
-import { auditW1Scorecard } from './w1-scorecard.mjs';
+import { auditW1Scorecard, formatW1Decide, formatW1Desk, formatW1Duration, formatW1StallTexts } from './w1-scorecard.mjs';
 import { createHash } from 'node:crypto';
 
 const shortHash = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 8);
@@ -249,15 +249,14 @@ async function w1Summary({ since }) {
     const { friction, attribution, agreement, squadLevel } = report;
     const { timeToFirstMeaningfulDecision: first, minutesToClearDecide: clear,
       authorizedProgressDuringAbsence: progress, genuineVsAvoidableNeedsYou: blockers,
-      outstandingQuestions, stallsByCause, deliveryTimeCostPerPlan: delivery,
+      outstandingQuestions, stallsByCause, topFormerOtherStallTexts, deliveryTimeCostPerPlan: delivery,
       exploreSpendPerUsefulDiscovery: explore, lostWorkDuplicateOpsRegressions: lost } = friction;
     const number = (value) => Number.isFinite(value) ? value.toFixed(2) : 'n/a';
     const percent = (share) => share == null ? 'n/a' : `${number(share * 100)}%`;
-    const minutes = (value) => value == null ? 'n/a' : `${value.toFixed(value > 0 && value < 0.01 ? 4 : 2)} min`;
     const dollars = (value) => value == null ? 'n/a' : `$${number(value)}`;
     const count = (value) => Number.isFinite(value) ? value : 'n/a';
     const stalls = Object.entries(stallsByCause).filter(([, n]) => n > 0)
-      .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([cause, n]) => `${cause} ${n}`);
+      .sort((a, b) => b[1] - a[1]).map(([cause, n]) => `${cause} ${n}`);
     const rescues = report.rescuesIncludingSquadLevel;
     const steering = report.steeringPerAcceptedPlan;
     const haiku = agreement.total;
@@ -266,8 +265,10 @@ async function w1Summary({ since }) {
       `Cohort ${report.startingCohort} | Done PASS ${report.donePassCount} (${percent(report.donePassShare)}) | Pushed ${report.pushedCount} (${percent(report.pushedShare)}) | Unfinished ${report.unfinished.length}`,
       `Rescues/plan ${number(rescues.mean)} (total ${rescues.total}, incl. squad ${squadLevel.rescues}) | Steering/plan ${number(steering.mean)} (${steering.total})`,
       `Attributed ${attribution.attributed}/${attribution.total} | Haiku-labeled ${haiku}/${attribution.total} (${percent(attribution.total ? haiku / attribution.total : null)}) | Reopened ${report.reopenedJudgments.total} | 8k guard ${number(report.briefGuard.perDay)}/day`,
-      `Return->decision ${minutes(first.medianMs == null ? null : first.medianMs / 60_000)} | Clear Decide ${minutes(clear.medianMinutes)} | Absence progress: ${progress.donePass} done, ${progress.hubPushes} pushes`,
-      `Needs-you: ${blockers.genuine} genuine / ${blockers.avoidable} avoidable (open ${outstandingQuestions.count}) | Stalls top: ${stalls.join(', ') || 'none'}`,
+      `Return->decision ${formatW1Duration(first.medianMs)} | Clear Decide ${formatW1Decide(clear)} | Absence progress: ${progress.donePass} done, ${progress.hubPushes} pushes`,
+      `Needs-you: ${blockers.genuine} genuine / ${blockers.avoidable} avoidable | Open Desk questions: ${formatW1Desk(outstandingQuestions)}`,
+      ...formatW1StallTexts(topFormerOtherStallTexts),
+      `Stalls by cause: ${stalls.join(', ') || 'none'}`,
       `Delivery med ${dollars(delivery.cost.medianUsd)} (mean ${dollars(delivery.cost.meanUsd)}) | Explore ${dollars(explore.usdPerGo)}/GO | Dup ${count(lost.duplicateDispatches)} / Fix-after-merge ${count(lost.fixAfterMerge)} | Actual $: unset`,
     ];
   } catch {

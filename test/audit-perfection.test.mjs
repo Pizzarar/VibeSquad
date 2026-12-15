@@ -26,6 +26,8 @@ test('W1 daily section stays compact and renders an empty home without transcrip
   assert.equal(lines[0], 'W1 Scorecard (unit: plan (proxy), since 2026-12-01)');
   assert.equal(lines[1], 'Cohort 0 | Done PASS 0 (n/a) | Pushed 0 (n/a) | Unfinished 0');
   assert.match(lines.join('\n'), /Attributed 0\/0 .* Haiku-labeled 0\/0 \(n\/a\)/);
+  assert.match(lines.join('\n'), /Clear Decide too few \(n=0\)/);
+  assert.match(lines.join('\n'), /Open Desk questions: 0 open/);
   assert.match(lines.at(-1), /Actual \$: unset$/);
   assert.deepEqual(JSON.parse(run('--json')).w1, lines);
 });

@@ -8,6 +8,7 @@ import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import { logItemId } from '../server/decisions.mjs';
 import { auditW1Scorecard, computeW1Scorecard, formatW1Scorecard } from '../scripts/w1-scorecard.mjs';
 
+const scratchRoot = process.env.VS_TEST_TMPDIR || path.join(os.homedir(), '.cache', 'vs-test-tmp');
 const minute = 60_000;
 const start = Date.parse('2026-12-01');
 const window = { since: start, until: start + 2 * 1440 * minute };
@@ -214,9 +215,8 @@ test('a lone Merged decision does not count as done PASS', () => {
 });
 
 test('audits Hub routing, squad-level rescues, boot logs, and resumable Haiku backfill from disk', async (t) => {
-  const root = path.join(os.homedir(), '.cache', 'vs-test-tmp');
-  fs.mkdirSync(root, { recursive: true });
-  const home = fs.mkdtempSync(path.join(root, 'w1-scorecard-'));
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const home = fs.mkdtempSync(path.join(scratchRoot, 'w1-scorecard-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   function write(file, value) {
     const target = path.join(home, file);
@@ -388,7 +388,9 @@ test('W2 calculates every friction row and counts Desk answers to avoidable asks
   assert.deepEqual(f.genuineVsAvoidableNeedsYou, { genuine: 1, avoidable: 1, haiku: 1, regexFallback: 1, unclassified: 0, fixOffers: 4 });
   assert.deepEqual(f.outstandingQuestions, { count: 1, medianAgeMs: 20 * minute, p90AgeMs: 20 * minute });
   assert.deepEqual(f.misroutedThoughts, { inboxBounces: 1, unintendedDispatches: 1, riffBotHubReroutes: 1 });
-  assert.deepEqual(Object.values(f.stallsByCause), Array(8).fill(1));
+  assert.deepEqual(Object.entries(f.stallsByCause).filter(([, count]) => count > 0).map(([cause]) => cause), [
+    'quota', 'review-waits', 'restart/drain', 'quiet-hours', 'owner-wait', 'crash/no-report', 'missing-context', 'other',
+  ]);
   assert.deepEqual(f.lostWorkDuplicateOpsRegressions, { archivedUnmergedCommits: 1, duplicateDispatches: 2, fixAfterMerge: 1 });
   assert.equal(f.deliveryTimeCostPerPlan.stages.handoffToDone.medianMs, 2 * minute);
   assert.deepEqual(f.deliveryTimeCostPerPlan.cost, { medianUsd: 6, meanUsd: 6, n: 1 });
@@ -396,7 +398,53 @@ test('W2 calculates every friction row and counts Desk answers to avoidable asks
   assert.deepEqual(f.actualCost.subscriptions, { claude: 25 });
   assert.deepEqual(report.plans[0].rescues.map(({ kind }) => kind), ['avoidable-needs-you']);
   assert.equal(report.plans[0].steeringCount, 0);
-  assert.match(formatW1Scorecard(report), /Actual \$: subscriptions {"claude":25}/);
+  const output = formatW1Scorecard(report);
+  assert.match(output, /Time to first meaningful decision: median 3 min, p90 3 min/);
+  assert.match(output, /Minutes to clear Decide: too few \(n=1\)/);
+  assert.match(output, /Open Desk questions: 1 open, median age 20 min, p90 age 20 min/);
+  assert.match(output, /cardToHandoff median 1 min/);
+  assert.match(output, /Actual \$: subscriptions {"claude":25}/);
+});
+
+test('clearing the Desk omits asker self-closes and displays timings from five measured returns', () => {
+  const asker = 'rn-000000000001';
+  const inputs = [owner(0, 'other', null)];
+  const logs = [];
+  const cards = [];
+  for (let i = 1; i <= 6; i++) {
+    const ts = i * 70;
+    const ask = row(ts - 1, { type: 'needs-you', agent: asker, text: `Proceed with item ${i}?` });
+    const id = logItemId(squad, { ...ask, ts: new Date(ask.ts).toISOString() });
+    cards.push({ ...ask, id, ask: ask.text, answeredAt: null });
+    inputs.push(owner(ts, 'other', null));
+    logs.push(ask, i === 1
+      ? row(ts + 1, { type: 'decision', agent: asker, closes: [id], text: 'Closing my own ask' })
+      : row(ts + 2, { type: 'you', agent: 'you', refs: ['decision:' + id], text: 'Go for it' }));
+  }
+  const report = computeW1Scorecard({ window, logs, inputs, cards });
+  assert.deepEqual(report.friction.minutesToClearDecide, { medianMinutes: 2, p90Minutes: 2, n: 5 });
+  assert.equal(report.friction.outstandingQuestions.count, 0);
+  assert.match(formatW1Scorecard(report), /Minutes to clear Decide: median 2 min, p90 2 min \(n=5\)/);
+});
+
+test('splits former Other stalls while preserving original cause precedence and reporting raw excerpts', () => {
+  const texts = [
+    'FAIL: stopped at soft limit', 'FAIL: stopped at soft limit', 'UNVERIFIED (digest logged nothing): FAIL',
+    'PASS: artifacts checked', 'FAIL: stopped at step 1', 'FAIL: build failed', 'FAIL: WIP checkpoint',
+    'FAIL: stopped at soft limit waiting for reviewer', 'FAIL: unclear outcome',
+  ];
+  const report = computeW1Scorecard({ window, logs: texts.map((text, i) =>
+    row(i, { type: 'done', pass: false, text })) });
+  const { stallsByCause, topFormerOtherStallTexts } = report.friction;
+  assert.equal(Object.values(stallsByCause).reduce((sum, count) => sum + count, 0), texts.length);
+  assert.deepEqual(Object.fromEntries(Object.entries(stallsByCause).filter(([, count]) => count)), {
+    'review-waits': 1, 'unverified-report': 1, 'conflicting-result': 1, 'soft/context-limit': 2,
+    interrupted: 1, 'test/build-failure': 1, 'partial-handoff': 1, other: 1,
+  });
+  assert.deepEqual(topFormerOtherStallTexts[0], { text: texts[0], count: 2 });
+  const output = formatW1Scorecard(report);
+  assert.match(output, /2 × FAIL: stopped at soft limit/);
+  assert.ok(output.indexOf('Top former Other stall texts:') < output.indexOf('Stalls by cause:'));
 });
 
 test('W2 shows reasons for missing observations and prices', () => {
@@ -408,7 +456,7 @@ test('W2 shows reasons for missing observations and prices', () => {
 });
 
 test('W2 backfills a real Desk id and reuses its model label for the offline rescue tally', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'w2-backfill-'));
+  const home = fs.mkdtempSync(path.join(scratchRoot, 'w2-backfill-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const write = (name, content) => {
     const file = path.join(home, name);
@@ -541,7 +589,7 @@ test('charges an unlabeled agent to one active plan and respects delivery bounda
 });
 
 test('reads early interruptions from runner history and excludes short completed dispatches', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'w2-dispatch-'));
+  const home = fs.mkdtempSync(path.join(scratchRoot, 'w2-dispatch-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const write = (name, events) => {
     const file = path.join(home, name);
@@ -590,7 +638,7 @@ test('one ordinary owner reply closes older avoidable asks in its lane and count
 });
 
 test('live costs use cumulative deltas and include pre-handoff agents in both metrics', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'w2-costs-'));
+  const home = fs.mkdtempSync(path.join(scratchRoot, 'w2-costs-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const iso = (offset) => new Date(at(offset)).toISOString();
   const write = (name, events) => {

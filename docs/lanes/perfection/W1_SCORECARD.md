@@ -6,7 +6,7 @@
 
 The unit is **plan (proxy)**. The starting cohort contains unique plan paths from accepted plan handoffs in the window. Completion and push coverage use that same denominator. An unfinished plan has neither a matched Done PASS nor a matched push. The full scorecard lists unfinished paths with age and last state. The daily section shows their count.
 
-The scorecard matches owner-input labels and timing evidence to active plans by Squad and lane. It counts presentation failures, qualifying status nags, stall intervention, avoidable Desk answers, and owner execution of agent steps as rescues. Creative steering has its own count. Squad-level rescues remain visible and contribute to the inclusive rate. The return and absence rows use owner-input gaps of at least 60 minutes.
+The scorecard matches owner-input labels and timing evidence to active plans by Squad and lane. It counts presentation failures, qualifying status nags, stall intervention, avoidable Desk answers, and owner execution of agent steps as rescues. Creative steering has its own count. Squad-level rescues remain visible and contribute to the inclusive rate. The return and absence rows use owner-input gaps of at least 60 minutes. Durations in both text views use minutes, hours or days. Decide clearance suppresses the median and p90 until there are five observations. An asker closing their own card still removes it from the Desk, but does not by itself provide a clearance observation.
 
 The run read Haiku labels from `<VIBESQUAD_HOME>/trust/labels.jsonl` and `<VIBESQUAD_HOME>/trust/needs-you-labels.jsonl`. Cache misses used local regex classification. New model spend was **$0**. Costs in the delivery and Explore rows are API-equivalent usage estimates.
 
@@ -30,17 +30,35 @@ The run read Haiku labels from `<VIBESQUAD_HOME>/trust/labels.jsonl` and `<VIBES
 
 | Metric | December 1–15 baseline |
 | --- | --- |
-| Time to first meaningful decision | Median 80,433 ms, p90 1,302,053 ms, 24 decisions across 40 returns |
-| Minutes to clear Decide | Median and p90 0.0007 min (n=1) |
+| Time to first meaningful decision | Median 1.34 min, p90 21.7 min, 24 decisions across 40 returns |
+| Minutes to clear Decide | Too few (n=1, original baseline) |
 | Authorized progress during absence | 2,357 Done PASS events, 439 merges, 37 Hub pushes across 41 gaps |
 | Genuine blockers vs. avoidable permission requests | 96 genuine, 83 avoidable. 177 Haiku labels, 2 regex fallback, 0 unclassified. STAMPS bucket-5 fix offers: 95. |
-| Outstanding questions and age | 112 open. Median age 785,032,931.5 ms, p90 899,534,689 ms. |
+| Outstanding questions and age | 112 open. Median age 9.09 d, p90 10.4 d. |
 | Misrouted thoughts and unintended dispatches | 8 inbox bounces, 30 unintended dispatches, 6 RiffBot/Hub re-routes |
 | Stalls by cause | Other 483, review-waits 472, quota 25, owner-wait 11, restart/drain 9, crash/no-report 7, quiet-hours 0, missing-context 0 |
 | Lost work, duplicate ops and regressions | Archived-unmerged commits unavailable (no retention log). 2 duplicate dispatches, 17 fix-after-merge. |
-| Delivery time and cost per plan | Median card→handoff 145,398.5 ms (n=6), handoff→done 5,464,260.5 ms (n=32), done→pushed 34,457 ms (n=3), total 4,337,294 ms (n=1). Agent cost median $15.133, mean $43.8084 (n=105). |
+| Delivery time and cost per plan | Median card→handoff 2.42 min (n=6), handoff→done 1.52 h (n=32), done→pushed 0.574 min (n=3), total 1.2 h (n=1). Agent cost median $15.133, mean $43.8084 (n=105). |
 | Explore spend per useful discovery | $11.1844/GO. $67.1063 across 95 Explore agents and 6 cards reaching GO. |
 | Actual monetary cost | Actual $: unset (owner enters plan prices) |
+
+### December 15 follow-up
+
+The live rerun for December 1 onward reported **111 open Desk questions**, with a median age of **9.54 d** and a p90 age of **10.8 d**. The open count and ages come from the Decision Desk snapshot at the end of the report window. @desk can use this snapshot to check which questions are stale and which still need an answer. Decide clearance reported **too few (n=1)**.
+
+The old rules would put 484 stalls in Other in this rerun. The report shows the five most frequent raw texts from that cohort as redacted excerpts. For example, `FAIL` occurred three times, while one report said a handoff was unfinished and another began with `PASS` despite also matching the failed-completion criteria.
+
+| Stall cause added in the follow-up | Count |
+| --- | ---: |
+| Conflicting completion result | 114 |
+| Soft or context limit | 71 |
+| Unverified report | 41 |
+| Interrupted work | 33 |
+| Partial handoff | 28 |
+| Test or build failure | 2 |
+| Remaining Other | 195 |
+
+Existing cause rules take precedence. A completion that opens with `PASS` but enters the stall cohort through a failure flag or text is counted as a conflicting result. The stall cohort still consists of logged blockers and failed completions.
 
 ### Top five plans by delivery cost
 
