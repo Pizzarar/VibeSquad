@@ -8,16 +8,19 @@ export function effectiveStakes(callerStakes, authMinStakes, floorStakes) {
 
 export const RISK_RULES = [
   ["credentials", "tierA-security", /^(?:auth(?:entication|orization)?|oauth|credentials?|tokens?|secrets?|host-?keys?|pairing|crypto|relay|remote-?proxy)$/],
-  ["provider-routing", "tierA-security", /^(?:provider-registry|route-override|spawn-route|review-writer|stakes-ladder|risk-classifier|review-risk|agent-duties)$/],
+  ["provider-routing", "tierA-security", /^(?:provider-registry|route-override|spawn-route|review-writer|stakes-ladder|risk-classifier|review-risk|agent-duties|provider-failover|role-route|review-eligibility|review-rule|verdict)$/],
   ["external-release", "tierA-security", /^(?:releases?|sign|signing|codesign|packaging|package-(?:app|desktop|windows|mac|linux|mjs|sh|ps1|cjs|js|ts)|publish(?:ing)?)$/],
   ["persistence", "tierA-invariant", /^(?:teams-file|storage|state|stores?|locks?|locking|migrations?|migrate)$/],
-  ["spending-controls", "tierA-invariant", /^(?:quotas?|caps?|capped|headroom|spill|rate-?limit(?:s|er|ing)?|usage|spending)$/],
+  ["spending-controls", "tierA-invariant", /^(?:quotas?|caps?|capped|headroom|spill|rate-?limit(?:s|er|ing)?|usage|spending|credit-guard|limits?)$/],
 ];
 
 export function classifyRisk(paths) {
   const matches = [];
   for (const path of new Set(paths)) {
-    const normalized = path.replaceAll("\\", "/").replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
+    const normalized = path.replaceAll("\\", "/")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
+      .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+      .toLowerCase();
     const words = normalized.split(/[^a-z0-9]+/);
     const tokens = [...words, ...words.slice(1).map((word, i) => words[i] + "-" + word)];
     for (const [capability, floor, rule] of RISK_RULES) {

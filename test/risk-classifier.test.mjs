@@ -3,11 +3,17 @@ import assert from "node:assert/strict";
 import { classifyRisk, effectiveStakes, reviewRisk, STAKES_VALUES } from "../server/risk-classifier.mjs";
 
 for (const [capability, floor, paths] of [
-  ["credentials", "tierA-security", ["auth.mjs", "credentials.ts", "server/tokens/index.js", "secrets", "host-key.ts", "pairing", "crypto", "relay", "remoteProxy.ts"]],
-  ["provider-routing", "tierA-security", ["provider-registry.mjs", "route-override", "spawn-route", "review-writer-evidence", "stakes-ladder", "risk-classifier", "server\\hooks\\agent-duties.ts"]],
+  ["credentials", "tierA-security", ["auth.mjs", "credentials.ts", "server/tokens/index.js", "secrets", "host-key.ts", "pairing", "crypto", "relay", "remoteProxy.ts", "HTTPSRelay.ts", "oauth2Token.ts"]],
+  ["provider-routing", "tierA-security", [
+    "provider-registry.mjs", "route-override", "spawn-route", "review-writer-evidence", "stakes-ladder", "risk-classifier",
+    "server\\hooks\\agent-duties.ts", "server/provider-failover.mjs", "server/role-route.mjs", "server/review-eligibility.mjs",
+    "server/review-rule.mjs", "server/verdict.mjs",
+  ]],
   ["external-release", "tierA-security", ["scripts/release.mjs", "sign-windows", "signing", "packaging", "publish-beta", "release-desk/gate.ts"]],
   ["persistence", "tierA-invariant", ["profiles.json", "teams-file.mjs", "storage", "sessionStore.ts", "file-lock", "data-migrations/1.sql"]],
-  ["spending-controls", "tierA-invariant", ["quota-alert", "cap", "headroom", "spill", "rate-limit", "go-usage-guard"]],
+  ["spending-controls", "tierA-invariant", [
+    "quota-alert", "cap", "headroom", "spill", "rate-limit", "go-usage-guard", "server/credit-guard.mjs", "server/limits-read.mjs",
+  ]],
 ]) {
   test(`${capability} paths raise the floor and record each match`, () => {
     const risk = reviewRisk([...paths, ...paths], { stakes: "mechanical" });

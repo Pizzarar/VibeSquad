@@ -1965,6 +1965,8 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
       return { code, err };
     };
     assert.deepEqual(await run(), { code: 0, err: "" });
+    const wrappedRoster = { entries: agents.map(agent => ({ agent })) };
+    assert.deepEqual(await run({}, out.config, wrappedRoster), { code: 0, err: "" });
     assert.match((await run({ stakes: "tierA-invariant" })).err, /requires stakes=tierA-security/);
     assert.match((await run({ "vs.review-base": geminiSha })).err, /full-promise/);
     assert.match((await run({ "review-base": geminiSha })).err, /full-promise/);

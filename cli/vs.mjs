@@ -2660,7 +2660,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
       await verifyReview(cwd, tip, agent, () =>
         ctx.withBackend({ id }, async b => {
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
-          return Array.isArray(roster) ? roster : roster.entries;
+          return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }));
     } catch (error) {
       err(`vs verdict: REFUSED: ${error.message}\n`);
