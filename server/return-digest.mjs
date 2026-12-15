@@ -141,7 +141,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       status: {
         posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
         asleep: isTeamAsleep(team, config),
-        held: Boolean(direction.hold || projectState?.held || (portfolio && work.some(item => item.state === "held"))),
+        held: Boolean(direction.hold || projectState?.held || work.some(item => item.state === "held")),
         ...(portfolio && { running: work.some(item => item.state === "active") }),
         blockedCount: blocked,
         budgetTracked, budget: budget.label || "not tracked yet",
