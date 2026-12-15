@@ -9,7 +9,7 @@ import { glyphStatusOf, isInNeedsYou, stalledCount } from "./attentionItems";
 import { BoringInbox, needsYouReason, needsYouRows, type NeedsYouRow } from "./BoringInbox";
 import { laneCtxItems, openContextMenu, type CtxItem, openOverlay, parseUrlState, teamCtxItems, type UrlSlot, type UrlTab } from "./CommandPalette";
 import { RemoveTeamDialog } from "./PinRemove";
-import { captureFocusReturn } from "./ctxMenuLogic";
+import { captureFocusReturn, restoreFocusReturn } from "./ctxMenuLogic";
 import { demoLog } from "./demo";
 import { DEMO } from "./demoFlag";
 import { IdeaInbox, refreshInboxCards, useFocusedInboxCard, useInboxCards } from "./IdeaInbox";
@@ -564,7 +564,25 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   }, []);
   const [laneOpen, setLaneOpen] = useState<Record<string, boolean>>({});
   const [removingPin, setRemovingPin] = useState<{ pin: Pin; name: string; returnTo: unknown } | null>(null);
-  const [leaveOpen, setLeaveOpen] = useState(false);
+  const [shellDialog, setShellDialog] = useState<"leave" | "return" | null>(null);
+  const shellDialogFocus = useRef<unknown>(null);
+  const returnDialog = useRef<HTMLDialogElement>(null);
+  const openShellDialog = (kind: "leave" | "return", trigger: HTMLButtonElement) => {
+    shellDialogFocus.current = captureFocusReturn(trigger);
+    setShellDialog(kind);
+  };
+  const closeShellDialog = () => {
+    returnDialog.current?.close();
+    setShellDialog(null);
+    restoreFocusReturn(shellDialogFocus.current);
+    shellDialogFocus.current = null;
+  };
+  useEffect(() => {
+    if (shellDialog !== "return" || !owner) return;
+    const dialog = returnDialog.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, [shellDialog, owner]);
   const [detailsOpen, setDetailsOpen] = useState(false);
   // U1 (idea-895): the sub-tab is tagged with its project, so the commit that switches project already shows (and publishes) the new
   // one's Overview tab: no stray ?team=<new>&tab=<old> entry. Open-in-Inbox and a pop set the tab for their project.
@@ -1461,7 +1479,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         </div>
         <div className="boring-sidebar-footer" data-testid="boring-sidebar-footer">
           {ownerCanLeave && <button type="button" className="boring-footer-btn" aria-haspopup="dialog"
-            onClick={() => setLeaveOpen(true)}>Before you leave</button>}
+            onClick={event => openShellDialog("leave", event.currentTarget)}>Before you leave</button>}
           <button type="button" className={`boring-footer-btn${mode === "usage" ? " on" : ""}`} data-testid="boring-usage-btn" onClick={() => setMode("usage")}>
             Usage & workflows
           </button>
@@ -1470,7 +1488,22 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           </button>
         </div>
       </aside>
-      {ownerCanLeave && leaveOpen && <BoringLeaveSheet onClose={() => setLeaveOpen(false)} />}
+      {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
+      {owner && shellDialog === "return" && (
+        <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"
+          aria-labelledby="return-title" data-testid="boring-return-overlay"
+          onCancel={event => { event.preventDefault(); closeShellDialog(); }}
+          onClick={event => { if (event.target === event.currentTarget) closeShellDialog(); }}>
+          <div className="boring-return-panel">
+            <div className="boring-return-toolbar">
+              <button type="button" className="boring-switch-pill" onClick={closeShellDialog} autoFocus>Close</button>
+            </div>
+            <BoringReturnView key={ownerName} owner={ownerName} projectIds={allViews.map(item => item.team.id)}
+              onOpenDecide={id => { closeShellDialog(); setDecisionProject(id); setMode("decisions"); }}
+              onOpenProject={id => { closeShellDialog(); openProject(id); }} />
+          </div>
+        </dialog>
+      )}
       <main className="boring-main" data-testid="boring-main">
         <div className="boring-sky" data-testid="boring-sky" aria-hidden="true">
           <i className="boring-sky-dusk" />
@@ -1512,7 +1545,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
               </button>
               <button type="button" className={`boring-switch-pill ${!onWorker && topRole === "lead" ? "on" : ""}`} data-testid="boring-top-lead" onClick={() => currentPin && selectedLaneId && pickRole(currentPin, selectedLaneId, "lead")}>
                 <span className={`boring-dot ${leadStatus} ${glyphCls(leadStatus, currentPin?.lead?.attention?.tone)}`} />
-                <span className="boring-tab-label">Lead · {leadStatus}</span>
+                <span className="boring-tab-label">Lead<span className="boring-topbar-lead-status"> · {leadStatus}</span></span>
               </button>
               <button type="button" className="boring-checkin-btn" data-testid="boring-checkin-btn" disabled={!currentPin?.lead} onClick={() => currentPin && void runCheckin(currentPin, { open: openAgent, send: sendMessage })}>
                 Check in
@@ -1520,8 +1553,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
             </div>
           )}
           <div className="boring-topbar-actions">
-            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all transcripts" aria-label="Search transcripts" onClick={() => openOverlay("search")}>Search</button>
-            <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>Shortcuts <kbd className="boring-kbd">?</kbd></button>
+            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all transcripts" aria-label="Search transcripts" onClick={() => openOverlay("search")}>
+              <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search</span>
+            </button>
+            <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
+              <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>
+            </button>
             {mode === "chat" && (agent || panes.split) && (
               dormantSlot && panes.split ? (
                 <button type="button" className="boring-switch-pill" data-testid="boring-split-toggle" aria-pressed={false} title="Return to your parked split panes" onClick={() => {
@@ -1532,16 +1569,20 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                   ◫ Back to split
                 </button>
               ) : (
-                <button type="button" className={`boring-switch-pill ${panes.split ? "on" : ""}`} data-testid="boring-split-toggle" aria-pressed={panes.split} title="Split the chat into two panes (Shift+click an agent to open it on the right)" onClick={() => { if (!panes.split && !panes.leftActiveId && agent) openAgent(agent.id); if (panes.split) collapseSplit("active"); else toggleSplit(); }}>
-                  {panes.split ? "◫ Unsplit" : "◫ Split"}
+                <button type="button" className={`boring-switch-pill ${panes.split ? "on" : ""}`} data-testid="boring-split-toggle" aria-label={panes.split ? "Unsplit" : "Split"} aria-pressed={panes.split} title="Split the chat into two panes (Shift+click an agent to open it on the right)" onClick={() => { if (!panes.split && !panes.leftActiveId && agent) openAgent(agent.id); if (panes.split) collapseSplit("active"); else toggleSplit(); }}>
+                  <span aria-hidden="true">◫</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span>
                 </button>
               )
             )}
             {mode === "chat" && agent && (
-              <button type="button" className={`boring-switch-pill ${detailsOpen ? "on" : ""}`} data-testid="boring-details-toggle" aria-expanded={detailsOpen} onClick={() => setDetailsOpen((v) => !v)}>
-                {detailsOpen ? "▾ Details" : "⋯ Details"}
+              <button type="button" className={`boring-switch-pill ${detailsOpen ? "on" : ""}`} data-testid="boring-details-toggle" aria-label="Details" title="Details" aria-expanded={detailsOpen} onClick={() => setDetailsOpen((v) => !v)}>
+                <span aria-hidden="true">{detailsOpen ? "▾" : "⋯"}</span><span className="boring-action-label">Details</span>
               </button>
             )}
+            {ownerCanLeave && <button type="button" className="boring-switch-pill boring-shell-trigger" aria-haspopup="dialog"
+              data-testid="boring-topbar-leave-btn" onClick={event => openShellDialog("leave", event.currentTarget)}>Leave</button>}
+            {owner && <button type="button" className="boring-switch-pill boring-shell-trigger" aria-haspopup="dialog"
+              data-testid="boring-topbar-return-btn" onClick={event => openShellDialog("return", event.currentTarget)}>While you were away</button>}
             {/* Last, so it stays put when Split/Details appear with an open agent (UX R26 n1). */}
             {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
           </div>
@@ -1564,7 +1605,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         )}
         {!opening && returnView && (
           <div className="boring-dashboard-wrap">
-            <BoringReturnView key={ownerName} owner={ownerName} projectIds={allViews.map(item => item.team.id)}
+            <BoringReturnView key={ownerName} owner={ownerName} titleId="return-mode-title" projectIds={allViews.map(item => item.team.id)}
               onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} onOpenProject={openProject} />
           </div>
         )}

@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { findBrowser, resolvePlaywright, serveDist, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const [main] = TEAMS_REGISTRY.teams;
+const generatedAt = new Date().toISOString();
+const direction = { priority: "push", autonomy: "health", hold: { at: generatedAt, by: "owner" } };
+const teams = [
+  { ...main, direction, lanes: [...main.lanes, { id: "ui-bois", name: "UI Bois", paths: main.paths }] },
+  { id: "garden", name: "Garden", color: "#3fb950", paths: [], lanes: [] },
+];
+const projects = [{
+  projectId: main.id, name: main.name, status: { running: true, held: true }, decisions: { openCount: 1, recentCount: 1 },
+  playable: [{ kind: "version", versionId: "pv_menu", label: "Checkpoint preview", status: "ready", href: "about:blank", createdAt: generatedAt }],
+  changes: [{ plan: "docs/PLAN_WORKFLOW.md", entries: [{ at: generatedAt, kind: "pass", text: "Project direction is available in Overview" }] }],
+}, {
+  projectId: "garden", name: "Garden", status: { running: true }, decisions: { openCount: 0, recentCount: 0 }, playable: [], changes: [],
+}];
+const items = [{ id: "ask-workflow", squad: main.id, squadName: main.name, lane: "ui-bois",
+  ask: "Approve the checkpoint layout?", structured: true, kind: "answer", source: "log", ts: Date.parse(generatedAt) }];
+const leaveProject = {
+  id: main.id, name: main.name, direction, spendLabel: "No cap recorded",
+  lanes: [{ id: "ui-bois", name: "UI Bois", leads: [{ id: "lead", name: "UI Lead" }], proposals: [],
+    plans: [{ path: "docs/PLAN_WORKFLOW.md", title: "Workflow", blocks: [{ id: "b20b", title: "Shell overlays", nextGate: "UX review" }] }] }],
+};
+
+async function checkTopbar(header) {
+  const problems = await header.evaluate(root => {
+    const actions = root.querySelector(".boring-topbar-actions");
+    const buttons = [...actions.children];
+    const expectedLast = ["boring-topbar-leave-btn", "boring-topbar-return-btn", "crunch-toggle"];
+    const errors = [];
+    const summary = () => [...root.querySelectorAll(".boring-topbar-lead > *, .boring-topbar-switcher, .boring-topbar-switcher > button, .boring-topbar-actions, .boring-topbar-actions > button")].map(el => [el.textContent.trim().slice(0, 35), Math.round(el.getBoundingClientRect().width)]);
+    if (buttons.slice(-3).some((el, i) => el.dataset.testid !== expectedLast[i])) errors.push("Topbar action order");
+    const bounds = root.getBoundingClientRect();
+    const middle = bounds.top + bounds.height / 2;
+    const row = [...root.querySelectorAll(".boring-breadcrumb, .project-tabs, .boring-direction-chip, .boring-topbar-switcher > button"), ...buttons]
+      .map(el => ({ el, rect: el.getBoundingClientRect() })).sort((a, b) => a.rect.left - b.rect.left);
+    for (const [i, { el, rect }] of row.entries()) {
+      const name = el.dataset.testid ?? el.textContent.trim();
+      if (rect.left < bounds.left || rect.right > bounds.right || rect.top > middle + 1 || rect.bottom < middle - 1 ||
+          rect.width === 0 || (i && rect.left < row[i - 1].rect.right - 1)) errors.push(`Overlap, clipping or extra row at ${name}`);
+      if (!el.matches(".boring-breadcrumb") && el.scrollWidth > el.clientWidth + 1) errors.push(`Truncated ${name}`);
+      if (el.parentElement.matches(".boring-topbar-switcher") && rect.right > el.parentElement.getBoundingClientRect().right + 1) {
+        errors.push(`Switcher clips ${name}`);
+      }
+    }
+    const breadcrumb = root.querySelector(".boring-breadcrumb");
+    if (breadcrumb.scrollWidth > breadcrumb.clientWidth + 1) errors.push("Clipped breadcrumb");
+    return errors.length ? [...errors, summary()] : errors;
+  });
+  assert.deepEqual(problems, []);
+}
+
+async function checkContrast(button) {
+  const ratio = await button.evaluate(element => {
+    const luminance = rgb => {
+      const channels = rgb.match(/[\d.]+/g).slice(0, 3).map(value => Number(value) / 255);
+      const linear = channels.map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+      return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+    };
+    const { color, backgroundColor } = getComputedStyle(element);
+    const [dark, light] = [luminance(color), luminance(backgroundColor)].sort((a, b) => a - b);
+    return (light + 0.05) / (dark + 0.05);
+  });
+  assert.ok(ratio >= 4.5, `Text contrast for ${await button.textContent()}: ${ratio}`);
+}
+
+for (const theme of ["dark", "light"]) {
+  test(`B20b/B20c: ${theme} shell overlays and optional Home at 1280×720 and 1920×1080`, { timeout: 180_000 }, async t => {
+    const chromium = resolvePlaywright({ npx: false })?.chromium;
+    const exe = findBrowser();
+    assert.ok(chromium && exe, "B20b requires Playwright and Chromium");
+    await withBrowserSession({ signal: t.signal, chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+      for (const [width, height] of [[1280, 720], [1920, 1080]]) {
+        const options = {
+          defaultTimeout: 8_000,
+          contextOptions: { viewport: { width, height }, colorScheme: theme },
+          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
+          routeHandlers: [
+            [/\/(api\/teams|__vibesquad\/teams)(\/|$)/, route => route.fulfill({ json: { teams, folders: [] } })],
+            ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
+            ["**/__vibesquad/leave", route => route.fulfill({ json: { projects: [leaveProject] } })],
+            [/\/__vibesquad\/return(\?|$)/, route => route.fulfill({ json: { generatedAt, projects } })],
+            [/\/__vibesquad\/decisions(\?|$)/, route => route.fulfill({ json: { ok: true, items, agentsOk: true } })],
+          ],
+        };
+        const chat = await openPage({ ...options, url: baseUrl + "/?demo=1&team=vibesquad" });
+        let { page } = chat;
+        let landing;
+        try {
+          const shot = async name => {
+            const dir = process.env.BOR_B20BC_SHOTS;
+            if (!dir) return;
+            mkdirSync(dir, { recursive: true });
+            await page.screenshot({ path: join(dir, `${theme}-${width}x${height}-${name}.png`), animations: "disabled" });
+          };
+          const header = page.getByTestId("boring-topbar");
+          const leave = header.getByTestId("boring-topbar-leave-btn");
+          const away = header.getByTestId("boring-topbar-return-btn");
+          const project = id => page.getByTestId(`boring-project-header-${id}`);
+          await project("vibesquad").click();
+          await page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title").click();
+          for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle"]) {
+            await header.getByTestId(id).waitFor();
+          }
+          assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+          await page.evaluate(() => document.fonts.ready);
+          await checkTopbar(header);
+          await checkContrast(leave);
+          await checkContrast(away);
+          await shot("topbar");
+
+          const leaveSheet = page.getByRole("dialog", { name: "Before you leave" });
+          const returnOverlay = page.getByRole("dialog", { name: "While you were away" });
+          const assertClosed = async (dialog, trigger) => {
+            await dialog.waitFor({ state: "hidden" });
+            assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+          };
+          for (const [trigger, dialog, content, name] of [
+            [leave, leaveSheet, "Authorized work", "leave"],
+            [away, returnOverlay, "Playable results", "return"],
+          ]) {
+            await trigger.click();
+            await dialog.getByRole("heading", { name: content }).first().waitFor();
+            const close = dialog.getByRole("button", { name: "Close", exact: true });
+            assert.equal(await close.evaluate(el => el === document.activeElement), true);
+            await checkContrast(close);
+            await shot(name);
+            await dialog.getByRole("heading", { name: content }).first().click();
+            assert.equal(await dialog.isVisible(), true);
+            await page.keyboard.press("Escape");
+            await assertClosed(dialog, trigger);
+            await trigger.click();
+            await dialog.waitFor();
+            await page.mouse.click(2, 2);
+            await assertClosed(dialog, trigger);
+          }
+          const sidebarLeave = page.getByRole("button", { name: "Before you leave" });
+          await sidebarLeave.click();
+          await leaveSheet.getByRole("button", { name: "Close" }).click();
+          await assertClosed(leaveSheet, sidebarLeave);
+
+          await away.click();
+          await returnOverlay.getByRole("button", { name: "Close" }).click();
+          await assertClosed(returnOverlay, away);
+          await away.click();
+          assert.equal(await returnOverlay.getAttribute("data-testid"), "boring-return-overlay");
+          assert.equal(await returnOverlay.getAttribute("aria-modal"), "true");
+          await returnOverlay.getByRole("button", { name: "Decide · 1" }).click();
+          await assertClosed(returnOverlay, away);
+          const desk = page.getByTestId("boring-decisions-view");
+          await desk.waitFor();
+          await away.click();
+          await returnOverlay.getByRole("button", { name: "Garden", exact: true }).click();
+          await assertClosed(returnOverlay, away);
+          await page.getByTestId("boring-project-view").waitFor();
+          assert.equal(new URL(page.url()).searchParams.get("team"), "garden");
+          await header.getByTestId("boring-direction-chip").waitFor({ state: "detached" });
+          await checkTopbar(header);
+
+          landing = await openPage({
+            ...options,
+            url: baseUrl + "/",
+            routes: null,
+            routeHandlers: [
+              [/\/(api|__vibesquad)\//, route => route.fulfill({ status: 404, json: {} })],
+              ...options.routeHandlers,
+            ],
+          });
+          page = landing.page;
+          await page.getByTestId("boring-decisions-view").waitFor();
+          const home = page.getByTestId("boring-home-view");
+          assert.equal(await home.count(), 0);
+          const openHome = async () => {
+            await page.getByRole("button", { name: "Home", exact: true }).click();
+            await page.waitForURL("**/?view=home");
+            await home.getByRole("heading", { name: "Watch", exact: true }).waitFor();
+          };
+          await openHome();
+          await home.getByRole("button", { name: /Garden/ }).waitFor();
+          await shot("home");
+          await project("vibesquad").click();
+          await page.getByTestId("boring-project-view").waitFor();
+          const trinity = page.getByTestId("boring-trinity");
+          for (const room of ["overlord", "riffbot", "bugs"]) await trinity.getByTestId("boring-core-" + room).waitFor();
+          await openHome();
+          await trinity.getByTestId("boring-core-riffbot").click();
+          await home.waitFor({ state: "hidden" });
+          await openHome();
+          await home.getByRole("checkbox", { name: "Open Home on launch" }).check();
+          await page.goto(baseUrl + "/");
+          await home.waitFor();
+          await page.waitForURL("**/?view=home");
+          await page.goto(baseUrl + "/?team=garden");
+          await page.getByTestId("boring-project-view").waitFor();
+          t.diagnostic(`${width}×${height}: topbar, Leave, Return and Home verified`);
+        } finally {
+          await chat.context.close();
+          await landing?.context.close();
+        }
+      }
+    });
+  });
+}
