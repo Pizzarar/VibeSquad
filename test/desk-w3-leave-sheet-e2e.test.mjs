@@ -11,6 +11,8 @@ import { directionServer, endpoint } from "./helpers/desk-direction.mjs";
 import { lead, seedLeave, seedLeavePromise } from "./helpers/desk-leave.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
+const keepBuilding = "/__vibesquad/teams/studio/keep-building";
+
 for (const theme of ["dark", "light"]) {
   test("Before you leave in Normal mode (" + theme + ")", { timeout: 60_000 }, async t => {
     const { home, base } = await directionServer(t, { backend: { listAgents: async () => [lead] } });
@@ -25,7 +27,7 @@ for (const theme of ["dark", "light"]) {
         if (url.pathname === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
         const body = req.postData();
         if (req.method() !== "GET" && /^\/(?:api|__vibesquad)\/teams(?:\/|$)/.test(url.pathname)) writes.push({ path: url.pathname, body });
-        if (!["/api/teams", endpoint, "/__vibesquad/leave"].includes(url.pathname)) return route.fulfill({ status: 404, json: {} });
+        if (!["/api/teams", endpoint, keepBuilding, "/__vibesquad/leave"].includes(url.pathname)) return route.fulfill({ status: 404, json: {} });
         const revision = req.headers()["if-match"];
         const headers = ownerHeaders({ "content-type": "application/json", ...(revision && { "if-match": revision }) });
         const response = await fetch(base + url.pathname + url.search, { method: req.method(), headers, body });
@@ -33,7 +35,7 @@ for (const theme of ["dark", "light"]) {
       };
       const { page } = await openPage({
         url: baseUrl + "/?team=studio", routes: null, routeHandlers: [[/\/(?:api|__vibesquad)\//, api]],
-        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme, timezoneId: "America/New_York" },
         initScript: 'localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":' + JSON.stringify(theme) + '}))',
         defaultTimeout: 8_000,
       });
@@ -55,6 +57,14 @@ for (const theme of ["dark", "light"]) {
       });
       assert.deepEqual(readTeamsConfig(home).teams[0].direction, { priority: "push" });
       assert.deepEqual(writes, [{ path: endpoint, body: '{"priority":"push"}' }]);
+      await sheet.getByText(/Quiet hours.*(EST|EDT)/).waitFor();
+      await sheet.getByText(/^Autonomy (live|not live)/).waitFor();
+      const toggle = sheet.getByRole("checkbox", { name: "Keep building while I'm away" });
+      assert.equal(await toggle.isChecked(), false);
+      await toggle.click();
+      await sheet.locator(".leave-overnight input:checked:enabled").waitFor();
+      assert.equal(await sheet.getByLabel("Autonomy").inputValue(), "build");
+      assert.deepEqual(writes.at(-1), { path: keepBuilding, body: '{"enabled":true}' });
       await sheet.getByRole("button", { name: "Close" }).click();
       const opts = { homeDir: home };
       await setStudioCaps({ project: "studio", spendingLimit: { maxUsd: 50 } }, opts);
@@ -66,7 +76,12 @@ for (const theme of ["dark", "light"]) {
       await trigger.click();
       await sheet.getByText("Studio lighting").waitFor();
       assert.equal(await sheet.getByLabel("Priority").inputValue(), "push");
-      assert.equal(writes.length, 1);
+      assert.equal(writes.length, 2);
+      assert.equal(await toggle.isChecked(), true);
+      await toggle.click();
+      await sheet.locator(".leave-overnight input:not(:checked):enabled").waitFor();
+      assert.equal(await sheet.getByLabel("Autonomy").inputValue(), "build");
+      assert.deepEqual(writes.at(-1), { path: keepBuilding, body: '{"enabled":false}' });
       await sheet.getByText("Cap $50.00", { exact: true }).waitFor();
       await sheet.getByText("Spent $12.50", { exact: true }).waitFor();
       await sheet.getByText("Studio spent $12.50 · Studio cap $100.00", { exact: true }).waitFor();

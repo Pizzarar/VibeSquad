@@ -31,6 +31,7 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
             <button type="button" className="return-project" onClick={() => onOpenProject(project.projectId)}>{project.name}</button>
           </h2>
           <div className="return-badges">
+            {status.keptBuildingOvernight && <span title="Quiet hours exemption was on during this period">Kept building overnight</span>}
             {status.held && <span className="return-badge-attention">Held</span>}
             {status.blockedCount > 0 && <span className="return-badge-error">Blocked · {status.blockedCount}</span>}
             {status.stoppedAtBudget && <span className="return-badge-error">Stopped at budget</span>}
