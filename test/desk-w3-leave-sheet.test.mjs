@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
+import { createWork } from "../server/studio-scheduler.mjs";
 import { directionServer, team } from "./helpers/desk-direction.mjs";
 import { lead, promise, seedLeave, seedLeavePromise } from "./helpers/desk-leave.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -40,6 +42,41 @@ test("owner leave digest reads remaining work, spend caps and direction", async 
   const [withScheduler] = await get("?project=studio");
   assert.deepEqual(withScheduler.spendCap, { maxUsd: 9 });
   assert.equal(withScheduler.spendLabel, "9 USD");
+});
+
+test("leave digest shows project spend with live caps, promises or no cap", async t => {
+  const { base, home, file } = await directionServer(t, { backend: { listAgents: async () => [lead] } });
+  writeFileSync(file, JSON.stringify({ teams: [team, { ...team, id: "garden" }] }));
+  const opts = { homeDir: home };
+  const item = await createWork({ project: "studio", lane: "design", kind: "deliver" }, opts);
+  await recordWorkSpend(item.workId, { usd: 12.5, tokens: 1350 }, opts);
+  const get = async () => {
+    const response = await fetch(base + "/__vibesquad/leave?project=Studio", { headers: ownerHeaders() });
+    assert.equal(response.status, 200);
+    return (await response.json()).projects[0];
+  };
+  const withoutCap = await get();
+  assert.equal(withoutCap.spendLabel, "no cap tracked yet");
+  assert.equal(withoutCap.recordedSpendLabel, "Spent $12.50 · 1,350 tokens");
+  seedLeavePromise(home);
+  assert.deepEqual((await get()).spendCap[0].limit, promise.spendingLimit);
+
+  const garden = await createWork({ project: "garden", lane: "design", kind: "deliver" }, opts);
+  await recordWorkSpend(garden.workId, { usd: 7.5 }, opts);
+  await setStudioCaps({ spendCapUsd: 100 }, opts);
+  const shared = await get();
+  assert.deepEqual(shared.spendCap, { maxUsd: 100 });
+  assert.equal(shared.spendLabel, "Studio cap $100.00");
+  assert.equal(shared.recordedSpendLabel, "Project spent $12.50 · 1,350 tokens · Studio spent $20.00 · 1,350 tokens");
+
+  await setStudioCaps({ projectSpendCapUsd: 75 }, opts);
+  assert.deepEqual((await get()).spendCap, { maxUsd: 75 });
+
+  await setStudioCaps({ project: "Studio", spendingLimit: { maxUsd: 50, maxTokens: 2000 } }, opts);
+  const project = await get();
+  assert.deepEqual(project.spendCap, { maxUsd: 50, maxTokens: 2000 });
+  assert.deepEqual(project.spend, { usd: 12.5, tokens: 1350, minutes: 0, units: 0 });
+  assert.equal(project.spendLabel, "Cap $50.00 · 2,000 tokens");
 });
 
 test("leave digest rejects non-owner reads before calling the runner", async t => {

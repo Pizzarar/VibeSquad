@@ -86,12 +86,12 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
           )) : <p>No changes since your last visit.</p>}
         </section>
       </div>
-      {(decisions.recentCount > 0 || !status.budgetTracked) && (
+      {(decisions.recentCount > 0 || status.budget) && (
         <footer className="return-card-footer">
           {decisions.recentCount > 0 && (
             <span>{decisions.recentCount} new {decisions.recentCount === 1 ? "decision" : "decisions"} since last visit</span>
           )}
-          {!status.budgetTracked && <span>Budget {status.budget}</span>}
+          {status.budget && <span>{status.budgetTracked ? status.budget : "Budget " + status.budget}</span>}
         </footer>
       )}
     </article>

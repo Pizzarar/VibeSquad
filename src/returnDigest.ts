@@ -29,6 +29,7 @@ export type ReturnProject = {
     blockedCount: number;
     running?: boolean;
     budgetTracked: boolean;
+    /** Display text for live scheduler spend and caps, or the untracked status. */
     budget: string;
     stoppedAtBudget: boolean | null;
   };

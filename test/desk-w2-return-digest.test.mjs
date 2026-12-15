@@ -6,6 +6,7 @@ import { registerEvidence } from "../server/evidence.mjs";
 import { recordJudgment } from "../server/judgments.mjs";
 import { registerVersion, markVersionPlayed, updateReviewPosition } from "../server/playable-versions.mjs";
 import { storePath } from "../server/playable-store.mjs";
+import { recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
 import { createWork } from "../server/studio-scheduler.mjs";
 import { directionServer, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -90,4 +91,38 @@ test("owner return digest groups recent changes and includes playable versions, 
     assert.equal((await fetch(url, { headers })).status, 403);
   }
   assert.equal((await fetch(`${base}/__vibesquad/return?since=yesterday`, { headers: ownerHeaders() })).status, 400);
+});
+
+test("return digest tracks project spend and allocator budget stops", async t => {
+  const { base, file, home } = await directionServer(t, { backend: { listAgents: async () => [] } });
+  writeFileSync(file, JSON.stringify({ teams: [team, { id: "garden", lanes: [] }] }));
+  const opts = { homeDir: home };
+  const item = await createWork({ project: "studio", lane: "design", kind: "explore" }, opts);
+  const get = async () => {
+    const response = await fetch(base + "/__vibesquad/return", { headers: ownerHeaders() });
+    assert.equal(response.status, 200);
+    return (await response.json()).projects.map(project => project.status);
+  };
+
+  await recordWorkSpend(item.workId, { usd: 12.5 }, opts);
+  const [spendOnly, otherProject] = await get();
+  assert.equal(spendOnly.budgetTracked, true);
+  assert.equal(spendOnly.budget, "Spent $12.50");
+  assert.equal(spendOnly.stoppedAtBudget, false);
+  assert.equal(otherProject.budgetTracked, false);
+  await setStudioCaps({ project: "garden", spendingLimit: { maxUnits: 0 } }, opts);
+  const [, capOnly] = await get();
+  assert.equal(capOnly.budgetTracked, true);
+  assert.equal(capOnly.budget, "Cap 0 units");
+  await setStudioCaps({ project: "garden", spendingLimit: null }, opts);
+
+  await setStudioCaps({ project: "studio", spendingLimit: { maxUsd: 50 } }, opts);
+  const stop = await recordWorkSpend(item.workId, { usd: 37.5 }, opts);
+  assert.equal(stop.stopReason, "spend-cap");
+  assert.equal(stop.state, "evidence-ready");
+  const [stopped, unaffected] = await get();
+  assert.equal(stopped.budgetTracked, true);
+  assert.equal(stopped.budget, "Cap $50.00 · Spent $50.00");
+  assert.equal(stopped.stoppedAtBudget, true);
+  assert.equal(unaffected.stoppedAtBudget, null);
 });
