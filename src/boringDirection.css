@@ -1,0 +1,50 @@
+.boring-direction-menu {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+  font-size: 13px;
+}
+.boring-direction-menu button, .boring-direction-popover :is(input:not([type=checkbox]), textarea) {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text-1);
+  font: inherit;
+  border-radius: 7px;
+  padding: 7px 10px;
+}
+.boring-direction-menu button:hover:not(:disabled) { background: var(--surface-3); }
+.boring-direction-menu :disabled { opacity: .6; cursor: default; }
+.boring-direction-badge {
+  background: color-mix(in srgb, var(--st-attn) 12%, var(--surface-1));
+  color: var(--st-attn);
+  font-weight: 600;
+  border-radius: 12px;
+  padding: 4px 9px;
+  max-width: 24ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.boring-direction-popover, .boring-direction-popover form { display: grid; gap: 12px; }
+.boring-direction-popover {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(320px, 80vw);
+  max-height: 65vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 16px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 10px 32px #0003;
+}
+.boring-direction-popover form { padding-top: 12px; border-top: 1px solid var(--border); }
+.boring-direction-popover form label { display: grid; gap: 4px; }
+.boring-direction-popover form :is(input, textarea) { min-width: 0; width: 100%; }
